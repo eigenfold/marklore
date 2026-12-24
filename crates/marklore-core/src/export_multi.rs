@@ -13,7 +13,7 @@ use crate::excluded::{excluded_keys, is_excluded_by_keys};
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
     FormulaRenderer, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES, PreparedExport,
-    assemble_html_document, build_toc_with_title, escape_html, front_matter_length,
+    assemble_html_document, build_toc_with_title, escape_html, front_matter_length, html_too_large,
     heading_plain_text, is_anchor_only_inline,
     render_markdown_body, render_properties_card_with_title_mode, skip_event, split_tags_and_text,
     unmask, with_export_events,
@@ -1548,7 +1548,6 @@ pub fn export_multi_html_document_with_assets(
                     media_root_prefix: String::new(),
                     max_images: MAX_IMAGES,
                     max_html_bytes: MAX_EXPORT_BYTES,
-                    continue_on_image_error: true,
                     note_label: Some(n.title.clone()),
                     left_out_closers: Vec::new(),
                     section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
@@ -1642,9 +1641,7 @@ pub fn export_multi_html_document_with_assets(
                 );
                 total_html_bytes = total_html_bytes.saturating_add(section.len());
                 if total_html_bytes > MULTI_MAX_BYTES {
-                    return Err(ExportError::new(
-                        t("导出内容过大（上限 96 MB），请减少所选笔记数量后重试"),
-                    ));
+                    return Err(html_too_large(false));
                 }
                 article_html.push_str(&section);
 
@@ -1670,6 +1667,7 @@ pub fn export_multi_html_document_with_assets(
     let body_extra_str = body_extra_parts.join(" ");
     let body_extra = (!body_extra_str.is_empty()).then_some(body_extra_str.as_str());
     let html = assemble_html_document(
+        false,
         &opts.title,
         &article_html,
         &nav_html,

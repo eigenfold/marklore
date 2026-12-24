@@ -755,7 +755,6 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) media_root_prefix: String,
     pub(crate) max_images: usize,
     pub(crate) max_html_bytes: usize,
-    pub(crate) continue_on_image_error: bool,
     pub(crate) note_label: Option<String>,
     /// Closing tags left out of the inline text being rendered, as nothing in
     /// it opened them (`HtmlBlockState::emit_tag`).
@@ -837,6 +836,16 @@ impl<'a> ExportContext<'a> {
             }
             _ => self.warnings.push(msg),
         }
+    }
+
+    /// Stands `msg` in for a picture whose file is too large or cannot be read.
+    /// It comes first in the note's warnings: the message after an export
+    /// quotes only one.
+    fn leave_out_image(&mut self, msg: String) -> String {
+        let html = format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg));
+        self.push_warning(msg);
+        self.warnings.rotate_right(1);
+        html
     }
 
     fn resolve_and_render_img_with_height(
@@ -923,29 +932,16 @@ impl<'a> ExportContext<'a> {
                         return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
                     };
                     if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
-                        if self.continue_on_image_error {
-                            let msg = tf!("单张导出图片上限为 20 MB：{}", spec.src);
-                            self.push_warning(msg.clone());
-                            return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg)));
-                        }
-                        return Err(ExportError::new(t("单张导出图片上限为 20 MB")));
+                        return Ok(self.leave_out_image(tf!("单张导出图片上限为 20 MB：{}", spec.src)));
                     }
                     let bytes = match fs::read(&canonical) {
                         Ok(b) => b,
-                        Err(e) if self.continue_on_image_error => {
-                            let msg = tf!("读取导出图片失败：{}", e);
-                            self.push_warning(msg.clone());
-                            return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg)));
+                        Err(e) => {
+                            return Ok(self.leave_out_image(tf!("读取导出图片失败：{}", format!("{}: {e}", spec.src))));
                         }
-                        Err(e) => return Err(ExportError::new(tf!("读取导出图片失败：{}", e))),
                     };
                     if bytes.len() > MAX_IMAGE_BYTES {
-                        if self.continue_on_image_error {
-                            let msg = tf!("导出图片过大：{}", spec.src);
-                            self.push_warning(msg.clone());
-                            return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg)));
-                        }
-                        return Err(ExportError::new(t("导出图片过大")));
+                        return Ok(self.leave_out_image(tf!("导出图片过大：{}", spec.src)));
                     }
                     let mime = mime_for_ext(&canonical).unwrap_or("application/octet-stream");
                     let density = image_density(&bytes);
@@ -1022,12 +1018,7 @@ impl<'a> ExportContext<'a> {
                     match svg_res {
                         Ok(bytes) => {
                             if bytes.len() > MAX_IMAGE_BYTES {
-                                if self.continue_on_image_error {
-                                    let msg = tf!("导出图片过大：{}", spec.src);
-                                    self.push_warning(msg.clone());
-                                    return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg)));
-                                }
-                                return Err(ExportError::new(t("导出图片过大")));
+                                return Ok(self.leave_out_image(tf!("导出图片过大：{}", spec.src)));
                             }
                             let b64 = base64_encode(&bytes);
                             (format!("data:image/svg+xml;base64,{b64}"), None, false)
@@ -1057,7 +1048,7 @@ impl<'a> ExportContext<'a> {
         if !is_external {
             self.total_html_bytes = self.total_html_bytes.saturating_add(src_url.len());
             if self.total_html_bytes > self.max_html_bytes {
-                return Err(ExportError::new(t("导出内容过大（上限 96 MB），请减少所选笔记数量后重试")));
+                return Err(html_too_large(self.note_label.is_none()));
             }
         }
 
@@ -2786,7 +2777,18 @@ pub(crate) fn build_export_css(
     Ok(css)
 }
 
+/// `one_note`: the page holds a single note, so only its pictures can be cut down.
+pub(crate) fn html_too_large(one_note: bool) -> ExportError {
+    ExportError::new(if one_note {
+        t("导出内容过大（上限 96 MB），请减少或压缩笔记中的图片后重试")
+    } else {
+        t("导出内容过大（上限 96 MB），请减少所选笔记数量后重试")
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_html_document(
+    one_note: bool,
     title_raw: &str,
     article_html: &str,
     nav_html: &str,
@@ -2832,7 +2834,7 @@ pub(crate) fn assemble_html_document(
     );
 
     if html.len() > MAX_EXPORT_BYTES {
-        return Err(ExportError::new(t("导出内容过大（上限 96 MB），请减少所选笔记数量后重试")));
+        return Err(html_too_large(one_note));
     }
     Ok(html)
 }
@@ -2888,7 +2890,6 @@ pub fn export_html_document_with_assets(
         media_root_prefix: String::new(),
         max_images: MAX_IMAGES,
         max_html_bytes: MAX_EXPORT_BYTES,
-        continue_on_image_error: false,
         note_label: None,
         left_out_closers: Vec::new(),
         section_spans: body_section_spans(opts, source, rest_src),
@@ -2914,6 +2915,7 @@ pub fn export_html_document_with_assets(
     };
 
     let html = assemble_html_document(
+        true,
         &opts.name,
         &article_html,
         &nav_html,
@@ -3197,6 +3199,29 @@ mod tests {
         assert!(out_html.is_file());
         assert!(validate_and_write_html(&note_path, &res.html, std::slice::from_ref(&note_path)).is_err());
         assert!(validate_and_write_html(&out_html, &res.html, std::slice::from_ref(&out_html)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_note_leaves_out_a_picture_over_the_limit_and_names_it_first() {
+        let dir = std::env::temp_dir().join(format!("marklore-export-large-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (name, len) in [("big.png", MAX_IMAGE_BYTES + 1), ("small.png", 9), ("near.png", MAX_IMAGE_BYTES - 1)] {
+            fs::File::create(dir.join(name)).unwrap().set_len(len as u64).unwrap();
+        }
+        let opts = ExportOptions { note_path: Some(dir.join("note.md")), ..test_opts() };
+        let export = |md: &str| export_html_document(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter);
+
+        let res = export("![remote](https://example.com/a.png)\n\n![B](big.png)\n\n![S](small.png)\n").unwrap();
+        let named = "单张导出图片上限为 20 MB：big.png";
+        assert!(res.html.contains(&format!(r#"<span class="export-image-note">{named}</span>"#)));
+        assert_eq!(res.warnings, [named, "remote（远程图片默认禁用）"]);
+        assert_eq!(res.embedded_images, 1);
+
+        // Four pictures just under the limit are too much for one page.
+        let err = export(&"![N](near.png)\n\n".repeat(4)).unwrap_err();
+        assert_eq!(err.0, "导出内容过大（上限 96 MB），请减少或压缩笔记中的图片后重试");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4713,7 +4738,6 @@ mod tests {
                 media_root_prefix: String::new(),
                 max_images: MAX_IMAGES,
                 max_html_bytes: MAX_EXPORT_BYTES,
-                continue_on_image_error: false,
                 note_label: None,
                 left_out_closers: Vec::new(),
                 section_spans: Vec::new(),
