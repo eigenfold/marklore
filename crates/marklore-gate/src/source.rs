@@ -1712,12 +1712,27 @@ impl SourceView {
             }
             crate::imginsert::ClipboardAction::Text => {
                 let Some(text) = item.text() else { return };
-                let rewritten = marklore_core::ctxanchor::pasted_link(&text, &note_path);
-                let pasted = rewritten.as_deref().unwrap_or(&text);
-                self.insert_recorded(pasted, cx);
+                self.paste_text(&text, &note_path, cx);
             }
             crate::imginsert::ClipboardAction::Empty => {}
         }
+    }
+
+    /// Ctrl+Shift+V: the clipboard's text goes in as Ctrl+V puts it; a picture alone pastes nothing.
+    pub(crate) fn paste_plain(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || self.marked.is_some() {
+            return;
+        }
+        let Some(ed) = self.editor.upgrade() else { return };
+        let (item, note_path) = ed.update(cx, |e, cx| (Editor::read_clipboard_item(cx), e.file.clone()));
+        let Some(text) = item.and_then(|item| item.text()) else { return };
+        self.paste_text(&text, &note_path, cx);
+    }
+
+    fn paste_text(&mut self, text: &str, note_path: &std::path::Path, cx: &mut Context<Self>) {
+        let rewritten = marklore_core::ctxanchor::pasted_link(text, note_path);
+        let pasted = rewritten.as_deref().unwrap_or(text);
+        self.insert_recorded(pasted, cx);
     }
 
     // --- Painting ---------------------------------------------------------------
@@ -2137,6 +2152,7 @@ impl Render for SourceView {
             .on_action(cx.listener(|v, _: &Copy, _, cx| { v.copy(false, cx); }))
             .on_action(cx.listener(|v, _: &Cut, _, cx| { v.copy(true, cx); }))
             .on_action(cx.listener(|v, _: &Paste, _, cx| v.paste(cx)))
+            .on_action(cx.listener(|v, _: &crate::htmlclip::PastePlain, _, cx| v.paste_plain(cx)))
             .on_action(cx.listener(|v, _: &Undo, _, cx| v.edit_history(false, cx)))
             .on_action(cx.listener(|v, _: &Redo, _, cx| v.edit_history(true, cx)))
             .on_action(cx.listener(|v, _: &Save, window, cx| v.save_source(window, cx)))
@@ -3152,6 +3168,25 @@ mod tests {
             vcx.dispatch_action(Undo);
             assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), text, "{at:?}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn paste_as_plain_text_in_the_source_pastes_the_clipboard_text() {
+        let mut cx = gpui::TestAppContext::single();
+        crate::editor::enable_test_clipboard();
+        let (src, vcx) = source_window(&mut cx, "one\n");
+        src.update(vcx, |s, cx| s.go(4, false, cx));
+        crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("two".into()));
+        vcx.dispatch_action(crate::htmlclip::PastePlain);
+        vcx.run_until_parked();
+        assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), "one\ntwo");
+        // A picture alone on the clipboard: nothing goes in.
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+        crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_image(&picture));
+        vcx.dispatch_action(crate::htmlclip::PastePlain);
+        vcx.run_until_parked();
+        assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), "one\ntwo");
     }
 }
 
