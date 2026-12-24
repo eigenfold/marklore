@@ -212,7 +212,7 @@ pub(super) struct Reread {
     pub image: ImageContent,
     pub meta: ImageMeta,
     pub max_dim: u32,
-    /// The bitmaps its rows draw now, for an image that kept its size.
+    /// The bitmaps its rows draw next, or for another size ones to show until those are drawn.
     pub bitmaps: Vec<((i32, i32), Arc<RenderImage>)>,
 }
 
@@ -222,14 +222,14 @@ pub(super) fn reread(
     old: Option<&RenderImage>,
     old_meta: ImageMeta,
     (image, meta, max_dim): (ImageContent, ImageMeta, u32),
-    sizes: Vec<(i32, i32)>,
+    mut sizes: Vec<(i32, i32)>,
     renderer: &SvgRenderer,
 ) -> Option<Reread> {
     let same_frames = |new: &RenderImage| {
         old.is_some_and(|old| {
             old.frame_count() == new.frame_count()
                 && (0..new.frame_count())
-                    .all(|i| old.size(i) == new.size(i) && old.as_bytes(i) == new.as_bytes(i))
+                    .all(|i| old.size(i) == new.size(i) && old.delay(i) == new.delay(i) && old.as_bytes(i) == new.as_bytes(i))
         })
     };
     let same_size = match (old_meta, meta) {
@@ -244,6 +244,28 @@ pub(super) fn reread(
     {
         return None;
     }
+    if !same_size {
+        match &image {
+            ImageContent::Raster(new, _) => {
+                let (new, old) = (new.size(0), old.map(|old| old.size(0)));
+                if sizes.is_empty() {
+                    sizes.extend(old.map(|old| (old.width.0, old.height.0)));
+                }
+                sizes.retain(|(width, _)| *width < new.width.0);
+                for (width, height) in &mut sizes {
+                    let ratio = new.height.0 as f32 / new.width.0 as f32;
+                    *height = (*width as f32 * ratio).round().max(1.0) as i32;
+                }
+            }
+            ImageContent::Svg { natural, .. } => {
+                for size in &mut sizes {
+                    *size = svg_variant_size(*natural, gpui::size(DevicePixels(size.0), DevicePixels(size.1)));
+                }
+            }
+        }
+        sizes.sort_unstable();
+        sizes.dedup();
+    }
     let draw = |(width, height): (i32, i32)| match &image {
         ImageContent::Raster(image, _) => downsample(image, width as u32, height as u32),
         ImageContent::Svg { tree, .. } => {
@@ -251,11 +273,7 @@ pub(super) fn reread(
             renderer.render_parsed(tree, SvgSize::ExactSize(pixels)).ok()
         }
     };
-    let bitmaps = if same_size {
-        sizes.into_iter().filter_map(|size| Some((size, draw(size)?))).collect()
-    } else {
-        Vec::new()
-    };
+    let bitmaps = sizes.into_iter().filter_map(|size| Some((size, draw(size)?))).collect();
     Some(Reread { image, meta, max_dim, bitmaps })
 }
 

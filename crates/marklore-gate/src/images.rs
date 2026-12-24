@@ -1192,12 +1192,18 @@ impl ImageStore {
     /// `res` holds nothing when the file still holds the picture shown.
     fn finish_reread(&mut self, key: ImageKey, res: Result<Option<Reread>, LoadFailure>, cx: &mut Context<Self>) {
         self.rereading.remove(&key);
-        let shown = matches!(
-            self.cache.borrow().entries.get(&key),
-            Some(Entry::Loaded { .. } | Entry::Evicted { meta: ImageMeta::Svg(..) })
-        );
+        let failed = match self.cache.borrow().entries.get(&key) {
+            Some(Entry::Loaded { .. } | Entry::Evicted { meta: ImageMeta::Svg(..) }) => false,
+            // A row read the file for itself while it was still being written.
+            Some(Entry::Failed { .. }) => true,
+            _ => return,
+        };
         let (res, bitmaps) = match res {
-            _ if !shown => return,
+            Ok(None) if failed => {
+                let rows = self.forget_files(vec![key], |_| {});
+                self.wake_rows(rows, cx);
+                return;
+            }
             Ok(None) => return,
             Ok(Some(new)) => (Ok((new.image, new.meta, new.max_dim)), new.bitmaps),
             Err(failure) => (Err(failure), Vec::new()),
@@ -1218,8 +1224,14 @@ impl ImageStore {
             };
             c.entries.insert(key.clone(), Entry::Loading { waiters, meta, _task: Task::ready(()) });
         }
-        self.finish_load(key, res, cx);
+        self.finish_load(key.clone(), res, cx);
         let mut c = self.cache.borrow_mut();
+        if let Some(Entry::Loaded { image: ImageContent::Raster(image, _), .. }) = c.entries.get(&key)
+            && pic != VariantPicture::Raster(image.id)
+        {
+            // Cut to its first frame to keep the memory limit.
+            return;
+        }
         for (size, image) in bitmaps {
             let bytes = estimate_render_bytes(&image);
             c.bitmaps.insert(pic.clone(), size, image, bytes);
@@ -1293,10 +1305,7 @@ impl ImageStore {
             if let Some(image) = c.bitmaps.exact(picture, size) {
                 return Some(image);
             }
-            let stand_in = match picture {
-                VariantPicture::Svg(_) => c.bitmaps.stand_in(picture),
-                VariantPicture::Raster(_) => None,
-            };
+            let stand_in = c.bitmaps.stand_in(picture);
             if c.failed_variants.contains(&key) {
                 return stand_in;
             }
@@ -2408,13 +2417,18 @@ impl ImagePaint {
         #[cfg(feature = "shot")]
         if let Some((ref bmp, _)) = result {
             let store = self.store.read(cx);
-            let upgrading = store.upgrading.contains_key(&self.key)
+            let mut upgrading = store.upgrading.contains_key(&self.key)
                 || store.raster_queue.contains(&VariantPicture::Svg(self.key.clone()));
             let (kind, natural_px) = match &self.image {
                 PaintImage::Svg { .. } => ("svg", None),
                 PaintImage::Raster { .. } => {
                     let nat = match store.cache.borrow().entries.get(&self.key) {
-                        Some(Entry::Loaded { meta: ImageMeta::Raster { nat_w, nat_h, .. }, .. }) => {
+                        Some(Entry::Loaded {
+                            image: ImageContent::Raster(image, _),
+                            meta: ImageMeta::Raster { nat_w, nat_h, .. },
+                            ..
+                        }) => {
+                            upgrading |= store.raster_queue.contains(&VariantPicture::Raster(image.id));
                             Some((*nat_w as i32, *nat_h as i32))
                         }
                         _ => None,
