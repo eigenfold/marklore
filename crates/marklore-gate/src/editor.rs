@@ -2264,6 +2264,8 @@ impl Editor {
         self.drop_prop_edit();
         let (next_doc, next_diff) = self.open_reader_doc(&text);
         let mut old_doc = self.replace_doc(next_doc);
+        // The place beside a block holds as long as that very block is there.
+        let gap = self.gap_at_caret().filter(|(p, _)| old_doc.node(p) == self.doc.node(p));
         self.diff_offsets = next_diff;
         self.undo.materialize_raw_text(&mut old_doc);
         self.editable = self.doc.editable();
@@ -2285,14 +2287,16 @@ impl Editor {
         self.composition_before = None;
         self.anchor = None;
         self.quote_gap = None;
-        self.block_gap = None;
         self.autoscroll_task = None;
         self.reset_pointer_and_hit_state();
         self.clear_raw_block_open();
         self.outline_target = None;
         self.outline_dirty = true;
         self.smooth_scroll.cancel();
-        self.caret = resolve_reloaded_caret(&self.doc, &self.caret);
+        if gap.is_none() {
+            self.caret = resolve_reloaded_caret(&self.doc, &self.caret);
+        }
+        self.block_gap = gap;
         self.list.reset(self.doc.blocks.len());
         self.scrollbar.cancel(&self.list);
         let font_px = f32::from(self.style.size);

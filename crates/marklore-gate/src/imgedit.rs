@@ -667,6 +667,21 @@ impl Editor {
         (range.start.at == off && range.end.at == end).then(|| at.clone())
     }
 
+    /// When the picked image alone is selected, as a press on it or its caption leaves it: writes
+    /// what is typed in its box and puts the caret after it, for a block or formula that goes
+    /// beside the image and not in its place.
+    pub(crate) fn step_off_picked_image(&mut self, cx: &mut Context<Self>) {
+        if self.selected_image_only().is_none() {
+            return;
+        }
+        self.leave_image_box(cx);
+        if let Some(range) = self.selection_range() {
+            self.move_to(range.end, false, cx);
+        }
+        self.img_edit.selected = None;
+        self.img_edit.selected_id = None;
+    }
+
     /// Deletes the active selection (copying it first when `copy` is true) with
     /// one undo step. When the selection is exactly the selected image, uses
     /// `imglayout::remove_image` so result, refusal, undo and clipboard match
@@ -955,7 +970,7 @@ impl Editor {
     /// Selects image `index` of block `block`; installs an editing selection
     /// over that image's inline atom (or its node when HTML-only) so Backspace/Delete
     /// deletes the selected image rather than the block before it.
-    fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
+    pub(crate) fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
         if self.current_image() != Some(&at) && let Some(bx) = &mut self.img_edit.box_inputs {
             bx.loaded = None;
         }

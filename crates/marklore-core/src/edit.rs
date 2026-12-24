@@ -1328,13 +1328,9 @@ impl Document {
     }
 
     /// Materializes a new empty paragraph immediately before (`!after`) or
-    /// after (`after`) `p`, placing the caret at its start.
+    /// after (`after`) `p`, placing the caret at its start. The block it goes
+    /// into keeps its origin, so the blocks around it save as they were written.
     pub fn insert_paragraph_beside_block(&mut self, p: &TextPath, after: bool) -> Caret {
-        if self.hidden_defs_origin(p.block).is_none()
-            && let Some(entry) = self.blocks.get_mut(p.block)
-        {
-            entry.origin = None;
-        }
         if !after && matches!(p.steps.last(), Some(Step::Details(0))) {
             let outer = TextPath { block: p.block, steps: p.steps[..p.steps.len() - 1].to_vec(), cell: None };
             let path = self.insert_blocks_at(&outer, true, vec![Block::empty_paragraph()]);
@@ -2924,7 +2920,29 @@ mod tests {
         let c = doc.insert_paragraph_beside_block(&qm, true);
         assert_eq!(c, Caret { path: TextPath { block: 2, steps: vec![Step::Quote(1)], cell: None }, at: 0 });
         doc.insert_text(&c, "after quote math");
-        assert_eq!(doc.save(), "intro\n\n$$x^2$$\n\n> $$\n> y\n> $$\n>\n> after quote math\n");
+        assert_eq!(doc.save(), "intro\n\n$$x^2$$\n\n> $$y$$\n>\n> after quote math\n");
+    }
+
+    #[test]
+    fn a_paragraph_beside_a_nested_block_keeps_the_text_of_the_blocks_around_it() {
+        for (source, steps, want) in [
+            (
+                "- _one_\n\n- two\n\n  ```\n  x\n  ```\n",
+                vec![Step::List(1, 1)],
+                "- _one_\n\n- two\n\n  ```\n  x\n  ```\n\n  new\n",
+            ),
+            ("> _one_\n>\n> ---\n", vec![Step::Quote(1)], "> _one_\n>\n> ---\n>\n> new\n"),
+            (
+                "<details>\n<summary>S</summary>\n\n_one_\n\n---\n\n</details>\n",
+                vec![Step::Details(2)],
+                "<details>\n<summary>S</summary>\n\n_one_\n\n---\n\nnew\n\n</details>\n",
+            ),
+        ] {
+            let mut doc = Document::open(source);
+            let c = doc.insert_paragraph_beside_block(&TextPath { steps, ..TextPath::top(0) }, true);
+            doc.insert_text(&c, "new");
+            assert_eq!(doc.save(), want);
+        }
     }
 
     #[test]
