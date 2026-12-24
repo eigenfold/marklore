@@ -1362,15 +1362,32 @@ impl Document {
         Caret { path: path.clone(), at: from }
     }
 
-    /// Sets or updates a link over `from..to` in the text block at `path`.
+    /// Sets or updates a link over `from..to` in the text block at `path`. An
+    /// address in angle brackets there stays outside it: it is a link itself,
+    /// and Markdown reads no link inside a link.
     pub fn set_link(&mut self, path: &TextPath, from: usize, to: usize, dest: &str, title: &str) -> bool {
+        use crate::rawview::{InlineAtom, inline_atom};
         let Some(mut f) = self.flat(path) else { return false };
         let meta = LinkMeta { dest: dest.to_string(), title: title.to_string(), ref_label: None };
-        if !f.set_link(from, to, Some(meta)) {
-            return false;
+        let addresses: Vec<usize> = f
+            .objects()
+            .filter(|(at, object)| {
+                (from..to).contains(at)
+                    && matches!(object, Inline::Raw { source }
+                        if matches!(inline_atom(source), InlineAtom::Autolink { .. }))
+            })
+            .map(|(at, _)| at)
+            .collect();
+        let mut changed = false;
+        let mut start = from;
+        for end in addresses.into_iter().chain([to]) {
+            changed |= f.set_link(start, end, Some(meta.clone()));
+            start = end + ATOM_LEN;
         }
-        self.set_flat(path, &f);
-        true
+        if changed {
+            self.set_flat(path, &f);
+        }
+        changed
     }
 
     /// Removes the link over `from..to` in the text block at `path`, keeping its text and marks.
@@ -2853,6 +2870,23 @@ mod tests {
         let span2 = span2.clone();
         assert!(titled.remove_link(&tp, span2.start, span2.end));
         assert_eq!(titled.save(), "See **bold** text end\n");
+    }
+
+    #[test]
+    fn a_link_leaves_out_an_address_in_angle_brackets_and_takes_an_a_tag_in() {
+        let mut doc = Document::open("see <https://x.org> and <a href=\"b.md\">that</a> now\n");
+        let p = TextPath::top(0);
+        let len = doc.flat(&p).unwrap().text.len();
+        assert!(doc.set_link(&p, 0, len, "c.md", ""));
+        let saved = doc.save();
+        assert_eq!(saved, "[see ](c.md)<https://x.org>[ and <a href=\"b.md\">that</a> now](c.md)\n");
+        let again = Document::open(&saved);
+        assert_eq!(again.flat(&p).unwrap().text, doc.flat(&p).unwrap().text);
+        assert_eq!(again.flat(&p).unwrap().link_ranges(), doc.flat(&p).unwrap().link_ranges());
+        // Nothing to link in the address alone.
+        let mut alone = Document::open("<https://x.org>\n");
+        assert!(!alone.set_link(&p, 0, ATOM_LEN, "c.md", ""));
+        assert_eq!(alone.save(), "<https://x.org>\n");
     }
 
     #[test]
