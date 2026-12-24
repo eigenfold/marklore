@@ -345,7 +345,8 @@ try {
                 Copy-Item -LiteralPath $portMcp -Destination "$setupFile-new-mcp.tmp"
                 foreach ($name in 'part', 'new-license', 'new-notices') { [IO.File]::WriteAllText("$setupFile-$name.tmp", 'killed setup') }
             }
-            $prevAppId = Get-FileId $installedExe
+            # The file that setup finds, and the copy that it puts back first.
+            $prevAppIds = @($installedExe, "$setupFile-old-app.tmp") | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-FileId $_ }
             $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru
             $null = $setup.Handle
             $locked = $null
@@ -362,7 +363,7 @@ try {
             $stopped = $setup.ExitCode -ne 0
         }
         Check "setup of a $copy copy reports that marklore-mcp.exe could not be replaced" $stopped "code $($setup.ExitCode) after $($try - 1) tries"
-        Check "stopped setup of a $copy copy had replaced the app and puts it back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash -and (Get-FileId $installedExe) -ne $prevAppId)
+        Check "stopped setup of a $copy copy had replaced the app and puts it back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash -and $prevAppIds -notcontains (Get-FileId $installedExe))
         Check "stopped setup of a $copy copy leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
         Check "stopped setup of a $copy copy leaves the license texts intact" (@($texts | Where-Object { [IO.File]::ReadAllText($_) -ne 'previous file' }).Count -eq 0)
         $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
