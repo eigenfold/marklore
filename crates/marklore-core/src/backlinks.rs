@@ -661,11 +661,14 @@ pub fn filter_link_picker(targets: &[LinkPickerNote], raw_query: &str) -> Vec<Li
         return Vec::new();
     }
 
+    // A link in a note names its target with the spaces encoded.
+    let decoded = percent_decode(query).ok().filter(|d| d != query);
     for note in targets.iter().filter(|n| {
         (n.unavailable || !n.rel.is_empty())
             && (query.is_empty()
                 || contains_ci(&note_stem(&n.name), query)
-                || (!n.unavailable && contains_ci(&n.rel, query)))
+                || (!n.unavailable
+                    && (contains_ci(&n.rel, query) || decoded.as_ref().is_some_and(|d| contains_ci(&n.rel, d)))))
     }).take(8) {
         let stem = note_stem(&note.name);
         if note.unavailable {
@@ -1342,6 +1345,13 @@ mod tests {
         let empty = filter_link_picker(&targets, "");
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].href, "sub/alpha%20note.md");
+
+        // The path as a link writes it, whole or in part
+        for query in ["sub/alpha%20note.md", "Alpha%20No"] {
+            let encoded = filter_link_picker(&targets, query);
+            assert_eq!(encoded.len(), 1, "{query}");
+            assert_eq!(encoded[0].href, "sub/alpha%20note.md");
+        }
 
         // URI scheme suppressed
         assert!(filter_link_picker(&targets, "https://foo").is_empty());
