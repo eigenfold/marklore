@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/marklore-core", "crates/marklore-index", "crates/marklore-math", "crates/marklore-gate", "crates/marklore-ai", "crates/marklore-gate-migrate", "vendor/ondine-compiler"]
+members = ["crates/marklore-core", "crates/marklore-index", "crates/marklore-math", "crates/marklore-gate", "crates/marklore-ai", "vendor/ondine-compiler"]
 
 [workspace.package]
 edition = "2024"

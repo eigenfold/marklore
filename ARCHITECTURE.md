@@ -15,7 +15,6 @@ flowchart TB
     marklore_ai["marklore-ai"]
     marklore_core["marklore-core"]
     marklore_gate["marklore-gate"]
-    marklore_gate_migrate["marklore-gate-migrate"]
     marklore_index["marklore-index"]
     marklore_math["marklore-math"]
     subgraph vendor["vendor/ (vendor/PATCHES.md)"]
@@ -32,8 +31,6 @@ flowchart TB
     marklore_gate --> marklore_index
     marklore_gate --> marklore_math
     marklore_gate --> ondine_compiler
-    marklore_gate_migrate --> marklore_ai
-    marklore_gate_migrate --> marklore_core
     marklore_index --> marklore_core
 ```
 <!-- arch-map: end -->
