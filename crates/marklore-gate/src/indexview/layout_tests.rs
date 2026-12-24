@@ -285,7 +285,7 @@ mod suite {
     }
 
     #[test]
-    fn a_new_page_name_waits_for_another_window_and_a_click_elsewhere_makes_the_page() {
+    fn a_new_page_name_waits_for_another_window_and_a_click_elsewhere_drops_it() {
         let folder = marklore_core::paths::canonical_temp_dir()
             .join(format!("marklore-index-name-left-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -337,8 +337,6 @@ mod suite {
 
         click_in_note(vcx);
         assert_eq!(named(vcx), None);
-        assert!(folder.join("Next.md").is_file());
-        assert!(vcx.update(|_, cx| ed.read(cx).note_text().contains("[Next](Next.md)")));
 
         // The click that comes back from the other window counts as well.
         start(vcx, "Later");
@@ -351,19 +349,13 @@ mod suite {
         vcx.update(|w, cx| w.simulate_next_frame(cx));
         settle(vcx);
         assert_eq!(named(vcx), None);
-        assert!(folder.join("Later.md").is_file());
-
-        // Nothing typed: the box closes and nothing is made.
-        start(vcx, "");
-        click_in_note(vcx);
-        assert_eq!(named(vcx), None);
-        let mut made: Vec<_> = std::fs::read_dir(&folder)
+        assert!(vcx.update(|_, cx| ed.read(cx).note_text() == "- [A](a.md)\n"));
+        let made: Vec<_> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|item| item.unwrap().file_name().into_string().unwrap())
             .filter(|name| name != "_目录.md")
             .collect();
-        made.sort();
-        assert_eq!(made, ["Later.md", "Next.md"]);
+        assert!(made.is_empty(), "{made:?}");
         let _ = std::fs::remove_dir_all(&folder);
     }
 

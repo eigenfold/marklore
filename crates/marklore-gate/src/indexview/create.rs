@@ -652,7 +652,7 @@ pub(super) fn start_index_new_entry(
                             ed.update(cx, |e, cx| commit_index_new_page(e, window, cx));
                         }
                         FindInputEvent::Cancel => {
-                            ed.update(cx, |e, cx| cancel_index_new_page(e, window, cx));
+                            ed.update(cx, |e, cx| cancel_index_new_page(e, true, window, cx));
                         }
                         _ => {}
                     }
@@ -665,7 +665,7 @@ pub(super) fn start_index_new_entry(
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
     let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, |e, w, cx| {
-        commit_index_new_page(e, w, cx);
+        cancel_index_new_page(e, false, w, cx);
     });
     let (parent_ix_id, parent_entry_index) = match parent {
         Some(p) => (Some(p.row.ix_id), Some(p.row.entry_index)),
@@ -999,16 +999,13 @@ pub(super) fn commit_index_new_page(
     );
 }
 
-/// Closes the new-entry input once its name is taken (or it was empty). The
-/// keys go to the note, unless a click elsewhere has taken them already.
+/// Closes the new-entry input once its name is taken (or it was empty).
 fn close_new_entry_input(this_ed: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
-    let new_page = this_ed.index_view.as_mut().and_then(|ix| {
+    if let Some(ix) = &mut this_ed.index_view {
+        ix.new_page = None;
         ix.mark_dirty();
-        ix.new_page.take()
-    });
-    if new_page.is_none_or(|np| np.input.read(cx).is_focused(window)) || window.focused(cx).is_none() {
-        window.focus(&this_ed.focus, cx);
     }
+    window.focus(&this_ed.focus, cx);
 }
 
 /// The new-entry input a queued create was submitted from.
@@ -1064,8 +1061,9 @@ pub(super) fn named_refusal(name: &str, msg: &str) -> String {
     marklore_core::i18n::tf!("{name}：{e}", name => name, e => msg)
 }
 
-fn cancel_index_new_page(
+pub(super) fn cancel_index_new_page(
     this_ed: &mut Editor,
+    refocus: bool,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
@@ -1078,7 +1076,9 @@ fn cancel_index_new_page(
         if let Some(ix) = &mut this_ed.index_view {
             ix.mark_dirty();
         }
-        window.focus(&this_ed.focus, cx);
+        if refocus {
+            window.focus(&this_ed.focus, cx);
+        }
         cx.notify();
     }
 }

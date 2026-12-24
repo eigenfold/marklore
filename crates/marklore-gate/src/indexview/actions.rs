@@ -146,7 +146,7 @@ pub(super) fn try_redo_index_rename_guard(this_ed: &mut Editor, cx: &mut Context
 }
 
 pub(super) use super::create::{
-    apply_created_page_effect, commit_index_new_page, start_index_new_entry,
+    apply_created_page_effect, cancel_index_new_page, start_index_new_entry,
 };
 
 pub(super) fn restore_index_snapshot(this_ed: &mut Editor,
@@ -1073,7 +1073,7 @@ pub(super) fn commit_active_inline_edits(this_ed: &mut Editor, window: &mut Wind
         actions::commit_index_title_edit(this_ed, false, window, cx);
     }
     if this_ed.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some()) {
-        actions::commit_index_new_page(this_ed, window, cx);
+        actions::cancel_index_new_page(this_ed, false, window, cx);
     }
     this_ed.doc_rev() != before_rev
 }
