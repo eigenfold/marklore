@@ -791,10 +791,13 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             let mut ancestors = ancestors_paths.clone();
             ancestors.insert(path_lower(folder));
             if let Some(scan) = &res.scan {
+                let target = |k: usize| entry_target(folder, &scan.entries[k]);
+                let children = |k: usize| scan.entries[k].children.clone();
+                let sub_above = indexrow::also_listed(listed, &res.roots, &target, &children);
                 for &k in &res.roots {
                     emit_scan_entry(
                         ctx, scan, k, block_ix, run_idx, level, scope, true, folder, info, false, &ancestors, listed,
-                        listed,
+                        &sub_above,
                     );
                 }
             } else if let Some(items) = &res.items {
@@ -911,6 +914,11 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             s
         };
         let nothing_listed = HashSet::new();
+        let root_listed: HashSet<String> = scan
+            .entries
+            .iter()
+            .filter_map(|e| entry_target(&owner_root, e))
+            .collect();
         let sections_map = this_ed.cached_sections();
         let mut r_idx = 0usize;
         let mut emitted_loading = false;
@@ -987,7 +995,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                             ord == 0,
                             &anc,
                             &nothing_listed,
-                            &nothing_listed,
+                            &root_listed,
                         );
                     }
                     let mut run_expandable = false;

@@ -642,6 +642,12 @@ fn flatten_subtree(
     {
         // What a folder lists is listed, whether or not the folder itself is.
         let child_unlisted = node.kind == Kind::Group || (unlisted && !lazy);
+        let child_listed = if lazy {
+            let listed_kids: Vec<&Node> = kids.iter().filter(|k| k.kind != Kind::Group).collect();
+            indexrow::also_listed(&listed, &listed_kids, &node_target, &node_children)
+        } else {
+            std::borrow::Cow::Borrowed(listed.as_ref())
+        };
         for (i, child) in kids.iter().enumerate() {
             flatten_subtree(
                 child,
@@ -649,7 +655,7 @@ fn flatten_subtree(
                 &key,
                 format!("{id_path}.{i}"),
                 space::S0,
-                &listed,
+                &child_listed,
                 child_unlisted,
                 folds,
                 get_folder,
@@ -2598,6 +2604,14 @@ mod tests {
     fn closed_folders_carry_page_counts_and_unlisted_rows_are_tagged() {
         let dir = fixture("counts-unlisted");
         let root_path = dir.path().to_path_buf();
+        let plain = root_path.join("Plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("p.md"), "# P\n").unwrap();
+        let idx = root_path.join("_目录.md");
+        let mut idx_text = std::fs::read_to_string(&idx).unwrap();
+        idx_text.push_str("- [Plain](Plain/)\n");
+        std::fs::write(&idx, idx_text).unwrap();
+
         let root_data = folder_data(&root_path).unwrap();
         let part2_node = root_data.rows.iter().find(|n| n.title == "Part2").unwrap();
         assert_eq!(part2_node.page_count, Some(1));
@@ -2627,9 +2641,14 @@ mod tests {
             },
             &mut flat,
         );
+        // Sibling `Deep` points to Part2/Series.md, so Part2 hides its raw count until read.
         let part2_row = flat.iter().find(|r| r.title == "Part2").unwrap();
-        assert_eq!(part2_row.count, 1);
+        assert_eq!(part2_row.count, 0);
         assert!(!part2_row.unlisted);
+
+        let plain_row = flat.iter().find(|r| r.title == "Plain").unwrap();
+        assert_eq!(plain_row.count, 1);
+        assert!(!plain_row.unlisted);
 
         let group_row = flat.iter().find(|r| r.kind == Kind::Group).unwrap();
         assert_eq!(group_row.count, 1);
@@ -2637,6 +2656,45 @@ mod tests {
 
         let extra_row = flat.iter().find(|r| r.title == "Extra page").unwrap();
         assert!(extra_row.unlisted);
+    }
+
+    #[test]
+    fn a_page_listed_as_a_sibling_of_its_folder_is_deduplicated_and_excluded_from_count() {
+        let dir = fixture("sibling-dedup");
+        let root = dir.path();
+        let topic = root.join("Topic");
+        std::fs::create_dir_all(&topic).unwrap();
+        std::fs::write(
+            root.join("_目录.md"),
+            "- [Topic](Topic/_目录.md)\n- [Solo](Topic/Solo.md)\n",
+        )
+        .unwrap();
+        std::fs::write(topic.join("_目录.md"), "- [Solo](Solo.md)\n- [Own](Own.md)\n").unwrap();
+        std::fs::write(topic.join("Solo.md"), "# Solo\n").unwrap();
+        std::fs::write(topic.join("Own.md"), "# Own\n").unwrap();
+
+        let key = |folder: &Path| format!("folder:{}", lower(folder));
+        let count = |rows: &[FlatRow]| {
+            let row = rows.iter().find(|r| matches!(&r.kind, Kind::Folder(p) if *p == topic)).unwrap();
+            assert!(row.closed);
+            row.count
+        };
+        let mut folds = HashMap::new();
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        assert_eq!(count(&library_rows(root, &folds, &read)), 0);
+
+        read_folder(&mut read, &topic);
+        assert_eq!(count(&library_rows(root, &folds, &read)), 1);
+
+        folds.insert(key(&topic), false);
+        let rows = library_rows(root, &folds, &read);
+        let listed: Vec<(&str, usize)> = rows
+            .iter()
+            .filter(|r| r.level > 1 && r.kind != Kind::Group)
+            .map(|r| (r.title.as_str(), r.level))
+            .collect();
+        assert_eq!(listed, [("Topic", 2), ("Own", 3), ("Solo", 2)]);
     }
 
     type Read = HashMap<PathBuf, (Option<String>, Rc<Vec<Node>>)>;

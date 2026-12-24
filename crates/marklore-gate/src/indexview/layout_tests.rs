@@ -423,4 +423,59 @@ mod suite {
         vcx.run_until_parked();
         assert_eq!(count(&ed, vcx, "Sub"), 3);
     }
+
+    #[test]
+    fn a_page_listed_beside_its_folder_is_left_out_of_the_folder_and_count() {
+        for (name, root_index, expected_open, expected_order) in [
+            (
+                "sib-folder-first",
+                "- [Topic](Topic/_目录.md)\n- [Solo](Topic/Solo.md)\n",
+                vec![("Topic", 1), ("Own", 2), ("Solo", 1)],
+                true,
+            ),
+            (
+                "sib-page-first",
+                "- [Solo](Topic/Solo.md)\n- [Topic](Topic/_目录.md)\n",
+                vec![("Solo", 1), ("Topic", 1), ("Own", 2)],
+                false,
+            ),
+        ] {
+            let dir = library(
+                name,
+                &[
+                    ("_目录.md", root_index),
+                    ("Topic/_目录.md", "- [Solo](Solo.md)\n- [Own](Own.md)\n"),
+                    ("Topic/Solo.md", "# Solo\n"),
+                    ("Topic/Own.md", "# Own\n"),
+                ],
+            );
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_library(&mut cx, &dir);
+            assert_eq!(count(&ed, vcx, "Topic"), 0, "{name} order={expected_order}");
+            fold(&ed, vcx, "Topic", false);
+            assert_eq!(rows(&ed, vcx), named(&expected_open), "{name}");
+            fold(&ed, vcx, "Topic", true);
+            assert_eq!(count(&ed, vcx, "Topic"), 1, "{name}");
+        }
+
+        // Also inside a subfolder index `A/_目录.md`.
+        let dir = library(
+            "sib-nested",
+            &[
+                ("_目录.md", "- [A](A/_目录.md)\n"),
+                ("A/_目录.md", "- [B](B/_目录.md)\n- [Xx](B/Xx.md)\n"),
+                ("A/B/_目录.md", "- [Xx](Xx.md)\n- [Yy](Yy.md)\n"),
+                ("A/B/Xx.md", "# Xx\n"),
+                ("A/B/Yy.md", "# Yy\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "A", false);
+        assert_eq!(count(&ed, vcx, "B"), 0);
+        fold(&ed, vcx, "B", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Yy", 3), ("Xx", 2)]));
+        fold(&ed, vcx, "B", true);
+        assert_eq!(count(&ed, vcx, "B"), 1);
+    }
 }
