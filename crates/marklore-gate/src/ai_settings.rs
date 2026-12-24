@@ -56,9 +56,9 @@ pub(crate) fn known_roots() -> Vec<PathBuf> {
     ROOTS.with(|r| r.borrow().clone())
 }
 
-/// Takes a library that is being removed off the list of those open to AI, so
-/// adding the folder again later does not open it by itself. The caller saves
-/// the settings.
+/// Takes a library that is being removed or added anew off the list of those
+/// open to AI, so adding a folder again does not open it by itself. The caller
+/// saves the settings.
 pub(crate) fn close_library(root: &Path) {
     let key = excluded_key(&plain(root));
     let mut next = crate::settings::current();

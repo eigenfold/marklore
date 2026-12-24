@@ -750,9 +750,11 @@ impl Shell {
         }
         let root = folder.canonicalize().map_err(|e| tf!("“{name}”：{e}", name => name, e => e))?;
         let tree = self.tree.get_or_insert_with(|| crate::tree::Tree::new(Default::default(), cx));
-        if !tree.roots.add(root) {
+        if !tree.roots.add(root.clone()) {
             return Ok(());
         }
+        // Older versions kept the permission of a library that was removed.
+        crate::ai_settings::close_library(&root);
         self.library_membership_changed(cx);
         if self.is_showing_start() {
             window.focus(&self.focus, cx);
@@ -2169,6 +2171,10 @@ mod tests {
                 assert_eq!(crate::settings::current().ai_libraries, vec![other.clone()]);
                 let saved = crate::settings::Settings::load(s.settings_path());
                 assert_eq!(saved.ai_libraries, vec![other.clone()]);
+                // Left by an older version.
+                let mut open = crate::settings::current();
+                open.ai_libraries.push(crate::ai_settings::plain(&root));
+                crate::settings::set(open);
                 s.open_library(folder.clone(), w, cx).unwrap();
                 assert_eq!(crate::settings::current().ai_libraries, vec![other]);
             })
