@@ -225,7 +225,9 @@ mod suite {
         cx.run_until_parked();
         assert_eq!(look(&mut cx), [("loaded", 60.0), ("loaded", 40.0), ("loaded", 40.0)]);
         store.update(&mut cx, |s, _| {
-            assert!(!s.cache.borrow().bitmaps.has_picture(&VariantPicture::Svg(changed.clone())));
+            let (mut c, pic) = (s.cache.borrow_mut(), VariantPicture::Svg(changed.clone()));
+            assert!(c.bitmaps.exact(&pic, &(80, 27)).is_some(), "the new picture can be shown at once");
+            assert!(c.bitmaps.exact(&pic, &(80, 40)).is_none(), "no bitmap of the old file is left");
         });
         cx.executor().advance_clock(REREAD_PAUSE);
         cx.run_until_parked();
@@ -278,6 +280,29 @@ mod suite {
         assert_eq!(look(&mut cx), [("loaded", 70.0), ("loaded", 40.0), ("loaded", 50.0)]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_image_read_again_is_replaced_only_by_another_picture() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let picture = |width: u32, height: u32, shade: u8, delay: u32| {
+            let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba([shade, shade, shade, 255]));
+            let delay = image::Delay::from_numer_denom_ms(delay, 1);
+            Arc::new(RenderImage::new(vec![image::Frame::from_parts(pixels, 0, 0, delay)]))
+        };
+        let meta = |nat_w, nat_h| ImageMeta::Raster { nat_w, nat_h, density: 1.0 };
+        let old = picture(8, 4, 10, 100);
+        let again = |new: Arc<RenderImage>, nat: ImageMeta, sizes| {
+            let new = (ImageContent::Raster(new, None), nat, MAX_GPU_TEXTURE_DIM);
+            let read = reread(Some(old.as_ref()), meta(8, 4), new, sizes, &renderer)?;
+            Some(read.bitmaps.into_iter().map(|(size, _)| size).collect::<Vec<_>>())
+        };
+        assert_eq!(again(picture(8, 4, 10, 100), meta(8, 4), vec![(3, 2)]), None);
+        assert_eq!(again(picture(8, 4, 20, 100), meta(8, 4), vec![(3, 2)]), Some(vec![(3, 2)]));
+        assert_eq!(again(picture(8, 4, 10, 200), meta(8, 4), vec![]), Some(vec![]));
+        // Of another size: a bitmap to show until the right one is drawn.
+        assert_eq!(again(picture(40, 40, 10, 100), meta(40, 40), vec![]), Some(vec![(8, 8)]));
+        assert_eq!(again(picture(6, 6, 10, 100), meta(6, 6), vec![]), Some(vec![]));
     }
 
     #[test]
