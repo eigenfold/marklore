@@ -5,6 +5,7 @@ use std::{fs, io::Write, path::Path};
 use serde_json::{Value, json};
 
 use crate::{
+    anchors::locate_anchor,
     edits::{self, Edit, EditError, Reason},
     library::{Access, Content},
     store::{Result, Store, now, persist, string},
@@ -29,7 +30,8 @@ pub fn propose_edit(
     }
     let found = Access::load(store)?.locate(note, true)?;
     let content = Content::read(&found.file)?;
-    edits::locate(&content.text, edits)?;
+    let changes = edits::locate(&content.text, edits)?;
+    let mut touched = vec![Vec::new(); edits.len()];
     if !marks.is_empty() {
         let here = store.marks_of(&found.file)?;
         let stray: Vec<_> = marks
@@ -56,6 +58,20 @@ pub fn propose_edit(
             )
             .into());
         }
+        for mark in here["marks"].as_array().into_iter().flatten() {
+            if !marks.contains(&string(&mark["id"])) {
+                continue;
+            }
+            let [quote, prefix, suffix] = ["quote", "prefix", "suffix"].map(|key| string(&mark[key]));
+            let Some(span) = locate_anchor(&content.text, quote, prefix, suffix) else {
+                continue;
+            };
+            for change in &changes {
+                if span.start < change.range.end && change.range.start < span.end {
+                    touched[change.edit].push(mark["id"].clone());
+                }
+            }
+        }
     }
     let mut p = json!({"kind": "edit", "client": author.client, "session": author.session});
     if let Some(run) = run {
@@ -69,6 +85,9 @@ pub fn propose_edit(
             }
         }
         p["marks"] = json!(unique);
+        // For each edit the marks whose passage it changes, while both can be
+        // found in the same text: a review with mixed results needs it.
+        p["touched"] = json!(touched);
     }
     p["summary"] = json!(summary.trim());
     p["note"] = json!(found.name);
@@ -180,6 +199,47 @@ mod tests {
             fs::read_to_string(file)?,
             PLAN.replace("the draft", "the first draft")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_marks_an_accepted_change_answers_go_after_mixed_results() -> Result<()> {
+        let (_dir, store, file) = fixture()?;
+        let marks = ["draft", "day", "title", "both"];
+        store.change_marks(&file, |here| {
+            for (id, quote) in marks.into_iter().zip(["the draft", "on Friday", "# Plan", "draft.\n\nSend it on"]) {
+                here.push(json!({"id": id, "quote": quote, "text": format!("About {id}")}));
+            }
+            Ok(())
+        })?;
+        let edits = [
+            Edit { old_text: "Write the draft.".into(), new_text: "Write the first draft.".into() },
+            Edit { old_text: "on Friday".into(), new_text: "on Thursday".into() },
+        ];
+        let suggest = |marks: &[&str]| propose_edit(&store, author(), "Notes/Plan.md", "Two changes", &edits, marks, None);
+        let first = suggest(&marks)?;
+        let id = string(&first["id"]);
+        assert_eq!(store.marks_of(&file)?["marks"][3]["proposal"], first["id"]);
+        decide(&store, id, Decision::One(1, Verdict::Reject), Feedback::default(), None)?;
+        decide(&store, id, Decision::One(0, Verdict::Accept), Feedback::default(), None)?;
+        assert_eq!(
+            store.marks_of(&file)?["marks"],
+            json!([
+                {"id": "day", "quote": "on Friday", "text": "About day"},
+                {"id": "title", "quote": "# Plan", "text": "About title"},
+                {"id": "both", "quote": "draft.\n\nSend it on", "text": "About both"},
+            ])
+        );
+        fs::write(&file, PLAN)?;
+        let second = suggest(&marks[1..])?;
+        decide(
+            &store,
+            string(&second["id"]),
+            Decision::Finished(&[Verdict::Accept, Verdict::Accept]),
+            Feedback::default(),
+            None,
+        )?;
+        assert_eq!(store.marks_of(&file)?["marks"], json!([]));
         Ok(())
     }
 
@@ -675,9 +735,36 @@ pub fn decide(
     }
     if p["status"] == "accepted" && p["marks"].as_array().is_some_and(|marks| !marks.is_empty()) {
         let _ = store.change_marks(Path::new(string(&p["file"])), |marks| {
-            marks.retain(|m| m["proposal"] != id);
+            marks.retain_mut(|m| {
+                if m["proposal"] != id {
+                    return true;
+                }
+                if answered(&p, &m["id"]) {
+                    return false;
+                }
+                if let Some(m) = m.as_object_mut() {
+                    m.remove("proposal");
+                }
+                true
+            });
             Ok(())
         });
     }
     Ok(p)
+}
+
+/// Whether an accepted proposal has done what a mark asks for. Once a change
+/// was refused, that holds only for a mark all of whose changes were accepted.
+fn answered(p: &Value, mark: &Value) -> bool {
+    let results = p["results"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if results.iter().all(|r| r == "accepted") {
+        return true;
+    }
+    let touched = p["touched"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut changes = touched
+        .iter()
+        .zip(results)
+        .filter(|(marks, _)| marks.as_array().is_some_and(|marks| marks.contains(mark)))
+        .peekable();
+    changes.peek().is_some() && changes.all(|(_, result)| result == "accepted")
 }
