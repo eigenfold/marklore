@@ -95,6 +95,11 @@ gpui-fast crates goes with them.
   registers prepared `.ttf` fonts from disk via `CreateFontFileReference` and
   clears `font_to_font_id` + `text_formats` on registration so reading/UI fonts
   are memory-mapped lazily instead of held in DirectWrite private memory.
+- `src/direct_write.rs` `get_font_names_from_collection`, `all_font_names`
+  (marklore): the list of families has each family's English name beside the one
+  in the system's language. Upstream lists only the latter, so on a Chinese
+  Windows `Microsoft YaHei` was "微软雅黑" alone and a font looked up by its
+  English name counted as not installed.
 - `src/direct_write.rs`, `src/window.rs`, `src/graphics.rs` (marklore,
   `test-support` only): exposes DirectWrite `mem_stats()` and forwards window
   `gpu_mem_stats()` / `present_to_image()`.
