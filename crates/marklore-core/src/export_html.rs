@@ -957,7 +957,7 @@ pub(super) fn render_html_block(
     if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
         && let Some(cols) = crate::columns::parse(trimmed)
     {
-        return render_columns(&cols, false, ctx);
+        return render_columns(&cols, ctx);
     }
 
     let ref_defs = std::sync::Arc::clone(&ctx.footnotes.ref_defs);
@@ -1724,7 +1724,7 @@ pub(super) fn try_reparsed_quote(
         .any(|(ev, r)| matches!(ev, Event::Start(Tag::HtmlBlock)) && buf.markdown_labels.contains(&r.start));
     let prep = super::prepare_export_source(&inner);
     let _cjk_guard = super::CjkMapGuard(super::EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone())));
-    let inner_events = super::parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker);
+    let inner_events = super::part_events(&prep, &ctx.footnotes);
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &inner_events);
     let (prev_qdepth, prev_rdepth) = (ctx.footnotes.quote_depth, ctx.footnotes.quote_reparse_depth);
     ctx.footnotes.quote_depth = prev_qdepth.saturating_add(layers);
@@ -3462,6 +3462,48 @@ mod tests {
         assert_eq!(html.matches("<div class=\"columns\">").count(), 2, "{html}");
         assert!(html.contains(&format!("Deep{}", number(1))), "{html}");
         assert!(html.contains("<p>outside "), "{html}");
+    }
+
+    #[test]
+    fn footnotes_of_the_note_reach_reparsed_quotes_columns_and_inline_footnotes() {
+        let number = |n: usize| format!("<sup class=\"footnote-ref\"><a href=\"#fn{n}\" id=\"fnref{n}\">[{n}]</a></sup>");
+        let note = |n: usize, body: &str| {
+            format!("<li id=\"fn{n}\" class=\"footnote-item\"><p>{body} <a href=\"#fnref{n}\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n")
+        };
+        let columns = "<div class=\"columns\">\n<div class=\"column\">\n";
+        let ends = "</div>\n</div>\n";
+        let (first, second) = (number(1), number(2));
+        let outside = note(1, "outside");
+        for (md, body, notes) in [
+            (
+                "> Hello <span\n> title=\"a\">world</span>[^1]\n".to_string(),
+                format!("<blockquote>\n<p>Hello <span title=\"a\">world</span>{first}</p>\n</blockquote>\n"),
+                outside.clone(),
+            ),
+            (
+                format!("{columns}\nText[^1]\n\n{ends}"),
+                format!("{columns}<p>Text{first}</p>\n{ends}"),
+                outside,
+            ),
+            (
+                format!("{columns}\nText[^2]\n\n[^2]: inside[^1]\n\n{ends}"),
+                format!("{columns}<p>Text{first}</p>\n{ends}"),
+                note(1, &format!("inside{second}")) + &note(2, "outside"),
+            ),
+            (
+                "Text^[see [^1] there]\n".to_string(),
+                format!("<p>Text{first}</p>\n"),
+                note(1, &format!("see {second} there")) + &note(2, "outside"),
+            ),
+        ] {
+            assert_eq!(
+                article_of(&format!("{md}\n[^1]: outside\n")),
+                format!(
+                    "<article>{body}<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n{notes}</ol>\n</section>\n"
+                ),
+                "{md}",
+            );
+        }
     }
 
     #[test]

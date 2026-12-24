@@ -699,8 +699,6 @@ pub(crate) struct FootnoteState {
     quote_reparse_depth: usize,
     /// The labels the note itself defines, known before the definitions are collected.
     note_labels: HashSet<String>,
-    /// Inside a column of a list, or one nested in it (see `list_column_events`).
-    in_list_column: bool,
 }
 
 impl FootnoteState {
@@ -1250,9 +1248,7 @@ fn trim_line_breaks_end(src: &str, from: usize, mut to: usize) -> usize {
     to
 }
 
-fn render_columns(
-    cols: &[crate::columns::Column], in_list: bool, ctx: &mut ExportContext<'_>,
-) -> Result<String, ExportError> {
+fn render_columns(cols: &[crate::columns::Column], ctx: &mut ExportContext<'_>) -> Result<String, ExportError> {
     let mut out = String::from("<div class=\"columns\">\n");
     for col in cols {
         if let Some(w) = col.width {
@@ -1265,10 +1261,7 @@ fn render_columns(
             ctx.footnotes.quote_depth = 0;
         }
         ctx.footnotes.column_depth += 1;
-        let prev_list = ctx.footnotes.in_list_column;
-        ctx.footnotes.in_list_column |= in_list;
-        let body = render_nested_markdown(&col.body, ctx.footnotes.in_list_column, ctx);
-        ctx.footnotes.in_list_column = prev_list;
+        let body = render_nested_markdown(&col.body, ctx);
         ctx.footnotes.column_depth -= 1;
         ctx.footnotes.quote_depth = prev_quote;
         out.push_str(&body?);
@@ -1378,8 +1371,7 @@ fn try_columns_block(
     ) else {
         return Ok(None);
     };
-    let in_list = buf.columns.list_columns.contains_key(&events[i].1.start);
-    Ok(Some((render_columns(&cols, in_list, ctx)?, next_i)))
+    Ok(Some((render_columns(&cols, ctx)?, next_i)))
 }
 
 /// The source offsets of the HTML blocks that open a fold whose summary the
@@ -1445,17 +1437,11 @@ fn collect_footnote_defs(
                         columns,
                     )
                 {
-                    let prev_list = ctx.footnotes.in_list_column;
-                    ctx.footnotes.in_list_column |= columns.list_columns.contains_key(&events[i].1.start);
                     for col in cols {
                         let cprep = prepare_export_source(&col.body);
                         let prev = EXPORT_CJK_MAP.with(|c| c.replace(cprep.cjk_map.clone()));
                         let _g = CjkMapGuard(prev);
-                        let cevents: Vec<(Event<'_>, std::ops::Range<usize>)> = if ctx.footnotes.in_list_column {
-                            list_column_events(&cprep, &ctx.footnotes)
-                        } else {
-                            Parser::new_ext(&cprep.parse_src, read_options()).into_offset_iter().collect()
-                        };
+                        let cevents = part_events(&cprep, &ctx.footnotes);
                         let ccolumns = ColumnEvents::new(&cprep.parse_src, &cprep.orig_src, &cevents);
                         ctx.footnotes.column_depth += 1;
                         let clabels = if cevents.iter().any(|(e, _)| matches!(e, Event::Start(Tag::FootnoteDefinition(_)))) {
@@ -1466,7 +1452,6 @@ fn collect_footnote_defs(
                         collect_footnote_defs(&cprep, &cevents, &ccolumns, &clabels, ctx);
                         ctx.footnotes.column_depth -= 1;
                     }
-                    ctx.footnotes.in_list_column = prev_list;
                     i = next_i;
                 } else {
                     i += 1;
@@ -1565,13 +1550,14 @@ fn render_inline_markdown(
     Ok(rendered.strip_prefix("x ").unwrap_or(&rendered).to_string())
 }
 
-// A column in a list is parsed on its own, and pulldown reads `[^x]` as a
-// reference only when its input defines `x`. So each label of the note that
-// the column uses but does not define gets a stand-in definition before the
-// column's text (where no open fence or HTML block of the text can swallow
-// it); the events before the text are left out, and the note's definitions
-// keep the bodies, numbers and back links.
-fn list_column_events<'a>(
+// A part of the note (a column, a quote without its markers, an inline
+// footnote) is parsed on its own, and pulldown reads `[^x]` as a reference
+// only when its input defines `x`. So each label of the note that the part
+// uses but does not define gets a stand-in definition before the part's text
+// (where no open fence or HTML block of the text can swallow it); the events
+// before the text are left out, and the note's definitions keep the bodies,
+// numbers and back links.
+fn part_events<'a>(
     prep: &'a PreparedExport,
     footnotes: &FootnoteState,
 ) -> Vec<(Event<'a>, std::ops::Range<usize>)> {
@@ -1606,20 +1592,14 @@ fn list_column_events<'a>(
         .collect()
 }
 
-fn render_nested_markdown(
-    src: &str, list_column: bool, ctx: &mut ExportContext<'_>,
-) -> Result<String, ExportError> {
+fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<String, ExportError> {
     if src.trim().is_empty() {
         return Ok(String::new());
     }
     let prep = prepare_export_source(src);
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
-    let events = if list_column && !ctx.footnotes.defs.is_empty() && prep.parse_src.contains("[^") {
-        list_column_events(&prep, &ctx.footnotes)
-    } else {
-        parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker)
-    };
+    let events = part_events(&prep, &ctx.footnotes);
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &events);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
     let buf = ParseBuf {
@@ -2556,7 +2536,7 @@ fn render_inlines_with(
                         let raw_body = unmask(&buf.orig_src[r_start + 2..tok.end - 1], marker);
                         let n = ctx.footnotes.alloc_inline();
                         ctx.footnotes.inline_depth += 1;
-                        let body_html = render_nested_markdown(&raw_body, false, ctx);
+                        let body_html = render_nested_markdown(&raw_body, ctx);
                         ctx.footnotes.inline_depth -= 1;
                         ctx.footnotes.entries[n - 1].body_html = Some(body_html?);
                         let fn_id = ctx.prefix_id(&format!("fn{n}"));
