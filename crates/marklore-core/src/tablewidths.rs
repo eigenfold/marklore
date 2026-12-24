@@ -112,7 +112,8 @@ pub fn width_choices(minimum: &[f64], natural: &[f64], native: &[f64], available
 
 /// The lines one cell wraps onto beyond its own (`cost`) at each of `widths`
 /// (ascending). A wider cell never takes more lines, so widths between two
-/// that cost the same are not laid out.
+/// that cost the same are not laid out. Not for a cell with lines of different
+/// heights, whose cost can go up with its width.
 pub fn costs_by_width(widths: &[f64], mut cost: impl FnMut(f64) -> u32) -> Vec<u32> {
     let mut costs = vec![0; widths.len()];
     let Some(last) = widths.len().checked_sub(1) else { return costs };

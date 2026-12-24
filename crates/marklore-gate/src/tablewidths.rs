@@ -126,6 +126,15 @@ fn measure(
     }
 }
 
+/// The lines a cell has before any wrapping.
+fn own_lines(content: &Content) -> usize {
+    1 + match content {
+        Content::Empty => 0,
+        Content::Runs(text, _) => text.matches('\n').count(),
+        Content::Rich(flat) => flat.objects().filter(|(_, a)| matches!(a, Inline::HardBreak)).count(),
+    }
+}
+
 /// The height of a cell's text laid out `width` wide.
 fn height(content: &Content, style: &TextStyle, width: f32, formulas: &Formulas, window: &mut Window) -> f32 {
     let line = f32::from(style.size) * style.line_height;
@@ -297,15 +306,22 @@ pub(crate) fn columns(
         let mut list: Vec<WidthOption> = choices[c].iter().map(|&width| WidthOption { width, cost: 0 }).collect();
         for &r in &samples[c] {
             // Laying a cell out is what costs here (key caps, formulas).
+            let unwrapped = |w: f64| w as f32 - pads(r, c) > measures[r][c].natural + 1.0;
+            if choices[c].iter().all(|&w| unwrapped(w)) {
+                continue;
+            }
             let base = height(&contents[r][c], style_of(r), 0.0, formulas, window);
-            let costs = costs_by_width(&choices[c], |w| {
-                let width = w as f32 - pads(r, c);
-                if width > measures[r][c].natural + 1.0 {
+            let tall = base > own_lines(&contents[r][c]) as f32 * line(r) + 1.0;
+            let cost = |w: f64| {
+                if unwrapped(w) {
                     return 0;
                 }
-                let h = height(&contents[r][c], style_of(r), width, formulas, window);
+                let h = height(&contents[r][c], style_of(r), w as f32 - pads(r, c), formulas, window);
                 ((h - base) / line(r)).round().max(0.0) as u32
-            });
+            };
+            // Two tall formulas can share a line in a narrow cell and stand on
+            // one each in a wider one: such a cell can grow with its width.
+            let costs: Vec<u32> = if tall { choices[c].iter().copied().map(cost).collect() } else { costs_by_width(&choices[c], cost) };
             for (option, cost) in list.iter_mut().zip(costs) {
                 option.cost += cost;
             }
