@@ -24,7 +24,7 @@ use marklore_core::refdefs::RefDefs;
 use marklore_core::{Block, Inline, Marks, RawKind};
 
 use crate::find::{HitSpan, current_match_bg, match_bg};
-use crate::formula::formula_element;
+use crate::formula::display_formula;
 use crate::images::ImageContext;
 use crate::textblock::{BlockLayout, Formulas, TextStyle, formula, layout_with_footnotes_at};
 
@@ -2082,13 +2082,12 @@ pub(super) fn render_inner_block(
             inline_element(content, &style.heading(*level), formulas, seg_hits, seg_marks, Some((path, fn_occ)), img)
         }
         Block::MathDisplay { tex } => match formula(formulas, tex, true) {
-            Some(f) => div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .py(px(f32::from(style.size) * 0.125))
-                .child(formula_element(f, f32::from(style.size), true, style.color, style.cjk.clone()))
-                .into_any_element(),
+            Some(f) => {
+                // One raw block can hold several formulas under one path.
+                display_formula(f, style, max_width, format!("raw-math:{path:?}:{slot}:{tex}"))
+                    .py(px(f32::from(style.size) * 0.125))
+                    .into_any_element()
+            }
             None => crate::formula::render_math_error_block(tex, style),
         },
         Block::List {

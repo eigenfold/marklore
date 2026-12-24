@@ -15,7 +15,7 @@ use gpui::{
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
-use crate::formula::formula_element;
+use crate::formula::display_formula;
 use crate::textblock::{TextBlock, formula};
 
 #[derive(Default)]
@@ -82,7 +82,7 @@ impl Editor {
         this: &Entity<Editor>,
         path: &TextPath,
         tex: &str,
-        _window: &Window,
+        max_width: Pixels,
     ) -> AnyElement {
         let s = &self.style;
         let pal = math_editor_palette_for(crate::theme::current());
@@ -192,13 +192,8 @@ impl Editor {
                 .min_h(px(f32::from(s.size) * s.line_height))
                 .into_any_element()
         } else if let Some(f) = formula(&self.formulas, shown_tex, true) {
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .items_center()
-                .child(formula_element(f, f32::from(s.size), true, s.color, s.cjk.clone()))
-                .into_any_element()
+            let id = format!("math:{}:{path:?}", self.table_hits.scope_id());
+            display_formula(f, s, max_width, id).into_any_element()
         } else {
             crate::formula::render_math_error_block(shown_tex, &s)
         };
@@ -692,4 +687,74 @@ mod tests {
         crate::settings::set(settings);
     }
 
+    /// In the note, in Read mode and in a footnote: a long formula scrolls to
+    /// its end by its bar, which a press on does not open it; a formula that
+    /// fits has no bar.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_formula_wider_than_the_column_scrolls_sideways_everywhere() {
+        use crate::modes::Mode;
+        use crate::rawdraw::hscroll::{snapshot, snapshot_with_prefix};
+        use gpui::Modifiers;
+
+        let long = vec!["a"; 120].join("+");
+        let text = format!(
+            "Words[^n].\n\n$$\n{long}\n$$\n\nMore.\n\n$$\nx=1\n$$\n\n[^n]: Note.\n\n    $$\n    {long}\n    $$\n"
+        );
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("wide-formula.md".into(), text, None, style, "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(900.0)));
+        let (wide, fits) = (TextPath::top(1), TextPath::top(3));
+        let key = |vcx: &mut gpui::VisualTestContext, path: &TextPath| {
+            vcx.update(|_, cx| format!("math:{}:{path:?}", ed.read(cx).table_hits.scope_id()))
+        };
+        let (wide_key, fits_key) = (key(&mut *vcx, &wide), key(&mut *vcx, &fits));
+
+        for mode in [Mode::Read, Mode::Edit] {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            let bar = snapshot(&wide_key).expect("the bar is painted");
+            assert!(bar.shown && bar.max_x > 100.0, "{mode:?}: {bar:?}");
+            assert!(snapshot(&fits_key).is_none(), "{mode:?}");
+            if mode == Mode::Read {
+                let note = snapshot_with_prefix("preview-math:wide-formula.md:").expect("the footnote's bar is painted");
+                assert!(note.shown && note.max_x > 100.0, "{note:?}");
+            }
+        }
+
+        let thumb = snapshot(&wide_key).and_then(|s| s.thumb).expect("a thumb").center();
+        let m = Modifiers::default();
+        vcx.simulate_mouse_move(thumb, None, m);
+        vcx.simulate_mouse_down(thumb, MouseButton::Left, m);
+        vcx.run_until_parked();
+        vcx.simulate_mouse_move(point(thumb.x + px(3000.0), thumb.y), MouseButton::Left, m);
+        vcx.simulate_mouse_up(point(thumb.x + px(3000.0), thumb.y), MouseButton::Left, m);
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let bar = snapshot(&wide_key).unwrap();
+        assert!((bar.offset_x - bar.max_x).abs() < 1.0, "scrolled to the end: {bar:?}");
+        let opened = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                e.on_math_pop_display(&wide) || e.is_math_open(&wide)
+            })
+        };
+        assert!(!opened(&mut *vcx));
+
+        let at = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let hits = e.math_edit.hits.borrow();
+            let b = hits.iter().rev().find(|(p, _)| *p == wide).expect("the formula is painted").1;
+            point(b.center().x, b.top() + px(8.0))
+        });
+        vcx.simulate_mouse_move(at, None, m);
+        vcx.simulate_click(at, m);
+        vcx.run_until_parked();
+        assert!(opened(&mut *vcx));
+    }
 }
