@@ -544,6 +544,7 @@ impl Editor {
         if let Some(t) = self
             .pending_prop_note_text()
             .or_else(|| self.pending_math_note_text())
+            .or_else(|| self.pending_footnote_note_text())
             .or_else(|| self.pending_index_title_note_text())
         {
             return t;

@@ -927,6 +927,25 @@ impl Document {
         Some((p.block, p.block + 1, delta))
     }
 
+    /// The source of the footnote definition at `p` closes: what was typed
+    /// below its first paragraph becomes part of it (see
+    /// `footnotes::indented_def`). A definition that is as the file holds it
+    /// keeps its bytes. `true` if it changed.
+    pub fn close_footnote_def(&mut self, p: &TextPath) -> bool {
+        if !self.is_footnote_def(p) || self.matching_slot(p.block).is_some() {
+            return false;
+        }
+        let Some(Block::Raw { source, .. }) = self.node_mut(p) else {
+            return false;
+        };
+        let Some(closed) = crate::footnotes::indented_def(source) else {
+            return false;
+        };
+        *source = closed;
+        self.refresh_ref_defs();
+        true
+    }
+
     fn raw_block_flat(&self, p: &TextPath) -> Option<Flat> {
         if !self.is_open_raw_block(p) {
             return None;

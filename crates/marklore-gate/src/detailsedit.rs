@@ -699,6 +699,39 @@ impl Editor {
         cx.notify();
     }
 
+    /// The source of the footnote at `path` closes: what was typed below its
+    /// first paragraph is indented, outside history as the redrawing of an
+    /// inline formula, so that it reads back as part of the footnote.
+    fn close_footnote_source(&mut self, path: &TextPath) {
+        if !self.doc.close_footnote_def(path) {
+            return;
+        }
+        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
+        self.anchor = self.anchor.take().map(|a| crate::editor::sanitize_caret(&self.doc, a));
+        self.active = None;
+        self.bump_rev_keep_redo();
+        self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+    }
+
+    /// Closes the open source of a raw block that stays the block it is.
+    pub(crate) fn leave_raw_block(&mut self) {
+        if let Some(open) = self.raw_block_open.clone() {
+            self.clear_raw_block_open();
+            self.close_footnote_source(&open);
+        }
+    }
+
+    /// The note's text as it is once the footnote whose source is open has
+    /// closed; `None` when that changes nothing.
+    pub(crate) fn pending_footnote_note_text(&self) -> Option<String> {
+        let open = self.raw_block_open.as_ref()?;
+        if !self.doc.is_footnote_def(open) {
+            return None;
+        }
+        let mut closed = self.doc.clone();
+        closed.close_footnote_def(open).then(|| closed.save())
+    }
+
     /// Closes any open raw-block buffer and reclassifies it if syntax edits
     /// changed its kind (e.g. a broken footnote definition becomes a paragraph).
     pub(crate) fn close_raw_block_quiet(&mut self) -> bool {
@@ -710,6 +743,7 @@ impl Editor {
             self.list.remeasure_items(old.block..old.block + 1);
         }
         let Some((lo, old_hi, delta)) = self.doc.reclassify_raw_block(&old) else {
+            self.close_footnote_source(&old);
             return false;
         };
         let adjust = |c: &mut Caret| {
@@ -1141,5 +1175,37 @@ mod tests {
         assert!(doc.set_folded(&TextPath::top(1), true));
         assert!(fold_hides_focus(&doc, [Some(&outside), Some(&hidden)]));
         assert!(!fold_hides_focus(&doc, [Some(&outside), None]));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_second_paragraph_typed_in_a_footnote_stays_in_it() {
+        let source = "Text[^n].\n\n[^n]: one\n";
+        let closed = "Text[^n].\n\n[^n]: one\n\n    two\n";
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("footnote.md".into(), source.to_string(), None, style, "test", 100, Default::default(), cx)
+        });
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let note = TextPath::top(1);
+            e.set_mode(crate::modes::Mode::Edit, w, cx);
+            e.open_raw_block(note.clone(), w, cx);
+            e.paste_text("\n\ntwo", cx);
+            assert_eq!(e.doc.save(), "Text[^n].\n\n[^n]: one\n\ntwo\n", "as typed while it is open");
+            assert_eq!(e.note_text(), closed, "saved while it is open");
+            e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+            assert_eq!(e.doc.save(), closed);
+            e.undo(&crate::editor::Undo, w, cx);
+            assert_eq!(e.doc.save(), source);
+            e.redo(&crate::editor::Redo, w, cx);
+            assert_eq!(e.doc.save(), closed);
+
+            // Leaving the tab closes it as well.
+            e.open_raw_block(note, w, cx);
+            e.paste_text("\n\nthree", cx);
+            e.leave_tab(w, cx);
+            assert_eq!(e.doc.save(), "Text[^n].\n\n[^n]: one\n\n    two\n\n    three\n");
+        }));
     }
 }

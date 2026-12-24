@@ -126,7 +126,7 @@ fn has_tex_command(s: &str) -> bool {
         .any(|w| w[0] == b'\\' && w[1].is_ascii_alphabetic())
 }
 
-fn strip_list_marker_prefix(trimmed: &str) -> Option<usize> {
+pub(crate) fn strip_list_marker_prefix(trimmed: &str) -> Option<usize> {
     let bytes = trimmed.as_bytes();
     let mut pos = if matches!(bytes.first(), Some(b'-' | b'*' | b'+'))
         && bytes.get(1).is_some_and(|b| b.is_ascii_whitespace())

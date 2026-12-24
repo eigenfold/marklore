@@ -84,6 +84,91 @@ fn strip_def_continuation(line: &str) -> &str {
     &line[i..]
 }
 
+/// The columns of blank `line` begins with; a tab ends at the next fourth.
+fn blank_columns(line: &str) -> usize {
+    let mut col = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => col += 1,
+            b'\t' => col = (col / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    col
+}
+
+/// `source` with the lines after its first blank line (from its second line
+/// on with `whole`) inside the definition: one that is not gets four spaces,
+/// and with it the deeper lines of the code or list it begins. Another
+/// definition in the same source starts over.
+fn indent_def_lines(source: &str, whole: bool) -> String {
+    let mut inside = whole;
+    let mut after_blank = false;
+    let mut list = false;
+    // Its character, length and column, and whether its lines are moved.
+    let mut fence: Option<(u8, usize, usize, bool)> = None;
+    let mut out = String::with_capacity(source.len() + 32);
+    for (i, line) in source.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if line.trim().is_empty() {
+            inside = true;
+            after_blank = true;
+            out.push_str(line);
+            continue;
+        }
+        let was_blank = std::mem::take(&mut after_blank);
+        let col = blank_columns(line);
+        let outside = col < 4;
+        let text = line.trim_start();
+        let moved = if let Some((ch, len, at, moved)) = fence {
+            if col < at + 4 && crate::preview_scan::is_closing_fence(text, ch, len) {
+                fence = None;
+            }
+            moved || (inside && outside)
+        } else if let Some((_, rest)) = split_def_header(line) {
+            inside = whole;
+            list = false;
+            fence = crate::preview_scan::fence_marker(rest.trim_start()).map(|(ch, len)| (ch, len, 4, whole));
+            false
+        } else {
+            let marker = crate::mathdelim::strip_list_marker_prefix(text);
+            if outside && marker.is_some() {
+                list = true;
+            } else if was_blank && (col == 0 || !outside) {
+                list = false;
+            }
+            let moved = inside && (outside || list);
+            if list || col < 8 {
+                fence = crate::preview_scan::fence_marker(&text[marker.unwrap_or(0)..]).map(|(ch, len)| (ch, len, col, moved));
+            }
+            moved
+        };
+        if moved {
+            out.push_str("    ");
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// The definition `source` with the lines typed at the margin indented, so
+/// that the file reads all of it back as the definition; `None` when it does
+/// as it is. Only when a line right below the text would end it (a list, a
+/// code fence) are the lines before the first blank one indented as well.
+pub(crate) fn indented_def(source: &str) -> Option<String> {
+    split_def_header(source)?;
+    let mut out = indent_def_lines(source, false);
+    let ends_early = crate::read::parse_blocks(&out).iter().any(|b| {
+        !matches!(b, Block::Raw { kind: RawKind::Other, source } if split_def_header(source).is_some())
+    });
+    if ends_early {
+        out = indent_def_lines(source, true);
+    }
+    (out != source).then_some(out)
+}
+
 /// Parses a footnote definition block `[^label]: ...` into `(label, body_blocks)`.
 pub fn parse_footnote_def(source: &str) -> Option<(String, Vec<Block>)> {
     let (label, rest) = split_def_header(source)?;
@@ -745,6 +830,56 @@ pub fn insert_footnote(doc: &mut Document, caret: &crate::edit::Caret) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_typed_below_a_footnotes_first_paragraph_is_read_back_as_its_text() {
+        for (typed, closed) in [
+            ("[^n]: one\n\ntwo\nthree\n\nfour", "[^n]: one\n\n    two\n    three\n\n    four"),
+            (
+                "[^n]: one\n\n```py\ndef f():\n    a\n\n    b\n```\n\nend",
+                "[^n]: one\n\n    ```py\n    def f():\n        a\n\n        b\n    ```\n\n    end",
+            ),
+            ("[^n]: one\n```\nx\n\ny\n```", "[^n]: one\n    ```\n    x\n\n    y\n    ```"),
+            ("[^n]: one\n\n- a\n  - b\n    - c\n- d", "[^n]: one\n\n    - a\n      - b\n        - c\n    - d"),
+            ("[^n]: one\n- a\n- b", "[^n]: one\n    - a\n    - b"),
+            // Beside a paragraph indented already, which stays where it is.
+            ("[^n]: one\n\nnew\n\n    old", "[^n]: one\n\n    new\n\n    old"),
+            ("[^n]: one\n\n- new\n\n    old", "[^n]: one\n\n    - new\n\n    old"),
+            ("[^n]: one\n\n    ```\n    x\n\ny\n    ```", "[^n]: one\n\n    ```\n    x\n\n    y\n    ```"),
+        ] {
+            assert_eq!(indented_def(typed).as_deref(), Some(closed), "for {typed:?}");
+            assert_eq!(indented_def(closed), None, "for {closed:?}");
+            let doc = Document::open(&format!("Text[^n].\n\n{closed}\n"));
+            assert_eq!(doc.blocks.len(), 2, "for {closed:?}");
+            assert!(
+                matches!(&doc.blocks[1].block, Block::Raw { source, .. } if source == closed),
+                "for {closed:?}: {:?}",
+                doc.blocks[1].block
+            );
+        }
+        assert_eq!(indented_def("[^n]: one\r\n\r\ntwo").as_deref(), Some("[^n]: one\r\n\r\n    two"));
+        for kept in ["[^n]: one\ntwo", "[^n]: one\n\n\ttwo", "[^a]: one\n\n[^b]: two", "[a]: one.md", "text\n\nmore"] {
+            assert_eq!(indented_def(kept), None, "for {kept:?}");
+        }
+    }
+
+    #[test]
+    fn a_footnote_closed_unchanged_keeps_its_bytes() {
+        let source = "Text[^n].\n\n[^n]: one\n\n    two\nlazy\n";
+        let mut doc = Document::open(source);
+        let p = TextPath::top(1);
+        assert!(!doc.close_footnote_def(&p));
+        assert_eq!(doc.save(), source);
+
+        let at = doc.flat(&p).unwrap().text.len();
+        doc.paste(&crate::edit::Caret { path: p.clone(), at }, "\n\nthree");
+        assert!(doc.close_footnote_def(&p));
+        let closed = "Text[^n].\n\n[^n]: one\n\n    two\n    lazy\n\n    three\n";
+        assert_eq!(doc.save(), closed);
+        assert_eq!(Document::open(closed).blocks.len(), 2);
+        assert!(!doc.close_footnote_def(&p));
+        assert!(!doc.close_footnote_def(&TextPath::top(0)));
+    }
 
     #[test]
     fn roundtrip_and_indexing_match_markdown_it_footnote() {
