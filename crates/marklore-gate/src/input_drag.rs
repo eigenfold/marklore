@@ -2,6 +2,7 @@
 //! outside the hitbox. Only a held pointer with more text to reveal needs frames.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui::{
     Bounds, Context, Entity, Focusable, LineLayout, MouseButton, MouseMoveEvent, MouseUpEvent,
@@ -32,6 +33,39 @@ pub(crate) trait DragInput: Focusable + EntityInputHandler {
     fn drag(&mut self) -> &mut Drag;
     /// Extend to the pointer or the advancing edge. Return whether to keep scrolling.
     fn extend(&mut self, pos: Point<Pixels>, seconds: f32, cx: &mut Context<Self>) -> bool;
+}
+
+/// Runs `leave` once the keys have gone from `field` to another place in this
+/// window. Another window in front leaves the field as it is; it may then lose
+/// the keys only to the click that comes back, which is no blur.
+pub(crate) fn on_leave<V: 'static>(
+    field: &gpui::FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    leave: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> [Subscription; 2] {
+    let (leave, away) = (Rc::new(leave), Rc::new(Cell::new(false)));
+    let blur = cx.on_blur(field, window, {
+        let (field, leave, away) = (field.clone(), leave.clone(), away.clone());
+        move |v, w, cx| {
+            away.set(field.is_focused(w) && !w.is_window_active());
+            if !away.get() {
+                leave(v, w, cx);
+            }
+        }
+    });
+    let field = field.clone();
+    let back = cx.observe_window_activation(window, move |_, w, cx| {
+        if w.is_window_active() && away.get() {
+            let (field, leave, away) = (field.clone(), leave.clone(), away.clone());
+            cx.on_next_frame(w, move |v, w, cx| {
+                if !field.is_focused(w) && away.take() {
+                    leave(v, w, cx);
+                }
+            });
+        }
+    });
+    [blur, back]
 }
 
 impl Drag {

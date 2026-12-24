@@ -1853,7 +1853,7 @@ mod suite {
             assert!(tree.focused_index(None).is_some());
         });
 
-        // Delete `Sub/note_01_moved.md`: focused_index clears to None and next Down restarts at row 0.
+        // Delete `Sub/note_01_moved.md`: the row now at its place is selected and Down goes on from there.
         std::fs::remove_file(&p_moved).unwrap();
         vcx.update(|_, cx| {
             shell.update(cx, |s, cx| s.tree.as_mut().unwrap().refresh_all(&[], cx));
@@ -1863,15 +1863,241 @@ mod suite {
             let fh = {
                 let tree = shell.read(cx).tree.as_ref().unwrap();
                 assert!(!tree.debug_rows().iter().any(|r| r.contains("note_01_moved.md")));
-                assert_eq!(tree.selected_row.as_ref(), Some(&p_moved));
-                assert_eq!(tree.focused_index(None), None);
+                assert_eq!(tree.selected_row.as_ref(), Some(&p_sub_unlisted));
                 tree.focus.clone()
             };
             w.focus(&fh, cx);
         });
         vcx.simulate_keystrokes("down");
         vcx.run_until_parked();
-        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().selected_row.clone()), Some(lib));
+        assert_eq!(
+            vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().selected_row.clone()),
+            Some(lib.join("note_02.md"))
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    struct Library(PathBuf);
+
+    #[cfg(feature = "shot")]
+    impl Library {
+        /// An empty folder for the test `name`, removed when it ends.
+        fn new(name: &str) -> Self {
+            let base = marklore_core::paths::canonical_temp_dir()
+                .join(format!("marklore-tree-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("lib")).unwrap();
+            Self(base)
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("lib")
+        }
+
+        /// The library in the tree of a drawn window, about ten rows high.
+        fn shown<'a>(
+            &self,
+            cx: &'a mut gpui::TestAppContext,
+        ) -> (gpui::Entity<Shell>, &'a mut gpui::VisualTestContext) {
+            cx.update(|cx| {
+                cx.set_reduce_motion(true);
+                crate::editor::bind_keys(cx);
+                crate::find::bind_keys(cx);
+                crate::shell::bind_keys(cx);
+                crate::treedialogs::bind_keys(cx);
+                bind_keys(cx);
+            });
+            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            let (settings_path, lib) = (self.0.join("settings.cfg"), self.path());
+            let (shell, vcx) = cx.add_window_view(move |window, cx| {
+                window.set_scroll_layers(false);
+                let mut s = Shell::new(None, Default::default(), style, "test-tree-rows", 100, settings_path, window, cx);
+                s.sidebar_visible = true;
+                let mut roots = LibraryRoots::default();
+                roots.add(lib);
+                let mut tree = Tree::new(roots, cx);
+                tree.refresh_all(&[], cx);
+                s.tree = Some(tree);
+                s
+            });
+            vcx.simulate_resize(gpui::size(px(1280.0), px(360.0)));
+            vcx.run_until_parked();
+            (shell, vcx)
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    impl Drop for Library {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_row_at_the_place_of_a_selected_one_that_went_away_is_selected() {
+        let base = Library::new("selected-gone");
+        let lib = base.path();
+        let note = |n: usize| lib.join(format!("n{n:02}.md"));
+        for n in 0..30 {
+            std::fs::write(note(n), "text\n").unwrap();
+        }
+        let sub = lib.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.md"), "text\n").unwrap();
+        std::fs::write(sub.join("b.md"), "text\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = base.shown(&mut cx);
+        let select = |vcx: &mut gpui::VisualTestContext, path: PathBuf| {
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| s.tree.as_mut().unwrap().focus_row(path, w, cx));
+                w.draw(cx).clear(cx);
+            });
+            vcx.run_until_parked();
+        };
+        // As after a change made by another program.
+        let relist = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.update(cx, |s, cx| s.tree.as_mut().unwrap().relist(None, cx)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        let selected = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().selected_row.clone())
+        };
+        let scrolled = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().scroll_offset_y())
+        };
+
+        select(vcx, note(20));
+        let before = scrolled(vcx);
+        assert!(before > 0.0);
+        std::fs::remove_file(note(20)).unwrap();
+        relist(vcx);
+        assert_eq!(selected(vcx), Some(note(21)));
+        assert!((scrolled(vcx) - before).abs() < 0.5, "{} from {before}", scrolled(vcx));
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(selected(vcx), Some(note(22)));
+
+        // The last row: the one before it is the last now.
+        select(vcx, note(29));
+        std::fs::remove_file(note(29)).unwrap();
+        relist(vcx);
+        assert_eq!(selected(vcx), Some(note(28)));
+
+        // Its folder read again: no rows for a moment.
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.children.remove(&lib);
+                tree.rebuild();
+                assert_eq!(tree.rows.len(), 1);
+                tree.refresh_all(&[], cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(selected(vcx), Some(note(28)));
+
+        // Gone together with its folder; folders stand before the notes.
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.tree.as_mut().unwrap().toggle_child(sub.clone(), cx)));
+        vcx.run_until_parked();
+        select(vcx, sub.join("a.md"));
+        std::fs::remove_dir_all(&sub).unwrap();
+        relist(vcx);
+        assert_eq!(selected(vcx), Some(note(0)));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_box_for_a_new_name_is_scrolled_into_view() {
+        let base = Library::new("name-in-view");
+        let folder = |n: usize| base.path().join(format!("f{n:02}"));
+        for n in 0..30 {
+            std::fs::create_dir_all(folder(n)).unwrap();
+            std::fs::write(folder(n).join("a.md"), "text\n").unwrap();
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = base.shown(&mut cx);
+        // Scrolled to from above, the folder is the last row in view.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().focus_row(folder(20), w, cx));
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let in_view = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let tree = shell.read(cx).tree.as_ref().unwrap();
+                let ix = tree.rows.iter().position(|r| r.input).expect("a box for the name");
+                let top = ix as f32 * css::ROW - tree.scroll_offset_y();
+                let height = f32::from(tree.scroll.0.borrow().base_handle.bounds().size.height);
+                assert!(top >= -0.5 && top + css::ROW <= height + 0.5, "the box at {top} of {height}");
+            });
+        };
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_name_prompt(crate::treedialogs::NamePromptKind::CreateNote, folder(20), "", w, cx);
+            });
+        });
+        in_view(vcx);
+        // The rows of the folder have arrived.
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().children.contains_key(&folder(20))));
+        in_view(vcx);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_name_typed_in_the_tree_waits_while_another_window_is_used() {
+        let base = Library::new("name-other-window");
+        let lib = base.path();
+        std::fs::write(lib.join("a.md"), "text\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = base.shown(&mut cx);
+        vcx.update(|w, _| w.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            assert!(w.is_window_active());
+            shell.update(cx, |s, cx| {
+                s.stop_disk_watch();
+                s.open_name_prompt(crate::treedialogs::NamePromptKind::CreateNote, lib.clone(), "", w, cx);
+                s.tree_input.clone().update(cx, |f, cx| f.set_text("hello", cx));
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        };
+        let waits = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| {
+                let s = shell.read(cx);
+                assert!(matches!(s.tree_dialog, Some(crate::treedialogs::TreeDialog::NamePrompt { .. })));
+                assert_eq!(s.tree_input.read(cx).text, "hello");
+                assert!(s.tree_input.read(cx).is_focused(w));
+            });
+            assert!(!lib.join("hello.md").exists());
+        };
+
+        vcx.deactivate_window();
+        draw(vcx);
+        waits(vcx);
+        vcx.update(|w, _| w.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+        draw(vcx);
+        waits(vcx);
+
+        // A click elsewhere in the window takes the name.
+        vcx.update(|w, cx| {
+            let tree = shell.read(cx).tree.as_ref().unwrap().focus.clone();
+            w.focus(&tree, cx);
+        });
+        draw(vcx);
+        assert!(vcx.update(|_, cx| shell.read(cx).tree_dialog.is_none()));
+        assert!(lib.join("hello.md").is_file());
     }
 
     #[cfg(feature = "shot")]

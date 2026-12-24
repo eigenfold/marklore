@@ -3924,6 +3924,122 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_name_or_question_closed_leaves_the_keys_where_it_was_opened_from() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-keys-after-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("a.md");
+        std::fs::write(&note, "# A\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.sidebar_visible = true;
+                s.open_paths(vec![note.clone()], w, cx);
+                let in_note = s.editor().unwrap().read(cx).focus.clone();
+                let in_tree = s.tree.as_ref().unwrap().focus.clone();
+                let rename = |s: &mut Shell, w: &mut Window, cx: &mut Context<Shell>| {
+                    let kind = NamePromptKind::Rename { old_name: "a.md".into(), is_dir: false };
+                    s.open_name_prompt(kind, lib.clone(), "a.md", w, cx);
+                    assert!(s.tree_input.read(cx).is_focused(w));
+                };
+                for origin in [&in_tree, &in_note] {
+                    w.focus(origin, cx);
+                    rename(s, w, cx);
+                    s.close_tree_dialog(w, cx);
+                    assert!(s.tree_dialog.is_none() && origin.is_focused(w), "a name given up");
+                    rename(s, w, cx);
+                    s.submit_tree_dialog(w, cx);
+                    assert!(s.tree_dialog.is_none() && origin.is_focused(w), "a name finished");
+                    s.start_trash(&note, "a.md", false, w, cx);
+                    assert!(!origin.is_focused(w));
+                    s.close_tree_dialog(w, cx);
+                    assert!(s.tree_dialog.is_none() && origin.is_focused(w), "a question answered with no");
+                }
+                // Ended by a click in the note: the keys stay there.
+                w.focus(&in_tree, cx);
+                rename(s, w, cx);
+                w.focus(&in_note, cx);
+                s.submit_tree_dialog(w, cx);
+                assert!(s.tree_dialog.is_none() && in_note.is_focused(w));
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_deletion_asked_for_in_the_tree_leaves_the_keys_there() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-keys-after-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let notes = ["a.md", "b.md", "c.md", "d.md"].map(|name| lib.join(name));
+        for note in &notes {
+            std::fs::write(note, "text\n").unwrap();
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.sidebar_visible = true;
+                s.open_paths(notes.to_vec(), w, cx);
+                let in_tree = s.tree.as_ref().unwrap().focus.clone();
+                let shown = |s: &Shell| s.active_path().unwrap().to_path_buf();
+                let open = |s: &Shell| s.tabs.iter().filter(|tab| !tab.is_start()).count();
+
+                // Outside every library nothing is moved: only the question is answered.
+                w.focus(&in_tree, cx);
+                s.start_trash(&dir.join("elsewhere.md"), "elsewhere.md", false, w, cx);
+                s.submit_tree_dialog(w, cx);
+                assert!(s.tree_dialog.is_none() && !s.tree_ops_busy());
+                assert!(in_tree.is_focused(w));
+
+                s.close_trashed_tabs(&shown(s), w, cx);
+                assert_eq!(open(s), 3);
+                assert!(in_tree.is_focused(w));
+
+                // Asked for in the note: the note shown next has them.
+                let in_note = s.editor().unwrap().read(cx).focus.clone();
+                w.focus(&in_note, cx);
+                s.close_trashed_tabs(&shown(s), w, cx);
+                assert_eq!(open(s), 2);
+                assert!(s.editor().unwrap().read(cx).focus.is_focused(w));
+
+                // Gone to another field meanwhile: they stay in it.
+                let field = s.tree_input.read(cx).focus_handle(cx);
+                w.focus(&field, cx);
+                s.close_trashed_tabs(&shown(s), w, cx);
+                assert_eq!(open(s), 1);
+                assert!(field.is_focused(w));
+
+                // The last note.
+                w.focus(&in_tree, cx);
+                s.close_trashed_tabs(&shown(s), w, cx);
+                assert!(s.tabs.is_empty());
+                assert!(in_tree.is_focused(w));
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_tree_menu_entry_that_opens_nothing_gives_the_keys_back() {
         let mut cx = gpui::TestAppContext::single();
         crate::editor::enable_test_clipboard();

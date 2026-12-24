@@ -1234,7 +1234,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     });
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
-    let blur_sub = cx.on_blur(&fh, window, |e, w, cx| {
+    let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, |e, w, cx| {
         actions::commit_index_title_edit(e, false, w, cx);
     });
     if let Some(ix) = &mut this_ed.index_view {
@@ -1247,7 +1247,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
             draft: start_text,
             kind,
             input,
-            _blur_sub: blur_sub,
+            _left_subs: left_subs,
         });
         ix.mark_dirty();
     }

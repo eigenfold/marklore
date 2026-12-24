@@ -664,7 +664,7 @@ pub(super) fn start_index_new_entry(
     actions::size_name_input(&input, kind.row_kind(), render::index_zoom(this_ed), cx);
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
-    let blur_sub = cx.on_blur(&fh, window, |e, w, cx| {
+    let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, |e, w, cx| {
         cancel_index_new_page(e, false, w, cx);
     });
     let (parent_ix_id, parent_entry_index) = match parent {
@@ -679,7 +679,7 @@ pub(super) fn start_index_new_entry(
             parent_entry_index,
             input,
             queued: false,
-            _blur_sub: blur_sub,
+            _left_subs: left_subs,
         });
         ix.mark_dirty();
     }

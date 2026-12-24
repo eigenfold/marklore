@@ -14,7 +14,7 @@ use gpui::Context;
 use marklore_core::backlinks::{is_within, path_key, same_path};
 use marklore_core::library::{self, IndexLink};
 
-use super::{FolderRows, Tree, find_folder_rows_in};
+use super::{FolderRows, Row, Tree, find_folder_rows_in};
 use crate::shell::Shell;
 
 /// When a folder that could not be read is read again.
@@ -525,7 +525,101 @@ impl Rechecks {
     }
 }
 
+/// Where the selected row stood, for when it goes away.
+#[derive(Default)]
+pub(super) struct SelectedPlace {
+    /// The rows when the selected one was last among them.
+    rows: Vec<Row>,
+    /// A selected row that went away, and the row selected instead.
+    replaced: Option<(PathBuf, PathBuf)>,
+}
+
 impl Tree {
+    /// After the rows were built anew from `before`: when the selected one is
+    /// gone from its folder, the row now at its place is selected, the last
+    /// one when it was the last. One that is only hidden, or whose folder is
+    /// being read again, stays selected.
+    pub(super) fn keep_selected_place(&mut self, before: Vec<Row>) {
+        let at = |rows: &[Row], path: &Path| {
+            rows.iter().position(|r| !r.separator && !r.input && r.entry.path == path)
+        };
+        // One that is there again, moved back or restored, takes its selection back.
+        if let Some((gone, instead)) = self.selected_place.replaced.take()
+            && self.selected_row.as_ref() == Some(&instead)
+        {
+            if self.listed(&gone) == Some(true) && self.gone_from_its_folder(&gone).is_none() {
+                self.select_instead(&instead, gone);
+            } else {
+                self.selected_place.replaced = Some((gone, instead));
+            }
+        }
+        let Some(selected) = self.selected_row.clone().filter(|p| at(&self.rows, p).is_none()) else {
+            self.selected_place.rows.clear();
+            return;
+        };
+        if at(&before, &selected).is_some() {
+            self.selected_place.rows = before;
+        }
+        let Some(gone) = self.gone_from_its_folder(&selected) else { return };
+        let old = std::mem::take(&mut self.selected_place.rows);
+        let Some(from) = at(&old, &gone) else { return };
+        let next = old[from + 1..]
+            .iter()
+            .filter(|r| !r.input && !r.entry.path.starts_with(&gone))
+            .find_map(|r| {
+                self.rows.iter().position(|n| n.separator == r.separator && n.entry.path == r.entry.path)
+            })
+            .or_else(|| self.rows.iter().rposition(|r| !r.input));
+        let Some(ix) = next else { return };
+        self.set_focus_index(ix);
+        if let Some(path) = self.selected_row.clone() {
+            self.select_instead(&selected, path.clone());
+            self.selected_place.replaced = Some((selected, path));
+        }
+    }
+
+    fn select_instead(&mut self, before: &Path, path: PathBuf) {
+        if self.focus_after_relist.as_deref() == Some(before) {
+            self.focus_after_relist = Some(path.clone());
+        }
+        self.selected_row = Some(path);
+    }
+
+    /// Whether the listing of its folder has `path`; `None` without a listing.
+    fn listed(&self, path: &Path) -> Option<bool> {
+        let rows = self.find_folder_rows(path.parent()?)?;
+        Some(rows.entries.iter().any(|e| same_path(&e.path, path)))
+    }
+
+    /// The topmost part of `path` that is no longer in the listing of its folder.
+    fn gone_from_its_folder(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.root_for(path)?;
+        path.ancestors()
+            .take_while(|item| *item != root)
+            .filter(|item| self.listed(item) == Some(false))
+            .last()
+            .map(Path::to_path_buf)
+    }
+
+    /// A row that only moved is selected again when `moves` come after the
+    /// listing it was missing from.
+    pub(super) fn reselect_moved(&mut self, moves: &[(String, String)]) {
+        let moved = self.selected_place.replaced.as_ref().filter(|(gone, instead)| {
+            let gone = gone.to_string_lossy().into_owned();
+            self.selected_row.as_ref() == Some(instead)
+                && marklore_core::treeops::moved_path_of(&gone, moves) != gone
+        });
+        if let Some(gone) = moved.map(|(gone, _)| gone.clone()) {
+            self.selected_row = Some(gone);
+        }
+    }
+
+    /// The selected row, or the one that takes its place, is scrolled to once
+    /// its folder was read again.
+    pub(crate) fn keep_selected_in_view(&mut self) {
+        self.focus_after_relist = self.selected_row.clone();
+    }
+
     /// Whether a listing or probe is under way.
     fn reading(&self) -> bool {
         !self.loading.is_empty() || self.relisting > 0 || self.probing > 0
