@@ -1436,7 +1436,7 @@ Body.
             let end = Caret { path: dpath(0, &[Step::Details(1)]), at: 3 };
             let next = crate::rules::insert_hard_break(doc, &end).expect("a line break");
             doc.insert_text(&next, "Two");
-        }, "<details open>\n<summary>S!</summary>\n\nOne\\nTwo\n\n</details>\n");
+        }, "<details open>\n<summary>S!</summary>\n\nOne\\\nTwo\n\n</details>\n");
     }
 
     #[test]
