@@ -356,7 +356,8 @@ impl RenderOnce for BubbleToggle {
             .items_center()
             .justify_center()
             .when(has_bar, |el| el.pb(px(space::INSET_HAIR)))
-            .when(self.focused, |el| el.bg(hover_bg))
+            // Without motion the tint below fills only on hover.
+            .when(self.focused || self.on, |el| el.bg(hover_bg))
             .when(ring, |el| el.child(focus::ring(radius::SM, Kind::Button)))
             .cursor_pointer()
             .tooltip(Tooltip::text(self.label))
