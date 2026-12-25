@@ -36,8 +36,6 @@ F2 进入 · Esc 关闭	F2 to enter · Esc to close
 F2 进入 · 拖动标题栏移动	F2 to enter · Drag titlebar to move
 HTML 文件夹	HTML folder
 H{level} → 正文	H{level} → Normal text
-Inter + 思源黑体（默认）	Inter + Noto Sans SC (default)
-JetBrains Mono（默认）	JetBrains Mono (default)
 Literata + 思源宋体	Literata + Noto Serif SC
 MARKDOWN · 行 {line}, 列 {col}	MARKDOWN · Line {line}, Col {col}
 Markdown 文件关联	Markdown files
@@ -1197,8 +1195,10 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 系统与更新	System & updates
 系统与更新设置…	System & updates settings…
 系统字体	System fonts
+系统字体 + 思源黑体（默认）	System font + Noto Sans SC (default)
 系统字体非可变字体，细微浓度不明显	System fonts are static; fine weight steps need a built-in font
 系统未返回 AppData 目录	Windows did not return an AppData folder
+系统等宽字体（默认）	System monospace font (default)
 紧凑	Compact
 紫灰	Violet gray
 紫色	Purple
