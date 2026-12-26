@@ -405,7 +405,7 @@ impl IndexLayout {
         crate::settings::with_current(|s| Self {
             excerpt_mode: s.index_excerpt,
             note_px,
-            nav_size: s.navigation_size as f32,
+            nav_size: s.ui_size as f32,
             col_w: s.column_width_px(note_px),
         })
     }
@@ -1916,7 +1916,6 @@ impl Editor {
     pub(crate) fn render_index_overlays(
         &mut self,
         this: &Entity<Editor>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.is_index_view() {

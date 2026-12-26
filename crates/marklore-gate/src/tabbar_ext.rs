@@ -22,14 +22,14 @@ use gpui::{
 use marklore_core::i18n::{t, tf};
 
 use crate::appshell::{UNTITLED, plain_path};
-use crate::ctxmenu::{BORDER, PAD, ROW_H, SEP_H};
+use crate::ctxmenu::{BORDER, PAD, SEP_H};
 use crate::dialog::{
     ButtonTone, Dialog, DialogFocus, ModalFrame, ModalPlacement, modal_button, modal_footer,
 };
 use crate::find::{FindInput, FindInputEvent};
 use crate::shell::{AfterClose, Shell};
 use crate::shell_style::{
-    layout, radius, space, tab_preview as css, tabs as tab_css, typography, ui_font,
+    radius, space, tab_preview as css, tabs as tab_css, ui_font,
 };
 use crate::tabgroups::{
     GroupColor, MAX_NAME_CHARS, StripItem, TabGroup, assign_tab_to_group, drop_target,
@@ -834,7 +834,7 @@ pub(crate) fn tab_menu_size(entries: &[TabMenuEntry]) -> Size<Pixels> {
     let mut h = 2.0 * (PAD + BORDER);
     for entry in entries {
         h += match entry {
-            TabMenuEntry::Item { .. } | TabMenuEntry::ColorRow { .. } => ROW_H,
+            TabMenuEntry::Item { .. } | TabMenuEntry::ColorRow { .. } => crate::ctxmenu::row_h(),
             TabMenuEntry::Separator => SEP_H,
         };
     }
@@ -1381,7 +1381,7 @@ impl Shell {
         let pos = self
             .tab_bounds_of(id)
             .map(crate::ctxmenu::anchor_point_for_bounds)
-            .unwrap_or_else(|| point(px(space::S4), px(layout::TOPBAR_H)));
+            .unwrap_or_else(|| point(px(space::S4), px(crate::shell_style::ui_scale().topbar_h)));
         self.open_tab_menu_inner(id, pos, true, window, cx);
     }
 
@@ -1420,7 +1420,7 @@ impl Shell {
         let pos = self
             .group_bounds_of(gid)
             .map(crate::ctxmenu::anchor_point_for_bounds)
-            .unwrap_or_else(|| point(px(space::S4), px(layout::TOPBAR_H)));
+            .unwrap_or_else(|| point(px(space::S4), px(crate::shell_style::ui_scale().topbar_h)));
         self.open_group_menu_inner(gid, pos, true, window, cx);
     }
 
@@ -1732,7 +1732,7 @@ impl Shell {
         }
         let mut style = self.style.clone();
         style.font = ui_font(cx);
-        style.size = px(typography::CHROME_MD.size);
+        style.size = px(crate::shell_style::ui_scale().md.size);
         style.line_height = 1.4;
         crate::theme::apply_to_text_style(&mut style, crate::theme::palette());
         let weak = cx.weak_entity();
@@ -1920,7 +1920,7 @@ impl Shell {
         let dlg = self.tab_ext.group_dialog.as_ref()?;
         let input = self.tab_ext.group_input.clone()?;
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let title = match dlg.mode {
             GroupDialogMode::CreateForTab(_) => t("新建分组"),
             GroupDialogMode::EditGroup(_) => t("编辑分组"),
@@ -2069,7 +2069,7 @@ impl Shell {
                         div()
                             .relative()
                             .w_full()
-                            .h(px(tab_css::GROUP_DIALOG_INPUT_H))
+                            .h(px(crate::shell_style::ui_scale().control_h))
                             .px(px(space::S2))
                             .rounded(px(radius::SM))
                             .bg(p.bg)
@@ -2672,7 +2672,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -2925,7 +2925,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

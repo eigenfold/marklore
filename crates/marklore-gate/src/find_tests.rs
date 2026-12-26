@@ -67,51 +67,54 @@ mod suite {
         assert_eq!(placeholder_x_offset(false, false), 0.0);
     }
 
+    /// The plain find bar besides its input at interface size 12: its fields, icons and a 52 px count.
+    const PLAIN_FIND_CHROME_W: f32 = 192.0;
+
     #[test]
     fn find_bar_layout_clears_toggles_and_overlay_docks() {
         use crate::shell_style::{ChromeInsets, left_toggle_clearance, right_toggle_clearance};
 
         // 1000 px docked right outline: sits at 12 px right margin with full 200 px input.
         assert_eq!(
-            find_bar_layout(ChromeInsets { editor_w: 624.0, ..Default::default() }),
+            find_bar_layout_with_chrome(ChromeInsets { editor_w: 624.0, ..Default::default() }, PLAIN_FIND_CHROME_W),
             (12.0, 200.0)
         );
         // 1000 px hidden right outline (1 button): shifts left of the toggle (48 px).
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 right_toggle_clear: right_toggle_clearance(1),
                 editor_w: 812.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (48.0, 200.0)
         );
         // 1000 px both hidden on right (2 buttons): clears both toggles (80 px).
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 right_toggle_clear: right_toggle_clearance(2),
                 editor_w: 1000.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (80.0, 200.0)
         );
         // 760 px both overlay docks open: shrinks input to stay clear between overlays.
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 left_overlay_w: 212.0,
                 right_overlay_w: 212.0,
                 editor_w: 760.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (220.0, 128.0)
         );
         // 480 px toggles on both sides (2 left, 1 right): shrinks input to clear left toggles.
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 left_toggle_clear: left_toggle_clearance(2),
                 right_toggle_clear: right_toggle_clearance(1),
                 editor_w: 480.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (48.0, 164.0)
         );
     }
@@ -1015,7 +1018,7 @@ mod suite {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
@@ -1077,7 +1080,7 @@ mod suite {
         let far = text.find("line 150 ").unwrap();
         let note = |cx: &mut gpui::Context<Editor>| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 18, Default::default(), cx)
         };
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| note(cx));
@@ -1123,7 +1126,7 @@ mod suite {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("find.md".into(), text.into(), None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("find.md".into(), text.into(), None, style, "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         let mode = |want: Mode, vcx: &mut VisualTestContext| {
@@ -1236,5 +1239,57 @@ mod suite {
         vcx.simulate_keystrokes("ctrl-s");
         vcx.run_until_parked();
         assert_eq!(*steps.borrow(), ["typed", "save"]);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn focused_find_input_updates_height_live_when_ui_size_changes() {
+        use gpui::{Context, Entity, Focusable, Window, div};
+
+        struct Host(Entity<FindInput>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        let mut s = crate::settings::current();
+        s.ui_size = 12;
+        crate::settings::set(s.clone());
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(crate::find::bind_keys);
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let input = cx.new(|cx| {
+                FindInput::new_inner("live-size".into(), "LinkInput", "".into(), false, None, None, cx)
+            });
+            Host(input)
+        });
+        vcx.update(|window, cx| {
+            let input = host.read(cx).0.clone();
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+        });
+        vcx.run_until_parked();
+        let h12 = vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let input = host.read(cx).0.read(cx);
+            assert!(input.is_focused(window));
+            f32::from(input.bounds_for_script().unwrap().size.height)
+        });
+        assert_eq!(h12, crate::shell_style::ui_scale_for(12).md.line_height);
+
+        s.ui_size = 16;
+        crate::settings::set(s);
+        vcx.update(|window, cx| {
+            let input = host.read(cx).0.clone();
+            input.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let h16 = vcx.update(|window, cx| {
+            let input = host.read(cx).0.read(cx);
+            assert!(input.is_focused(window));
+            f32::from(input.bounds_for_script().unwrap().size.height)
+        });
+        assert_eq!(h16, crate::shell_style::ui_scale_for(16).md.line_height);
     }
 }

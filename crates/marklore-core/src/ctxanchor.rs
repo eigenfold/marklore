@@ -10,6 +10,7 @@ use std::path::Path;
 use crate::doc::{Document, Entry};
 use crate::edit::{Step, TextPath};
 use crate::i18n::t;
+use crate::localtime::LocalTime;
 use crate::model::{Block, Inline, RawKind, label_text, plain};
 use crate::properties::{
     PropKind, WriteKind, field_lines, frontmatter_is_blank, is_yaml_number, read_properties,
@@ -20,124 +21,9 @@ use crate::slug::{Slugger, for_each_heading, heading_slug, heading_text, walk_bl
 /// Default template from `desktop/settings-schema.mjs::DEFAULT_TEMPLATE`.
 pub const DEFAULT_PROPERTY_TEMPLATE: &str = "title: {title}\ncreated: {datetime}\ntags: []";
 
-/// Local date/time stamp used for `{date}`, `{time}`, `{datetime}` template
-/// expansion (`src/properties.js`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LocalTimestamp {
-    pub year: i32,
-    pub month: u32,
-    pub day: u32,
-    pub hour: u32,
-    pub minute: u32,
-}
-
-impl LocalTimestamp {
-    /// Current local wall-clock time without external date/time crates.
-    pub fn now() -> Self {
-        #[cfg(windows)]
-        {
-            #[repr(C)]
-            struct SystemTime {
-                w_year: u16,
-                w_month: u16,
-                w_day_of_week: u16,
-                w_day: u16,
-                w_hour: u16,
-                w_minute: u16,
-                w_second: u16,
-                w_milliseconds: u16,
-            }
-            unsafe extern "system" {
-                fn GetLocalTime(lp_system_time: *mut SystemTime);
-            }
-            let mut st = SystemTime {
-                w_year: 0,
-                w_month: 0,
-                w_day_of_week: 0,
-                w_day: 0,
-                w_hour: 0,
-                w_minute: 0,
-                w_second: 0,
-                w_milliseconds: 0,
-            };
-            unsafe { GetLocalTime(&mut st) };
-            return Self {
-                year: i32::from(st.w_year),
-                month: u32::from(st.w_month),
-                day: u32::from(st.w_day),
-                hour: u32::from(st.w_hour),
-                minute: u32::from(st.w_minute),
-            };
-        }
-        #[cfg(unix)]
-        {
-            #[repr(C, align(8))]
-            struct TmBuf {
-                // POSIX `struct tm` begins with:
-                // tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year (all c_int / i32).
-                fields: [i32; 32],
-            }
-            unsafe extern "C" {
-                fn time(tloc: *mut i64) -> i64;
-                fn localtime_r(timep: *const i64, result: *mut TmBuf) -> *mut TmBuf;
-            }
-            let mut t: i64 = 0;
-            let mut tm = TmBuf { fields: [0; 32] };
-            unsafe {
-                time(&mut t);
-                if !localtime_r(&t, &mut tm).is_null() {
-                    return Self {
-                        year: tm.fields[5] + 1900,
-                        month: (tm.fields[4] + 1) as u32,
-                        day: tm.fields[3] as u32,
-                        hour: tm.fields[2] as u32,
-                        minute: tm.fields[1] as u32,
-                    };
-                }
-            }
-        }
-        #[allow(unreachable_code)]
-        Self {
-            year: 1970,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-        }
-    }
-
-    /// Parses `"YYYY-MM-DD HH:MM"` (or `"YYYY-MM-DDTHH:MM"`), used by scripts/tests.
-    pub fn parse_datetime(s: &str) -> Option<Self> {
-        let s = s.trim();
-        let b = s.as_bytes();
-        if b.len() != 16 || b[4] != b'-' || b[7] != b'-' || (b[10] != b' ' && b[10] != b'T') || b[13] != b':' {
-            return None;
-        }
-        Some(Self {
-            year: s[0..4].parse().ok()?,
-            month: s[5..7].parse().ok()?,
-            day: s[8..10].parse().ok()?,
-            hour: s[11..13].parse().ok()?,
-            minute: s[14..16].parse().ok()?,
-        })
-    }
-
-    pub fn date_string(self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
-    }
-
-    pub fn time_string(self) -> String {
-        format!("{:02}:{:02}", self.hour, self.minute)
-    }
-
-    pub fn datetime_string(self) -> String {
-        format!("{} {}", self.date_string(), self.time_string())
-    }
-}
-
 /// Expands `{title}`, `{date}`, `{time}`, `{datetime}` placeholders in a single pass
 /// (`src/properties.js::expandTemplate`), so placeholders inside `title` are not re-expanded.
-pub fn expand_template(value: &str, title: &str, now: LocalTimestamp) -> String {
+pub fn expand_template(value: &str, title: &str, now: LocalTime) -> String {
     let date = now.date_string();
     let time = now.time_string();
     let datetime = now.datetime_string();
@@ -170,7 +56,7 @@ pub fn expand_template(value: &str, title: &str, now: LocalTimestamp) -> String 
 /// Builds a new note's initial text from `template` (empty if the template
 /// yields no properties), ending with a blank line below the front matter
 /// (`src/properties.js::templateNote`).
-pub fn template_note(template: &str, title: &str, now: LocalTimestamp) -> String {
+pub fn template_note(template: &str, title: &str, now: LocalTime) -> String {
     let yaml = merge_template("", template, title, now);
     if yaml.is_empty() {
         String::new()
@@ -181,7 +67,7 @@ pub fn template_note(template: &str, title: &str, now: LocalTimestamp) -> String
 
 /// Adds template properties whose keys (case-insensitive) are absent from `yaml`,
 /// leaving existing properties untouched (`src/properties.js::mergeTemplate`).
-pub fn merge_template(yaml: &str, template: &str, title: &str, now: LocalTimestamp) -> String {
+pub fn merge_template(yaml: &str, template: &str, title: &str, now: LocalTime) -> String {
     let mut have: HashSet<String> = read_properties(yaml)
         .into_iter()
         .map(|f| f.key.to_ascii_lowercase())
@@ -1218,12 +1104,15 @@ mod tests {
 
     #[test]
     fn merge_template_expands_and_skips_existing_case_insensitively() {
-        let now = LocalTimestamp {
+        let now = LocalTime {
             year: 2026,
             month: 11,
             day: 26,
             hour: 9,
             minute: 5,
+            second: 0,
+            millisecond: 0,
+            offset_minutes: 0,
         };
         assert_eq!(
             merge_template("", DEFAULT_PROPERTY_TEMPLATE, "My Note: Part 1", now),
@@ -1242,12 +1131,15 @@ mod tests {
 
     #[test]
     fn expand_template_single_pass_and_template_note_match_electron() {
-        let now = LocalTimestamp {
+        let now = LocalTime {
             year: 2026,
             month: 3,
             day: 14,
             hour: 9,
             minute: 5,
+            second: 0,
+            millisecond: 0,
+            offset_minutes: 0,
         };
         assert_eq!(
             expand_template("{title} {date} {time} {datetime} {other}", "周会", now),

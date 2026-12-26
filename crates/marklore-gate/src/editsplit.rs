@@ -2215,14 +2215,14 @@ impl Shell {
                     .h_full()
                     .bg(p.bg)
                     .overflow_hidden()
-                    .on_action(cx.listener(move |_, _: &crate::editor::ZoomIn, w, cx| {
-                        ed_zi.update(cx, |e, cx| e.set_zoom(e.zoom_pct.saturating_add(10), w, cx));
+                    .on_action(cx.listener(move |_, _: &crate::editor::ZoomIn, _, cx| {
+                        ed_zi.update(cx, |e, cx| e.step_body_size(1, cx));
                     }))
-                    .on_action(cx.listener(move |_, _: &crate::editor::ZoomOut, w, cx| {
-                        ed_zo.update(cx, |e, cx| e.set_zoom(e.zoom_pct.saturating_sub(10), w, cx));
+                    .on_action(cx.listener(move |_, _: &crate::editor::ZoomOut, _, cx| {
+                        ed_zo.update(cx, |e, cx| e.step_body_size(-1, cx));
                     }))
-                    .on_action(cx.listener(move |_, _: &crate::editor::ZoomReset, w, cx| {
-                        ed_zr.update(cx, |e, cx| e.set_zoom(100, w, cx));
+                    .on_action(cx.listener(move |_, _: &crate::editor::ZoomReset, _, cx| {
+                        ed_zr.update(cx, |e, cx| e.step_body_size(0, cx));
                     }))
                     .on_action(cx.listener(move |_, _: &crate::editor::OpenFind, w, cx| {
                         ed_of.update(cx, |e, cx| {

@@ -28,7 +28,7 @@ use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget, on_open_click};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
-use crate::shell_style::{breadcrumb as bcss, layout, radius, space, typography, ui_font};
+use crate::shell_style::{breadcrumb as bcss, radius, space, ui_font};
 
 actions!(
     breadcrumb,
@@ -102,7 +102,7 @@ fn edge_sibling_selection(len: usize, end: bool) -> Option<usize> {
 }
 
 fn place_breadcrumb_menu(anchor: Bounds<Pixels>, sibling_count: usize, viewport: Size<Pixels>) -> Point<Pixels> {
-    let est_h = (sibling_count as f32 * layout::ROW_H + space::S2).min(bcss::MENU_MAX_H);
+    let est_h = (sibling_count as f32 * crate::shell_style::ui_scale().row_h + space::S2).min(bcss::MENU_MAX_H);
     place_floating(FloatSpec {
         gap: space::S1,
         inside: false,
@@ -1093,7 +1093,7 @@ impl Editor {
     /// breadcrumb (single file, or the setting off) the note keeps this inset,
     /// so its first line never sits right under the top bar.
     pub(crate) fn breadcrumb_bar_height() -> f32 {
-        space::S3 + bcss::LINE + space::S2
+        space::S3 + crate::shell_style::ui_scale().badge_h + space::S2
     }
 
     pub(crate) fn render_breadcrumb_bar(
@@ -1126,8 +1126,8 @@ impl Editor {
             .flex_nowrap()
             .overflow_hidden()
             .font(ui_font(cx))
-            .text_size(px(typography::CHROME_XS.size))
-            .line_height(px(typography::CHROME_XS.line_height))
+            .text_size(px(crate::shell_style::ui_scale().xs.size))
+            .line_height(px(crate::shell_style::ui_scale().xs.line_height))
             .text_color(nc.bc_ink)
             .when(cfg!(feature = "shot"), |d| {
                 #[cfg(feature = "shot")]
@@ -1174,7 +1174,7 @@ impl Editor {
                 .flex_initial()
                 .min_w_0()
                 .max_w(px(bcss::ITEM_MAX_W))
-                .h(px(bcss::LINE))
+                .h(px(crate::shell_style::ui_scale().badge_h))
                 .flex()
                 .items_center()
                 .rounded(px(radius::SM))
@@ -1282,7 +1282,7 @@ impl Editor {
                         .relative()
                         .flex_none()
                         .w(px(bcss::SEP_BTN_W))
-                        .h(px(bcss::LINE))
+                        .h(px(crate::shell_style::ui_scale().badge_h))
                         .mx(px(1.0))
                         .rounded(px(radius::SM))
                         .when(is_focused, |d| {
@@ -1364,7 +1364,7 @@ impl Editor {
                         .relative()
                         .flex_none()
                         .w(px(bcss::SEP_W))
-                        .h(px(bcss::LINE))
+                        .h(px(crate::shell_style::ui_scale().badge_h))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1484,7 +1484,7 @@ impl Editor {
                 .id(("bc-menu-item", sib_ix))
                 .flex_none()
                 .w_full()
-                .h(px(layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .relative()
                 .px(px(space::S2))
                 .rounded(px(radius::SM))
@@ -1496,8 +1496,8 @@ impl Editor {
                 .items_center()
                 .gap(px(space::S2))
                 .cursor_pointer()
-                .text_size(px(typography::CHROME_MD.size))
-                .line_height(px(typography::CHROME_MD.line_height))
+                .text_size(px(crate::shell_style::ui_scale().md.size))
+                .line_height(px(crate::shell_style::ui_scale().md.line_height))
                 .text_color(if sib.current { p.accent } else { p.ink })
                 .hover(move |s| s.bg(p.hover))
                 .when(!peek_lit, |d| d.tooltip(crate::tooltip::Tooltip::text(sib.name.clone())))
@@ -1992,13 +1992,13 @@ mod tests {
                 painted.top() >= tall_bounds.top() - px(0.5) && painted.bottom() <= tall_bounds.bottom() + px(0.5),
                 "{key}"
             );
-            assert_eq!(painted.size.height, px(super::layout::ROW_H), "a long list does not squeeze its rows");
+            assert_eq!(painted.size.height, px(crate::shell_style::ui_scale().row_h), "a long list does not squeeze its rows");
         }
 
         vcx.simulate_resize(size(px(1000.0), px(340.0)));
         vcx.run_until_parked();
         let short_bounds = vcx.update(|_, cx| ed.read(cx).breadcrumb.menu_bounds.get().unwrap());
-        assert_eq!(short_bounds.origin.y, px(super::layout::POPUP_CLAMP_MARGIN));
+        assert_eq!(short_bounds.origin.y, px(crate::shell_style::layout::POPUP_CLAMP_MARGIN));
     }
 
     #[cfg(feature = "shot")]
@@ -2041,13 +2041,13 @@ mod tests {
             crate::shell::bind_keys(cx);
             super::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let beta_open = beta.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
             window.set_script_active(true);
-            crate::shell::Shell::new(Some(beta_open), Default::default(), style, "test-breadcrumb-peek", 100, settings_path, window, cx)
+            crate::shell::Shell::new(Some(beta_open), Default::default(), style, "test-breadcrumb-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

@@ -336,7 +336,7 @@ pub(crate) mod tests {
             dpr: 1.0,
         };
         let shell = cx.add_window(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings, window, cx)
         });
         if let Some(roots) = roots {
             let mut lib_roots = crate::settings::LibraryRoots::default();

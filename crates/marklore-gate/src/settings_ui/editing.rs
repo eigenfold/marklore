@@ -219,7 +219,7 @@ pub(super) fn render_template_preview(s: &Settings, cx: &Context<Shell>) -> AnyE
         .find(|l| !l.trim().is_empty())
         .unwrap_or(t("空"))
         .to_string();
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .max_w(px(crate::shell_style::layout::SETTINGS_CONTROL_W))
         .overflow_hidden()

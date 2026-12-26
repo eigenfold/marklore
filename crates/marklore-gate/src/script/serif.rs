@@ -72,7 +72,7 @@ pub(crate) fn try_step(
                 let expected_latin = ts.resolve_font(&font);
                 let shaped = wts.shape_line(
                     sample.into(),
-                    px(16.0),
+                    px(f32::from(crate::settings::BODY_SIZE_DEFAULT)),
                     &[TextRun { len: sample.len(), font, ..Default::default() }],
                     None,
                 );

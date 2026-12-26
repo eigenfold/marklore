@@ -310,8 +310,8 @@ fn fm_pill_box() -> gpui::Div {
         .rounded(px(4.0))
         .bg(pc.pill_bg)
         .text_color(pc.pill_fg)
-        .text_size(px(12.5))
-        .line_height(relative(1.45))
+        .text_size(px(crate::shell_style::ui_scale().sm.size))
+        .line_height(px(crate::shell_style::ui_scale().sm.line_height))
 }
 
 /// Pill tag matching Electron `.fm-pill` (adapted from `Ely-GPUI-Components` `Tag`).
@@ -1020,7 +1020,7 @@ impl Editor {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .text_size(px(11.0))
+                    .text_size(px(crate::shell_style::ui_scale().xs.size))
                     .text_color(p.code_toolbar_fg)
                     .child("YAML")
                     .child(done_btn)
@@ -1469,14 +1469,15 @@ impl<'a> PropValCtx<'a> {
         let pc = crate::theme::props_card();
         let mut val_style = style.clone();
         val_style.font = crate::shell_style::cached_ui_font().unwrap_or_else(|| style.font.clone());
-        val_style.size = px(13.0);
-        val_style.line_height = 1.5;
+        let ui = crate::shell_style::ui_scale();
+        val_style.size = px(ui.md.size);
+        val_style.line_height = ui.md.line_height / ui.md.size;
         val_style.color = p.ink;
         let mut url_style = val_style.clone();
         url_style.color = p.accent;
         let mut pill_style = val_style.clone();
-        pill_style.size = px(12.5);
-        pill_style.line_height = 1.45;
+        pill_style.size = px(ui.sm.size);
+        pill_style.line_height = ui.sm.line_height / ui.sm.size;
         pill_style.color = pc.pill_fg;
         Self { this, block_ix, val_style, url_style, pill_style, next_slot }
     }
@@ -1824,7 +1825,7 @@ fn render_prop_card(
         .py(px(2.0))
         .ml(px(-6.0))
         .rounded(px(5.0))
-        .text_size(px(12.5))
+        .text_size(px(crate::shell_style::ui_scale().md.size))
         .text_color(muted_col)
         .hover(move |s| s.bg(hover_bg).text_color(ink_col))
         .children(summary_content);
@@ -1918,13 +1919,13 @@ fn render_prop_card(
                 };
                 return div()
                     .w_full()
-                    .min_h(px(30.0))
+                    .min_h(px(crate::shell_style::ui_scale().prop_row_h))
                     .px(px(6.0))
                     .py(px(2.0))
                     .mx(px(-6.0))
                     .rounded(px(5.0))
-                    .text_size(px(13.0))
-                    .line_height(relative(1.5))
+                    .text_size(px(crate::shell_style::ui_scale().md.size))
+                    .line_height(px(crate::shell_style::ui_scale().md.line_height))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1936,13 +1937,13 @@ fn render_prop_card(
             let editable = ed.editable;
             let row_base = div()
                 .w_full()
-                .min_h(px(30.0))
+                .min_h(px(crate::shell_style::ui_scale().prop_row_h))
                 .px(px(6.0))
                 .py(px(2.0))
                 .mx(px(-6.0))
                 .rounded(px(5.0))
-                .text_size(px(13.0))
-                .line_height(relative(1.5))
+                .text_size(px(crate::shell_style::ui_scale().md.size))
+                .line_height(px(crate::shell_style::ui_scale().md.line_height))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -2101,7 +2102,7 @@ fn render_prop_card(
                     .mt(px(2.0))
                     .ml(px(-6.0))
                     .rounded(px(5.0))
-                    .text_size(px(12.0))
+                    .text_size(px(crate::shell_style::ui_scale().sm.size))
                     .text_color(p.muted)
                     .hover(move |s| s.bg(hover_bg))
                     .child(marklore_core::i18n::tf!("另 {} 项", tools.len()));
@@ -2205,7 +2206,7 @@ fn render_prop_card(
                                     .px(px(6.0))
                                     .py(px(3.0))
                                     .rounded(px(5.0))
-                                    .text_size(px(12.5))
+                                    .text_size(px(crate::shell_style::ui_scale().md.size))
                                     .text_color(if add_focused { btn_ink } else { btn_muted })
                                     .when(add_focused, |d| d.bg(btn_hover))
                                     .cursor_pointer()
@@ -2234,7 +2235,7 @@ fn render_prop_card(
                                     .px(px(6.0))
                                     .py(px(3.0))
                                     .rounded(px(5.0))
-                                    .text_size(px(12.5))
+                                    .text_size(px(crate::shell_style::ui_scale().md.size))
                                     .text_color(if src_focused { btn_ink } else { btn_muted })
                                     .when(src_focused, |d| d.bg(btn_hover))
                                     .cursor_pointer()
@@ -2480,7 +2481,7 @@ mod tests {
         let text = text.to_string();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("a.md".into(), text, None, style, "test", 100, std::path::PathBuf::new(), cx)
+            Editor::from_text("a.md".into(), text, None, style, "test", 18, std::path::PathBuf::new(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));

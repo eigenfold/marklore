@@ -91,7 +91,7 @@ fn place_link_picker(box_origin: Bounds<Pixels>, item_count: usize, vp: Size<Pix
     let clamp = layout::POPUP_CLAMP_MARGIN;
     let max_w = 320.0f32.max((f32::from(vp.width) - f32::from(box_origin.left()) - clamp).min(460.0));
     let max_h = (f32::from(vp.height) * 0.5).min(320.0);
-    let est_h = (space::S2 + item_count as f32 * layout::ROW_H).min(max_h);
+    let est_h = (space::S2 + item_count as f32 * crate::shell_style::ui_scale().row_h).min(max_h);
     let mut origin = place_floating(FloatSpec {
         gap: space::S1,
         inside: false,
@@ -244,8 +244,8 @@ impl Editor {
             .flex()
             .flex_col();
 
-        let md = crate::shell_style::typography::CHROME_MD;
-        let xs = crate::shell_style::typography::CHROME_XS;
+        let md = crate::shell_style::ui_scale().md;
+        let xs = crate::shell_style::ui_scale().xs;
         let peek_entity = self.note_peek();
         let list_id = cx.entity_id();
         for (ix, item) in self.link_picker.items.iter().enumerate() {
@@ -288,7 +288,7 @@ impl Editor {
                 .id(("link-option", ix))
                 .children(crate::dialog::focus_target(above_modal && is_active))
                 .relative()
-                .h(px(crate::shell_style::layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .pl(px(pad_l))
                 .pr(px(crate::shell_style::space::S2))
                 .rounded(px(crate::shell_style::radius::SM))
@@ -918,7 +918,7 @@ mod tests {
             let mut cx = gpui::TestAppContext::single();
             let (ed, vcx) = cx.add_window_view(|_, cx| {
                 let style = crate::editor::state_tests::test_style();
-                Editor::from_text("/lib/hub.md".into(), "Body word.\n".into(), None, style, "test", 100, Default::default(), cx)
+                Editor::from_text("/lib/hub.md".into(), "Body word.\n".into(), None, style, "test", 18, Default::default(), cx)
             });
             vcx.simulate_resize(size(px(1000.0), px(800.0)));
             vcx.run_until_parked();
@@ -1108,11 +1108,11 @@ mod tests {
             crate::shell::bind_keys(cx);
             crate::find::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(hub), Default::default(), style, "test-linkpicker-peek", 100, settings_path, window, cx)
+            crate::shell::Shell::new(Some(hub), Default::default(), style, "test-linkpicker-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

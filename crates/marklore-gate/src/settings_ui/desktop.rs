@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 use super::focus::FocusCollector;
 use super::{PageId, RowDef, SelectOption, SettingsPanelState};
-use super::widgets::{action_button, select_widget, switch_widget};
+use super::widgets::{ButtonWidth, action_button, select_widget, switch_widget};
 
 pub(super) const ROWS: &[RowDef] = &[
     // Version & Updates
@@ -228,7 +228,7 @@ pub(super) fn row_control(
                 "update-action",
                 Some("update"),
                 action_label,
-                half,
+                ButtonWidth::Share(half),
                 disabled,
                 focus,
                 |shell, window, cx| shell.update_action(window, cx),
@@ -237,9 +237,11 @@ pub(super) fn row_control(
             let action_el = match action_tip {
                 Some(tip) => div()
                     .id("settings-update-action-tip")
-                    .w(px(half))
+                    .flex()
+                    .flex_grow_1()
+                    .flex_shrink_0()
+                    .min_w(px(half))
                     .max_w_full()
-                    .min_w_0()
                     .tooltip(crate::tooltip::Tooltip::text(tip))
                     .child(action_btn)
                     .into_any_element(),
@@ -249,6 +251,7 @@ pub(super) fn row_control(
                 .w(px(width))
                 .max_w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(gap))
                 .child(action_button(
@@ -256,7 +259,7 @@ pub(super) fn row_control(
                     "update-notes",
                     Some("update"),
                     t("更新说明"),
-                    half,
+                    ButtonWidth::Share(half),
                     false,
                     focus,
                     |shell, _, cx| {
@@ -332,6 +335,7 @@ pub(super) fn row_control(
                     .w(px(width))
                     .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(gap))
                     .child(action_button(
@@ -339,7 +343,7 @@ pub(super) fn row_control(
                         "update-startup",
                         Some("startup-management"),
                         t("更新路径"),
-                        button_width,
+                        ButtonWidth::Share(button_width),
                         disabled,
                         focus,
                         |shell, _, cx| {
@@ -355,7 +359,7 @@ pub(super) fn row_control(
                         "startup-settings",
                         Some("startup-management"),
                         t("启动管理"),
-                        button_width,
+                        ButtonWidth::Share(button_width),
                         disabled,
                         focus,
                         |shell, _, cx| {
@@ -392,6 +396,7 @@ pub(super) fn row_control(
                 .w(px(width))
                 .max_w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(gap))
                 .child(action_button(
@@ -399,7 +404,7 @@ pub(super) fn row_control(
                     "hide-to-tray",
                     Some("tray"),
                     t("隐藏到托盘"),
-                    button_width,
+                    ButtonWidth::Share(button_width),
                     !assoc.tray_available || assoc.portable_busy,
                     focus,
                     |shell, window, cx| {
@@ -412,7 +417,7 @@ pub(super) fn row_control(
                     "quit-app",
                     Some("tray"),
                     t("完全退出"),
-                    button_width,
+                    ButtonWidth::Share(button_width),
                     assoc.portable_busy,
                     focus,
                     |shell, window, cx| shell.quit_from_tray(window, cx),
@@ -428,6 +433,7 @@ pub(super) fn row_control(
                 .w(px(width))
                 .max_w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(gap))
                 .child(action_button(
@@ -435,7 +441,7 @@ pub(super) fn row_control(
                     "register-markdown",
                     Some("register-markdown"),
                     t(assoc.register_button_label()),
-                    button_width,
+                    ButtonWidth::Share(button_width),
                     !assoc.supported,
                     focus,
                     |shell, _, cx| shell.desktop_register(cx),
@@ -446,7 +452,7 @@ pub(super) fn row_control(
                     "manage-defaults",
                     Some("register-markdown"),
                     t("默认应用…"),
-                    button_width,
+                    ButtonWidth::Share(button_width),
                     !assoc.supported,
                     focus,
                     |shell, _, cx| shell.desktop_open_defaults(cx),

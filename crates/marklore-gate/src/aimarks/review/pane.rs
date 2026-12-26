@@ -36,13 +36,11 @@ use crate::linkpreview::{
 };
 use crate::sections::{self, Place};
 use crate::shell::Shell;
-use crate::shell_style::{layout, mono_font, radius, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{layout, mono_font, radius, space, tabular_nums, ui_font};
 use crate::theme;
 
 const LINE_NO_W: f32 = 40.0;
 const SIGN_W: f32 = 16.0;
-const SOURCE_FONT_SIZE: f32 = typography::CHROME_SM.size;
-const SOURCE_LINE_H: f32 = typography::CHROME_MD.line_height;
 
 impl Proposals {
     pub(crate) fn render_review_pane(
@@ -266,6 +264,7 @@ impl RowLook {
 
 /// The heights the rows have until they are measured.
 pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
+    let ui = crate::shell_style::ui_scale();
     let text = |block: &Block, w: f32| sections::block_height_hint(block, look.font_px, look.line_height, w);
     // Each block with the gap before it.
     let blocks =
@@ -273,16 +272,16 @@ pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
     let sides = |before: &Document, after: &Document, stacked: bool| {
         let w = look.side_w(stacked);
         let [before, after] =
-            [before, after].map(|doc| space::S3 * 2.0 + typography::CHROME_XS.line_height + blocks(doc, w));
+            [before, after].map(|doc| space::S3 * 2.0 + ui.xs.line_height + blocks(doc, w));
         if stacked { before + after } else { before.max(after) }
     };
-    let head = space::S2 * 2.0 + typography::CHROME_SM.line_height;
+    let head = space::S2 * 2.0 + ui.sm.line_height;
     let line = |row: &SourceRow| {
         let content = Inline::Text { text: row.line.clone(), marks: Marks::default() };
         sections::block_height_hint(
             &Block::Paragraph(vec![content]),
-            SOURCE_FONT_SIZE,
-            SOURCE_LINE_H / SOURCE_FONT_SIZE,
+            ui.sm.size,
+            ui.md.line_height / ui.sm.size,
             look.col_w - LINE_NO_W * 2.0 - SIGN_W - space::S2,
         )
     };
@@ -325,7 +324,7 @@ pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
             .iter()
             .map(|item| match item {
                 SourceItem::Context(row) => line(row),
-                SourceItem::Gap => space::S1 * 2.0 + SOURCE_LINE_H,
+                SourceItem::Gap => space::S1 * 2.0 + ui.md.line_height,
                 SourceItem::Hunk { rows, .. } => rows.iter().map(&line).sum(),
             })
             .collect(),
@@ -358,7 +357,7 @@ fn render_before_after_sides(
 ) -> AnyElement {
     let p = theme::palette();
     let pp = theme::proposal_palette();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let ui = ui_font(cx);
     let side_w = px(look.side_w(stacked));
     let folded = HashMap::new();
@@ -387,7 +386,7 @@ fn render_before_after_sides(
                     .child(label),
             );
         if doc.blocks.is_empty() {
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             col = col.child(
                 div()
                     .font(ui.clone())
@@ -606,7 +605,7 @@ fn render_revise_row(
             );
             let pill = badge.and_then(|(_, st)| state_pill(st, cx));
             let note_badge = note.as_deref().map(|n| note_pill(n, cx));
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             let card = div()
                 .id(SharedString::from(format!("proposal-changed-block:{ix}")))
                 .w_full()
@@ -810,7 +809,7 @@ fn render_compare_row(
         return div().into_any_element();
     };
     let p = theme::palette();
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let ui = ui_font(cx);
     let is_cur = card.change_ix == shown_at;
     let sides = render_before_after_sides(
@@ -933,8 +932,8 @@ fn render_source_row(
             .items_start()
             .when_some(bg, |d, c| d.bg(c))
             .font(mono.clone())
-            .text_size(px(SOURCE_FONT_SIZE))
-            .line_height(px(SOURCE_LINE_H))
+            .text_size(px(crate::shell_style::ui_scale().sm.size))
+            .line_height(px(crate::shell_style::ui_scale().md.line_height))
             .text_color(fg)
             .child(
                 div()
@@ -982,8 +981,8 @@ fn render_source_row(
             .pl(px(LINE_NO_W * 2.0 + SIGN_W))
             .bg(p.panel)
             .font(mono)
-            .text_size(px(SOURCE_FONT_SIZE))
-            .line_height(px(SOURCE_LINE_H))
+            .text_size(px(crate::shell_style::ui_scale().sm.size))
+            .line_height(px(crate::shell_style::ui_scale().md.line_height))
             .text_color(p.muted)
             .child("⋯")
             .into_any_element(),

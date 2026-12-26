@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use crate::doc::Document;
 use crate::edit::TextPath;
 use crate::i18n::{Lang, is_en, lang, t};
+use crate::localtime::{LocalTime, days_from_civil};
 use crate::model::{Block, RawKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,9 +346,7 @@ struct ScannedDateTime<'a> {
     day: u32,
     sep: Option<char>,
     time: Option<&'a str>,
-    hour: Option<u32>,
-    minute: Option<u32>,
-    second: Option<u32>,
+    has_second: bool,
     frac: Option<&'a str>,
     gap: &'a str,
     zone: StampZone,
@@ -371,9 +370,7 @@ fn scan_iso_datetime(s: &str) -> Option<ScannedDateTime<'_>> {
     let mut pos = 10;
     let mut sep = None;
     let mut time = None;
-    let mut hour = None;
-    let mut minute = None;
-    let mut second = None;
+    let mut has_second = false;
     let mut frac = None;
 
     if pos < b.len()
@@ -387,15 +384,13 @@ fn scan_iso_datetime(s: &str) -> Option<ScannedDateTime<'_>> {
     {
         sep = Some(b[pos] as char);
         time = Some(&s[pos + 1..pos + 6]);
-        hour = s[pos + 1..pos + 3].parse().ok();
-        minute = s[pos + 4..pos + 6].parse().ok();
         pos += 6;
         if pos + 3 <= b.len()
             && b[pos] == b':'
             && b[pos + 1].is_ascii_digit()
             && b[pos + 2].is_ascii_digit()
         {
-            second = s[pos + 1..pos + 3].parse().ok();
+            has_second = true;
             pos += 3;
             if pos < b.len() && b[pos] == b'.' {
                 let frac_start = pos + 1;
@@ -421,29 +416,17 @@ fn scan_iso_datetime(s: &str) -> Option<ScannedDateTime<'_>> {
         StampZone::Utc
     } else {
         let zb = z.as_bytes();
-        let sign = match zb.first() {
-            Some(b'+') => 1,
-            Some(b'-') => -1,
-            _ => return None,
-        };
+        if !matches!(zb.first(), Some(b'+' | b'-')) {
+            return None;
+        }
         if zb.len() == 5 && zb[1..5].iter().all(u8::is_ascii_digit) {
-            let hh: i32 = z[1..3].parse().ok()?;
-            let mm: i32 = z[3..5].parse().ok()?;
-            StampZone::Offset {
-                minutes: sign * (hh * 60 + mm),
-                has_colon: false,
-            }
+            StampZone::Offset { has_colon: false }
         } else if zb.len() == 6
             && zb[1..3].iter().all(u8::is_ascii_digit)
             && zb[3] == b':'
             && zb[4..6].iter().all(u8::is_ascii_digit)
         {
-            let hh: i32 = z[1..3].parse().ok()?;
-            let mm: i32 = z[4..6].parse().ok()?;
-            StampZone::Offset {
-                minutes: sign * (hh * 60 + mm),
-                has_colon: true,
-            }
+            StampZone::Offset { has_colon: true }
         } else {
             return None;
         }
@@ -455,9 +438,7 @@ fn scan_iso_datetime(s: &str) -> Option<ScannedDateTime<'_>> {
         day,
         sep,
         time,
-        hour,
-        minute,
-        second,
+        has_second,
         frac,
         gap,
         zone,
@@ -592,18 +573,6 @@ pub fn is_technical(key: &str) -> bool {
         "onenote_id" | "level" | "id" | "uuid" | "notebook" | "section"
     ) || k.starts_with('_')
         || k.ends_with("_id")
-}
-
-/// Gregorian weekday (`0 = Sunday .. 6 = Saturday`) via Howard Hinnant's civil algorithm.
-fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
-    let y = y as i64 - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = m as i64;
-    let d = d as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
 }
 
 /// Formats a date value in the active interface language, matching Electron's
@@ -1040,227 +1009,11 @@ pub fn is_modified_key(key: &str) -> bool {
     matches!(known_property(key), Some((_, PropIcon::Clock)))
 }
 
-fn civil_from_days(z: i64) -> (i32, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year as i32, m as u32, d as u32)
-}
-
-fn civil_secs(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
-    days_from_civil(y, m, d) * 86400
-        + i64::from(h) * 3600
-        + i64::from(mi) * 60
-        + i64::from(s)
-}
-
-/// Local wall-clock timestamp with subsecond precision and UTC offset, used for
-/// modified-time stamping (`src/properties.js::restampValue`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StampTime {
-    pub year: i32,
-    pub month: u32,
-    pub day: u32,
-    pub hour: u32,
-    pub minute: u32,
-    pub second: u32,
-    pub millisecond: u32,
-    pub offset_minutes: i32,
-}
-
-impl StampTime {
-    pub fn now() -> Self {
-        #[cfg(windows)]
-        {
-            #[repr(C)]
-            #[derive(Clone, Copy)]
-            struct SystemTime {
-                w_year: u16,
-                w_month: u16,
-                w_day_of_week: u16,
-                w_day: u16,
-                w_hour: u16,
-                w_minute: u16,
-                w_second: u16,
-                w_milliseconds: u16,
-            }
-            unsafe extern "system" {
-                fn GetSystemTime(lp_system_time: *mut SystemTime);
-                fn GetLocalTime(lp_system_time: *mut SystemTime);
-                fn SystemTimeToTzSpecificLocalTime(
-                    lp_time_zone_information: *const core::ffi::c_void,
-                    lp_universal_time: *const SystemTime,
-                    lp_local_time: *mut SystemTime,
-                ) -> i32;
-            }
-            let zero = SystemTime {
-                w_year: 0,
-                w_month: 0,
-                w_day_of_week: 0,
-                w_day: 0,
-                w_hour: 0,
-                w_minute: 0,
-                w_second: 0,
-                w_milliseconds: 0,
-            };
-            let mut utc_st = zero;
-            let mut local_st = zero;
-            unsafe {
-                GetSystemTime(&mut utc_st);
-                if SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc_st, &mut local_st) == 0 {
-                    GetLocalTime(&mut local_st);
-                }
-            }
-            let utc_secs = civil_secs(
-                i32::from(utc_st.w_year),
-                u32::from(utc_st.w_month),
-                u32::from(utc_st.w_day),
-                u32::from(utc_st.w_hour),
-                u32::from(utc_st.w_minute),
-                u32::from(utc_st.w_second),
-            );
-            let local_secs = civil_secs(
-                i32::from(local_st.w_year),
-                u32::from(local_st.w_month),
-                u32::from(local_st.w_day),
-                u32::from(local_st.w_hour),
-                u32::from(local_st.w_minute),
-                u32::from(local_st.w_second),
-            );
-            return Self {
-                year: i32::from(local_st.w_year),
-                month: u32::from(local_st.w_month),
-                day: u32::from(local_st.w_day),
-                hour: u32::from(local_st.w_hour),
-                minute: u32::from(local_st.w_minute),
-                second: u32::from(local_st.w_second),
-                millisecond: u32::from(local_st.w_milliseconds),
-                offset_minutes: ((local_secs - utc_secs) / 60) as i32,
-            };
-        }
-        #[cfg(unix)]
-        {
-            #[repr(C, align(8))]
-            struct TmBuf {
-                fields: [i32; 32],
-            }
-            unsafe extern "C" {
-                fn localtime_r(timep: *const i64, result: *mut TmBuf) -> *mut TmBuf;
-            }
-            let dur = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let secs = dur.as_secs() as i64;
-            let ms = dur.subsec_millis();
-            let mut tm = TmBuf { fields: [0; 32] };
-            unsafe {
-                if !localtime_r(&secs, &mut tm).is_null() {
-                    let year = tm.fields[5] + 1900;
-                    let month = (tm.fields[4] + 1) as u32;
-                    let day = tm.fields[3] as u32;
-                    let hour = tm.fields[2] as u32;
-                    let minute = tm.fields[1] as u32;
-                    let second = (tm.fields[0] as u32).min(59);
-                    let local_secs = civil_secs(year, month, day, hour, minute, second);
-                    return Self {
-                        year,
-                        month,
-                        day,
-                        hour,
-                        minute,
-                        second,
-                        millisecond: ms,
-                        offset_minutes: ((local_secs - secs) / 60) as i32,
-                    };
-                }
-            }
-        }
-        #[allow(unreachable_code)]
-        Self {
-            year: 1970,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            millisecond: 0,
-            offset_minutes: 0,
-        }
-    }
-
-    pub fn utc_parts(self) -> (i32, u32, u32, u32, u32, u32, u32) {
-        let local_secs = civil_secs(
-            self.year,
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second,
-        );
-        let utc_secs = local_secs - i64::from(self.offset_minutes) * 60;
-        let days = utc_secs.div_euclid(86400);
-        let rem = utc_secs.rem_euclid(86400) as u32;
-        let (year, month, day) = civil_from_days(days);
-        let hour = rem / 3600;
-        let minute = (rem % 3600) / 60;
-        let second = rem % 60;
-        (year, month, day, hour, minute, second, self.millisecond)
-    }
-
-    pub fn to_local_timestamp(self) -> crate::ctxanchor::LocalTimestamp {
-        crate::ctxanchor::LocalTimestamp {
-            year: self.year,
-            month: self.month,
-            day: self.day,
-            hour: self.hour,
-            minute: self.minute,
-        }
-    }
-
-    /// Parses `"YYYY-MM-DD[T ]HH:MM[:SS[.frac]][Z|[+-]HH[:]MM]"` for scripts/tests.
-    pub fn parse(s: &str) -> Option<Self> {
-        let m = parse_stamp_format(s.trim())?;
-        let (Some(hour), Some(minute)) = (m.hour, m.minute) else {
-            return None;
-        };
-        let second = m.second.unwrap_or(0);
-        let millisecond = m
-            .frac
-            .and_then(|frac_str| {
-                let ms_str: String = frac_str.chars().take(3).collect();
-                format!("{ms_str:0<3}").parse().ok()
-            })
-            .unwrap_or(0);
-        let offset_minutes = match m.zone {
-            StampZone::None => Self::now().offset_minutes,
-            StampZone::Utc => 0,
-            StampZone::Offset { minutes, .. } => minutes,
-        };
-        Some(Self {
-            year: m.year,
-            month: m.month,
-            day: m.day,
-            hour,
-            minute,
-            second,
-            millisecond,
-            offset_minutes,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StampZone {
     None,
     Utc,
-    Offset { minutes: i32, has_colon: bool },
+    Offset { has_colon: bool },
 }
 
 fn parse_stamp_format(s: &str) -> Option<ScannedDateTime<'_>> {
@@ -1276,7 +1029,7 @@ fn parse_stamp_format(s: &str) -> Option<ScannedDateTime<'_>> {
 
 /// Formats `now` matching the date/time format of `value` (`src/properties.js::restampValue`),
 /// or returns `None` if `value` is not a recognized timestamp format.
-pub fn restamp_value(value: &str, now: StampTime) -> Option<String> {
+pub fn restamp_value(value: &str, now: LocalTime) -> Option<String> {
     let fmt = parse_stamp_format(value.trim())?;
     let utc = fmt.zone == StampZone::Utc;
     let (yr, mo, dy, hr, mi, sc, ms) = if utc {
@@ -1298,7 +1051,7 @@ pub fn restamp_value(value: &str, now: StampTime) -> Option<String> {
     };
     out.push(sep);
     out.push_str(&format!("{hr:02}:{mi:02}"));
-    if fmt.second.is_some() {
+    if fmt.has_second {
         out.push_str(&format!(":{sc:02}"));
         if let Some(flen) = fmt.frac.map(str::len) {
             let ms3 = format!("{ms:03}");
@@ -1320,7 +1073,7 @@ pub fn restamp_value(value: &str, now: StampTime) -> Option<String> {
             out.push('Z');
             Some(out)
         }
-        StampZone::Offset { has_colon, .. } => {
+        StampZone::Offset { has_colon } => {
             let sign = if now.offset_minutes < 0 { '-' } else { '+' };
             let abs = now.offset_minutes.abs();
             out.push_str(fmt.gap);
@@ -1337,7 +1090,7 @@ pub fn restamp_value(value: &str, now: StampTime) -> Option<String> {
 
 /// Updates existing single-line modified-time properties in `text` when `text != base`
 /// and the property was not manually changed since `base` (`src/properties.js::restampNote`).
-pub fn restamp_note(text: &str, base: &str, now: StampTime) -> String {
+pub fn restamp_note(text: &str, base: &str, now: LocalTime) -> String {
     if text == base {
         return text.to_string();
     }
@@ -1719,7 +1472,7 @@ mod tests {
     #[test]
     fn restamp_value_matches_all_electron_formats() {
         // 2026-03-14 09:05:07.250 -05:00 -> UTC 2026-03-14T14:05:07.250Z
-        let now = StampTime {
+        let now = LocalTime {
             year: 2026,
             month: 3,
             day: 14,
@@ -1759,7 +1512,7 @@ mod tests {
         }
 
         // Positive offset crossing UTC day boundary: 2026-03-14 02:05 +08:00 -> 2026-03-13T18:05Z
-        let utc_prev = StampTime {
+        let utc_prev = LocalTime {
             year: 2026,
             month: 3,
             day: 14,
@@ -1777,7 +1530,7 @@ mod tests {
 
     #[test]
     fn restamp_note_matches_electron_rules() {
-        let now = StampTime {
+        let now = LocalTime {
             year: 2026,
             month: 3,
             day: 14,
