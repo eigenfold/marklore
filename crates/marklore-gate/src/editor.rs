@@ -2485,7 +2485,7 @@ impl Editor {
         let stamped = marklore_core::properties::restamp_note(
             &cur,
             self.saved_text(),
-            crate::ctxprops::current_stamp_now(),
+            crate::ctxprops::current_now(),
         );
         if stamped == cur {
             return;

@@ -11,13 +11,13 @@ use std::collections::HashSet;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Entity, Pixels, Point, Window, div, px};
 use marklore_core::ctxanchor::{
-    AnchorInsertEffect, AnchorPlacement, AnchorSpot, AnchorTarget, LocalTimestamp,
+    AnchorInsertEffect, AnchorPlacement, AnchorSpot, AnchorTarget,
     anchor_spot_at_block, collect_taken_anchor_ids, format_file_anchor_link, merge_template,
     suggest_anchor_id, template_has_additions,
 };
 use marklore_core::edit::{Caret, TextPath};
 use marklore_core::i18n::{t, tf};
-use marklore_core::properties::StampTime;
+use marklore_core::localtime::LocalTime;
 
 use crate::ctxmenu::{CtxAction, MenuEntry};
 use crate::dialog::Dialog;
@@ -43,57 +43,29 @@ pub(crate) struct AnchorPrompt {
 
 #[cfg(feature = "shot")]
 thread_local! {
-    static SCRIPT_NOW: Cell<Option<StampTime>> = const { Cell::new(None) };
+    static SCRIPT_NOW: Cell<Option<LocalTime>> = const { Cell::new(None) };
 }
 
 #[cfg(feature = "shot")]
-pub(crate) fn set_script_now(ts: Option<StampTime>) {
+pub(crate) fn set_script_now(ts: Option<LocalTime>) {
     SCRIPT_NOW.with(|c| c.set(ts));
-}
-
-pub(crate) fn stamp_from_local(ts: LocalTimestamp) -> StampTime {
-    StampTime {
-        year: ts.year,
-        month: ts.month,
-        day: ts.day,
-        hour: ts.hour,
-        minute: ts.minute,
-        second: 0,
-        millisecond: 0,
-        offset_minutes: StampTime::now().offset_minutes,
-    }
 }
 
 fn env_now() -> Option<String> {
     std::env::var("MARKLORE_NOW").ok()
 }
 
-pub(crate) fn current_now() -> LocalTimestamp {
-    #[cfg(feature = "shot")]
-    if let Some(ts) = SCRIPT_NOW.with(Cell::get) {
-        return ts.to_local_timestamp();
-    }
-    if let Some(val) = env_now() {
-        if let Some(ts) = LocalTimestamp::parse_datetime(&val) {
-            return ts;
-        }
-    }
-    LocalTimestamp::now()
-}
-
-pub(crate) fn current_stamp_now() -> StampTime {
+pub(crate) fn current_now() -> LocalTime {
     #[cfg(feature = "shot")]
     if let Some(ts) = SCRIPT_NOW.with(Cell::get) {
         return ts;
     }
     if let Some(val) = env_now() {
-        if let Some(ts) = StampTime::parse(&val)
-            .or_else(|| LocalTimestamp::parse_datetime(&val).map(stamp_from_local))
-        {
+        if let Some(ts) = LocalTime::parse(&val) {
             return ts;
         }
     }
-    StampTime::now()
+    LocalTime::now()
 }
 
 /// Inserts `复制指向这里的链接` into the link section of the context menu

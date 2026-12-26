@@ -15,7 +15,6 @@ pub mod codeblock;
 pub mod collate;
 pub mod columns;
 mod collate_data;
-#[allow(unsafe_code)]
 pub mod ctxanchor;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod data_dir;
@@ -44,6 +43,8 @@ pub mod imginsert;
 pub mod index_list;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod library;
+#[allow(unsafe_code)]
+pub mod localtime;
 pub mod mathblock;
 pub mod mathdelim;
 pub mod merge;
@@ -51,7 +52,6 @@ pub mod model;
 pub mod outline;
 pub mod paths;
 pub mod preview_scan;
-#[allow(unsafe_code)]
 pub mod properties;
 pub mod quote;
 pub mod rawview;
