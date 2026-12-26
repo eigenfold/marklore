@@ -2032,28 +2032,11 @@ mod suite {
     }
 
     #[test]
-    fn index_hover_state_apply_fold_hover_and_quiet_clear() {
+    fn index_hover_state_shifts_with_its_slot_and_clears_quietly() {
         let mut st = super::super::hover::IndexHoverState::default();
-        assert!(st.apply_fold_hover("folder-a", false, false).is_none());
-        assert_eq!(st.hover_fold_key, None);
-
-        assert!(st.apply_fold_hover("folder-a", true, true).is_none());
-        assert_eq!(st.hover_fold_key.as_deref(), Some("folder-a"));
-        assert!(st.hover_fold_from_rail);
-
-        assert!(st.apply_fold_hover("folder-a", true, true).is_none());
-        assert!(st.apply_fold_hover("folder-b", false, false).is_none());
-        assert_eq!(st.hover_fold_key.as_deref(), Some("folder-a"));
-
-        st.apply_fold_hover("folder-a", false, true);
-        assert_eq!(st.hover_fold_key, None);
-        assert!(!st.hover_fold_from_rail);
-
         let bounds = gpui::Bounds::new(point(px(10.0), px(20.0)), gpui::size(px(300.0), px(28.0)));
         st.sync_geometry_sig((1, 0, 2), |_| None);
         st.record_slot_origin(0, point(px(0.0), px(100.0)));
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds);
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds);
         let shifted = super::super::hover::shift_bounds(
             bounds,
             point(px(0.0), px(100.0)),
@@ -2061,8 +2044,6 @@ mod suite {
         );
         assert_eq!(shifted.origin, point(px(10.0), px(-20.0)));
         assert_eq!(shifted.size, bounds.size);
-        st.sync_geometry_sig((1, 0, 2), |_| None);
-        assert!(st.apply_fold_hover("folder-a", true, true).is_none());
         st.sync_geometry_sig((2, 0, 2), |_| None);
         st.hover_row_ix_id = Some("ix-1".to_string());
         st.hover_excerpt_ix_id = Some("ix-1".to_string());
@@ -2551,19 +2532,6 @@ mod suite {
             make_entry_slot("stale", 2, false, false, "", Some("own:stale.md")),
         ];
         assert_eq!(affected_excerpt_slot_indices(&slots, &changed), vec![1, 6]);
-    }
-
-    #[test]
-    fn hover_state_clears_cached_rails_while_fold_moves() {
-        let mut st = super::super::hover::IndexHoverState::default();
-        let bounds = gpui::Bounds::new(point(px(10.0), px(20.0)), gpui::size(px(300.0), px(28.0)));
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".into())], bounds);
-        st.record_twisty(0, "folder-a".into(), bounds, false);
-        assert!(!st.fold_moving);
-        let _ = st.set_fold_moving(true);
-        assert!(st.fold_moving);
-        let _ = st.set_fold_moving(false);
-        assert!(!st.fold_moving);
     }
 
     #[test]
@@ -3218,9 +3186,9 @@ mod suite {
 
             let tw1 = f32::from(b.twisties.get(&group_a_id).expect("L1 twisty painted").center().x);
             let tw2 = f32::from(b.twisties.get(&child1_id).expect("L2 twisty painted").center().x);
-            // The guide runs down the right edge of its hit area, clear of the next twisty.
+            // The guide stands clear of the next twisty.
             let rail = b.rails.get(&group_a_fk).expect("rail 0 painted");
-            assert_eq!(rail.size.width, px(step));
+            assert_eq!(rail.size.width, px(crate::shell_style::sidebar::GUIDE));
             assert!(rail.right() <= b.twisties[&child1_id].left());
             assert_eq!(b.twisties[&child1_id].size, gpui::size(px(21.0), px(26.0)));
             let half_guide = crate::shell_style::sidebar::GUIDE * 0.5;

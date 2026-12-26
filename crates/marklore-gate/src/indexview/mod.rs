@@ -44,6 +44,7 @@ use crate::editor::{Editor, OpenDisposition};
 use crate::editor::hitmap::HitMap;
 use marklore_core::edit::Caret;
 use crate::find::FindInput;
+use crate::foldguide::{self, RowGuides};
 use crate::sectionfold::Level;
 pub(crate) use load::format_case_recovery_toast;
 #[cfg(test)]
@@ -620,6 +621,7 @@ pub(crate) struct IndexViewState {
     pub(crate) focused_ix_id: Option<String>,
     pub(crate) focused_action: Option<usize>,
     pub(crate) hover: Rc<RefCell<hover::IndexHoverState>>,
+    pub(crate) guides: Rc<RowGuides>,
     pub(crate) relocate: Option<RelocateMenu>,
     pub(crate) relocate_seq: u64,
     pub(crate) relocate_task: Option<Task<()>>,
@@ -706,6 +708,7 @@ impl IndexViewState {
             focused_ix_id: None,
             focused_action: None,
             hover: Rc::new(RefCell::new(hover::IndexHoverState::default())),
+            guides: Rc::default(),
             relocate: None,
             relocate_seq: 0,
             relocate_task: None,
@@ -1855,13 +1858,9 @@ impl Editor {
             ix.hover.borrow_mut().clear_row_hover(cx);
         }
         if let Some(ix) = &mut self.index_view {
-            let fold_moving = !ix.fold_clips.is_empty() || crate::motion::fold_has_active(cx.entity_id());
-            let mut hv = ix.hover.borrow_mut();
-            hv.sync_geometry_sig(ix.geometry_sig(), |id| {
+            ix.hover.borrow_mut().sync_geometry_sig(ix.geometry_sig(), |id| {
                 ix.slots.iter().position(|s| matches!(s, IndexSlot::Entry(r) if r.ix_id == id))
             });
-            hv.set_fold_moving(fold_moving);
-            drop(hv);
             ix.last_raw_open_block = raw_open;
             ix.last_details_sig = details_sig;
             ix.row_bounds.begin(ix.doc_rev);
@@ -1898,8 +1897,9 @@ impl Editor {
         if ix == 0 {
             wrap = wrap.pt(self.note_top_inset);
         }
-        if let Some(hover) = self.index_view.as_ref().map(|v| v.hover.clone()) {
-            wrap = wrap.child(
+        if let Some(view) = &self.index_view {
+            let hover = view.hover.clone();
+            wrap = wrap.child(view.guides.slot(ix).begin()).child(
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, _, _, _| {
@@ -1916,22 +1916,32 @@ impl Editor {
     pub(crate) fn render_index_overlays(
         &mut self,
         this: &Entity<Editor>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.is_index_view() {
             return None;
         }
-        let (hover, list_gen, fold_moving) = {
+        let (hover, guides, list_gen, fold_moving) = {
             let ix = self.index_view.as_ref()?;
             let moving = !ix.fold_clips.is_empty() || crate::motion::fold_has_active(cx.entity_id());
-            (ix.hover.clone(), ix.list_gen, moving)
+            (ix.hover.clone(), ix.guides.clone(), ix.list_gen, moving)
         };
         let popover = render::render_relocate_popover(self, this, cx);
+        let ed = this.clone();
+        let guides = foldguide::render_row_guides(
+            guides, self.list.clone(), fold_moving, self.toolbar_cover(), crate::theme::palette().reading_paper,
+            move |fold_key, window, cx| {
+                ed.update(cx, |e, cx| {
+                    window.focus(&e.focus, cx);
+                    render::toggle_index_fold_by_key(e, fold_key, cx);
+                });
+            },
+        );
         Some(
             div()
                 .absolute()
                 .inset_0()
+                .child(guides)
                 .child(hover::render_hover_overlay(
                     hover, self.list.clone(), list_gen, fold_moving, self.toolbar_cover(),
                     crate::indexrow::excerpt_size(self.index_layout().nav_size),

@@ -6,28 +6,11 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, EntityId, Font, FontWeight, ListState,
     MouseMoveEvent, Pixels, Point, Render, RenderOnce, SharedString, StyleRefinement, Task,
-    Transformation, WeakEntity, Window, canvas, div, px, radians,
+    WeakEntity, Window, canvas, div, px,
 };
 
-use crate::icons::{self, Icon};
-use crate::indexrow;
 use crate::motion;
 use crate::shell_style::{motion as motion_style, sidebar};
-
-#[derive(Clone, Copy)]
-struct TwistyPaint {
-    slot_ix: usize,
-    bounds: Bounds<Pixels>,
-    closed: bool,
-}
-
-#[derive(Clone, Copy)]
-struct RailPaint {
-    slot_ix: usize,
-    x: Pixels,
-    y: Pixels,
-    h: Pixels,
-}
 
 #[derive(Clone)]
 struct ExcerptPaint {
@@ -58,9 +41,6 @@ pub(crate) fn shift_bounds(
 
 #[derive(Default)]
 pub(crate) struct IndexHoverState {
-    pub(crate) hover_fold_key: Option<String>,
-    pub(crate) hover_fold_from_rail: bool,
-    pub(crate) fold_moving: bool,
     pub(crate) hover_row_ix_id: Option<String>,
     pointer_row_ix_id: Option<String>,
     pub(crate) hover_excerpt_ix_id: Option<String>,
@@ -71,8 +51,6 @@ pub(crate) struct IndexHoverState {
     slot_origins: HashMap<usize, Point<Pixels>>,
     /// The row of each slot, or its focused control, where it was painted.
     rows: HashMap<usize, Bounds<Pixels>>,
-    twisties: HashMap<String, TwistyPaint>,
-    rails: HashMap<String, HashMap<(String, usize), RailPaint>>,
     excerpts: HashMap<String, ExcerptPaint>,
 }
 
@@ -95,8 +73,6 @@ impl IndexHoverState {
         });
         self.slot_origins.clear();
         self.rows.clear();
-        self.twisties.clear();
-        self.rails.clear();
         self.excerpts.clear();
         if let Some((id, ex, origin)) = shown {
             self.slot_origins.insert(ex.slot_ix, origin);
@@ -125,56 +101,6 @@ impl IndexHoverState {
         self.slot_origins.insert(slot_ix, origin);
     }
 
-    pub(crate) fn record_twisty(
-        &mut self,
-        slot_ix: usize,
-        fold_key: String,
-        bounds: Bounds<Pixels>,
-        closed: bool,
-    ) {
-        if fold_key.is_empty() {
-            return;
-        }
-        self.twisties.insert(
-            fold_key,
-            TwistyPaint {
-                slot_ix,
-                bounds,
-                closed,
-            },
-        );
-    }
-
-    pub(crate) fn record_row_rails(
-        &mut self,
-        slot_ix: usize,
-        row_id: &str,
-        ancestor_rails: &[(usize, String)],
-        row_bounds: Bounds<Pixels>,
-    ) {
-        if ancestor_rails.is_empty() {
-            return;
-        }
-        for (anc_depth, anc_key) in ancestor_rails {
-            if anc_key.is_empty() {
-                continue;
-            }
-            let x = row_bounds.origin.x + px(indexrow::rail_axis_x_px(*anc_depth));
-            self.rails
-                .entry(anc_key.clone())
-                .or_default()
-                .insert(
-                    (row_id.to_string(), *anc_depth),
-                    RailPaint {
-                        slot_ix,
-                        x,
-                        y: row_bounds.origin.y,
-                        h: row_bounds.size.height,
-                    },
-                );
-        }
-    }
-
     pub(crate) fn record_excerpt(
         &mut self,
         slot_ix: usize,
@@ -192,17 +118,6 @@ impl IndexHoverState {
                 font,
             },
         );
-    }
-
-    pub(crate) fn set_fold_moving(&mut self, moving: bool) {
-        if self.fold_moving == moving {
-            return;
-        }
-        self.fold_moving = moving;
-        if moving {
-            self.rails.clear();
-            self.twisties.clear();
-        }
     }
 
     pub(crate) fn clear_row_hover_quiet(&mut self) {
@@ -230,37 +145,6 @@ impl IndexHoverState {
             .map(|e| e.entity_id())
     }
 
-    pub(crate) fn apply_fold_hover(
-        &mut self,
-        fold_key: &str,
-        on: bool,
-        from_rail: bool,
-    ) -> Option<EntityId> {
-        let next = on.then(|| fold_key.to_string());
-        if !(on || self.hover_fold_key.as_deref() == Some(fold_key)) {
-            return None;
-        }
-        let next_from_rail = on && from_rail;
-        if self.hover_fold_key == next && self.hover_fold_from_rail == next_from_rail {
-            return None;
-        }
-        self.hover_fold_key = next;
-        self.hover_fold_from_rail = next_from_rail;
-        self.overlay_id()
-    }
-
-    pub(crate) fn set_fold_hover(
-        state: &Rc<RefCell<Self>>,
-        fold_key: &str,
-        on: bool,
-        from_rail: bool,
-        cx: &mut App,
-    ) {
-        if let Some(id) = state.borrow_mut().apply_fold_hover(fold_key, on, from_rail) {
-            cx.notify(id);
-        }
-    }
-
     pub(crate) fn set_row_pointer_hover(
         state: &Rc<RefCell<Self>>,
         ix_id: &str,
@@ -283,11 +167,9 @@ impl IndexHoverState {
         let notify_id = {
             let mut st = state.borrow_mut();
             let had_excerpt = st.hover_excerpt_ix_id.take().is_some();
-            let had_fold = st.hover_fold_key.take().is_some();
-            st.hover_fold_from_rail = false;
             st.hover_row_ix_id = None;
             st.hover_excerpt_timer = None;
-            (had_excerpt || had_fold).then(|| st.overlay_id()).flatten()
+            had_excerpt.then(|| st.overlay_id()).flatten()
         };
         if let Some(id) = notify_id {
             cx.notify(id);
@@ -366,6 +248,8 @@ struct OverlayProps {
     list_gen: u64,
     excerpt_size: f32,
     theme: crate::theme::Theme,
+    /// Not read by the view: it renders again, and places the excerpt anew,
+    /// when a fold starts and when it stops moving.
     fold_moving: bool,
     toolbar_cover: Pixels,
 }
@@ -393,9 +277,9 @@ impl IndexHoverOverlayView {
 
 impl Render for IndexHoverOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hover, list, prop_moving, toolbar_cover) = {
+        let (hover, list, toolbar_cover) = {
             let pr = self.props.borrow();
-            (pr.hover.clone(), pr.list.clone(), pr.fold_moving, pr.toolbar_cover)
+            (pr.hover.clone(), pr.list.clone(), pr.toolbar_cover)
         };
         let origin_hover = hover.clone();
         let list_mv = list.clone();
@@ -439,51 +323,16 @@ impl Render for IndexHoverOverlayView {
         .inset_0();
 
         let vp = motion::uncovered_viewport(list.viewport_bounds(), toolbar_cover);
-        let (overlay_origin, rail_hits, twisty_hit, excerpt_hit) = {
+        let (overlay_origin, excerpt_hit) = {
             let mut st = hover.borrow_mut();
             st.overlay_view = Some(cx.weak_entity());
             if vp.size.width <= px(0.0) || vp.size.height <= px(0.0) {
-                (st.overlay_origin.get(), None, None, None)
+                (st.overlay_origin.get(), None)
             } else {
                 let live_origin = |slot_ix: usize| -> Option<(Point<Pixels>, Point<Pixels>)> {
                     let painted = st.slot_origins.get(&slot_ix).copied()?;
                     let live = list.bounds_for_item(slot_ix)?;
                     Some((painted, live.origin))
-                };
-                let suppress_fold_chrome = prop_moving || st.fold_moving;
-                let fold_key = (!suppress_fold_chrome).then(|| st.hover_fold_key.clone()).flatten();
-                let rails = fold_key.as_ref().and_then(|fk| {
-                    let entries = st.rails.get(fk)?;
-                    let shifted: Vec<RailPaint> = entries
-                        .values()
-                        .filter_map(|r| {
-                            let (po, lo) = live_origin(r.slot_ix)?;
-                            let origin = shift_point(gpui::point(r.x, r.y), po, lo);
-                            if origin.y + r.h <= vp.top() || origin.y >= vp.bottom() {
-                                return None;
-                            }
-                            Some(RailPaint {
-                                slot_ix: r.slot_ix,
-                                x: origin.x,
-                                y: origin.y,
-                                h: r.h,
-                            })
-                        })
-                        .collect();
-                    (!shifted.is_empty()).then_some(shifted)
-                });
-                let twisty = if st.hover_fold_from_rail {
-                    fold_key.as_ref().and_then(|fk| {
-                        let tw = st.twisties.get(fk).copied()?;
-                        let (po, lo) = live_origin(tw.slot_ix)?;
-                        let bounds = shift_bounds(tw.bounds, po, lo);
-                        if bounds.bottom() <= vp.top() || bounds.top() >= vp.bottom() {
-                            return None;
-                        }
-                        Some(TwistyPaint { bounds, ..tw })
-                    })
-                } else {
-                    None
                 };
                 let excerpt = st.hover_excerpt_ix_id.as_ref().and_then(|id| {
                     let ex = st.excerpts.get(id)?;
@@ -494,85 +343,45 @@ impl Render for IndexHoverOverlayView {
                     }
                     Some((id.clone(), ExcerptPaint { bounds, ..ex.clone() }))
                 });
-                (st.overlay_origin.get(), rails, twisty, excerpt)
+                (st.overlay_origin.get(), excerpt)
             }
         };
 
-        let has_content = rail_hits.is_some() || twisty_hit.is_some() || excerpt_hit.is_some();
-        let mut root = div().size_full().child(origin_el);
-        if !has_content {
+        let root = div().size_full().child(origin_el);
+        let Some((ix_id, slot)) = excerpt_hit else {
             return root.into_any_element();
-        }
+        };
 
         let p = crate::theme::palette();
         let ox = overlay_origin.x;
         let oy = overlay_origin.y;
-        let mut clip = div()
+        let ex_el = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .font(slot.font)
+            .text_size(px(self.props.borrow().excerpt_size))
+            .line_height(px(sidebar::NOTE_LINE))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(p.muted)
+            .child(slot.text);
+        let faded = motion::fade(
+            SharedString::from(format!("ix-ex-fade:{ix_id}")),
+            ex_el,
+            motion_style::FAST,
+            cx,
+        );
+        let clip = div()
             .debug_selector(|| "ix-hover-clip".into())
             .absolute()
             .left(vp.origin.x - ox)
             .top(vp.origin.y - oy)
             .w(vp.size.width)
             .h(vp.size.height)
-            .overflow_hidden();
-
-        if let Some(rails) = rail_hits {
-            for r in rails {
-                clip = clip.child(
-                    div()
-                        .absolute()
-                        .left(r.x - vp.origin.x)
-                        .top(r.y - vp.origin.y)
-                        .w(px(sidebar::GUIDE))
-                        .h(r.h)
-                        .bg(p.accent),
-                );
-            }
-        }
-
-        if let Some(tw) = twisty_hit {
-            let glyph = icons::icon(Icon::ChevronRight, sidebar::ARROW_SIZE, p.ink)
-                .with_transformation(if !tw.closed {
-                    Transformation::rotate(radians(std::f32::consts::FRAC_PI_2))
-                } else {
-                    Transformation::default()
-                });
-            clip = clip.child(
-                div()
-                    .absolute()
-                    .left(tw.bounds.origin.x - vp.origin.x)
-                    .top(tw.bounds.origin.y - vp.origin.y)
-                    .w(tw.bounds.size.width)
-                    .h(tw.bounds.size.height)
-                    .pl(px(sidebar::ROW_LEFT))
-                    .pr(px(sidebar::ARROW_GAP))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(glyph),
-            );
-        }
-
-        if let Some((ix_id, slot)) = excerpt_hit {
-            let ex_el = div()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .font(slot.font)
-                .text_size(px(self.props.borrow().excerpt_size))
-                .line_height(px(sidebar::NOTE_LINE))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(p.muted)
-                .child(slot.text);
-            let faded = motion::fade(
-                SharedString::from(format!("ix-ex-fade:{ix_id}")),
-                ex_el,
-                motion_style::FAST,
-                cx,
-            );
-            clip = clip.child(
+            .overflow_hidden()
+            .child(
                 div()
                     .debug_selector(|| "ix-hover-excerpt".into())
                     .absolute()
@@ -582,10 +391,7 @@ impl Render for IndexHoverOverlayView {
                     .h(slot.bounds.size.height)
                     .child(faded),
             );
-        }
-
-        root = root.child(clip);
-        root.into_any_element()
+        root.child(clip).into_any_element()
     }
 }
 

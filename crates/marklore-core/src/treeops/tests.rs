@@ -269,12 +269,15 @@ mod suite {
         fs::create_dir_all(&dir).unwrap();
         let backups = dir.join("_backups");
         let drafts = HashMap::new();
-        let now = crate::ctxanchor::LocalTimestamp {
+        let now = crate::localtime::LocalTime {
             year: 2026,
             month: 3,
             day: 14,
             hour: 9,
             minute: 5,
+            second: 0,
+            millisecond: 0,
+            offset_minutes: 0,
         };
 
         let (plain_path, _) =

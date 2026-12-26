@@ -83,6 +83,8 @@ impl Proposals {
         let vp_w = f32::from(window.viewport_size().width);
 
         let list_state_smooth = list_state.clone();
+        let smooth = active.smooth.clone();
+        let scrollbar = active.scrollbar.render(active.list.clone(), ed.style.color, smooth.clone());
         let body_list = list(list_state, move |ix, window, cx| {
             let prop_read = prop_entity.read(cx);
             let Some(active) = prop_read.active.as_ref() else {
@@ -145,7 +147,9 @@ impl Proposals {
             }
             row
         })
-        .size_full();
+        .size_full()
+        // On the list itself: the wheel then turns it over the scrollbar and the marks too.
+        .px(px(space::S6));
 
         let rail = (!is_note && !change_row.is_empty()).then(|| {
             render_change_rail(
@@ -163,28 +167,29 @@ impl Proposals {
         Some(
             div()
                 .id("proposal-review-pane")
+                .debug_selector(|| "proposal-review-pane".into())
                 .key_context("ProposalReview")
                 .track_focus(&focus)
                 .relative()
                 .size_full()
                 .bg(p.reading_paper)
-                .on_action(action_shell::<ProposalScrollUp>(&weak, |s, _, cx| {
-                    s.scroll_proposal_review(ReviewScrollDir::Up, cx);
+                .on_action(action_shell::<ProposalScrollUp>(&weak, |s, window, cx| {
+                    s.scroll_proposal_review(ReviewScrollDir::Up, window, cx);
                 }))
-                .on_action(action_shell::<ProposalScrollDown>(&weak, |s, _, cx| {
-                    s.scroll_proposal_review(ReviewScrollDir::Down, cx);
+                .on_action(action_shell::<ProposalScrollDown>(&weak, |s, window, cx| {
+                    s.scroll_proposal_review(ReviewScrollDir::Down, window, cx);
                 }))
-                .on_action(action_shell::<ProposalScrollPageUp>(&weak, |s, _, cx| {
-                    s.scroll_proposal_review(ReviewScrollDir::PageUp, cx);
+                .on_action(action_shell::<ProposalScrollPageUp>(&weak, |s, window, cx| {
+                    s.scroll_proposal_review(ReviewScrollDir::PageUp, window, cx);
                 }))
-                .on_action(action_shell::<ProposalScrollPageDown>(&weak, |s, _, cx| {
-                    s.scroll_proposal_review(ReviewScrollDir::PageDown, cx);
+                .on_action(action_shell::<ProposalScrollPageDown>(&weak, |s, window, cx| {
+                    s.scroll_proposal_review(ReviewScrollDir::PageDown, window, cx);
                 }))
-                .on_action(action_shell::<ProposalScrollTop>(&weak, |s, _, cx| {
-                    s.scroll_proposal_review(ReviewScrollDir::Top, cx);
+                .on_action(action_shell::<ProposalScrollTop>(&weak, |s, window, cx| {
+                    s.scroll_proposal_review(ReviewScrollDir::Top, window, cx);
                 }))
-                .on_action(action_shell::<ProposalScrollBottom>(&weak, |s, _, cx| {
-                    s.scroll_proposal_review(ReviewScrollDir::Bottom, cx);
+                .on_action(action_shell::<ProposalScrollBottom>(&weak, |s, window, cx| {
+                    s.scroll_proposal_review(ReviewScrollDir::Bottom, window, cx);
                 }))
                 .on_action(action_shell::<ProposalTab>(&weak, |s, _, cx| {
                     s.tab_proposal_review(false, cx);
@@ -228,15 +233,16 @@ impl Proposals {
                     div()
                         .relative()
                         .size_full()
-                        .px(px(space::S6))
                         .child(body_list)
-                        .child(crate::smooth_scroll::wheel_for_list(
+                        .child(crate::smooth_scroll::wheel_for_scroller(
                             "proposal-review-smooth",
                             list_state_smooth,
+                            smooth,
                             None,
                         )),
                 )
                 .children(rail)
+                .child(scrollbar)
                 .into_any_element(),
         )
     }
@@ -1033,7 +1039,8 @@ fn render_change_rail(
         .absolute()
         .top_0()
         .bottom_0()
-        .right_0()
+        // Beside the scrollbar's lane, within the pane's side padding.
+        .right(px(crate::scrollbar::HIT_W))
         .w(px(space::S3));
 
     for (i, &row_ix) in change_row.iter().enumerate() {
@@ -1044,6 +1051,7 @@ fn render_change_rail(
         let bar_col = bar_color_for(kind, state == ChangeState::Rejected, pp, p);
         let mut mark = div()
             .id(SharedString::from(format!("proposal-rail-mark:{i}")))
+            .debug_selector(|| format!("proposal-rail-mark:{i}"))
             .absolute()
             .top(px(top))
             .right(px(if is_cur { 0.0 } else { space::INSET_HAIR }))

@@ -28,6 +28,7 @@ use marklore_core::library;
 use marklore_core::treeops;
 
 use crate::editor::OpenDisposition;
+use crate::foldguide::{self, RowGuides, SlotGuide};
 use crate::indexrow;
 use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
@@ -531,7 +532,7 @@ pub(crate) struct StartContents {
     scrollbar: Rc<crate::scrollbar::Scrollbar>,
     /// Hidden since last drawn: folders shown again are read again.
     stale: bool,
-    hover: Option<String>,
+    guides: Rc<RowGuides>,
     /// The preview card, and the row it is open for: that row stays lit.
     peek: Option<(Entity<NotePeek>, Subscription)>,
     peek_open: Option<String>,
@@ -735,7 +736,7 @@ impl StartContents {
             smooth,
             scrollbar: Rc::new(crate::scrollbar::Scrollbar::default()),
             stale: false,
-            hover: None,
+            guides: Rc::default(),
             peek: None,
             peek_open: None,
             on_open: None,
@@ -1018,11 +1019,14 @@ impl StartContents {
         self.focus.clone()
     }
 
-    /// The start page left the window: what is shown next time is read again.
+    /// The start page left the window: it stops scrolling, and what is shown next time is read again.
     pub(crate) fn hidden(&mut self, cx: &mut Context<Self>) {
-        if !self.stale
-            && let Some((peek, _)) = &self.peek
-        {
+        if self.stale {
+            return;
+        }
+        self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
+        if let Some((peek, _)) = &self.peek {
             // Called while the window is drawn: the card goes with the next frame.
             let (peek, list) = (peek.clone(), cx.entity_id());
             cx.defer(move |cx| peek.update(cx, |p, cx| p.close_contents(Some(list), cx)));
@@ -1464,7 +1468,8 @@ impl StartContents {
         self.sanitize_kb_focus();
     }
 
-    fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, in_fold_clip: bool, cx: &App) -> AnyElement {
+    /// `guide`: where the row notes its fold guide lines; `None` for a row in a moving fold.
+    fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, guide: Option<&SlotGuide>, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
         let is_group = row.kind == Kind::Group;
         let is_missing = row.kind == Kind::Missing;
@@ -1480,13 +1485,10 @@ impl StartContents {
         };
         let look = indexrow::row_look(kind, row.unlisted, self.nav_size, p);
         let id_base = format!("start-ix:{}", row.id_path);
-        let lit = self.hover.as_deref() == Some(row.fold_key.as_str());
         let focused = matches!(&self.kb_focus, Some(StartFocus::Row(fk)) if fk == &row.fold_key);
 
         let fk = row.fold_key.clone();
-        let fk_h = row.fold_key.clone();
         let closed = row.closed;
-        let tw_hover = this.clone();
         let tw_click = this.clone();
         #[cfg(feature = "shot")]
         let twisty_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>> = {
@@ -1499,14 +1501,11 @@ impl StartContents {
         let twisty = indexrow::render_twisty(
             SharedString::from(format!("{id_base}:twisty")),
             SharedString::from(format!("{id_base}:arrow")),
-            SharedString::from(format!("{id_base}:twg")),
             row.expandable,
             closed,
-            lit,
+            &row.fold_key,
+            guide,
             p,
-            move |on, _, cx| {
-                let _ = tw_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
-            },
             move |_, cx| {
                 let _ = tw_click.update(cx, |s, cx| {
                     s.kb_focus = None;
@@ -1570,7 +1569,7 @@ impl StartContents {
         let fold_key = row.fold_key.clone();
         let expandable = row.expandable;
         let click_this = this.clone();
-        let menu = self.shell_weak.clone().filter(|_| !in_fold_clip).zip(row.kind.menu_target());
+        let menu = self.shell_weak.clone().filter(|_| guide.is_some()).zip(row.kind.menu_target());
 
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut row_div = indexrow::row_shell(
@@ -1647,8 +1646,6 @@ impl StartContents {
             );
         }
 
-        let this_hover = this.clone();
-        let this_click = this.clone();
         #[cfg(feature = "shot")]
         let rail_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>> = {
             let map = self.shot_bounds.clone();
@@ -1657,17 +1654,9 @@ impl StartContents {
             }))
         };
         let rails = indexrow::render_ancestor_rails(
-            "start-ix:rail",
-            &row.id_path,
             &row.ancestor_rails,
-            self.hover.as_deref(),
+            guide,
             p,
-            move |fk_h, on, _, cx| {
-                let _ = this_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
-            },
-            move |fk, _, cx| {
-                let _ = this_click.update(cx, |s, cx| s.set_closed(fk, true, cx));
-            },
             #[cfg(feature = "shot")]
             rail_bounds,
         );
@@ -1679,16 +1668,6 @@ impl StartContents {
             row.top_pad,
             None,
         )
-    }
-
-    fn set_hover(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
-        let next = on.then(|| key.to_string());
-        if on || self.hover.as_deref() == Some(key) {
-            if self.hover != next {
-                self.hover = next;
-                cx.notify();
-            }
-        }
     }
 
     #[cfg(feature = "shot")]
@@ -1848,6 +1827,22 @@ impl Render for StartContents {
         let shell_weak = self.shell_weak.clone();
         let recent = self.recent_shown.clone();
         let library = !self.roots.is_empty();
+        let fold_moving = !self.fold_clips.is_empty() || crate::motion::fold_has_active(owner);
+        let guide_entity = entity.clone();
+        let guides = foldguide::render_row_guides(
+            self.guides.clone(),
+            self.list.clone(),
+            fold_moving,
+            px(0.0),
+            p.paper,
+            move |fold_key, w, cx| {
+                guide_entity.update(cx, |s, cx| {
+                    w.focus(&s.focus, cx);
+                    s.clear_kb_focus(cx);
+                    s.set_closed(fold_key.to_string(), true, cx);
+                });
+            },
+        );
 
         div()
             .id("start-page")
@@ -1905,7 +1900,8 @@ impl Render for StartContents {
                         return div().into_any_element();
                     };
                     let is_last = row_ix + 1 == sc.flat_rows.len();
-                    let row_el = sc.render_flat_row(&weak, row, false, cx);
+                    let guide = sc.guides.slot(ix);
+                    let row_el = sc.render_flat_row(&weak, row, Some(&guide), cx);
                     let key = crate::motion::FoldKey::StartGroup(row.fold_key.clone());
                     let fold_clip = sc.fold_clips.get(&key).and_then(|children| {
                         indexrow::render_fold_clip(
@@ -1914,13 +1910,15 @@ impl Render for StartContents {
                             children.len(),
                             sc.cached_vp_h,
                             |i| row_step(&children[i]),
-                            |i| sc.render_flat_row(&weak, &children[i], true, cx),
+                            |i| sc.render_flat_row(&weak, &children[i], None, cx),
                         )
                     });
                     div()
+                        .relative()
                         .w_full()
                         .flex()
                         .justify_center()
+                        .child(guide.begin())
                         .child(
                             div()
                                 .w(px(css::LIB_WIDTH))
@@ -1934,6 +1932,7 @@ impl Render for StartContents {
                 })
                 .size_full(),
             )
+            .child(guides)
             .child({
                 let guard = entity.clone();
                 gpui::canvas(
@@ -3386,6 +3385,33 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn leaving_the_start_page_stops_its_glide() {
+        let dir = fixture("glide");
+        let index: String = (0..300).map(|n| format!("- [Note{n:03}](n{n:03}.md)\n")).collect();
+        std::fs::write(dir.path().join("_目录.md"), index).unwrap();
+        let root = dir.path().to_path_buf();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (sc, vcx) = cx.add_window_view(move |_, cx| {
+            let mut s = StartContents::new(cx);
+            s.folds.clear();
+            s.roots = vec![root];
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            sc.update(cx, |s, cx| {
+                s.page_scroll(true, w, cx);
+                assert!(s.smooth.is_animating());
+                s.hidden(cx);
+                assert!(!s.smooth.is_animating());
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn an_open_start_page_follows_navigation_size_and_keeps_the_place() {
         use gpui::{ListOffset, size};
 
@@ -3536,9 +3562,9 @@ mod tests {
             let group_fk = s.flat_rows.iter().find(|r| r.title == "GroupA").unwrap().fold_key.clone();
             let tw1 = f32::from(b.twisties.get("Live Root").expect("L1 twisty painted").center().x);
             let tw2 = f32::from(b.twisties.get("GroupA").expect("L2 twisty painted").center().x);
-            // The guide runs down the right edge of its hit area, clear of the next twisty.
+            // The guide stands clear of the next twisty.
             let rail = b.rails.get(&root_fk).expect("rail 0 painted");
-            assert_eq!(rail.size.width, px(step));
+            assert_eq!(rail.size.width, px(sidebar::GUIDE));
             assert!(rail.right() <= b.twisties["GroupA"].left());
             assert_eq!(b.twisties["GroupA"].size, size(px(21.0), px(26.0)));
             let r0 = f32::from(rail.right()) - sidebar::GUIDE * 0.5;
@@ -3723,6 +3749,70 @@ mod tests {
                 assert!(s.folder_entry(&upper, false, cx).is_none());
                 assert!(s.loaded.len() == 1);
             });
+        });
+    }
+
+    /// The lines of the start page's contents are those of an index page.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_line_stays_lit_along_its_rows_and_a_press_on_it_folds() {
+        use gpui::{Modifiers, Point, VisualTestContext, point, size};
+
+        let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-guide-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let mut index = String::from("# Guide Root\n\n");
+        for n in 1..=6 {
+            index.push_str(&format!("- [Note{n}](n{n}.md)\n"));
+            std::fs::write(dir.path().join(format!("n{n}.md")), format!("# Note{n}\n")).unwrap();
+        }
+        std::fs::write(dir.path().join("_目录.md"), index).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let root = dir.path().to_path_buf();
+        let (sc, vcx) = cx.add_window_view(move |window, cx| {
+            let mut s = StartContents::new(cx);
+            s.folds.clear();
+            s.roots = vec![root];
+            window.focus(&s.focus, cx);
+            s
+        });
+        vcx.simulate_resize(size(px(900.0), px(1000.0)));
+        vcx.run_until_parked();
+        let on_line = |vcx: &mut VisualTestContext, title: &str| {
+            vcx.update(|_, cx| {
+                let s = sc.read(cx);
+                let bounds = s.shot_bounds.borrow();
+                let line = bounds.rails.get(&s.flat_rows[0].fold_key).expect("the line is painted");
+                point(line.center().x, bounds.rows.get(title).expect("the row is painted").center().y)
+            })
+        };
+        let lit = |vcx: &mut VisualTestContext| vcx.update(|_, cx| sc.read(cx).guides.drawn_key());
+        let lit_at = |vcx: &mut VisualTestContext, at: Point<Pixels>| {
+            vcx.simulate_mouse_move(at, None, Modifiers::default());
+            vcx.run_until_parked();
+            lit(vcx)
+        };
+        let root_key = vcx.update(|_, cx| sc.read(cx).flat_rows[0].fold_key.clone());
+        let (from, to) = (on_line(vcx, "Note1"), on_line(vcx, "Note6"));
+        let mut at = from;
+        while at.y < to.y {
+            assert_eq!(lit_at(vcx, at).as_ref(), Some(&root_key), "{at:?}, from {from:?} to {to:?}");
+            at.y += px(5.0);
+        }
+        vcx.simulate_keystrokes("ctrl-f9");
+        assert_eq!(lit(vcx).as_ref(), Some(&root_key), "after a key");
+        assert_eq!(lit_at(vcx, point(to.x - px(10.0), to.y)).as_ref(), Some(&root_key));
+        assert_eq!(lit_at(vcx, point(to.x - px(13.0), to.y)), None);
+
+        lit_at(vcx, to);
+        vcx.simulate_mouse_down(to, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = sc.read(cx);
+            assert!(s.flat_rows[0].closed, "folded before the button comes up");
+            assert!(s.flat_rows.iter().all(|row| row.title != "Note1"));
         });
     }
 }

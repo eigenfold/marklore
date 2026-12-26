@@ -43,12 +43,13 @@ use crate::floating::{
 };
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
-use crate::scrollbar::OVERDRAW;
+use crate::scrollbar::{OVERDRAW, Scrollbar};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
     ChromeInsets, elevation, layout, radius, space, tabular_nums, typography, ui_font,
 };
+use crate::smooth_scroll::SmoothScroller;
 use crate::theme::{self, ProposalPalette};
 use crate::tooltip::Tooltip;
 
@@ -123,6 +124,8 @@ pub(crate) struct ActiveReview {
     pub focus: FocusHandle,
     pub bar_focus: Option<ReviewFocus>,
     pub list: ListState,
+    scrollbar: Rc<Scrollbar>,
+    smooth: Rc<SmoothScroller>,
     rail_height: Rc<Cell<f32>>,
     last_diagram_compiles: Cell<u64>,
     cache: RefCell<Option<CachedView>>,
@@ -211,9 +214,12 @@ impl ActiveReview {
                 (CachedBody::Source(src), row_count, change_row, change_kinds)
             }
         };
-        let reset_list = guard
-            .as_ref()
+        let old = guard.as_ref();
+        let reset_list = old
             .is_none_or(|old| old.row_count != row_count || old.key.render != key.render || old.key.scope != key.scope);
+        if reset_list || old.is_some_and(|old| old.key.font_bits != key.font_bits) {
+            self.stop_scrolling();
+        }
         if reset_list {
             self.list.reset(row_count);
         }
@@ -231,8 +237,24 @@ impl ActiveReview {
             && let Some(&row) = cache.change_row.get(self.at)
             && row < cache.row_count
         {
+            self.stop_scrolling();
             self.list.scroll_to_reveal_item(row);
         }
+    }
+
+    /// Ends the glide and lets go of a held thumb: the rows change, or
+    /// something else places the page.
+    fn stop_scrolling(&self) {
+        self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
+    }
+}
+
+/// A review left, switched or withdrawn stops its glide: its frames would
+/// draw the window again for a page nobody shows.
+impl Drop for ActiveReview {
+    fn drop(&mut self) {
+        self.stop_scrolling();
     }
 }
 
@@ -378,21 +400,24 @@ impl Proposals {
         cx.notify();
     }
 
-    pub(crate) fn scroll_review(&mut self, dir: ReviewScrollDir, cx: &mut Context<Self>) {
+    pub(crate) fn scroll_review(&mut self, dir: ReviewScrollDir, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = &self.active else { return };
         let view_h = active.rail_height.get().max(160.0);
         let page = (view_h * 0.85).max(160.0);
         let line = space::S6 * 2.0;
         match dir {
-            ReviewScrollDir::Up => active.list.scroll_by(px(-line)),
-            ReviewScrollDir::Down => active.list.scroll_by(px(line)),
-            ReviewScrollDir::PageUp => active.list.scroll_by(px(-page)),
-            ReviewScrollDir::PageDown => active.list.scroll_by(px(page)),
-            ReviewScrollDir::Top => active.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }),
+            ReviewScrollDir::Up => active.smooth.scroll_by(-line, window, cx),
+            ReviewScrollDir::Down => active.smooth.scroll_by(line, window, cx),
+            ReviewScrollDir::PageUp => active.smooth.scroll_by(-page, window, cx),
+            ReviewScrollDir::PageDown => active.smooth.scroll_by(page, window, cx),
+            // The ends are jumps, as on the start page: a glide only knows the estimated length.
+            ReviewScrollDir::Top => {
+                active.stop_scrolling();
+                active.list.scroll_to(ListOffset::default());
+            }
             ReviewScrollDir::Bottom => {
-                let last = active.list.item_count().saturating_sub(1);
-                active.list.scroll_to_reveal_item(last);
-                active.list.scroll_by(px(view_h * 2.0));
+                active.stop_scrolling();
+                active.list.scroll_to_end();
             }
         }
         cx.notify();
@@ -926,6 +951,9 @@ impl Proposals {
         };
         let at = prev.map_or(0, |a| a.at.min(max_at));
         let focus = prev.map_or_else(|| cx.focus_handle(), |a| a.focus.clone());
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
+        // The window's view draws the pane, so it is the one a glide draws again.
+        let smooth = Rc::new(SmoothScroller::for_view(list.clone(), self.shell.entity_id()));
         let active = ActiveReview {
             tab_id,
             proposal_id: prop.id.clone(),
@@ -941,7 +969,9 @@ impl Proposals {
             saved_anchor: kept_anchor,
             focus: focus.clone(),
             bar_focus: None,
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            list,
+            scrollbar: Rc::default(),
+            smooth,
             rail_height: Rc::new(Cell::new(0.0)),
             last_diagram_compiles: Cell::new(crate::diagram_view::stats().compiles),
             cache: RefCell::new(None),
@@ -959,9 +989,9 @@ impl Proposals {
         self.reject_menu = None;
         self.reject_menu_bounds.set(None);
         self.reason_popup = None;
-        let gone = self.active.take()?;
+        let mut gone = self.active.take()?;
         cx.notify();
-        Some((gone.tab_id, gone.saved_anchor))
+        Some((gone.tab_id, gone.saved_anchor.take()))
     }
 
     pub(crate) fn set_look(
@@ -2485,6 +2515,204 @@ mod tests {
             assert!(p.has_bar_for_tab(editor.entity_id(), Some(&ed.file)));
             assert!(p.note_decision(&id) == Some(Verdict::Accept), "the decision made is kept");
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The review's own scrollbar: there when its rows are taller than the
+    /// pane, beside the rail of changes, and it moves the review alone.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_long_review_has_a_scrollbar_of_its_own() {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext};
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-scrollbar-{}", std::process::id()));
+        let filler: String = (0..120).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("Alpha line.\n\n{filler}Beta line.\n"),
+            &[&[("Alpha line.", "Alpha revised."), ("Beta line.", "Beta revised.")]],
+        );
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.ai_marks.proposals.read(cx).list()[0].id.clone();
+                s.enter_proposal_review(&id, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let parts = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                let active = s.ai_marks.proposals.read(cx).active.as_ref().expect("a review");
+                (active.list.clone(), active.scrollbar.clone(), s.editor().unwrap().read(cx).list.clone())
+            })
+        };
+        let look = |vcx: &mut VisualTestContext, render, scope| {
+            vcx.update(|_, cx| shell.update(cx, |s, cx| s.set_proposal_look(Some(render), Some(scope), cx)));
+            vcx.run_until_parked();
+        };
+        let page = |list: &ListState| {
+            let (offset, content, view) = crate::scrollbar::estimated_metrics(list);
+            offset / (content - view)
+        };
+        let (list, bar, note) = parts(vcx);
+        let note_top = note.logical_scroll_top();
+        let pane = vcx.debug_bounds("proposal-review-pane").expect("the pane is painted");
+        // The thumb's middle, and that of the first mark of the rail.
+        let places = |vcx: &mut VisualTestContext| {
+            let (top, h, _, x) = bar.snapshot().expect("the rows are taller than the pane");
+            assert!(x < pane.right() && x > pane.right() - px(crate::scrollbar::HIT_W), "{x:?} in {pane:?}");
+            let mark = vcx.debug_bounds("proposal-rail-mark:0").expect("the rail is painted");
+            assert!(mark.right() <= pane.right() - px(crate::scrollbar::HIT_W), "{mark:?} lies under the scrollbar");
+            (point(x, top + h * 0.5), mark.center())
+        };
+        // The thumb taken to the middle of the pane, the button still down.
+        let hold = |vcx: &mut VisualTestContext| {
+            let (grab, _) = places(vcx);
+            vcx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+            let to = point(grab.x, pane.center().y);
+            vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            let (top, h, _, _) = bar.snapshot().unwrap();
+            assert!((top + h * 0.5 - to.y).abs() < px(1.0), "{top:?} + {h:?} / 2 at {to:?}");
+            assert!((page(&list) - 0.5).abs() < 0.1, "the page is at {}", page(&list));
+            assert!(bar.is_held());
+            to
+        };
+        look(vcx, RenderKind::Rendered, ScopeKind::Full);
+        let to = hold(vcx);
+        // Another long text lets go of the thumb, and the button is still down.
+        look(vcx, RenderKind::Source, ScopeKind::Full);
+        assert!(bar.snapshot().is_some() && !bar.is_held());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        let to = hold(vcx);
+        // So do the two changed passages alone, which fit.
+        look(vcx, RenderKind::Source, ScopeKind::Changes);
+        assert!(!bar.is_held());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert!(bar.snapshot().is_none(), "nothing to scroll");
+
+        // The keys bound to the review, and the wheel over the text, the
+        // thumb and the rail, move the same page.
+        look(vcx, RenderKind::Rendered, ScopeKind::Full);
+        let key = |vcx: &mut VisualTestContext, keys: &str| {
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+            page(&list)
+        };
+        let wheel = |vcx: &mut VisualTestContext, position| {
+            vcx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                ..Default::default()
+            });
+            vcx.run_until_parked();
+            page(&list)
+        };
+        let end = key(vcx, "end");
+        assert!(end > 0.99, "the end is at {end}");
+        assert_eq!(key(vcx, "home"), 0.0);
+        let one = key(vcx, "pagedown");
+        assert!(one > 0.0);
+        let two = key(vcx, "down");
+        assert!(two > one, "{one} to {two}");
+        let mut at = two;
+        let (thumb, mark) = places(vcx);
+        for position in [pane.center(), thumb, mark] {
+            let next = wheel(vcx, position);
+            assert!(next > at, "the wheel at {position:?}: {at} to {next}");
+            at = next;
+        }
+        let up = key(vcx, "up");
+        assert!(up < at, "{at} to {up}");
+        assert!(key(vcx, "pageup") < up);
+
+        // A key while the track is held takes the page over: moving the
+        // pointer does not bring it back to the thumb.
+        assert_eq!(key(vcx, "home"), 0.0);
+        let middle = point(thumb.x, pane.center().y);
+        vcx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::default());
+        let held = page(&list);
+        assert!((held - 0.5).abs() < 0.1 && bar.is_held(), "the page is at {held}");
+        let paged = key(vcx, "pagedown");
+        assert!(paged > held && !bar.is_held(), "{held} to {paged}");
+        // The place, not the fraction: a row measured on the way changes the total.
+        let keyed = list.logical_scroll_top();
+        vcx.simulate_mouse_move(point(middle.x, middle.y + px(space::S2)), MouseButton::Left, Modifiers::default());
+        assert_eq!(list.logical_scroll_top(), keyed, "the page stays where the key took it");
+        vcx.simulate_mouse_up(middle, MouseButton::Left, Modifiers::default());
+        assert_eq!(list.logical_scroll_top(), keyed);
+        assert_eq!(note.logical_scroll_top(), note_top, "the note behind stays where it is");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A review that is switched, left or withdrawn stops its glide.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_review_switched_left_or_withdrawn_stops_its_glide() {
+        use gpui::VisualTestContext;
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-glide-{}", std::process::id()));
+        let filler: String = (0..120).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("Alpha line.\n\n{filler}"),
+            // Both near the top, where a page down has room to go.
+            &[&[("Alpha line.", "Alpha revised.")], &[("Filler 3.", "Filler three.")]],
+        );
+        vcx.update(|_, cx| cx.set_reduce_motion(false));
+        let enter = |vcx: &mut VisualTestContext, at: usize| {
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    let id = s.ai_marks.proposals.read(cx).list()[at].id.clone();
+                    s.enter_proposal_review(&id, w, cx);
+                });
+            });
+            vcx.run_until_parked();
+        };
+        // A page down in the review under way, and the glide it starts.
+        let glide = |vcx: &mut VisualTestContext| {
+            vcx.simulate_keystrokes("pagedown");
+            vcx.run_until_parked();
+            let smooth = vcx.update(|_, cx| {
+                shell.read(cx).ai_marks.proposals.read(cx).active.as_ref().expect("a review").smooth.clone()
+            });
+            assert!(smooth.is_animating());
+            smooth
+        };
+        let reviewing = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).ai_marks.proposals.read(cx).active.as_ref().map(|a| a.proposal_id.clone()))
+        };
+
+        enter(vcx, 0);
+        let first = reviewing(vcx).expect("a review");
+        let smooth = glide(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.switch_review_proposal(1, None, w, cx)));
+        vcx.run_until_parked();
+        assert!(reviewing(vcx).is_some_and(|id| id != first), "the other proposal is under review");
+        assert!(!smooth.is_animating(), "switched");
+
+        let smooth = glide(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.leave_proposal_review(w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(reviewing(vcx), None);
+        assert!(!smooth.is_animating(), "left");
+
+        enter(vcx, 0);
+        let smooth = glide(vcx);
+        let gone = reviewing(vcx).expect("a review");
+        vcx.update(|_, cx| {
+            let props = shell.read(cx).ai_marks.proposals.clone();
+            props.update(cx, |p, cx| {
+                let rest: Vec<Proposal> = p.list().iter().filter(|p| p.id != gone).cloned().collect();
+                p.take(rest, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(reviewing(vcx), None);
+        assert!(!smooth.is_animating(), "withdrawn");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

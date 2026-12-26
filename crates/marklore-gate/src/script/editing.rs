@@ -191,13 +191,10 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             if arg.trim().is_empty() {
                 crate::ctxprops::set_script_now(None);
                 Ok(String::new())
-            } else if let Some(st) = marklore_core::properties::StampTime::parse(arg) {
-                crate::ctxprops::set_script_now(Some(st));
-                Ok(String::new())
             } else {
-                let ts = marklore_core::ctxanchor::LocalTimestamp::parse_datetime(arg)
+                let ts = marklore_core::localtime::LocalTime::parse(arg)
                     .ok_or_else(|| format!("expected YYYY-MM-DD HH:MM, got {arg:?}"))?;
-                crate::ctxprops::set_script_now(Some(crate::ctxprops::stamp_from_local(ts)));
+                crate::ctxprops::set_script_now(Some(ts));
                 Ok(String::new())
             }
         },

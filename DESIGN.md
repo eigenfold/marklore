@@ -22,6 +22,7 @@ Marklore's chrome is a quiet, dense local notebook desk: warm neutral paper and 
 - **Folder index lists** (`_目录.md`, `SUMMARY.md`): the note's own headings, prose and properties stay in the §15 reading font (with Read-mode heading folds hiding enclosed prose and list bands alike), while each link list renders as a **Bounded Contents Band**, names, counts and controls in chrome type (`ui_font()`), excerpts in the reading font, sizes as in §4 (§3 tokens, `4 px` radius, `1.6`-stroke SVGs) inside the reading column:
   - Bounded top and bottom by `1 px` `line` hairlines with no box or shadow; top eyebrow `目录 · N 项` (`chrome-xs`, `muted`, `tabular-nums`) with a quiet `24×24` expand/collapse-all toggle when expandable rows exist; in Edit mode two `24×24` icon buttons, `新建页面` (`plus`) and `新建文件夹` (`folder`), sit before it on every band, the empty one included. The eyebrow line always reserves the `24 px` icon box, so a band is the same height in Read and Edit.
   - Subfolders start collapsed with `N 页`; in-folder sub-pages keep the `<= 12` auto-open threshold.
+  - The fold guide lines here and on the start page are those of a note's section folds (`foldguide.rs`): `24 px` hit width, the same resting and lit colours and easing. A line is one folder over its whole height, lights that folder's triangle too, and folds it on mouse down.
   - Every band closes with the hairline only, in Read and Edit, so switching modes moves nothing; the inline input for a new page or folder opens where the new row lands. An index with no list run shows one empty band after the last prose (`暂无页面` in Read; in Edit its eyebrow carries the two buttons). `未列入目录 · N` attaches `8 px` below the last band, before trailing prose.
 - **Led by the gate** (designed here first, ported back to Electron afterwards; Electron is not the model): the folder index page (role, list, new-page actions, measuring; owner 12-09).
 - **Owned by this `DESIGN.md`**: all app chrome — topbar, tab strip, top-right toolbar, library sidebar/tree, outline panel, breadcrumb & menu, context & export menus, selection bubble, color picker, find bar, link box, link picker, link preview, backlinks card, dialogs, settings panel, toasts, tooltips, table sort buttons, and chrome scrollbars.
@@ -37,7 +38,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 | `panel` | `#eeede7` | `#1b211e` | Docked chrome (topbar, library sidebar, outline dock), modal list wells |
 | `ink` | `#292e2d` | `#dbe0d8` | Primary chrome labels, active icons, dialog/section headings |
 | `muted` | `#68716e` | `#a5b3a9` | Secondary labels, shortcuts, breadcrumbs, resting icons, placeholders |
-| `line` | `#dcded6` | `#3d4840` | `1 px` docked dividers, control hairlines, tree indent guides, dark floating outlines |
+| `line` | `#dcded6` | `#3d4840` | `1 px` docked dividers, control hairlines, library tree indent guides, dark floating outlines |
 | `accent` | `#246d5d` | `#9ed1b7` | Primary CTA fill, focus ring, active nav/tree/outline text, on-switch, drop marker |
 | `accent-hover` | `#1e5c4e` | `#8ac4a7` | Primary CTA hover fill |
 | `accent-soft` | `#246d5d24` | `#9ed1b724` | Active toggle/search-hit wash, badge tint (14% alpha) |
@@ -185,7 +186,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 - **Table Sort Buttons**: `24×24` hit box, `12 px` SVG `sortNeutral`/`sortAsc`/`sortDesc`; hidden at rest on unsorted columns, shown on header hover/focus; stays visible in `accent` when actively sorted.
 - **Toasts**: `L1` surface (`toast-bg`/`toast-fg`), bottom-center `24 px` inset, `8 px 16 px` pad, `r-md`, `chrome-md`, optional `4 px 8 px` bordered undo button; suppressed whenever an `L3` modal is open.
 - **Tooltips**: `L1` surface, `4 px 8 px` pad, `r-md`, `chrome-sm` (`chrome-xs` `muted` meta), `max-w 360 px`, `8 px` anchor gap, `12 px` viewport clamp.
-- **Scrollbars**: Trackless `4 px` pill thumb (`r-pill`), `2 px` right inset inside `12 px` hit lane, `min-h 32 px`, `20%` -> `35%` ink opacity on hover/drag across editor, tree, outline, settings, backlinks, and pickers.
+- **Scrollbars**: Trackless `4 px` pill thumb (`r-pill`), `2 px` right inset inside `12 px` hit lane, `min-h 32 px`, `20%` -> `35%` ink opacity on hover/drag across editor, proposal review, tree, outline, settings, backlinks, and pickers. A press in the lane beside the thumb brings the thumb's middle to the pointer, and the page with it, and goes on as a drag.
 
 ## 12. Explicit Bans
 
