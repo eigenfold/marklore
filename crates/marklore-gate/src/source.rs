@@ -2237,6 +2237,16 @@ impl Render for SourceView {
                         // Asked while capturing, as the editor does, before the list scrolls.
                         let zoomer = post.read(cx).editor.clone();
                         window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+                            #[cfg(test)]
+                            if crate::smooth_scroll::is_capture(phase) {
+                                ZOOM_PROBE[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if hit.should_handle_scroll(window) {
+                                    ZOOM_PROBE[1].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                if bounds.contains(&ev.position) {
+                                    ZOOM_PROBE[2].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
                             if !crate::smooth_scroll::is_capture(phase)
                                 || !crate::keys::primary_or_ctrl(&ev.modifiers)
                                 || !hit.should_handle_scroll(window)
@@ -2266,6 +2276,10 @@ impl Render for SourceView {
             )
     }
 }
+
+#[cfg(test)]
+pub(crate) static ZOOM_PROBE: [std::sync::atomic::AtomicUsize; 3] =
+    [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
 
 // --- The input method, on the caret's line ----------------------------------------
 
@@ -3184,7 +3198,8 @@ mod tests {
         });
         frame(vcx);
         // Both at once: a failure shows whether the wheel scrolled instead.
-        assert_eq!((ed.read_with(vcx, |e, _| e.body_size), place(vcx)), (before - 1, top));
+        let probe: Vec<usize> = ZOOM_PROBE.iter().map(|p| p.load(std::sync::atomic::Ordering::SeqCst)).collect();
+        assert_eq!((ed.read_with(vcx, |e, _| e.body_size), place(vcx), probe), (before - 1, top, vec![1, 1, 1]));
     }
 
     /// Presses in the view, then holds the button 200 px below its bottom edge.
