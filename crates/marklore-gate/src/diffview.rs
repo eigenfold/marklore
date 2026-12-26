@@ -371,10 +371,10 @@ impl Editor {
     /// A place kept while Source was shown counts lines; a note opens as
     /// blocks. The same place in blocks.
     pub(crate) fn anchor_out_of_source(&self, anchor: &crate::history::NavAnchor, cx: &App) -> Option<crate::history::NavAnchor> {
-        let source = self.modes.source.as_ref().filter(|_| self.modes.is_source() && anchor.caret_path.is_none())?.read(cx);
+        let source = self.modes.source.as_ref().filter(|_| self.modes.is_source() && anchor.in_source)?.read(cx);
         let at = source.buf.starts.get(anchor.block).copied()?;
         let block = self.block_for_source_offset(at, source.text().len());
-        Some(crate::history::NavAnchor { block, offset_y: 0.0, ..anchor.clone() })
+        Some(crate::history::NavAnchor { block, offset_y: 0.0, in_source: false, ..anchor.clone() })
     }
 
     fn jump_source_to_offset(
@@ -474,6 +474,7 @@ impl Editor {
         let target_line = source.read(cx).top_line();
         let dest = crate::history::NavAnchor {
             block: target_line,
+            in_source: true,
             offset_y: 0.0,
             caret_path: None,
             caret_at: 0,

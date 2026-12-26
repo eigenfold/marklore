@@ -17,6 +17,11 @@ use crate::{appshell::Opener, dialog::{ButtonTone, DialogButton, DialogFocus, Mo
 
 actions!(library_shell, [NextTab, PreviousTab, CloseTab, OpenSettings]);
 
+/// Not there, while its drive or share is.
+fn is_deleted(path: &Path) -> bool {
+    !path.exists() && path.ancestors().last().is_some_and(Path::exists)
+}
+
 pub fn bind_keys(cx: &mut App) {
     crate::propcard::ensure_keys_bound(cx);
     crate::keys::bind_keys(cx, [
@@ -690,7 +695,7 @@ impl Shell {
 
     pub(crate) fn can_navigate(&self, direction: i32, cx: &App) -> bool {
         let shown = self.active_tab().and_then(|tab| tab.nav_target(cx));
-        self.active.is_some() && self.nav_history.can(direction, shown.as_ref(), crate::settings::current().navigation_current_only)
+        self.nav_history.can(direction, shown.as_ref(), crate::settings::current().navigation_current_only)
     }
 
     /// The history entry of the tab in front as it is, at the heading `id` if one was asked for.
@@ -707,11 +712,7 @@ impl Shell {
     }
 
     pub(crate) fn travel_history(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active.is_none()
-            || self.pending.is_some()
-            || self.settings_panel.is_some()
-            || self.tree_dialog.is_some()
-        {
+        if self.pending.is_some() || self.settings_panel.is_some() || self.tree_dialog.is_some() {
             return;
         }
         let current_only = crate::settings::current().navigation_current_only;
@@ -729,7 +730,7 @@ impl Shell {
             match opened {
                 Ok(Some(_)) => break,
                 // Deleted outside: on to the next one.
-                Err(_) if !destination.target.path().is_some_and(Path::exists) => {
+                Err(_) if destination.target.path().is_some_and(is_deleted) => {
                     self.nav_history.stay_at(from);
                     self.nav_history.remove(&destination.target);
                 }
@@ -745,20 +746,23 @@ impl Shell {
         cx.notify();
     }
 
-    /// Brings a note of the history to the front, opening it when its tab now holds another one.
+    /// Brings a note of the history to the front, opening it when its tab now
+    /// holds another one. None when something else is in front after all.
     fn show_again(&mut self, note: &NavTarget, window: &mut Window, cx: &mut Context<Self>) -> Result<Option<usize>, String> {
-        if let Some(ix) = self.tabs.iter().position(|tab| tab.nav_target(cx).as_ref() == Some(note)) {
+        let tab = if let Some(ix) = self.tabs.iter().position(|tab| tab.nav_target(cx).as_ref() == Some(note)) {
+            let id = self.tabs[ix].id;
             self.activate(ix, window, cx);
-            return Ok(self.active);
-        }
-        let target = match note {
-            NavTarget::File(path) => OpenTarget::note(path),
-            NavTarget::Folder(path) => OpenTarget::Folder(path.clone()),
-            // Leaves the history with its tab.
-            NavTarget::Untitled(_) => return Ok(None),
+            Some(id)
+        } else {
+            let target = match note {
+                NavTarget::File(path) => OpenTarget::note(path),
+                NavTarget::Folder(path) => OpenTarget::Folder(path.clone()),
+                // Leaves the history with its tab.
+                NavTarget::Untitled(_) => return Ok(None),
+            };
+            self.open_target(target, OpenDisposition::Default, self.front_opener(), window, cx)?
         };
-        let tab = self.open_target(target, OpenDisposition::Default, self.front_opener(), window, cx)?;
-        Ok(tab.and_then(|id| self.index_of_tab(id)))
+        Ok(self.active.filter(|&ix| Some(self.tabs[ix].id) == tab))
     }
 
     pub(crate) fn hardware_navigate(

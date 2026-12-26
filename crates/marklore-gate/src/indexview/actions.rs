@@ -2071,6 +2071,7 @@ pub(super) fn scroll_to_index_outline(
         let origin = this_ed.nav_anchor(None);
         let dest = crate::history::NavAnchor {
             block: slot_ix,
+            in_source: false,
             offset_y: 0.0,
             caret_path: None,
             caret_at: 0,

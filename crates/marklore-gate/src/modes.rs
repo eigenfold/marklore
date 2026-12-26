@@ -2235,6 +2235,7 @@ mod tests {
             });
             let anchor = crate::history::NavAnchor {
                 block: 20,
+                in_source: true,
                 offset_y: 0.0,
                 caret_path: None,
                 caret_at: 0,

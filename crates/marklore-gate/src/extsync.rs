@@ -1002,10 +1002,12 @@ impl Shell {
             held.extend(batch);
             batch = held;
         }
-        let waits = crate::watch::has_open_note_rename(&batch, &paths) && {
+        // The history follows its notes by the same renames.
+        let known: Vec<PathBuf> = paths.into_iter().chain(self.nav_history.paths()).collect();
+        let waits = crate::watch::has_open_note_rename(&batch, &known) && {
             let mut probe = batch.clone();
-            let uncertain = crate::watch::filter_replace_save_renames(&mut probe, &paths);
-            let remaining: Vec<PathBuf> = paths
+            let uncertain = crate::watch::filter_replace_save_renames(&mut probe, &known);
+            let remaining: Vec<PathBuf> = known
                 .iter()
                 .enumerate()
                 .map(|(i, p)| if uncertain.contains(&i) { PathBuf::new() } else { p.clone() })
