@@ -1783,10 +1783,11 @@ mod suite {
         fs::write(&a, "# A\n").unwrap();
         fs::write(&ref_note, "# Ref\n\nSee [A](A.md).\n").unwrap();
 
-        let move_plan = plan_tree_move(&root, &a, &sub, &HashMap::new()).unwrap();
+        let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+        let move_plan = plan_library_move(&root, &a, &sub, &HashMap::new(), scope).unwrap();
         let (_, _) = (
             execute_library_move_with_undo(
-                LinkScope { roots: &[root.clone()], excluded: &[] },
+                scope,
                 &move_plan,
                 false,
                 true,

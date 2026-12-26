@@ -3051,4 +3051,158 @@ mod suite {
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tree_drop_with_affected_links_asks_and_handles_only_move_update_and_undo() {
+        let base = Library::new("drop-links");
+        let lib = base.path();
+        let dest = lib.join("Dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let target = lib.join("Target.md");
+        let linker = lib.join("Linker.md");
+        let root_idx = lib.join("_目录.md");
+        let dest_idx = dest.join("_目录.md");
+        let root_before = "# Lib\n\n- [Target](Target.md)\n- [Linker](Linker.md)\n- [Dest](Dest/)\n";
+        let root_after = "# Lib\n\n- [Linker](Linker.md)\n- [Dest](Dest/)\n";
+        let dest_before = "# Dest\n";
+        let dest_after = "# Dest\n\n- [Target](Target.md)\n";
+        let linker_before = "# Linker\n\nSee [Target](Target.md).\n";
+        let linker_after = "# Linker\n\nSee [Target](Dest/Target.md).\n";
+        std::fs::write(&target, "# Target\n\nBody.\n").unwrap();
+        std::fs::write(&linker, linker_before).unwrap();
+        std::fs::write(&root_idx, root_before).unwrap();
+        std::fs::write(&dest_idx, dest_before).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = base.shown(&mut cx);
+        let drop_into = |vcx: &mut gpui::VisualTestContext, from: &Path, to: &Path| {
+            vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                shell.update(cx, |s, cx| {
+                    let tree = s.tree.as_ref().unwrap();
+                    let entry = tree
+                        .rows
+                        .iter()
+                        .find(|r| r.entry.path == from)
+                        .unwrap()
+                        .entry
+                        .clone();
+                    let target_pos = tree.row_bounds.borrow()[to].center();
+                    s.tree_drag_start(&entry, w, cx);
+                    assert!(s.tree_drag_end(Some(target_pos), w, cx));
+                });
+            });
+            vcx.run_until_parked();
+        };
+        let moved_target = dest.join("Target.md");
+
+        // Drop opens the Move AskLinks dialog naming Linker.md and leaves files untouched.
+        drop_into(vcx, &target, &dest);
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let Some(crate::treedialogs::TreeDialog::AskLinks { kind, affected, .. }) = &s.tree_dialog else {
+                    panic!("expected move AskLinks dialog");
+                };
+                assert_eq!(*kind, crate::treedialogs::AskLinksKind::Move);
+                assert_eq!(affected.len(), 1);
+                assert!(marklore_core::backlinks::same_path(&affected[0].path, &linker));
+                assert_eq!(affected[0].name, "Linker.md");
+                assert_eq!(affected[0].links, 1);
+                assert!(target.exists() && !moved_target.exists());
+                s.close_tree_dialog(w, cx);
+                assert!(s.tree_dialog.is_none());
+            });
+        });
+        assert!(target.exists() && !moved_target.exists());
+        assert_eq!(std::fs::read_to_string(&linker).unwrap(), linker_before);
+
+        // "Only move" moves Target.md and updates indexes while leaving Linker.md unchanged; undo restores all.
+        drop_into(vcx, &target, &dest);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.submit_ask_links_without_rewriting(w, cx)));
+        vcx.run_until_parked();
+        assert!(!target.exists() && moved_target.exists());
+        assert_eq!(std::fs::read_to_string(&linker).unwrap(), linker_before);
+        assert_eq!(std::fs::read_to_string(&root_idx).unwrap(), root_after);
+        assert_eq!(std::fs::read_to_string(&dest_idx).unwrap(), dest_after);
+        vcx.update(|w, cx| {
+            assert!(shell.update(cx, |s, cx| s.perform_undo_move(w, cx)));
+        });
+        vcx.run_until_parked();
+        assert!(target.exists() && !moved_target.exists());
+        assert_eq!(std::fs::read_to_string(&linker).unwrap(), linker_before);
+        assert_eq!(std::fs::read_to_string(&root_idx).unwrap(), root_before);
+        assert_eq!(std::fs::read_to_string(&dest_idx).unwrap(), dest_before);
+
+        // "Update links" moves Target.md, rewrites Linker.md, and updates indexes; one undo restores all.
+        drop_into(vcx, &target, &dest);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(w, cx)));
+        vcx.run_until_parked();
+        assert!(!target.exists() && moved_target.exists());
+        assert_eq!(std::fs::read_to_string(&linker).unwrap(), linker_after);
+        assert_eq!(std::fs::read_to_string(&root_idx).unwrap(), root_after);
+        assert_eq!(std::fs::read_to_string(&dest_idx).unwrap(), dest_after);
+        vcx.update(|w, cx| {
+            assert!(shell.update(cx, |s, cx| s.perform_undo_move(w, cx)));
+        });
+        vcx.run_until_parked();
+        assert!(target.exists() && !moved_target.exists());
+        assert_eq!(std::fs::read_to_string(&linker).unwrap(), linker_before);
+        assert_eq!(std::fs::read_to_string(&root_idx).unwrap(), root_before);
+        assert_eq!(std::fs::read_to_string(&dest_idx).unwrap(), dest_before);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tree_drop_without_affected_links_moves_immediately_and_undoes() {
+        let base = Library::new("drop-no-links");
+        let lib = base.path();
+        let dest = lib.join("Dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let plain = lib.join("Plain.md");
+        let root_idx = lib.join("_目录.md");
+        let dest_idx = dest.join("_目录.md");
+        let root_before = "# Lib\n\n- [Plain](Plain.md)\n- [Dest](Dest/)\n";
+        let root_after = "# Lib\n\n- [Dest](Dest/)\n";
+        let dest_before = "# Dest\n";
+        let dest_after = "# Dest\n\n- [Plain](Plain.md)\n";
+        std::fs::write(&plain, "# Plain\n\nNo links.\n").unwrap();
+        std::fs::write(&root_idx, root_before).unwrap();
+        std::fs::write(&dest_idx, dest_before).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = base.shown(&mut cx);
+        let moved_plain = dest.join("Plain.md");
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_ref().unwrap();
+                let entry = tree
+                    .rows
+                    .iter()
+                    .find(|r| r.entry.path == plain)
+                    .unwrap()
+                    .entry
+                    .clone();
+                let target_pos = tree.row_bounds.borrow()[&dest].center();
+                s.tree_drag_start(&entry, w, cx);
+                assert!(s.tree_drag_end(Some(target_pos), w, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(shell.read(cx).tree_dialog.is_none());
+        });
+        assert!(!plain.exists() && moved_plain.exists());
+        assert_eq!(std::fs::read_to_string(&root_idx).unwrap(), root_after);
+        assert_eq!(std::fs::read_to_string(&dest_idx).unwrap(), dest_after);
+
+        vcx.update(|w, cx| {
+            assert!(shell.update(cx, |s, cx| s.perform_undo_move(w, cx)));
+        });
+        vcx.run_until_parked();
+        assert!(plain.exists() && !moved_plain.exists());
+        assert_eq!(std::fs::read_to_string(&root_idx).unwrap(), root_before);
+        assert_eq!(std::fs::read_to_string(&dest_idx).unwrap(), dest_before);
+    }
 }

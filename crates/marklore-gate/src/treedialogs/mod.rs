@@ -576,7 +576,6 @@ pub struct IndexRenameOrigin {
 pub enum PendingLinkOp {
     Rename(RenamePlan, Option<IndexRenameOrigin>),
     Move(MovePlan),
-    TreeDrop(MovePlan),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1829,61 +1828,6 @@ impl Shell {
         roots
     }
 
-    pub(crate) fn start_tree_drop_move(
-        &mut self,
-        source: &Path,
-        dest: &Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(bounds) = self.drop_scope(source, dest) else {
-            self.show_toast(t("不能移动到这个文件夹"), false, cx);
-            return;
-        };
-        if let (Some(from), Some(to)) = (self.library_root_for(source), self.library_root_for(dest))
-            && from != to
-        {
-            self.confirm_move(source, dest, window, cx);
-            return;
-        }
-        let Some(source_root) = self.tree_root_for(source).map(Path::to_owned) else {
-            self.show_toast(t("不能移动到这个文件夹"), false, cx);
-            return;
-        };
-        queue::enqueue_tree_op(self, 
-            TreeOpJob::PlanMove {
-                bounds,
-                source_root,
-                source: source.to_path_buf(),
-                dest: dest.to_path_buf(),
-                tree_drop: true,
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(in crate::treedialogs) fn finish_tree_drop_move(
-        &mut self,
-        plan: MovePlan,
-        with_children: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(root) = self.drop_scope(&plan.source, &plan.to_dir) else { return };
-        queue::enqueue_tree_op(self, 
-            TreeOpJob::CommitMove {
-                root,
-                plan,
-                with_children,
-                update_links: false,
-                tree_drop: true,
-            },
-            window,
-            cx,
-        );
-    }
-
     pub(in crate::treedialogs) fn start_trash(
         &mut self,
         target_path: &Path,
@@ -2520,9 +2464,6 @@ impl Shell {
             PendingLinkOp::Move(plan) => {
                 self.finish_move(plan, children_checked, update_links, window, cx);
             }
-            PendingLinkOp::TreeDrop(plan) => {
-                self.finish_tree_drop_move(plan, children_checked, window, cx);
-            }
         }
     }
 
@@ -2867,7 +2808,7 @@ impl Shell {
         );
     }
 
-    pub(in crate::treedialogs) fn confirm_move(&mut self, source: &Path, dest: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_move(&mut self, source: &Path, dest: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some((bounds, from)) = self.drop_scope(source, dest).zip(self.tree_root_for(source)) else {
             self.sync_dialog_modal_flag(false, window, cx);
             self.show_toast(t("不能移动到这个文件夹"), false, cx);
@@ -2880,7 +2821,6 @@ impl Shell {
                 source_root,
                 source: source.to_path_buf(),
                 dest: dest.to_path_buf(),
-                tree_drop: false,
             },
             window,
             cx,
@@ -2911,7 +2851,6 @@ impl Shell {
                 plan,
                 with_children,
                 update_links,
-                tree_drop: false,
             },
             window,
             cx,

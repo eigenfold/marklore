@@ -786,14 +786,12 @@ pub(crate) enum TreeOpJob {
         source_root: PathBuf,
         source: PathBuf,
         dest: PathBuf,
-        tree_drop: bool,
     },
     CommitMove {
         root: PathBuf,
         plan: MovePlan,
         with_children: bool,
         update_links: bool,
-        tree_drop: bool,
     },
     EditTreeIndex {
         root: PathBuf,
@@ -1986,37 +1984,25 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             });
             set_active_task(this_shell, task);
         }
-        TreeOpJob::PlanMove { bounds, source_root, source, dest, tree_drop } => {
+        TreeOpJob::PlanMove { bounds, source_root, source, dest } => {
             let roots = this_shell.link_roots(&source_root);
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        if tree_drop {
-                            treeops::plan_tree_move(&bounds, &source, &dest, &drafts)
-                        } else {
-                            let scope = LinkScope { roots: &roots, excluded: &excluded };
-                            treeops::plan_library_move(&bounds, &source, &dest, &drafts, scope)
-                        }
+                        let scope = LinkScope { roots: &roots, excluded: &excluded };
+                        treeops::plan_library_move(&bounds, &source, &dest, &drafts, scope)
                     })
                     .await;
                 let _ = this.update_in(cx, |shell, window, cx| {
                     clear_active_task(shell, false);
                     match res {
                         Ok(plan) => {
-                            let auto = if tree_drop {
-                                plan.children.is_empty() && plan.children_error.is_none()
-                            } else {
-                                plan.affected_alone.is_empty()
-                                    && plan.children.is_empty()
-                                    && plan.children_error.is_none()
-                            };
+                            let auto = plan.affected_alone.is_empty()
+                                && plan.children.is_empty()
+                                && plan.children_error.is_none();
                             if auto {
-                                if tree_drop {
-                                    shell.finish_tree_drop_move(plan, false, window, cx);
-                                } else {
-                                    shell.finish_move(plan, false, true, window, cx);
-                                }
+                                shell.finish_move(plan, false, true, window, cx);
                             } else {
                                 let to = plan
                                     .to_dir
@@ -2029,21 +2015,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     children: plan.children.clone(),
                                     children_checked: !plan.children.is_empty(),
                                     children_error: plan.children_error.clone(),
-                                    affected: if tree_drop {
-                                        Vec::new()
-                                    } else {
-                                        plan.affected_alone.clone()
-                                    },
-                                    affected_with: if tree_drop {
-                                        Vec::new()
-                                    } else {
-                                        plan.affected_with.clone().unwrap_or_default()
-                                    },
-                                    pending: if tree_drop {
-                                        PendingLinkOp::TreeDrop(plan)
-                                    } else {
-                                        PendingLinkOp::Move(plan)
-                                    },
+                                    affected: plan.affected_alone.clone(),
+                                    affected_with: plan.affected_with.clone().unwrap_or_default(),
+                                    pending: PendingLinkOp::Move(plan),
                                     kb_focus: AskLinksFocus::Ok,
                                 });
                                 shell.sync_dialog_modal_flag(true, window, cx);
@@ -2061,7 +2035,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             });
             set_active_task(this_shell, task);
         }
-        TreeOpJob::CommitMove { root, plan, with_children, update_links, tree_drop } => {
+        TreeOpJob::CommitMove { root, plan, with_children, update_links } => {
             let roots = this_shell.link_roots(&root);
             let editors = open_editor_paths(this_shell);
             let to_name = plan
@@ -2075,29 +2049,18 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 let res = cx
                     .background_executor()
                     .spawn(async move {
-                        let outcome = if tree_drop {
-                            treeops::execute_tree_move(
-                                &root,
-                                &plan,
-                                with_children,
-                                &drafts,
-                                &backups_bg,
-                                Some(&lmp_bg),
-                            )?
-                        } else {
-                            let scope = LinkScope { roots: &roots, excluded: &excluded };
-                            treeops::execute_library_move_with_undo(
-                                scope,
-                                &plan,
-                                with_children,
-                                update_links,
-                                &drafts,
-                                &backups_bg,
-                                Some(&lmp_bg),
-                            )?
-                        };
+                        let scope = LinkScope { roots: &roots, excluded: &excluded };
+                        let outcome = treeops::execute_library_move_with_undo(
+                            scope,
+                            &plan,
+                            with_children,
+                            update_links,
+                            &drafts,
+                            &backups_bg,
+                            Some(&lmp_bg),
+                        )?;
                         let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
-                        let reloads = read_outcome_reloads(&outcome, editors, !tree_drop);
+                        let reloads = read_outcome_reloads(&outcome, editors, true);
                         Ok::<_, treeops::BatchError>((outcome, reloads, ai_err))
                     })
                     .await;
@@ -2113,7 +2076,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                             let total = count + applied.patched_links;
-                            let msg = if !tree_drop && update_links && total > 0 {
+                            let msg = if update_links && total > 0 {
                                 tf!("已移到“{to_name}”，{total} 篇笔记中的链接已更新", to_name => to_name, total => total)
                             } else {
                                 tf!("已移到“{to_name}”", to_name => to_name)
