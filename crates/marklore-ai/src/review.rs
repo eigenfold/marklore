@@ -1,13 +1,16 @@
 //! Owner-side decisions. MCP exposes proposal creation and withdrawal.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
 use crate::{
     anchors::locate_anchor,
     edits::{self, Edit, EditError, Reason},
-    library::Access,
+    library::{Access, Content, Note},
     store::{Result, Store, now, persist, string},
 };
 
@@ -119,6 +122,8 @@ pub fn propose_edit(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     const PLAN: &str = "# Plan\n\nWrite the draft.\n\nSend it on Friday.\n";
@@ -457,7 +462,7 @@ mod tests {
         let (_dir, store, file) = fixture()?;
         let prop = propose(&store)?;
         let pid = string(&prop["id"]).to_owned();
-        check_proposal_access(&store, &pid)?;
+        assert_eq!(check_proposal_access(&store, &pid)?, file);
 
         let notes = file.parent().unwrap().to_path_buf();
         store.write_access(&json!({"libraries": [{"path": notes}], "excluded": [file]}))?;
@@ -467,6 +472,44 @@ mod tests {
         store.write_access(&json!({"libraries": []}))?;
         let err_no_lib = check_proposal_access(&store, &pid).unwrap_err().to_string();
         assert!(err_no_lib.contains("has not opened any library"), "unexpected err: {err_no_lib}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_is_not_written_where_a_swapped_folder_leads() -> Result<()> {
+        let (_dir, store, file) = fixture()?;
+        let notes = file.parent().unwrap();
+        let (folder, outside) = (notes.join("Sub"), notes.with_file_name("Outside"));
+        for folder in [&folder, &outside] {
+            fs::create_dir(folder)?;
+            fs::write(folder.join("Plan.md"), PLAN)?;
+        }
+        let access = Access::load(&store)?;
+        let found = access.locate("Notes/Sub/Plan.md", true)?;
+        let content = access.content(&found)?;
+        // The note there now reads the same, but it is not the one checked.
+        fs::rename(&folder, notes.join("Moved"))?;
+        std::os::unix::fs::symlink(&outside, &folder)?;
+        assert!(write_note(&found, b"changed\n", Some((&access, &content))).is_err());
+        for note in [outside.join("Plan.md"), notes.join("Moved/Plan.md")] {
+            assert_eq!(fs::read_to_string(note)?, PLAN);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_is_not_written_over_a_note_that_changed() -> Result<()> {
+        let (_dir, store, file) = fixture()?;
+        let access = Access::load(&store)?;
+        let found = access.locate("Notes/Plan.md", true)?;
+        let content = access.content(&found)?;
+        fs::write(&file, "changed meanwhile\n")?;
+        assert!(write_note(&found, b"changed\n", Some((&access, &content))).is_err());
+        assert_eq!(fs::read_to_string(&file)?, "changed meanwhile\n");
+        let content = access.content(&found)?;
+        write_note(&found, b"changed\n", Some((&access, &content)))?;
+        assert_eq!(fs::read_to_string(&file)?, "changed\n");
         Ok(())
     }
 }
@@ -546,35 +589,35 @@ pub fn stale(error: EditError, index: usize) -> String {
     )
 }
 
-fn write_note(file: &Path, bytes: &[u8], baseline: Option<&[u8]>) -> Result<()> {
-    let folder = file.parent().ok_or("The note has no parent folder.")?;
+/// Writes `bytes` as `note`: a new one, or one read before as `base`, which
+/// is read again the same checked way just before it is replaced.
+fn write_note(note: &Note, bytes: &[u8], base: Option<(&Access, &Content)>) -> Result<()> {
+    let folder = note.file.parent().ok_or("The note has no parent folder.")?;
     let mut temp = tempfile::Builder::new()
         .prefix(".marklore-ai-")
         .suffix(".tmp")
         .tempfile_in(folder)?;
     temp.write_all(bytes)?;
-    if let Some(baseline) = baseline {
-        let metadata = fs::symlink_metadata(file)?;
-        if !metadata.is_file()
-            || marklore_core::library::link(&metadata)
-            || metadata.permissions().readonly()
-        {
-            return Err("The note is a link or read-only.".into());
+    if let Some((access, base)) = base {
+        let now = access.content(note)?;
+        if now.permissions.readonly() {
+            return Err("The note is read-only.".into());
         }
-        temp.as_file().set_permissions(metadata.permissions())?;
-        if fs::read(file)? != baseline {
+        if now.bytes != base.bytes {
             return Err("The note changed on disk during review.".into());
         }
-        persist(temp, file)?;
+        temp.as_file().set_permissions(now.permissions)?;
+        persist(temp, &note.file)?;
     } else {
-        temp.persist_noclobber(file).map_err(|e| e.error)?;
+        temp.persist_noclobber(&note.file).map_err(|e| e.error)?;
     }
     Ok(())
 }
 
 /// Verifies that a pending proposal's target note is still permitted by AI
-/// library/exclusion settings before the UI mutates the editor or disk.
-pub fn check_proposal_access(store: &Store, id: &str) -> Result<()> {
+/// library/exclusion settings before the UI mutates the editor or disk, and
+/// returns the note's path as it was checked.
+pub fn check_proposal_access(store: &Store, id: &str) -> Result<PathBuf> {
     let p = store
         .get_proposal(id)?
         .ok_or_else(|| format!("There is no proposal {id}."))?;
@@ -587,8 +630,7 @@ pub fn check_proposal_access(store: &Store, id: &str) -> Result<()> {
         return Err(format!("Proposal {id} is already {status}.").into());
     }
     let is_edit = p["kind"] == "edit";
-    Access::load(store)?.locate(string(&p["file"]), is_edit)?;
-    Ok(())
+    Ok(Access::load(store)?.locate(string(&p["file"]), is_edit)?.file)
 }
 
 /// Decide against current text. A supplied draft receives the edit after
@@ -711,12 +753,12 @@ pub fn decide(
                     .collect();
                 let after = edits::apply(&current, &accepted);
                 if let Some(content) = &content {
-                    write_note(&found.file, &content.encode(&after), Some(&content.bytes))?;
+                    write_note(&found, &content.encode(&after), Some((&access, content)))?;
                 } else {
                     revised = Some(after);
                 }
             } else {
-                write_note(&found.file, string(&p["text"]).as_bytes(), None)?;
+                write_note(&found, string(&p["text"]).as_bytes(), None)?;
             }
             p["saved"] =
                 json!((!is_edit || draft.is_none() || feedback.saved) && p["saved"] != false);

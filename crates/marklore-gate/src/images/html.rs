@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
@@ -19,7 +21,7 @@ use super::{
 // ---------------------------------------------------------------------------
 
 struct HtmlImageElement {
-    src: String,
+    src: Arc<str>,
     alt: String,
     title: Option<String>,
     width: Option<ImageWidth>,
@@ -373,7 +375,7 @@ fn render_problem_card(title: &str, reason: &str, style: &TextStyle) -> AnyEleme
 }
 
 pub fn render_html_image(
-    src: &str,
+    src: &Arc<str>,
     alt: &str,
     title: Option<&str>,
     width: Option<ImageWidth>,
@@ -386,7 +388,7 @@ pub fn render_html_image(
     (flow, index): (usize, usize),
 ) -> AnyElement {
     let el = HtmlImageElement {
-        src: src.to_string(),
+        src: src.clone(),
         alt: alt.to_string(),
         title: title.map(str::to_string),
         width,

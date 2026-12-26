@@ -2,15 +2,16 @@
 
 use std::{
     collections::HashSet,
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use marklore_core::excluded::{excluded_keys, is_excluded_by_keys};
 use marklore_core::i18n::t;
-use marklore_core::library::link;
-use marklore_core::paths::{LocalEntry, local_entry, opened_path, resolve_spelling, strip_verbatim_path};
+use marklore_core::paths::{LocalChild, LocalDir, LocalRefusal, resolve_spelling, strip_verbatim_path};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -25,6 +26,10 @@ pub(crate) const NO_LIBRARY: &str = "The owner has not opened any library to AI.
 pub(crate) struct Library {
     pub name: String,
     pub path: PathBuf,
+    /// The root folder, opened when access was loaded: every read and every
+    /// walk starts at this handle. None for a library only named for the
+    /// names of its notes (`libraries_from_paths` with missing roots allowed).
+    dir: Option<Arc<LocalDir>>,
 }
 
 pub(crate) struct Access {
@@ -49,46 +54,24 @@ fn plain(resolved: PathBuf) -> PathBuf {
     }
 }
 
-/// Why a note or a picture does not open. Only a path inside an open library
-/// says more than `Closed`, so no answer tells what lies outside.
+/// Why a note or a picture does not open. Only a path confirmed inside an open
+/// library says more than `Closed`, so no answer tells what lies outside.
 #[derive(Debug)]
 pub(crate) enum Refused {
     Closed,
     Missing,
     Folder,
-    Unreadable(io::Error),
 }
 
-/// `O_NONBLOCK` of `<fcntl.h>`: a named pipe swapped in after the check opens
-/// without waiting for a writer.
-#[cfg(unix)]
-const O_NONBLOCK: i32 = if cfg!(any(
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-)) {
-    0x4
-} else if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
-    0x80
-} else if cfg!(target_arch = "sparc64") {
-    0x4000
-} else {
-    0o4000
-};
-
-/// Opens `path` for reading without waiting and, on Windows, without following
-/// a reparse point it has become (the check of the handle then refuses it).
-fn open_local(path: &Path) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    // FILE_FLAG_OPEN_REPARSE_POINT
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
-    options.open(path)
+/// What a path inside an open library is, opened by [`Access::find`] one part
+/// at a time from the library's root handle.
+pub(crate) enum Found {
+    Folder(Arc<LocalDir>),
+    /// Not a folder: a file, or what is neither file nor folder, with its
+    /// metadata and its path, asked of the open handle.
+    File(File, fs::Metadata, PathBuf),
+    /// Surely not there, in a folder that is: its path.
+    Missing(PathBuf),
 }
 
 /// The folder names of a Python environment, which listing skips below a
@@ -114,22 +97,25 @@ pub(crate) fn markdown(file: &Path) -> bool {
 /// A file spelled differently from the root, which was opened canonical, is
 /// compared again as the file system spells both: on Windows an 8.3 short
 /// name such as `PROGRA~1` for `Program Files`, elsewhere a symbolic link such
-/// as macOS's `/var` for `/private/var`.
+/// as macOS's `/var` for `/private/var`. For naming only: what is read is
+/// found by [`Access::find`].
 fn relative(root: &Path, file: &Path) -> Option<PathBuf> {
+    if let Some(rest) = spelled_inside(root, file) {
+        return Some(rest);
+    }
+    let (root, file) = (resolve_spelling(root)?, resolve_spelling(file)?);
+    spelled_inside(&root, &file)
+}
+
+/// `file` relative to `root` as both are written; on Windows letter case is
+/// ignored.
+fn spelled_inside(root: &Path, file: &Path) -> Option<PathBuf> {
     if let Ok(rest) = file.strip_prefix(root) {
         return Some(rest.to_owned());
     }
     if !cfg!(windows) {
-        let (root, file) = (resolve_spelling(root)?, resolve_spelling(file)?);
-        return file.strip_prefix(&root).ok().map(Path::to_owned);
+        return None;
     }
-    relative_ignoring_case(root, file).or_else(|| {
-        let (root, file) = (resolve_spelling(root)?, resolve_spelling(file)?);
-        relative_ignoring_case(&root, &file)
-    })
-}
-
-fn relative_ignoring_case(root: &Path, file: &Path) -> Option<PathBuf> {
     let mut base = root.components();
     let mut tail = file.components();
     base.all(|part| {
@@ -160,6 +146,16 @@ pub(crate) fn in_folder(root: &Path, parts: &[&str]) -> Option<PathBuf> {
     Some(path)
 }
 
+/// The parts of a path relative to a library root, all of them names.
+fn names(rest: &Path) -> Option<Vec<OsString>> {
+    rest.components()
+        .map(|part| match part {
+            Component::Normal(name) => Some(name.to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Library {
     pub fn note_name(&self, file: &Path) -> Option<String> {
         let inside = relative(&self.path, file)?;
@@ -179,15 +175,16 @@ pub(crate) fn libraries_from_paths<'a>(
     let mut libraries = Vec::new();
     let mut used = HashSet::new();
     for raw in paths {
-        // A root stays the folder it was: one reached through a link now, or
-        // not on a local disk, is closed (`marklore_core::paths::local_entry`).
-        let path = match local_entry(raw) {
-            Some(LocalEntry::Found(path, meta)) if meta.is_dir() => path,
-            _ if allow_missing => {
+        // A root is granted as its canonical path. Opened without following
+        // anything, that path leads to the folder that was granted or, once a
+        // link stands on the way or it is not on a local disk, nowhere.
+        let (path, dir) = match LocalDir::open(raw) {
+            Some(dir) => (dir.path().to_owned(), Some(Arc::new(dir))),
+            None if allow_missing => {
                 let abs = absolute(raw).unwrap_or_else(|_| raw.to_path_buf());
-                strip_verbatim_path(&abs).into_owned()
+                (strip_verbatim_path(&abs).into_owned(), None)
             }
-            _ => continue,
+            None => continue,
         };
         let name = path
             .file_name()
@@ -200,7 +197,7 @@ pub(crate) fn libraries_from_paths<'a>(
             }
             unique = format!("{name} ({n})");
         }
-        libraries.push(Library { name: unique, path });
+        libraries.push(Library { name: unique, path, dir });
     }
     libraries
 }
@@ -220,11 +217,7 @@ impl Access {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|entry| entry.as_str())
-            .map(|entry| match local_entry(Path::new(entry)) {
-                Some(LocalEntry::Found(path, _)) => path.to_string_lossy().into_owned(),
-                _ => entry.into(),
-            })
+            .filter_map(|entry| entry.as_str().map(str::to_owned))
             .collect::<Vec<_>>();
         Ok(Self {
             libraries,
@@ -265,80 +258,101 @@ impl Access {
         )
     }
 
-    /// The rule for a file or folder of `library`, a note or a picture: its
-    /// real path lies in there, and nothing on the way is hidden, skipped,
-    /// excluded or a Python environment.
-    pub fn holds(&self, library: &Library, real: &Path) -> bool {
-        real.starts_with(&library.path)
-            && self.permits(library, real)
-            && !real
-                .ancestors()
-                .skip(1)
-                .take_while(|folder| folder.starts_with(&library.path))
-                .any(|folder| self.marked(library, folder))
-    }
-
-    pub fn permits(&self, library: &Library, path: &Path) -> bool {
-        relative(&library.path, path)
-            .is_some_and(|inside| !inside.iter().any(|part| skipped(&part.to_string_lossy())))
-            && !is_excluded_by_keys(&self.excluded, path)
+    /// Whether the real `path` in a library is left out: a hidden or skipped
+    /// name, or an excluded path.
+    pub fn left_out(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|name| skipped(&name.to_string_lossy()))
+            || is_excluded_by_keys(&self.excluded, path)
     }
 
     /// Whether `folder` of `library` holds a Python environment, which is left
-    /// out with all it holds. The library root itself never is.
-    pub fn marked(&self, library: &Library, folder: &Path) -> bool {
-        folder != library.path
-            && MARKERS
+    /// out with all it holds. The library root itself never is. Only a marker
+    /// surely missing counts as none.
+    pub fn marked(&self, library: &Library, folder: &LocalDir) -> bool {
+        folder.path() != library.path && MARKERS.iter().any(|name| folder.has(name))
+    }
+
+    /// Opens `path` in `library`, or in the innermost open library it lies in
+    /// when None, one part at a time from the library's root handle: nothing
+    /// on the way a link, hidden, skipped or excluded, and no folder on the
+    /// way a Python environment. A path spelled otherwise than the root (an
+    /// 8.3 short name) is matched by opening it from the root of its drive the
+    /// same way. None for every path that is not open.
+    pub fn find(&self, path: &Path, library: Option<&Library>) -> Option<(&Library, Found)> {
+        let path = absolute(&strip_verbatim_path(path)).ok()?;
+        let open = || {
+            self.libraries
                 .iter()
-                .any(|name| fs::symlink_metadata(folder.join(name)).is_ok())
+                .filter(move |lib| library.is_none_or(|only| only.path == lib.path))
+                .filter(|lib| lib.dir.is_some())
+        };
+        let mut held: Vec<(&Library, PathBuf)> =
+            open().filter_map(|lib| Some((lib, spelled_inside(&lib.path, &path)?))).collect();
+        if held.is_empty() {
+            for (folder, rest) in LocalDir::spellings(&path) {
+                held.extend(open().filter(|lib| lib.path == folder).map(|lib| (lib, rest.clone())));
+            }
+        }
+        held.sort_by_key(|(lib, _)| std::cmp::Reverse(lib.path.as_os_str().len()));
+        held.into_iter()
+            .find_map(|(lib, rest)| Some((lib, self.open_in(lib, &names(&rest)?)?)))
     }
 
-    /// Where `path` leads for a note or a picture: [`local_entry`], then held
-    /// by `library`, or by the innermost open library that holds it when None.
-    /// None for every path that is not open.
-    pub fn find(&self, path: &Path, library: Option<&Library>) -> Option<(&Library, LocalEntry)> {
-        let entry = local_entry(path)?;
-        let library = self
-            .libraries
-            .iter()
-            .filter(|lib| library.is_none_or(|only| only.path == lib.path))
-            .filter(|lib| self.holds(lib, entry.path()))
-            .max_by_key(|lib| lib.path.as_os_str().len())?;
-        Some((library, entry))
+    /// Opens the names `parts` of `library` from its root handle; see [`Self::find`].
+    fn open_in(&self, library: &Library, parts: &[OsString]) -> Option<Found> {
+        let mut dir = library.dir.clone()?;
+        if is_excluded_by_keys(&self.excluded, dir.path()) {
+            return None;
+        }
+        for (n, name) in parts.iter().enumerate() {
+            let last = n + 1 == parts.len();
+            if skipped(&name.to_string_lossy()) {
+                return None;
+            }
+            let child = match dir.child(name) {
+                Err(LocalRefusal::Missing) if last => {
+                    let path = dir.path().join(name);
+                    return (!self.left_out(&path)).then_some(Found::Missing(path));
+                }
+                Err(_) => return None,
+                Ok(child) => child,
+            };
+            match child {
+                LocalChild::Folder(next) => {
+                    if self.left_out(next.path()) || (!last && self.marked(library, &next)) {
+                        return None;
+                    }
+                    dir = Arc::new(next);
+                }
+                LocalChild::Other(file, meta, path) => {
+                    return (last && !self.left_out(&path)).then_some(Found::File(file, meta, path));
+                }
+            }
+        }
+        Some(Found::Folder(dir))
     }
 
-    /// Opens the regular file `path` leads to by [`Self::find`], checked on
-    /// the handle to be the file the walk found: the file, what it is, where.
+    /// Opens the regular file `path` leads to by [`Self::find`]. A path not
+    /// confirmed inside an open library is `Closed`, whatever failed.
     pub fn open_checked(
         &self,
         path: &Path,
     ) -> std::result::Result<(File, fs::Metadata, PathBuf), Refused> {
-        let (at, meta) = match self.find(path, None).ok_or(Refused::Closed)?.1 {
-            LocalEntry::Missing(_) => return Err(Refused::Missing),
-            LocalEntry::Found(at, meta) => (at, meta),
-        };
-        if meta.is_dir() {
-            return Err(Refused::Folder);
+        match self.find(path, None).ok_or(Refused::Closed)?.1 {
+            Found::Missing(_) => Err(Refused::Missing),
+            Found::Folder(_) => Err(Refused::Folder),
+            Found::File(file, meta, at) if meta.is_file() => Ok((file, meta, at)),
+            Found::File(..) => Err(Refused::Closed),
         }
-        if !meta.is_file() {
-            return Err(Refused::Closed);
-        }
-        let file = open_local(&at).map_err(Refused::Unreadable)?;
-        let meta = file.metadata().map_err(Refused::Unreadable)?;
-        if !meta.is_file() || link(&meta) || opened_path(&file).map(plain).ok().as_ref() != Some(&at) {
-            return Err(Refused::Closed);
-        }
-        Ok((file, meta, at))
     }
 
-    /// The text of `note`, read from the handle [`Self::open_checked`] checked.
+    /// The text of `note`, read from the handle [`Self::open_checked`] opened.
     pub fn content(&self, note: &Note) -> Result<Content> {
         match self.open_checked(&note.file) {
             Ok((file, meta, at)) if at == note.file => Content::from_file(file, &meta),
             Ok(_) | Err(Refused::Closed) => Err(self.closed(&note.name).into()),
             Err(Refused::Missing) => Err(format!("There is no note {}.", note.name).into()),
             Err(Refused::Folder) => Err("Expected a Markdown file.".into()),
-            Err(Refused::Unreadable(error)) => Err(error.into()),
         }
     }
 
@@ -366,18 +380,18 @@ impl Access {
             Ok(Note { file, name })
         };
         match (self.find(&file, library), exists) {
-            (Some((library, LocalEntry::Found(file, meta))), true) if meta.is_file() => {
+            (Some((library, Found::File(_, meta, file))), true) if meta.is_file() => {
                 note(library, file)
             }
             (Some(_), true) => Err(format!("There is no note {value}.").into()),
-            (Some((library, LocalEntry::Missing(file))), false) => note(library, file),
+            (Some((library, Found::Missing(file))), false) => note(library, file),
             (Some(_), false) => {
                 Err(format!("{value} exists already; use propose_edit to change it.").into())
             }
             (None, false)
                 if matches!(
                     file.parent().and_then(|folder| self.find(folder, library)),
-                    Some((_, LocalEntry::Missing(_)))
+                    Some((_, Found::Missing(_)))
                 ) =>
             {
                 Err(format!(
@@ -394,6 +408,7 @@ pub(crate) struct Content {
     pub text: String,
     pub bytes: Vec<u8>,
     pub modified: String,
+    pub permissions: fs::Permissions,
     crlf: bool,
     bom: &'static [u8],
 }
@@ -443,6 +458,7 @@ impl Content {
             modified: timestamp(
                 chrono::DateTime::<chrono::Utc>::from(stat.modified()?).timestamp_millis(),
             ),
+            permissions: stat.permissions(),
             bom,
         })
     }

@@ -159,68 +159,435 @@ pub fn resolve_spelling(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// What [`local_entry`] found at a path.
+/// A folder on a local disk, opened one part at a time from the root of its
+/// drive. Every part after the first is opened relative to the handle of the
+/// folder before it and without following it ([`LocalDir::child`]), so a
+/// folder renamed, or replaced by a link, after it was opened leads nowhere
+/// else, and nothing on the network is touched before a path is refused. A
+/// share, a device path and a mapped network drive are refused before any
+/// part is opened; `\\?\C:\` stands for `C:\`. The folders above the one asked
+/// for are only passed through, so they need not be readable.
 #[derive(Debug)]
-pub enum LocalEntry {
-    /// It is there: its path as the file system spells it (as `canonicalize`
-    /// does, without a verbatim prefix) and what it is.
-    Found(PathBuf, std::fs::Metadata),
-    /// Every folder on the way is there and the last part is not: its path,
-    /// the folder spelled as for `Found`.
-    Missing(PathBuf),
+pub struct LocalDir {
+    handle: std::fs::File,
+    path: PathBuf,
 }
 
-impl LocalEntry {
+/// A name in a [`LocalDir`], opened.
+#[derive(Debug)]
+pub enum LocalChild {
+    Folder(LocalDir),
+    /// Anything else that is not a link: a file, a pipe, a device. With its
+    /// metadata and its path, both asked of the handle.
+    Other(std::fs::File, std::fs::Metadata, PathBuf),
+}
+
+/// What a folder or file is opened for.
+#[derive(Clone, Copy)]
+enum Rights {
+    /// Only to open names in it: a folder on the way to another one, which
+    /// may be a folder this user cannot list. Opens folders alone.
+    Pass,
+    Read,
+}
+
+/// Why a name in a [`LocalDir`] did not open.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LocalRefusal {
+    /// The folder surely has no such name.
+    Missing,
+    /// Anything else: a link or junction, a cloud file that is not on this
+    /// computer, a name that is not one part, or an open that failed. One
+    /// answer for all of them, which tells nothing about what lies behind.
+    Refused,
+}
+
+impl LocalDir {
+    /// Opens the folder at the absolute `path`, its `.` and `..` taken as
+    /// written (no link on the way can make them mean another folder). None
+    /// when the path is refused, a part on the way is not a folder, or a part
+    /// does not open.
+    pub fn open(path: &Path) -> Option<Self> {
+        let path = strip_verbatim_path(path);
+        let (root, parts) = local_parts(&path)?;
+        let Some((last, above)) = parts.split_last() else {
+            return Self::root(&root, Rights::Read);
+        };
+        let mut dir = Self::root(&root, Rights::Pass)?;
+        for name in above {
+            dir = dir.folder(name, Rights::Pass)?;
+        }
+        dir.folder(last, Rights::Read)
+    }
+
+    /// Every folder on the way to the absolute `path`, itself included, from
+    /// the root of its drive: its path as the file system spells it, with the
+    /// rest of `path` as written. What a path spelled otherwise (another
+    /// letter case, an 8.3 short name) is matched by. Opened like
+    /// [`Self::open`], so it ends at the first part that does not open.
+    pub fn spellings(path: &Path) -> Vec<(PathBuf, PathBuf)> {
+        let path = strip_verbatim_path(path);
+        let mut found = Vec::new();
+        let Some((root, parts)) = local_parts(&path) else {
+            return found;
+        };
+        let mut dir = Self::root(&root, Rights::Pass);
+        for n in 0..=parts.len() {
+            let Some(at) = dir else { break };
+            found.push((at.path.clone(), parts[n..].iter().collect()));
+            dir = parts.get(n).and_then(|name| at.folder(name, Rights::Pass));
+        }
+        found
+    }
+
+    /// The root folder of a drive, or `/`.
+    fn root(path: &Path, rights: Rights) -> Option<Self> {
+        let handle = open_root(path, rights)?;
+        let path = plain_opened(&handle)?;
+        handle.metadata().ok()?.is_dir().then_some(Self { handle, path })
+    }
+
+    fn folder(&self, name: &std::ffi::OsStr, rights: Rights) -> Option<Self> {
+        match self.opened(name, rights) {
+            Ok(LocalChild::Folder(dir)) => Some(dir),
+            _ => None,
+        }
+    }
+
+    /// The folder's path as the file system spells it now, asked of the
+    /// handle when it was opened (as `canonicalize` spells it, without a
+    /// verbatim prefix).
     pub fn path(&self) -> &Path {
-        match self {
-            Self::Found(path, _) | Self::Missing(path) => path,
+        &self.path
+    }
+
+    /// Opens `name`, one part, in this folder without following it. A link or
+    /// junction is refused; on Windows a reparse point that is no link, such
+    /// as a OneDrive folder or a file kept on this computer, opens, while a
+    /// cloud file that is not on this computer is refused.
+    pub fn child(&self, name: &std::ffi::OsStr) -> Result<LocalChild, LocalRefusal> {
+        self.opened(name, Rights::Read)
+    }
+
+    fn opened(&self, name: &std::ffi::OsStr, rights: Rights) -> Result<LocalChild, LocalRefusal> {
+        let mut parts = Path::new(name).components();
+        let one = matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+            && parts.next().is_none();
+        if !one || (cfg!(windows) && name.to_string_lossy().contains(':')) {
+            return Err(LocalRefusal::Refused);
+        }
+        let file = open_at(&self.handle, name, rights)?;
+        let meta = file.metadata().map_err(|_| LocalRefusal::Refused)?;
+        if meta.file_type().is_symlink() || away(&meta) {
+            return Err(LocalRefusal::Refused);
+        }
+        let path = plain_opened(&file).ok_or(LocalRefusal::Refused)?;
+        if path.parent() != Some(self.path.as_path()) {
+            return Err(LocalRefusal::Refused);
+        }
+        Ok(if meta.is_dir() {
+            LocalChild::Folder(LocalDir { handle: file, path })
+        } else {
+            LocalChild::Other(file, meta, path)
+        })
+    }
+
+    /// Whether `name` may be in this folder: only a name surely missing is
+    /// not, so a name that does not open still counts.
+    pub fn has(&self, name: &str) -> bool {
+        !matches!(self.child(std::ffi::OsStr::new(name)), Err(LocalRefusal::Missing))
+    }
+
+    /// The names in this folder, read from its handle.
+    pub fn names(&self) -> std::io::Result<Vec<std::ffi::OsString>> {
+        names_in(&self.handle)
+    }
+}
+
+/// The path `file` was opened as, without a verbatim prefix.
+fn plain_opened(file: &std::fs::File) -> Option<PathBuf> {
+    opened_path(file).ok().map(|path| strip_verbatim_path(&path).into_owned())
+}
+
+/// The drive or `/` that the absolute `path` starts at and the names below
+/// it, its `.` and `..` taken as written. None for a path that is relative or
+/// not on a local disk.
+fn local_parts(path: &Path) -> Option<(PathBuf, Vec<&std::ffi::OsStr>)> {
+    use std::path::Component;
+    let mut root = PathBuf::new();
+    let mut parts = Vec::new();
+    let mut rooted = false;
+    for part in path.components() {
+        match part {
+            Component::Prefix(prefix) if !rooted && local_prefix(prefix.kind()) => root.push(part),
+            Component::RootDir if !rooted => {
+                root.push(part);
+                rooted = true;
+            }
+            Component::CurDir if rooted => {}
+            Component::ParentDir if rooted => {
+                parts.pop();
+            }
+            Component::Normal(name) if rooted => parts.push(name),
+            _ => return None,
+        }
+    }
+    rooted.then_some((root, parts))
+}
+
+/// Opening never follows the last name, waits for a pipe or takes a terminal.
+/// A folder to pass through is opened as its place alone where the system has
+/// that (Linux); elsewhere it must be readable.
+#[cfg(unix)]
+fn open_flags(rights: Rights) -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    let kind = match rights {
+        Rights::Read => OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+        #[cfg(target_os = "linux")]
+        Rights::Pass => OFlags::PATH | OFlags::DIRECTORY,
+        #[cfg(not(target_os = "linux"))]
+        Rights::Pass => OFlags::RDONLY | OFlags::DIRECTORY,
+    };
+    kind | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(unix)]
+fn open_root(path: &Path, rights: Rights) -> Option<std::fs::File> {
+    rustix::fs::open(path, open_flags(rights), rustix::fs::Mode::empty()).ok().map(std::fs::File::from)
+}
+
+/// Opens `name` in the folder `dir` without following it.
+#[cfg(unix)]
+fn open_at(dir: &std::fs::File, name: &std::ffi::OsStr, rights: Rights) -> Result<std::fs::File, LocalRefusal> {
+    match rustix::fs::openat(dir, name, open_flags(rights), rustix::fs::Mode::empty()) {
+        Ok(fd) => Ok(std::fs::File::from(fd)),
+        Err(error) if error == rustix::io::Errno::NOENT => Err(LocalRefusal::Missing),
+        Err(_) => Err(LocalRefusal::Refused),
+    }
+}
+
+/// The access an open asks for, of `<winnt.h>`. `CreateFileW` adds SYNCHRONIZE
+/// and FILE_READ_ATTRIBUTES by itself; `NtCreateFile` has to be asked, and
+/// refuses a synchronous open without the first.
+#[cfg(windows)]
+fn access(rights: Rights) -> u32 {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_TRAVERSE: u32 = 0x20;
+    let kind = match rights {
+        Rights::Read => GENERIC_READ,
+        Rights::Pass => FILE_TRAVERSE,
+    };
+    kind | SYNCHRONIZE | FILE_READ_ATTRIBUTES
+}
+
+#[cfg(windows)]
+fn open_root(path: &Path, rights: Rights) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Without it no folder opens.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(access(rights))
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()
+}
+
+/// Opens `name` in the folder `dir` as `NtCreateFile` does relative to a
+/// handle, the reparse point itself rather than where it leads, for
+/// synchronous reading like `std::fs::File`. Letter case is ignored, as for
+/// any Windows path.
+#[cfg(windows)]
+fn open_at(dir: &std::fs::File, name: &std::ffi::OsStr, rights: Rights) -> Result<std::fs::File, LocalRefusal> {
+    use std::ffi::c_void;
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, RawHandle},
+    };
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: RawHandle,
+        object_name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *const c_void,
+        security_quality_of_service: *const c_void,
+    }
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            handle: *mut RawHandle,
+            access: u32,
+            attributes: *const ObjectAttributes,
+            io: *mut IoStatusBlock,
+            allocation: *const i64,
+            file_attributes: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            ea: *const c_void,
+            ea_length: u32,
+        ) -> i32;
+    }
+    // <winternl.h>, <ntstatus.h> and <winnt.h>.
+    const FILE_SHARE_ALL: u32 = 7;
+    const FILE_OPEN: u32 = 1;
+    const FILE_DIRECTORY_FILE: u32 = 1;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let bytes = u16::try_from(wide.len() * 2).map_err(|_| LocalRefusal::Refused)?;
+    let object_name = UnicodeString { length: bytes, maximum_length: bytes, buffer: wide.as_ptr() };
+    let attributes = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: dir.as_raw_handle(),
+        object_name: &object_name,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    let folder = match rights {
+        Rights::Pass => FILE_DIRECTORY_FILE,
+        Rights::Read => 0,
+    };
+    let mut handle: RawHandle = std::ptr::null_mut();
+    let mut io = IoStatusBlock { status: 0, information: 0 };
+    // Every pointer is to a value that outlives the call; `wide` holds the
+    // name the UNICODE_STRING counts in bytes, and `dir` stays open.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access(rights),
+            &attributes,
+            &mut io,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_ALL,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | folder,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status >= 0 {
+        // A successful open returns a handle the caller owns from now on.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    } else if status == STATUS_OBJECT_NAME_NOT_FOUND {
+        Err(LocalRefusal::Missing)
+    } else {
+        Err(LocalRefusal::Refused)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_root(_: &Path, _: Rights) -> Option<std::fs::File> {
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_at(_: &std::fs::File, _: &std::ffi::OsStr, _: Rights) -> Result<std::fs::File, LocalRefusal> {
+    Err(LocalRefusal::Refused)
+}
+
+/// Whether a Windows file is a cloud file kept elsewhere, which reading would
+/// download: offline, or recalled on open or on reading its data.
+#[cfg(windows)]
+fn away(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN and _RECALL_ON_DATA_ACCESS.
+    meta.file_attributes() & (0x1000 | 0x0004_0000 | 0x0040_0000) != 0
+}
+
+#[cfg(not(windows))]
+fn away(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(std::ffi::OsStr::from_bytes(name).to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Reads the folder as `FILE_FULL_DIR_INFO` records of `<winbase.h>`.
+#[cfg(windows)]
+fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, RawHandle},
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: RawHandle, class: u32, info: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    const FILE_FULL_DIRECTORY_INFO: u32 = 14;
+    const FILE_FULL_DIRECTORY_RESTART_INFO: u32 = 15;
+    const ERROR_NO_MORE_FILES: i32 = 18;
+    // NextEntryOffset, FileNameLength in bytes and FileName.
+    const NEXT: usize = 0;
+    const NAME_LENGTH: usize = 60;
+    const NAME: usize = 68;
+    let damaged = || std::io::Error::other("a folder entry is cut short");
+    let mut words = vec![0u64; 8192];
+    let mut class = FILE_FULL_DIRECTORY_RESTART_INFO;
+    let mut names = Vec::new();
+    loop {
+        // The buffer is 8-byte aligned and its size is given in bytes.
+        let done = unsafe {
+            GetFileInformationByHandleEx(dir.as_raw_handle(), class, words.as_mut_ptr().cast(), (words.len() * 8) as u32)
+        };
+        if done == 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) { Ok(names) } else { Err(error) };
+        }
+        class = FILE_FULL_DIRECTORY_INFO;
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let word = |at: usize| -> std::io::Result<usize> {
+            let four = bytes.get(at..at + 4).ok_or_else(damaged)?;
+            Ok(u32::from_ne_bytes([four[0], four[1], four[2], four[3]]) as usize)
+        };
+        let mut at = 0;
+        loop {
+            let length = word(at + NAME_LENGTH)?;
+            let name = bytes.get(at + NAME..at + NAME + length).ok_or_else(damaged)?;
+            let wide: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_ne_bytes([pair[0], pair[1]])).collect();
+            let name = std::ffi::OsString::from_wide(&wide);
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+            match word(at + NEXT)? {
+                0 => break,
+                next => at += next,
+            }
         }
     }
 }
 
-/// Walks the absolute `path` one part at a time on a local disk and looks at
-/// each part without following it, so that nothing on the network is touched
-/// before a path is refused. A share, a device path and a mapped network drive
-/// are refused before any part is looked at; a link or junction anywhere on
-/// the way is refused like a library root replaced by one
-/// ([`crate::library::resolve`]), since it can lead anywhere, a share
-/// included. `\\?\C:\` stands for `C:\`. None when the path is refused, a part
-/// on the way is not a folder, or a part cannot be looked at: one answer for
-/// all of them, which tells nothing about what lies behind.
-pub fn local_entry(path: &Path) -> Option<LocalEntry> {
-    use std::path::Component;
-    let path = strip_verbatim_path(path);
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut at = PathBuf::new();
-    let mut parts = path.components().peekable();
-    while let Some(part) = parts.next() {
-        match part {
-            Component::Prefix(prefix) if !local_prefix(prefix.kind()) => return None,
-            Component::Prefix(_) | Component::RootDir => at.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                at.pop();
-            }
-            Component::Normal(name) => {
-                at.push(name);
-                let last = parts.peek().is_none();
-                match std::fs::symlink_metadata(&at) {
-                    Ok(meta) if crate::library::link(&meta) => return None,
-                    Ok(meta) if last || meta.is_dir() => {}
-                    Err(error) if last && error.kind() == std::io::ErrorKind::NotFound => {
-                        let folder = at.parent()?.canonicalize().ok()?;
-                        return Some(LocalEntry::Missing(strip_verbatim_path(&folder).join(name)));
-                    }
-                    _ => return None,
-                }
-            }
-        }
-    }
-    let meta = std::fs::symlink_metadata(&at).ok()?;
-    let real = at.canonicalize().ok()?;
-    Some(LocalEntry::Found(strip_verbatim_path(&real).into_owned(), meta))
+#[cfg(not(any(unix, windows)))]
+fn names_in(_: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "folders cannot be read by handle here"))
 }
 
 /// Whether a drive is on this computer, asked without touching the network.
@@ -245,6 +612,19 @@ fn local_prefix(prefix: std::path::Prefix<'_>) -> bool {
 #[cfg(not(windows))]
 fn local_prefix(_: std::path::Prefix<'_>) -> bool {
     false
+}
+
+/// Whether the absolute `path` is on a local disk, told by its prefix alone
+/// and so without touching the network: not a share, a device path or a
+/// mapped network drive.
+pub fn is_local_path(path: &Path) -> bool {
+    use std::path::Component;
+    let path = strip_verbatim_path(path);
+    path.is_absolute()
+        && path.components().all(|part| match part {
+            Component::Prefix(prefix) => local_prefix(prefix.kind()),
+            _ => true,
+        })
 }
 
 /// The real path of the file `file` was opened as, asked of the handle: what a
@@ -424,38 +804,119 @@ mod tests {
     }
 
     #[test]
-    fn local_entry_walks_local_folders_and_refuses_the_rest() {
+    fn local_dir_opens_one_part_at_a_time_and_refuses_the_rest() {
+        use std::ffi::{OsStr, OsString};
         let dir = canonical_temp_dir().join(format!("marklore-paths-local-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("Lib")).unwrap();
+        std::fs::create_dir_all(dir.join("Lib").join("Sub")).unwrap();
         std::fs::write(dir.join("Lib").join("a.png"), b"x").unwrap();
         let real = strip_verbatim_path(&dir).into_owned();
-        let found = local_entry(&dir.join("Lib").join("..").join("Lib").join("a.png"));
+        let lib = LocalDir::open(&dir.join("Lib").join("..").join("Lib")).expect("a local folder opens");
+        assert_eq!(lib.path(), real.join("Lib"));
+        let mut names = lib.names().unwrap();
+        names.sort();
+        assert_eq!(names, vec![OsString::from("Sub"), OsString::from("a.png")]);
+        let file = lib.child(OsStr::new("a.png"));
         assert!(
-            matches!(&found, Some(LocalEntry::Found(at, meta)) if *at == real.join("Lib").join("a.png") && meta.is_file()),
-            "{found:?}"
+            matches!(&file, Ok(LocalChild::Other(_, meta, at)) if meta.is_file() && *at == real.join("Lib").join("a.png")),
+            "{file:?}"
         );
-        let missing = local_entry(&dir.join("Lib").join("b.png"));
-        assert!(matches!(&missing, Some(LocalEntry::Missing(at)) if *at == real.join("Lib").join("b.png")));
-        // Missing only when the folder it would be in is there.
-        assert!(local_entry(&dir.join("Gone").join("b.png")).is_none());
-        assert!(local_entry(&dir.join("Lib").join("a.png").join("b.png")).is_none());
-        assert!(local_entry(Path::new("Lib/a.png")).is_none());
+        assert!(matches!(lib.child(OsStr::new("Sub")), Ok(LocalChild::Folder(sub)) if sub.path() == real.join("Lib").join("Sub")));
+        assert_eq!(lib.child(OsStr::new("b.png")).err(), Some(LocalRefusal::Missing));
+        assert!(!lib.has("b.png") && lib.has("a.png") && lib.has("Sub"));
+        for name in ["", ".", "..", "Sub/a.png"] {
+            assert_eq!(lib.child(OsStr::new(name)).err(), Some(LocalRefusal::Refused), "{name}");
+        }
+        // Folders only, from an absolute path.
+        assert!(LocalDir::open(&dir.join("Gone")).is_none());
+        assert!(LocalDir::open(&dir.join("Lib").join("a.png")).is_none());
+        assert!(LocalDir::open(Path::new("Lib")).is_none());
+        // Names are looked up in the folder that was opened: once it moved,
+        // nothing in it answers for the path it had.
+        drop(file);
+        std::fs::rename(dir.join("Lib"), dir.join("Moved")).unwrap();
+        assert_eq!(lib.child(OsStr::new("a.png")).err(), Some(LocalRefusal::Refused));
+        drop(lib);
+        assert!(LocalDir::open(&dir.join("Lib")).is_none());
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(dir.join("Lib"), dir.join("Link")).unwrap();
-            assert!(local_entry(&dir.join("Link").join("a.png")).is_none());
-            assert!(local_entry(&dir.join("Link").join("b.png")).is_none());
-            assert!(local_entry(&dir.join("Link")).is_none());
+            std::os::unix::fs::symlink(dir.join("Moved"), dir.join("Link")).unwrap();
+            let top = LocalDir::open(&dir).unwrap();
+            assert_eq!(top.child(OsStr::new("Link")).err(), Some(LocalRefusal::Refused));
+            assert!(top.has("Link"), "a link is no missing name");
+            assert!(LocalDir::open(&dir.join("Link")).is_none());
+            assert!(LocalDir::open(&dir.join("Link").join("Sub")).is_none());
         }
         #[cfg(windows)]
         {
-            for share in [r"\\server\share\a.png", r"\\?\UNC\server\share\a.png", r"\\.\pipe\a", r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\a.png"] {
-                assert!(local_entry(Path::new(share)).is_none(), "{share}");
+            for share in [r"\\server\share", r"\\?\UNC\server\share", r"\\.\pipe", r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\"] {
+                assert!(LocalDir::open(Path::new(share)).is_none(), "{share}");
             }
-            let verbatim = PathBuf::from(format!(r"\\?\{}", real.join("Lib").join("a.png").display()));
-            assert!(matches!(local_entry(&verbatim), Some(LocalEntry::Found(at, _)) if at == real.join("Lib").join("a.png")));
+            let verbatim = PathBuf::from(format!(r"\\?\{}", real.join("Moved").display()));
+            assert_eq!(LocalDir::open(&verbatim).map(|moved| moved.path().to_owned()), Some(real.join("Moved")));
+            let top = LocalDir::open(&dir).unwrap();
+            assert_eq!(top.child(OsStr::new("Moved:stream")).err(), Some(LocalRefusal::Refused));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spellings_name_every_folder_on_the_way_with_the_rest() {
+        let dir = canonical_temp_dir().join(format!("marklore-paths-spellings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Lib").join("Sub")).unwrap();
+        let real = strip_verbatim_path(&dir).into_owned();
+        let found = LocalDir::spellings(&dir.join("Lib").join("Sub").join("New.md"));
+        assert_eq!(found.first().unwrap().0, real.ancestors().last().unwrap());
+        assert_eq!(
+            found[found.len() - 3..],
+            [
+                (real.clone(), Path::new("Lib").join("Sub").join("New.md")),
+                (real.join("Lib"), Path::new("Sub").join("New.md")),
+                (real.join("Lib").join("Sub"), PathBuf::from("New.md")),
+            ]
+        );
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(dir.join("Lib").to_string_lossy().to_ascii_uppercase());
+            assert_eq!(LocalDir::spellings(&upper).last(), Some(&(real.join("Lib"), PathBuf::new())));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Told by the path alone: nothing is opened, so nothing waits for a server.
+    #[test]
+    fn local_parts_refuse_a_path_that_is_not_on_a_local_disk() {
+        for path in ["Lib", "../Lib", ""] {
+            assert_eq!(local_parts(Path::new(path)), None, "{path}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            local_parts(Path::new("/a/./b/../c")),
+            Some((PathBuf::from("/"), vec![std::ffi::OsStr::new("a"), std::ffi::OsStr::new("c")]))
+        );
+        #[cfg(windows)]
+        for path in [r"\\server\share\a", r"\\?\UNC\server\share\a", r"\\.\pipe\a", r"C:a", r"\a"] {
+            assert_eq!(local_parts(Path::new(path)), None, "{path}");
+        }
+    }
+
+    /// A folder that can be passed through but not listed holds libraries like
+    /// any other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_dir_opens_below_a_folder_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = canonical_temp_dir().join(format!("marklore-paths-unlisted-{}", std::process::id()));
+        let closed = dir.join("closed");
+        let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+        let _ = mode(0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(closed.join("Lib")).unwrap();
+        mode(0o311).unwrap();
+        let lib = LocalDir::open(&closed.join("Lib"));
+        mode(0o755).unwrap();
+        assert_eq!(lib.expect("the library opens").path(), closed.join("Lib"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

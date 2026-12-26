@@ -6,6 +6,7 @@ use std::{
     fs::File,
     io::{self, Cursor, Read, Seek, SeekFrom},
     path::Path,
+    sync::Arc,
 };
 
 use marklore_core::{
@@ -64,6 +65,9 @@ impl Picture {
             }
         };
         let bytes = content.seek(SeekFrom::End(0)).map_err(unreadable)?;
+        if bytes > MAX_BYTES {
+            return Err(format!("It is too large: {bytes} bytes (at most {MAX_BYTES} bytes)."));
+        }
         let (mime, (width, height)) = match image_header(&mut content).map_err(unreadable)? {
             ImageHeader::Raster { mime, size: Some(size) } => (mime, size),
             ImageHeader::Raster { mime, size: None } => {
@@ -76,7 +80,7 @@ impl Picture {
                 return Err("Its content is not a PNG, JPEG, GIF or WebP picture.".into());
             }
         };
-        if bytes > MAX_BYTES || width.max(height) > MAX_SIDE {
+        if width.max(height) > MAX_SIDE {
             return Err(format!(
                 "It is too large: {width} x {height} pixels, {bytes} bytes (at most {MAX_SIDE} pixels a side and {MAX_BYTES} bytes)."
             ));
@@ -116,7 +120,6 @@ fn open_image_file(access: &Access, path: &Path) -> std::result::Result<File, St
         }
         Err(Refused::Missing) => Err("There is no such file.".into()),
         Err(Refused::Folder) => Err("It is a folder.".into()),
-        Err(Refused::Unreadable(error)) => Err(unreadable(error)),
     }
 }
 
@@ -137,19 +140,22 @@ fn source(src: &str) -> String {
 
 /// Adds what `read_note` says about the pictures in `text`, if there are any.
 pub(crate) fn describe(answer: &mut Value, access: &Access, note: &Path, text: &str) {
+    let pictures = note_images(text);
     let mut images = Vec::new();
     let mut any_shown = false;
-    for (index, NoteImage { line, src, alt }) in (1usize..).zip(note_images(text)) {
-        let mut image = json!({"index": index, "line": line, "src": source(&src), "alt": alt});
-        match Picture::open(access, note, &src) {
-            Ok(picture) => {
-                any_shown = true;
-                image["mime"] = json!(picture.mime.as_str());
-                image["width"] = json!(picture.width);
-                image["height"] = json!(picture.height);
-                image["bytes"] = json!(picture.bytes);
+    // By address: the uses of one definition share its source.
+    let mut opened = HashMap::<*const str, Value>::new();
+    for (index, NoteImage { line, src, alt }) in (1usize..).zip(&pictures) {
+        let found = opened.entry(Arc::as_ptr(src)).or_insert_with(|| match Picture::open(access, note, src) {
+            Ok(Picture { mime, width, height, bytes, .. }) => {
+                json!({"mime": mime.as_str(), "width": width, "height": height, "bytes": bytes})
             }
-            Err(reason) => image["unavailable"] = json!(reason),
+            Err(reason) => json!({"unavailable": reason}),
+        });
+        any_shown |= found.get("mime").is_some();
+        let mut image = json!({"index": index, "line": line, "src": source(src), "alt": alt});
+        for (key, value) in found.as_object().into_iter().flatten() {
+            image[key] = value.clone();
         }
         images.push(image);
     }
@@ -197,38 +203,44 @@ pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
     let mut remaining: &[usize] = &[];
     let mut blocks = Vec::new();
     let mut sent = HashMap::<[u8; 32], usize>::new();
+    // By address, as in `describe`: the index it was sent as, or why it was not.
+    let mut opened = HashMap::<*const str, std::result::Result<usize, String>>::new();
     let mut tokens = 0;
     for (at, &index) in wanted.iter().enumerate() {
         let NoteImage { line, src, alt } = &images[index - 1];
-        let opened = Picture::open(&access, &note.file, src).and_then(|mut picture| {
-            let data = picture.read()?;
-            Ok((picture, data))
-        });
-        let (picture, data) = match opened {
-            Ok(opened) => opened,
-            Err(reason) => {
-                skipped.push(json!({"index": index, "reason": reason}));
-                continue;
-            }
-        };
         let mut caption = format!("Picture {index}, line {line}, {}, ", source(src));
         if alt.is_empty() {
             caption.push_str("no description");
         } else {
             caption.push_str(&format!("description: {alt}"));
         }
-        let digest: [u8; 32] = Sha256::digest(&data).into();
-        if let Some(first) = sent.get(&digest) {
+        let mut fresh = None;
+        let outcome = opened.entry(Arc::as_ptr(src)).or_insert_with(|| {
+            let mut picture = Picture::open(&access, &note.file, src)?;
+            let data = picture.read()?;
+            let first = *sent.entry(Sha256::digest(&data).into()).or_insert(index);
+            if first == index {
+                fresh = Some((picture, data));
+            }
+            Ok(first)
+        });
+        let first = match outcome {
+            Ok(first) => first,
+            Err(reason) => {
+                skipped.push(json!({"index": index, "reason": reason}));
+                continue;
+            }
+        };
+        let Some((picture, data)) = fresh else {
             blocks.push(text_block(format!("{caption}\nThe same picture as {first}, sent above.")));
             shown.push(index);
             continue;
-        }
+        };
         if tokens + picture.tokens() > ANSWER_TOKENS {
             remaining = &wanted[at..];
             break;
         }
         tokens += picture.tokens();
-        sent.insert(digest, index);
         blocks.push(text_block(caption));
         blocks.push(json!({"type": "image", "data": base64_encode(&data), "mimeType": picture.mime.as_str()}));
         shown.push(index);

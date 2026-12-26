@@ -1,5 +1,7 @@
 //! The pictures a note shows, found in its document model.
 
+use std::sync::Arc;
+
 use crate::columns;
 use crate::doc::Document;
 use crate::footnotes::{parse_footnote_def, parse_inline_footnote};
@@ -12,7 +14,7 @@ use crate::read::{parse_blocks, with_ref_defs_arc};
 pub struct NoteImage {
     /// The line of the note the picture starts on, counted from 1.
     pub line: usize,
-    pub src: String,
+    pub src: Arc<str>,
     pub alt: String,
 }
 
@@ -115,6 +117,10 @@ impl Finder<'_> {
 
     fn inline(&mut self, inline: Inline) -> Vec<Part> {
         match inline {
+            Inline::Html { mark, children } if mark.tag == "code" => {
+                self.pass(&children);
+                Vec::new()
+            }
             Inline::Link { children, .. } | Inline::Html { children, .. } => inlines(children),
             Inline::Raw { source } => {
                 let start = self.place(&source);
@@ -134,6 +140,21 @@ impl Finder<'_> {
                 Vec::new()
             }
             Inline::Text { .. } | Inline::SoftBreak | Inline::HardBreak => Vec::new(),
+        }
+    }
+
+    /// Moves the place behind `inlines`, so that nothing in them is taken for
+    /// what follows them.
+    fn pass(&mut self, inlines: &[Inline]) {
+        let mut parts: Vec<&Inline> = inlines.iter().rev().collect();
+        while let Some(inline) = parts.pop() {
+            match inline {
+                Inline::Link { children, .. } | Inline::Html { children, .. } => parts.extend(children.iter().rev()),
+                Inline::Raw { source: text } | Inline::Code { text, .. } | Inline::Math { tex: text, .. } => {
+                    self.place(text);
+                }
+                Inline::Text { .. } | Inline::SoftBreak | Inline::HardBreak => {}
+            }
         }
     }
 
@@ -218,7 +239,7 @@ mod tests {
     use super::*;
 
     fn found(text: &str) -> Vec<(usize, String, String)> {
-        note_images(text).into_iter().map(|i| (i.line, i.src, i.alt)).collect()
+        note_images(text).into_iter().map(|i| (i.line, i.src.to_string(), i.alt)).collect()
     }
 
     fn image(line: usize, src: &str, alt: &str) -> (usize, String, String) {
@@ -331,6 +352,15 @@ $![x](a.png)$
         assert_eq!(
             found("<div><code><img src='a.png'></code> <tt><img src='a.png'></tt> <img src='b.png'></div>\n\n![c](c.png)\n"),
             [image(1, "b.png", ""), image(3, "c.png", "c")]
+        );
+        // An end tag ends only the element it names.
+        assert!(found("<pre></code><img src='a.png'></pre>\n").is_empty());
+        assert!(found("<div><code></tt><img src='a.png'></code></div>\n").is_empty());
+        assert_eq!(found("<div></code><img src='a.png'></div>\n"), [image(1, "a.png", "")]);
+        // In a paragraph too, and the same picture behind it has its own line.
+        assert_eq!(
+            found("Text <code>**<img src=\"a.png\">** ![x](a.png)</code>\nthen <img src=\"a.png\"> ![x](a.png)\n"),
+            [image(2, "a.png", ""), image(2, "a.png", "x")]
         );
     }
 

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag};
 
@@ -11,7 +12,9 @@ use crate::model::{Block, Inline, RawKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefDefs {
-    map: HashMap<String, (String, String)>,
+    /// The address and title of each label. An address may be a whole picture
+    /// (a data URI), so its uses share it.
+    map: HashMap<String, (Arc<str>, String)>,
     hash: u64,
 }
 
@@ -25,8 +28,11 @@ impl RefDefs {
     }
 
     pub fn get(&self, label: &str) -> Option<(&str, &str)> {
-        let key = normalize_label(label);
-        self.map.get(&key).map(|(d, t)| (d.as_str(), t.as_str()))
+        self.entry(label).map(|(d, t)| (&**d, t.as_str()))
+    }
+
+    pub(crate) fn entry(&self, label: &str) -> Option<&(Arc<str>, String)> {
+        self.map.get(&normalize_label(label))
     }
 }
 
@@ -61,15 +67,15 @@ pub fn extract(src: &str) -> RefDefs {
     if defs.iter().next().is_none() {
         return RefDefs::default();
     }
-    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    let mut map: HashMap<String, (Arc<str>, String)> = HashMap::new();
     for (label, def) in defs.iter() {
         let key = normalize_label(label);
         let title = def.title.as_deref().unwrap_or("").to_string();
-        map.entry(key).or_insert_with(|| (def.dest.to_string(), title));
+        map.entry(key).or_insert_with(|| (Arc::from(&*def.dest), title));
     }
     let mut entries: Vec<(&str, &str, &str)> = map
         .iter()
-        .map(|(k, (d, t))| (k.as_str(), d.as_str(), t.as_str()))
+        .map(|(k, (d, t))| (k.as_str(), &**d, t.as_str()))
         .collect();
     entries.sort_unstable();
     let mut h = std::collections::hash_map::DefaultHasher::new();

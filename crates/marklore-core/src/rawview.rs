@@ -3,6 +3,7 @@
 //! byte-for-byte.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::images::{ImageSpec, ImageWidth, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
@@ -48,7 +49,7 @@ pub enum HtmlInline {
     },
     Break,
     Img {
-        src: String,
+        src: Arc<str>,
         alt: String,
         title: Option<String>,
         width: Option<ImageWidth>,
@@ -865,17 +866,26 @@ fn tokenize_html_with(src: &str, clipboard: bool) -> Option<(Vec<Token>, Vec<Ran
 /// `code`, `samp`, `tt` in a line (`Conv::inlines`).
 pub(crate) fn html_images(source: &str) -> Vec<(usize, ImageSpec)> {
     let (tokens, spans) = tokenize_html_with(source, false).unwrap_or_default();
-    let code = |name: &str| matches!(name, "pre" | "code" | "samp" | "tt");
-    let mut inside_code = 0usize;
+    // The code elements a place stands in. Inside `pre` only `pre` counts.
+    let mut open: Vec<&str> = Vec::new();
     let mut images = Vec::new();
     for (token, span) in tokens.iter().zip(spans) {
+        let in_pre = open.last() == Some(&"pre");
         match token {
-            Token::Open { name, self_close: false, .. } if code(name.as_str()) => inside_code += 1,
-            // A stray end tag closes nothing, as a browser reads it.
-            Token::Close { name } if code(name.as_str()) => inside_code = inside_code.saturating_sub(1),
-            Token::Open { name, .. } if name == "img" && inside_code == 0 => {
-                if let Some(image) = parse_img_tag(&source[span.clone()]) {
-                    images.push((span.start, image));
+            Token::Open { name, self_close, .. } => match name.as_str() {
+                "img" if open.is_empty() => {
+                    if let Some(image) = parse_img_tag(&source[span.clone()]) {
+                        images.push((span.start, image));
+                    }
+                }
+                "pre" if !*self_close => open.push("pre"),
+                "code" | "samp" | "tt" if !*self_close && !in_pre => open.push(name.as_str()),
+                _ => {}
+            },
+            // An end tag ends the element it names; a stray one ends nothing.
+            Token::Close { name } if !in_pre || name.as_str() == "pre" => {
+                if let Some(at) = open.iter().rposition(|tag| *tag == name.as_str()) {
+                    open.truncate(at);
                 }
             }
             _ => {}
@@ -1009,7 +1019,7 @@ impl HtmlParser {
                     }
                 }
                 flow.push(HtmlInline::Img {
-                    src,
+                    src: src.into(),
                     alt,
                     title,
                     width,
@@ -2220,7 +2230,6 @@ pub fn html_text_slots(source: &str) -> Vec<HtmlTextSlot> {
 pub fn html_text_slots_cached(source: &str) -> std::sync::Arc<Vec<HtmlTextSlot>> {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::Arc;
     thread_local! {
         static CACHE: RefCell<HashMap<String, Arc<Vec<HtmlTextSlot>>>> = RefCell::new(HashMap::new());
     }
@@ -2347,7 +2356,7 @@ mod tests {
         ));
         assert!(matches!(
             inlines.last(),
-            Some(HtmlInline::Img { src, alt, .. }) if src == "x.png" && alt == "Dia \"1\""
+            Some(HtmlInline::Img { src, alt, .. }) if &**src == "x.png" && alt == "Dia \"1\""
         ));
 
         let aligned = "<p align=\"right\"><img src=\"a.png\" alt=\"hi\" width=\"40%\"></p>";
@@ -2357,7 +2366,7 @@ mod tests {
         assert!(matches!(
             ablocks.as_slice(),
             [HtmlBlock::Aligned { align: Align::Right, blocks }]
-            if matches!(blocks.as_slice(), [HtmlBlock::Flow(flow)] if matches!(flow.as_slice(), [HtmlInline::Img { src, width: Some(ImageWidth::Percent(w)), .. }] if src == "a.png" && (*w - 40.0).abs() < 0.01))
+            if matches!(blocks.as_slice(), [HtmlBlock::Flow(flow)] if matches!(flow.as_slice(), [HtmlInline::Img { src, width: Some(ImageWidth::Percent(w)), .. }] if &**src == "a.png" && (*w - 40.0).abs() < 0.01))
         ));
 
         let details = "<details open><summary>More <i>info</i></summary><div>Line 1</div></details>";

@@ -782,6 +782,8 @@ pub(crate) fn is_unc_target(raw: &str) -> bool {
     if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
         trimmed = trimmed[1..trimmed.len() - 1].trim();
     }
+    let local = crate::paths::strip_verbatim_prefix(trimmed);
+    let trimmed = local.as_str();
     let starts_double_sep = |t: &str| {
         t.starts_with("//") || t.starts_with("\\\\") || t.starts_with("/\\") || t.starts_with("\\/")
     };
@@ -2643,7 +2645,7 @@ fn render_inlines_with(
                 let alt = collect_image_alt(buf, &events[i + 1..end - 1]);
                 let t = unmask(title, marker);
                 let spec = ImageSpec {
-                    src: unmask(dest_url, marker),
+                    src: unmask(dest_url, marker).into(),
                     alt,
                     title: (!t.is_empty()).then_some(t),
                     width: None,

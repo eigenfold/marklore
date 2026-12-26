@@ -14,7 +14,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use marklore_core::{
     data_dir::{self, DataPaths},
     excluded::is_absolute_path,
-    paths::strip_verbatim_prefix,
+    paths::{is_local_path, strip_verbatim_prefix},
     treeops::{FileIdentity, is_under, moved_path_of, path_identity},
 };
 use serde_json::{Value, json};
@@ -504,8 +504,27 @@ impl Store {
         }))
     }
 
+    /// Writes what is open to AI. A library root is the canonical path the
+    /// app granted and is written as it is: resolved again here, a link put
+    /// in its place would open its target. An excluded path is written with
+    /// the real path it leads to beside it, which is how the reads spell what
+    /// is in a library.
     pub fn write_access(&self, value: &Value) -> Result<()> {
-        write_json(self, &self.folder.join("access.json"), value)
+        let mut value = value.clone();
+        if let Some(excluded) = value.get_mut("excluded").and_then(Value::as_array_mut) {
+            let led: Vec<Value> = excluded
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|written| is_local_path(Path::new(written)))
+                .filter_map(|written| {
+                    let real = crate::library::real(Path::new(written)).ok()?;
+                    let real = real.to_string_lossy();
+                    (real != *written).then(|| Value::from(real.into_owned()))
+                })
+                .collect();
+            excluded.extend(led);
+        }
+        write_json(self, &self.folder.join("access.json"), &value)
     }
 
     pub fn read_context(&self) -> Result<Option<Value>> {

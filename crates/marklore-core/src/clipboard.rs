@@ -93,7 +93,7 @@ pub(crate) fn inline_ref_links(inlines: &mut [Inline], defs: &Arc<RefDefs>) -> b
                     if let Some(spec) =
                         crate::read::with_ref_defs_arc(defs, || crate::images::parse_inline_image(source))
                     {
-                        *source = write_inline_image(&spec.alt, spec.src, spec.title.unwrap_or_default());
+                        *source = write_inline_image(&spec.alt, spec.src.to_string(), spec.title.unwrap_or_default());
                         changed = true;
                     }
                 }
@@ -793,7 +793,7 @@ fn render_inlines_rendered(inlines: &[Inline], html: &mut String, text: &mut Str
                     .as_ref()
                     .and_then(|lr| crate::read::lookup_active_ref_def(lr.label()));
                 let (dest, title) = match &resolved {
-                    Some((d, t)) => (d.as_str(), t.as_str()),
+                    Some((d, t)) => (&**d, t.as_str()),
                     None if ref_label.is_some() => ("", ""),
                     None => (dest.as_str(), title.as_str()),
                 };
@@ -3106,7 +3106,7 @@ mod tests {
             panic!("expected raw image");
         };
         let spec_tbl = crate::images::parse_inline_image(&raw_img).unwrap();
-        assert_eq!(spec_tbl.src, "docs/a|b.png");
+        assert_eq!(&*spec_tbl.src, "docs/a|b.png");
         assert_eq!(spec_tbl.alt, "*Plot*");
         assert_eq!(spec_tbl.title.as_deref(), Some("t|1"));
 
@@ -3167,7 +3167,7 @@ mod tests {
         assert_eq!(specs[1].alt, "Plot [1]");
         assert_eq!(specs[2].alt, "");
         for s in &specs {
-            assert_eq!(s.src, "my dir/a(1).png");
+            assert_eq!(&*s.src, "my dir/a(1).png");
             assert_eq!(s.title.as_deref(), Some("T \"q\""));
         }
     }
@@ -3220,13 +3220,13 @@ mod tests {
             panic!("expected left image");
         };
         let spec_a = crate::images::parse_inline_image(img_a).unwrap();
-        assert_eq!(spec_a.src, "a(.png");
+        assert_eq!(&*spec_a.src, "a(.png");
         assert_eq!(spec_a.alt, "A");
         let Some(Inline::Raw { source: img_b }) = grid.cells[1][2].first() else {
             panic!("expected right image");
         };
         let spec_b = crate::images::parse_inline_image(img_b).unwrap();
-        assert_eq!(spec_b.src, "b).png");
+        assert_eq!(&*spec_b.src, "b).png");
         assert_eq!(spec_b.alt, "B");
 
         // Plain link to Note (2).md and paren-only Note(2).md.
@@ -3277,7 +3277,7 @@ mod tests {
                 _ => None,
             })
             .expect("pasted image in paragraph");
-        assert_eq!(spec_p.src, "plot.png");
+        assert_eq!(&*spec_p.src, "plot.png");
         assert_eq!(spec_p.alt, "A|B");
 
         // Pasting into another table cell writes the whole row cleanly with pipe escaping.
@@ -3294,7 +3294,7 @@ mod tests {
                 _ => None,
             })
             .expect("pasted image in cell");
-        assert_eq!(spec_c.src, "plot.png");
+        assert_eq!(&*spec_c.src, "plot.png");
         assert_eq!(spec_c.alt, "A|B");
 
         // Whole-row copy still escapes pipes when serializing complete table rows.

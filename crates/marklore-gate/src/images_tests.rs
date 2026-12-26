@@ -399,7 +399,7 @@ mod suite {
 
         let insert_svg = |store: &mut ImageStore, id: u64, owner_key: &str| {
             let (image, meta) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
-            let key = ImageKey::SvgDataHash(id);
+            let key = ImageKey::DataHash(id);
             {
                 let mut c = store.cache.borrow_mut();
                 c.clock += 1;
@@ -476,7 +476,7 @@ mod suite {
         let raster_shared = Arc::new(RenderImage::new(vec![image::Frame::new(frame)]));
         let k_old = ImageKey::DataHash(1001);
         let k_shared = ImageKey::DataHash(1002);
-        let k_svg_old = ImageKey::SvgDataHash(1003);
+        let k_svg_old = ImageKey::DataHash(1003);
         let (svg_img, svg_meta) = svg_content(&renderer, svg_bytes, false).expect("svg");
 
         {
@@ -554,7 +554,7 @@ mod suite {
         let rev = "live|/tmp/icons.md|1|0|160|0";
         let insert_svg = |store: &mut ImageStore, id: u64, with_bitmap: bool| {
             let (image, meta) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
-            let key = ImageKey::SvgDataHash(id);
+            let key = ImageKey::DataHash(id);
             let mut c = store.cache.borrow_mut();
             if with_bitmap {
                 let bmp = renderer
@@ -642,7 +642,7 @@ mod suite {
         let blue = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="blue"/></svg>"#;
         let mut store = test_store(WakeTarget::Preview, Some(2));
 
-        let key = ImageKey::SvgDataHash(7);
+        let key = ImageKey::DataHash(7);
         let pic = VariantPicture::Svg(key.clone());
         let (red_img, red_meta) = svg_content(&renderer, red, false).expect("valid SVG");
         let bmp = renderer
@@ -760,7 +760,7 @@ mod suite {
 
         store.begin_paint_frame(1);
         for id in 1..=4u64 {
-            let key = ImageKey::SvgDataHash(id);
+            let key = ImageKey::DataHash(id);
             let (image, meta) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
             store.cache.borrow_mut().entries.insert(
                 key.clone(),
@@ -1110,6 +1110,89 @@ mod suite {
             }
             _ => panic!("expected k2 demoted to frame 0"),
         }
+    }
+
+    #[test]
+    fn a_data_uri_is_decoded_by_its_load_not_at_layout() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let load = |src: &str| {
+            load_data(src, &renderer, DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM), DECODED_BUDGET_BYTES)
+        };
+        for (src, reason) in [
+            ("data:image/png;base64,QUJD*A==", "图片解码失败，请检查文件内容或同步状态。"), // i18n-key
+            ("data:image/svg+xml;base64,*A==", "无效的 SVG data URI"), // i18n-key
+            ("data:text/plain,a", "不支持的图片类型"), // i18n-key
+        ] {
+            let src: Arc<str> = src.into();
+            let Some((key, source)) = data_source(&src) else { panic!("{src}") };
+            assert!(matches!(&source, LoadSource::Data(held) if Arc::ptr_eq(held, &src)));
+            let again: Arc<str> = Arc::from(&*src);
+            assert_eq!(data_source(&again).map(|(key, _)| key), Some(key), "{src}");
+            assert_eq!(load(&src).err().as_deref(), Some(marklore_core::i18n::t(reason)), "{src}");
+        }
+        assert!(data_source(&Arc::from("pics/a.png")).is_none());
+        let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='2'/%3E";
+        assert!(matches!(load(svg), Ok((ImageContent::Svg { .. }, _, 0))));
+    }
+
+    /// A PNG with the header of a picture but not its pixels.
+    fn png_header(width: u32, height: u32, depth: u8, color: u8) -> Vec<u8> {
+        let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        header.extend_from_slice(&[depth, color, 0, 0, 0]);
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, data) in [(b"IHDR", header.as_slice()), (b"IDAT", &[0][..]), (b"IEND", &[][..])] {
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_picture_over_the_pixel_budget_is_refused_by_its_header() {
+        let problem = |bytes| {
+            let renderer = SvgRenderer::new(Arc::new(()));
+            decode_local_raster(renderer, bytes, DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM), DECODED_BUDGET_BYTES).err()
+        };
+        let too_many = marklore_core::i18n::t("图片像素太多，无法显示");
+        assert_eq!(problem(png_header(16_384, 8_193, 1, 0)).as_deref(), Some(too_many));
+        // Fewer pixels, of eight bytes each.
+        assert_eq!(problem(png_header(10_000, 10_000, 16, 6)).as_deref(), Some(too_many));
+        // Within the budget its pixels are read, and missed.
+        let damaged = marklore_core::i18n::t("图片解码失败，请检查文件内容或同步状态。");
+        assert_eq!(problem(png_header(16_384, 8_192, 1, 0)).as_deref(), Some(damaged));
+    }
+
+    #[test]
+    fn only_the_shown_frame_of_an_animated_webp_is_decoded() {
+        // 1x1 pixel, a red frame and a blue one.
+        let webp: &[u8] = &[
+            82, 73, 70, 70, 192, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 2, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 255, 255, 255, 255, 0, 0, 65, 78, 77, 70, 72, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 2, 86, 80, 56, 32, 48, 0, 0, 0, 208,
+            1, 0, 157, 1, 42, 1, 0, 1, 0, 2, 0, 52, 37, 160, 2, 116, 186, 1, 248, 0, 3, 176, 0, 254,
+            240, 196, 11, 255, 32, 185, 97, 117, 200, 215, 255, 32, 63, 228, 7, 252, 128, 255, 248,
+            242, 0, 0, 0, 65, 78, 77, 70, 68, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0,
+            0, 86, 80, 56, 32, 44, 0, 0, 0, 148, 1, 0, 157, 1, 42, 1, 0, 1, 0, 0, 0, 52, 37, 160, 2,
+            116, 186, 0, 3, 152, 0, 254, 249, 147, 111, 255, 144, 31, 255, 144, 31, 255, 144, 31, 255,
+            32, 63, 226, 23, 123, 32, 48, 0,
+        ];
+        let (content, meta, _) = decode_local_raster(
+            SvgRenderer::new(Arc::new(())),
+            webp.to_vec(),
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("animated webp");
+        assert_eq!(meta.display_size(None, 680.0, 800.0), (1.0, 1.0));
+        let ImageContent::Raster(img, None) = content else { panic!("expected a still picture") };
+        assert_eq!(img.frame_count(), 1);
+        let bgra = img.as_bytes(0).expect("pixels");
+        assert!(bgra[2] > bgra[0], "{bgra:?}");
     }
 
     fn make_raw_gif(width: u16, height: u16, body: &[u8]) -> Vec<u8> {

@@ -3,8 +3,9 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::i18n::t;
 use crate::model::Inline;
@@ -14,6 +15,11 @@ use crate::read::options;
 pub const DENSITY_BYTES: usize = 256 * 1024;
 
 pub const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most pixels a picture may have to be decoded, whatever its file holds:
+/// 512 MB as RGBA, what GPUI decodes at most for one picture. A photo of 108
+/// megapixels fits.
+pub const MAX_IMAGE_PIXELS: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone)]
 pub struct ImageGrants {
@@ -84,7 +90,8 @@ pub enum ImageAlign {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageSpec {
-    pub src: String,
+    /// Shared by the uses of one reference definition.
+    pub src: Arc<str>,
     pub alt: String,
     pub title: Option<String>,
     pub width: Option<ImageWidth>,
@@ -239,7 +246,7 @@ pub fn parse_img_tag(source: &str) -> Option<ImageSpec> {
 
     let src = src?;
     (!src.trim().is_empty()).then_some(ImageSpec {
-        src,
+        src: src.into(),
         alt,
         title,
         width,
@@ -250,10 +257,13 @@ pub fn parse_img_tag(source: &str) -> Option<ImageSpec> {
 pub fn parse_inline_image(source: &str) -> Option<ImageSpec> {
     let trimmed = source.trim();
     if trimmed.starts_with("![") {
+        // The parser would copy a definition (a data URI may take megabytes)
+        // for every use: it gets the number of the one found instead.
+        let mut found: Vec<(Arc<str>, String)> = Vec::new();
         let events: Vec<(Event, _)> = if crate::read::has_active_ref_defs() {
             let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
-                crate::read::lookup_active_ref_def(&broken.reference)
-                    .map(|(dest, title)| (dest.into(), title.into()))
+                found.push(crate::read::lookup_active_ref_def(&broken.reference)?);
+                Some(((found.len() - 1).to_string().into(), "".into()))
             };
             Parser::new_with_broken_link_callback(trimmed, options(), Some(&mut cb))
                 .into_offset_iter()
@@ -265,7 +275,7 @@ pub fn parse_inline_image(source: &str) -> Option<ImageSpec> {
         if matches!(events.first(), Some((Event::Start(Tag::Paragraph), _))) {
             idx = 1;
         }
-        let (Event::Start(Tag::Image { dest_url, title, .. }), img_range) = events.get(idx)? else {
+        let (Event::Start(Tag::Image { link_type, dest_url, title, .. }), img_range) = events.get(idx)? else {
             return None;
         };
         if img_range.start != 0 || img_range.end != trimmed.len() {
@@ -290,11 +300,16 @@ pub fn parse_inline_image(source: &str) -> Option<ImageSpec> {
         if depth != 0 {
             return None;
         }
-        let title_str = title.to_string();
+        let (src, title) = match link_type {
+            LinkType::ReferenceUnknown | LinkType::CollapsedUnknown | LinkType::ShortcutUnknown => {
+                found.get(dest_url.parse::<usize>().ok()?)?.clone()
+            }
+            _ => (Arc::from(&**dest_url), title.to_string()),
+        };
         return Some(ImageSpec {
-            src: dest_url.to_string(),
+            src,
             alt,
-            title: (!title_str.is_empty()).then_some(title_str),
+            title: (!title.is_empty()).then_some(title),
             width: None,
         });
     }
@@ -455,6 +470,11 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     }
     out.truncate(digits / 4 * 3 - pad);
     Some(out)
+}
+
+/// Whether `src` holds the picture itself.
+pub fn is_data_uri(src: &str) -> bool {
+    has_prefix_ci(image_src_inner(src), "data:")
 }
 
 fn parse_data_uri(src: &str) -> Option<ImageSource> {
@@ -642,6 +662,8 @@ fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: 
         }
     }
 
+    // `\\?\C:\` is the disk `C:`, not a share.
+    decoded = crate::paths::strip_verbatim_prefix(&decoded);
     // Windows reads any two leading slashes, `/\server` too, as a share.
     if decoded.starts_with(['\\', '/']) && decoded[1..].starts_with(['\\', '/']) {
         return ImageSource::Invalid {
@@ -952,7 +974,7 @@ fn other_image_kind(file: &mut (impl Read + Seek), head: &[u8]) -> std::io::Resu
         });
     }
     file.seek(SeekFrom::Start(0))?;
-    Ok(if starts_with_svg_root(file)? {
+    Ok(if starts_with_svg_root(file.take(DENSITY_BYTES as u64))? {
         ImageHeader::Other("SVG")
     } else {
         ImageHeader::Unknown
@@ -960,8 +982,8 @@ fn other_image_kind(file: &mut (impl Read + Seek), head: &[u8]) -> std::io::Resu
 }
 
 /// Whether the first element of the XML in `file` is `<svg>`, after its
-/// declaration, comments and document type, however long they are: it reads
-/// them piece by piece and keeps none.
+/// declaration, comments and document type. It reads them piece by piece and
+/// keeps none.
 fn starts_with_svg_root(file: impl Read) -> std::io::Result<bool> {
     let mut bytes = std::io::BufReader::new(file).bytes();
     let mut next = move || bytes.next().transpose();
@@ -1368,9 +1390,13 @@ mod tests {
         let note = Path::new("/vault/doc.md");
         let digits = (MAX_LOCAL_IMAGE_BYTES as usize).div_ceil(3) * 4;
         // One byte more than the limit: four digits for three bytes, one `=` for one fewer.
-        let over = format!("data:image/png;base64,{}A=", "A".repeat(digits - 2));
+        // Its last character is no base64: decoding would say so instead.
+        let over = format!("data:image/png;base64,{}*=", "A".repeat(digits - 2));
         assert_eq!(decoded_len(&over[22..]), Some(MAX_LOCAL_IMAGE_BYTES as usize + 1));
-        assert!(matches!(resolve_image_source(note, &over), ImageSource::Invalid { .. }));
+        assert_eq!(
+            resolve_image_source(note, &over),
+            ImageSource::Invalid { reason: t("图片不是普通文件或超过 64 MB") }
+        );
         for (payload, bytes) in [("QQ==", b"A".as_slice()), ("QUI=", b"AB"), ("QUJD", b"ABC"), ("QU\nJD QQ =\t=", b"ABCA")] {
             assert_eq!(decode_base64(payload).as_deref(), Some(bytes), "{payload}");
         }
@@ -1384,10 +1410,37 @@ mod tests {
         let note = Path::new("/vault/doc.md");
         for src in [r"\\server\share\a.png", "//server/share/a.png", r"/\server/share/a.png",
             r"\/server/share/a.png", "%5C%5Cserver/share/a.png", "file://server/share/a.png",
-            "file:////server/share/a.png"]
+            "file:////server/share/a.png", r"\\?\UNC\server\share\a.png", "//?/unc/server/share/a.png",
+            "file:////?/UNC/server/share/a.png", r"\\?\Volume{0a1b2c3d}\a.png", r"\\.\C:\a.png"]
         {
             assert!(matches!(resolve_editor_image_source(note, src), ImageSource::Invalid { .. }), "{src}");
         }
+    }
+
+    #[test]
+    fn the_long_spelling_of_a_local_path_is_the_local_path() {
+        let note = Path::new("/vault/doc.md");
+        for (src, path) in [
+            (r"\\?\C:\pics\a.png", r"C:\pics\a.png"),
+            ("//?/C:/pics/a.png", "C:/pics/a.png"),
+            ("%5C%5C%3F%5CC:/pics/a.png", "C:/pics/a.png"),
+        ] {
+            assert_eq!(resolve_editor_image_source(note, src), ImageSource::Local(PathBuf::from(path)), "{src}");
+            assert!(!crate::export::is_unc_target(src), "{src}");
+        }
+        assert!(crate::export::is_unc_target(r"\\?\UNC\server\share\a.png"));
+    }
+
+    #[test]
+    fn a_picture_defined_once_is_shared_by_its_uses() {
+        let doc = crate::doc::Document::open("![a][p] ![][p] ![p]\n\n[p]: data:image/png;base64,QUJD 'Title'\n");
+        crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+            let [first, second, third] = ["![a][p]", "![p][]", "![p]"].map(|source| parse_inline_image(source).unwrap());
+            assert_eq!(&*first.src, "data:image/png;base64,QUJD");
+            assert_eq!((first.alt.as_str(), first.title.as_deref()), ("a", Some("Title")));
+            assert!(Arc::ptr_eq(&first.src, &second.src) && Arc::ptr_eq(&first.src, &third.src));
+            assert_eq!(parse_inline_image("![a][missing]"), None);
+        });
     }
 
     fn header(bytes: &[u8]) -> ImageHeader {
@@ -1501,9 +1554,10 @@ mod tests {
         ] {
             assert_eq!(header(bytes), ImageHeader::Other(kind));
         }
-        // However long what stands before the root.
-        let long = format!("<?xml version='1.0'?><!-- {} --><svg/>", "x".repeat(DENSITY_BYTES));
-        assert_eq!(header(long.as_bytes()), ImageHeader::Other("SVG"));
+        // The root is looked for in the start of the file, not through all of it.
+        let long = |filler: usize| format!("<?xml version='1.0'?><!-- {} --><svg/>", "x".repeat(filler));
+        assert_eq!(header(long(DENSITY_BYTES - 100).as_bytes()), ImageHeader::Other("SVG"));
+        assert_eq!(header(long(DENSITY_BYTES).as_bytes()), ImageHeader::Unknown);
         for bytes in ["", "plain text", "<html><svg></svg></html>", "<svgfoo>", "<!-- open", "<svg", "]><svg>", "\u{feff}x<svg>"] {
             assert_eq!(header(bytes.as_bytes()), ImageHeader::Unknown, "{bytes}");
         }
@@ -1560,13 +1614,13 @@ mod tests {
     #[test]
     fn parses_markdown_and_html_images_and_image_rows() {
         let md = parse_inline_image("![alt *text*](<my dir/img.png> \"hi\")").unwrap();
-        assert_eq!(md.src, "my dir/img.png");
+        assert_eq!(&*md.src, "my dir/img.png");
         assert_eq!(md.alt, "alt text");
         assert_eq!(md.title.as_deref(), Some("hi"));
         assert_eq!(md.width, None);
 
         let html = parse_inline_image("<img src=\"a.png\" alt=\"A &amp; B\" width=\"49%\" />").unwrap();
-        assert_eq!(html.src, "a.png");
+        assert_eq!(&*html.src, "a.png");
         assert_eq!(html.alt, "A & B");
         assert_eq!(html.width, Some(ImageWidth::Percent(49.0)));
 

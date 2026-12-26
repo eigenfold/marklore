@@ -3,18 +3,17 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs,
     path::{Path, PathBuf},
 };
 
-use marklore_core::{collate::locale_compare, library::link, paths::LocalEntry};
+use marklore_core::{collate::locale_compare, paths::LocalChild};
 use marklore_index::{js::trim, query::parse_query, search};
 use serde_json::{Value, json};
 
 use crate::{
     anchors::{line_at, locate_anchor},
     edits::{Edit, MAX_EDITS, unix},
-    library::{Access, Content, Library, Note, in_folder, markdown, parts, skipped},
+    library::{Access, Content, Found, Library, Note, in_folder, markdown, parts},
     pictures,
     review::{self, Author},
     store::{Result, Store, is_lapsed, now, string, timestamp},
@@ -105,50 +104,47 @@ fn shown(p: &Value, client: &str) -> Value {
     result
 }
 
+/// The notes of `roots` (of `start` in them when given), breadth first, each
+/// folder opened from its library's root handle and each name in it relative
+/// to the folder's handle, so a folder renamed or swapped for a link while
+/// the walk waits leads nowhere else. Folders wait by path, not by handle, so
+/// a wide library does not hold a handle for each.
 fn walk(access: &Access, roots: &[Library], start: Option<&Path>, limit: usize) -> Vec<Note> {
     let mut notes = Vec::new();
     for library in roots {
-        let Some((_, LocalEntry::Found(root, meta))) =
-            access.find(start.unwrap_or(&library.path), Some(library))
-        else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let mut queue = VecDeque::from([root]);
+        let mut queue = VecDeque::from([start.unwrap_or(&library.path).to_owned()]);
         for _ in 0..MAX_WALK {
             let Some(folder) = queue.pop_front() else {
                 break;
             };
-            let Ok(entries) = fs::read_dir(&folder) else {
+            let Some((_, Found::Folder(dir))) = access.find(&folder, Some(library)) else {
                 continue;
             };
-            if access.marked(library, &folder) {
+            if access.marked(library, &dir) {
                 continue;
             }
-            let mut entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let file = entry.path();
-                if skipped(&entry.file_name().to_string_lossy()) || !access.permits(library, &file)
-                {
+            let Ok(mut names) = dir.names() else {
+                continue;
+            };
+            names.sort();
+            for name in names {
+                if access.left_out(&dir.path().join(&name)) {
                     continue;
                 }
-                let Ok(meta) = fs::symlink_metadata(&file) else {
-                    continue;
-                };
-                if link(&meta) {
-                    continue;
-                }
-                if meta.is_dir() {
-                    queue.push_back(file);
-                } else if meta.is_file() && markdown(&file) {
-                    let name = library.note_name(&file).expect("walk stays inside library");
-                    notes.push(Note { file, name });
-                    if notes.len() == limit {
-                        return notes;
+                match dir.child(&name) {
+                    Ok(LocalChild::Folder(sub)) if !access.left_out(sub.path()) => {
+                        queue.push_back(sub.path().to_owned());
                     }
+                    Ok(LocalChild::Other(_, meta, file))
+                        if meta.is_file() && markdown(&file) && !access.left_out(&file) =>
+                    {
+                        let name = library.note_name(&file).expect("walk stays inside library");
+                        notes.push(Note { file, name });
+                        if notes.len() == limit {
+                            return notes;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

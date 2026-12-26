@@ -905,7 +905,7 @@ mod tests {
         let img = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             crate::images::parse_inline_image("![Plot][p]").unwrap()
         });
-        assert_eq!(img.src, "new.png");
+        assert_eq!(&*img.src, "new.png");
 
         // Edit unrelated word "here" -> "now" in block 0.
         let p0 = TextPath::top(0);

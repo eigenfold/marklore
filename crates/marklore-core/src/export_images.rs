@@ -145,7 +145,7 @@ pub(super) fn try_render_image_paragraph(
                 let t = unmask(title, marker);
                 specs.push((
                     ImageSpec {
-                        src: unmask(dest_url, marker),
+                        src: unmask(dest_url, marker).into(),
                         alt,
                         title: (!t.is_empty()).then_some(t),
                         width: None,

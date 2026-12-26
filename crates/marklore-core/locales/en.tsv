@@ -433,6 +433,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 图片	Image
 图片不是普通文件或超过 64 MB	The image is not a regular file or is larger than 64 MB
 图片位于当前授权目录之外。	The image is outside the folders Marklore has access to.
+图片像素太多，无法显示	The image has too many pixels to show
 图片合计超过 64 MB	The images exceed 64 MB in total
 图片地址	Image address
 图片地址：本地路径或网址	Image address: local path or URL

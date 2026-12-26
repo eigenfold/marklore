@@ -852,6 +852,32 @@ mod tests {
     }
 
     #[test]
+    fn the_uses_of_one_definition_are_one_picture() -> Result<()> {
+        let fixture = setup()?;
+        let picture = png(40, 30, b"");
+        let uri = format!("data:image/png;base64,{}", marklore_core::export::base64_encode(&picture));
+        let text = format!("![a][p] ![b][p] ![c][gone]\n\n![d][gone]\n\n[p]: {uri}\n[gone]: gone.png\n");
+        fs::write(fixture.notes.join("Uses.md"), text)?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        let images = call(&mut ai, "read_note", json!({"note":"Notes/Uses.md"}))["images"].clone();
+        assert_eq!(images[0]["bytes"], json!(picture.len()));
+        assert_eq!(images[1]["bytes"], json!(picture.len()));
+        assert_eq!(images[2]["unavailable"], "There is no such file.");
+        assert_eq!(images[3]["unavailable"], "There is no such file.");
+        let answer = content(&mut ai, json!({"note":"Notes/Uses.md"}));
+        assert_eq!(answer.len(), 4);
+        assert_eq!(answer[2], image("image/png", &picture));
+        assert!(answer[3]["text"].as_str().unwrap().ends_with("description: b\nThe same picture as 1, sent above."));
+        let answer: Value = serde_json::from_str(answer[0]["text"].as_str().unwrap())?;
+        assert_eq!(answer["shown"], json!([1, 2]));
+        assert_eq!(
+            answer["skipped"],
+            json!([{"index": 3, "reason": "There is no such file."}, {"index": 4, "reason": "There is no such file."}])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pictures_beyond_one_answer_come_with_the_next_call() -> Result<()> {
         let fixture = setup()?;
         let mut text = String::new();
@@ -906,6 +932,8 @@ mod tests {
             bytes
         };
         fs::write(fixture.notes.join("heavy.png"), of_size(3_750_001))?;
+        // Its length alone refuses it, whatever it holds.
+        fs::write(fixture.notes.join("unknown.png"), vec![0u8; 3_750_001])?;
         fs::write(fixture.notes.join("largest.png"), of_size(3_750_000))?;
         fs::write(fixture.notes.join("wide.png"), png(8001, 1, b""))?;
         fs::write(fixture.notes.join("short.png"), &picture[..20])?;
@@ -934,7 +962,8 @@ mod tests {
             ("drawing.png".into(), "SVG is not supported"),
             ("data:image/svg+xml,%3Csvg/%3E".into(), "image/svg+xml"),
             ("short.png".into(), "cut short"),
-            ("heavy.png".into(), "8000 x 1 pixels, 3750001 bytes"),
+            ("heavy.png".into(), "too large: 3750001 bytes"),
+            ("unknown.png".into(), "too large: 3750001 bytes"),
             ("wide.png".into(), "8001 x 1 pixels, 24 bytes"),
         ];
         #[cfg(unix)]
@@ -1040,6 +1069,11 @@ mod tests {
         }))?;
         fs::rename(&second, second.with_file_name("Gone"))?;
         std::os::unix::fs::symlink(&fixture.other, &second)?;
+        // The app writes what is open at every start; that opens no link either.
+        fixture.store.write_access(&json!({
+            "libraries": [{"path": fixture.notes}, {"path": second}],
+            "excluded": [fixture.notes.join("Data")],
+        }))?;
         let mut ai = Server::new(fixture.store, "1", None);
         let note = call(&mut ai, "read_note", json!({"note": "Notes/Look.md"}));
         assert!(note["images"][0]["unavailable"].is_string(), "{note}");
@@ -1062,6 +1096,55 @@ mod tests {
         fs::remove_file(&note.file)?;
         std::os::unix::fs::symlink(fixture.other.join("Diary.md"), &note.file)?;
         assert!(access.content(&note).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excluding_a_link_in_a_library_leaves_out_what_it_leads_to() -> Result<()> {
+        let fixture = setup()?;
+        let alias = fixture.notes.join("Alias");
+        std::os::unix::fs::symlink(fixture.notes.join("Projects"), &alias)?;
+        fixture.store.write_access(&json!({"libraries": [{"path": fixture.notes}], "excluded": [alias]}))?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        assert!(call(&mut ai, "read_note", json!({"note": "Notes/Projects/Alpha.md"}))["error"].is_string());
+        let notes = call(&mut ai, "list_notes", json!({}))["notes"].to_string();
+        assert!(notes.contains("Plan.md") && !notes.contains("Alpha.md"), "{notes}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn letter_case_of_a_saved_library_or_a_named_note_does_not_close_it() -> Result<()> {
+        let fixture = setup()?;
+        let upper = |path: &std::path::Path| path.to_string_lossy().to_ascii_uppercase();
+        fixture.store.write_access(&json!({
+            "libraries": [{"path": upper(&fixture.notes)}],
+            "excluded": [upper(&fixture.notes.join("Data"))],
+        }))?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        for note in ["Notes/Plan.md".to_owned(), upper(&fixture.notes.join("Projects/Alpha.md"))] {
+            assert!(call(&mut ai, "read_note", json!({"note": note}))["text"].is_string(), "{note}");
+        }
+        assert!(call(&mut ai, "read_note", json!({"note": "Notes/Data/Out.md"}))["error"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn a_library_root_renamed_after_access_was_loaded_reads_nothing_put_in_its_place() -> Result<()> {
+        let fixture = setup()?;
+        let access = crate::library::Access::load(&fixture.store)?;
+        let note = access.locate("Notes/Plan.md", true)?;
+        assert!(access.content(&note).is_ok());
+        // The root granted is the folder opened at load; a folder put at its
+        // path afterwards is another one, whatever it holds.
+        fs::rename(&fixture.notes, fixture.notes.with_file_name("Moved"))?;
+        fs::create_dir(&fixture.notes)?;
+        fs::write(fixture.notes.join("Plan.md"), "impostor\n")?;
+        assert!(access.content(&note).is_err());
+        assert!(access.locate("Notes/Plan.md", true).is_err());
+        let fresh = crate::library::Access::load(&fixture.store)?;
+        assert_eq!(fresh.content(&fresh.locate("Notes/Plan.md", true)?)?.text, "impostor\n");
         Ok(())
     }
 

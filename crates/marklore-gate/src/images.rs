@@ -16,8 +16,8 @@ use gpui::{
     Task, TextAlign, TextRun, WeakEntity, Window, div, point, px, quad, size,
 };
 use marklore_core::images::{
-    DataMime, ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError,
-    LocalImageInfo, decode_svg_data_uri, local_image_info, resolve_editor_image_source,
+    ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError,
+    LocalImageInfo, is_data_uri, local_image_info, resolve_editor_image_source,
 };
 
 use crate::dialog::{ButtonTone, DialogButton, ModalDialog};
@@ -36,13 +36,13 @@ pub use html::render_html_image;
 
 use crate::imgdecode::{
     DecodeTarget, GifAnimInfo, ImageContent, ImageMeta, ImageProblem, LoadFailure, PaintSource, Reread,
-    capped_device_size, decode_raster_bytes, downsample, estimate_render_bytes, first_frame_only,
-    load_local, needs_downsampling, raster_want_dims, reread, svg_content, svg_variant_size,
+    capped_device_size, downsample, estimate_render_bytes, first_frame_only, load_data,
+    load_local, needs_downsampling, raster_want_dims, reread, svg_variant_size,
 };
 #[cfg(test)]
 use gpui::SvgRenderer;
 #[cfg(test)]
-use crate::imgdecode::{decode_local_raster, target_decode_max_dim};
+use crate::imgdecode::{decode_local_raster, svg_content, target_decode_max_dim};
 use raster_cache::{MAX_GPU_TEXTURE_DIM, RasterCache, RasterQueue};
 
 pub(crate) fn init_grants(cx: &mut App) {
@@ -82,15 +82,15 @@ const PATH_CHANGED: &str = GRANT_PATH_CHANGED;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ImageKey {
     Local(Arc<LocalImage>),
+    /// Hash of the text of a data URI.
     DataHash(u64),
-    SvgDataHash(u64),
 }
 
 #[derive(Clone)]
 enum LoadSource {
     Local(Arc<LocalImage>),
-    RasterData(DataMime, Vec<u8>),
-    SvgData(Vec<u8>),
+    /// A data URI as the note has it.
+    Data(Arc<str>),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -770,24 +770,10 @@ impl ImageStore {
                     load_local(&source, &grants, svg_renderer, target, decoded_budget)
                 })
             }
-            LoadSource::SvgData(bytes) => cx.background_executor().spawn(async move {
+            LoadSource::Data(src) => cx.background_executor().spawn(async move {
                 let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
-                svg_content(&svg_renderer, &bytes, false)
-                    .map(|(img, meta)| (img, meta, 0))
-                    .map_err(Into::into)
+                load_data(&src, &svg_renderer, target, decoded_budget).map_err(Into::into)
             }),
-            LoadSource::RasterData(mime, bytes) => {
-                let fmt = match mime {
-                    DataMime::Png => image::ImageFormat::Png,
-                    DataMime::Jpeg => image::ImageFormat::Jpeg,
-                    DataMime::Gif => image::ImageFormat::Gif,
-                    DataMime::Webp => image::ImageFormat::WebP,
-                };
-                cx.background_executor().spawn(async move {
-                    let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
-                    decode_raster_bytes(svg_renderer, fmt, bytes, target, decoded_budget).map_err(Into::into)
-                })
-            }
         }
     }
 
@@ -1867,31 +1853,23 @@ fn resolve_local_for_note(
     }
 }
 
-fn resolve_for_display(ctx: &ImageContext, src: &str) -> Result<(ImageKey, LoadSource), ImageProblem> {
-    if let Some(result) = decode_svg_data_uri(src) {
-        let bytes = result.map_err(ImageProblem::Invalid)?;
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hash);
-        return Ok((ImageKey::SvgDataHash(hash.finish()), LoadSource::SvgData(bytes)));
+fn resolve_for_display(ctx: &ImageContext, src: &Arc<str>) -> Result<(ImageKey, LoadSource), ImageProblem> {
+    if let Some(data) = data_source(src) {
+        return Ok(data);
     }
-    match resolve_editor_image_source(&ctx.note_path, src) {
-        ImageSource::Local(_) => {
-            let local = Arc::new(resolve_local_for_note(
-                &ctx.note_path,
-                ctx.library_root.as_deref(),
-                src,
-            )?);
-            Ok((ImageKey::Local(local.clone()), LoadSource::Local(local)))
-        }
-        ImageSource::DataUri { mime, bytes } => {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            mime.hash(&mut h);
-            bytes.hash(&mut h);
-            Ok((ImageKey::DataHash(h.finish()), LoadSource::RasterData(mime, bytes)))
-        }
-        ImageSource::RemoteDisabled { url } => Err(ImageProblem::Remote(url)),
-        ImageSource::Invalid { reason } => Err(ImageProblem::Invalid(reason)),
+    let local = Arc::new(resolve_local_for_note(&ctx.note_path, ctx.library_root.as_deref(), src)?);
+    Ok((ImageKey::Local(local.clone()), LoadSource::Local(local)))
+}
+
+/// Where a data URI is looked up and how it is loaded. Layout runs this for
+/// every picture it draws: it decodes nothing, so a damaged one fails in its load.
+fn data_source(src: &Arc<str>) -> Option<(ImageKey, LoadSource)> {
+    if !is_data_uri(src) {
+        return None;
     }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut hash);
+    Some((ImageKey::DataHash(hash.finish()), LoadSource::Data(src.clone())))
 }
 
 /// Context passed into `TextBlock` and `rawdraw` for image resolution and lazy loading.
@@ -2153,7 +2131,7 @@ impl Editor {
         src: &str,
         cx: &App,
     ) -> Result<(Arc<LocalImage>, PathBuf), String> {
-        let (key, _) = resolve_for_display(ctx, src)
+        let (key, _) = resolve_for_display(ctx, &Arc::from(src))
             .map_err(|_| format!("invalid image source {src:?}"))?;
         let (ImageKey::Local(source), ImageLookup::Failed(failure)) =
             (&key, store.read(cx).peek(&key))
@@ -2557,7 +2535,7 @@ pub fn build_inline_image(
 
     let Some((ctx, cx)) = ctx else {
         let title = shape_ui_line(window, alt_title, px(13.0), style.color, style);
-        let detail = shape_ui_line(window, spec.src.clone(), px(12.0), style.muted, style);
+        let detail = shape_ui_line(window, spec.src.to_string(), px(12.0), style.muted, style);
         let (w, h) = problem_card_size(col_width, &title, &detail);
         return InlineImageLayout {
             pending: None,

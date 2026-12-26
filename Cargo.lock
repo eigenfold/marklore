@@ -3006,6 +3006,7 @@ dependencies = [
  "flate2",
  "objc2-foundation 0.3.2",
  "pulldown-cmark",
+ "rustix",
 ]
 
 [[package]]

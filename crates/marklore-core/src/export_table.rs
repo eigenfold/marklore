@@ -101,7 +101,7 @@ pub(crate) fn table_first_column_is_row_header(table: &crate::table::Table) -> b
         let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
             let label = crate::read::unmask_cjk_punct(&broken.reference, &prepared.cjk_map);
             crate::read::lookup_active_ref_def(&label)
-                .map(|(dest, title)| (pulldown_cmark::CowStr::from(dest), pulldown_cmark::CowStr::from(title)))
+                .map(|(dest, title)| (pulldown_cmark::CowStr::from(dest.to_string()), pulldown_cmark::CowStr::from(title)))
         };
         Parser::new_with_broken_link_callback(prepared.parse_src.as_str(), opts, Some(&mut cb))
             .into_offset_iter()

@@ -1,18 +1,19 @@
 //! Image loading from local paths, decoding, SVG parsing, and resolution sizing.
 
 use std::hash::{Hash, Hasher};
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    DevicePixels, Image, ImageFormat, ImageRepeat, ParsedSvg, Pixels, RenderImage, Size,
-    SvgRenderer, SvgSize, normalize_gif_delay,
+    DevicePixels, ImageRepeat, ParsedSvg, Pixels, RenderImage, Size, SvgRenderer, SvgSize,
+    normalize_gif_delay,
 };
 use marklore_core::images::{
-    DENSITY_BYTES, ImageGrants, ImageWidth, LocalImageError, MAX_LOCAL_IMAGE_BYTES,
-    compute_display_size, compute_svg_display_size, image_density,
+    DENSITY_BYTES, DataMime, ImageGrants, ImageSource, ImageWidth, LocalImageError, MAX_IMAGE_PIXELS,
+    MAX_LOCAL_IMAGE_BYTES, compute_display_size, compute_svg_display_size, decode_svg_data_uri,
+    image_density, resolve_editor_image_source,
 };
 
 use crate::images::raster_cache::MAX_GPU_TEXTURE_DIM;
@@ -217,6 +218,31 @@ pub(super) fn load_local(
     })
 }
 
+/// Decodes the picture the data URI `src` holds.
+pub(super) fn load_data(
+    src: &str,
+    renderer: &SvgRenderer,
+    target: DecodeTarget,
+    decoded_budget: usize,
+) -> Result<(ImageContent, ImageMeta, u32), String> {
+    if let Some(svg) = decode_svg_data_uri(src) {
+        return svg_content(renderer, &svg?, false).map(|(content, meta)| (content, meta, 0));
+    }
+    match resolve_editor_image_source(Path::new(""), src) {
+        ImageSource::DataUri { mime, bytes } => {
+            let format = match mime {
+                DataMime::Png => image::ImageFormat::Png,
+                DataMime::Jpeg => image::ImageFormat::Jpeg,
+                DataMime::Gif => image::ImageFormat::Gif,
+                DataMime::Webp => image::ImageFormat::WebP,
+            };
+            decode_raster_bytes(format, bytes, target, decoded_budget)
+        }
+        ImageSource::Invalid { reason } => Err(reason.into()),
+        ImageSource::Local(_) | ImageSource::RemoteDisabled { .. } => Err(decode_error()),
+    }
+}
+
 /// A shown image whose file changed, read again: what takes its place.
 pub(super) struct Reread {
     pub image: ImageContent,
@@ -296,7 +322,7 @@ pub(super) fn decode_local_raster(
     let Ok(format) = image::guess_format(&bytes) else {
         return svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0));
     };
-    decode_raster_bytes(renderer, format, bytes, target, decoded_budget)
+    decode_raster_bytes(format, bytes, target, decoded_budget)
 }
 
 pub(super) fn parse_gif_repeat(bytes: &[u8]) -> ImageRepeat {
@@ -433,7 +459,7 @@ fn decode_gif_within_budget(
 
     let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
     let repeat = parse_gif_repeat(bytes);
-    let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
         .map_err(|_| decode_error())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_GPU_TEXTURE_DIM);
@@ -481,8 +507,7 @@ fn decode_gif_within_budget(
     finalize_decoded_frames(image, anim, density, target)
 }
 
-pub(super) fn decode_raster_bytes(
-    renderer: SvgRenderer,
+fn decode_raster_bytes(
     format: image::ImageFormat,
     bytes: Vec<u8>,
     target: DecodeTarget,
@@ -493,22 +518,30 @@ pub(super) fn decode_raster_bytes(
     }
     let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
     if format == image::ImageFormat::WebP {
-        let mut image = Image::from_bytes(ImageFormat::Webp, bytes)
-            .to_image_data(renderer)
+        let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
             .map_err(|_| decode_error())?;
-        if image.frame_count() > 1 && estimate_render_bytes(&image) > decoded_budget {
-            image = first_frame_only(&image).ok_or_else(decode_error)?;
-        }
-        return finalize_decoded_frames(image, None, density, target);
+        // An animated one shows its first frame. Only it takes a background.
+        let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
+        return decode_still(decoder, density, target);
     }
-
-    use image::ImageDecoder as _;
-    let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
+    let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .map_err(|_| decode_error())?;
+    decode_still(decoder, density, target)
+}
+
+fn decode_still(
+    mut decoder: impl image::ImageDecoder,
+    density: f32,
+    target: DecodeTarget,
+) -> Result<(ImageContent, ImageMeta, u32), String> {
+    // The header gives the size, before anything is allocated for the pixels.
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS || decoder.total_bytes() > MAX_IMAGE_PIXELS * 4 {
+        return Err(marklore_core::i18n::t("图片像素太多，无法显示").to_string());
+    }
     let orientation = decoder.orientation().map_err(|_| decode_error())?;
     let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| decode_error())?;
-    drop(bytes);
     decoded.apply_orientation(orientation);
     let (nat_w, nat_h) = (decoded.width(), decoded.height());
     if nat_w == 0 || nat_h == 0 {

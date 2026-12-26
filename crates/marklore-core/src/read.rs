@@ -384,13 +384,8 @@ pub(crate) fn has_active_ref_defs() -> bool {
     REF_DEFS.with(|r| r.borrow().as_ref().is_some_and(|d| !d.is_empty()))
 }
 
-pub(crate) fn lookup_active_ref_def(label: &str) -> Option<(String, String)> {
-    REF_DEFS.with(|r| {
-        r.borrow()
-            .as_ref()
-            .and_then(|defs| defs.get(label))
-            .map(|(dest, title)| (dest.to_string(), title.to_string()))
-    })
+pub(crate) fn lookup_active_ref_def(label: &str) -> Option<(Arc<str>, String)> {
+    REF_DEFS.with(|r| r.borrow().as_ref().and_then(|defs| defs.entry(label)).cloned())
 }
 
 /// Electron's `CJK` character class (`src/markdown.js`): Han, Hiragana,
@@ -697,12 +692,14 @@ fn parse_blocks_depth_inner(
     };
     let has_ref_defs = REF_DEFS.with(|r| r.borrow().as_ref().is_some_and(|d| !d.is_empty()));
     let events: Vec<(Event, Range<usize>)> = if has_ref_defs {
+        // Whether the label is defined is all that counts here: the model keeps
+        // the label, and an image its source.
         let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
             REF_DEFS.with(|r| {
                 r.borrow()
                     .as_ref()
-                    .and_then(|defs| defs.get(&broken.reference))
-                    .map(|(dest, title)| (CowStr::from(dest.to_string()), CowStr::from(title.to_string())))
+                    .and_then(|defs| defs.entry(&broken.reference))
+                    .map(|_| (CowStr::Borrowed(""), CowStr::Borrowed("")))
             })
         };
         Parser::new_with_broken_link_callback(parse_src, options(), Some(&mut cb))
@@ -1655,7 +1652,7 @@ mod tests {
                     let resolved = ref_label
                         .as_ref()
                         .and_then(|lr| crate::read::lookup_active_ref_def(lr.label()));
-                    let href = resolved.as_ref().map_or(dest.as_str(), |(d, _)| d.as_str());
+                    let href = resolved.as_ref().map_or(dest.as_str(), |(d, _)| &**d);
                     out.push_str(&format!("<a href=\"{href}\">{}</a>", render_marks(children)));
                 }
                 Inline::Math { tex, delim } => out.push_str(&delim.wrap(tex)),
@@ -1864,7 +1861,7 @@ mod tests {
         let img_spec = with_ref_defs_arc(doc.ref_defs_arc(), || {
             crate::images::parse_inline_image("![Plot][p]").unwrap()
         });
-        assert_eq!(img_spec.src, "plot.png");
+        assert_eq!(&*img_spec.src, "plot.png");
         assert_eq!(img_spec.title.as_deref(), Some("Diagram"));
 
         // Table cell reference resolution (editable grid).
