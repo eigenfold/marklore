@@ -1277,7 +1277,8 @@ mod suite {
         s.ui_size = 16;
         crate::settings::set(s);
         vcx.update(|window, cx| {
-            host.read(cx).0.update(cx, |_, cx| cx.notify());
+            let input = host.read(cx).0.clone();
+            input.update(cx, |_, cx| cx.notify());
             window.draw(cx).clear(cx);
         });
         vcx.run_until_parked();

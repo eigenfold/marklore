@@ -2549,7 +2549,7 @@ mod tests {
             crate::ctxmenu::bind_keys(cx);
             crate::treedialogs::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let (shell, vcx) = cx.add_window_view(move |w, cx| {
             w.set_scroll_layers(false);
             let mut s = Shell::new(None, Default::default(), style, "test-contents", 18, settings, w, cx);
@@ -2985,7 +2985,7 @@ mod tests {
             crate::shell::bind_keys(cx);
             crate::treedialogs::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.path().join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);

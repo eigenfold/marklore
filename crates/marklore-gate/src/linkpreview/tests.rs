@@ -731,7 +731,7 @@ mod suite {
         let path = path.canonicalize().unwrap();
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let (shell, vcx) = cx.add_window_view(|w, cx| {
             w.set_scroll_layers(false);
             crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-preview-web", 18, dir.join("settings.cfg"), w, cx)
@@ -796,7 +796,7 @@ mod suite {
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
             };
-            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            let style = crate::initial_text_style(&crate::settings::current());
             cx.new(|cx| NotePeek::new(style, host, cx))
         });
         for (path, heading) in [("a.md", "first"), ("b.md", "next")] {
@@ -845,7 +845,7 @@ mod suite {
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
             };
-            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            let style = crate::initial_text_style(&crate::settings::current());
             cx.new(|cx| NotePeek::new(style, host, cx))
         });
         let show_and_open = |vcx: &mut gpui::VisualTestContext, dest: &str, pinned: bool| {
@@ -909,7 +909,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             crate::find::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |w, cx| {
             w.set_scroll_layers(false);

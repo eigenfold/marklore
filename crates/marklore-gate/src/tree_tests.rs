@@ -1305,7 +1305,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
@@ -1488,7 +1488,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -1919,7 +1919,7 @@ mod suite {
                 crate::treedialogs::bind_keys(cx);
                 bind_keys(cx);
             });
-            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            let style = crate::initial_text_style(&crate::settings::current());
             let (settings_path, lib) = (self.0.join("settings.cfg"), self.path());
             let (shell, vcx) = cx.add_window_view(move |window, cx| {
                 window.set_scroll_layers(false);
@@ -2145,7 +2145,7 @@ mod suite {
             crate::treedialogs::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = base.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -2338,7 +2338,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = std::env::temp_dir().join("marklore-tree-hovered-row").join("settings.cfg");
         // A tree belongs to a shell, so the shell's own context builds it.
         cx.add_window_view(move |window, cx| {
@@ -2399,7 +2399,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let lib_for_shell = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -2628,7 +2628,7 @@ mod suite {
             crate::treedialogs::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = base.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -2746,7 +2746,7 @@ mod suite {
             crate::treedialogs::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = base.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -2952,7 +2952,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = std::env::temp_dir().join("marklore-tree-name-folded").join("settings.cfg");
         // A tree belongs to a shell, so the shell's own context builds it.
         cx.add_window_view(move |window, cx| {

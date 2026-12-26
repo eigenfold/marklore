@@ -2282,7 +2282,7 @@ mod tests {
             std::fs::write(p, text).unwrap();
         }
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
@@ -2342,7 +2342,7 @@ mod tests {
         std::fs::write(&summary, "# Summary Heading\n\n- [A](a.md)\n").unwrap();
 
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
@@ -2396,7 +2396,7 @@ mod tests {
         std::fs::write(&paths[1], "# Summary\n").unwrap();
 
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
@@ -2467,7 +2467,7 @@ mod tests {
         std::fs::write(&old_idx, "- [A](a.md)\n").unwrap();
 
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)

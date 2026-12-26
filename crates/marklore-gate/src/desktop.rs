@@ -3099,7 +3099,7 @@ mod tests {
     #[test]
     fn an_update_takes_what_is_typed_and_tells_why_it_does_not_restart() {
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path =
             std::env::temp_dir().join(format!("marklore-update-restart-test-{}.cfg", std::process::id()));
         let saved_settings = settings_path.clone();

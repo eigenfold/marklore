@@ -425,7 +425,7 @@ mod tests {
             crate::shell::bind_keys(cx);
             crate::dialog::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let hub_open = hub.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
