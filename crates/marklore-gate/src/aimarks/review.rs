@@ -42,12 +42,13 @@ use crate::floating::{
 };
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
-use crate::scrollbar::OVERDRAW;
+use crate::scrollbar::{OVERDRAW, Scrollbar};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
     ChromeInsets, elevation, layout, radius, space, tabular_nums, typography, ui_font,
 };
+use crate::smooth_scroll::SmoothScroller;
 use crate::theme::{self, ProposalPalette};
 use crate::tooltip::Tooltip;
 
@@ -122,6 +123,8 @@ pub(crate) struct ActiveReview {
     pub focus: FocusHandle,
     pub bar_focus: Option<ReviewFocus>,
     pub list: ListState,
+    scrollbar: Rc<Scrollbar>,
+    smooth: Rc<SmoothScroller>,
     rail_height: Rc<Cell<f32>>,
     last_diagram_compiles: Cell<u64>,
     cache: RefCell<Option<CachedView>>,
@@ -210,9 +213,12 @@ impl ActiveReview {
                 (CachedBody::Source(src), row_count, change_row, change_kinds)
             }
         };
-        let reset_list = guard
-            .as_ref()
+        let old = guard.as_ref();
+        let reset_list = old
             .is_none_or(|old| old.row_count != row_count || old.key.render != key.render || old.key.scope != key.scope);
+        if reset_list || old.is_some_and(|old| old.key.font_bits != key.font_bits) {
+            self.stop_scrolling();
+        }
         if reset_list {
             self.list.reset(row_count);
         }
@@ -230,8 +236,16 @@ impl ActiveReview {
             && let Some(&row) = cache.change_row.get(self.at)
             && row < cache.row_count
         {
+            self.stop_scrolling();
             self.list.scroll_to_reveal_item(row);
         }
+    }
+
+    /// Ends the glide and lets go of a held thumb: the rows change, or
+    /// something else places the page.
+    fn stop_scrolling(&self) {
+        self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
     }
 }
 
@@ -377,21 +391,24 @@ impl Proposals {
         cx.notify();
     }
 
-    pub(crate) fn scroll_review(&mut self, dir: ReviewScrollDir, cx: &mut Context<Self>) {
+    pub(crate) fn scroll_review(&mut self, dir: ReviewScrollDir, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = &self.active else { return };
         let view_h = active.rail_height.get().max(160.0);
         let page = (view_h * 0.85).max(160.0);
         let line = space::S6 * 2.0;
         match dir {
-            ReviewScrollDir::Up => active.list.scroll_by(px(-line)),
-            ReviewScrollDir::Down => active.list.scroll_by(px(line)),
-            ReviewScrollDir::PageUp => active.list.scroll_by(px(-page)),
-            ReviewScrollDir::PageDown => active.list.scroll_by(px(page)),
-            ReviewScrollDir::Top => active.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }),
+            ReviewScrollDir::Up => active.smooth.scroll_by(-line, window, cx),
+            ReviewScrollDir::Down => active.smooth.scroll_by(line, window, cx),
+            ReviewScrollDir::PageUp => active.smooth.scroll_by(-page, window, cx),
+            ReviewScrollDir::PageDown => active.smooth.scroll_by(page, window, cx),
+            // The ends are jumps, as on the start page: a glide only knows the estimated length.
+            ReviewScrollDir::Top => {
+                active.stop_scrolling();
+                active.list.scroll_to(ListOffset::default());
+            }
             ReviewScrollDir::Bottom => {
-                let last = active.list.item_count().saturating_sub(1);
-                active.list.scroll_to_reveal_item(last);
-                active.list.scroll_by(px(view_h * 2.0));
+                active.stop_scrolling();
+                active.list.scroll_to_end();
             }
         }
         cx.notify();
@@ -925,6 +942,9 @@ impl Proposals {
         };
         let at = prev.map_or(0, |a| a.at.min(max_at));
         let focus = prev.map_or_else(|| cx.focus_handle(), |a| a.focus.clone());
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
+        // The window's view draws the pane, so it is the one a glide draws again.
+        let smooth = Rc::new(SmoothScroller::for_view(list.clone(), self.shell.entity_id()));
         let active = ActiveReview {
             tab_id,
             proposal_id: prop.id.clone(),
@@ -940,7 +960,9 @@ impl Proposals {
             saved_anchor: kept_anchor,
             focus: focus.clone(),
             bar_focus: None,
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            list,
+            scrollbar: Rc::default(),
+            smooth,
             rail_height: Rc::new(Cell::new(0.0)),
             last_diagram_compiles: Cell::new(crate::diagram_view::stats().compiles),
             cache: RefCell::new(None),
@@ -2474,6 +2496,96 @@ mod tests {
             assert!(p.has_bar_for_tab(editor.entity_id(), Some(&ed.file)));
             assert!(p.note_decision(&id) == Some(Verdict::Accept), "the decision made is kept");
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The review's own scrollbar: there when its rows are taller than the
+    /// pane, beside the rail of changes, and it moves the review alone.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_long_review_has_a_scrollbar_of_its_own() {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext};
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-scrollbar-{}", std::process::id()));
+        let filler: String = (0..120).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("Alpha line.\n\n{filler}Beta line.\n"),
+            &[&[("Alpha line.", "Alpha revised."), ("Beta line.", "Beta revised.")]],
+        );
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.ai_marks.proposals.read(cx).list()[0].id.clone();
+                s.enter_proposal_review(&id, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let parts = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                let active = s.ai_marks.proposals.read(cx).active.as_ref().expect("a review");
+                (active.list.clone(), active.scrollbar.clone(), s.editor().unwrap().read(cx).list.clone())
+            })
+        };
+        let look = |vcx: &mut VisualTestContext, render, scope| {
+            vcx.update(|_, cx| shell.update(cx, |s, cx| s.set_proposal_look(Some(render), Some(scope), cx)));
+            vcx.run_until_parked();
+        };
+        let page = |list: &ListState| {
+            let (offset, content, view) = crate::scrollbar::estimated_metrics(list);
+            offset / (content - view)
+        };
+        let (list, bar, note) = parts(vcx);
+        let note_top = note.logical_scroll_top();
+        let pane = vcx.debug_bounds("proposal-review-pane").expect("the pane is painted");
+        for (render, scope) in [
+            (RenderKind::Rendered, ScopeKind::Full),
+            (RenderKind::Source, ScopeKind::Full),
+        ] {
+            look(vcx, render, scope);
+            let (top, h, _, x) = bar.snapshot().expect("the rows are taller than the pane");
+            assert!(x < pane.right() && x > pane.right() - px(crate::scrollbar::HIT_W), "{x:?} in {pane:?}");
+            let mark = vcx.debug_bounds("proposal-rail-mark:0").expect("the rail is painted");
+            assert!(mark.right() <= pane.right() - px(crate::scrollbar::HIT_W), "{mark:?} lies under the scrollbar");
+
+            let grab = point(x, top + h * 0.5);
+            vcx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+            let to = point(x, pane.center().y);
+            vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            let (top, h, _, _) = bar.snapshot().unwrap();
+            assert!((top + h * 0.5 - to.y).abs() < px(1.0), "{top:?} + {h:?} / 2 at {to:?}");
+            assert!((page(&list) - 0.5).abs() < 0.1, "the page is at {}", page(&list));
+            assert!(bar.is_held());
+            // Another view lets go of the thumb, and the button is still down.
+            look(vcx, render, ScopeKind::Changes);
+            assert!(!bar.is_held());
+            vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        }
+        // Two changed passages alone fit.
+        assert!(bar.snapshot().is_none(), "nothing to scroll");
+
+        // The wheel and the keys move the same page.
+        look(vcx, RenderKind::Rendered, ScopeKind::Full);
+        let key = |vcx: &mut VisualTestContext, dir| {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.scroll_proposal_review(dir, w, cx)));
+            vcx.run_until_parked();
+            page(&list)
+        };
+        assert_eq!(key(vcx, ReviewScrollDir::Top), 0.0);
+        let one = key(vcx, ReviewScrollDir::PageDown);
+        assert!(one > 0.0);
+        vcx.simulate_event(ScrollEvent {
+            position: pane.center(),
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            ..Default::default()
+        });
+        let two = page(&list);
+        assert!(two > one, "{one} to {two}");
+        assert!(key(vcx, ReviewScrollDir::PageUp) < two);
+        assert!(key(vcx, ReviewScrollDir::Bottom) > 0.99);
+        assert_eq!(note.logical_scroll_top(), note_top, "the note behind stays where it is");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

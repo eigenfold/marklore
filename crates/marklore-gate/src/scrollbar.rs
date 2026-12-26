@@ -44,14 +44,12 @@ const INSET: f32 = 2.0;
 /// Minimum thumb height in logical pixels.
 const MIN_H: f32 = 32.0;
 /// Pointer grab lane width (wider than the 4 px thumb for easy grabbing).
-const HIT_W: f32 = 12.0;
+pub(crate) const HIT_W: f32 = 12.0;
 /// Rest and hover/held opacity relative to note ink (`--reading-ink` 20% -> 35%).
 const ALPHA_REST: f32 = 0.20;
 const ALPHA_ACTIVE: f32 = 0.35;
 /// Hover/press tone ease duration.
 const TONE_FADE: Duration = Duration::from_millis(150);
-/// Fraction of the viewport scrolled when clicking the track above/below the thumb.
-const PAGE_FRACTION: f32 = 0.875;
 
 /// How far beyond the viewport `ListState` lays out items when not dragging the thumb.
 /// The pane now includes the former toolbar band, so reserve less offscreen space.
@@ -122,7 +120,8 @@ impl RenderOnce for ScrollbarElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let key = Rc::as_ptr(&self.props.sb) as usize;
         motion::keyed_view(("scrollbar-view", key).into(), window, cx, ScrollbarView::new, self.props)
-            .cached(gpui::StyleRefinement::default().size_full())
+            // Over the pane it is a child of, whatever else is laid out in it.
+            .cached(gpui::StyleRefinement::default().absolute().inset_0())
     }
 }
 

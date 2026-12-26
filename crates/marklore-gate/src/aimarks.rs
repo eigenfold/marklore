@@ -1697,8 +1697,8 @@ impl Shell {
         }
     }
 
-    pub(crate) fn scroll_proposal_review(&mut self, dir: ReviewScrollDir, cx: &mut Context<Self>) {
-        self.ai_marks.proposals.update(cx, |p, cx| p.scroll_review(dir, cx));
+    pub(crate) fn scroll_proposal_review(&mut self, dir: ReviewScrollDir, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_marks.proposals.update(cx, |p, cx| p.scroll_review(dir, window, cx));
     }
 
     pub(crate) fn tab_proposal_review(&mut self, backward: bool, cx: &mut Context<Self>) {
