@@ -180,6 +180,48 @@ while IFS= read -r file; do
   fi
 done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
 
+# Hard check, outside the ratchet and across ALL modules (including body
+# modules): text size literals belong exclusively in shell_style.rs.
+TEXT_SIZE_FAIL=0
+while IFS= read -r file; do
+  base="${file#"$SRC_DIR"/}"
+  [[ "$base" == "shell_style.rs" ]] && continue
+  ts_hits="$(awk -v fname="$base" '
+    function trim(s) {
+      sub(/^[ \t\r\n]+/, "", s)
+      sub(/[ \t\r\n]+$/, "", s)
+      return s
+    }
+    FNR == 1 { pending_cfg_test = 0 }
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      if (raw ~ /^[ \t]*#\[cfg\(test\)\]/) {
+        pending_cfg_test = 1
+        next
+      }
+      code = raw
+      sub(/\/\/.*$/, "", code)
+      if (trim(code) == "") {
+        next
+      }
+      if (pending_cfg_test) {
+        pending_cfg_test = 0
+        if (code ~ /^[ \t]*(pub(\([a-z]+\))?[ \t]+)?mod[ \t]+/) {
+          exit
+        }
+      }
+      if (code ~ /\.text_size\(px\([0-9]/ || code ~ /\.size[ \t]*=[ \t]*px\([0-9]/) {
+        printf "%s:%d [text-size]: %s\n", fname, NR, trim(raw)
+      }
+    }
+  ' "$file")"
+  if [[ -n "$ts_hits" ]]; then
+    printf '%s\n' "$ts_hits" >&2
+    TEXT_SIZE_FAIL=1
+  fi
+done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
+
 echo "--- Per-file chrome lint counts ---"
 printf '%s' "$SUMMARY"
 echo "TOTAL: $TOTAL"
@@ -228,48 +270,6 @@ if [[ "$BORDER2_FAIL" -ne 0 ]]; then
   echo "FAIL: border_2() outside shell_style.rs" >&2
   exit 1
 fi
-
-# Hard check, outside the ratchet and across ALL modules (including body
-# modules): text size literals belong exclusively in shell_style.rs.
-TEXT_SIZE_FAIL=0
-while IFS= read -r file; do
-  base="${file#"$SRC_DIR"/}"
-  [[ "$base" == "shell_style.rs" ]] && continue
-  ts_hits="$(awk -v fname="$base" '
-    function trim(s) {
-      sub(/^[ \t\r\n]+/, "", s)
-      sub(/[ \t\r\n]+$/, "", s)
-      return s
-    }
-    FNR == 1 { pending_cfg_test = 0 }
-    {
-      raw = $0
-      sub(/\r$/, "", raw)
-      if (raw ~ /^[ \t]*#\[cfg\(test\)\]/) {
-        pending_cfg_test = 1
-        next
-      }
-      code = raw
-      sub(/\/\/.*$/, "", code)
-      if (trim(code) == "") {
-        next
-      }
-      if (pending_cfg_test) {
-        pending_cfg_test = 0
-        if (code ~ /^[ \t]*(pub(\([a-z]+\))?[ \t]+)?mod[ \t]+/) {
-          exit
-        }
-      }
-      if (code ~ /\.text_size\(px\([0-9]/ || code ~ /\.size[ \t]*=[ \t]*px\([0-9]/) {
-        printf "%s:%d [text-size]: %s\n", fname, NR, trim(raw)
-      }
-    }
-  ' "$file")"
-  if [[ -n "$ts_hits" ]]; then
-    printf '%s\n' "$ts_hits" >&2
-    TEXT_SIZE_FAIL=1
-  fi
-done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
 
 if [[ "$TEXT_SIZE_FAIL" -ne 0 ]]; then
   echo "FAIL: text size literal outside shell_style.rs" >&2

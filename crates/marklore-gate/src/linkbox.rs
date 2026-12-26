@@ -500,7 +500,7 @@ impl Editor {
         };
         let est = size(
             px(est_w),
-            px(crate::shell_style::layout::ROW_H + 2.0 * crate::shell_style::space::S1),
+            px(crate::shell_style::ui_scale().row_h + 2.0 * crate::shell_style::space::S1),
         );
         let viewport = self.popup_viewport(window);
         let avoid = self.popup_avoid(Popup::LinkBox);
@@ -517,7 +517,7 @@ impl Editor {
                 .id(id)
                 .relative()
                 .flex_none()
-                .h(px(crate::shell_style::layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .px(px(crate::shell_style::space::S2))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()

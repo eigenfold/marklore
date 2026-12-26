@@ -631,8 +631,9 @@ pub(crate) fn render_fold_clip(
     let frame = motion::fold_state(owner, &key)?;
     let build = frame.need_measure || (frame.cur_h > 0.5 && frame.cur_opacity > 0.001);
     let content = if build && child_count > 0 {
-        let max_b = viewport_h + sidebar::ROW * 2.0;
-        let budget = if frame.need_measure { max_b } else { (frame.cur_h + sidebar::ROW * 2.0).min(max_b) };
+        let rh = crate::shell_style::ui_scale().row_h;
+        let max_b = viewport_h + rh * 2.0;
+        let budget = if frame.need_measure { max_b } else { (frame.cur_h + rh * 2.0).min(max_b) };
         let (mut col, mut est_h) = (div().w_full().flex().flex_col(), 0.0f32);
         for i in 0..child_count {
             if est_h >= budget && i >= 1 {
@@ -654,10 +655,11 @@ pub(crate) fn excerpt_size(nav_size: f32) -> f32 {
 
 /// Only a visible excerpt below the title adds to the tree row.
 pub(crate) fn row_height(excerpt_lines: f32) -> f32 {
+    let ui = crate::shell_style::ui_scale();
     if excerpt_lines > 0.0 {
-        sidebar::ROW + ix_css::EXCERPT_BELOW_MT + sidebar::NOTE_LINE * excerpt_lines
+        ui.row_h + ix_css::EXCERPT_BELOW_MT + ui.md.line_height * excerpt_lines
     } else {
-        sidebar::ROW
+        ui.row_h
     }
 }
 
@@ -802,12 +804,13 @@ pub(crate) struct RowLook {
 
 /// `unlisted`: the index leaves the row out, which only mutes its ink.
 pub(crate) fn row_look(kind: RowKind, unlisted: bool, nav_size: f32, p: &Palette) -> RowLook {
+    let ui = crate::shell_style::ui_scale();
     let (size, line_height, weight, ink) = match kind {
-        RowKind::Folder => (nav_size, sidebar::FOLDER_LINE, FontWeight::SEMIBOLD, p.ink),
-        RowKind::Note => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.ink),
-        RowKind::Missing => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.danger),
+        RowKind::Folder => (nav_size, ui.md.line_height, FontWeight::SEMIBOLD, p.ink),
+        RowKind::Note => (nav_size, ui.md.line_height, sidebar::ROW_WEIGHT, p.ink),
+        RowKind::Missing => (nav_size, ui.md.line_height, sidebar::ROW_WEIGHT, p.danger),
         RowKind::UnlistedGroup => {
-            let xs = crate::shell_style::ui_scale().xs;
+            let xs = ui.xs;
             (xs.size, xs.line_height, xs.weight, p.muted)
         }
     };
@@ -842,7 +845,7 @@ pub(crate) fn render_twisty(
             .relative()
             .flex_none()
             .w(px(ix_css::TWISTY_W))
-            .h(px(ix_css::INNER_H))
+            .h(px(crate::shell_style::ui_scale().index_inner_h))
             .pl(px(sidebar::ROW_LEFT))
             .pr(px(sidebar::ARROW_GAP))
             .rounded(px(radius::SM))
@@ -876,7 +879,7 @@ pub(crate) fn render_twisty(
         div()
             .flex_none()
             .w(px(ix_css::TWISTY_W))
-            .h(px(ix_css::INNER_H))
+            .h(px(crate::shell_style::ui_scale().index_inner_h))
             .into_any_element()
     }
 }
@@ -884,7 +887,7 @@ pub(crate) fn render_twisty(
 pub(crate) fn render_folder_icon(p: &Palette) -> AnyElement {
     div()
         .flex_none()
-        .h(px(ix_css::INNER_H))
+        .h(px(crate::shell_style::ui_scale().index_inner_h))
         .mr(px(sidebar::ARROW_GAP))
         .flex()
         .items_center()
@@ -962,7 +965,7 @@ pub(crate) fn render_count(
                 .when(focused, |f| f.opacity(0.0))
         })
         .child(label);
-    div().flex_none().ml_auto().h(px(ix_css::INNER_H)).flex().items_center().child(cnt).into_any_element()
+    div().flex_none().ml_auto().h(px(crate::shell_style::ui_scale().index_inner_h)).flex().items_center().child(cnt).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,7 +1057,7 @@ pub(crate) fn row_shell(
         .flex()
         .flex_row()
         .when(below, |d| d.items_start())
-        .when(!below, |d| d.h(px(sidebar::ROW)).items_center())
+        .when(!below, |d| d.h(px(crate::shell_style::ui_scale().row_h)).items_center())
         .when(clickable, |d| d.cursor_pointer())
 }
 

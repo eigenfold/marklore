@@ -909,12 +909,13 @@ impl Render for TemplateInput {
             InputKind::ProposalReason(_) => "proposal-reason-input",
         };
         self.painted.begin(self.rev).resize(lines, None);
+        let ui = crate::shell_style::ui_scale();
         let box_div = div()
             .id(el_id)
             .track_focus(&self.focus)
             .w_full()
-            .min_h(px(if single { 32.0 } else { 80.0 }))
-            .max_h(px(if single { 32.0 } else { 160.0 }))
+            .min_h(px(if single { ui.control_h } else { 80.0 }))
+            .max_h(px(if single { ui.control_h } else { 160.0 }))
             .when(!single, |d| d.overflow_y_scroll())
             .when(single, |d| d.overflow_hidden())
             .px(px(crate::shell_style::space::S2))
@@ -930,7 +931,7 @@ impl Render for TemplateInput {
                 div()
                     .relative()
                     .w_full()
-                    .min_h(px(if single { 20.0 } else { 64.0 }))
+                    .min_h(px(if single { ui.md.line_height } else { 64.0 }))
                     // Scrolled text ends at the padding, as in the find box.
                     .when(single, |d| d.overflow_hidden())
                     .flex()

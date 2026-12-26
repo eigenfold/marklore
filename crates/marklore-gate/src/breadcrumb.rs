@@ -98,7 +98,7 @@ fn edge_sibling_selection(len: usize, end: bool) -> Option<usize> {
 }
 
 fn place_breadcrumb_menu(anchor: Bounds<Pixels>, sibling_count: usize, viewport: Size<Pixels>) -> Point<Pixels> {
-    let est_h = (sibling_count as f32 * layout::ROW_H + space::S2).min(bcss::MENU_MAX_H);
+    let est_h = (sibling_count as f32 * crate::shell_style::ui_scale().row_h + space::S2).min(bcss::MENU_MAX_H);
     place_floating(FloatSpec {
         gap: space::S1,
         inside: false,
@@ -1105,7 +1105,7 @@ impl Editor {
     /// breadcrumb (single file, or the setting off) the note keeps this inset,
     /// so its first line never sits right under the top bar.
     pub(crate) fn breadcrumb_bar_height() -> f32 {
-        space::S3 + bcss::LINE + space::S2
+        space::S3 + crate::shell_style::ui_scale().badge_h + space::S2
     }
 
     pub(crate) fn render_breadcrumb_bar(
@@ -1185,7 +1185,7 @@ impl Editor {
                 .flex_initial()
                 .min_w_0()
                 .max_w(px(bcss::ITEM_MAX_W))
-                .h(px(bcss::LINE))
+                .h(px(crate::shell_style::ui_scale().badge_h))
                 .flex()
                 .items_center()
                 .rounded(px(radius::SM))
@@ -1287,7 +1287,7 @@ impl Editor {
                         .relative()
                         .flex_none()
                         .w(px(bcss::SEP_BTN_W))
-                        .h(px(bcss::LINE))
+                        .h(px(crate::shell_style::ui_scale().badge_h))
                         .mx(px(1.0))
                         .rounded(px(radius::SM))
                         .when(is_focused, |d| {
@@ -1369,7 +1369,7 @@ impl Editor {
                         .relative()
                         .flex_none()
                         .w(px(bcss::SEP_W))
-                        .h(px(bcss::LINE))
+                        .h(px(crate::shell_style::ui_scale().badge_h))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1489,7 +1489,7 @@ impl Editor {
                 .id(("bc-menu-item", sib_ix))
                 .flex_none()
                 .w_full()
-                .h(px(layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .relative()
                 .px(px(space::S2))
                 .rounded(px(radius::SM))

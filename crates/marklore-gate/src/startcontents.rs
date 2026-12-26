@@ -695,7 +695,7 @@ fn flatten_subtree(
 
 /// The height a row of the list takes, before it is measured.
 fn row_step(row: &FlatRow) -> f32 {
-    sidebar::ROW + row.top_pad
+    crate::shell_style::ui_scale().row_h + row.top_pad
 }
 
 impl StartContents {
@@ -1416,14 +1416,14 @@ impl StartContents {
                     space::S0
                 } else {
                     css::SECTION_GAP
-                        + css::ROW_H
-                        + (recent_len as f32) * (css::ROW_H + css::LIST_GAP)
+                        + crate::shell_style::ui_scale().row_h
+                        + (recent_len as f32) * (crate::shell_style::ui_scale().row_h + css::LIST_GAP)
                 };
                 let slot0_h = if library {
                     css::LIB_TOP
                         + crate::shell_style::ui_scale().lg.line_height
                         + css::SECTION_GAP
-                        + css::LIB_ACTION_H
+                        + crate::shell_style::ui_scale().lib_action_h
                         + recent_h
                         + css::SECTION_GAP
                         + crate::shell_style::ui_scale().sm.line_height
@@ -1432,7 +1432,7 @@ impl StartContents {
                     css::TOP
                         + crate::shell_style::ui_scale().lg.line_height
                         + css::SECTION_GAP
-                        + (css::ACTION_H * 4.0)
+                        + (crate::shell_style::ui_scale().control_h * 4.0)
                         + (css::LIST_GAP * 3.0)
                         + recent_h
                         + css::SECTION_GAP
@@ -3423,8 +3423,9 @@ mod tests {
             })
         };
         let (small, _, far) = state(vcx);
+        let rh10 = crate::shell_style::ui_scale_for(10).row_h;
         assert_eq!(small, 10.0);
-        assert_eq!(far, sidebar::ROW);
+        assert_eq!(far, rh10);
 
         // Reading size and width leave both the row and the offset in it alone.
         settings.body_size = 36;
@@ -3432,7 +3433,7 @@ mod tests {
         vcx.simulate_resize(size(px(1920.0), px(400.0)));
         vcx.run_until_parked();
         let (wide, top, far) = state(vcx);
-        assert_eq!((wide, far), (small, sidebar::ROW));
+        assert_eq!((wide, far), (small, rh10));
         assert_eq!(top.item_ix, 100);
         assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5);
 
@@ -3444,9 +3445,11 @@ mod tests {
         });
         vcx.run_until_parked();
         let (large, top, far) = state(vcx);
-        assert_eq!((large, far), (14.0, sidebar::ROW));
+        let rh14 = crate::shell_style::ui_scale_for(14).row_h;
+        assert_eq!((large, far), (14.0, rh14));
         assert_eq!(top.item_ix, 100);
-        assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5, "{:?}", top.offset_in_item);
+        let expected_off = 20.0 * rh14 / rh10;
+        assert!((f32::from(top.offset_in_item) - expected_off).abs() < 0.5, "{:?}", top.offset_in_item);
     }
 
     #[cfg(feature = "shot")]

@@ -1237,4 +1237,55 @@ mod suite {
         vcx.run_until_parked();
         assert_eq!(*steps.borrow(), ["typed", "save"]);
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn focused_find_input_updates_height_live_when_ui_size_changes() {
+        use gpui::{Context, Entity, Focusable, Window, div};
+
+        struct Host(Entity<FindInput>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        let mut s = crate::settings::current();
+        s.ui_size = 12;
+        crate::settings::set(s.clone());
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(crate::find::bind_keys);
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let input = cx.new(|cx| {
+                FindInput::new_inner("live-size".into(), "LinkInput", "".into(), false, None, None, cx)
+            });
+            Host(input)
+        });
+        vcx.update(|window, cx| {
+            let input = host.read(cx).0.clone();
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+        });
+        vcx.run_until_parked();
+        let h12 = vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let input = host.read(cx).0.read(cx);
+            assert!(input.is_focused(window));
+            f32::from(input.bounds_for_script().unwrap().size.height)
+        });
+        assert_eq!(h12, crate::shell_style::ui_scale_for(12).md.line_height);
+
+        s.ui_size = 16;
+        crate::settings::set(s);
+        vcx.update(|window, cx| {
+            host.read(cx).0.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let h16 = vcx.update(|window, cx| {
+            let input = host.read(cx).0.read(cx);
+            assert!(input.is_focused(window));
+            f32::from(input.bounds_for_script().unwrap().size.height)
+        });
+        assert_eq!(h16, crate::shell_style::ui_scale_for(16).md.line_height);
+    }
 }

@@ -2911,7 +2911,7 @@ async fn multi_export_picker_trace(
         Ok::<_, String>((d.visible_rows.len(), d.list_bounds()))
     })?;
     let cx_pt = bounds.center();
-    let row_h = crate::shell_style::layout::ROW_H;
+    let row_h = crate::shell_style::ui_scale().row_h;
     let top_y = f32::from(bounds.top()) + row_h;
     let bot_y = f32::from(bounds.bottom()) - row_h;
     let span_y = (bot_y - top_y).max(1.0);

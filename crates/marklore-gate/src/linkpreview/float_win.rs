@@ -89,10 +89,11 @@ pub(crate) struct DragSession {
 }
 
 fn size_limits(vw: f32, vh: f32) -> (f32, f32, f32, f32) {
+    let top_min = crate::shell_style::ui_scale().peek_win_top_min;
     let avail_w = (vw - 2.0 * PEEK_WIN_MARGIN).max(160.0);
     let max_w = PEEK_WIN_MAX_W.min(avail_w);
     let min_w = PEEK_WIN_MIN_W.min(max_w);
-    let avail_h = (vh - PEEK_WIN_TOP_MIN - PEEK_WIN_MARGIN).max(120.0);
+    let avail_h = (vh - top_min - PEEK_WIN_MARGIN).max(120.0);
     let max_h = avail_h;
     let min_h = PEEK_WIN_MIN_H.min(max_h);
     (min_w, max_w, min_h, max_h)
@@ -106,8 +107,9 @@ pub(crate) fn default_pinned_rect(
     edit_toolbar: bool,
     guides: SnapGuides,
 ) -> FloatRect {
+    let ui = crate::shell_style::ui_scale();
     let (min_w, max_w, min_h, max_h) = size_limits(vw, vh);
-    let top_pref = if edit_toolbar { PEEK_WIN_TOP_EDIT } else { PEEK_WIN_TOP_DEFAULT };
+    let top_pref = if edit_toolbar { ui.peek_win_top_edit } else { ui.peek_win_top_default };
     let w = PEEK_WIN_DEFAULT_W.clamp(min_w, max_w);
     let avail_h_from_top = (vh - top_pref - PEEK_WIN_MARGIN).max(min_h);
     let h = PEEK_WIN_DEFAULT_H.min(avail_h_from_top).clamp(min_h, max_h);
@@ -118,12 +120,12 @@ pub(crate) fn default_pinned_rect(
         .unwrap_or(vw - PEEK_WIN_MARGIN);
     let max_left = (vw - w - PEEK_WIN_MARGIN).max(PEEK_WIN_MARGIN);
     let left = (right_limit - w).clamp(PEEK_WIN_MARGIN, max_left);
-    let max_top = (vh - h - PEEK_WIN_MARGIN).max(PEEK_WIN_TOP_MIN);
-    let top = top_pref.clamp(PEEK_WIN_TOP_MIN, max_top);
+    let max_top = (vh - h - PEEK_WIN_MARGIN).max(ui.peek_win_top_min);
+    let top = top_pref.clamp(ui.peek_win_top_min, max_top);
     FloatRect::new(left, top, w, h)
 }
 
-/// Clamps `rect` inside `[12, vw - 12] x [48, vh - 12]` without mutating the
+/// Clamps `rect` inside `[12, vw - 12] x [top_min, vh - 12]` without mutating the
 /// caller's stored preferred rect. Right/bottom-snapped windows keep their
 /// viewport margin as the main window resizes.
 pub(crate) fn clamp_to_viewport(
@@ -133,11 +135,12 @@ pub(crate) fn clamp_to_viewport(
     snap_right: bool,
     snap_bottom: bool,
 ) -> FloatRect {
+    let top_min = crate::shell_style::ui_scale().peek_win_top_min;
     let (min_w, max_w, min_h, max_h) = size_limits(vw, vh);
     let w = rect.width.clamp(min_w, max_w);
     let h = rect.height.clamp(min_h, max_h);
     let max_left = (vw - w - PEEK_WIN_MARGIN).max(PEEK_WIN_MARGIN);
-    let max_top = (vh - h - PEEK_WIN_MARGIN).max(PEEK_WIN_TOP_MIN);
+    let max_top = (vh - h - PEEK_WIN_MARGIN).max(top_min);
     let left = if snap_right {
         max_left
     } else {
@@ -146,7 +149,7 @@ pub(crate) fn clamp_to_viewport(
     let top = if snap_bottom {
         max_top
     } else {
-        rect.top.clamp(PEEK_WIN_TOP_MIN, max_top)
+        rect.top.clamp(top_min, max_top)
     };
     FloatRect::new(left, top, w, h)
 }
@@ -160,6 +163,7 @@ pub(crate) fn snap_to_edges(
     guides: SnapGuides,
     bypass: bool,
 ) -> (FloatRect, bool, bool) {
+    let top_min = crate::shell_style::ui_scale().peek_win_top_min;
     let clamped = clamp_to_viewport(rect, vw, vh, false, false);
     if bypass {
         return (clamped, false, false);
@@ -169,7 +173,7 @@ pub(crate) fn snap_to_edges(
     let w = clamped.width;
     let h = clamped.height;
     let max_left = (vw - w - PEEK_WIN_MARGIN).max(PEEK_WIN_MARGIN);
-    let max_top = (vh - h - PEEK_WIN_MARGIN).max(PEEK_WIN_TOP_MIN);
+    let max_top = (vh - h - PEEK_WIN_MARGIN).max(top_min);
 
     let mut snap_right = false;
     if (left - PEEK_WIN_MARGIN).abs() <= PEEK_WIN_SNAP_PX {
@@ -188,8 +192,8 @@ pub(crate) fn snap_to_edges(
     }
 
     let mut snap_bottom = false;
-    if (top - PEEK_WIN_TOP_MIN).abs() <= PEEK_WIN_SNAP_PX {
-        top = PEEK_WIN_TOP_MIN;
+    if (top - top_min).abs() <= PEEK_WIN_SNAP_PX {
+        top = top_min;
     } else if (max_top - top).abs() <= PEEK_WIN_SNAP_PX {
         top = max_top;
         snap_bottom = true;
@@ -219,9 +223,10 @@ pub(crate) fn apply_resize(
     vw: f32,
     vh: f32,
 ) -> FloatRect {
+    let top_min = crate::shell_style::ui_scale().peek_win_top_min;
     let (min_w, max_w, min_h, max_h) = size_limits(vw, vh);
     let max_right = (vw - PEEK_WIN_MARGIN).max(PEEK_WIN_MARGIN + min_w);
-    let max_bottom = (vh - PEEK_WIN_MARGIN).max(PEEK_WIN_TOP_MIN + min_h);
+    let max_bottom = (vh - PEEK_WIN_MARGIN).max(top_min + min_h);
 
     let moves_w = matches!(edge, ResizeEdge::W | ResizeEdge::Nw | ResizeEdge::Sw);
     let moves_e = matches!(edge, ResizeEdge::E | ResizeEdge::Ne | ResizeEdge::Se);
@@ -244,11 +249,11 @@ pub(crate) fn apply_resize(
 
     let (top, height) = if moves_n {
         let fixed_bottom = origin.bottom().min(max_bottom);
-        let max_avail_h = (fixed_bottom - PEEK_WIN_TOP_MIN).max(min_h).min(max_h);
+        let max_avail_h = (fixed_bottom - top_min).max(min_h).min(max_h);
         let new_h = (origin.height - dy).clamp(min_h, max_avail_h);
         (fixed_bottom - new_h, new_h)
     } else if moves_s {
-        let fixed_top = origin.top.max(PEEK_WIN_TOP_MIN);
+        let fixed_top = origin.top.max(top_min);
         let max_avail_h = (max_bottom - fixed_top).max(min_h).min(max_h);
         let new_h = (origin.height + dy).clamp(min_h, max_avail_h);
         (fixed_top, new_h)

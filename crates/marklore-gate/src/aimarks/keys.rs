@@ -280,7 +280,7 @@ pub(crate) fn bar_btn(
     } else {
         BarBtnTone::Secondary
     };
-    bar_btn_styled(id, label, tone, layout::ROW_H, disabled, focused)
+    bar_btn_styled(id, label, tone, crate::shell_style::ui_scale().row_h, disabled, focused)
 }
 
 pub(crate) fn seg_btn(
@@ -295,7 +295,7 @@ pub(crate) fn seg_btn(
     let mut b = div()
         .id(id)
         .flex_none()
-        .h(px(layout::ROW_H - space::S1))
+        .h(px(crate::shell_style::ui_scale().row_h - space::S1))
         .px(px(space::S2))
         .rounded(px(radius::SM))
         .border_1()

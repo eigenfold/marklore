@@ -834,7 +834,7 @@ pub(crate) fn tab_menu_size(entries: &[TabMenuEntry]) -> Size<Pixels> {
     let mut h = 2.0 * (PAD + BORDER);
     for entry in entries {
         h += match entry {
-            TabMenuEntry::Item { .. } | TabMenuEntry::ColorRow { .. } => ROW_H,
+            TabMenuEntry::Item { .. } | TabMenuEntry::ColorRow { .. } => crate::ctxmenu::row_h(),
             TabMenuEntry::Separator => SEP_H,
         };
     }
@@ -1381,7 +1381,7 @@ impl Shell {
         let pos = self
             .tab_bounds_of(id)
             .map(crate::ctxmenu::anchor_point_for_bounds)
-            .unwrap_or_else(|| point(px(space::S4), px(layout::TOPBAR_H)));
+            .unwrap_or_else(|| point(px(space::S4), px(crate::shell_style::ui_scale().topbar_h)));
         self.open_tab_menu_inner(id, pos, true, window, cx);
     }
 
@@ -1420,7 +1420,7 @@ impl Shell {
         let pos = self
             .group_bounds_of(gid)
             .map(crate::ctxmenu::anchor_point_for_bounds)
-            .unwrap_or_else(|| point(px(space::S4), px(layout::TOPBAR_H)));
+            .unwrap_or_else(|| point(px(space::S4), px(crate::shell_style::ui_scale().topbar_h)));
         self.open_group_menu_inner(gid, pos, true, window, cx);
     }
 
@@ -2069,7 +2069,7 @@ impl Shell {
                         div()
                             .relative()
                             .w_full()
-                            .h(px(tab_css::GROUP_DIALOG_INPUT_H))
+                            .h(px(crate::shell_style::ui_scale().control_h))
                             .px(px(space::S2))
                             .rounded(px(radius::SM))
                             .bg(p.bg)

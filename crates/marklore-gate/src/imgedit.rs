@@ -1892,7 +1892,7 @@ impl gpui::Render for ImageOverlayView {
                     self.bar_for = Some(sel.place());
                     p.bar_slot.reset();
                 }
-                let rows_h = layout::ROW_H * (row_count as f32) + space::S1 * (row_count.saturating_sub(1) as f32) + 2.0 * space::S2;
+                let rows_h = crate::shell_style::ui_scale().row_h * (row_count as f32) + space::S1 * (row_count.saturating_sub(1) as f32) + 2.0 * space::S2;
                 let est_w = if p.box_inputs.is_some() { layout::IMAGE_BAR_W } else { f32::from(b.size.width) };
                 let anchor_bottom = sel.caption_bounds.map_or(b.bottom(), |cb| cb.bottom().max(b.bottom()));
                 let anchor = Bounds::from_corners(b.origin, point(b.right(), anchor_bottom));
@@ -1978,7 +1978,7 @@ fn image_bar_element(
                 .child(
                     div()
                         .flex_none()
-                        .w(px(layout::IMAGE_BAR_LABEL_W))
+                        .w(px(crate::shell_style::ui_scale().image_bar_label_w))
                         .text_size(px(xs.size))
                         .line_height(px(xs.line_height))
                         .text_color(p.muted)
@@ -1989,7 +1989,7 @@ fn image_bar_element(
                         .id(id)
                         .flex_1()
                         .min_w_0()
-                        .h(px(layout::ROW_H))
+                        .h(px(crate::shell_style::ui_scale().row_h))
                         .px(px(space::S2))
                         .rounded(px(radius::SM))
                         .bg(p.bg)
@@ -2029,7 +2029,7 @@ fn image_bar_element(
             .relative()
             .flex_none()
             .ml_auto()
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .flex()

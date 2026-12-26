@@ -163,7 +163,6 @@ const CARD_W: f32 = 340.0;
 const CARD_MAX_H: f32 = 520.0;
 const PANEL_W: f32 = 380.0;
 const PANEL_MAX_H: f32 = 640.0;
-const BADGE_SIZE: f32 = 16.0;
 
 pub(crate) fn request_mark(window: &mut Window, cx: &mut App) {
     window.defer(cx, |window, cx| window.dispatch_action(Box::new(CreateMark), cx));
@@ -1175,7 +1174,7 @@ impl Shell {
             }))
             .child(record_bounds(self.ai_marks.button_bounds.clone(), None))
             .when(count > 0 || answered || working, |d| {
-                let size = if count > 0 { BADGE_SIZE } else { space::S2 };
+                let size = if count > 0 { crate::shell_style::ui_scale().aimark_badge } else { space::S2 };
                 d.child(div().absolute().right_0().top_0()
                     .min_w(px(size)).h(px(size)).rounded(px(radius::PILL))
                     .flex().items_center().justify_center()
@@ -2160,7 +2159,7 @@ impl Shell {
         if run.status == marks::RunStatus::Running {
             let stop_disabled = self.ai_marks.run_busy;
             let stop_btn = keys::apply_outer_focus(
-                keys::bar_btn_styled("ai-run-stop", t("停止"), keys::BarBtnTone::Secondary, layout::ROW_H, stop_disabled, false)
+                keys::bar_btn_styled("ai-run-stop", t("停止"), keys::BarBtnTone::Secondary, crate::shell_style::ui_scale().row_h, stop_disabled, false)
                     .when(!stop_disabled, |d| {
                         d.on_click(cx.listener(move |s, _, w, cx| s.stop_ai_run(id.clone(), w, cx)))
                     }),
@@ -2380,7 +2379,7 @@ impl Shell {
                     "ai-run-start",
                     tf!("交给后台 AI（{waiting} 条）", waiting => waiting),
                     keys::BarBtnTone::Primary,
-                    layout::ROW_H,
+                    crate::shell_style::ui_scale().row_h,
                     disabled,
                     false,
                 )
@@ -2557,7 +2556,7 @@ fn turn(owner: bool, text: String) -> Div {
 }
 
 fn mark_button(id: &'static str, label: impl Into<SharedString>, tone: keys::BarBtnTone) -> Stateful<Div> {
-    keys::bar_btn_styled(id, label, tone, layout::ROW_H, false, false)
+    keys::bar_btn_styled(id, label, tone, crate::shell_style::ui_scale().row_h, false, false)
 }
 
 fn icon_button(id: impl Into<gpui::ElementId>, title: &'static str) -> Stateful<Div> {

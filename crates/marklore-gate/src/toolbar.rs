@@ -391,10 +391,11 @@ fn step_enabled_tool_index(enabled: u32, current: usize, forward: bool) -> Optio
 /// Width of the block-type trigger: fixed per language so the wrap estimate
 /// below matches what is drawn ("Paragraph" / "Heading 1" need more than 76 px).
 fn style_width() -> f32 {
+    let ui = crate::shell_style::ui_scale();
     if marklore_core::i18n::is_en() {
-        geom::STYLE_WIDTH_EN
+        ui.style_width_en
     } else {
-        geom::STYLE_WIDTH
+        ui.style_width_zh
     }
 }
 
@@ -402,7 +403,7 @@ fn tool_width(tool: &Tool) -> f32 {
     if matches!(tool.action, Style) {
         style_width()
     } else {
-        geom::CONTROL
+        crate::shell_style::ui_scale().editing_toolbar_control
     }
 }
 
@@ -439,16 +440,17 @@ fn wrap_clearance(width: f32, history_only: bool) -> f32 {
             }
         }
     }
-    (rows - 1) as f32 * (geom::CONTROL + space::S1)
+    (rows - 1) as f32 * (crate::shell_style::ui_scale().editing_toolbar_control + space::S1)
 }
 
 impl Editor {
     fn toolbar_top(&self) -> f32 {
+        let ui = crate::shell_style::ui_scale();
         geom::TOP
             + if self.find.is_some() {
-                geom::FIND_CLEARANCE
+                ui.editing_toolbar_find_clearance
                     + if self.find_replace_open() {
-                        crate::shell_style::layout::FIND_REPLACE_ROW_OFFSET
+                        ui.find_replace_row_offset
                     } else {
                         0.0
                     }
@@ -473,12 +475,14 @@ impl Editor {
     }
 
     pub(crate) fn source_toolbar_inset(&self, window: &Window) -> f32 {
-        self.toolbar_note_top(window) + geom::SOURCE_TOP - geom::TOP - Self::TOOLBAR_ROW_HEIGHT
+        self.toolbar_note_top(window) + crate::shell_style::ui_scale().editing_toolbar_source_top - geom::TOP - Self::toolbar_row_height()
     }
 
-    const TOOLBAR_ROW_HEIGHT: f32 = geom::CONTROL + 3.0 * space::INSET_HAIR;
+    fn toolbar_row_height() -> f32 {
+        crate::shell_style::ui_scale().editing_toolbar_control + 3.0 * space::INSET_HAIR
+    }
     pub(crate) fn toolbar_note_top(&self, window: &Window) -> f32 {
-        self.toolbar_top() + Self::TOOLBAR_ROW_HEIGHT + self.toolbar_wrap_clearance(window)
+        self.toolbar_top() + Self::toolbar_row_height() + self.toolbar_wrap_clearance(window)
     }
 
     /// The toolbar covers the note only while it is drawn.
@@ -545,7 +549,7 @@ impl Editor {
             let appearance = e.toolbar_appearance(cx);
             let (left, right) = e.toolbar_sides();
             let top = e.toolbar_top();
-            let height = Self::TOOLBAR_ROW_HEIGHT + e.toolbar_wrap_clearance(window);
+            let height = Self::toolbar_row_height() + e.toolbar_wrap_clearance(window);
             (bar, appearance, top, left, right, height)
         };
         if bar.read(cx).appearance != appearance {
@@ -661,7 +665,7 @@ impl Editor {
         };
         let (left, right) = self.toolbar_sides();
         let top = self.toolbar_top();
-        let height = Self::TOOLBAR_ROW_HEIGHT + self.toolbar_wrap_clearance(window);
+        let height = Self::toolbar_row_height() + self.toolbar_wrap_clearance(window);
         let style_menu = match self.render_style_menu(window, cx) {
             Some(menu) => Some(menu),
             None => self.render_table_picker(cx),
@@ -678,7 +682,7 @@ impl Editor {
             .get()
             .map(|rect| rect.bottom_left())
             .or(fallback)
-            .unwrap_or_else(|| point(px(space::S4), px(self.toolbar_top() + geom::CONTROL)))
+            .unwrap_or_else(|| point(px(space::S4), px(self.toolbar_top() + crate::shell_style::ui_scale().editing_toolbar_control)))
     }
 
     fn open_style_menu(
@@ -817,7 +821,7 @@ impl Editor {
         }
         let button = self.toolbar.bounds.table.clone();
         let origin = button.get().map_or_else(
-            || point(px(space::S4), px(self.toolbar_top() + geom::CONTROL + space::S1)),
+            || point(px(space::S4), px(self.toolbar_top() + crate::shell_style::ui_scale().editing_toolbar_control + space::S1)),
             |rect| rect.bottom_left() + point(px(0.0), px(space::S1)),
         );
         let close = cx.listener(move |e, ev: &gpui::MouseDownEvent, w, cx| {
@@ -878,7 +882,8 @@ impl Editor {
         .unwrap_or_else(|| {
             Bounds::new(
                 point(px(space::S4), px(self.toolbar_top())),
-                size(px(geom::CONTROL), px(geom::CONTROL)),
+                let ctrl = crate::shell_style::ui_scale().editing_toolbar_control;
+                size(px(ctrl), px(ctrl)),
             )
         });
         self.open_color_picker(kind, anchor, window, cx);
@@ -1204,11 +1209,12 @@ impl ToolbarBar {
                 .child(icons::icon(tool.icon, icons::COMPACT_GLYPH, fg))
                 .when(self.appearance.style_open, |d| d.bg(p.accent_soft))
         } else {
-            icons::standard_icon_box(tool.id, tool.icon, fg).w(px(geom::CONTROL))
+            let ctrl = crate::shell_style::ui_scale().editing_toolbar_control;
+            icons::standard_icon_box(tool.id, tool.icon, fg).w(px(ctrl))
         };
         button = self
             .bounds
-            .record(tool.id, button.h(px(geom::CONTROL)).relative());
+            .record(tool.id, button.h(px(crate::shell_style::ui_scale().editing_toolbar_control)).relative());
         let paint = match action {
             Inline(action) => action.paint_kind(),
             _ => None,

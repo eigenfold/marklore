@@ -197,7 +197,7 @@ As shown in [equation (1)](#eq-ft), the transform is linear.
 
 ### Hover Preview, Pinned Floating Windows, and Backlinks
 
-- **Hover and pinned previews**: hover a local Markdown link for ~0.7 s (configurable to **Hover with Ctrl held** or **Off** in `Settings → Reading & typography → Link preview`) to inspect the target note or anchor in a floating card with independent text zoom, scrolling, text selection, and folding. Click **Pin preview** at the top of the card—from a hovered link, library search (`Space` / `Ctrl+P`), or a backlink entry—to pin it as a movable, resizable floating reference window while you continue reading or writing.
+- **Hover and pinned previews**: hover a local Markdown link for ~0.7 s (configurable to **Hover with Ctrl held** or **Off** in `Settings → Reading & typography → Link preview`) to inspect the target note or anchor in a floating card with an independent `Preview text size` (`4–36 px`, default `18 px`; also adjustable from the card footer or `Ctrl+=`/`Ctrl+-`/`Ctrl+0`/`Ctrl+wheel` while focused), scrolling, text selection, and folding. Click **Pin preview** at the top of the card—from a hovered link, library search (`Space` / `Ctrl+P`), or a backlink entry—to pin it as a movable, resizable floating reference window while you continue reading or writing.
 - **Backlinks and paragraph anchors**: Marklore indexes links across all opened library folders and displays a citation count badge beside every linked note title (in a note without headings, its first text), section heading, definition, or anchored equation. Hover or click the badge to read each citing note, section, and sentence (click to jump, `Alt+←` to return).
 - **Linking without typing paths**: right-click any heading, paragraph, list item, or display equation and choose **Copy link to here** (generating `<a id="…"></a>` when needed; `Ctrl+Z` undoes it even in Read mode). Pasting into another note automatically rewrites the clipboard link into a clean relative path; pressing `Ctrl+K` filters notes, headings, and `◇` anchors interactively. `Settings → Navigation & files → Anchors in the outline` can show headings only, referenced anchors (default), or all anchors.
 
@@ -272,7 +272,7 @@ The full page is `Settings → Keyboard shortcuts`, with the keys of your system
 | Insert footnote | `Ctrl+Alt+F` | Fold / Unfold one section level (Read mode) | `Alt+Shift+[` / `Alt+Shift+]` |
 | Mark selection for AI / Save mark | `Ctrl+Alt+M` / `Ctrl+Enter` | Focus subfolder in tree / Exit focus | `Ctrl+Shift+.` / `Esc` |
 | Move focused tab or tab group | `Ctrl+Shift+←` / `Ctrl+Shift+→` | Indent / Outdent lines in Source | `Ctrl+]` / `Ctrl+[` |
-| Zoom text / Reset / Full screen | `Ctrl++` / `Ctrl+-` / `Ctrl+0` (or `Ctrl+wheel`) / `F11` | Tree row context menu / Floating bar | `Shift+F10` / `Alt+F10` |
+| Increase / Decrease / Reset body text size (1 px, reset 18 px) / Full screen | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (or `Ctrl+wheel`) / `F11` | Tree row context menu / Floating bar | `Shift+F10` / `Alt+F10` |
 | Next / Previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Settings | `Ctrl+,` |
 | Next / Previous change in an AI review | `N` / `P` | Accept / Reject the change / Leave the review | `A` / `R` / `Esc` |
 

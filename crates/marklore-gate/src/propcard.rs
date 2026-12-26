@@ -1919,7 +1919,7 @@ fn render_prop_card(
                 };
                 return div()
                     .w_full()
-                    .min_h(px(30.0))
+                    .min_h(px(crate::shell_style::ui_scale().prop_row_h))
                     .px(px(6.0))
                     .py(px(2.0))
                     .mx(px(-6.0))
@@ -1937,7 +1937,7 @@ fn render_prop_card(
             let editable = ed.editable;
             let row_base = div()
                 .w_full()
-                .min_h(px(30.0))
+                .min_h(px(crate::shell_style::ui_scale().prop_row_h))
                 .px(px(6.0))
                 .py(px(2.0))
                 .mx(px(-6.0))

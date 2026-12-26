@@ -2196,9 +2196,9 @@ pub(super) fn estimate_slot_heights(
                 px((*space_above + body).max(0.0))
             }
             IndexSlot::RunHeader { .. } => px(render::run_header_line_h() + space::S4 + space::S2 + sidebar::GUIDE),
-            IndexSlot::NewPageRow { .. } | IndexSlot::UnlistedItem { .. } => px(sidebar::ROW),
+            IndexSlot::NewPageRow { .. } | IndexSlot::UnlistedItem { .. } => px(crate::shell_style::ui_scale().row_h),
             IndexSlot::RunFooter { .. } => px(space::S2 + space::S3 + sidebar::GUIDE),
-            IndexSlot::UnlistedHeader { .. } => px(sidebar::ROW + space::S2),
+            IndexSlot::UnlistedHeader { .. } => px(crate::shell_style::ui_scale().row_h + space::S2),
         })
         .collect()
 }

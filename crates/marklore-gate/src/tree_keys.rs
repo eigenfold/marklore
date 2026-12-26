@@ -122,7 +122,7 @@ pub(super) fn render_empty_placeholder(tree: &Tree, window: &Window, cx: &Contex
         div()
             .id(id)
             .relative()
-            .h(px(css::ROW))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .flex()
             .items_center()

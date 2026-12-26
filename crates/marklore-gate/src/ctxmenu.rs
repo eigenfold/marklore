@@ -308,7 +308,7 @@ impl<'a> MenuRow<'a> {
         let md = crate::shell_style::ui_scale().md;
         let is_checked = matches!(self.trail, MenuTrail::Check);
         let is_sel = !self.disabled && self.selected;
-        let row_h = if self.detail.is_some() { DETAIL_ROW_H } else { ROW_H };
+        let row_h = if self.detail.is_some() { detail_row_h() } else { row_h() };
 
         let mut row = div()
             .id(self.id)
@@ -447,6 +447,8 @@ pub const MENU_W: f32 = 200.0;
 pub const PAD: f32 = space::S1;
 pub const ROW_H: f32 = layout::ROW_H;
 pub const DETAIL_ROW_H: f32 = 44.0;
+pub fn row_h() -> f32 { crate::shell_style::ui_scale().row_h }
+pub fn detail_row_h() -> f32 { crate::shell_style::ui_scale().detail_row_h }
 pub const SEP_H: f32 = 9.0;
 pub const BORDER: f32 = 1.0;
 pub const EDGE: f32 = layout::POPUP_CLAMP_MARGIN;
@@ -838,7 +840,7 @@ pub fn menu_size(entries: &[MenuEntry]) -> Size<Pixels> {
     let mut h = 2.0 * (PAD + BORDER);
     for entry in entries {
         h += match entry {
-            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => ROW_H,
+            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => row_h(),
             MenuEntry::Separator => SEP_H,
         };
     }
@@ -861,15 +863,16 @@ fn submenu_row_rect_with_border(
     border: f32,
 ) -> Bounds<Pixels> {
     let mut y = border + PAD;
+    let rh = row_h();
     for entry in items.iter().take(sub_ix) {
         y += match entry {
-            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => ROW_H,
+            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => rh,
             MenuEntry::Separator => SEP_H,
         };
     }
     Bounds::new(
         point(origin.x + px(border + PAD), origin.y + px(y)),
-        size(px(MENU_W - 2.0 * (border + PAD)), px(ROW_H)),
+        size(px(MENU_W - 2.0 * (border + PAD)), px(rh)),
     )
 }
 

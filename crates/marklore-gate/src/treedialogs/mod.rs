@@ -87,7 +87,6 @@ pub fn bind_keys(cx: &mut App) {
 
 pub(super) const TREE_MENU_W: f32 = 200.0;
 pub(super) const TREE_MENU_WIDE_W: f32 = 248.0;
-pub(super) const DETAIL_ROW_H: f32 = 44.0;
 
 #[derive(Debug, Clone)]
 pub struct TreeMenuTarget {
@@ -470,8 +469,8 @@ pub(super) fn tree_menu_size(entries: &[TreeMenuEntry]) -> (f32, Size<Pixels>) {
     let mut h = 2.0 * (PAD + BORDER);
     for entry in entries {
         h += match entry {
-            TreeMenuEntry::Item { detail: Some(_), .. } => DETAIL_ROW_H,
-            TreeMenuEntry::Item { detail: None, .. } => ROW_H,
+            TreeMenuEntry::Item { detail: Some(_), .. } => crate::ctxmenu::detail_row_h(),
+            TreeMenuEntry::Item { detail: None, .. } => crate::ctxmenu::row_h(),
             TreeMenuEntry::Separator => SEP_H,
         };
     }

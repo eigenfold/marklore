@@ -243,7 +243,7 @@ pub(super) fn render_focus_bar(
         .id("tree-focus-header")
         .group("tree-focus-header")
         .w_full()
-        .h(px(css::HEADER_HEIGHT))
+        .h(px(crate::shell_style::ui_scale().control_h))
         .flex_none()
         .flex()
         .items_center()

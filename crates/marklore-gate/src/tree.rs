@@ -2261,7 +2261,7 @@ fn render_tree_row(
     let Some(node) = tree.hierarchy.row(ix) else { return Empty.into_any_element(); };
     let expanded = node.disclosure == Disclosure::Open;
     let p = ctx.palette;
-    let frame = div().w_full().h(px(css::ROW)).flex().overflow_hidden()
+    let frame = div().w_full().h(px(crate::shell_style::ui_scale().row_h)).flex().overflow_hidden()
         .children((0..node.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)));
     let row_hovered = ctx.hovered_ix == Some(ix) || ctx.preview_row.as_ref() == Some(&row.entry.path);
     if row.separator {
@@ -2377,8 +2377,8 @@ fn render_tree_row(
         .text_size(px(ctx.nav_size))
         .font_weight(css::ROW_WEIGHT)
         .text_color(if current { p.accent } else if excluded { p.muted } else { p.ink })
-        .when(directory, |d| d.pr(px(folder_right_pad)).line_height(px(css::FOLDER_LINE)))
-        .when(!directory, |d| d.pr(px(css::NOTE_RIGHT)).line_height(px(css::NOTE_LINE)))
+        .when(directory, |d| d.pr(px(folder_right_pad)).line_height(px(crate::shell_style::ui_scale().md.line_height)))
+        .when(!directory, |d| d.pr(px(css::NOTE_RIGHT)).line_height(px(crate::shell_style::ui_scale().md.line_height)))
         .when(current || drop_into || row_hovered, |d| d.bg(p.hover))
         .when(hover_expands_pad && row_hovered, |d| d.pr(px(hover_pad)))
         .when_some(leading, |d, el| d.child(el))
@@ -2826,7 +2826,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
         .when(!overlay && !right_side, |d| d.border_r_1().border_color(chrome.line))
         .when(!overlay && right_side, |d| d.border_l_1().border_color(chrome.line))
         .px(px(css::PANEL_X)).pt(px(css::PANEL_TOP)).pb(px(css::PANEL_BOTTOM)).gap(px(css::GAP))
-        .child(div().h(px(css::HEADER_HEIGHT)).flex_none().flex().items_center()
+        .child(div().h(px(crate::shell_style::ui_scale().control_h)).flex_none().flex().items_center()
             .pl(px(header_left))
             .pr(px(header_right))
             .gap(px(crate::shell_style::ui_scale().header_tracking))

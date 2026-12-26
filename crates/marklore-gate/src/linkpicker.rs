@@ -91,7 +91,7 @@ fn place_link_picker(box_origin: Bounds<Pixels>, item_count: usize, vp: Size<Pix
     let clamp = layout::POPUP_CLAMP_MARGIN;
     let max_w = 320.0f32.max((f32::from(vp.width) - f32::from(box_origin.left()) - clamp).min(460.0));
     let max_h = (f32::from(vp.height) * 0.5).min(320.0);
-    let est_h = (space::S2 + item_count as f32 * layout::ROW_H).min(max_h);
+    let est_h = (space::S2 + item_count as f32 * crate::shell_style::ui_scale().row_h).min(max_h);
     let mut origin = place_floating(FloatSpec {
         gap: space::S1,
         inside: false,
@@ -288,7 +288,7 @@ impl Editor {
                 .id(("link-option", ix))
                 .children(crate::dialog::focus_target(above_modal && is_active))
                 .relative()
-                .h(px(crate::shell_style::layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .pl(px(pad_l))
                 .pr(px(crate::shell_style::space::S2))
                 .rounded(px(crate::shell_style::radius::SM))

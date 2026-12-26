@@ -73,7 +73,6 @@ pub(crate) struct ReasonPopup {
     pub anchor: Bounds<Pixels>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
-const BADGE_SIZE: f32 = 16.0;
 const SUMMARY_MIN_W: f32 = 120.0;
 const COUNT_MIN_W: f32 = 64.0;
 const PROGRESS_MIN_W: f32 = 76.0;
@@ -1241,8 +1240,8 @@ impl Proposals {
                     .absolute()
                     .right_0()
                     .top_0()
-                    .min_w(px(BADGE_SIZE))
-                    .h(px(BADGE_SIZE))
+                    .min_w(px(crate::shell_style::ui_scale().aimark_badge))
+                    .h(px(crate::shell_style::ui_scale().aimark_badge))
                     .rounded(px(radius::PILL))
                     .flex()
                     .items_center()
@@ -1417,11 +1416,11 @@ impl Proposals {
                             .justify_end()
                             .gap(px(space::S2))
                             .child(
-                                bar_btn_styled("proposal-reason-cancel", t("取消"), BarBtnTone::Secondary, layout::CONTROL_H, false, false)
+                                bar_btn_styled("proposal-reason-cancel", t("取消"), BarBtnTone::Secondary, crate::shell_style::ui_scale().control_h, false, false)
                                     .on_click(click_shell(&weak, |s, window, cx| s.cancel_proposal_reason(window, cx))),
                             )
                             .child(
-                                bar_btn_styled("proposal-reason-submit", t("确定"), BarBtnTone::Primary, layout::CONTROL_H, false, false)
+                                bar_btn_styled("proposal-reason-submit", t("确定"), BarBtnTone::Primary, crate::shell_style::ui_scale().control_h, false, false)
                                     .on_click(click_shell(&weak, |s, window, cx| s.submit_proposal_reason(window, cx))),
                             ),
                     )
@@ -1659,7 +1658,7 @@ impl Proposals {
             let pid_key = pid.clone();
             let err_key = err.clone();
             ends = ends.child(
-                bar_btn_styled("proposal-dismiss-stale", t("关闭提议"), BarBtnTone::DangerSecondary, layout::ROW_H, self.busy, false)
+                bar_btn_styled("proposal-dismiss-stale", t("关闭提议"), BarBtnTone::DangerSecondary, crate::shell_style::ui_scale().row_h, self.busy, false)
                     .focusable()
                     .track_focus(&self.bar_enter_focus)
                     .focus_visible(|s| s.border_color(p.accent))
@@ -1738,7 +1737,7 @@ impl Proposals {
             .text_color(p.ink)
             .flex_none()
             .w_full()
-            .min_h(px(layout::TOPBAR_H))
+            .min_h(px(crate::shell_style::ui_scale().topbar_h))
             .pl(px(left_clear))
             .pr(px(right_clear))
             .py(px(space::S2))
@@ -1814,7 +1813,7 @@ impl Proposals {
                 "proposal-accept-one",
                 t("接受这处"),
                 accept_one_tone,
-                layout::ROW_H,
+                crate::shell_style::ui_scale().row_h,
                 single || self.busy,
                 !single && !self.busy && bf == Some(ReviewFocus::AcceptOne),
             );
@@ -1833,7 +1832,7 @@ impl Proposals {
                 "proposal-reject-one",
                 t("拒绝这处"),
                 reject_one_tone,
-                layout::ROW_H,
+                crate::shell_style::ui_scale().row_h,
                 single || self.busy,
                 !single && !self.busy && bf == Some(ReviewFocus::RejectOne),
             );
@@ -1900,7 +1899,7 @@ impl Proposals {
                         "proposal-accept-all",
                         t("全部接受"),
                         BarBtnTone::Primary,
-                        layout::ROW_H,
+                        crate::shell_style::ui_scale().row_h,
                         self.busy,
                         !self.busy && bf == Some(ReviewFocus::AcceptAll),
                     )
@@ -1920,7 +1919,7 @@ impl Proposals {
                         "proposal-reject-all",
                         t("全部拒绝"),
                         BarBtnTone::DangerSecondary,
-                        layout::ROW_H,
+                        crate::shell_style::ui_scale().row_h,
                         self.busy,
                         !self.busy && bf == Some(ReviewFocus::RejectAll),
                     )

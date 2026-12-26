@@ -23,7 +23,7 @@ pub const SPLIT_MIN: u16 = 25;
 pub const SPLIT_MAX: u16 = 75;
 pub const SPLIT_DEFAULT: u16 = 50;
 pub const UI_SIZE_MIN: u16 = 10;
-pub const UI_SIZE_MAX: u16 = 14;
+pub const UI_SIZE_MAX: u16 = 16;
 pub const UI_SIZE_DEFAULT: u16 = 12;
 pub const PROPERTY_TEMPLATE_MAX_UTF16: usize = 2000;
 
@@ -2517,7 +2517,7 @@ mod tests {
         assert_eq!(parsed.library_placement, LibraryPlacement::Left);
         assert_eq!(parsed.outline_placement, OutlinePlacement::Right);
         assert!(parsed.show_breadcrumb);
-        assert_eq!(parsed.ui_size, 14);
+        assert_eq!(parsed.ui_size, UI_SIZE_MAX);
         assert_eq!(parsed.link_preview, LinkPreviewMode::Hover);
         assert_eq!(parsed.index_excerpt, IndexExcerptMode::Below);
         assert_eq!(Settings::parse("index_excerpt=hover\n").index_excerpt, IndexExcerptMode::Hover);

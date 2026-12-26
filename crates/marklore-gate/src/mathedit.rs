@@ -167,7 +167,7 @@ impl Editor {
             div()
                 .relative()
                 .w_full()
-                .h(px(crate::shell_style::layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .rounded(px(crate::shell_style::radius::SM))
                 .bg(p.panel)
                 .flex()

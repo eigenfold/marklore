@@ -2647,7 +2647,7 @@ impl Render for Shell {
                     .absolute()
                     .top(px(layout::PANEL_PAD_Y))
                     .left(px(space::S2))
-                    .h(px(layout::CONTROL_H))
+                    .h(px(crate::shell_style::ui_scale().control_h))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2666,7 +2666,7 @@ impl Render for Shell {
                     .absolute()
                     .top(px(layout::PANEL_PAD_Y))
                     .right(px(space::S3))
-                    .h(px(layout::CONTROL_H))
+                    .h(px(crate::shell_style::ui_scale().control_h))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2736,7 +2736,7 @@ impl Render for Shell {
                     use crate::shell_style::{layout, space};
                     let sm = crate::shell_style::ui_scale().sm;
                     div()
-                        .min_h(px(layout::CONTROL_H))
+                        .min_h(px(crate::shell_style::ui_scale().control_h))
                         .flex()
                         .items_center()
                         .text_size(px(sm.size))

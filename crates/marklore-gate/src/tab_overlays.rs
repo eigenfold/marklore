@@ -838,7 +838,7 @@ impl Render for TabMenuView {
                     let mut row = div()
                         .id("tab-ctx-color-row")
                         .mx(px(PAD))
-                        .h(px(ROW_H))
+                        .h(px(crate::ctxmenu::row_h()))
                         .px(px(space::S2))
                         .rounded(px(radius::SM))
                         .when(row_kb, |d| d.bg(p.hover))

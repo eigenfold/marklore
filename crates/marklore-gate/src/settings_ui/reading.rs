@@ -802,7 +802,7 @@ fn render_font_packs(focus: &mut FocusCollector, cx: &Context<Shell>) -> AnyElem
         list = list.child(
             div()
                 .w_full()
-                .min_h(px(crate::shell_style::layout::ROW_H))
+                .min_h(px(crate::shell_style::ui_scale().row_h))
                 .flex()
                 .items_center()
                 .justify_between()

@@ -353,7 +353,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
             key,
             children.len(),
             vp_h,
-            |_| sidebar::ROW,
+            |_| crate::shell_style::ui_scale().row_h,
             |i| render_slot_inner(this_ed, this, ix, slot_ix, &children[i], col_w, true, window, cx),
         )
     });
@@ -453,7 +453,7 @@ pub(super) fn render_new_page_input_row(
                 .relative()
                 .w_full()
                 .max_w(col_w)
-                .h(px(sidebar::ROW))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .pl(px(left_indent))
                 .pr(px(sidebar::NOTE_RIGHT + ix_css::ROW_BORDER))
                 .flex()
@@ -984,7 +984,9 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         }
     }
     let has_tools = !tool_btns.is_empty();
-    let tools_top = (ix_css::INNER_H - icons::COMPACT_BOX) * 0.5;
+    let ui_ih = crate::shell_style::ui_scale().index_inner_h;
+    let ui_lh = crate::shell_style::ui_scale().md.line_height;
+    let tools_top = (ui_ih - icons::COMPACT_BOX) * 0.5;
     let tools_cluster = has_tools.then(|| {
         div()
             .absolute()
@@ -1129,7 +1131,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         div()
             .flex_none()
             .ml_auto()
-            .h(px(ix_css::INNER_H))
+            .h(px(ui_ih))
             .flex()
             .items_center()
             .child(repair)
@@ -1154,7 +1156,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .min_w_0()
             .flex()
             .flex_col()
-            .py(px((ix_css::INNER_H - look.line_height) * 0.5))
+            .py(px((ui_ih - look.line_height) * 0.5))
             .child(line1);
         if should_show_row_excerpt(IndexExcerptMode::Below, !excerpt_text.is_empty(), is_touch) {
             col = col.child(
@@ -1163,7 +1165,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     .mt(px(ix_css::EXCERPT_BELOW_MT))
                     .font(excerpt_font.clone())
                     .text_size(px(excerpt_size))
-                    .line_height(px(sidebar::NOTE_LINE))
+                    .line_height(px(ui_lh))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(p.muted)
                     .child(excerpt_text),
@@ -1189,7 +1191,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 .text_ellipsis()
                 .font(excerpt_font.clone())
                 .text_size(px(excerpt_size))
-                .line_height(px(sidebar::NOTE_LINE))
+                .line_height(px(ui_lh))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(p.muted)
                 .child(excerpt_text.clone());
@@ -1646,7 +1648,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .group("ix-unlisted-hdr-grp")
         .relative()
         .w_full()
-        .h(px(sidebar::ROW))
+        .h(px(crate::shell_style::ui_scale().row_h))
         .rounded(px(radius::SM))
         .flex()
         .flex_row()
@@ -1970,7 +1972,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
             div()
                 .w_full()
                 .flex_none()
-                .h(px(sidebar::ROW))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .px(px(space::S2))
                 .flex()
                 .items_center()
@@ -1989,7 +1991,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
                     .id(SharedString::from(format!("ix-rel-choice:{ci}")))
                     .w_full()
                     .flex_none()
-                    .h(px(sidebar::ROW))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()

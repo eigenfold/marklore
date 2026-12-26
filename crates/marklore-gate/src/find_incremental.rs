@@ -687,10 +687,11 @@ fn render_find_bar_in_editor(
     });
 
     let insets = ed.chrome_insets.get();
+    let ui = crate::shell_style::ui_scale();
     let chrome_w = if is_read_bar {
-        crate::shell_style::layout::FIND_READ_CHROME_W
+        ui.find_read_chrome_w
     } else {
-        crate::shell_style::layout::FIND_EDIT_CHROME_W
+        ui.find_edit_chrome_w
     };
     let (bar_right, input_w) = find_bar_layout_with_chrome(insets, chrome_w);
 
@@ -710,7 +711,7 @@ fn render_find_bar_in_editor(
         .child(
             div()
                 .flex_none()
-                .min_w(px(52.0))
+                .min_w(px(ui.find_count_w))
                 .px(px(crate::shell_style::space::S1))
                 .text_size(px(sm.size))
                 .line_height(px(sm.line_height))
@@ -737,7 +738,7 @@ fn render_find_bar_in_editor(
                 div()
                     .id(id)
                     .flex_none()
-                    .h(px(crate::shell_style::layout::ROW_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(crate::shell_style::space::S2))
                     .rounded(px(crate::shell_style::radius::SM))
                     .border_1()

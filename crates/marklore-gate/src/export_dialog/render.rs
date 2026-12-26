@@ -31,7 +31,7 @@ const PICKER_LIST_MAX_H: f32 = 200.0;
 const PREVIEW_LIST_MAX_H: f32 = 160.0;
 
 pub(super) fn place_advanced_dropdown(anchor: Bounds<Pixels>, count: usize, viewport: Size<Pixels>) -> (Point<Pixels>, Pixels) {
-    let menu_h = 2.0 * space::S1 + count as f32 * layout::ROW_H;
+    let menu_h = 2.0 * space::S1 + count as f32 * crate::shell_style::ui_scale().row_h;
     let spec = FloatSpec {
         gap: space::INSET_HAIR,
         min_width: layout::SETTINGS_CONTROL_W,
@@ -212,7 +212,7 @@ impl MultiExportDialog {
             .relative()
             .children(dialog::focus_target_for(focused, active.then_some(())))
             .w(px(layout::SETTINGS_CONTROL_W))
-            .h(px(layout::CONTROL_H))
+            .h(px(crate::shell_style::ui_scale().control_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .border_1()
@@ -320,7 +320,7 @@ impl MultiExportDialog {
                     .id(("export-adv-opt", ix))
                     .relative()
                     .w_full()
-                    .h(px(layout::ROW_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()
@@ -417,7 +417,7 @@ impl MultiExportDialog {
             .relative()
             .children(dialog::focus_target_for(focused, Some(self.format)))
             .w(px(layout::SETTINGS_CONTROL_W))
-            .h(px(layout::CONTROL_H))
+            .h(px(crate::shell_style::ui_scale().control_h))
             .p(px(space::INSET_HAIR))
             .rounded(px(radius::SM))
             .bg(p.bg)
@@ -498,7 +498,7 @@ impl MultiExportDialog {
             .id("export-advanced-toggle")
             .relative()
             .children(dialog::focus_target_for(focused, Some(self.advanced_open)))
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .mx(px(-space::S2))
             .px(px(space::S2))
             .rounded(px(radius::SM))
@@ -591,14 +591,15 @@ impl MultiExportDialog {
         };
         let row_count = if self.planning.is_some() { 0 } else { self.hierarchy.len() };
         let mut list = if row_count > 0 {
-            let inner_h = (row_count as f32 * layout::ROW_H)
+            let rh = crate::shell_style::ui_scale().row_h;
+            let inner_h = (row_count as f32 * rh)
                 .min(list_max_h - 2.0 * space::S1)
-                .max(layout::ROW_H);
+                .max(rh);
             div()
                 .id("multi-export-list")
                 .w_full()
                 .h(px(inner_h + 2.0 * space::S1))
-                .min_h(px(inner_h.min(3.0 * layout::ROW_H) + 2.0 * space::S1))
+                .min_h(px(inner_h.min(3.0 * rh) + 2.0 * space::S1))
                 .p(px(space::S1))
                 .rounded(px(radius::MD))
                 .bg(p.panel)
@@ -631,7 +632,7 @@ impl MultiExportDialog {
             list = list.child(
                 div()
                     .id("multi-export-scanning")
-                    .h(px(layout::ROW_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(space::S2))
                     .flex()
                     .items_center()
@@ -646,7 +647,7 @@ impl MultiExportDialog {
                 list = list.child(
                     div()
                         .id("multi-export-empty-filter")
-                        .h(px(layout::ROW_H))
+                        .h(px(crate::shell_style::ui_scale().row_h))
                         .px(px(space::S2))
                         .flex()
                         .items_center()
@@ -681,7 +682,7 @@ impl MultiExportDialog {
                             let mut row = div()
                                 .id(row_id)
                                 .w_full()
-                                .h(px(layout::ROW_H))
+                                .h(px(crate::shell_style::ui_scale().row_h))
                                 .pl(px(indent))
                                 .pr(px(space::S2))
                                 .rounded(px(radius::SM))
@@ -746,7 +747,7 @@ impl MultiExportDialog {
                 },
             );
             if list_focused && let Some(cursor) = self.list_cursor {
-                list = list.child(dialog::list_focus_target(cursor, self.scroll.clone(), px(layout::ROW_H)));
+                list = list.child(dialog::list_focus_target(cursor, self.scroll.clone(), px(crate::shell_style::ui_scale().row_h)));
             }
         }
 

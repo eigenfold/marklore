@@ -12,7 +12,7 @@ use crate::shell_style::{layout, radius, space, ui_font};
 use super::{OpenSelect, SettingsPanelState, info_note};
 
 fn place_select_popup(anchor: Bounds<Pixels>, option_count: usize, viewport: Size<Pixels>) -> (Point<Pixels>, Pixels) {
-    let est_h = (option_count as f32 * 30.0 + 8.0).min(280.0);
+    let est_h = (option_count as f32 * crate::shell_style::ui_scale().select_row_est_h + 8.0).min(280.0);
     let spec = FloatSpec {
         gap: space::INSET_HAIR,
         min_width: 160.0,
@@ -83,7 +83,7 @@ pub(super) fn render_select_popup(sel: &OpenSelect, viewport: Size<Pixels>, cx: 
         let row = div()
             .id(("select-opt", ix))
             .w_full()
-            .min_h(px(crate::shell_style::layout::ROW_H))
+            .min_h(px(crate::shell_style::ui_scale().row_h))
             .px(px(crate::shell_style::space::S2))
             .py(px(crate::shell_style::space::S1))
             .rounded(px(crate::shell_style::radius::SM))

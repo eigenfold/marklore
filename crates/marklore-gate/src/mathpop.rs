@@ -858,7 +858,7 @@ impl Render for MathPopView {
         let action_btn = div()
             .id("math-pop-action")
             .flex_none()
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .flex()
@@ -897,7 +897,7 @@ impl Render for MathPopView {
         let mut field = div()
             .flex_1()
             .min_w_0()
-            .min_h(px(layout::ROW_H))
+            .min_h(px(crate::shell_style::ui_scale().row_h))
             .bg(p.bg)
             .rounded(px(radius::SM))
             .px(px(space::S2))
@@ -948,7 +948,7 @@ impl Render for MathPopView {
             .get()
             .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()));
         let avoid = self.place.avoid.borrow().clone();
-        let est = size(px(width), px(layout::ROW_H + 2.0 * space::S2));
+        let est = size(px(width), px(crate::shell_style::ui_scale().row_h + 2.0 * space::S2));
         let spec = FloatSpec::new(rect, est, viewport, Side::Below)
             .align(if self.display { Align::Center } else { Align::Start })
             .avoid(&avoid);

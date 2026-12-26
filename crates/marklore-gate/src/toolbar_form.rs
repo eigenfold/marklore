@@ -810,7 +810,7 @@ impl Editor {
                 .child(div().child(label))
                 .child(
                     div()
-                        .h(px(layout::CONTROL_H))
+                        .h(px(crate::shell_style::ui_scale().control_h))
                         .px(px(space::S2))
                         .bg(p.bg)
                         .border_1()

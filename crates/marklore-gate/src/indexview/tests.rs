@@ -1590,8 +1590,9 @@ mod suite {
         ];
         // The body still scales. Interface slots keep the space their controls use.
         let mut s = settings::current();
-        for nav in [10, 12, 14] {
+        for nav in [10, 12, 14, 16] {
             s.ui_size = nav;
+            let ui = crate::shell_style::ui_scale_for(nav);
             for (body_size, face) in [
                 (9, Typeface::Serif),
                 (14, Typeface::Balanced),
@@ -1606,13 +1607,17 @@ mod suite {
                 let folder = row_look(RowKind::Folder, false, layout.nav_size, p);
                 let note = row_look(RowKind::Note, false, layout.nav_size, p);
                 let tree = s.ui_size as f32;
-                assert_eq!((folder.size, folder.line_height), (tree, sidebar::FOLDER_LINE));
-                assert_eq!((note.size, note.line_height), (tree, sidebar::NOTE_LINE));
+                assert_eq!((folder.size, folder.line_height), (tree, ui.md.line_height));
+                assert_eq!((note.size, note.line_height), (tree, ui.md.line_height));
                 assert_eq!(excerpt_size(layout.nav_size), tree - 1.0);
                 let heights = estimate_slot_heights(
                     &slots, None, layout.note_px, 1.7, layout.nav_size, layout.col_w, IndexExcerptMode::Hover, None,
                 );
-                assert_eq!(heights, [56.0, 52.0, 49.0, 28.0, 21.0, 36.0].map(px));
+                let rh = ui.row_h;
+                assert_eq!(
+                    heights,
+                    [ui.sm.line_height + 40.0, ui.md.line_height + 32.0, 49.0, rh, 21.0, rh + 8.0].map(px)
+                );
             }
         }
     }

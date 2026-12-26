@@ -1500,7 +1500,7 @@ fn resolve_viewport_height(live_list_h: f32, prev_viewport_h: f32, window_h: Opt
     } else if prev_viewport_h > 0.0 {
         prev_viewport_h
     } else if let Some(wh) = window_h {
-        (wh - crate::shell_style::layout::TOPBAR_H).max(0.0)
+        (wh - crate::shell_style::ui_scale().topbar_h).max(0.0)
     } else {
         0.0
     }

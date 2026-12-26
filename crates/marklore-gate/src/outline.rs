@@ -444,7 +444,7 @@ impl Render for OutlineView {
 
         let ui = crate::shell_style::ui_scale();
         let nav_size = ui.sm.size;
-        let row_h = (ui.sm.line_height + (ocss::ROW_Y + ocss::ROW_BORDER) * 2.0).max(ocss::ROW_MIN_H);
+        let row_h = ui.row_h;
         self.row_h.set(row_h);
         let nested = self.items.iter().any(|i| i.depth > 0);
         let active = self.active_index();
@@ -670,7 +670,7 @@ pub(super) fn outline_panel_section(
             div()
                 .id("outline-header")
                 .group("outline-header")
-                .h(px(css::HEADER_HEIGHT))
+                .h(px(ui.control_h))
                 .flex_none()
                 .flex()
                 .items_center()

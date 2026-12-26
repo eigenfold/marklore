@@ -220,7 +220,7 @@ impl Picker {
         let border = 2.0;
         size(
             px(span(gc) + 2.0 * PAD + border),
-            px(span(gr) + 2.0 * PAD + GAP + label_h + GAP + 3.0 * layout::ROW_H + border),
+            px(span(gr) + 2.0 * PAD + GAP + label_h + GAP + 3.0 * crate::shell_style::ui_scale().row_h + border),
         )
     }
 }
@@ -239,7 +239,7 @@ pub(crate) fn remember(header: bool, row_header: bool) {
 pub(crate) fn header_row_center(panel: gpui::Bounds<Pixels>) -> gpui::Point<Pixels> {
     gpui::point(
         panel.left() + px(1.0 + PAD + space::S6),
-        panel.bottom() - px(1.0 + PAD + 2.5 * layout::ROW_H),
+        panel.bottom() - px(1.0 + PAD + 2.5 * crate::shell_style::ui_scale().row_h),
     )
 }
 
@@ -268,7 +268,7 @@ pub(crate) fn check_row(id: &'static str, checked: bool, label: &'static str, fo
         .id(id)
         .relative()
         .flex_none()
-        .h(px(layout::ROW_H))
+        .h(px(crate::shell_style::ui_scale().row_h))
         .px(px(space::S2))
         .rounded(px(radius::SM))
         .flex()
@@ -371,7 +371,7 @@ impl Render for TablePicker {
             .id("table-picker-custom")
             .relative()
             .flex_none()
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .flex()

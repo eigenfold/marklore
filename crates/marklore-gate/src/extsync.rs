@@ -1661,7 +1661,7 @@ impl Shell {
                 .child(
                     div()
                         .id(id)
-                        .h(px(layout::ROW_H))
+                        .h(px(crate::shell_style::ui_scale().row_h))
                         .px(px(space::S3))
                         .rounded(px(radius::SM))
                         .bg(bg)
@@ -1698,7 +1698,7 @@ impl Shell {
                 })
                 .flex_none()
                 .w_full()
-                .min_h(px(layout::TOPBAR_H))
+                .min_h(px(crate::shell_style::ui_scale().topbar_h))
                 .pl(px(left_clear))
                 .pr(px(right_clear))
                 .py(px(space::S1))

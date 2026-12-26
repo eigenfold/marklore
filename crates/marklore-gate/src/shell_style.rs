@@ -152,7 +152,8 @@ pub(crate) mod typography {
     pub const EYEBROW_TRACKING_EM: f32 = 0.06;
 }
 
-/// All interface text sizes derived from the single `ui_size` setting (one relaxed atomic load).
+/// All interface text sizes and text-derived layout heights/widths, derived from
+/// the single `ui_size` setting (one relaxed atomic load; zero locks/allocs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct UiScale {
     pub ui: u16,
@@ -165,6 +166,33 @@ pub(crate) struct UiScale {
     pub header_tracking: f32,
     pub tab_initial_size: f32,
     pub tab_initial_lh: f32,
+    pub row_h: f32,
+    pub control_h: f32,
+    pub topbar_h: f32,
+    pub peek_win_top_min: f32,
+    pub peek_win_top_default: f32,
+    pub peek_win_top_edit: f32,
+    pub settings_header_h: f32,
+    pub card_header_h: f32,
+    pub peek_footer_h: f32,
+    pub badge_h: f32,
+    pub detail_row_h: f32,
+    pub lib_action_h: f32,
+    pub aimark_badge: f32,
+    pub prop_row_h: f32,
+    pub index_inner_h: f32,
+    pub find_replace_row_offset: f32,
+    pub select_row_est_h: f32,
+    pub editing_toolbar_control: f32,
+    pub editing_toolbar_source_top: f32,
+    pub editing_toolbar_find_clearance: f32,
+    pub style_width_zh: f32,
+    pub style_width_en: f32,
+    pub image_bar_label_w: f32,
+    pub find_count_w: f32,
+    pub find_chrome_w: f32,
+    pub find_edit_chrome_w: f32,
+    pub find_read_chrome_w: f32,
 }
 
 pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
@@ -202,6 +230,11 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
     let brand_title_lh = (brand_title_size * 4.0 / 3.0).round();
     let tab_initial_size = u + 1.0;
     let tab_initial_lh = (tab_initial_size * 1.3).round();
+    let row_h = md.line_height + space::S2;
+    let control_h = md.line_height + space::S3;
+    let topbar_h = control_h + space::S2;
+    let find_count_w = (52.0 * sm.size / 12.0).ceil();
+    let find_delta = find_count_w - 52.0;
     UiScale {
         ui: ui_size,
         xs,
@@ -213,6 +246,33 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
         header_tracking: xs_size * typography::EYEBROW_TRACKING_EM,
         tab_initial_size,
         tab_initial_lh,
+        row_h,
+        control_h,
+        topbar_h,
+        peek_win_top_min: topbar_h + space::S2,
+        peek_win_top_default: topbar_h + space::S3,
+        peek_win_top_edit: topbar_h + control_h + space::S3,
+        settings_header_h: lg.line_height + space::S6,
+        card_header_h: md.line_height + space::S4,
+        peek_footer_h: xs.line_height + space::S3,
+        badge_h: xs.line_height + space::S1,
+        detail_row_h: md.line_height + xs.line_height + space::S2,
+        lib_action_h: control_h + space::S1,
+        aimark_badge: xs.line_height,
+        prop_row_h: row_h + space::INSET_HAIR,
+        index_inner_h: row_h - 2.0 * index_page::ROW_BORDER,
+        find_replace_row_offset: row_h + space::S1,
+        select_row_est_h: row_h + space::INSET_HAIR,
+        editing_toolbar_control: row_h,
+        editing_toolbar_source_top: topbar_h + space::S2,
+        editing_toolbar_find_clearance: topbar_h,
+        style_width_zh: (76.0 * sm.size / 12.0).ceil(),
+        style_width_en: (100.0 * sm.size / 12.0).ceil(),
+        image_bar_label_w: (56.0 * xs.size / 11.0).ceil(),
+        find_count_w,
+        find_chrome_w: 192.0 + find_delta,
+        find_edit_chrome_w: 284.0 + find_delta,
+        find_read_chrome_w: 204.0 + find_delta,
     }
 }
 
@@ -980,8 +1040,24 @@ mod tests {
         assert_eq!(ui.tab_initial_lh, 17.0);
         let ui10 = ui_scale_for(10);
         assert_eq!((ui10.xs.size, ui10.sm.size, ui10.md.size, ui10.lg.size), (9.0, 10.0, 11.0, 14.0));
+        assert_eq!((ui10.xs.line_height, ui10.sm.line_height, ui10.md.line_height, ui10.lg.line_height), (13.0, 14.0, 16.0, 21.0));
+        assert_eq!((ui10.row_h, ui10.control_h, ui10.topbar_h, ui10.peek_footer_h), (24.0, 28.0, 36.0, 25.0));
+        // Exact match at ui=12 to every pre-t626 default metric.
+        assert_eq!((ui.row_h, ui.control_h, ui.topbar_h), (28.0, 32.0, 40.0));
+        assert_eq!((ui.peek_win_top_min, ui.peek_win_top_default, ui.peek_win_top_edit), (48.0, 52.0, 84.0));
+        assert_eq!((ui.settings_header_h, ui.card_header_h, ui.peek_footer_h, ui.badge_h), (48.0, 36.0, 28.0, 20.0));
+        assert_eq!((ui.detail_row_h, ui.lib_action_h, ui.aimark_badge, ui.prop_row_h), (44.0, 36.0, 16.0, 30.0));
+        assert_eq!((ui.index_inner_h, ui.find_replace_row_offset, ui.select_row_est_h), (26.0, 32.0, 30.0));
+        assert_eq!((ui.style_width_zh, ui.style_width_en, ui.image_bar_label_w, ui.find_count_w), (76.0, 100.0, 56.0, 52.0));
+        assert_eq!((ui.find_chrome_w, ui.find_edit_chrome_w, ui.find_read_chrome_w), (192.0, 284.0, 204.0));
         let ui14 = ui_scale_for(14);
         assert_eq!((ui14.xs.size, ui14.sm.size, ui14.md.size, ui14.lg.size), (13.0, 14.0, 15.0, 18.0));
+        assert_eq!((ui14.row_h, ui14.control_h, ui14.topbar_h), (30.0, 34.0, 42.0));
+        let ui16 = ui_scale_for(16);
+        assert_eq!((ui16.xs.size, ui16.sm.size, ui16.md.size, ui16.lg.size), (15.0, 16.0, 17.0, 20.0));
+        assert_eq!((ui16.xs.line_height, ui16.sm.line_height, ui16.md.line_height, ui16.lg.line_height), (22.0, 22.0, 26.0, 30.0));
+        assert_eq!((ui16.row_h, ui16.control_h, ui16.topbar_h, ui16.peek_footer_h), (34.0, 38.0, 46.0, 34.0));
+        assert_eq!((ui16.style_width_zh, ui16.style_width_en, ui16.image_bar_label_w, ui16.find_count_w), (102.0, 134.0, 77.0, 70.0));
         assert_eq!(sidebar::HEADER_WEIGHT, FontWeight::NORMAL);
         assert_eq!(tabs::ACTIVE_WEIGHT, FontWeight::NORMAL);
         let tnum = tabular_nums();
@@ -1272,5 +1348,33 @@ mod tests {
         assert!(!ts_err.contains("ok_comment_test.rs"), "{ts_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn fixed_width_controls_fit_zh_and_en_at_ui_16() {
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, cx| {
+            let ui = ui_scale_for(16);
+            // Style trigger has S2 padding left/right + COMPACT_GLYPH chevron + S1 gap.
+            let style_overhead = space::S2 * 2.0 + crate::icons::COMPACT_GLYPH + space::S1;
+            for zh in ["段落", "标题 1", "标题 2", "标题 3", "标题 4", "标题 5", "标题 6"] {
+                let w_zh = chrome_text_width(zh, ui.sm, window, cx) + style_overhead;
+                assert!(w_zh <= ui.style_width_zh, "zh style label {zh} needs {w_zh} > {}", ui.style_width_zh);
+                let en = marklore_core::i18n::lookup_en(zh).unwrap_or(zh);
+                let w_en = chrome_text_width(en, ui.sm, window, cx) + style_overhead;
+                assert!(w_en <= ui.style_width_en, "en style label {en} needs {w_en} > {}", ui.style_width_en);
+            }
+            for zh in ["地址", "替代文字", "图注"] {
+                let w_zh = chrome_text_width(zh, ui.xs, window, cx);
+                assert!(w_zh <= ui.image_bar_label_w, "zh image label {zh} needs {w_zh} > {}", ui.image_bar_label_w);
+                let en = marklore_core::i18n::lookup_en(zh).unwrap_or(zh);
+                let w_en = chrome_text_width(en, ui.xs, window, cx);
+                assert!(w_en <= ui.image_bar_label_w, "en image label {en} needs {w_en} > {}", ui.image_bar_label_w);
+            }
+            let count_w = chrome_text_width("999/999", ui.sm, window, cx) + space::S1 * 2.0;
+            assert!(count_w <= ui.find_count_w, "find count needs {count_w} > {}", ui.find_count_w);
+        });
     }
 }

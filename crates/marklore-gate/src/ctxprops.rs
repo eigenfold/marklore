@@ -615,7 +615,7 @@ impl Editor {
                     d
                 })
                 .child(self.render_prop_pair_row(
-                    crate::shell_style::layout::ROW_H,
+                    crate::shell_style::ui_scale().row_h,
                     crate::shell_style::space::S2,
                     crate::shell_style::space::S2,
                     p.bg,
@@ -672,7 +672,7 @@ pub(crate) fn render_anchor_dialog_card(
                 )
                 .child(
                     div()
-                        .h(px(layout::CONTROL_H))
+                        .h(px(crate::shell_style::ui_scale().control_h))
                         .px(px(space::S2))
                         .bg(p.bg)
                         .border_1()

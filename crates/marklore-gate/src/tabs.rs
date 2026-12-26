@@ -979,7 +979,7 @@ fn group_chip_element(
         .flex_none()
         .relative()
         .max_w(px(css::GROUP_CHIP_MAX_W))
-        .h(px(css::GROUP_CHIP_H))
+        .h(px(crate::shell_style::ui_scale().badge_h))
         .ml(px(css::GROUP_CHIP_ML))
         .px(px(css::GROUP_CHIP_PAD_X))
         .rounded(px(css::GROUP_CHIP_RADIUS))
@@ -1319,7 +1319,7 @@ fn tab_element(
         })
         .flex_initial().flex_basis(px(css::BASIS)).w(px(css::BASIS))
         .min_w(px(css::min_width(active, viewport)))
-        .h(px(css::HEIGHT)).rounded(px(css::RADIUS)).border_1().cursor_pointer()
+        .h(px(crate::shell_style::ui_scale().control_h)).rounded(px(css::RADIUS)).border_1().cursor_pointer()
         .border_color(if bright { p.line } else { p.ink.opacity(0.) })
         .bg(if bright { p.tab_active } else { p.tab_inactive })
         .text_color(if bright { p.ink } else { p.muted })
@@ -1953,7 +1953,7 @@ impl Render for TabStripView {
                     .flex_basis(px(css::BASIS))
                     .w(px(css::BASIS))
                     .min_w(px(css::min_width(false, viewport)))
-                    .h(px(css::HEIGHT))
+                    .h(px(crate::shell_style::ui_scale().control_h))
                     .into_any_element(),
             })
             .collect();
@@ -2306,7 +2306,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         .children(width_el)
         .children(theme_el)
         .child(settings_el);
-    div().id("app-topbar").relative().h(px(css::BAR_HEIGHT)).flex_none().w_full().flex().items_center().gap(px(gap))
+    div().id("app-topbar").relative().h(px(crate::shell_style::ui_scale().topbar_h)).flex_none().w_full().flex().items_center().gap(px(gap))
         .pl(px(css::bar_padding(viewport) + inset))
         .pr(px(if own { 0.0 } else { css::bar_padding(viewport) }))
         .font(ui_font(cx)).bg(chrome.panel).border_b_1().border_color(chrome.line)

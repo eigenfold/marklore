@@ -674,7 +674,7 @@ pub(super) fn try_step(
             {
                 let row_y = f32::from(mb.top())
                     + crate::ctxmenu::PAD
-                    + (row_ix as f32 + 0.5) * crate::ctxmenu::ROW_H;
+                    + (row_ix as f32 + 0.5) * crate::ctxmenu::row_h();
                 let click_pos = point(mb.center().x, px(row_y));
                 click_point(any, click_pos, cx)?;
                 draw(any, cx);

@@ -246,7 +246,7 @@ impl NotePeek {
             self.zoom_buttons.borrow_mut().clear();
             self.header_buttons.borrow_mut().clear();
         }
-        let body_h = (card_h - (layout::PEEK_WIN_HEADER_H + layout::PEEK_WIN_FOOTER_H)).max(120.0);
+        let body_h = (card_h - (crate::shell_style::ui_scale().card_header_h + crate::shell_style::ui_scale().peek_footer_h)).max(120.0);
         self.card_viewport_h.set(body_h);
 
         let card_focused = self.card_focus.is_focused(window);
@@ -565,7 +565,7 @@ impl NotePeek {
             div()
                 .id("preview-header")
                 .flex_none()
-                .h(px(layout::PEEK_WIN_HEADER_H))
+                .h(px(crate::shell_style::ui_scale().card_header_h))
                 .pl(px(space::S3))
                 .pr(px(space::S2))
                 .bg(chrome_bg)
@@ -1040,7 +1040,7 @@ impl NotePeek {
             .child(
                 div()
                     .flex_none()
-                    .h(px(layout::PEEK_WIN_FOOTER_H))
+                    .h(px(crate::shell_style::ui_scale().peek_footer_h))
                     .pl(px(space::S3))
                     .pr(px(space::S2))
                     .bg(chrome_bg)
@@ -1150,7 +1150,7 @@ impl NotePeek {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .h(px(layout::PEEK_WIN_HEADER_H))
+                        .h(px(crate::shell_style::ui_scale().card_header_h))
                         .child(crate::shell_style::focus::ring(0.0, crate::shell_style::focus::Kind::Line)),
                 )
             })
@@ -1323,7 +1323,7 @@ impl NotePeek {
         ];
 
         let menu_w = if marklore_core::i18n::is_en() { 260.0 } else { 220.0 };
-        let menu_h = crate::ctxmenu::PAD * 2.0 + items.len() as f32 * crate::ctxmenu::ROW_H;
+        let menu_h = crate::ctxmenu::PAD * 2.0 + items.len() as f32 * crate::ctxmenu::row_h();
         let origin = crate::ctxmenu::place_menu(
             menu.pos,
             size(px(menu_w), px(menu_h)),

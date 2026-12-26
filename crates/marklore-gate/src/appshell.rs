@@ -984,7 +984,7 @@ impl Shell {
             div()
                 .id(id)
                 .relative()
-                .h(px(if library { css::LIB_ACTION_H } else { css::ACTION_H }))
+                .h(px(if library { crate::shell_style::ui_scale().lib_action_h } else { crate::shell_style::ui_scale().control_h }))
                 .px(px(if library { css::LIB_ACTION_PAD_X } else { css::ROW_PAD_X }))
                 .flex()
                 .items_center()
@@ -1057,7 +1057,7 @@ impl Shell {
             let sh_clear = shell.clone();
             let clear_focused = focused == Some(&StartFocus::ClearRecent);
             let header = div()
-                .h(px(css::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .px(px(css::ROW_PAD_X))
                 .flex()
                 .items_center()
@@ -1106,7 +1106,7 @@ impl Shell {
                 div()
                     .id(("recent-item", i))
                     .relative()
-                    .h(px(css::ROW_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(css::ROW_PAD_X))
                     .flex()
                     .items_center()
@@ -2148,6 +2148,113 @@ mod tests {
                 assert_eq!(crate::settings::current().ai_libraries, vec![other]);
             })
             .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn preview_size_and_body_size_change_independently_and_actions_step_by_one_px() {
+        let dir = std::env::temp_dir().join(format!("marklore-indep-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = crate::settings::current();
+        s.body_size = crate::settings::BODY_SIZE_DEFAULT;
+        s.preview_size = crate::settings::PREVIEW_SIZE_DEFAULT;
+        s.ui_size = crate::settings::UI_SIZE_DEFAULT;
+        crate::settings::set(s);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.cfg"), None, false);
+        let ed = shell
+            .update(&mut cx, |s, w, cx| {
+                let path = dir.join("a.md");
+                let ed = s.make_editor(path.clone(), "hello\n".into(), None, cx);
+                s.insert_tab(path, ed.clone(), false, cx);
+                s.activate(0, w, cx);
+                let fh = ed.read(cx).focus.clone();
+                w.focus(&fh, cx);
+                ed
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Draw once so the dispatch tree contains the focused editor, then dispatch real actions.
+        shell.update(&mut cx, |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.dispatch_action(Box::new(crate::editor::ZoomIn), cx);
+        }).unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert_eq!(ed.read(cx).body_size, 19);
+                assert_eq!(f32::from(ed.read(cx).style.size), 19.0);
+                assert_eq!(s.note_peek().read(cx).preview_size(), 18);
+                w.dispatch_action(Box::new(crate::editor::ZoomOut), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert_eq!(ed.read(cx).body_size, 18);
+                assert_eq!(s.note_peek().read(cx).preview_size(), 18);
+                w.dispatch_action(Box::new(crate::editor::ZoomOut), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |_, w, cx| {
+                assert_eq!(ed.read(cx).body_size, 17);
+                w.dispatch_action(Box::new(crate::editor::ZoomReset), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        // Changing preview_size leaves body_size untouched.
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert_eq!(ed.read(cx).body_size, 18);
+                s.note_peek().update(cx, |pk, cx| pk.step_preview_size(1, cx));
+                assert_eq!(s.note_peek().read(cx).preview_size(), 19);
+                assert_eq!(ed.read(cx).body_size, 18);
+                s.note_peek().update(cx, |pk, cx| pk.step_preview_size(0, cx));
+                assert_eq!(s.note_peek().read(cx).preview_size(), 18);
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn second_window_syncs_body_and_ui_sizes_from_first() {
+        let dir = std::env::temp_dir().join(format!("marklore-two-win-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("settings.cfg");
+        let mut cx = gpui::TestAppContext::single();
+        let w1 = crate::showcase::tests::headless_shell(&mut cx, cfg.clone(), None, false);
+        let w2 = crate::showcase::tests::headless_shell(&mut cx, cfg, None, false);
+        let ed2 = w2
+            .update(&mut cx, |s, _, cx| {
+                let path = dir.join("b.md");
+                let ed = s.make_editor(path.clone(), "note\n".into(), None, cx);
+                s.insert_tab(path, ed.clone(), false, cx);
+                ed
+            })
+            .unwrap();
+        w1.update(&mut cx, |s, w, cx| {
+            let mut next = crate::settings::current();
+            next.body_size = 22;
+            next.ui_size = 15;
+            s.apply_settings(next, w, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        w2.update(&mut cx, |s, _, cx| {
+            assert_eq!(ed2.read(cx).body_size, 22);
+            assert_eq!(f32::from(ed2.read(cx).style.size), 22.0);
+            assert_eq!(f32::from(s.style.size), 22.0);
+            assert_eq!(crate::settings::ui_size_px(), 15);
+        })
+        .unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
