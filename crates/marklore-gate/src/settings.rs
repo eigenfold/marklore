@@ -73,19 +73,18 @@ struct LegacySizes {
     navigation_size: Option<u16>,
 }
 
+/// A file written before sizes were pixels holds percentages of 16 px for the
+/// serif typefaces and of 18 px for the others, and no line where it was 100.
 fn apply_legacy_sizes(s: &mut Settings, legacy: LegacySizes) {
-    let base: f64 = if s.typeface.is_serif_pairing() { 16.0 } else { 18.0 };
-    let zoom_factor = legacy.zoom.unwrap_or(100) as f64 / 100.0;
-    if !legacy.has_body_size && legacy.zoom.is_some() {
-        s.body_size = (base * zoom_factor)
-            .round()
-            .clamp(BODY_SIZE_MIN as f64, BODY_SIZE_MAX as f64) as u16;
+    let base: u32 = if s.typeface.is_serif_pairing() { 16 } else { 18 };
+    let zoom = u32::from(legacy.zoom.unwrap_or(100));
+    let shown = |of_zoom: u32| ((base * zoom * of_zoom + 5000) / 10_000) as u16;
+    if !legacy.has_body_size {
+        s.body_size = shown(100).clamp(BODY_SIZE_MIN, BODY_SIZE_MAX);
     }
-    if !legacy.has_preview_size && (legacy.zoom.is_some() || legacy.preview_zoom.is_some()) {
-        let preview_factor = legacy.preview_zoom.unwrap_or(100) as f64 / 100.0;
-        s.preview_size = (base * zoom_factor * preview_factor)
-            .round()
-            .clamp(PREVIEW_SIZE_MIN as f64, PREVIEW_SIZE_MAX as f64) as u16;
+    if !legacy.has_preview_size {
+        let preview = u32::from(legacy.preview_zoom.unwrap_or(100));
+        s.preview_size = shown(preview).clamp(PREVIEW_SIZE_MIN, PREVIEW_SIZE_MAX);
     }
     if !legacy.has_ui_size
         && let Some(nav) = legacy.navigation_size
@@ -3057,6 +3056,11 @@ mod tests {
         assert_eq!(Settings::parse("preview_zoom=300\n").preview_size, 36);
         assert_eq!(Settings::parse("preview_zoom=0\n").preview_size, 18);
         assert_eq!(Settings::parse("preview_zoom=nope\n").preview_size, 18);
+        // Halves go up, whatever the product looks like as a float.
+        assert_eq!(Settings::parse("zoom=60\npreview_zoom=125\n").preview_size, 14);
+        // The old file had no line for 100 percent.
+        let bare = Settings::parse("typeface=serif\n");
+        assert_eq!((bare.body_size, bare.preview_size), (16, 16));
         // New keys win over legacy keys when both are present.
         let both = Settings::parse("body_size=15\npreview_size=11\nui_size=13\nzoom=200\npreview_zoom=50\nnavigation_size=10\ntab_size=10\n");
         assert_eq!(both.body_size, 15);
