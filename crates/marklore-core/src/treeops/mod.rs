@@ -49,7 +49,7 @@ pub(crate) use link_rewrite::{
 };
 pub use move_undo::{
     BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
-    execute_tree_move, plan_library_move, plan_tree_move, recycle_file_matching_identity,
+    plan_library_move, recycle_file_matching_identity,
     recycle_folder_with_index_matching_identity, reveal_in_explorer, trash_entry,
     undo_last_move_recoverable,
 };
@@ -81,7 +81,7 @@ use fs_io::{
     restore_written,
     may_hold_through_batch, read_file_held, rewrite_selected_index,
     read_file_with_identity, replace_file_atomic_checked, replace_file_atomic_checked_detailed,
-    rewrite_file_preserving_eol_bytes, saved_index, tree_path,
+    rewrite_file_preserving_eol_bytes, tree_path,
     write_bytes_atomic,
 };
 #[cfg(windows)]

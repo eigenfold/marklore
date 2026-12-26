@@ -452,6 +452,7 @@ pub(super) fn keep_last_move(
 
 #[derive(Debug, Clone)]
 pub struct MovePlan {
+    pub(super) root: PathBuf,
     pub source: PathBuf,
     pub from_dir: PathBuf,
     pub to_dir: PathBuf,
@@ -490,55 +491,6 @@ pub fn plan_library_move(
     plan_move_inner(root, source_path, dest_dir, drafts, Some(scope))
 }
 
-/// A tree drop edits the two folder indexes and keeps all other bytes as-is.
-pub fn plan_tree_move(
-    root: &Path,
-    source: &Path,
-    dest: &Path,
-    drafts: &HashMap<String, String>,
-) -> Result<MovePlan, String> {
-    let source = tree_path(root, source)?;
-    let dest = tree_path(root, dest)?;
-    let name = source.file_name().and_then(|n| n.to_str()).ok_or_else(|| t("无效路径"))?;
-    if source == root || is_index_name(name) {
-        return Err(t("未授权的文件").into());
-    }
-    let plan = plan_move_inner(root, &source, &dest, drafts, None)?;
-    saved_index(&plan.from_dir, drafts)?;
-    saved_index(&plan.to_dir, drafts)?;
-    Ok(plan)
-}
-
-pub fn execute_tree_move(
-    root: &Path,
-    plan: &MovePlan,
-    with_children: bool,
-    drafts: &HashMap<String, String>,
-    backups: &Path,
-    last_move_path: Option<&Path>,
-) -> Result<OpOutcome, BatchError> {
-    let _lock = lock_tree_writes();
-    let latest = plan_tree_move(root, &plan.source, &plan.to_dir, drafts)?;
-    if with_children && (latest.children != plan.children || latest.children_error.is_some()) {
-        return Err(t("子页刚被修改，请重试").into());
-    }
-    let scope = LinkScope { roots: &[root.to_owned()], excluded: &[] };
-    let mut outcome = execute_library_move_inner(
-        scope,
-        &latest,
-        with_children,
-        false,
-        drafts,
-        backups,
-        last_move_path,
-        |_, _| {},
-    )?;
-    if let Some(undo) = &outcome.undo {
-        outcome.rewritten_paths = undo.writes.iter().map(|record| record.path.clone()).collect();
-    }
-    Ok(outcome)
-}
-
 pub(super) fn plan_move_inner(
     root: &Path,
     source_path: &Path,
@@ -546,10 +498,19 @@ pub(super) fn plan_move_inner(
     drafts: &HashMap<String, String>,
     scope: Option<LinkScope<'_>>,
 ) -> Result<MovePlan, String> {
-    let source = ensure_inside_root(root, source_path)?;
-    let to_dir = ensure_inside_root(root, dest_dir)?;
+    let root_canon = root.canonicalize().map_err(|e| e.to_string())?;
+    let source = ensure_inside_root(&root_canon, source_path)?;
+    let to_dir = ensure_inside_root(&root_canon, dest_dir)?;
     if !to_dir.is_dir() {
         return Err(t("未授权的文件夹").to_string());
+    }
+    let name = source
+        .file_name()
+        .ok_or_else(|| t("无效路径"))?
+        .to_string_lossy()
+        .into_owned();
+    if same_path_ci(&source, &root_canon) || is_index_name(&name) {
+        return Err(t("未授权的文件").to_string());
     }
     let from_dir = source.parent().ok_or_else(|| t("无效路径"))?.to_path_buf();
     if same_path_ci(&from_dir, &to_dir) {
@@ -559,13 +520,11 @@ pub(super) fn plan_move_inner(
     if directory && is_under(&to_dir.to_string_lossy(), &source.to_string_lossy()) {
         return Err(t("不能把文件夹移到它自己里面").to_string());
     }
-    let name = source
-        .file_name()
-        .ok_or_else(|| t("无效路径"))?
-        .to_string_lossy()
-        .into_owned();
 
-    let index_text = find_index_file(&from_dir).and_then(|p| fs::read_to_string(p).ok());
+    let index_text = find_index_file(&from_dir).and_then(|p| {
+        let key = path_key(&p.to_string_lossy());
+        drafts.get(&key).cloned().or_else(|| fs::read_to_string(p).ok())
+    });
     let tree = index_text
         .as_deref()
         .map(|t| subtree_of(t, &name))
@@ -636,6 +595,7 @@ pub(super) fn plan_move_inner(
     let affected_with = moving_with.as_ref().map(|w| filter_affected(build_moves(w)));
 
     Ok(MovePlan {
+        root: root_canon,
         source,
         from_dir,
         to_dir,
@@ -799,6 +759,11 @@ pub(super) fn execute_library_move_inner(
     last_move_path: Option<&Path>,
     before_write: impl FnMut(usize, &Path),
 ) -> Result<OpOutcome, BatchError> {
+    let latest = plan_move_inner(&plan.root, &plan.source, &plan.to_dir, drafts, None)?;
+    if with_children && (latest.children != plan.children || latest.children_error.is_some()) {
+        return Err(t("子页刚被修改，请重试").into());
+    }
+    let plan = &latest;
     let items = if with_children {
         plan.moving_with.as_ref().unwrap_or(&plan.moving_alone)
     } else {

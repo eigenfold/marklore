@@ -2686,7 +2686,7 @@ pub(super) fn tree_child(root: &Path, folder: &Path, name: &str) -> Result<PathB
     tree_path(root, &folder.join(name))
 }
 
-pub(super) fn saved_index(folder: &Path, drafts: &HashMap<String, String>) -> Result<Option<PathBuf>, String> {
+fn saved_index(folder: &Path, drafts: &HashMap<String, String>) -> Result<Option<PathBuf>, String> {
     let Some(index) = find_index_file(folder) else { return Ok(None) };
     let meta = fs::symlink_metadata(&index).map_err(|e| e.to_string())?;
     if library::link(&meta) || !meta.is_file() {

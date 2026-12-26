@@ -1739,7 +1739,7 @@ impl Shell {
             let target = drop.target;
             let into_folder = drop.place == DropPlace::Into && drop.directory;
             if into_folder {
-                self.start_tree_drop_move(&drag.source.path, &target, window, cx);
+                self.confirm_move(&drag.source.path, &target, window, cx);
             } else if let Some(name) = target.file_name() {
                 self.start_tree_index(TreeIndexRequest {
                     source: drag.source.path,

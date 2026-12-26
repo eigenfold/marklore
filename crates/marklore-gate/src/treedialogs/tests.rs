@@ -3573,7 +3573,6 @@ mod suite {
                         source_root: lib.clone(),
                         source: inside.clone(),
                         dest: dest.clone(),
-                        tree_drop: false,
                     },
                     w,
                     cx,
