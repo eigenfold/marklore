@@ -1179,7 +1179,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(css::BRAND_GAP))
-                            .child(icons::brand_logo(css::LOGO_SIZE))
+                            .child(icons::brand_logo(crate::shell_style::ui_scale().control_h))
                             .child(
                                 div()
                                     .text_size(px(crate::shell_style::ui_scale().brand_title_size))

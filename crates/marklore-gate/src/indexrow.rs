@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(row_height(0.0), 28.0);
         assert_eq!(row_height(1.0), 49.0);
         assert_eq!(row_height(2.0), 69.0);
-        assert_eq!(ix_css::INNER_H + 2.0 * ix_css::ROW_BORDER, sidebar::ROW);
+        assert_eq!(crate::shell_style::ui_scale().index_inner_h + 2.0 * ix_css::ROW_BORDER, crate::shell_style::ui_scale().row_h);
         assert_eq!(ix_css::TWISTY_W, 21.0);
     }
 

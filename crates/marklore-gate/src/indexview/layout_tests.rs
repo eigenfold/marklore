@@ -12,7 +12,6 @@ mod suite {
     use crate::editor::state_tests::test_editor;
     use crate::modes::Mode;
     use crate::settings::IndexExcerptMode;
-    use crate::shell_style::sidebar;
 
     use super::super::{
         EntryRowData, FolderChild, FolderInfo, IndexSlot, IndexViewState, LAYOUT_READS, LoadStatus, NewEntryKind,

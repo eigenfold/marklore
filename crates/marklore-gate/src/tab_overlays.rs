@@ -936,7 +936,7 @@ impl Render for TabMenuView {
 mod tests {
     use super::*;
     #[cfg(feature = "shot")]
-    use crate::ctxmenu::{ROW_H, SEP_H};
+    use crate::ctxmenu::{SEP_H, row_h};
 
     #[test]
     fn characterize_tab_preview_placement_and_timings() {
@@ -1055,12 +1055,12 @@ mod tests {
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(4));
 
         // Hover row 0 selects it; hovering disabled row 3 does not select row 3.
-        let row0 = point(painted.center().x, painted.top() + px(PAD + ROW_H * 0.5));
+        let row0 = point(painted.center().x, painted.top() + px(PAD + row_h() * 0.5));
         vcx.simulate_mouse_move(row0, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(0));
         let row3 = point(
             painted.center().x,
-            painted.top() + px(PAD + ROW_H + SEP_H + ROW_H + ROW_H * 0.5),
+            painted.top() + px(PAD + row_h() + SEP_H + row_h() + row_h() * 0.5),
         );
         vcx.simulate_mouse_move(row3, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(0));
@@ -1132,14 +1132,14 @@ mod tests {
         assert!(right_x > painted.left() + expected_sz.width);
         let close_row = point(
             right_x,
-            painted.top() + px(PAD + 8.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 8.0 * row_h() + 2.0 * SEP_H + row_h() * 0.5),
         );
         vcx.simulate_mouse_move(close_row, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(10));
 
         let new_group_row = point(
             right_x,
-            painted.top() + px(PAD + 5.0 * ROW_H + SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 5.0 * row_h() + SEP_H + row_h() * 0.5),
         );
         vcx.simulate_mouse_move(new_group_row, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(6));
@@ -1204,11 +1204,11 @@ mod tests {
         });
         let close_row = point(
             painted.center().x,
-            painted.top() + px(PAD + 6.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 6.0 * row_h() + 2.0 * SEP_H + row_h() * 0.5),
         );
         let disabled_row = point(
             painted.center().x,
-            painted.top() + px(PAD + 7.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 7.0 * row_h() + 2.0 * SEP_H + row_h() * 0.5),
         );
 
         // Pressing on enabled CloseTab row (8) and releasing off the row cancels activation.

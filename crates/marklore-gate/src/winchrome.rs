@@ -502,7 +502,7 @@ mod tests {
             layout, left_toggle_clearance, right_toggle_clearance, space, tabs,
         };
 
-        assert_eq!(layout::TOPBAR_H, 40.0);
+        assert_eq!(crate::shell_style::ui_scale().topbar_h, 40.0);
         assert_eq!(left_toggle_clearance(1), space::S2 + STANDARD_BOX + space::S2);
         assert_eq!(right_toggle_clearance(1), space::S3 + STANDARD_BOX + space::S2);
 

@@ -2208,7 +2208,7 @@ mod tests {
             assert!(p.reject_menu_focus.is_focused(w));
             (p.reject_one_bounds.get().unwrap(), p.reject_menu_bounds.get().expect("reject menu painted"))
         });
-        assert_eq!(rej_b.size, size(px(REJECT_MENU_W), px(layout::ROW_H * 2.0 + space::S1 * 2.0)));
+        assert_eq!(rej_b.size, size(px(REJECT_MENU_W), px(crate::shell_style::ui_scale().row_h * 2.0 + space::S1 * 2.0)));
         assert_eq!(rej_b.top(), round_px(trig_b.bottom() + px(space::S1)));
         assert_eq!(
             rej_b.left(),

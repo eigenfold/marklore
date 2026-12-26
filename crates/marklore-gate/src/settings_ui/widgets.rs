@@ -332,6 +332,8 @@ pub(super) fn px_stepper_widget(
 pub(super) enum ButtonWidth {
     Fixed(f32),
     Min(f32),
+    /// At least this wide, and its part of what a wrapping row has left.
+    Share(f32),
 }
 
 impl From<f32> for ButtonWidth {
@@ -400,6 +402,11 @@ pub(super) fn action_button(
         ButtonWidth::Min(w) => el
             .min_w(px(w))
             .flex_none()
+            .child(div().child(label.into())),
+        ButtonWidth::Share(w) => el
+            .min_w(px(w))
+            .flex_grow()
+            .flex_shrink_0()
             .child(div().child(label.into())),
     }
     .into_any_element()

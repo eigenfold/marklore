@@ -1421,7 +1421,7 @@ impl StartContents {
                 };
                 let slot0_h = if library {
                     css::LIB_TOP
-                        + crate::shell_style::ui_scale().lg.line_height
+                        + crate::shell_style::ui_scale().brand_title_lh.max(crate::shell_style::ui_scale().control_h)
                         + css::SECTION_GAP
                         + crate::shell_style::ui_scale().lib_action_h
                         + recent_h
@@ -1430,7 +1430,9 @@ impl StartContents {
                         + css::CONTENTS_HEAD_GAP
                 } else {
                     css::TOP
-                        + crate::shell_style::ui_scale().lg.line_height
+                        + crate::shell_style::ui_scale().brand_title_lh.max(crate::shell_style::ui_scale().control_h)
+                        + css::BRAND_SUBTITLE_GAP
+                        + crate::shell_style::ui_scale().md.line_height
                         + css::SECTION_GAP
                         + (crate::shell_style::ui_scale().control_h * 4.0)
                         + (css::LIST_GAP * 3.0)

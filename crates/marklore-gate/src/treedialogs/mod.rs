@@ -5,7 +5,7 @@
 //!
 //! Adapted from:
 //! - Gate `dialog.rs` (`Dialog`, `DialogFocus`, `scrim`, `ButtonTone`) and
-//!   `ctxmenu.rs` (`place_menu`, `ROW_H`, `SEP_H`, `PAD`, `BORDER`, `EDGE`).
+//!   `ctxmenu.rs` (`place_menu`, `row_h`, `SEP_H`, `PAD`, `BORDER`, `EDGE`).
 //! - Ely-GPUI-Components `lists/tree/{mod,row}.rs` (MIT): a row's rename
 //!   box, taken on Enter or when it loses focus.
 

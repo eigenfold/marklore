@@ -1991,7 +1991,7 @@ mod tests {
                 painted.top() >= tall_bounds.top() - px(0.5) && painted.bottom() <= tall_bounds.bottom() + px(0.5),
                 "{key}"
             );
-            assert_eq!(painted.size.height, px(crate::shell_style::layout::ROW_H), "a long list does not squeeze its rows");
+            assert_eq!(painted.size.height, px(crate::shell_style::ui_scale().row_h), "a long list does not squeeze its rows");
         }
 
         vcx.simulate_resize(size(px(1000.0), px(340.0)));

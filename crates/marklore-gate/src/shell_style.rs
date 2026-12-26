@@ -265,7 +265,8 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
         select_row_est_h: row_h + space::INSET_HAIR,
         editing_toolbar_control: row_h,
         editing_toolbar_source_top: topbar_h + space::S2,
-        editing_toolbar_find_clearance: topbar_h,
+        // The find bar's top and padding and one row of its fields and icons, less the toolbar's own top.
+        editing_toolbar_find_clearance: space::S2 + 2.0 * space::S1 + row_h.max(crate::icons::STANDARD_BOX) - editing_toolbar::TOP,
         style_width_zh: (76.0 * sm.size / 12.0).ceil(),
         style_width_en: (100.0 * sm.size / 12.0).ceil(),
         image_bar_label_w: (56.0 * xs.size / 11.0).ceil(),
@@ -297,11 +298,8 @@ pub(crate) mod space {
 /// Chrome component layout geometry (`DESIGN.md` §5 & §11).
 #[allow(dead_code)]
 pub(crate) mod layout {
-    pub const TOPBAR_H: f32 = 40.0;
     pub const TOPBAR_PAD_X: f32 = 8.0;
     pub const TOPBAR_GAP: f32 = 4.0;
-    pub const CONTROL_H: f32 = 32.0;
-    pub const ROW_H: f32 = 28.0;
 
     pub const SIDEBAR_W_WIDE: f32 = 224.0;
     pub const SIDEBAR_W_MED: f32 = 188.0;
@@ -336,10 +334,6 @@ pub(crate) mod layout {
     /// Find bar sizing (`find.rs`, `DESIGN.md` §11).
     pub const FIND_INPUT_W: f32 = 200.0;
     pub const FIND_INPUT_MIN_W: f32 = 64.0;
-    pub const FIND_CHROME_W: f32 = 192.0;
-    pub const FIND_EDIT_CHROME_W: f32 = 284.0;
-    pub const FIND_READ_CHROME_W: f32 = 204.0;
-    pub const FIND_REPLACE_ROW_OFFSET: f32 = ROW_H + super::space::S1;
     pub const FIND_MIN_TOTAL_W: f32 = 280.0;
 
     /// Settings & dialog responsive thresholds (`settings_ui.rs`, `dialog.rs`).
@@ -359,7 +353,6 @@ pub(crate) mod layout {
     /// + badge + 12 px scrollbar lane), badges hang in the right margin outside
     /// the text column. Narrower viewports pre-reserve `BACKLINK_BADGE_SLOT_W` on
     /// badgeable blocks from frame 0 so badge arrival never reflows text.
-    pub const BACKLINK_BADGE_H: f32 = 20.0;
     pub const BACKLINK_BADGE_MARGIN_MIN: f32 = 64.0;
     pub const BACKLINK_BADGE_SLOT_W: f32 = 56.0;
 
@@ -417,11 +410,6 @@ pub(crate) mod editing_toolbar {
     use super::*;
 
     pub const TOP: f32 = 4.0;
-    pub const CONTROL: f32 = 28.0;
-    pub const SOURCE_TOP: f32 = 48.0;
-    pub const STYLE_WIDTH: f32 = 76.0;
-    pub const STYLE_WIDTH_EN: f32 = 100.0;
-    pub const FIND_CLEARANCE: f32 = 40.0;
 
     pub fn surface<E: Styled>(el: E, theme: Theme) -> E {
         let p = palette_for(theme);
@@ -761,8 +749,7 @@ pub(super) mod sidebar {
     pub const TOGGLE_SIZE: f32 = 32.;
     #[allow(dead_code)]
     pub const TOGGLE_ICON: f32 = 18.;
-    // library-index.css #tree, summary, .file and their children.
-    pub const ROW: f32 = super::layout::ROW_H;
+    // library-index.css #tree, summary, .file and their children; a row is `UiScale::row_h`.
     pub const STEP: f32 = 12.;
     pub const GUIDE: f32 = 1.;
     pub const RADIUS: f32 = super::radius::SM;
@@ -770,8 +757,6 @@ pub(super) mod sidebar {
     pub const ROW_LEFT: f32 = 3.;
     pub const FOLDER_RIGHT: f32 = 4.;
     pub const NOTE_RIGHT: f32 = 6.;
-    pub const FOLDER_LINE: f32 = 20.;
-    pub const NOTE_LINE: f32 = 20.;
     pub const ARROW_COL: f32 = 16.;
     pub const ARROW_HEIGHT: f32 = 14.;
     pub const ARROW_SIZE: f32 = crate::icons::COMPACT_GLYPH;
@@ -784,7 +769,6 @@ pub(super) mod tabs {
     use gpui::FontWeight;
     use super::{layout, radius, space};
     use crate::icons;
-    pub const BAR_HEIGHT: f32 = layout::TOPBAR_H;
     pub const SMALL_BAR: f32 = 720.;
     /// Up to this width the "临时窗口" label is only its icon.
     pub const TEMPORARY_ICON_ONLY: f32 = 900.;
@@ -802,7 +786,6 @@ pub(super) mod tabs {
     pub const OVERFLOW_EPSILON: f32 = 1.;
     pub const BROWSE_FRACTION: f32 = 0.7;
     pub const BASIS: f32 = 180.;
-    pub const HEIGHT: f32 = layout::CONTROL_H;
     pub const MIN: f32 = 28.;
     pub const ACTIVE_MIN: f32 = 100.;
     pub fn min_width(active: bool, viewport: f32) -> f32 {
@@ -823,7 +806,6 @@ pub(super) mod tabs {
     pub const CLOSE_MARGIN: f32 = space::S1;
     pub const CLOSE_ICON: f32 = icons::COMPACT_GLYPH;
     pub const BUTTON_RADIUS: f32 = radius::SM;
-    pub const GROUP_CHIP_H: f32 = 20.0;
     pub const GROUP_CHIP_MAX_W: f32 = 120.0;
     pub const GROUP_CHIP_MIN_W: f32 = 48.0;
     pub const GROUP_CHIP_PAD_X: f32 = space::S2;
@@ -836,7 +818,6 @@ pub(super) mod tabs {
     pub const GROUP_SWATCH_SIZE: f32 = 24.0;
     pub const GROUP_MENU_SWATCH_SIZE: f32 = 20.0;
     pub const GROUP_DOT_SIZE: f32 = space::S2;
-    pub const GROUP_DIALOG_INPUT_H: f32 = layout::CONTROL_H;
     #[allow(dead_code)]
     pub const THEME_BUTTON: f32 = icons::STANDARD_BOX;
     #[allow(dead_code)]
@@ -863,7 +844,6 @@ pub(crate) mod winchrome {
 pub(super) mod outline {
     // layout.css #right-sidebar, #outline, #outline button, and header clearances.
     pub const OVERLAY_MAX_RIGHT: f32 = 900.;
-    pub const ROW_MIN_H: f32 = 28.;
     pub const INDENT_BASE: f32 = 13.; // 12 px padding + 1 px transparent button border.
     pub const INDENT_STEP: f32 = 12.;
     pub const ROW_Y: f32 = 4.;
@@ -880,7 +860,6 @@ pub(super) mod outline {
 
 pub(super) mod breadcrumb {
     // breadcrumb.css .note-breadcrumb, .bc-item, .bc-sep, .breadcrumb-menu.
-    pub const LINE: f32 = 20.;
     pub const ITEM_MAX_W: f32 = 240.;
     pub const SEP_W: f32 = 16.;
     pub const SEP_BTN_W: f32 = 20.;
@@ -898,10 +877,9 @@ pub(super) mod breadcrumb {
 pub(crate) mod search {
     use gpui::FontWeight;
 
-    use super::{layout, space};
+    use super::space;
 
-    /// The field: a `28 px` recessed input with the `12 px` clear button.
-    pub const BOX_H: f32 = layout::ROW_H;
+    /// The field: a recessed input of `UiScale::row_h` with the `12 px` clear button.
     pub const BOX_PAD_LEFT: f32 = space::S2;
     pub const BOX_PAD_RIGHT: f32 = space::S1 / 2.0;
     pub const BOX_GAP: f32 = space::S1;
@@ -943,15 +921,13 @@ pub(crate) mod search {
 /// The start page (Electron's `#home`): one column on `paper`, a title,
 /// three `32 px` action rows and the recent notes as `28 px` list rows.
 pub(crate) mod start {
-    use super::{layout, space};
+    use super::space;
 
     /// The column: as wide as a dialog, a little above the middle.
     pub const WIDTH: f32 = 440.0;
     pub const TOP: f32 = 96.0;
     pub const SIDE: f32 = space::S4;
     pub const SECTION_GAP: f32 = space::S6;
-    pub const ACTION_H: f32 = layout::CONTROL_H;
-    pub const ROW_H: f32 = layout::ROW_H;
     pub const ROW_PAD_X: f32 = space::S2;
     pub const ROW_GAP: f32 = space::S2;
     pub const LIST_GAP: f32 = space::S1;
@@ -963,11 +939,9 @@ pub(crate) mod start {
     /// the library's contents (`startcontents.rs`).
     pub const LIB_WIDTH: f32 = 620.0;
     pub const LIB_TOP: f32 = 32.0;
-    pub const LIB_ACTION_H: f32 = 36.0;
     pub const LIB_ACTION_PAD_X: f32 = space::S3;
     pub const LIB_RECENT: usize = 4;
     pub const CONTENTS_HEAD_GAP: f32 = 6.0;
-    pub const LOGO_SIZE: f32 = layout::CONTROL_H;
     pub const BRAND_GAP: f32 = space::S3;
     pub const BRAND_SUBTITLE_GAP: f32 = space::S3;
 }
@@ -1002,7 +976,6 @@ pub(crate) mod index_page {
     use super::{sidebar, space};
 
     // A list row has the tree's border and the full page disclosure target inside it.
-    pub const INNER_H: f32 = sidebar::ROW - 2.0 * ROW_BORDER;
     pub const TWISTY_W: f32 = sidebar::ROW_LEFT + sidebar::ARROW_COL + sidebar::ARROW_GAP;
     pub const ROW_BORDER: f32 = 1.0;
     pub const EXCERPT_HOVER_GAP: f32 = space::S3;
@@ -1041,6 +1014,8 @@ mod tests {
         assert_eq!((ui10.xs.size, ui10.sm.size, ui10.md.size, ui10.lg.size), (9.0, 10.0, 11.0, 14.0));
         assert_eq!((ui10.xs.line_height, ui10.sm.line_height, ui10.md.line_height, ui10.lg.line_height), (13.0, 14.0, 16.0, 21.0));
         assert_eq!((ui10.row_h, ui10.control_h, ui10.topbar_h, ui10.peek_footer_h), (24.0, 28.0, 36.0, 25.0));
+        // The find bar's icons keep their size, so the toolbar below it does not come closer.
+        assert_eq!((ui10.editing_toolbar_find_clearance, ui.editing_toolbar_find_clearance), (40.0, 40.0));
         // Exact match at ui=12 to every pre-t626 default metric.
         assert_eq!((ui.row_h, ui.control_h, ui.topbar_h), (28.0, 32.0, 40.0));
         assert_eq!((ui.peek_win_top_min, ui.peek_win_top_default, ui.peek_win_top_edit), (48.0, 52.0, 84.0));
@@ -1119,7 +1094,7 @@ mod tests {
         assert_eq!(geometry(radius::SM, Kind::Row), (0.0, 4.0, 2.0));
         assert_eq!(geometry(radius::SM, Kind::Line).2, 2.0);
         assert_eq!(layout::POPUP_GAP, space::S2);
-        assert_eq!((editing_toolbar::TOP, editing_toolbar::CONTROL), (4.0, 28.0));
+        assert_eq!(editing_toolbar::TOP, 4.0);
     }
 
     #[test]

@@ -2599,7 +2599,7 @@ fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool) -> A
         .id("tree-name")
         .flex_1()
         .min_w_0()
-        .h(px(24.0))
+        .h(px(crate::shell_style::ui_scale().row_h - 2.0 * crate::shell_style::space::INSET_HAIR))
         .my(px(crate::shell_style::space::INSET_HAIR))
         .mr(px(crate::shell_style::space::INSET_HAIR))
         .px(px(pad))

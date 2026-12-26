@@ -445,8 +445,6 @@ fn caret_menu_anchor_in_viewport(
 
 pub const MENU_W: f32 = 200.0;
 pub const PAD: f32 = space::S1;
-pub const ROW_H: f32 = layout::ROW_H;
-pub const DETAIL_ROW_H: f32 = 44.0;
 pub fn row_h() -> f32 { crate::shell_style::ui_scale().row_h }
 pub fn detail_row_h() -> f32 { crate::shell_style::ui_scale().detail_row_h }
 pub const SEP_H: f32 = 9.0;
@@ -2363,8 +2361,8 @@ mod tests {
         let origin = point(px(100.0), px(200.0));
         let rect = submenu_row_rect(origin, &entries, 2);
         assert_eq!(rect.origin.x, px(100.0 + BORDER + PAD));
-        assert_eq!(rect.origin.y, px(200.0 + BORDER + PAD + ROW_H + SEP_H));
-        assert_eq!(rect.size, size(px(MENU_W - 2.0 * (BORDER + PAD)), px(ROW_H)));
+        assert_eq!(rect.origin.y, px(200.0 + BORDER + PAD + row_h() + SEP_H));
+        assert_eq!(rect.size, size(px(MENU_W - 2.0 * (BORDER + PAD)), px(row_h())));
         assert_eq!(rect.bottom() + px(PAD + BORDER), origin.y + menu_size(&entries).height);
     }
 
@@ -2686,10 +2684,10 @@ mod tests {
         ];
         let origin = point(px(108.0), px(228.0));
         let light = submenu_row_rect_with_border(origin, &entries, 1, 0.0);
-        assert_eq!(light.origin, point(px(108.0 + PAD), px(228.0 + PAD + ROW_H)));
-        assert_eq!(light.size, size(px(MENU_W - 2.0 * PAD), px(ROW_H)));
+        assert_eq!(light.origin, point(px(108.0 + PAD), px(228.0 + PAD + row_h())));
+        assert_eq!(light.size, size(px(MENU_W - 2.0 * PAD), px(row_h())));
         let dark = submenu_row_rect_with_border(origin, &entries, 1, BORDER);
-        assert_eq!(dark.origin, point(px(108.0 + BORDER + PAD), px(228.0 + BORDER + PAD + ROW_H)));
+        assert_eq!(dark.origin, point(px(108.0 + BORDER + PAD), px(228.0 + BORDER + PAD + row_h())));
     }
 
     #[cfg(feature = "shot")]
