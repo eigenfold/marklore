@@ -2625,10 +2625,12 @@ mod tests {
         assert!((held - 0.5).abs() < 0.1 && bar.is_held(), "the page is at {held}");
         let paged = key(vcx, "pagedown");
         assert!(paged > held && !bar.is_held(), "{held} to {paged}");
+        // The place, not the fraction: a row measured on the way changes the total.
+        let keyed = list.logical_scroll_top();
         vcx.simulate_mouse_move(point(middle.x, middle.y + px(space::S2)), MouseButton::Left, Modifiers::default());
-        assert_eq!(page(&list), paged, "the page stays where the key took it");
+        assert_eq!(list.logical_scroll_top(), keyed, "the page stays where the key took it");
         vcx.simulate_mouse_up(middle, MouseButton::Left, Modifiers::default());
-        assert_eq!(page(&list), paged);
+        assert_eq!(list.logical_scroll_top(), keyed);
         assert_eq!(note.logical_scroll_top(), note_top, "the note behind stays where it is");
 
         let _ = std::fs::remove_dir_all(&dir);
