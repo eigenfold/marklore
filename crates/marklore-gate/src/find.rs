@@ -1315,7 +1315,8 @@ impl Element for FindInputElement {
     ) -> (LayoutId, ()) {
         let mut s = Style::default();
         s.size.width = gpui::relative(1.).into();
-        let h = self.custom_size_px.map(|sz| (sz * 1.35).max(20.0)).unwrap_or(20.0);
+        let ui = crate::shell_style::ui_scale();
+        let h = self.custom_size_px.map(|sz| (sz * 1.35).round()).unwrap_or(ui.md.line_height);
         s.size.height = px(h).into();
         let id = window.request_layout(s, [], cx);
         (id, ())
@@ -1330,9 +1331,10 @@ impl Element for FindInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> ShapedLine {
+        let ui_scale = crate::shell_style::ui_scale();
         let font_size = px(self
             .custom_size_px
-            .unwrap_or(if self.use_mono { 12.0 } else { 12.5 }));
+            .unwrap_or(if self.use_mono { ui_scale.sm.size } else { ui_scale.md.size }));
         let ui = crate::shell_style::ui_font(cx);
         let mut font = if self.use_mono {
             crate::shell_style::mono_font(cx)
@@ -1469,7 +1471,8 @@ impl Element for FindInputElement {
 impl Render for FindInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let h = self.custom_size_px.map(|sz| (sz * 1.35).max(20.0)).unwrap_or(20.0);
+        let ui = crate::shell_style::ui_scale();
+        let h = self.custom_size_px.map(|sz| (sz * 1.35).round()).unwrap_or(ui.md.line_height);
         let el = FindInputElement {
             id: self.id.clone(),
             text: self.text.clone(),
@@ -2964,10 +2967,6 @@ pub(crate) fn find_bar_layout_with_chrome(
     (right, input_w)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn find_bar_layout(insets: crate::shell_style::ChromeInsets) -> (f32, f32) {
-    find_bar_layout_with_chrome(insets, crate::shell_style::layout::FIND_CHROME_W)
-}
 
 #[cfg(test)]
 #[path = "find_tests.rs"]

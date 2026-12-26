@@ -9,7 +9,7 @@ use gpui::{
 
 use super::Tree;
 use crate::shell::Shell;
-use crate::shell_style::{focus, radius, sidebar as css, space, typography};
+use crate::shell_style::{focus, radius, space};
 
 actions!(
     empty_tree_btn,
@@ -122,7 +122,7 @@ pub(super) fn render_empty_placeholder(tree: &Tree, window: &Window, cx: &Contex
         div()
             .id(id)
             .relative()
-            .h(px(css::ROW))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .flex()
             .items_center()
@@ -168,7 +168,7 @@ pub(super) fn render_empty_placeholder(tree: &Tree, window: &Window, cx: &Contex
         .flex()
         .flex_col()
         .gap(px(space::S1))
-        .text_size(px(typography::CHROME_SM.size))
+        .text_size(px(crate::shell_style::ui_scale().sm.size))
         .text_color(p.muted)
         .on_mouse_down(
             MouseButton::Left,

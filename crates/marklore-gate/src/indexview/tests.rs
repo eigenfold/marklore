@@ -1559,7 +1559,6 @@ mod suite {
     fn index_rows_keep_tree_sizes_across_reading_sizes_and_widths() {
         use crate::indexrow::{RowKind, excerpt_size, row_look};
         use crate::settings::{self, Typeface};
-        use crate::shell_style::sidebar;
 
         let p = crate::theme::palette();
         let slots = vec![
@@ -1590,29 +1589,34 @@ mod suite {
         ];
         // The body still scales. Interface slots keep the space their controls use.
         let mut s = settings::current();
-        for nav in [10, 12, 14] {
-            s.navigation_size = nav;
-            for (zoom, width, face) in [
-                (50, 900.0, Typeface::Serif),
-                (80, 1280.0, Typeface::Balanced),
-                (100, 1280.0, Typeface::Balanced),
-                (150, 1280.0, Typeface::Balanced),
-                (200, 1920.0, Typeface::Serif),
+        for nav in [10, 12, 14, 16] {
+            s.ui_size = nav;
+            let ui = crate::shell_style::ui_scale_for(nav);
+            for (body_size, face) in [
+                (9, Typeface::Serif),
+                (14, Typeface::Balanced),
+                (18, Typeface::Balanced),
+                (27, Typeface::Balanced),
+                (36, Typeface::Serif),
             ] {
-                s.zoom = zoom;
+                s.body_size = body_size;
                 s.typeface = face;
                 settings::set(s.clone());
-                let layout = IndexLayout::read(settings::note_size_px(face, zoom, width));
+                let layout = IndexLayout::read(body_size as f32);
                 let folder = row_look(RowKind::Folder, false, layout.nav_size, p);
                 let note = row_look(RowKind::Note, false, layout.nav_size, p);
-                let tree = s.navigation_size as f32;
-                assert_eq!((folder.size, folder.line_height), (tree, sidebar::FOLDER_LINE));
-                assert_eq!((note.size, note.line_height), (tree, sidebar::NOTE_LINE));
+                let tree = s.ui_size as f32;
+                assert_eq!((folder.size, folder.line_height), (tree, ui.md.line_height));
+                assert_eq!((note.size, note.line_height), (tree, ui.md.line_height));
                 assert_eq!(excerpt_size(layout.nav_size), tree - 1.0);
                 let heights = estimate_slot_heights(
                     &slots, None, layout.note_px, 1.7, layout.nav_size, layout.col_w, IndexExcerptMode::Hover, None,
                 );
-                assert_eq!(heights, [56.0, 52.0, 49.0, 28.0, 21.0, 36.0].map(px));
+                let rh = ui.row_h;
+                assert_eq!(
+                    heights,
+                    [ui.sm.line_height + 40.0, ui.md.line_height + 32.0, 49.0, rh, 21.0, rh + 8.0].map(px)
+                );
             }
         }
     }
@@ -2641,7 +2645,7 @@ mod suite {
             // The line holds a compact icon button in both modes, at every size.
             let line = run_header_line_h();
             assert!(line >= crate::icons::COMPACT_BOX);
-            assert!(line >= crate::shell_style::typography::CHROME_XS.line_height);
+            assert!(line >= crate::shell_style::ui_scale().xs.line_height);
             let est = |slots: &[IndexSlot]| {
                 estimate_slot_heights(
                     slots,

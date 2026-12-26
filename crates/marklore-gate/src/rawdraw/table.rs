@@ -1756,7 +1756,7 @@ mod tests {
                 None,
                 crate::editor::state_tests::test_style(),
                 "test",
-                100,
+                18,
                 std::path::PathBuf::new(),
                 cx,
             )

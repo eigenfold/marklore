@@ -40,10 +40,10 @@ use gpui::{
 };
 use marklore_core::edit::Caret;
 
-use crate::editor::{Cut, Editor, Paste, SelectAll};
+use crate::editor::{Cut, Editor, OpenDisposition, Paste, SelectAll};
 use crate::floating::{mount_in_window, record_bounds};
 use crate::icons::{self, Icon};
-use crate::shell_style::{elevation, layout, motion, radius, space, typography, ui_font};
+use crate::shell_style::{elevation, layout, motion, radius, space, ui_font};
 
 actions!(
     ctx_menu,
@@ -55,6 +55,7 @@ actions!(
         CtxMenuHome,
         CtxMenuEnd,
         CtxMenuConfirm,
+        CtxMenuOpenNewTab,
         CtxMenuClose,
         CtxMenuTab,
         CtxMenuShiftTab,
@@ -73,6 +74,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", CtxMenuHome, c),
         KeyBinding::new("end", CtxMenuEnd, c),
         KeyBinding::new("enter", CtxMenuConfirm, c),
+        KeyBinding::new("ctrl-enter", CtxMenuOpenNewTab, c),
         KeyBinding::new("space", CtxMenuConfirm, c),
         KeyBinding::new("escape", CtxMenuClose, c),
         KeyBinding::new("tab", CtxMenuTab, c),
@@ -203,7 +205,7 @@ pub(crate) fn menu_separator() -> Div {
 pub(crate) fn menu_panel(id: &'static str, cx: &App) -> Stateful<Div> {
     let theme = crate::theme::current();
     let p = crate::theme::palette_for(theme);
-    let md = typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     elevation::apply_depth(
         div()
             .id(id)
@@ -248,7 +250,8 @@ pub(crate) struct MenuRow<'a> {
     disabled: bool,
     danger: bool,
     on_hover: Option<MenuHandler>,
-    on_click: Option<MenuHandler>,
+    opens: bool,
+    on_press: Option<Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)>>,
 }
 
 impl<'a> MenuRow<'a> {
@@ -265,7 +268,8 @@ impl<'a> MenuRow<'a> {
             disabled: false,
             danger: false,
             on_hover: None,
-            on_click: None,
+            opens: false,
+            on_press: None,
         }
     }
 
@@ -298,17 +302,22 @@ impl<'a> MenuRow<'a> {
         self
     }
 
-    pub(crate) fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_click = Some(Box::new(f));
+    pub(crate) fn on_click(self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_press(false, move |_, w, cx| f(w, cx))
+    }
+
+    pub(crate) fn on_press(mut self, opens: bool, f: impl Fn(OpenDisposition, &mut Window, &mut App) + 'static) -> Self {
+        self.opens = opens;
+        self.on_press = Some(Rc::new(f));
         self
     }
 
     pub(crate) fn render(self) -> Stateful<Div> {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let is_checked = matches!(self.trail, MenuTrail::Check);
         let is_sel = !self.disabled && self.selected;
-        let row_h = if self.detail.is_some() { DETAIL_ROW_H } else { ROW_H };
+        let row_h = if self.detail.is_some() { detail_row_h() } else { row_h() };
 
         let mut row = div()
             .id(self.id)
@@ -341,7 +350,7 @@ impl<'a> MenuRow<'a> {
         }
 
         if let Some(sub) = self.detail {
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             row = row.child(
                 div()
                     .flex_1()
@@ -384,7 +393,7 @@ impl<'a> MenuRow<'a> {
                 row = row.child(icons::icon(Icon::ChevronRight, icons::COMPACT_GLYPH, p.muted));
             }
             MenuTrail::Shortcut(sc) => {
-                let xs = typography::CHROME_XS;
+                let xs = crate::shell_style::ui_scale().xs;
                 row = row.child(
                     div()
                         .flex_none()
@@ -403,19 +412,25 @@ impl<'a> MenuRow<'a> {
         } else {
             let hover_bg = if self.danger { p.danger_soft } else { p.hover };
             let on_hover = self.on_hover;
-            let on_click = self.on_click;
+            let on_press = self.on_press;
+            let opens = self.opens;
+            let middle = opens.then(|| on_press.clone()).flatten();
             row.cursor_pointer()
                 .when(is_sel, |d| d.bg(hover_bg))
                 .when(is_sel && self.kb_ring, |d| d.child(menu_row_focus_ring()))
                 .when_some(on_hover, |d, f| {
                     d.on_mouse_move(move |_, w, cx| f(w, cx))
                 })
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
                     cx.stop_propagation();
-                    if let Some(f) = &on_click {
-                        f(w, cx);
+                    if let Some(f) = &on_press {
+                        f(if opens { OpenDisposition::of_press(ev) } else { OpenDisposition::Default }, w, cx);
                     }
                 })
+                .when_some(middle, |d, f| d.on_mouse_down(MouseButton::Middle, move |ev, w, cx| {
+                    cx.stop_propagation();
+                    f(OpenDisposition::of_press(ev), w, cx);
+                }))
         }
     }
 }
@@ -445,8 +460,8 @@ fn caret_menu_anchor_in_viewport(
 
 pub const MENU_W: f32 = 200.0;
 pub const PAD: f32 = space::S1;
-pub const ROW_H: f32 = layout::ROW_H;
-pub const DETAIL_ROW_H: f32 = 44.0;
+pub fn row_h() -> f32 { crate::shell_style::ui_scale().row_h }
+pub fn detail_row_h() -> f32 { crate::shell_style::ui_scale().detail_row_h }
 pub const SEP_H: f32 = 9.0;
 pub const BORDER: f32 = 1.0;
 pub const EDGE: f32 = layout::POPUP_CLAMP_MARGIN;
@@ -838,7 +853,7 @@ pub fn menu_size(entries: &[MenuEntry]) -> Size<Pixels> {
     let mut h = 2.0 * (PAD + BORDER);
     for entry in entries {
         h += match entry {
-            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => ROW_H,
+            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => row_h(),
             MenuEntry::Separator => SEP_H,
         };
     }
@@ -861,15 +876,16 @@ fn submenu_row_rect_with_border(
     border: f32,
 ) -> Bounds<Pixels> {
     let mut y = border + PAD;
+    let rh = row_h();
     for entry in items.iter().take(sub_ix) {
         y += match entry {
-            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => ROW_H,
+            MenuEntry::Item { .. } | MenuEntry::Submenu { .. } => rh,
             MenuEntry::Separator => SEP_H,
         };
     }
     Bounds::new(
         point(origin.x + px(border + PAD), origin.y + px(y)),
-        size(px(MENU_W - 2.0 * (border + PAD)), px(ROW_H)),
+        size(px(MENU_W - 2.0 * (border + PAD)), px(rh)),
     )
 }
 
@@ -1615,6 +1631,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.activate_ctx_entry_with(ix, OpenDisposition::Default, window, cx)
+    }
+
+    fn activate_ctx_entry_with(
+        &mut self, ix: usize, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
         let Some((action, link_target)) = self.ctx_menu.as_ref().and_then(|m| match m.items.get(ix) {
             Some(MenuEntry::Item { action, disabled: false, .. }) => {
                 Some((*action, m.link_target.clone()))
@@ -1623,7 +1645,10 @@ impl Editor {
         }) else {
             return false;
         };
-        self.execute_ctx_action(action, link_target, window, cx)
+        if disposition == OpenDisposition::NewTab && action != CtxAction::OpenLink {
+            return false;
+        }
+        self.execute_ctx_action(action, link_target, disposition, window, cx)
     }
 
     pub(crate) fn activate_ctx_submenu_entry(
@@ -1646,13 +1671,14 @@ impl Editor {
         }) else {
             return false;
         };
-        self.execute_ctx_action(action, link_target, window, cx)
+        self.execute_ctx_action(action, link_target, OpenDisposition::Default, window, cx)
     }
 
     fn execute_ctx_action(
         &mut self,
         action: CtxAction,
         link_target: Option<crate::linkbox::LinkTarget>,
+        disposition: OpenDisposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1722,7 +1748,7 @@ impl Editor {
             | CtxAction::CopyAnchorLink => {}
             CtxAction::OpenLink => {
                 if let Some(target) = link_target {
-                    self.open_link(&target.href, crate::editor::OpenDisposition::Default, window, cx);
+                    self.open_link(&target.href, disposition, window, cx);
                 }
             }
             CtxAction::RemoveLink => {
@@ -1820,12 +1846,12 @@ impl Render for CtxMenuView {
                 .on_hover(move |_, cx| {
                     let _ = view_hover.update(cx, |m, cx| m.hover_top_row(ix, opens_sub, cx));
                 })
-                .on_click(move |window, cx| {
+                .on_press(matches!(entry, MenuEntry::Item { action: CtxAction::OpenLink, .. }), move |disposition, window, cx| {
                     if opens_sub {
                         let _ = view_click.update(cx, |m, cx| m.open_picker_row(ix, cx));
                     } else if let Some(ed) = ed_click.upgrade() {
                         ed.update(cx, |e, cx| {
-                            e.activate_ctx_entry(ix, window, cx);
+                            e.activate_ctx_entry_with(ix, disposition, window, cx);
                         });
                     }
                 });
@@ -2021,6 +2047,12 @@ impl Render for CtxMenuView {
                     m.selected = edge_selection(&m.items, true);
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|m, _: &CtxMenuOpenNewTab, window, cx| {
+                cx.stop_propagation();
+                if m.open_submenu.is_none() && let Some(ix) = m.selected {
+                    let _ = m.editor.update(cx, |e, cx| e.activate_ctx_entry_with(ix, OpenDisposition::NewTab, window, cx));
+                }
             }))
             .on_action(cx.listener(move |m, _: &CtxMenuConfirm, window, cx| {
                 if m.pick_key(crate::tablepicker::PickKey::Confirm, cx) {
@@ -2356,8 +2388,8 @@ mod tests {
         let origin = point(px(100.0), px(200.0));
         let rect = submenu_row_rect(origin, &entries, 2);
         assert_eq!(rect.origin.x, px(100.0 + BORDER + PAD));
-        assert_eq!(rect.origin.y, px(200.0 + BORDER + PAD + ROW_H + SEP_H));
-        assert_eq!(rect.size, size(px(MENU_W - 2.0 * (BORDER + PAD)), px(ROW_H)));
+        assert_eq!(rect.origin.y, px(200.0 + BORDER + PAD + row_h() + SEP_H));
+        assert_eq!(rect.size, size(px(MENU_W - 2.0 * (BORDER + PAD)), px(row_h())));
         assert_eq!(rect.bottom() + px(PAD + BORDER), origin.y + menu_size(&entries).height);
     }
 
@@ -2679,10 +2711,10 @@ mod tests {
         ];
         let origin = point(px(108.0), px(228.0));
         let light = submenu_row_rect_with_border(origin, &entries, 1, 0.0);
-        assert_eq!(light.origin, point(px(108.0 + PAD), px(228.0 + PAD + ROW_H)));
-        assert_eq!(light.size, size(px(MENU_W - 2.0 * PAD), px(ROW_H)));
+        assert_eq!(light.origin, point(px(108.0 + PAD), px(228.0 + PAD + row_h())));
+        assert_eq!(light.size, size(px(MENU_W - 2.0 * PAD), px(row_h())));
         let dark = submenu_row_rect_with_border(origin, &entries, 1, BORDER);
-        assert_eq!(dark.origin, point(px(108.0 + BORDER + PAD), px(228.0 + BORDER + PAD + ROW_H)));
+        assert_eq!(dark.origin, point(px(108.0 + BORDER + PAD), px(228.0 + BORDER + PAD + row_h())));
     }
 
     #[cfg(feature = "shot")]
@@ -2726,7 +2758,7 @@ mod tests {
         let (host, vcx) = cx.add_window_view(|_, cx| {
             let ed = cx.new(|cx| {
                 Editor::from_text(
-                    std::path::PathBuf::from("Note.md"), text, None, shot_style(), "test", 100, std::path::PathBuf::new(), cx,
+                    std::path::PathBuf::from("Note.md"), text, None, shot_style(), "test", 18, std::path::PathBuf::new(), cx,
                 )
             });
             cx.observe(&ed, |_, _, cx| cx.notify()).detach();

@@ -16,7 +16,7 @@ use crate::floating::{FloatSpec, Side, place_floating};
 use crate::icons::{self, Icon};
 use crate::indexrow::RowRole;
 use crate::settings::ExportThemePref;
-use crate::shell_style::{elevation, focus, layout, radius, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{elevation, focus, layout, radius, space, tabular_nums, ui_font};
 
 use super::{
     AdvancedDropdown, ExportInfoTip, HTML_FOLDS_INFO_TEXT, INFO_TIP_MAX_W, MultiExportCancel,
@@ -31,7 +31,7 @@ const PICKER_LIST_MAX_H: f32 = 200.0;
 const PREVIEW_LIST_MAX_H: f32 = 160.0;
 
 pub(super) fn place_advanced_dropdown(anchor: Bounds<Pixels>, count: usize, viewport: Size<Pixels>) -> (Point<Pixels>, Pixels) {
-    let menu_h = 2.0 * space::S1 + count as f32 * layout::ROW_H;
+    let menu_h = 2.0 * space::S1 + count as f32 * crate::shell_style::ui_scale().row_h;
     let spec = FloatSpec {
         gap: space::INSET_HAIR,
         min_width: layout::SETTINGS_CONTROL_W,
@@ -43,7 +43,7 @@ pub(super) fn place_advanced_dropdown(anchor: Bounds<Pixels>, count: usize, view
 }
 
 pub(super) fn place_export_info_tip(anchor: Bounds<Pixels>, viewport: Size<Pixels>) -> Point<Pixels> {
-    let est_h = 4.0 * typography::CHROME_SM.line_height + 2.0 * space::S1;
+    let est_h = 4.0 * crate::shell_style::ui_scale().sm.line_height + 2.0 * space::S1;
     place_floating(FloatSpec {
         inset: layout::TOOLTIP_CLAMP_MARGIN,
         inside: false,
@@ -89,7 +89,7 @@ impl MultiExportDialog {
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let box_el = div()
             .relative()
             .flex_none()
@@ -202,7 +202,7 @@ impl MultiExportDialog {
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let active = self.open_dropdown == Some(kind);
         let focused = !busy && self.kb_focus == Some(focus_target);
         let border = if active || focused { p.accent } else { p.line };
@@ -212,7 +212,7 @@ impl MultiExportDialog {
             .relative()
             .children(dialog::focus_target_for(focused, active.then_some(())))
             .w(px(layout::SETTINGS_CONTROL_W))
-            .h(px(layout::CONTROL_H))
+            .h(px(crate::shell_style::ui_scale().control_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .border_1()
@@ -276,7 +276,7 @@ impl MultiExportDialog {
             AdvancedDropdown::PaperSize => self.paper_select_bounds.get()?,
         };
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let count = match kind {
             AdvancedDropdown::Theme => ExportThemePref::ALL.len(),
             AdvancedDropdown::PaperSize => PAPER_SIZES.len(),
@@ -320,7 +320,7 @@ impl MultiExportDialog {
                     .id(("export-adv-opt", ix))
                     .relative()
                     .w_full()
-                    .h(px(layout::ROW_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()
@@ -408,7 +408,7 @@ impl MultiExportDialog {
 
     fn render_format_choice_group(&self, busy: bool, cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let focused = !busy && self.kb_focus == Some(MultiExportFocus::Format);
         let choices = self.format_choices();
 
@@ -417,7 +417,7 @@ impl MultiExportDialog {
             .relative()
             .children(dialog::focus_target_for(focused, Some(self.format)))
             .w(px(layout::SETTINGS_CONTROL_W))
-            .h(px(layout::CONTROL_H))
+            .h(px(crate::shell_style::ui_scale().control_h))
             .p(px(space::INSET_HAIR))
             .rounded(px(radius::SM))
             .bg(p.bg)
@@ -479,7 +479,7 @@ impl MultiExportDialog {
 
     fn render_advanced_section(&self, busy: bool, cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        let xs = typography::CHROME_XS;
+        let xs = crate::shell_style::ui_scale().xs;
         let chevron = if self.advanced_open {
             Icon::ChevronDown
         } else {
@@ -498,7 +498,7 @@ impl MultiExportDialog {
             .id("export-advanced-toggle")
             .relative()
             .children(dialog::focus_target_for(focused, Some(self.advanced_open)))
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .mx(px(-space::S2))
             .px(px(space::S2))
             .rounded(px(radius::SM))
@@ -582,7 +582,7 @@ impl MultiExportDialog {
 
     fn render_multi_preview(&self, card: Dialog, busy: bool, cx: &Context<Self>) -> Dialog {
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let is_picker = self.is_picker();
         let list_max_h = if is_picker {
             PICKER_LIST_MAX_H
@@ -591,14 +591,15 @@ impl MultiExportDialog {
         };
         let row_count = if self.planning.is_some() { 0 } else { self.hierarchy.len() };
         let mut list = if row_count > 0 {
-            let inner_h = (row_count as f32 * layout::ROW_H)
+            let rh = crate::shell_style::ui_scale().row_h;
+            let inner_h = (row_count as f32 * rh)
                 .min(list_max_h - 2.0 * space::S1)
-                .max(layout::ROW_H);
+                .max(rh);
             div()
                 .id("multi-export-list")
                 .w_full()
                 .h(px(inner_h + 2.0 * space::S1))
-                .min_h(px(inner_h.min(3.0 * layout::ROW_H) + 2.0 * space::S1))
+                .min_h(px(inner_h.min(3.0 * rh) + 2.0 * space::S1))
                 .p(px(space::S1))
                 .rounded(px(radius::MD))
                 .bg(p.panel)
@@ -631,7 +632,7 @@ impl MultiExportDialog {
             list = list.child(
                 div()
                     .id("multi-export-scanning")
-                    .h(px(layout::ROW_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(space::S2))
                     .flex()
                     .items_center()
@@ -646,7 +647,7 @@ impl MultiExportDialog {
                 list = list.child(
                     div()
                         .id("multi-export-empty-filter")
-                        .h(px(layout::ROW_H))
+                        .h(px(crate::shell_style::ui_scale().row_h))
                         .px(px(space::S2))
                         .flex()
                         .items_center()
@@ -667,7 +668,7 @@ impl MultiExportDialog {
                 move |range, _window, cx| {
                     let dlg = view.read(cx);
                     let p = crate::theme::palette();
-                    let sm = typography::CHROME_SM;
+                    let sm = crate::shell_style::ui_scale().sm;
                     range
                         .map(|row_ix| {
                             let item_ix = dlg.visible_rows.get(row_ix).copied().unwrap_or(row_ix);
@@ -681,7 +682,7 @@ impl MultiExportDialog {
                             let mut row = div()
                                 .id(row_id)
                                 .w_full()
-                                .h(px(layout::ROW_H))
+                                .h(px(crate::shell_style::ui_scale().row_h))
                                 .pl(px(indent))
                                 .pr(px(space::S2))
                                 .rounded(px(radius::SM))
@@ -746,7 +747,7 @@ impl MultiExportDialog {
                 },
             );
             if list_focused && let Some(cursor) = self.list_cursor {
-                list = list.child(dialog::list_focus_target(cursor, self.scroll.clone(), px(layout::ROW_H)));
+                list = list.child(dialog::list_focus_target(cursor, self.scroll.clone(), px(crate::shell_style::ui_scale().row_h)));
             }
         }
 
@@ -863,8 +864,8 @@ impl Render for MultiExportDialog {
             self.start_plan(cx);
         }
         let p = crate::theme::palette();
-        let lg = typography::CHROME_LG;
-        let sm = typography::CHROME_SM;
+        let lg = crate::shell_style::ui_scale().lg;
+        let sm = crate::shell_style::ui_scale().sm;
         let busy = self.running.is_some() || self.prompting || self.is_planning();
         let is_single = self.is_single();
         let is_picker = self.is_picker();

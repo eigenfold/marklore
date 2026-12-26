@@ -21,7 +21,7 @@ use crate::linkpreview::{
 };
 use crate::settings::LibraryRoots;
 use crate::shell::Shell;
-use crate::shell_style::{focus, sidebar as css, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{focus, sidebar as css, space, tabular_nums, ui_font};
 use crate::treedialogs::{TreeIndexRequest, TreeRenameKey, TreeTrashKey};
 
 #[path = "tree_index.rs"]
@@ -2266,11 +2266,11 @@ fn render_tree_row(
     let Some(node) = tree.hierarchy.row(ix) else { return Empty.into_any_element(); };
     let expanded = node.disclosure == Disclosure::Open;
     let p = ctx.palette;
-    let frame = div().w_full().h(px(css::ROW)).flex().overflow_hidden()
+    let frame = div().w_full().h(px(crate::shell_style::ui_scale().row_h)).flex().overflow_hidden()
         .children((0..node.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)));
     let row_hovered = ctx.hovered_ix == Some(ix) || ctx.preview_row.as_ref() == Some(&row.entry.path);
     if row.separator {
-        let xs = typography::CHROME_XS;
+        let xs = crate::shell_style::ui_scale().xs;
         let folder = &row.entry.path;
         let selected = tree.selected_unlisted.as_ref() == Some(folder);
         let focused = selected && ctx.tree_focused;
@@ -2382,19 +2382,19 @@ fn render_tree_row(
         .text_size(px(ctx.nav_size))
         .font_weight(css::ROW_WEIGHT)
         .text_color(if current { p.accent } else if excluded { p.muted } else { p.ink })
-        .when(directory, |d| d.pr(px(folder_right_pad)).line_height(px(css::FOLDER_LINE)))
-        .when(!directory, |d| d.pr(px(css::NOTE_RIGHT)).line_height(px(css::NOTE_LINE)))
+        .when(directory, |d| d.pr(px(folder_right_pad)).line_height(px(crate::shell_style::ui_scale().md.line_height)))
+        .when(!directory, |d| d.pr(px(css::NOTE_RIGHT)).line_height(px(crate::shell_style::ui_scale().md.line_height)))
         .when(current || drop_into || row_hovered, |d| d.bg(p.hover))
         .when(hover_expands_pad && row_hovered, |d| d.pr(px(hover_pad)))
         .when_some(leading, |d, el| d.child(el))
         .child(title_cell(tree, row, ix, row_focused && tree.kb_tip, has_status, ctx))
         .when(outside, |d| d.child(div().flex_none().ml(px(space::S1))
-            .text_size(px(typography::CHROME_XS.size)).text_color(p.muted).child(t("不在笔记库中"))))
+            .text_size(px(crate::shell_style::ui_scale().xs.size)).text_color(p.muted).child(t("不在笔记库中"))))
         .when(row.missing_count > 0, |d| {
             d.child(render_missing_pill(("missing-pill", ix), row.missing_count, true))
         })
         .when_some(show_closed.filter(|_| !has_idx_btn), |d, count| {
-            let xs = typography::CHROME_XS;
+            let xs = crate::shell_style::ui_scale().xs;
             d.child(
                 div()
                     .flex_none()
@@ -2408,7 +2408,7 @@ fn render_tree_row(
             )
         })
         .when_some(show_closed.filter(|_| has_idx_btn && !focused), |d, count| {
-            let xs = typography::CHROME_XS;
+            let xs = crate::shell_style::ui_scale().xs;
             let hide_grp = group.clone().unwrap_or_default();
             d.child(
                 div()
@@ -2447,7 +2447,7 @@ fn render_tree_row(
                 .when(place == DropPlace::After, |line| line.bottom_0()))
         })
         .when(directory && excluded, |d| {
-            let xs = crate::shell_style::typography::CHROME_XS;
+            let xs = crate::shell_style::ui_scale().xs;
             d.child(
                 div()
                     .flex_none()
@@ -2566,7 +2566,7 @@ fn title_cell(
     let root = tree.root_for(&entry.path).map(Path::to_path_buf);
     let (clipped, path) = (tree.clipped.clone(), entry.path.clone());
     let tip_path = path.clone();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let tip = crate::tooltip::TooltipTrigger::new(("tree-title", ix), text, move |_, _| {
         let rel = library_path(root.as_deref(), &tip_path);
         div().flex().flex_col().child(label.clone())
@@ -2604,7 +2604,7 @@ fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool) -> A
         .id("tree-name")
         .flex_1()
         .min_w_0()
-        .h(px(24.0))
+        .h(px(crate::shell_style::ui_scale().row_h - 2.0 * crate::shell_style::space::INSET_HAIR))
         .my(px(crate::shell_style::space::INSET_HAIR))
         .mr(px(crate::shell_style::space::INSET_HAIR))
         .px(px(pad))
@@ -2831,11 +2831,11 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
         .when(!overlay && !right_side, |d| d.border_r_1().border_color(chrome.line))
         .when(!overlay && right_side, |d| d.border_l_1().border_color(chrome.line))
         .px(px(css::PANEL_X)).pt(px(css::PANEL_TOP)).pb(px(css::PANEL_BOTTOM)).gap(px(css::GAP))
-        .child(div().h(px(css::HEADER_HEIGHT)).flex_none().flex().items_center()
+        .child(div().h(px(crate::shell_style::ui_scale().control_h)).flex_none().flex().items_center()
             .pl(px(header_left))
             .pr(px(header_right))
-            .gap(px(css::HEADER_TRACKING))
-            .text_size(px(css::HEADER_FONT)).font_weight(css::HEADER_WEIGHT).text_color(p.muted)
+            .gap(px(crate::shell_style::ui_scale().header_tracking))
+            .text_size(px(crate::shell_style::ui_scale().xs.size)).font_weight(css::HEADER_WEIGHT).text_color(p.muted)
             .when(is_en(), |d| d.child(t("笔记库")))
             .when(!is_en(), |d| d.children(t("笔记库").chars().map(|c| c.to_string())))
             .child(div().flex_1())
@@ -2885,7 +2885,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
             let body = if tree.rows.is_empty() {
                 if tree.focused_folder.is_some() {
                     div().px(px(space::S2)).py(px(space::S1))
-                        .text_size(px(typography::CHROME_SM.size)).text_color(p.muted)
+                        .text_size(px(crate::shell_style::ui_scale().sm.size)).text_color(p.muted)
                         .child(t("此文件夹为空"))
                         .into_any_element()
                 } else {

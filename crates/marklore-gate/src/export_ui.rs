@@ -1229,7 +1229,7 @@ mod tests {
         let settings = dir.join("settings");
         let note_for_shell = note.clone();
         let shell = cx.add_window(move |window, cx| {
-            Shell::new(Some(note_for_shell), Default::default(), style, "test", 100, settings, window, cx)
+            Shell::new(Some(note_for_shell), Default::default(), style, "test", 18, settings, window, cx)
         });
         shell
             .update(&mut cx, |s, _, cx| {

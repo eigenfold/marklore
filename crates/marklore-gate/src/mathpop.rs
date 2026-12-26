@@ -40,7 +40,7 @@ use crate::editor::{
 use crate::editor::hitmap::HitMap;
 use crate::settings_ui::TemplateInput;
 use crate::floating::{Align, AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
-use crate::shell_style::{layout, radius, space, typography};
+use crate::shell_style::{layout, radius, space};
 use crate::find::input_drag::{Drag, DragInput, Field};
 use crate::source::wrapgeom::{self, PaintedLine, painted_index_at, row_edge_offset, vertical_target};
 use crate::source::{from16, to16};
@@ -330,7 +330,7 @@ impl Editor {
     ) {
         let display = matches!(target, PopTarget::Display(_));
         let weak = cx.weak_entity();
-        let (font, size) = (crate::shell_style::mono_font(cx), px(typography::CHROME_MD.size));
+        let (font, size) = (crate::shell_style::mono_font(cx), px(crate::shell_style::ui_scale().md.size));
         let draft = Rc::new(RefCell::new(tex.clone()));
         let draft_in = draft.clone();
         let input = cx.new(|cx| MathInput::new(weak, tex.clone(), display, font, size, draft_in, cx));
@@ -835,7 +835,7 @@ impl Render for MathPopView {
                 .into_any_element();
         };
         let p = crate::theme::palette();
-        let xs = typography::CHROME_XS;
+        let xs = crate::shell_style::ui_scale().xs;
         let width = if self.display {
             f32::from(rect.size.width).clamp(layout::MATH_POP_DISPLAY_MIN_W, layout::MATH_POP_DISPLAY_MAX_W)
         } else {
@@ -858,7 +858,7 @@ impl Render for MathPopView {
         let action_btn = div()
             .id("math-pop-action")
             .flex_none()
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .flex()
@@ -897,7 +897,7 @@ impl Render for MathPopView {
         let mut field = div()
             .flex_1()
             .min_w_0()
-            .min_h(px(layout::ROW_H))
+            .min_h(px(crate::shell_style::ui_scale().row_h))
             .bg(p.bg)
             .rounded(px(radius::SM))
             .px(px(space::S2))
@@ -948,7 +948,7 @@ impl Render for MathPopView {
             .get()
             .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()));
         let avoid = self.place.avoid.borrow().clone();
-        let est = size(px(width), px(layout::ROW_H + 2.0 * space::S2));
+        let est = size(px(width), px(crate::shell_style::ui_scale().row_h + 2.0 * space::S2));
         let spec = FloatSpec::new(rect, est, viewport, Side::Below)
             .align(if self.display { Align::Center } else { Align::Start })
             .avoid(&avoid);
@@ -1023,7 +1023,7 @@ impl MathInput {
             goal_x: None,
             font,
             size,
-            line_h: px(typography::CHROME_MD.line_height),
+            line_h: px(crate::shell_style::ui_scale().md.line_height),
             painted: HitMap::default(),
             rev: 0,
             drag: Drag::default(),

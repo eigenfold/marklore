@@ -2232,8 +2232,26 @@ impl Render for SourceView {
             .child(self.scrollbar.render(self.list.clone(), look.ink, self.smooth.clone()))
             .child(
                 canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |bounds, hit, window, cx| {
+                        // Asked while capturing, as the editor does, before the list scrolls.
+                        let zoomer = post.read(cx).editor.clone();
+                        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+                            if !crate::smooth_scroll::is_capture(phase)
+                                || !crate::keys::primary_or_ctrl(&ev.modifiers)
+                                || !hit.should_handle_scroll(window)
+                            {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
+                                let _ = zoomer.update(cx, |e, cx| {
+                                    e.dismiss_link_preview(false, cx);
+                                    e.close_ctx_menu(true, window, cx);
+                                    e.step_body_size(step, cx);
+                                });
+                            }
+                        });
                         let focus = post.read(cx).focus.clone();
                         if focus.is_focused(window) {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
@@ -2248,6 +2266,9 @@ impl Render for SourceView {
                     },
                 )
                 .absolute()
+                // Without a place it would come to lie below the list, outside the view.
+                .top_0()
+                .left_0()
                 .size_full(),
             )
     }
@@ -3112,7 +3133,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let text = text.to_string();
         let (ed, vcx) = cx.add_window_view(move |_, cx| {
-            Editor::from_text("a.md".into(), text, None, crate::editor::state_tests::test_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("a.md".into(), text, None, crate::editor::state_tests::test_style(), "test", crate::settings::BODY_SIZE_DEFAULT, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
@@ -3137,11 +3158,40 @@ mod tests {
         let (src, vcx) = source_window(&mut cx, "one\n\ntwo\n");
         let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
         let before = src.read_with(vcx, |s, _| s.style.size);
-        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_zoom(150, w, cx)));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(24, cx)));
         vcx.run_until_parked();
         let wanted = ed.read_with(vcx, |e, _| e.style.size);
         assert!(wanted > before);
         assert_eq!(src.read_with(vcx, |s, _| s.style.size), wanted);
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn ctrl_wheel_over_the_source_sets_the_body_size_and_does_not_scroll() {
+        let mut cx = gpui::TestAppContext::single();
+        let (src, vcx) = source_window(&mut cx, &"line\n\n".repeat(200));
+        frame(vcx);
+        let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+        let place = |vcx: &mut gpui::VisualTestContext| {
+            src.read_with(vcx, |s, _| {
+                let top = s.list.logical_scroll_top();
+                (top.item_ix, f32::from(top.offset_in_item))
+            })
+        };
+        let (before, top) = (ed.read_with(vcx, |e, _| e.body_size), place(vcx));
+        // The source fills the window: its middle is over the source text.
+        let position = point(px(500.0), px(350.0));
+        vcx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)),
+            modifiers: gpui::Modifiers { control: true, ..Default::default() },
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        frame(vcx);
+        // Both at once: a failure shows whether the wheel scrolled instead.
+        assert_eq!((ed.read_with(vcx, |e, _| e.body_size), place(vcx)), (before - 1, top));
     }
 
     /// Presses in the view, then holds the button 200 px below its bottom edge.

@@ -95,11 +95,11 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             res
         },
         "zoom" => {
-            let pct: u16 = arg.trim().parse().map_err(|_| format!("bad zoom {arg:?}"))?;
+            let size_px: u16 = arg.trim().parse().map_err(|_| format!("bad body size {arg:?}"))?;
             handle
-                .update(cx, |ed, window, cx| {
-                    ed.set_zoom(pct, window, cx);
-                    format!("{}%", ed.zoom_pct)
+                .update(cx, |ed, _, cx| {
+                    ed.set_body_size(size_px, cx);
+                    format!("{} px", ed.body_size)
                 })
                 .map_err(|e| e.to_string())
         },
@@ -191,13 +191,10 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             if arg.trim().is_empty() {
                 crate::ctxprops::set_script_now(None);
                 Ok(String::new())
-            } else if let Some(st) = marklore_core::properties::StampTime::parse(arg) {
-                crate::ctxprops::set_script_now(Some(st));
-                Ok(String::new())
             } else {
-                let ts = marklore_core::ctxanchor::LocalTimestamp::parse_datetime(arg)
+                let ts = marklore_core::localtime::LocalTime::parse(arg)
                     .ok_or_else(|| format!("expected YYYY-MM-DD HH:MM, got {arg:?}"))?;
-                crate::ctxprops::set_script_now(Some(crate::ctxprops::stamp_from_local(ts)));
+                crate::ctxprops::set_script_now(Some(ts));
                 Ok(String::new())
             }
         },

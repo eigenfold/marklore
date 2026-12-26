@@ -39,11 +39,11 @@ pub(crate) fn footnotes_now(ed: &Editor) -> Arc<FootnoteIndex> {
 
 pub(crate) struct LivePreviewDoc {
     pub doc: Document,
-    pub places: Vec<Place>,
+    /// The editor's own, and the text size they are for, while they are up to date.
+    pub places: Option<(f32, Vec<Place>)>,
     pub footnotes: Arc<FootnoteIndex>,
     pub doc_rev: u64,
     pub draft: bool,
-    pub same_scale: bool,
     pub source: Option<String>,
 }
 
@@ -52,11 +52,10 @@ impl LivePreviewDoc {
     pub(crate) fn of(ed: &Editor, need_source: bool) -> Self {
         Self {
             doc: ed.doc.clone(),
-            places: ed.places.clone(),
+            places: ed.places_now(),
             footnotes: footnotes_now(ed),
             doc_rev: ed.doc_rev(),
             draft: ed.is_dirty(),
-            same_scale: true,
             source: need_source.then(|| ed.doc.save()),
         }
     }
@@ -89,6 +88,8 @@ pub(super) struct PreviewBundle {
     pub footnotes: Arc<FootnoteIndex>,
     pub sections: Arc<crate::sectionfold::Sections>,
     pub hints: Arc<Vec<Pixels>>,
+    /// The text size `places` and `hints` are for.
+    pub preview_px: f32,
     pub anchor_cache: Arc<Mutex<HashMap<String, Option<TextPath>>>>,
     pub loc_cache: Arc<Mutex<HashMap<String, ResolvedLoc>>>,
     pub is_partial: bool,
@@ -108,6 +109,29 @@ pub(super) struct PreparedPreview {
     pub initial_offset: Option<ListOffset>,
     #[cfg(feature = "shot")]
     pub timing: PreviewTiming,
+}
+
+impl PreparedPreview {
+    /// The size may have changed while this was prepared: laid out for the size it is shown at.
+    pub(super) fn at_size(mut self, preview_px: f32, line_height: f32) -> Self {
+        if self.bundle.preview_px == preview_px {
+            return self;
+        }
+        let blocks: Vec<&Block> = self.bundle.doc.blocks.iter().map(|e| &e.block).collect();
+        self.bundle.places = Arc::new(sections::places(&blocks, preview_px));
+        self.hints = preview_height_hints(
+            &self.bundle.doc,
+            &self.bundle.places,
+            &self.bundle.footnotes,
+            preview_px,
+            line_height,
+            PREVIEW_HINT_COL_W,
+            false,
+        );
+        self.bundle.preview_px = preview_px;
+        self.initial_offset = initial_target_offset(&self.bundle.places, self.target_path.as_ref());
+        self
+    }
 }
 
 pub(super) struct DiskPrepResult {
@@ -817,6 +841,7 @@ fn build_bundle_from_doc(
         footnotes,
         sections,
         hints,
+        preview_px,
         anchor_cache: Arc::new(Mutex::new(HashMap::new())),
         loc_cache: Arc::new(Mutex::new(HashMap::new())),
         is_partial,
@@ -936,12 +961,11 @@ pub(super) fn prepare_live_preview_payload(
         Some(b) => (b, true, 0.0),
         None => {
             let doc = Arc::new(live.doc);
-            let places = if live.same_scale {
-                Arc::new(live.places)
-            } else {
-                let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
-                Arc::new(sections::places(&blocks, preview_px))
+            let places = match live.places {
+                Some((at_px, places)) if at_px == preview_px => places,
+                _ => sections::places(&doc.blocks.iter().map(|e| &e.block).collect::<Vec<_>>(), preview_px),
             };
+            let places = Arc::new(places);
             let footnotes = live.footnotes;
             let (b, hms) = build_bundle_from_doc(
                 key,

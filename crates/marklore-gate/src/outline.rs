@@ -173,7 +173,7 @@ impl OutlineView {
             following: true,
             saw_offscreen: false,
             came_back: false,
-            row_h: Cell::new(ocss::ROW_MIN_H),
+            row_h: Cell::new(crate::shell_style::ui_scale().row_h),
             scroll: UniformListScrollHandle::default(),
             on_select,
             on_escape,
@@ -413,7 +413,7 @@ impl Render for OutlineView {
                     window.defer(cx, move |window, cx| on_escape(window, cx));
                 }
             }
-            let sm = crate::shell_style::typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             return div()
                 .size_full()
                 .px(px(crate::shell_style::space::S2))
@@ -442,8 +442,9 @@ impl Render for OutlineView {
         let list_focused = list_focus.is_focused(window);
         let focused_row = list_focused.then_some(self.focused).flatten();
 
-        let nav_size = crate::settings::current().navigation_size as f32;
-        let row_h = (nav_size * 1.5 + (ocss::ROW_Y + ocss::ROW_BORDER) * 2.0).max(ocss::ROW_MIN_H);
+        let ui = crate::shell_style::ui_scale();
+        let nav_size = ui.sm.size;
+        let row_h = ui.row_h;
         self.row_h.set(row_h);
         let nested = self.items.iter().any(|i| i.depth > 0);
         let active = self.active_index();
@@ -453,7 +454,7 @@ impl Render for OutlineView {
         label_style.font = ui_font(cx);
         label_style.font.weight = css::ROW_WEIGHT;
         label_style.size = px(nav_size);
-        label_style.line_height = 1.5;
+        label_style.line_height = ui.sm.line_height / ui.sm.size;
         label_style.code_bg = p.inline_code_bg;
         let formulas = self.formulas.clone();
 
@@ -553,8 +554,8 @@ impl Render for OutlineView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(crate::shell_style::space::S1))
-                                .text_size(px(nav_size))
-                                .line_height(px(nav_size * 1.5))
+                                .text_size(px(ui.sm.size))
+                                .line_height(px(ui.sm.line_height))
                                 .font_weight(weight)
                                 .text_color(text_color)
                                 .tooltip(crate::tooltip::Tooltip::text(item.label.clone()))
@@ -579,7 +580,7 @@ impl Render for OutlineView {
                                             d.child(
                                                 div()
                                                     .flex_none()
-                                                    .text_size(px(nav_size * 0.8))
+                                                    .text_size(px(ui.xs.size))
                                                     .opacity(0.75)
                                                     .child("◇"),
                                             )
@@ -610,8 +611,8 @@ impl Render for OutlineView {
                                             .rounded(px(crate::shell_style::radius::PILL))
                                             .bg(p.backlink_badge_bg)
                                             .text_color(p.backlink_badge_fg)
-                                            .text_size(px(nav_size * 0.85))
-                                            .line_height(px(nav_size * 1.2))
+                                            .text_size(px(ui.xs.size))
+                                            .line_height(px(ui.xs.line_height))
                                             .font_features(crate::shell_style::tabular_nums())
                                             .child(item.count.to_string()),
                                     )
@@ -649,6 +650,7 @@ pub(super) fn outline_panel_section(
     stacked_second: bool,
 ) -> AnyElement {
     let p = crate::theme::palette();
+    let ui = crate::shell_style::ui_scale();
     let outline_header = marklore_core::i18n::t("大纲");
     #[cfg(feature = "shot")]
     crate::script::i18n::record_chrome("outline:header", outline_header);
@@ -668,20 +670,20 @@ pub(super) fn outline_panel_section(
             div()
                 .id("outline-header")
                 .group("outline-header")
-                .h(px(css::HEADER_HEIGHT))
+                .h(px(ui.control_h))
                 .flex_none()
                 .flex()
                 .items_center()
                 .pl(px(header_left))
                 .pr(px(header_right))
-                .gap(px(css::HEADER_TRACKING))
+                .gap(px(ui.header_tracking))
                 .justify_between()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(css::HEADER_TRACKING))
-                        .text_size(px(css::HEADER_FONT))
+                        .gap(px(ui.header_tracking))
+                        .text_size(px(ui.xs.size))
                         .font_weight(css::HEADER_WEIGHT)
                         .text_color(p.muted)
                         .when(marklore_core::i18n::is_en(), |d| d.child(outline_header))
@@ -969,7 +971,6 @@ pub(crate) fn compute_spy_current_with_headings(
         let Some(ix) = ed.index_view.as_ref() else {
             return None;
         };
-        let zoom = (ed.zoom_pct as f32 / 100.0).max(0.5);
         let passed = items.partition_point(|item| {
             if at_end {
                 return true;
@@ -980,7 +981,7 @@ pub(crate) fn compute_spy_current_with_headings(
                 let top_pad = match ix.slots.get(slot_ix) {
                     Some(IndexSlot::Prose { space_above, .. }) => px(*space_above),
                     Some(IndexSlot::Entry(r)) if r.level == 1 && r.first_top_in_run => {
-                        px(crate::shell_style::space::S2 * zoom)
+                        px(crate::shell_style::space::S2)
                     }
                     _ => px(0.0),
                 };
@@ -1462,7 +1463,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test-outline-pin",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -1505,7 +1506,7 @@ mod tests {
                 .expect("outline uniform_list measured")
                 .contents
                 .height;
-            assert_eq!(contents_h, px(pairs.len() as f32 * ocss::ROW_MIN_H));
+            assert_eq!(contents_h, px(pairs.len() as f32 * crate::shell_style::ui_scale().row_h));
             assert!(!ov.in_view(21), "last row starts off screen in 360px window");
             pairs.len()
         });
@@ -1697,7 +1698,7 @@ mod tests {
                 );
                 if depth > 0 {
                     assert!(
-                        ((code_quads[depth].1 - code_quads[depth - 1].1) - ocss::ROW_MIN_H).abs() < 0.75
+                        ((code_quads[depth].1 - code_quads[depth - 1].1) - crate::shell_style::ui_scale().row_h).abs() < 0.75
                     );
                 }
             }
@@ -1709,13 +1710,14 @@ mod tests {
     fn open_for_spy<'a>(
         cx: &'a mut gpui::TestAppContext,
         text: String,
-        zoom: u16,
+        body_size: u16,
         mode: crate::modes::Mode,
     ) -> (Entity<Editor>, &'a mut gpui::VisualTestContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            let style = crate::editor::state_tests::test_style();
-            Editor::from_text("Note.md".into(), text, None, style, "test", zoom, Default::default(), cx)
+            let mut style = crate::editor::state_tests::test_style();
+            style.size = px(f32::from(body_size));
+            Editor::from_text("Note.md".into(), text, None, style, "test", body_size, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(500.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
@@ -1749,13 +1751,13 @@ mod tests {
             let body = "Body.\n\n".repeat(60);
             let long = format!("# Title\n\n## First\n\n{body}## Near\n\nNear the end.\n\n## Last\n\nThe end.\n");
             let mut cx = gpui::TestAppContext::single();
-            let (ed, vcx) = open_for_spy(&mut cx, long, 100, mode);
+            let (ed, vcx) = open_for_spy(&mut cx, long, 18, mode);
             assert_eq!(spy_after(&ed, vcx, |list| list.scroll_to_end()).as_deref(), Some("Last"), "{mode:?}");
 
             // All of a short note is on screen: its end says nothing about the place read.
             let short = "## First\n\n## Last\n\nThe end.\n".to_string();
             let mut cx = gpui::TestAppContext::single();
-            let (ed, vcx) = open_for_spy(&mut cx, short, 100, mode);
+            let (ed, vcx) = open_for_spy(&mut cx, short, 18, mode);
             assert_ne!(spy_after(&ed, vcx, |list| list.scroll_to_end()).as_deref(), Some("Last"), "{mode:?}");
         }
     }
@@ -1769,7 +1771,7 @@ mod tests {
             let body = "Body.\n\n".repeat(60);
             let text = format!("# Title\n\n## First\n\n{body}## Middle\n\n{body}");
             let mut cx = gpui::TestAppContext::single();
-            let (ed, vcx) = open_for_spy(&mut cx, text, 100, mode);
+            let (ed, vcx) = open_for_spy(&mut cx, text, 18, mode);
             vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
                     let path = e.outline_items.iter().find(|i| i.label == "Middle").unwrap().path.clone();
@@ -1800,9 +1802,9 @@ mod tests {
         let text = format!(
             "# Title\n\n## Top\n\n### Inner\n\nInner text.\n\n## After\n\n<details>\n<summary>More</summary>\n\n### Within\n\nText.\n\n</details>\n\n{body}"
         );
-        // At this zoom the space above a heading is taller than the reading line is low.
+        // At this size the space above a heading is taller than the reading line is low.
         let mut cx = gpui::TestAppContext::single();
-        let (ed, vcx) = open_for_spy(&mut cx, text, 200, crate::modes::Mode::Read);
+        let (ed, vcx) = open_for_spy(&mut cx, text, 36, crate::modes::Mode::Read);
         let (after, details) = ed.update(vcx, |e, cx| {
             let block = |label: &str| e.outline_items.iter().find(|i| i.label == label).unwrap().path.block;
             let (top, after, details) = (block("Top"), block("After"), block("Within"));
@@ -1882,7 +1884,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test-outline-ix-fold",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

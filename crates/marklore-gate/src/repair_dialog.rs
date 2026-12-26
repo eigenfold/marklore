@@ -104,8 +104,8 @@ pub(super) fn render_repair_dialog_card(
     let title = marklore_core::i18n::tf!("“{}”不存在", dlg.opts.name);
     let desc = marklore_core::i18n::tf!("这个链接指向 {}，那里没有文件。", dlg.opts.rel);
 
-    let sm = crate::shell_style::typography::CHROME_SM;
-    let md = crate::shell_style::typography::CHROME_MD;
+    let sm = crate::shell_style::ui_scale().sm;
+    let md = crate::shell_style::ui_scale().md;
     let mut body = div()
         .flex()
         .flex_col()
@@ -425,12 +425,12 @@ mod tests {
             crate::shell::bind_keys(cx);
             crate::dialog::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let hub_open = hub.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(hub_open), Default::default(), style, "test-repair-peek", 100, settings_path, window, cx)
+            crate::shell::Shell::new(Some(hub_open), Default::default(), style, "test-repair-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

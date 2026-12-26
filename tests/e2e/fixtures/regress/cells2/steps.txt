@@ -37,7 +37,7 @@ save @OUT/w05.md
 type Q
 save @OUT/w06.md
 # w07: the cut cells pasted into another table from a cell on.
-zoom 60
+zoom 10
 tables
 click-cell 2 1 0 one
 key ctrl-v
@@ -61,7 +61,7 @@ save @OUT/w10.md
 type !
 save @OUT/w11.md
 # w12: Right into a formula in a cell opens its source; typing in it.
-zoom 100
+zoom 18
 caret-at Intro
 wait 300
 tables

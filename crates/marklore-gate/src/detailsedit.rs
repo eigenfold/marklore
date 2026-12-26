@@ -1186,7 +1186,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("footnote.md".into(), source.to_string(), None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("footnote.md".into(), source.to_string(), None, style, "test", 18, Default::default(), cx)
         });
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
             let note = TextPath::top(1);

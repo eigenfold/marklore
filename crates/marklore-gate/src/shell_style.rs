@@ -123,6 +123,11 @@ pub(crate) fn tabular_nums() -> gpui::FontFeatures {
     TNUM.clone()
 }
 
+/// The find bar's count, as wide as its longest usual text in the interface font.
+pub(crate) fn find_count_w(ui: &UiScale, window: &Window, cx: &App) -> f32 {
+    chrome_text_width("999/999", ui.sm, window, cx) + space::S1 * 2.0
+}
+
 /// Width one line of chrome text takes in a row: whole pixels, rounded up as its element does.
 pub(crate) fn chrome_text_width(text: &'static str, step: typography::TypeStep, window: &Window, cx: &App) -> f32 {
     let run = TextRun {
@@ -149,35 +154,132 @@ pub(crate) mod typography {
         pub weight_strong: FontWeight,
     }
 
-    pub const CHROME_XS: TypeStep = TypeStep {
-        size: 11.0,
-        line_height: 16.0,
+    pub const EYEBROW_TRACKING_EM: f32 = 0.06;
+}
+
+/// All interface text sizes and text-derived layout heights/widths, derived from
+/// the single `ui_size` setting (read in place, no allocation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UiScale {
+    pub ui: u16,
+    pub xs: typography::TypeStep,
+    pub sm: typography::TypeStep,
+    pub md: typography::TypeStep,
+    pub lg: typography::TypeStep,
+    pub brand_title_size: f32,
+    pub brand_title_lh: f32,
+    pub header_tracking: f32,
+    pub tab_initial_size: f32,
+    pub tab_initial_lh: f32,
+    pub row_h: f32,
+    pub control_h: f32,
+    pub topbar_h: f32,
+    pub peek_win_top_min: f32,
+    pub peek_win_top_default: f32,
+    pub peek_win_top_edit: f32,
+    pub settings_header_h: f32,
+    pub card_header_h: f32,
+    pub peek_footer_h: f32,
+    pub badge_h: f32,
+    pub detail_row_h: f32,
+    pub lib_action_h: f32,
+    pub aimark_badge: f32,
+    pub prop_row_h: f32,
+    pub index_inner_h: f32,
+    pub find_replace_row_offset: f32,
+    pub select_row_est_h: f32,
+    pub editing_toolbar_control: f32,
+    pub editing_toolbar_source_top: f32,
+    pub editing_toolbar_find_clearance: f32,
+    pub style_width_zh: f32,
+    pub style_width_en: f32,
+    pub image_bar_label_w: f32,
+    /// The find bar besides its input and its count (`find_count_w`).
+    pub find_edit_chrome_w: f32,
+    /// Without its text button (`源码`), which is as wide as its text.
+    pub find_read_chrome_w: f32,
+}
+
+pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
+    use gpui::FontWeight;
+    let u = ui_size as f32;
+    let xs_size = u - 1.0;
+    let sm_size = u;
+    let md_size = u + 1.0;
+    let lg_size = u + 4.0;
+    let xs = typography::TypeStep {
+        size: xs_size,
+        line_height: (xs_size * 1.45).round(),
         weight: FontWeight::NORMAL,
         weight_strong: FontWeight::NORMAL,
     };
-
-    pub const CHROME_SM: TypeStep = TypeStep {
-        size: 12.0,
-        line_height: 16.0,
+    let sm = typography::TypeStep {
+        size: sm_size,
+        line_height: (sm_size * 1.35).round(),
         weight: FontWeight::NORMAL,
         weight_strong: FontWeight::NORMAL,
     };
-
-    pub const CHROME_MD: TypeStep = TypeStep {
-        size: 13.0,
-        line_height: 20.0,
+    let md = typography::TypeStep {
+        size: md_size,
+        line_height: ((md_size * 1.5) / 2.0).round() * 2.0,
         weight: FontWeight::NORMAL,
         weight_strong: FontWeight::SEMIBOLD,
     };
-
-    pub const CHROME_LG: TypeStep = TypeStep {
-        size: 16.0,
-        line_height: 24.0,
+    let lg = typography::TypeStep {
+        size: lg_size,
+        line_height: (lg_size * 1.5).round(),
         weight: FontWeight::SEMIBOLD,
         weight_strong: FontWeight::SEMIBOLD,
     };
+    let brand_title_size = u * 2.0;
+    let brand_title_lh = (brand_title_size * 4.0 / 3.0).round();
+    let tab_initial_size = u + 1.0;
+    let tab_initial_lh = (tab_initial_size * 1.3).round();
+    let row_h = md.line_height + space::S2;
+    let control_h = md.line_height + space::S3;
+    let topbar_h = control_h + space::S2;
+    UiScale {
+        ui: ui_size,
+        xs,
+        sm,
+        md,
+        lg,
+        brand_title_size,
+        brand_title_lh,
+        header_tracking: xs_size * typography::EYEBROW_TRACKING_EM,
+        tab_initial_size,
+        tab_initial_lh,
+        row_h,
+        control_h,
+        topbar_h,
+        peek_win_top_min: topbar_h + space::S2,
+        peek_win_top_default: topbar_h + space::S3,
+        peek_win_top_edit: topbar_h + control_h + space::S3,
+        settings_header_h: lg.line_height + space::S6,
+        card_header_h: md.line_height + space::S4,
+        peek_footer_h: xs.line_height + space::S3,
+        badge_h: xs.line_height + space::S1,
+        detail_row_h: md.line_height + xs.line_height + space::S2,
+        lib_action_h: control_h + space::S1,
+        aimark_badge: xs.line_height,
+        prop_row_h: row_h + space::INSET_HAIR,
+        index_inner_h: row_h - 2.0 * index_page::ROW_BORDER,
+        find_replace_row_offset: row_h + space::S1,
+        select_row_est_h: row_h + space::INSET_HAIR,
+        editing_toolbar_control: row_h,
+        editing_toolbar_source_top: topbar_h + space::S2,
+        // The find bar's top and padding and one row of its fields and icons, less the toolbar's own top.
+        editing_toolbar_find_clearance: space::S2 + 2.0 * space::S1 + row_h.max(crate::icons::STANDARD_BOX) - editing_toolbar::TOP,
+        style_width_zh: (76.0 * sm.size / 12.0).ceil(),
+        style_width_en: (100.0 * sm.size / 12.0).ceil(),
+        image_bar_label_w: (56.0 * xs.size / 11.0).ceil(),
+        find_edit_chrome_w: 232.0,
+        find_read_chrome_w: 112.0,
+    }
+}
 
-    pub const EYEBROW_TRACKING_EM: f32 = 0.06;
+pub(crate) fn ui_scale() -> UiScale {
+    ui_scale_for(crate::settings::with_current(|s| s.ui_size))
 }
 
 /// Chrome spacing grid (`DESIGN.md` §5): `4 px` multiples only (`2 px` strictly
@@ -197,11 +299,8 @@ pub(crate) mod space {
 /// Chrome component layout geometry (`DESIGN.md` §5 & §11).
 #[allow(dead_code)]
 pub(crate) mod layout {
-    pub const TOPBAR_H: f32 = 40.0;
     pub const TOPBAR_PAD_X: f32 = 8.0;
     pub const TOPBAR_GAP: f32 = 4.0;
-    pub const CONTROL_H: f32 = 32.0;
-    pub const ROW_H: f32 = 28.0;
 
     pub const SIDEBAR_W_WIDE: f32 = 224.0;
     pub const SIDEBAR_W_MED: f32 = 188.0;
@@ -229,17 +328,12 @@ pub(crate) mod layout {
     pub const MATH_POP_DISPLAY_MIN_W: f32 = 320.0;
     pub const MATH_POP_DISPLAY_MAX_W: f32 = 440.0;
 
-    /// The image bar (`imgedit.rs`): its width and its label column.
+    /// The image bar's width (`imgedit.rs`).
     pub const IMAGE_BAR_W: f32 = 360.0;
-    pub const IMAGE_BAR_LABEL_W: f32 = 56.0;
 
     /// Find bar sizing (`find.rs`, `DESIGN.md` §11).
     pub const FIND_INPUT_W: f32 = 200.0;
     pub const FIND_INPUT_MIN_W: f32 = 64.0;
-    pub const FIND_CHROME_W: f32 = 192.0;
-    pub const FIND_EDIT_CHROME_W: f32 = 284.0;
-    pub const FIND_READ_CHROME_W: f32 = 204.0;
-    pub const FIND_REPLACE_ROW_OFFSET: f32 = ROW_H + super::space::S1;
     pub const FIND_MIN_TOTAL_W: f32 = 280.0;
 
     /// Settings & dialog responsive thresholds (`settings_ui.rs`, `dialog.rs`).
@@ -259,7 +353,6 @@ pub(crate) mod layout {
     /// + badge + 12 px scrollbar lane), badges hang in the right margin outside
     /// the text column. Narrower viewports pre-reserve `BACKLINK_BADGE_SLOT_W` on
     /// badgeable blocks from frame 0 so badge arrival never reflows text.
-    pub const BACKLINK_BADGE_H: f32 = 20.0;
     pub const BACKLINK_BADGE_MARGIN_MIN: f32 = 64.0;
     pub const BACKLINK_BADGE_SLOT_W: f32 = 56.0;
 
@@ -270,11 +363,6 @@ pub(crate) mod layout {
     pub const PEEK_WIN_MIN_H: f32 = 200.0;
     pub const PEEK_WIN_MAX_W: f32 = 840.0;
     pub const PEEK_WIN_MARGIN: f32 = 12.0;
-    pub const PEEK_WIN_TOP_MIN: f32 = 48.0;
-    pub const PEEK_WIN_TOP_DEFAULT: f32 = 52.0;
-    pub const PEEK_WIN_TOP_EDIT: f32 = 84.0;
-    pub const PEEK_WIN_HEADER_H: f32 = 36.0;
-    pub const PEEK_WIN_FOOTER_H: f32 = 28.0;
     pub const PEEK_WIN_EDGE_HIT: f32 = 8.0;
     pub const PEEK_WIN_CORNER_HIT: f32 = 16.0;
     pub const PEEK_WIN_OUTER_PAD: f32 = 4.0;
@@ -318,11 +406,6 @@ pub(crate) mod editing_toolbar {
     use super::*;
 
     pub const TOP: f32 = 4.0;
-    pub const CONTROL: f32 = 28.0;
-    pub const SOURCE_TOP: f32 = 48.0;
-    pub const STYLE_WIDTH: f32 = 76.0;
-    pub const STYLE_WIDTH_EN: f32 = 100.0;
-    pub const FIND_CLEARANCE: f32 = 40.0;
 
     pub fn surface<E: Styled>(el: E, theme: Theme) -> E {
         let p = palette_for(theme);
@@ -603,7 +686,7 @@ pub(crate) mod motion {
 #[allow(dead_code)]
 pub(crate) fn toast_frame(theme: Theme, cx: &App) -> gpui::Div {
     let p = palette_for(theme);
-    let md = typography::CHROME_MD;
+    let md = ui_scale().md;
     elevation::apply_depth(
         gpui::div()
             .px(px(space::S4))
@@ -654,9 +737,7 @@ pub(super) mod sidebar {
     pub const HEADER_HEIGHT: f32 = 32.;
     pub const HEADER_LEFT: f32 = 30.;
     pub const HEADER_RIGHT: f32 = 5.;
-    pub const HEADER_FONT: f32 = 11.;
     pub const HEADER_WEIGHT: FontWeight = FontWeight::NORMAL;
-    pub const HEADER_TRACKING: f32 = HEADER_FONT * 0.06;
     // layout.css .panel-controls, style.css .icon and .ui-icon.
     #[allow(dead_code)]
     pub const TOGGLE_LEFT: f32 = 4.;
@@ -664,8 +745,7 @@ pub(super) mod sidebar {
     pub const TOGGLE_SIZE: f32 = 32.;
     #[allow(dead_code)]
     pub const TOGGLE_ICON: f32 = 18.;
-    // library-index.css #tree, summary, .file and their children.
-    pub const ROW: f32 = super::layout::ROW_H;
+    // library-index.css #tree, summary, .file and their children; a row is `UiScale::row_h`.
     pub const STEP: f32 = 12.;
     pub const GUIDE: f32 = 1.;
     pub const RADIUS: f32 = super::radius::SM;
@@ -673,15 +753,11 @@ pub(super) mod sidebar {
     pub const ROW_LEFT: f32 = 3.;
     pub const FOLDER_RIGHT: f32 = 4.;
     pub const NOTE_RIGHT: f32 = 6.;
-    pub const FOLDER_LINE: f32 = 20.;
-    pub const NOTE_LINE: f32 = 20.;
     pub const ARROW_COL: f32 = 16.;
     pub const ARROW_HEIGHT: f32 = 14.;
     pub const ARROW_SIZE: f32 = crate::icons::COMPACT_GLYPH;
     pub const ARROW_GAP: f32 = 2.;
     pub const DROP_LINE: f32 = super::space::INSET_HAIR;
-    #[allow(dead_code)]
-    pub const FONT: f32 = 12.; // layout.css --navigation-size (settings default).
     pub const ROW_WEIGHT: FontWeight = FontWeight::NORMAL; // layout.css #tree summary / .file
 }
 
@@ -689,7 +765,6 @@ pub(super) mod tabs {
     use gpui::FontWeight;
     use super::{layout, radius, space};
     use crate::icons;
-    pub const BAR_HEIGHT: f32 = layout::TOPBAR_H;
     pub const SMALL_BAR: f32 = 720.;
     /// Up to this width the "临时窗口" label is only its icon.
     pub const TEMPORARY_ICON_ONLY: f32 = 900.;
@@ -707,19 +782,14 @@ pub(super) mod tabs {
     pub const OVERFLOW_EPSILON: f32 = 1.;
     pub const BROWSE_FRACTION: f32 = 0.7;
     pub const BASIS: f32 = 180.;
-    pub const HEIGHT: f32 = layout::CONTROL_H;
     pub const MIN: f32 = 28.;
     pub const ACTIVE_MIN: f32 = 100.;
     pub fn min_width(active: bool, viewport: f32) -> f32 {
         if active && viewport > SMALL_BAR { ACTIVE_MIN } else { MIN }
     }
     pub const RADIUS: f32 = radius::MD;
-    #[allow(dead_code)]
-    pub const FONT: f32 = 11.;
     pub const LABEL_WEIGHT: FontWeight = FontWeight::NORMAL;
     pub const ACTIVE_WEIGHT: FontWeight = FontWeight::NORMAL;
-    #[allow(dead_code)]
-    pub const LINE: f32 = FONT * 1.5;
     pub const LABEL_Y: f32 = space::S1;
     pub const LABEL_LEFT: f32 = space::S3;
     pub const LABEL_RIGHT: f32 = space::S1;
@@ -728,15 +798,10 @@ pub(super) mod tabs {
     pub const NARROW_RIGHT: f32 = 3.;
     pub const FADE: f32 = 9.;
     pub const INITIAL_ONLY: f32 = 32.;
-    #[allow(dead_code)]
-    pub const INITIAL_FONT: f32 = FONT + 1.;
-    #[allow(dead_code)]
-    pub const INITIAL_LINE: f32 = INITIAL_FONT * 1.3;
     pub const CLOSE: f32 = icons::COMPACT_BOX;
     pub const CLOSE_MARGIN: f32 = space::S1;
     pub const CLOSE_ICON: f32 = icons::COMPACT_GLYPH;
     pub const BUTTON_RADIUS: f32 = radius::SM;
-    pub const GROUP_CHIP_H: f32 = 20.0;
     pub const GROUP_CHIP_MAX_W: f32 = 120.0;
     pub const GROUP_CHIP_MIN_W: f32 = 48.0;
     pub const GROUP_CHIP_PAD_X: f32 = space::S2;
@@ -749,7 +814,6 @@ pub(super) mod tabs {
     pub const GROUP_SWATCH_SIZE: f32 = 24.0;
     pub const GROUP_MENU_SWATCH_SIZE: f32 = 20.0;
     pub const GROUP_DOT_SIZE: f32 = space::S2;
-    pub const GROUP_DIALOG_INPUT_H: f32 = layout::CONTROL_H;
     #[allow(dead_code)]
     pub const THEME_BUTTON: f32 = icons::STANDARD_BOX;
     #[allow(dead_code)]
@@ -776,7 +840,6 @@ pub(crate) mod winchrome {
 pub(super) mod outline {
     // layout.css #right-sidebar, #outline, #outline button, and header clearances.
     pub const OVERLAY_MAX_RIGHT: f32 = 900.;
-    pub const ROW_MIN_H: f32 = 28.;
     pub const INDENT_BASE: f32 = 13.; // 12 px padding + 1 px transparent button border.
     pub const INDENT_STEP: f32 = 12.;
     pub const ROW_Y: f32 = 4.;
@@ -793,9 +856,6 @@ pub(super) mod outline {
 
 pub(super) mod breadcrumb {
     // breadcrumb.css .note-breadcrumb, .bc-item, .bc-sep, .breadcrumb-menu.
-    #[allow(dead_code)]
-    pub const FONT: f32 = 11.;
-    pub const LINE: f32 = 20.;
     pub const ITEM_MAX_W: f32 = 240.;
     pub const SEP_W: f32 = 16.;
     pub const SEP_BTN_W: f32 = 20.;
@@ -813,10 +873,9 @@ pub(super) mod breadcrumb {
 pub(crate) mod search {
     use gpui::FontWeight;
 
-    use super::{layout, space};
+    use super::space;
 
-    /// The field: a `28 px` recessed input with the `12 px` clear button.
-    pub const BOX_H: f32 = layout::ROW_H;
+    /// The field: a recessed input of `UiScale::row_h` with the `12 px` clear button.
     pub const BOX_PAD_LEFT: f32 = space::S2;
     pub const BOX_PAD_RIGHT: f32 = space::S1 / 2.0;
     pub const BOX_GAP: f32 = space::S1;
@@ -856,17 +915,15 @@ pub(crate) mod search {
 }
 
 /// The start page (Electron's `#home`): one column on `paper`, a title,
-/// three `32 px` action rows and the recent notes as `28 px` list rows.
+/// three action rows (`control_h`) and the recent notes as list rows (`row_h`).
 pub(crate) mod start {
-    use super::{layout, space};
+    use super::space;
 
     /// The column: as wide as a dialog, a little above the middle.
     pub const WIDTH: f32 = 440.0;
     pub const TOP: f32 = 96.0;
     pub const SIDE: f32 = space::S4;
     pub const SECTION_GAP: f32 = space::S6;
-    pub const ACTION_H: f32 = layout::CONTROL_H;
-    pub const ROW_H: f32 = layout::ROW_H;
     pub const ROW_PAD_X: f32 = space::S2;
     pub const ROW_GAP: f32 = space::S2;
     pub const LIST_GAP: f32 = space::S1;
@@ -874,18 +931,14 @@ pub(crate) mod start {
     pub const CLEAR_H: f32 = crate::icons::COMPACT_BOX;
     pub const CLEAR_PAD_X: f32 = space::S2;
     /// With a library open (`#home.with-library`): a wider column from the
-    /// top, the actions on one row of 36 px buttons, four recent notes, then
+    /// top, the actions on one row of buttons (`lib_action_h`), four recent notes, then
     /// the library's contents (`startcontents.rs`).
     pub const LIB_WIDTH: f32 = 620.0;
     pub const LIB_TOP: f32 = 32.0;
-    pub const LIB_ACTION_H: f32 = 36.0;
     pub const LIB_ACTION_PAD_X: f32 = space::S3;
     pub const LIB_RECENT: usize = 4;
     pub const CONTENTS_HEAD_GAP: f32 = 6.0;
-    pub const LOGO_SIZE: f32 = layout::CONTROL_H;
     pub const BRAND_GAP: f32 = space::S3;
-    pub const BRAND_TITLE_SIZE: f32 = space::S6;
-    pub const BRAND_TITLE_LH: f32 = layout::CONTROL_H;
     pub const BRAND_SUBTITLE_GAP: f32 = space::S3;
 }
 
@@ -903,7 +956,6 @@ pub(crate) mod tab_preview {
     pub const PAGE_PAD_X: f32 = space::S3;
     pub const PAGE_PAD_Y: f32 = space::S2;
     pub const FADE_H: f32 = 28.0;
-    pub const NOTE_PX: f32 = 11.0;
     pub const MAX_BLOCKS: usize = 12;
     pub const OPEN_MS: u64 = 450;
     pub const FOLLOW_MS: u64 = 40;
@@ -920,7 +972,6 @@ pub(crate) mod index_page {
     use super::{sidebar, space};
 
     // A list row has the tree's border and the full page disclosure target inside it.
-    pub const INNER_H: f32 = sidebar::ROW - 2.0 * ROW_BORDER;
     pub const TWISTY_W: f32 = sidebar::ROW_LEFT + sidebar::ARROW_COL + sidebar::ARROW_GAP;
     pub const ROW_BORDER: f32 = 1.0;
     pub const EXCERPT_HOVER_GAP: f32 = space::S3;
@@ -937,18 +988,46 @@ mod tests {
 
     #[test]
     fn typography_and_grid_tokens_match_design_spec() {
-        assert_eq!(typography::CHROME_XS.size, 11.0);
-        assert_eq!(typography::CHROME_XS.line_height, 16.0);
-        assert_eq!(typography::CHROME_XS.weight_strong, FontWeight::NORMAL);
-        assert_eq!(typography::CHROME_SM.size, 12.0);
-        assert_eq!(typography::CHROME_SM.line_height, 16.0);
-        assert_eq!(typography::CHROME_SM.weight_strong, FontWeight::NORMAL);
-        assert_eq!(typography::CHROME_MD.size, 13.0);
-        assert_eq!(typography::CHROME_MD.line_height, 20.0);
-        assert_eq!(typography::CHROME_MD.weight_strong, FontWeight::SEMIBOLD);
-        assert_eq!(typography::CHROME_LG.size, 16.0);
-        assert_eq!(typography::CHROME_LG.line_height, 24.0);
-        assert_eq!(typography::CHROME_LG.weight, FontWeight::SEMIBOLD);
+        let ui = ui_scale_for(12);
+        assert_eq!(ui.xs.size, 11.0);
+        assert_eq!(ui.xs.line_height, 16.0);
+        assert_eq!(ui.xs.weight_strong, FontWeight::NORMAL);
+        assert_eq!(ui.sm.size, 12.0);
+        assert_eq!(ui.sm.line_height, 16.0);
+        assert_eq!(ui.sm.weight_strong, FontWeight::NORMAL);
+        assert_eq!(ui.md.size, 13.0);
+        assert_eq!(ui.md.line_height, 20.0);
+        assert_eq!(ui.md.weight_strong, FontWeight::SEMIBOLD);
+        assert_eq!(ui.lg.size, 16.0);
+        assert_eq!(ui.lg.line_height, 24.0);
+        assert_eq!(ui.lg.weight, FontWeight::SEMIBOLD);
+        assert_eq!(ui.brand_title_size, 24.0);
+        assert_eq!(ui.brand_title_lh, 32.0);
+        assert!((ui.header_tracking - 0.66).abs() < 1e-4);
+        assert_eq!(ui.tab_initial_size, 13.0);
+        assert_eq!(ui.tab_initial_lh, 17.0);
+        let ui10 = ui_scale_for(10);
+        assert_eq!((ui10.xs.size, ui10.sm.size, ui10.md.size, ui10.lg.size), (9.0, 10.0, 11.0, 14.0));
+        assert_eq!((ui10.xs.line_height, ui10.sm.line_height, ui10.md.line_height, ui10.lg.line_height), (13.0, 14.0, 16.0, 21.0));
+        assert_eq!((ui10.row_h, ui10.control_h, ui10.topbar_h, ui10.peek_footer_h), (24.0, 28.0, 36.0, 25.0));
+        // The find bar's icons keep their size, so the toolbar below it does not come closer.
+        assert_eq!((ui10.editing_toolbar_find_clearance, ui.editing_toolbar_find_clearance), (40.0, 40.0));
+        // Exact match at ui=12 to every pre-t626 default metric.
+        assert_eq!((ui.row_h, ui.control_h, ui.topbar_h), (28.0, 32.0, 40.0));
+        assert_eq!((ui.peek_win_top_min, ui.peek_win_top_default, ui.peek_win_top_edit), (48.0, 52.0, 84.0));
+        assert_eq!((ui.settings_header_h, ui.card_header_h, ui.peek_footer_h, ui.badge_h), (48.0, 36.0, 28.0, 20.0));
+        assert_eq!((ui.detail_row_h, ui.lib_action_h, ui.aimark_badge, ui.prop_row_h), (44.0, 36.0, 16.0, 30.0));
+        assert_eq!((ui.index_inner_h, ui.find_replace_row_offset, ui.select_row_est_h), (26.0, 32.0, 30.0));
+        assert_eq!((ui.style_width_zh, ui.style_width_en, ui.image_bar_label_w), (76.0, 100.0, 56.0));
+        assert_eq!((ui.find_edit_chrome_w, ui.find_read_chrome_w), (232.0, 112.0));
+        let ui14 = ui_scale_for(14);
+        assert_eq!((ui14.xs.size, ui14.sm.size, ui14.md.size, ui14.lg.size), (13.0, 14.0, 15.0, 18.0));
+        assert_eq!((ui14.row_h, ui14.control_h, ui14.topbar_h), (30.0, 34.0, 42.0));
+        let ui16 = ui_scale_for(16);
+        assert_eq!((ui16.xs.size, ui16.sm.size, ui16.md.size, ui16.lg.size), (15.0, 16.0, 17.0, 20.0));
+        assert_eq!((ui16.xs.line_height, ui16.sm.line_height, ui16.md.line_height, ui16.lg.line_height), (22.0, 22.0, 26.0, 30.0));
+        assert_eq!((ui16.row_h, ui16.control_h, ui16.topbar_h, ui16.peek_footer_h), (34.0, 38.0, 46.0, 34.0));
+        assert_eq!((ui16.style_width_zh, ui16.style_width_en, ui16.image_bar_label_w), (102.0, 134.0, 77.0));
         assert_eq!(sidebar::HEADER_WEIGHT, FontWeight::NORMAL);
         assert_eq!(tabs::ACTIVE_WEIGHT, FontWeight::NORMAL);
         let tnum = tabular_nums();
@@ -1011,7 +1090,7 @@ mod tests {
         assert_eq!(geometry(radius::SM, Kind::Row), (0.0, 4.0, 2.0));
         assert_eq!(geometry(radius::SM, Kind::Line).2, 2.0);
         assert_eq!(layout::POPUP_GAP, space::S2);
-        assert_eq!((editing_toolbar::TOP, editing_toolbar::CONTROL), (4.0, 28.0));
+        assert_eq!(editing_toolbar::TOP, 4.0);
     }
 
     #[test]
@@ -1194,7 +1273,94 @@ mod tests {
         assert!(stderr.contains("popup.rs: [border-2]"), "{stderr}");
         assert!(stderr.contains("tree.rs: [border-2]"), "{stderr}");
         assert!(!stderr.contains("imginsert.rs"), "{stderr}");
+        let _ = std::fs::remove_file(dir.join("popup.rs"));
+        let _ = std::fs::remove_file(dir.join("tree.rs"));
+
+        // Hard [text-size] check covers both chrome and skipped body files, while
+        // allowing shell_style.rs, comments, and #[cfg(test)] mod blocks.
+        std::fs::write(
+            dir.join("shell_style.rs"),
+            "fn ok() { let _ = div().text_size(px(12.0)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ok_comment_test.rs"),
+            "// div().text_size(px(12.0))\n#[cfg(test)]\nmod tests { fn t() { let _ = div().text_size(px(11.0)); } }\n",
+        )
+        .unwrap();
+        let ts_clean = Command::new("bash")
+            .arg(&script)
+            .arg("--dir")
+            .arg(&dir)
+            .arg("--baseline")
+            .arg(&base_ok)
+            .output()
+            .unwrap();
+        assert!(ts_clean.status.success(), "comments, tests, and shell_style.rs must pass [text-size]");
+
+        std::fs::write(dir.join("bad_chrome.rs"), "fn f() { let _ = div().text_size(px(12.0)); }\n").unwrap();
+        std::fs::write(dir.join("bad_assign.rs"), "fn f(s: &mut S) { s.size = px(13.0); }\n").unwrap();
+        std::fs::write(dir.join("rawdraw.rs"), "fn body() { let _ = div().text_size(px(12.5)); }\n").unwrap();
+        // A call over several lines, the code after a test item, and the other forms of a size.
+        std::fs::write(dir.join("bad_multi.rs"), "fn f() {\n    let _ = div()\n        .text_size(\n            px(12.0),\n        );\n}\n").unwrap();
+        std::fs::write(
+            dir.join("after_test.rs"),
+            "#[cfg(test)]\nmod tests {\n    fn t() { let _ = div().text_size(px(11.0)); }\n}\n#[cfg(all(test, feature = \"shot\"))]\nfn helper() {\n    let _ = div().text_size(px(9.0));\n}\nfn f() { let _ = div().text_size(px(10.0)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bad_forms.rs"),
+            "fn a(w: &mut W) { w.set_text_style(Some(14.0)); }\nfn b() -> T { T { font_size: px(13.0) } }\nfn c(w: &W) { w.shape_line(s, px(16.0), &runs, None); }\n",
+        )
+        .unwrap();
+        let ts_fail = Command::new("bash")
+            .arg(&script)
+            .arg("--dir")
+            .arg(&dir)
+            .arg("--baseline")
+            .arg(&base_ok)
+            .output()
+            .unwrap();
+        assert!(!ts_fail.status.success(), "expected exit 1 for text size literals outside shell_style.rs");
+        let ts_err = String::from_utf8_lossy(&ts_fail.stderr);
+        assert!(ts_err.contains("bad_chrome.rs:1 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("bad_assign.rs:1 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("rawdraw.rs:1 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("bad_multi.rs:4 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("after_test.rs:9 [text-size]:"), "{ts_err}");
+        assert!(!ts_err.contains("after_test.rs:3 ") && !ts_err.contains("after_test.rs:7 "), "{ts_err}");
+        for n in 1..=3 {
+            assert!(ts_err.contains(&format!("bad_forms.rs:{n} [text-size]:")), "{ts_err}");
+        }
+        assert!(!ts_err.contains("shell_style.rs"), "{ts_err}");
+        assert!(!ts_err.contains("ok_comment_test.rs"), "{ts_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn fixed_width_controls_fit_zh_and_en_at_ui_16() {
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, cx| {
+            let ui = ui_scale_for(16);
+            // Style trigger has S2 padding left/right + COMPACT_GLYPH chevron + S1 gap.
+            let style_overhead = space::S2 * 2.0 + crate::icons::COMPACT_GLYPH + space::S1;
+            for zh in ["段落", "标题 1", "标题 2", "标题 3", "标题 4", "标题 5", "标题 6"] {
+                let w_zh = chrome_text_width(zh, ui.sm, window, cx) + style_overhead;
+                assert!(w_zh <= ui.style_width_zh, "zh style label {zh} needs {w_zh} > {}", ui.style_width_zh);
+                let en = marklore_core::i18n::lookup_en(zh).unwrap_or(zh);
+                let w_en = chrome_text_width(en, ui.sm, window, cx) + style_overhead;
+                assert!(w_en <= ui.style_width_en, "en style label {en} needs {w_en} > {}", ui.style_width_en);
+            }
+            for zh in ["地址", "替代文字", "图注"] {
+                let w_zh = chrome_text_width(zh, ui.xs, window, cx);
+                assert!(w_zh <= ui.image_bar_label_w, "zh image label {zh} needs {w_zh} > {}", ui.image_bar_label_w);
+                let en = marklore_core::i18n::lookup_en(zh).unwrap_or(zh);
+                let w_en = chrome_text_width(en, ui.xs, window, cx);
+                assert!(w_en <= ui.image_bar_label_w, "en image label {en} needs {w_en} > {}", ui.image_bar_label_w);
+            }
+        });
     }
 }

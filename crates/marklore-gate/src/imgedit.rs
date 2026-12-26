@@ -43,7 +43,7 @@ use crate::editor::Editor;
 use crate::find::{FindInput, FindInputEvent};
 use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side, record_bounds};
 use crate::icons::{self, Icon};
-use crate::shell_style::{layout, radius, space, typography, ui_font};
+use crate::shell_style::{layout, radius, space, ui_font};
 use crate::tooltip::Tooltip;
 
 /// An image about to be taken out, for the caret after it.
@@ -1884,7 +1884,7 @@ impl gpui::Render for ImageOverlayView {
                     self.bar_for = Some(sel.place());
                     p.bar_slot.reset();
                 }
-                let rows_h = layout::ROW_H * (row_count as f32) + space::S1 * (row_count.saturating_sub(1) as f32) + 2.0 * space::S2;
+                let rows_h = crate::shell_style::ui_scale().row_h * (row_count as f32) + space::S1 * (row_count.saturating_sub(1) as f32) + 2.0 * space::S2;
                 let est_w = if p.box_inputs.is_some() { layout::IMAGE_BAR_W } else { f32::from(b.size.width) };
                 let anchor_bottom = sel.caption_bounds.map_or(b.bottom(), |cb| cb.bottom().max(b.bottom()));
                 let anchor = Bounds::from_corners(b.origin, point(b.right(), anchor_bottom));
@@ -1952,10 +1952,10 @@ fn image_bar_element(
     let has_layout_row = alone || reset || beside || take_out;
     let p = crate::theme::palette();
     let bp = crate::theme::bubble_palette();
-    let md = typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
 
     let mut box_col = div().flex().flex_col().gap(px(space::S1));
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     if let Some((src, alt, title)) = box_inputs {
         // One labelled, full-width input per row; the label column is fixed.
         let field = |input: &Entity<FindInput>, id: &'static str, label: &'static str, tip: &'static str| {
@@ -1970,7 +1970,7 @@ fn image_bar_element(
                 .child(
                     div()
                         .flex_none()
-                        .w(px(layout::IMAGE_BAR_LABEL_W))
+                        .w(px(crate::shell_style::ui_scale().image_bar_label_w))
                         .text_size(px(xs.size))
                         .line_height(px(xs.line_height))
                         .text_color(p.muted)
@@ -1981,7 +1981,7 @@ fn image_bar_element(
                         .id(id)
                         .flex_1()
                         .min_w_0()
-                        .h(px(layout::ROW_H))
+                        .h(px(crate::shell_style::ui_scale().row_h))
                         .px(px(space::S2))
                         .rounded(px(radius::SM))
                         .bg(p.bg)
@@ -2021,7 +2021,7 @@ fn image_bar_element(
             .relative()
             .flex_none()
             .ml_auto()
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .flex()
@@ -2740,7 +2740,7 @@ mod tests {
         let (pane, vcx) = cx.add_window_view(|_, cx| Pane {
             editor: cx.new(|cx| {
                 let style = crate::editor::state_tests::test_style();
-                Editor::from_text("image.md".into(), "![A](a.png)\n".into(), None, style, "test", 100, "".into(), cx)
+                Editor::from_text("image.md".into(), "![A](a.png)\n".into(), None, style, "test", 18, "".into(), cx)
             }),
             covered: true,
         });
@@ -3672,11 +3672,11 @@ mod tests {
             crate::find::bind_keys(cx);
             crate::shell::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings = dir.join("settings.cfg");
         let win = cx.add_window(move |window, cx| {
             window.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(note), Default::default(), style, "test", 100, settings, window, cx)
+            crate::shell::Shell::new(Some(note), Default::default(), style, "test", 18, settings, window, cx)
         });
         let editor = win.update(cx, |shell, window, cx| {
             let editor = shell.editor().cloned().expect("the note is open");

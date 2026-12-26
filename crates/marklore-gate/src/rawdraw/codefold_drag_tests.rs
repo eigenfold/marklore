@@ -48,7 +48,7 @@ fn open(cx: &mut gpui::TestAppContext, mode: Mode) -> (Entity<Editor>, &mut Visu
 fn open_text(cx: &mut gpui::TestAppContext, mode: Mode, text: String) -> (Entity<Editor>, &mut VisualTestContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
     let (ed, vcx) = cx.add_window_view(|_, cx| {
-        Editor::from_text(PathBuf::from("Note.md"), text, None, style(), "test", 100, PathBuf::new(), cx)
+        Editor::from_text(PathBuf::from("Note.md"), text, None, style(), "test", 18, PathBuf::new(), cx)
     });
     vcx.update(|w, cx| {
         ed.update(cx, |e, cx| {

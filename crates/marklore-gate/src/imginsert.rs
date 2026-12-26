@@ -264,12 +264,12 @@ pub(crate) fn format_drop_errors(errors: &[String]) -> Option<String> {
 }
 
 pub(crate) fn window_drop_overlay_box() -> gpui::Div {
-    use crate::shell_style::{layout, radius, space, typography};
+    use crate::shell_style::{radius, space};
     let d = crate::theme::drop_overlay();
-    let lg = typography::CHROME_LG;
+    let lg = crate::shell_style::ui_scale().lg;
     div()
         .absolute()
-        .top(px(layout::TOPBAR_H + space::S2))
+        .top(px(crate::shell_style::ui_scale().topbar_h + space::S2))
         .left(px(space::S2))
         .right(px(space::S2))
         .bottom(px(space::S2))

@@ -906,8 +906,9 @@ fn group_chip_element(
         tip.push_str(&tf!(" · 当前：{an}", an => an));
     }
 
-    let tab_font = crate::settings::current().tab_size as f32;
-    let tab_line = tab_font * 1.5;
+    let ui = crate::shell_style::ui_scale();
+    let tab_font = ui.sm.size;
+    let tab_line = ui.sm.line_height;
     let focus = get_group_focus(shell_ent, &gid, cx);
     let focused_kb = focus.is_focused(window) && window.last_input_was_keyboard();
 
@@ -991,7 +992,7 @@ fn group_chip_element(
         .flex_none()
         .relative()
         .max_w(px(css::GROUP_CHIP_MAX_W))
-        .h(px(css::GROUP_CHIP_H))
+        .h(px(crate::shell_style::ui_scale().badge_h))
         .ml(px(css::GROUP_CHIP_ML))
         .px(px(css::GROUP_CHIP_PAD_X))
         .rounded(px(css::GROUP_CHIP_RADIUS))
@@ -1165,10 +1166,11 @@ fn tab_element(
         let width = f32::from(size.width);
         let narrow = width <= css::NARROW;
         let initial = width <= css::INITIAL_ONLY;
-        let tab_font = crate::settings::current().tab_size as f32;
-        let tab_line = tab_font * 1.5;
-        let initial_font = tab_font + 1.;
-        let initial_line = initial_font * 1.3;
+        let ui = crate::shell_style::ui_scale();
+        let tab_font = ui.sm.size;
+        let tab_line = ui.sm.line_height;
+        let initial_font = ui.tab_initial_size;
+        let initial_line = ui.tab_initial_lh;
         let mut label = div().relative().min_w_0().h_full().flex_1().flex().items_center()
             .overflow_hidden().border_1().border_color(p.ink.opacity(0.))
             .text_size(px(tab_font)).line_height(px(tab_line))
@@ -1330,7 +1332,7 @@ fn tab_element(
         })
         .flex_initial().flex_basis(px(css::BASIS)).w(px(css::BASIS))
         .min_w(px(css::min_width(active, viewport)))
-        .h(px(css::HEIGHT)).rounded(px(css::RADIUS)).border_1().cursor_pointer()
+        .h(px(crate::shell_style::ui_scale().control_h)).rounded(px(css::RADIUS)).border_1().cursor_pointer()
         .border_color(if bright { p.line } else { p.ink.opacity(0.) })
         .bg(if bright { p.tab_active } else { p.tab_inactive })
         .text_color(if bright { p.ink } else { p.muted })
@@ -1964,7 +1966,7 @@ impl Render for TabStripView {
                     .flex_basis(px(css::BASIS))
                     .w(px(css::BASIS))
                     .min_w(px(css::min_width(false, viewport)))
-                    .h(px(css::HEIGHT))
+                    .h(px(crate::shell_style::ui_scale().control_h))
                     .into_any_element(),
             })
             .collect();
@@ -2086,9 +2088,9 @@ impl Render for TabStripView {
 
 /// The label of a window started by opening a file: its tabs are not kept.
 fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
-    use crate::shell_style::{space, typography};
+    use crate::shell_style::space;
     let p = crate::theme::palette();
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let label = t("临时窗口");
     let wide = viewport > css::TEMPORARY_ICON_ONLY;
     icons::standard_icon_box("temporary-window", Icon::Clock, p.accent)
@@ -2115,11 +2117,11 @@ fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
 
 /// Width of `temporary_button` at this window width.
 fn temporary_width(viewport: f32, window: &Window, cx: &App) -> f32 {
-    use crate::shell_style::{chrome_text_width, typography};
+    use crate::shell_style::chrome_text_width;
     if viewport <= css::TEMPORARY_ICON_ONLY {
         return icons::STANDARD_BOX;
     }
-    let label = chrome_text_width(t("临时窗口"), typography::CHROME_SM, window, cx);
+    let label = chrome_text_width(t("临时窗口"), crate::shell_style::ui_scale().sm, window, cx);
     2.0 * space::S2 + icons::STANDARD_GLYPH + space::S1 + label
 }
 
@@ -2317,7 +2319,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         .children(width_el)
         .children(theme_el)
         .child(settings_el);
-    div().id("app-topbar").relative().h(px(css::BAR_HEIGHT)).flex_none().w_full().flex().items_center().gap(px(gap))
+    div().id("app-topbar").relative().h(px(crate::shell_style::ui_scale().topbar_h)).flex_none().w_full().flex().items_center().gap(px(gap))
         .pl(px(css::bar_padding(viewport) + inset))
         .pr(px(if own { 0.0 } else { css::bar_padding(viewport) }))
         .font(ui_font(cx)).bg(chrome.panel).border_b_1().border_color(chrome.line)
@@ -2376,7 +2378,7 @@ mod tests {
         };
         let path = std::env::temp_dir().join(format!("marklore-topbar-width-test-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            crate::shell::Shell::new(None, Default::default(), style, "test", 100, path, window, cx)
+            crate::shell::Shell::new(None, Default::default(), style, "test", 18, path, window, cx)
         });
         vcx.update(|w, cx| shell.update(cx, |s, cx| s.new_note(w, cx)));
         let mut shown_at = |width: f32| {

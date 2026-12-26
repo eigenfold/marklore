@@ -169,7 +169,7 @@ pub(super) fn dock_header_sample(any: AnyWindowHandle, arg: &str, cx: &mut App) 
     let l1 = |a: [u8; 3], b: [u8; 3]| -> u32 {
         a[0].abs_diff(b[0]) as u32 + a[1].abs_diff(b[1]) as u32 + a[2].abs_diff(b[2]) as u32
     };
-    let topbar_h = crate::shell_style::layout::TOPBAR_H;
+    let topbar_h = crate::shell_style::ui_scale().topbar_h;
     let tb_top = crate::shell_style::editing_toolbar::TOP;
     let pad_y = crate::shell_style::layout::PANEL_PAD_Y;
     let ref_rgb = mean_rgb(y_range(topbar_h + 1.0, topbar_h + 4.0));

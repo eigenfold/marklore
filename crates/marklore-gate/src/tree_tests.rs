@@ -1309,11 +1309,11 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-peek", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-peek", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib);
@@ -1492,12 +1492,12 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-pin", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-pin", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
@@ -1558,9 +1558,9 @@ mod suite {
                 .expect("tree uniform_list measured")
                 .contents
                 .height;
-            assert_eq!(contents_h, px(dbg.len() as f32 * css::ROW));
+            assert_eq!(contents_h, px(dbg.len() as f32 * crate::shell_style::ui_scale().row_h));
 
-            assert_eq!((css::ROW, css::STEP, css::GUIDE), (28.0, 12.0, 1.0));
+            assert_eq!((crate::shell_style::ui_scale().row_h, css::STEP, css::GUIDE), (28.0, 12.0, 1.0));
             assert!(!tree.row_bounds.borrow().contains_key(&p_root_unlisted));
             let step_px = css::STEP + css::GUIDE;
             let rb = tree.row_bounds.borrow();
@@ -1588,7 +1588,7 @@ mod suite {
                     let qh = q.bounds.size.height.as_f32() / sf;
                     (q.background.as_solid() == Some(line_col)
                         && (qw - css::GUIDE).abs() < 0.1
-                        && (qh - css::ROW).abs() < 0.5
+                        && (qh - crate::shell_style::ui_scale().row_h).abs() < 0.5
                         && (qy - f32::from(deep_b.origin.y)).abs() < 0.5)
                         .then_some(qx - f32::from(list_b.origin.x))
                 })
@@ -1699,9 +1699,9 @@ mod suite {
             assert!(!tree.row_bounds.borrow().contains_key(&lib));
             let sy = tree.scroll_offset_y();
             let list_h = f32::from(tree.scroll.0.borrow().base_handle.bounds().size.height);
-            let last_top = (total_rows - 1) as f32 * css::ROW;
+            let last_top = (total_rows - 1) as f32 * crate::shell_style::ui_scale().row_h;
             assert!(sy > 0.0, "off-screen row scrolled into view");
-            assert!(last_top >= sy - 0.5 && last_top + css::ROW <= sy + list_h + 0.5);
+            assert!(last_top >= sy - 0.5 && last_top + crate::shell_style::ui_scale().row_h <= sy + list_h + 0.5);
         });
 
         // Home, End, PageUp, PageDown are unhandled and leave selection and scroll untouched.
@@ -1923,11 +1923,11 @@ mod suite {
                 crate::treedialogs::bind_keys(cx);
                 bind_keys(cx);
             });
-            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            let style = crate::initial_text_style(&crate::settings::current());
             let (settings_path, lib) = (self.0.join("settings.cfg"), self.path());
             let (shell, vcx) = cx.add_window_view(move |window, cx| {
                 window.set_scroll_layers(false);
-                let mut s = Shell::new(None, Default::default(), style, "test-tree-rows", 100, settings_path, window, cx);
+                let mut s = Shell::new(None, Default::default(), style, "test-tree-rows", 18, settings_path, window, cx);
                 s.sidebar_visible = true;
                 let mut roots = LibraryRoots::default();
                 roots.add(lib);
@@ -2046,9 +2046,9 @@ mod suite {
                 w.draw(cx).clear(cx);
                 let tree = shell.read(cx).tree.as_ref().unwrap();
                 let ix = tree.rows.iter().position(|r| r.input).expect("a box for the name");
-                let top = ix as f32 * css::ROW - tree.scroll_offset_y();
+                let top = ix as f32 * crate::shell_style::ui_scale().row_h - tree.scroll_offset_y();
                 let height = f32::from(tree.scroll.0.borrow().base_handle.bounds().size.height);
-                assert!(top >= -0.5 && top + css::ROW <= height + 0.5, "the box at {top} of {height}");
+                assert!(top >= -0.5 && top + crate::shell_style::ui_scale().row_h <= height + 0.5, "the box at {top} of {height}");
             });
         };
         vcx.update(|w, cx| {
@@ -2149,12 +2149,12 @@ mod suite {
             crate::treedialogs::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = base.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-edit", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-edit", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
@@ -2342,7 +2342,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = std::env::temp_dir().join("marklore-tree-hovered-row").join("settings.cfg");
         // A tree belongs to a shell, so the shell's own context builds it.
         cx.add_window_view(move |window, cx| {
@@ -2354,20 +2354,20 @@ mod suite {
             r1.input = true;
             let r2 = Row::new(mk_entry(&root, "c.md", "C", false, 1), 1);
             tree.rows = vec![r0, r1, r2];
-            let bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), gpui::size(px(200.0), px(css::ROW * 4.0)));
-            let row_pt = |ix: usize| gpui::point(px(20.0), px((ix as f32 + 0.5) * css::ROW));
+            let bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), gpui::size(px(200.0), px(crate::shell_style::ui_scale().row_h * 4.0)));
+            let row_pt = |ix: usize| gpui::point(px(20.0), px((ix as f32 + 0.5) * crate::shell_style::ui_scale().row_h));
 
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), false), Some(0));
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(1), false), None);
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), Some(2));
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(3), false), None);
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(-css::ROW), row_pt(0), false), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(-crate::shell_style::ui_scale().row_h), row_pt(0), false), None);
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), gpui::point(px(250.0), row_pt(0).y), false), None);
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), true), None);
 
             tree.editing = Some(TreeEditing::Rename(root.join("c.md")));
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), None);
-            Shell::new(None, Default::default(), style, "test-tree-hovered-row", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test-tree-hovered-row", 18, settings_path, window, cx)
         });
     }
 
@@ -2403,12 +2403,12 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let lib_for_shell = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-hover", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-hover", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_shell);
@@ -2445,7 +2445,7 @@ mod suite {
             w.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
                     position: pos,
-                    delta: ScrollDelta::Pixels(point(px(0.0), px(-css::ROW * 3.0))),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-crate::shell_style::ui_scale().row_h * 3.0))),
                     modifiers: Modifiers::default(),
                     touch_phase: TouchPhase::Moved,
                     source: Default::default(),
@@ -2632,12 +2632,12 @@ mod suite {
             crate::treedialogs::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = base.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-chain", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-chain", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
@@ -2750,12 +2750,12 @@ mod suite {
             crate::treedialogs::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = base.0.join("settings.cfg");
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-timeout", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-timeout", 18, settings_path, window, cx);
             s.stop_disk_watch();
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
@@ -2956,7 +2956,7 @@ mod suite {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = std::env::temp_dir().join("marklore-tree-name-folded").join("settings.cfg");
         // A tree belongs to a shell, so the shell's own context builds it.
         cx.add_window_view(move |window, cx| {
@@ -2992,7 +2992,7 @@ mod suite {
             tree.rebuild();
             assert!(tree.editing_target_present());
             assert!(tree.folded_pages.is_empty());
-            Shell::new(None, Default::default(), style, "test-tree-name-folded", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test-tree-name-folded", 18, settings_path, window, cx)
         });
     }
 

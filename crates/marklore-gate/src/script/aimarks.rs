@@ -172,7 +172,7 @@ pub(crate) fn script_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut 
                 if id.is_empty() {
                     return Err("expected enter|exit|open:<id>".into());
                 }
-                shell.open_proposal_by_id(id, window, cx);
+                shell.open_proposal_by_id(id, crate::editor::OpenDisposition::Default, window, cx);
             }
             Ok(String::new())
         }).map_err(|e| e.to_string())?,

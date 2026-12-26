@@ -441,14 +441,14 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             }
             let b = pk.card_bounds().map(|r| format!("{:.0},{:.0},{:.0},{:.0}", f32::from(r.origin.x), f32::from(r.origin.y), f32::from(r.size.width), f32::from(r.size.height))).unwrap_or_else(|| "none".into());
             let target = pk.loaded().and_then(|l| l.target_block);
-            Ok(format!("open title={:?} status={:?} target={target:?} zoom={} bounds={b}", pk.title(), pk.status(), pk.zoom_pct()))
+            Ok(format!("open title={:?} status={:?} target={target:?} preview_size={} bounds={b}", pk.title(), pk.status(), pk.preview_size()))
         }).map_err(|e| e.to_string())?,
         "preview-zoom" => {
-            let delta = if arg.trim() == "reset" { 0 } else { arg.trim().parse::<i16>().map_err(|_| format!("bad zoom delta {arg:?}"))? };
+            let delta = if arg.trim() == "reset" { 0 } else { arg.trim().parse::<i16>().map_err(|_| format!("bad size delta {arg:?}"))? };
             let pk = handle.0.read(cx).map_err(|e| e.to_string())?.note_peek().clone();
             Ok(pk.update(cx, |p, cx| {
-                p.zoom(delta, cx);
-                format!("{}%", p.zoom_pct())
+                p.step_preview_size(delta, cx);
+                format!("{} px", p.preview_size())
             }))
         },
         "preview-scroll" => {
@@ -644,8 +644,10 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     None => "closed".to_string(),
                 };
                 format!(
-                    "{panel} | zoom={} theme={} language={} active_lang={} typeface={} weight={} reading_style={} column_width={} table_style={} table_width={} library_placement={} outline_placement={} show_breadcrumb={} navigation_size={} tab_size={} link_preview={} smooth_scroll={} type_markdown={} export_toc={} reading_format={} new_note_properties={} stamp_modified={} property_template={:?}",
-                    cfg.zoom,
+                    "{panel} | body_size={} preview_size={} ui_size={} theme={} language={} active_lang={} typeface={} weight={} reading_style={} column_width={} table_style={} table_width={} library_placement={} outline_placement={} show_breadcrumb={} link_preview={} smooth_scroll={} type_markdown={} export_toc={} reading_format={} new_note_properties={} stamp_modified={} property_template={:?}",
+                    cfg.body_size,
+                    cfg.preview_size,
+                    cfg.ui_size,
                     cfg.theme.as_str(),
                     cfg.language.as_str(),
                     marklore_core::i18n::lang().as_str(),
@@ -658,8 +660,6 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     cfg.library_placement.as_str(),
                     cfg.outline_placement.as_str(),
                     cfg.show_breadcrumb,
-                    cfg.navigation_size,
-                    cfg.tab_size,
                     cfg.link_preview.as_str(),
                     cfg.smooth_scroll.as_str(),
                     cfg.type_markdown,

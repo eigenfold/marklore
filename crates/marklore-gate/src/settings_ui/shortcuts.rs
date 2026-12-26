@@ -76,8 +76,8 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
         ("alt-shift-]", "modes::UnfoldLevel"),
     ]),
     sc("keys-step-link", VIEW, "下一个 / 上一个链接（阅读模式）", &[("tab", "gate::Tab"), ("shift-tab", "gate::ShiftTab")]), // i18n-key
-    sc("keys-zoom", VIEW, "放大 / 缩小", &[("ctrl-=", "gate::ZoomIn"), ("ctrl--", "gate::ZoomOut")]), // i18n-key
-    sc("keys-zoom-reset", VIEW, "重置缩放", &[("ctrl-0", "gate::ZoomReset")]), // i18n-key
+    sc("keys-zoom", VIEW, "增大 / 减小正文字号（1 px）", &[("ctrl-=", "gate::ZoomIn"), ("ctrl--", "gate::ZoomOut")]), // i18n-key
+    sc("keys-zoom-reset", VIEW, "重置正文字号", &[("ctrl-0", "gate::ZoomReset")]), // i18n-key
 
     sc("keys-find", FIND, "在笔记中查找", &[("ctrl-f", "gate::OpenFind")]), // i18n-key
     sc("keys-find-step", FIND, "下一处 / 上一处匹配", &[("f3", "gate::FindNext"), ("shift-f3", "gate::FindPrev")]), // i18n-key
@@ -148,11 +148,11 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
         ("space", "link_preview::PreviewPageDown"),
         ("shift-space", "link_preview::PreviewPageUp"),
     ]),
-    sc("keys-preview-zoom", PREVIEW, "放大 / 缩小预览", &[ // i18n-key
+    sc("keys-preview-zoom", PREVIEW, "增大 / 减小预览字号（1 px）", &[ // i18n-key
         ("ctrl-=", "link_preview::PreviewZoomIn"),
         ("ctrl--", "link_preview::PreviewZoomOut"),
     ]),
-    sc("keys-preview-zoom-reset", PREVIEW, "重置预览缩放", &[("ctrl-0", "link_preview::PreviewZoomReset")]), // i18n-key
+    sc("keys-preview-zoom-reset", PREVIEW, "重置预览字号", &[("ctrl-0", "link_preview::PreviewZoomReset")]), // i18n-key
     sc("keys-preview-history", PREVIEW, "在固定的预览中后退 / 前进", &[ // i18n-key
         ("alt-left", "link_preview::PreviewBack"),
         ("alt-right", "link_preview::PreviewForward"),
@@ -303,7 +303,7 @@ pub(super) fn column(keys: AnyElement, narrow: bool) -> gpui::Div {
 
 pub(super) fn row_control(row: &RowDef, narrow: bool) -> AnyElement {
     let p = crate::theme::palette();
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .flex()
         .min_w_0()

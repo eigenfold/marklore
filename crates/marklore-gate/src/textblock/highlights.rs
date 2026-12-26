@@ -83,7 +83,7 @@ mod tests {
     fn text_and_math_share_a_band_only_within_one_mark_and_line() {
         let mut cx = gpui::TestAppContext::single();
         cx.add_empty_window().update(|window, _| {
-            let style = crate::initial_text_style(&crate::settings::Settings::default(), 1280.0);
+            let style = crate::initial_text_style(&crate::settings::Settings::default());
             let formulas = super::super::Formulas::default();
             let text = |s: &str| Inline::Text { text: s.into(), marks: Default::default() };
             let highlighted = |hex: &str, children| Inline::Html {

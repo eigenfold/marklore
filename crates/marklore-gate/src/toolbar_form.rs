@@ -15,7 +15,7 @@ use crate::dialog::{
 };
 use crate::find::{FindInput, FindInputEvent};
 use crate::shell_style::focus::{self, Kind};
-use crate::shell_style::{layout, radius, space};
+use crate::shell_style::{radius, space};
 
 actions!(
     insert_form,
@@ -810,7 +810,7 @@ impl Editor {
                 .child(div().child(label))
                 .child(
                     div()
-                        .h(px(layout::CONTROL_H))
+                        .h(px(crate::shell_style::ui_scale().control_h))
                         .px(px(space::S2))
                         .bg(p.bg)
                         .border_1()

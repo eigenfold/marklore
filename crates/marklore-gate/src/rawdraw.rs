@@ -2568,7 +2568,7 @@ fn render_frontmatter(keys: usize, style: &TextStyle) -> AnyElement {
         .relative()
         .w_full()
         .py(px(2.0))
-        .text_size(px(12.5))
+        .text_size(px(crate::shell_style::ui_scale().md.size))
         .text_color(style.muted)
         .child(marklore_core::i18n::t_plural(keys, "{n} 项属性 ›", "{n} property ›", "{n} properties ›"))
         .when(cfg!(feature = "shot"), |d| {
