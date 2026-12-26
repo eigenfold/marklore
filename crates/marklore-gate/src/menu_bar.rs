@@ -104,7 +104,7 @@ pub(crate) fn build_menus() -> Vec<gpui::Menu> {
             MenuItem::separator(),
             MenuItem::action(t("增大正文字号"), ZoomIn),
             MenuItem::action(t("减小正文字号"), ZoomOut),
-            MenuItem::action(t("重置正文字号（18 px）"), ZoomReset),
+            MenuItem::action(t("重置正文字号"), ZoomReset),
             MenuItem::separator(),
             MenuItem::action(t("折叠一层"), FoldLevel),
             MenuItem::action(t("展开一层"), UnfoldLevel),

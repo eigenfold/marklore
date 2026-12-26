@@ -321,14 +321,6 @@ impl Editor {
         }
     }
 
-    pub(crate) fn notify_inputs(&self, cx: &mut App) {
-        if let Some(bi) = &self.box_inputs {
-            bi.src.update(cx, |_, cx| cx.notify());
-            bi.alt.update(cx, |_, cx| cx.notify());
-            bi.title.update(cx, |_, cx| cx.notify());
-        }
-    }
-
     pub(crate) fn image_editing(&self) -> bool {
         self.editable && self.modes.mode == crate::modes::Mode::Edit
             && self.modal_dialog.is_none() && !self.shell_modal_open

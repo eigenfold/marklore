@@ -1559,7 +1559,7 @@ impl Shell {
                 crate::tree::TreeEditing::Rename(folder.join(old_name))
             }
         };
-        let size = crate::settings::ui_size_px() as f32;
+        let size = crate::shell_style::ui_scale().sm.size;
         self.tree_input.update(cx, |f, cx| {
             f.set_placeholder("", cx);
             f.set_text_style(Some(size), false, cx);

@@ -153,7 +153,7 @@ pub(crate) mod typography {
 }
 
 /// All interface text sizes and text-derived layout heights/widths, derived from
-/// the single `ui_size` setting (one relaxed atomic load; zero locks/allocs).
+/// the single `ui_size` setting (read in place, no allocation).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct UiScale {
     pub ui: u16,
@@ -277,7 +277,7 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
 }
 
 pub(crate) fn ui_scale() -> UiScale {
-    ui_scale_for(crate::settings::ui_size_px())
+    ui_scale_for(crate::settings::with_current(|s| s.ui_size))
 }
 
 /// Chrome spacing grid (`DESIGN.md` §5): `4 px` multiples only (`2 px` strictly

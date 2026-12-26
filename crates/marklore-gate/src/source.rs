@@ -3137,7 +3137,7 @@ mod tests {
         let (src, vcx) = source_window(&mut cx, "one\n\ntwo\n");
         let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
         let before = src.read_with(vcx, |s, _| s.style.size);
-        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_body_size(24, w, cx)));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(24, cx)));
         vcx.run_until_parked();
         let wanted = ed.read_with(vcx, |e, _| e.style.size);
         assert!(wanted > before);

@@ -739,30 +739,7 @@ impl Shell {
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
             ed.update(cx, |ed, cx| ed.take_body_size(body_size, cx));
         }
-        broadcast_settings_to_other_windows(Some(self.window_id()), cx);
         cx.notify();
-    }
-
-    pub(crate) fn notify_chrome_inputs(&self, cx: &mut Context<Self>) {
-        self.outline_view.update(cx, |_, cx| cx.notify());
-        self.start_contents.update(cx, |_, cx| cx.notify());
-        if let Some(search) = &self.search {
-            search.input.update(cx, |_, cx| cx.notify());
-        }
-        self.settings_search.update(cx, |_, cx| cx.notify());
-        self.tree_input.update(cx, |_, cx| cx.notify());
-        if let Some(gi) = &self.tab_ext.group_input {
-            gi.update(cx, |_, cx| cx.notify());
-        }
-        if let Some(ti) = self.settings_panel.as_ref().and_then(|p| p.template_input.as_ref()) {
-            ti.update(cx, |_, cx| cx.notify());
-        }
-        self.ai_marks.notify_open_inputs(cx);
-    }
-
-    pub(crate) fn sync_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = crate::settings::current();
-        self.apply_settings_in_memory(&next, false, false, false, window, cx);
     }
 
     fn library_membership_changed(&mut self, cx: &mut Context<Self>) {
@@ -1917,26 +1894,6 @@ impl Shell {
     }
 }
 
-pub(crate) fn text_style_layout_changed(prev: &TextStyle, next: &TextStyle) -> bool {
-    prev.size != next.size
-        || prev.font != next.font
-        || prev.mono != next.mono
-        || (prev.line_height - next.line_height).abs() > 1e-4
-        || prev.cjk != next.cjk
-}
-
-pub(crate) fn broadcast_settings_to_other_windows(origin: Option<gpui::WindowId>, cx: &mut App) {
-    cx.defer(move |cx| {
-        for handle in cx.windows() {
-            if origin != Some(handle.window_id())
-                && let Some(wh) = handle.downcast::<Shell>()
-            {
-                let _ = wh.update(cx, |shell, window, cx| shell.sync_from_settings(window, cx));
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2095,17 +2052,17 @@ mod tests {
                 (a, b)
             })
             .unwrap();
-        shell.update(&mut cx, |_, w, cx| a.update(cx, |e, cx| e.set_body_size(20, w, cx))).unwrap();
+        shell.update(&mut cx, |_, _, cx| a.update(cx, |e, cx| e.set_body_size(20, cx))).unwrap();
         cx.run_until_parked();
         shell
-            .update(&mut cx, |s, w, cx| {
+            .update(&mut cx, |s, _, cx| {
                 let size = a.read(cx).style.size;
                 assert_eq!((b.read(cx).body_size, b.read(cx).style.size), (20, size));
                 assert_eq!(s.style.size, size);
                 let new = s.make_editor(dir.join("c.md"), "text\n".into(), None, cx);
                 assert_eq!(new.read(cx).body_size, 20);
                 // The next step starts from the size in force, whichever note it is made in.
-                b.update(cx, |e, cx| e.set_body_size(e.body_size + 1, w, cx));
+                b.update(cx, |e, cx| e.set_body_size(e.body_size + 1, cx));
             })
             .unwrap();
         cx.run_until_parked();
@@ -2218,43 +2175,6 @@ mod tests {
                 assert_eq!(s.note_peek().read(cx).preview_size(), 18);
             })
             .unwrap();
-        drop(cx);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(feature = "shot")]
-    #[test]
-    fn second_window_syncs_body_and_ui_sizes_from_first() {
-        let dir = std::env::temp_dir().join(format!("marklore-two-win-size-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = dir.join("settings.cfg");
-        let mut cx = gpui::TestAppContext::single();
-        let w1 = crate::showcase::tests::headless_shell(&mut cx, cfg.clone(), None, false);
-        let w2 = crate::showcase::tests::headless_shell(&mut cx, cfg, None, false);
-        let ed2 = w2
-            .update(&mut cx, |s, _, cx| {
-                let path = dir.join("b.md");
-                let ed = s.make_editor(path.clone(), "note\n".into(), None, cx);
-                s.insert_tab(path, ed.clone(), false, cx);
-                ed
-            })
-            .unwrap();
-        w1.update(&mut cx, |s, w, cx| {
-            let mut next = crate::settings::current();
-            next.body_size = 22;
-            next.ui_size = 15;
-            s.apply_settings(next, w, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        w2.update(&mut cx, |s, _, cx| {
-            assert_eq!(ed2.read(cx).body_size, 22);
-            assert_eq!(f32::from(ed2.read(cx).style.size), 22.0);
-            assert_eq!(f32::from(s.style.size), 22.0);
-            assert_eq!(crate::settings::ui_size_px(), 15);
-        })
-        .unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }

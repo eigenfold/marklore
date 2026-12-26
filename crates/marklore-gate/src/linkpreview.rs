@@ -2078,7 +2078,6 @@ impl NotePeek {
             self.preview_size = next;
             if next != cur {
                 let _ = crate::settings::save_preview_size(&crate::settings_path(), next);
-                crate::appshell::broadcast_settings_to_other_windows(None, cx);
             }
             if let Some(loaded) = &mut self.loaded {
                 let sz = next as f32;
@@ -2903,7 +2902,7 @@ fn hover_key(hit: &HoveredLink) -> HoverKey {
 }
 
 pub(super) const ZOOM_OUT_TIP: &str = "减小预览字号（-1 px）"; // i18n-key
-pub(super) const ZOOM_RESET_TIP: &str = "重置预览字号（18 px）"; // i18n-key
+pub(super) const ZOOM_RESET_TIP: &str = "重置预览字号"; // i18n-key
 pub(super) const ZOOM_IN_TIP: &str = "增大预览字号（+1 px）"; // i18n-key
 
 fn render_peek_card_body(

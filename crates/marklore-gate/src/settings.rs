@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
-use std::sync::atomic::{AtomicU8, AtomicU32};
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
@@ -26,30 +26,6 @@ pub const UI_SIZE_MIN: u16 = 10;
 pub const UI_SIZE_MAX: u16 = 16;
 pub const UI_SIZE_DEFAULT: u16 = 12;
 pub const PROPERTY_TEMPLATE_MAX_UTF16: usize = 2000;
-
-#[cfg(not(test))]
-static UI_SIZE_PX: AtomicU8 = AtomicU8::new(UI_SIZE_DEFAULT as u8);
-// In tests, of the thread's own window, like `CURRENT`.
-#[cfg(test)]
-thread_local! {
-    static UI_SIZE_PX: std::cell::Cell<u8> = const { std::cell::Cell::new(UI_SIZE_DEFAULT as u8) };
-}
-
-pub(crate) fn set_ui_size_px(size: u16) {
-    let clamped = size.clamp(UI_SIZE_MIN, UI_SIZE_MAX) as u8;
-    #[cfg(not(test))]
-    UI_SIZE_PX.store(clamped, Ordering::Relaxed);
-    #[cfg(test)]
-    UI_SIZE_PX.set(clamped);
-}
-
-pub(crate) fn ui_size_px() -> u16 {
-    #[cfg(not(test))]
-    let sz = UI_SIZE_PX.load(Ordering::Relaxed);
-    #[cfg(test)]
-    let sz = UI_SIZE_PX.get();
-    (sz as u16).clamp(UI_SIZE_MIN, UI_SIZE_MAX)
-}
 
 #[cfg(not(test))]
 static WIDE_COLUMN_BITS: AtomicU32 = AtomicU32::new(0);
@@ -2339,7 +2315,6 @@ pub fn with_current<R>(f: impl FnOnce(&Settings) -> R) -> R {
 }
 
 pub fn set(next: Settings) {
-    set_ui_size_px(next.ui_size);
     marklore_core::read::set_cjk_emphasis(next.cjk_emphasis);
     let changed = with_store(|store| {
         let mut current = store.write().unwrap();

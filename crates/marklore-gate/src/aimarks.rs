@@ -1514,11 +1514,9 @@ impl Shell {
         }
     }
 
-    pub(crate) fn notify_open_inputs(&self, cx: &mut App) {
-        if let Some(input) = self.card.as_ref().and_then(|c| c.input.as_ref()) {
-            input.update(cx, |_, cx| cx.notify());
-        }
-        self.proposals.update(cx, |p, cx| p.notify_open_inputs(cx));
+    /// The rows of an open review take a changed text size.
+    pub(crate) fn remeasure_open_review(&self, cx: &App) {
+        self.proposals.read(cx).remeasure_active_list();
     }
 
     pub(crate) fn remeasure_review_if_active(&self, tab_id: gpui::EntityId, cx: &mut Context<Self>) {

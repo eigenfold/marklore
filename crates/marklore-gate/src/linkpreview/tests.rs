@@ -574,7 +574,7 @@ mod suite {
     #[test]
     fn preview_zoom_labels_and_tooltips_show_px_steps() {
         assert_eq!(ZOOM_OUT_TIP, "减小预览字号（-1 px）");
-        assert_eq!(ZOOM_RESET_TIP, "重置预览字号（18 px）");
+        assert_eq!(ZOOM_RESET_TIP, "重置预览字号");
         assert_eq!(ZOOM_IN_TIP, "增大预览字号（+1 px）");
     }
 

@@ -2075,7 +2075,7 @@ impl Render for TabStripView {
 
 /// The label of a window started by opening a file: its tabs are not kept.
 fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
-    use crate::shell_style::{space};
+    use crate::shell_style::space;
     let p = crate::theme::palette();
     let sm = crate::shell_style::ui_scale().sm;
     let label = t("临时窗口");
@@ -2104,7 +2104,7 @@ fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
 
 /// Width of `temporary_button` at this window width.
 fn temporary_width(viewport: f32, window: &Window, cx: &App) -> f32 {
-    use crate::shell_style::{chrome_text_width};
+    use crate::shell_style::chrome_text_width;
     if viewport <= css::TEMPORARY_ICON_ONLY {
         return icons::STANDARD_BOX;
     }

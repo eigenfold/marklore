@@ -184,7 +184,6 @@ pub struct Editor {
     pub(crate) images: Entity<crate::images::ImageStore>,
     pub(crate) viewport_h: f32,
     pub(crate) list_layout_h: Rc<std::cell::Cell<f32>>,
-    pub(crate) last_vp_w: f32,
     last_list_w: f32,
     pub style: TextStyle,
     pub editable: bool,
@@ -495,7 +494,6 @@ impl Editor {
             images,
             viewport_h: 0.0,
             list_layout_h: Rc::new(std::cell::Cell::new(0.0)),
-            last_vp_w: 0.0,
             last_list_w: 0.0,
             style,
             editable,
@@ -873,7 +871,7 @@ impl Editor {
         }
     }
 
-    pub fn set_body_size(&mut self, next: u16, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_body_size(&mut self, next: u16, cx: &mut Context<Self>) {
         let clamped = next.clamp(crate::settings::BODY_SIZE_MIN, crate::settings::BODY_SIZE_MAX);
         if clamped == self.body_size {
             return;
@@ -930,41 +928,13 @@ impl Editor {
         s: &crate::settings::Settings,
         layout_changed: bool,
         dpr: f32,
-        viewport_w: f32,
         cx: &mut Context<Self>,
     ) {
         self.body_size = s.body_size;
-        self.last_vp_w = viewport_w;
         let p = crate::theme::palette();
         crate::theme::apply_to_text_style(&mut self.style, p);
         crate::settings::apply_to_text_style(&mut self.style, s, dpr, cx);
         self.active = None;
-        self.find_input.update(cx, |_, cx| cx.notify());
-        self.link_input.update(cx, |_, cx| cx.notify());
-        self.color_input.update(cx, |_, cx| cx.notify());
-        self.prop_key_input.update(cx, |_, cx| cx.notify());
-        self.prop_value_input.update(cx, |_, cx| cx.notify());
-        if let Some(f) = &self.find {
-            f.replace_input.update(cx, |_, cx| cx.notify());
-        }
-        if let Some(form) = &self.toolbar.form {
-            form.first.update(cx, |_, cx| cx.notify());
-            if let Some(second) = &form.second {
-                second.update(cx, |_, cx| cx.notify());
-            }
-        }
-        self.img_edit.notify_inputs(cx);
-        if let Some(m) = &self.ctx_menu {
-            m.view.update(cx, |_, cx| cx.notify());
-        }
-        if let Some(ix) = &self.index_view {
-            if let Some(te) = &ix.title_edit {
-                te.input.update(cx, |_, cx| cx.notify());
-            }
-            if let Some(np) = &ix.new_page {
-                np.input.update(cx, |_, cx| cx.notify());
-            }
-        }
         if !self.can_format() {
             self.color_picker.open = None;
             self.link_box = None;
@@ -983,7 +953,7 @@ impl Editor {
             self.places_cache.invalidate();
             self.places_rev = 0;
             self.outline_target = None;
-        self.outline_dirty = true;
+            self.outline_dirty = true;
             self.smooth_scroll.cancel();
             self.scrollbar.cancel(&self.list);
             self.list.remeasure();
@@ -991,26 +961,26 @@ impl Editor {
         cx.notify();
     }
 
-    pub(crate) fn step_body_size(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_body_size(&mut self, delta: i16, cx: &mut Context<Self>) {
         let next = if delta == 0 {
             crate::settings::BODY_SIZE_DEFAULT
         } else {
             (self.body_size as i16 + delta)
                 .clamp(crate::settings::BODY_SIZE_MIN as i16, crate::settings::BODY_SIZE_MAX as i16) as u16
         };
-        self.set_body_size(next, window, cx);
+        self.set_body_size(next, cx);
     }
 
-    fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        self.step_body_size(1, window, cx);
+    fn zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_body_size(1, cx);
     }
 
-    fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.step_body_size(-1, window, cx);
+    fn zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_body_size(-1, cx);
     }
 
-    fn zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
-        self.step_body_size(0, window, cx);
+    fn zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_body_size(0, cx);
     }
 
     fn flat(&self) -> Flat {

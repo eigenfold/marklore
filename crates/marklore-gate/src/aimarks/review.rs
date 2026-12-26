@@ -1957,16 +1957,6 @@ impl Proposals {
         Some(bar.into_any_element())
     }
 
-    pub(crate) fn notify_open_inputs(&mut self, cx: &mut Context<Self>) {
-        if let Some(popup) = &self.reason_popup {
-            popup.input.update(cx, |_, cx| cx.notify());
-        }
-        if let Some(active) = &self.active {
-            active.list.remeasure();
-            cx.notify();
-        }
-    }
-
     pub(crate) fn remeasure_active_list(&self) {
         if let Some(active) = &self.active {
             active.list.remeasure();

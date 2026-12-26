@@ -742,7 +742,7 @@ impl StartContents {
             pending_expand_key: None,
             fold_rev: 0,
             last_had_library: None,
-            nav_size: crate::settings::ui_size_px() as f32,
+            nav_size: crate::shell_style::ui_scale().sm.size,
             cached_vp_h: crate::motion::FOLD_SHORT_PX,
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
@@ -1824,7 +1824,7 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
-        let nav_size = crate::settings::ui_size_px() as f32;
+        let nav_size = crate::shell_style::ui_scale().sm.size;
         let resized = self.nav_size != nav_size;
         if resized {
             self.nav_size = nav_size;

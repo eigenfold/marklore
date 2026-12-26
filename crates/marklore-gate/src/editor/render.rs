@@ -617,7 +617,7 @@ impl Render for Editor {
         if (live || previous_w <= 1.0) && preview_w > 1.0 && (preview_w - previous_w).abs() > 0.5 {
             self.last_list_w = preview_w;
         }
-        self.sync_viewport_style(window.scale_factor(), f32::from(window.viewport_size().width));
+        self.sync_scale_factor(window.scale_factor());
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
         self.sync_cached_hit_positions();
@@ -1078,7 +1078,7 @@ impl Render for Editor {
                             if crate::keys::primary_or_ctrl(&ev.modifiers) {
                                 cx.stop_propagation();
                                 if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
-                                    zoomer.update(cx, |e, cx| e.step_body_size(step, window, cx));
+                                    zoomer.update(cx, |e, cx| e.step_body_size(step, cx));
                                 }
                             } else {
                                 let view = zoomer.read(cx).list.viewport_bounds();

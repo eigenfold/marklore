@@ -97,8 +97,8 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
         "zoom" => {
             let size_px: u16 = arg.trim().parse().map_err(|_| format!("bad body size {arg:?}"))?;
             handle
-                .update(cx, |ed, window, cx| {
-                    ed.set_body_size(size_px, window, cx);
+                .update(cx, |ed, _, cx| {
+                    ed.set_body_size(size_px, cx);
                     format!("{} px", ed.body_size)
                 })
                 .map_err(|e| e.to_string())

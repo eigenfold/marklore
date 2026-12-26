@@ -1473,9 +1473,9 @@ impl Editor {
             .on_action(cx.listener(|e, _: &crate::editor::Save, w, cx| {
                 e.request_save(w, cx);
             }))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomIn, w, cx| e.step_body_size(1, w, cx)))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomOut, w, cx| e.step_body_size(-1, w, cx)))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomReset, w, cx| e.step_body_size(0, w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomIn, _, cx| e.step_body_size(1, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomOut, _, cx| e.step_body_size(-1, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomReset, _, cx| e.step_body_size(0, cx)))
             // Find over the text, with the editor's bar (`find.rs`, `source.rs`).
             .on_action(cx.listener(|e, _: &crate::editor::OpenFind, w, cx| e.open_find(w, cx)))
             .on_action(cx.listener(|e, _: &crate::editor::FindNext, w, cx| {
@@ -1521,12 +1521,8 @@ impl Editor {
         Some(el)
     }
 
-    pub(crate) fn sync_viewport_style(&mut self, dpr: f32, vp_w: f32) {
-        let dpr_changed = (dpr - self.style.dpr).abs() > 0.001;
-        if dpr_changed || (vp_w - self.last_vp_w).abs() > 0.5 {
-            self.last_vp_w = vp_w;
-        }
-        if dpr_changed {
+    pub(crate) fn sync_scale_factor(&mut self, dpr: f32) {
+        if (dpr - self.style.dpr).abs() > 0.001 {
             self.style.dpr = dpr;
             let cfg = crate::settings::current();
             let next_weight = cfg.body_font_weight_px(dpr);

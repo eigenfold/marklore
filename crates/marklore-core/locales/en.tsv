@@ -1361,7 +1361,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 重置图表缩放以适应宽度	Reset zoom to fit width
 重置缩放以适应窗口 (0)	Reset zoom to fit window (0)
 重置预览字号	Reset preview text size
-重置预览缩放	Reset the preview's zoom
 重试	Retry
 铺满正文	Full text width
 链接	Link
@@ -1450,7 +1449,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 源码模式	Source Mode
 放大	Zoom In
 缩小	Zoom Out
-重置缩放	Reset Zoom
 折叠一层	Fold Level
 展开一层	Unfold Level
 后退	Back
@@ -1468,10 +1466,9 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 恢复默认（{default} px）	Reset to default ({default} px)
 增大正文字号	Increase body text size
 减小正文字号	Decrease body text size
-重置正文字号（18 px）	Reset body text size (18 px)
+重置正文字号	Reset body text size
 增大 / 减小正文字号（1 px）	Increase / decrease body text size (1 px)
 增大 / 减小预览字号（1 px）	Increase / decrease preview text size (1 px)
-重置预览字号（18 px）	Reset preview text size (18 px)
 减小预览字号（-1 px）	Decrease preview text size (-1 px)
 增大预览字号（+1 px）	Increase preview text size (+1 px)
 界面字号	Interface text size

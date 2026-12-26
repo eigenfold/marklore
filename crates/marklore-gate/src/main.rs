@@ -623,7 +623,6 @@ fn initial_window_bounds(
 struct RestoredPlacement {
     bounds: WindowBounds,
     display_ix: Option<usize>,
-    layout_width: f32,
 }
 
 fn overlap_area(a: Bounds<gpui::Pixels>, b: Bounds<gpui::Pixels>) -> f32 {
@@ -662,7 +661,6 @@ fn restore_window_bounds(
         return RestoredPlacement {
             bounds: wrap(raw_rect),
             display_ix: None,
-            layout_width: raw_w,
         };
     }
 
@@ -697,22 +695,15 @@ fn restore_window_bounds(
         return RestoredPlacement {
             bounds: wrap(rect),
             display_ix: Some(ix),
-            layout_width: if saved.maximized { area_w } else { w },
         };
     }
 
     let fallback_ix = primary_ix.filter(|&i| i < work_areas.len()).unwrap_or(0);
     let area = work_areas[fallback_ix];
     let rect = initial_window_bounds((saved.width as f32, saved.height as f32), Some(area));
-    let area_w = f32::from(area.size.width).max(1.0);
     RestoredPlacement {
         bounds: wrap(rect),
         display_ix: Some(fallback_ix),
-        layout_width: if saved.maximized {
-            area_w
-        } else {
-            f32::from(rect.size.width)
-        },
     }
 }
 
@@ -735,10 +726,6 @@ fn restore_window_on_display(
         },
         None => restore_window_bounds(saved, work_areas, primary_ix),
     }
-}
-
-fn resolve_startup_style_width(viewport_w: f32, fallback_w: f32) -> f32 {
-    if viewport_w > 1.0 { viewport_w } else { fallback_w }
 }
 
 const STARTUP_SETTLE_BUDGET_MS: u64 = 300;
@@ -1144,7 +1131,7 @@ fn main() {
             && std::env::var_os("MARKLORE_VISIBLE_NOACTIVATE").is_some_and(|v| v == "1");
         #[cfg(not(feature = "shot"))]
         let visible_noactivate = false;
-        let (window_bounds, display_id, w) = resolve_open_placement(explicit_size, scripted, &initial_settings, cx);
+        let (window_bounds, display_id) = resolve_open_placement(explicit_size, scripted, &initial_settings, cx);
         let mut style = initial_text_style(&initial_settings);
         let initial_name = initial_window_name(&cli_paths);
         let title = winchrome::window_title(initial_name.as_deref(), false);
@@ -1329,7 +1316,7 @@ fn resolve_open_placement(
     scripted: bool,
     cfg: &settings::Settings,
     cx: &App,
-) -> (WindowBounds, Option<gpui::DisplayId>, f32) {
+) -> (WindowBounds, Option<gpui::DisplayId>) {
     let requested = resolve_window_size(explicit_size, scripted);
     let displays = cx.displays();
     let work_areas: Vec<_> = displays.iter().map(|d| d.visible_bounds()).collect();
@@ -1351,15 +1338,14 @@ fn resolve_open_placement(
         (
             restored.bounds,
             restored.display_ix.map(|i| displays[i].id()),
-            restored.layout_width,
         )
     } else if scripted {
         let (w, h) = requested;
-        (WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx)), None, w)
+        (WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx)), None)
     } else {
         let work_area = cx.primary_display().map(|d| d.visible_bounds());
         let bounds = initial_window_bounds(requested, work_area);
-        (WindowBounds::Windowed(bounds), None, f32::from(bounds.size.width))
+        (WindowBounds::Windowed(bounds), None)
     }
 }
 
@@ -1479,7 +1465,7 @@ pub(crate) fn open_or_activate_shell_window(
     let (session, kept_session) =
         startup_tabs::startup_sessions(session, cfg.startup_tabs, &incoming, false);
     let recent = appshell::Recent::load(&appshell::recent_path());
-    let (window_bounds, display_id, _w) = resolve_open_placement(None, false, &cfg, cx);
+    let (window_bounds, display_id) = resolve_open_placement(None, false, &cfg, cx);
     let mut style = initial_text_style(&cfg);
     let initial_name = initial_window_name(&paths);
     let title = winchrome::window_title(initial_name.as_deref(), false);
@@ -1568,8 +1554,7 @@ fn initial_window_name(paths: &[PathBuf]) -> Option<String> {
 mod tests {
     use super::{
         Args, RestoredPlacement, has_startup_note, initial_window_bounds, initial_window_name,
-        load_settings, parse_args, resolve_startup_style_width,
-        resolve_window_size, restore_window_bounds, restore_window_on_display, save_settings,
+        load_settings, parse_args, resolve_window_size, restore_window_bounds, restore_window_on_display, save_settings,
         should_defer_startup_show, split_startup_paths, window_min_size,
     };
     use crate::settings::SavedWindowBounds;
@@ -1611,8 +1596,6 @@ mod tests {
         assert_eq!(resolve_window_size(Some((800.0, 600.0)), true), (800.0, 600.0));
         assert_eq!(resolve_window_size(Some((800.0, 600.0)), false), (800.0, 600.0));
         assert_eq!(window_min_size(), Some(size(px(480.0), px(360.0))));
-        assert_eq!(resolve_startup_style_width(1920.0, 1360.0), 1920.0);
-        assert_eq!(resolve_startup_style_width(0.0, 1360.0), 1360.0);
     }
 
     #[test]
@@ -1683,18 +1666,16 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(100.0, 50.0, 1000.0, 700.0)),
                 display_ix: Some(0),
-                layout_width: 1000.0,
             }
         );
 
-        // Maximized restore preserves restore rect and uses monitor work-area width for layout.
+        // Maximized restore preserves restore rect.
         let max_saved = SavedWindowBounds { x: 2000, y: 100, width: 1200, height: 800, maximized: true };
         assert_eq!(
             restore_window_bounds(max_saved, &areas, Some(0)),
             RestoredPlacement {
                 bounds: WindowBounds::Maximized(rect(2000.0, 100.0, 1200.0, 800.0)),
                 display_ix: Some(1),
-                layout_width: 2560.0,
             }
         );
 
@@ -1705,7 +1686,6 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(-1500.0, 120.0, 900.0, 640.0)),
                 display_ix: Some(2),
-                layout_width: 900.0,
             }
         );
 
@@ -1716,7 +1696,6 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(0.0, 0.0, 1920.0, 1040.0)),
                 display_ix: Some(0),
-                layout_width: 1920.0,
             }
         );
         let partial_right = SavedWindowBounds { x: 1500, y: 900, width: 800, height: 500, maximized: false };
@@ -1725,7 +1704,6 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(1120.0, 540.0, 800.0, 500.0)),
                 display_ix: Some(0),
-                layout_width: 800.0,
             }
         );
 
@@ -1736,7 +1714,6 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(20.0, 20.0, 480.0, 360.0)),
                 display_ix: Some(0),
-                layout_width: 480.0,
             }
         );
 
@@ -1747,7 +1724,6 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(460.0, 170.0, 1000.0, 700.0)),
                 display_ix: Some(0),
-                layout_width: 1000.0,
             }
         );
 
@@ -1757,7 +1733,6 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(20.0, 20.0, 480.0, 360.0)),
                 display_ix: None,
-                layout_width: 480.0,
             }
         );
     }
@@ -1777,7 +1752,6 @@ mod tests {
         let at = |ix| RestoredPlacement {
             bounds: WindowBounds::Windowed(rect(1000.0, 50.0, 900.0, 700.0)),
             display_ix: Some(ix),
-            layout_width: 900.0,
         };
         assert_eq!(place(Some("right")), at(1));
         assert_eq!(place(Some("left")), at(0));
@@ -1794,7 +1768,6 @@ mod tests {
             RestoredPlacement {
                 bounds: WindowBounds::Windowed(rect(960.0, 340.0, 900.0, 700.0)),
                 display_ix: Some(1),
-                layout_width: 900.0,
             }
         );
     }
