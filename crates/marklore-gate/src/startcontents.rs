@@ -2927,7 +2927,7 @@ mod tests {
         std::fs::write(&index, "# Course\n\n- [One](Part2/)\n- [Two](Part2/)\n").unwrap();
         let mut cx = gpui::TestAppContext::single();
         let (shell, vcx) = menu_window(&root, &mut cx);
-        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open(&index, w, cx)));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open(&index, OpenDisposition::Default, w, cx)));
         let ed = vcx.update(|_, cx| shell.read(cx).editor().unwrap().clone());
         let draw = |vcx: &mut gpui::VisualTestContext| {
             vcx.run_until_parked();

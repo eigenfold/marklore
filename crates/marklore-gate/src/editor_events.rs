@@ -214,7 +214,7 @@ mod tests {
             assert_eq!(open.kind_name(), "Open");
         }
 
-        let nav = NavAnchor { block: 0, offset_y: 0.0, caret_path: None, caret_at: 0, target_id: None };
+        let nav = NavAnchor { block: 0, in_source: false, offset_y: 0.0, caret_path: None, caret_at: 0, target_id: None };
         let jump = EditorEvent::HeadingJump { origin: nav.clone(), dest: nav };
         assert!(!jump.needs_window());
         assert_eq!(jump.kind_name(), "HeadingJump");

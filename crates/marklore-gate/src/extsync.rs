@@ -148,6 +148,18 @@ impl DiskState {
         self.reread_tasks.remove(&id);
     }
 
+    /// Whether the note is gone from the disk or has another text there.
+    pub(crate) fn differs(&self, id: EntityId) -> bool {
+        self.missing.contains(&id) || self.conflicts.contains_key(&id)
+    }
+
+    /// The note of the editor `id` is closed.
+    pub(crate) fn forget(&mut self, id: EntityId) {
+        self.clear_conflict_and_reread(id);
+        self.missing.remove(&id);
+        self.manual_refresh_tasks.remove(&id);
+    }
+
     pub(crate) fn start_reread(&mut self, id: EntityId, build: impl FnOnce(u64) -> Task<()>) -> u64 {
         self.reread_seq = self.reread_seq.wrapping_add(1);
         let seq = self.reread_seq;
@@ -1002,10 +1014,12 @@ impl Shell {
             held.extend(batch);
             batch = held;
         }
-        let waits = crate::watch::has_open_note_rename(&batch, &paths) && {
+        // The history follows its notes by the same renames.
+        let known: Vec<PathBuf> = paths.into_iter().chain(self.nav_history.paths()).collect();
+        let waits = crate::watch::has_open_note_rename(&batch, &known) && {
             let mut probe = batch.clone();
-            let uncertain = crate::watch::filter_replace_save_renames(&mut probe, &paths);
-            let remaining: Vec<PathBuf> = paths
+            let uncertain = crate::watch::filter_replace_save_renames(&mut probe, &known);
+            let remaining: Vec<PathBuf> = known
                 .iter()
                 .enumerate()
                 .map(|(i, p)| if uncertain.contains(&i) { PathBuf::new() } else { p.clone() })

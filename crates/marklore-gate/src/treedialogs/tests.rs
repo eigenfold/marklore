@@ -184,6 +184,7 @@ mod suite {
         let ed_id = gpui::EntityId::from(1u64);
         let anchor = crate::history::NavAnchor {
             block: 0,
+            in_source: false,
             offset_y: 0.0,
             caret_path: None,
             caret_at: 0,

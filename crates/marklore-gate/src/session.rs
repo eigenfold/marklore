@@ -731,6 +731,7 @@ fn source_restore_anchor(
     };
     crate::history::NavAnchor {
         block,
+        in_source: true,
         offset_y,
         caret_path: None,
         caret_at: 0,
@@ -805,6 +806,7 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
         } else {
             let anchor = crate::history::NavAnchor {
                 block: t.block,
+                in_source: false,
                 offset_y: t.offset_y,
                 caret_path: t.caret.as_ref().map(|(p, _)| p.clone()),
                 caret_at: t.caret.as_ref().map_or(0, |(_, at)| *at),
@@ -1423,6 +1425,7 @@ impl Shell {
             let folds = crate::indexview::normalize_legacy_generated_folds(&st.folds);
             let anchor = crate::history::NavAnchor {
                 block: st.block,
+                in_source: false,
                 offset_y: st.offset_y,
                 caret_path: None,
                 caret_at: 0,
@@ -1599,6 +1602,7 @@ impl Shell {
                         if let Some(ed) = self.tabs[ix].editor().cloned() {
                             let anchor = crate::history::NavAnchor {
                                 block: t.block,
+                                in_source: false,
                                 offset_y: t.offset_y,
                                 caret_path: None,
                                 caret_at: 0,

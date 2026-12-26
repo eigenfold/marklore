@@ -2351,6 +2351,7 @@ impl Editor {
             let top = list.logical_scroll_top();
             return crate::history::NavAnchor {
                 block: top.item_ix,
+                in_source: true,
                 offset_y: f32::from(top.offset_in_item),
                 caret_path: None,
                 caret_at: 0,
@@ -2360,12 +2361,13 @@ impl Editor {
         if self.is_index_view()
             && let Some((block, offset_y)) = self.pending_index_scroll
         {
-            return crate::history::NavAnchor { block, offset_y, caret_path: None, caret_at: 0, target_id };
+            return crate::history::NavAnchor { block, in_source: false, offset_y, caret_path: None, caret_at: 0, target_id };
         }
         let top = self.list.logical_scroll_top();
         let in_index = self.is_index_view();
         crate::history::NavAnchor {
             block: top.item_ix,
+            in_source: false,
             offset_y: f32::from(top.offset_in_item),
             caret_path: (!in_index).then(|| self.caret.path.clone()),
             caret_at: if in_index { 0 } else { self.caret.at },
@@ -2718,6 +2720,7 @@ impl Editor {
             let origin = self.nav_anchor(None);
             let dest = crate::history::NavAnchor {
                 block: path.block,
+                in_source: false,
                 offset_y: 0.0,
                 caret_path: Some(path.clone()),
                 caret_at: 0,
@@ -3417,6 +3420,7 @@ mod outline_jump_tests {
 
         let nav_anchor = crate::history::NavAnchor {
             block: 0,
+            in_source: false,
             offset_y: 0.0,
             caret_path: Some(p0.clone()),
             caret_at: 4,

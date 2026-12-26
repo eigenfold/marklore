@@ -1776,7 +1776,7 @@ pub(super) fn handle_index_activate(
         .and_then(|ix| ix.relocate.as_ref())
         .map(|m| (m.loading, m.selected, !m.choices.is_empty()))
     {
-        if !alt_enter && !loading && has_choices {
+        if !alt_enter && !loading && has_choices && disposition == OpenDisposition::Default {
             actions::apply_relocate_choice(this_ed, selected, cx);
         }
         return;
@@ -1906,6 +1906,10 @@ pub(super) fn handle_index_activate(
             }
         }
     };
+    // A new tab is asked for: nothing but opening will do.
+    if disposition == OpenDisposition::NewTab && !matches!(act, Activate::OpenEntry { .. } | Activate::OpenUnlisted { .. }) {
+        return;
+    }
     match act {
         Activate::OpenEntry {
             path,

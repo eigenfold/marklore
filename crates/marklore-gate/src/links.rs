@@ -1553,6 +1553,7 @@ impl Editor {
             if let Some(orig) = origin {
                 let dest = crate::history::NavAnchor {
                     block: ix,
+                    in_source: false,
                     offset_y: 0.0,
                     caret_path: Some(self.caret.path.clone()),
                     caret_at: self.caret.at,
@@ -1607,6 +1608,7 @@ impl Editor {
         if let Some(orig) = origin {
             let dest = crate::history::NavAnchor {
                 block: ix,
+                in_source: false,
                 offset_y: 0.0,
                 caret_path: Some(self.caret.path.clone()),
                 caret_at: self.caret.at,

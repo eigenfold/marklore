@@ -32,7 +32,8 @@ use marklore_ai::store::Store;
 use marklore_core::edit::{Caret, TextPath};
 use marklore_core::i18n::{t, t_plural, tf};
 
-use crate::editor::Editor;
+use crate::appshell::Opener;
+use crate::editor::{Editor, OpenDisposition, OpenTarget, on_open_click};
 use crate::floating::{Align, BoundsCell, FloatSpec, Side, place_floating, record_bounds, record_scroll_bounds};
 use crate::icons::{self, Icon};
 use crate::linkpreview::{ContentsRow, ContentsSurface};
@@ -781,11 +782,11 @@ impl Shell {
         }, window, cx);
     }
 
-    fn reveal_ai_mark(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn reveal_ai_mark(&mut self, id: &str, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mark) = self.ai_marks.record(id).cloned() else { return };
         self.close_ai_marks(false, window, cx);
         if self.active_path().is_none_or(|p| !same_note(p, &mark.file)) {
-            self.open_note_link(mark.file.clone(), None, window, cx);
+            self.follow_link(OpenTarget::note(&mark.file), disposition, Opener::Elsewhere, window, cx);
         }
         let Some(editor) = self.editor().cloned()
             .filter(|e| same_note(&e.read(cx).file, &mark.file)) else { return };
@@ -1045,7 +1046,7 @@ impl Shell {
                     self.dismiss_ai_run(id, window, cx);
                 }
             }
-            PanelFocus::Mark(id) => self.reveal_ai_mark(&id, window, cx),
+            PanelFocus::Mark(id) => self.reveal_ai_mark(&id, OpenDisposition::Default, window, cx),
             PanelFocus::RemoveMark(id) => self.remove_ai_mark(&id, window, cx),
             PanelFocus::CopyAsk => self.copy_ai_ask(cx),
             PanelFocus::StartRun => self.start_ai_run(window, cx),
@@ -2315,7 +2316,10 @@ impl Shell {
                     .hover(|s| s.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |s, _, w, cx| s.reveal_ai_mark(&id, w, cx)))
+                    .map(|d| {
+                        let open = cx.listener(move |s, ev: &gpui::ClickEvent, w, cx| s.reveal_ai_mark(&id, OpenDisposition::of_click(ev), w, cx));
+                        on_open_click(d, open)
+                    })
                     .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .text_size(px(sm.size)).line_height(px(sm.line_height)).text_color(p.muted).child(one_line(&mark.anchor.quote, 60)))
                     .when(self.ai_marks.lost.contains(&mark.id), |d| d.child(lost_line("ai-mark-row-lost")))

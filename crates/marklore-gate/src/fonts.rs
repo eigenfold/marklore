@@ -830,7 +830,8 @@ mod tests {
     /// #T457: a cluster that asks for emoji presentation (a keycap, a symbol
     /// with U+FE0F) and the usual emoji and sequences shape as colour glyphs
     /// under each of Marklore's fallback stacks, while plain digits and
-    /// letters stay in the text font. Fails with a table of every glyph.
+    /// letters stay in the text font. A keycap is one glyph, whichever way
+    /// round its marks are. Fails with a table of every glyph.
     #[test]
     #[cfg(target_os = "windows")]
     fn emoji_clusters_shape_as_colour_glyphs_under_each_fallback_stack() {
@@ -909,7 +910,9 @@ mod tests {
                 let mut parts = Vec::new();
                 for &(name, start, len, must) in &ranges {
                     let glyphs = glyphs_in(start, len);
-                    let ok = !glyphs.is_empty() && glyphs.iter().all(|(_, g)| g.is_emoji);
+                    let ok = !glyphs.is_empty()
+                        && glyphs.iter().all(|(_, g)| g.is_emoji)
+                        && (glyphs.len() == 1 || !name.starts_with("keycap"));
                     if must && !ok {
                         bad.push(format!("{stack} {name}"));
                     }

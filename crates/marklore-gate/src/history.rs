@@ -27,7 +27,10 @@ pub fn bind_keys(cx: &mut App) {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NavAnchor {
+    /// The block on top, the row of a folder's page, or the line of the source.
     pub block: usize,
+    /// `block` counts lines: Source was shown.
+    pub in_source: bool,
     pub offset_y: f32,
     pub caret_path: Option<TextPath>,
     pub caret_at: usize,
@@ -37,6 +40,7 @@ pub struct NavAnchor {
 impl NavAnchor {
     pub fn same_place(&self, other: &Self) -> bool {
         self.block == other.block
+            && self.in_source == other.in_source
             && self.caret_path == other.caret_path
             && self.caret_at == other.caret_at
             && self.target_id == other.target_id
@@ -265,6 +269,7 @@ mod tests {
             target: id(tab),
             anchor: NavAnchor {
                 block,
+                in_source: false,
                 offset_y: 0.0,
                 caret_path: Some(TextPath::top(block)),
                 caret_at: 0,

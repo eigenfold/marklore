@@ -53,7 +53,7 @@ pub(super) const ROWS: &[RowDef] = &[
         parent: None,
         name: "打开笔记方式", // i18n-key
         note: "从链接、笔记库、搜索或目录页打开笔记时的去向；有未保存改动、Ctrl+点击或中键始终新开标签页", // i18n-key
-        synonyms: "标签页 原地打开 替换 tabs replace in place", // i18n-ignore
+        synonyms: "标签页 原地打开 替换 current tab new tab replace in place", // i18n-ignore
         implemented: true,
     },
     RowDef {

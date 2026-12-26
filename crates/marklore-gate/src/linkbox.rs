@@ -15,7 +15,7 @@ use gpui::{
 use marklore_core::Document;
 use marklore_core::edit::{Caret, TextPath};
 
-use crate::editor::Editor;
+use crate::editor::{Editor, OpenDisposition, on_open_click};
 use crate::find::FindInputEvent;
 use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::shell_style::focus::{self, Kind};
@@ -576,9 +576,10 @@ impl Editor {
 
         if has_href {
             let href = state.target.href.clone();
-            let open_btn = btn("linkbox-open", marklore_core::i18n::t("打开"), LinkBoxFocus::Open).on_click(cx.listener(move |e, _, window, cx| {
+            let open_btn = btn("linkbox-open", marklore_core::i18n::t("打开"), LinkBoxFocus::Open);
+            let open_btn = on_open_click(open_btn, cx.listener(move |e, ev: &gpui::ClickEvent, window, cx| {
                 e.close_link_box(true, window, cx);
-                e.open_link(&href, crate::editor::OpenDisposition::Default, window, cx);
+                e.open_link(&href, OpenDisposition::of_click(ev), window, cx);
             }));
             panel = panel.child(open_btn);
         }
