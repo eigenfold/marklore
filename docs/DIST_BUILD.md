@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1 -OutDir <dist-o
 powershell -ExecutionPolicy Bypass -File scripts\check-installer.ps1 -OutDir <dist-out>
 ```
 
-4. **Install smoke test** (throwaway machine only: installs the setup silently into a per-run folder, checks its files, Start menu shortcut and HKCU uninstall entry, starts the installed and the unzipped portable `Marklore.exe` on a fixture note with a fresh `MARKLORE_DATA_DIR` until the log shows `startup first frame presented`, quits each with `--quit` and expects exit code 0, then runs the quiet uninstall and checks everything is gone; it refuses to run when Marklore Preview is already installed):
+4. **Install smoke test** (throwaway machine only: installs the setup silently into a per-run folder, checks its files, Start menu shortcut and HKCU uninstall entry, starts the installed and the unzipped portable `Marklore.exe` on a fixture note with a fresh `MARKLORE_DATA_DIR` until the log shows `startup first frame presented`, quits each with `--quit` and expects exit code 0, then runs the quiet uninstall and checks everything is gone, and last installs over stand-ins for the older versions; it refuses to run when any version of Marklore is already installed):
 
 ```powershell
 pwsh -File scripts\smoke-install.ps1 -OutDir <dist-out>
@@ -67,6 +67,6 @@ pwsh -File scripts\smoke-install.ps1 -OutDir <dist-out>
 
 ## Release assets
 
-- `Marklore-Setup-v{version}-x64.exe` — per-user NSIS installer (`%LOCALAPPDATA%\Programs\Marklore Preview`, side by side with Electron).
+- `Marklore-Setup-v{version}-x64.exe` — per-user NSIS installer (`%LOCALAPPDATA%\Programs\Marklore`). It removes older versions and keeps notes and settings: `installer/older-versions.nsh`.
 - `Marklore-v{version}-win-x64-portable.zip` — portable archive (`Marklore.exe`, `marklore-mcp.exe`, `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `README.txt`; also what the in-app update downloads; distinct from Electron's `Marklore-v{version}-win-x64.zip`).
 - `SHA256SUMS-v{version}.txt` — SHA-256 checksums covering the setup and portable zip.

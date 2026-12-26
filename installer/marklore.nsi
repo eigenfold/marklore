@@ -1,4 +1,5 @@
-; NSIS installer for Marklore Preview (per-user, side-by-side with Electron).
+; NSIS installer for Marklore (per-user). It replaces the older versions:
+; older-versions.nsh.
 
 !ifndef APP_VERSION
   !error "APP_VERSION must be defined"
@@ -29,15 +30,15 @@ Unicode true
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-!define APP_NAME "Marklore Preview"
+!define APP_NAME "Marklore"
 !define APP_PUBLISHER "eigenfold"
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MarklorePreview"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Marklore"
 ; Must match UNINSTALLER in crates/marklore-core/src/data_dir.rs.
 !define UNINST_EXE "Uninstall Marklore.exe"
 
 Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
-InstallDir "$LOCALAPPDATA\Programs\Marklore Preview"
+InstallDir "$LOCALAPPDATA\Programs\Marklore"
 InstallDirRegKey HKCU "${UNINST_KEY}" "InstallLocation"
 ShowInstDetails show
 ShowUninstDetails show
@@ -45,11 +46,13 @@ ShowUninstDetails show
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "associations.nsh"
+!include "older-versions.nsh"
 
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
 !define MUI_ABORTWARNING
 !define MUI_UNABORTWARNING
+!define MUI_DIRECTORYPAGE_TEXT_TOP "$(MSG_OLDER_VERSIONS)"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Marklore.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "$(MSG_LAUNCH_APP)"
 
@@ -68,11 +71,20 @@ ShowUninstDetails show
 LangString MSG_LAUNCH_APP ${LANG_ENGLISH} "Launch ${APP_NAME}"
 LangString MSG_LAUNCH_APP ${LANG_SIMPCHINESE} "运行 ${APP_NAME}"
 
-LangString MSG_RUNNING_CLOSE ${LANG_ENGLISH} "${APP_NAME} is currently running from this folder. Close it to continue?"
-LangString MSG_RUNNING_CLOSE ${LANG_SIMPCHINESE} "${APP_NAME} 正在此文件夹中运行。是否关闭后继续？"
+LangString MSG_OLDER_VERSIONS ${LANG_ENGLISH} "Setup installs ${APP_NAME} in the folder below. It removes older versions of ${APP_NAME} and keeps your notes and settings."
+LangString MSG_OLDER_VERSIONS ${LANG_SIMPCHINESE} "${APP_NAME} 将安装到下面的文件夹。安装时会移除旧版本，您的笔记和设置都会保留。"
 
-LangString MSG_STILL_RUNNING ${LANG_ENGLISH} "${APP_NAME} is still running from this folder. Please close it and retry."
-LangString MSG_STILL_RUNNING ${LANG_SIMPCHINESE} "${APP_NAME} 仍在此文件夹中运行，请手动关闭后重试。"
+LangString MSG_OTHER_DRIVE ${LANG_ENGLISH} "The preview keeps its settings beside its program, in $PreviewDir. Please choose a folder on that drive."
+LangString MSG_OTHER_DRIVE ${LANG_SIMPCHINESE} "预览版的设置与程序放在一起，位于 $PreviewDir。请选择同一磁盘上的文件夹。"
+
+LangString MSG_OLD_LEFT ${LANG_ENGLISH} "${APP_NAME} is installed, but an older version could not be removed completely:$\r$\n$OldLeft$\r$\n$\r$\nPlease run this setup again. If this message comes back, delete the files of the older version there yourself."
+LangString MSG_OLD_LEFT ${LANG_SIMPCHINESE} "${APP_NAME} 已安装，但有一个旧版本未能完全移除：$\r$\n$OldLeft$\r$\n$\r$\n请再运行一次本安装程序。如果仍出现此提示，请手动删除其中的旧版程序文件。"
+
+LangString MSG_RUNNING_CLOSE ${LANG_ENGLISH} "${APP_NAME} is running from $INSTDIR. Close it to continue?"
+LangString MSG_RUNNING_CLOSE ${LANG_SIMPCHINESE} "${APP_NAME} 正在 $INSTDIR 中运行。是否关闭后继续？"
+
+LangString MSG_STILL_RUNNING ${LANG_ENGLISH} "${APP_NAME} is still running from $INSTDIR. Please quit it, also from its icon in the notification area, and retry."
+LangString MSG_STILL_RUNNING ${LANG_SIMPCHINESE} "${APP_NAME} 仍在 $INSTDIR 中运行。请退出它（包括任务栏通知区域中的图标）后重试。"
 
 LangString MSG_CANNOT_CHANGE ${LANG_ENGLISH} "Cannot change the program files. Close Marklore and the AI connection, check folder permissions and try again."
 LangString MSG_CANNOT_CHANGE ${LANG_SIMPCHINESE} "无法更改程序文件。请关闭 Marklore 和 AI 连接，检查文件夹权限后重试。"
@@ -95,8 +107,31 @@ VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "${APP_NAME} 安装�
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "Copyright (c) 2026 ${APP_PUBLISHER}"
 
+; Offer the folder that a person chose for an older version, unless /D= names
+; one. NSIS takes that off $CMDLINE, so ask Windows for the command line.
 Function .onInit
   SetShellVarContext current
+  ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+  ${If} $0 != ""
+    Return
+  ${EndIf}
+  System::Call 'kernel32::GetCommandLineW() w .r0'
+  ${While} $0 != ""
+    StrCpy $1 $0 4
+    ${If} $1 == " /D="
+      Return
+    ${EndIf}
+    StrCpy $0 $0 "" 1
+  ${EndWhile}
+  Call FindOld
+  ${If} $ElectronDir != ""
+    StrCpy $INSTDIR $ElectronDir
+  ${EndIf}
+  ReadRegStr $0 HKCU "${PREVIEW_KEY}" "InstallLocation"
+  ${If} $0 != ""
+  ${AndIf} $0 != "$LOCALAPPDATA\Programs\Marklore Preview"
+    StrCpy $INSTDIR $0
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit
@@ -268,6 +303,7 @@ Section "$(SEC_MAIN_NAME)" SecMain
   File "/oname=LICENSE" "${APP_LICENSE}"
   File "/oname=THIRD-PARTY-NOTICES.txt" "${APP_NOTICES}"
   IfErrors denied_inst
+  Call CheckOld
   SetOutPath "$INSTDIR"
   !insertmacro markloreEnsureNotRunning "inst"
   !insertmacro markloreRecover denied_inst
@@ -290,6 +326,11 @@ Section "$(SEC_MAIN_NAME)" SecMain
     !insertmacro markloreSaveFile "$INSTDIR\marklore-mcp.exe" "mcp" $6 stage_failed
     !insertmacro markloreSaveFile "$INSTDIR\LICENSE" "license" $7 stage_failed
     !insertmacro markloreSaveFile "$INSTDIR\THIRD-PARTY-NOTICES.txt" "notices" $8 stage_failed
+  ${EndIf}
+  ${If} $ElectronDir == $INSTDIR
+  ${AndIfNot} ${FileExists} "${ELECTRON_OLD}.tmp"
+    ; The new uninstaller takes its name, but this one removes the old version.
+    !insertmacro markloreSaveFile "$INSTDIR\${UNINST_EXE}" "electron" $ElectronSaved stage_failed
   ${EndIf}
   ; Write every file in full before any live name changes.
   !insertmacro markloreStageFile "Marklore.exe" "app" $R3 stage_failed
@@ -388,12 +429,14 @@ Section "$(SEC_MAIN_NAME)" SecMain
   !insertmacro markloreDeleteCopy $6
   !insertmacro markloreDeleteCopy $7
   !insertmacro markloreDeleteCopy $8
+  ${If} $ElectronSaved != ""
+    ; Electron stays, and its own uninstaller goes with it. If this fails, the
+    ; next setup finds the copy.
+    System::Call 'kernel32::MoveFileExW(w "$ElectronSaved", w "$INSTDIR\${UNINST_EXE}", i 1)'
+  ${EndIf}
   Goto denied_inst
 
   installed:
-
-  CreateShortcut "$SMPROGRAMS\Marklore Preview.lnk" "$INSTDIR\Marklore.exe" "" "$INSTDIR\Marklore.exe" 0
-
   SectionGetSize ${SecMain} $0
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -405,6 +448,15 @@ Section "$(SEC_MAIN_NAME)" SecMain
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\${UNINST_EXE}" /S'
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
+
+  Call RemoveElectron
+  Call RemovePreview
+  ; Electron's uninstaller deletes a shortcut of this name.
+  CreateShortcut "$SMPROGRAMS\Marklore.lnk" "$INSTDIR\Marklore.exe" "" "$INSTDIR\Marklore.exe" 0
+  ${If} $OldLeft != ""
+    SetErrorLevel 3 ; installed, but not the only version
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(MSG_OLD_LEFT)" /SD IDOK
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"
@@ -437,8 +489,19 @@ Section "Uninstall"
   Call un.UpdateFiles
   StrCmp $R0 "ready" 0 denied_un
 
-  !insertmacro markloreDeleteChecked "$SMPROGRAMS\Marklore Preview.lnk" denied_un
-  StrCpy $ShortcutAttrs ""
+  ; Another copy can have taken over the entry and the shortcut.
+  ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+  Call un.RealDir
+  StrCpy $R3 $0
+  StrCpy $0 $INSTDIR
+  Call un.RealDir
+  ${If} $0 != $R3
+    StrCpy $R3 ""
+  ${EndIf}
+  ${If} $R3 != ""
+    !insertmacro markloreDeleteChecked "$SMPROGRAMS\Marklore.lnk" denied_un
+    StrCpy $ShortcutAttrs ""
+  ${EndIf}
   !insertmacro markloreDeleteChecked "$INSTDIR\LICENSE" denied_un
   StrCpy $LicenseAttrs ""
   !insertmacro markloreDeleteChecked "$INSTDIR\THIRD-PARTY-NOTICES.txt" denied_un
@@ -447,9 +510,11 @@ Section "Uninstall"
   StrCpy $UninstAttrs ""
   !insertmacro markloreUnregisterIfOurs
 
-  ClearErrors
-  DeleteRegKey HKCU "${UNINST_KEY}"
-  IfErrors denied_un
+  ${If} $R3 != ""
+    ClearErrors
+    DeleteRegKey HKCU "${UNINST_KEY}"
+    IfErrors denied_un
+  ${EndIf}
 
   ; Best-effort removal of empty folders after registration is gone.
   ; Never use /r: keep any user files or portable data\ folder untouched.

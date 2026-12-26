@@ -182,11 +182,12 @@ jobs:
           if-no-files-found: error
 
       # Runs the assets as a user would, on this throwaway runner: silent install,
-      # the installed and the portable app up to their first frame, silent uninstall.
+      # the installed and the portable app up to their first frame, silent uninstall,
+      # and silent installs over stand-ins for the older versions.
       # After the upload so failing assets stay downloadable; the draft needs this job.
       - name: Install, launch and uninstall (smoke test)
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 25
         run: ./scripts/smoke-install.ps1 -OutDir dist
 
   package-macos:

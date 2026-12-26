@@ -43,21 +43,22 @@ if ($hasLog) {
     Check "makensis 0 warnings" ($warnLines.Count -eq 0) ($warnLines -join "; ")
     Check "makensis output setup exe" ($logText -match [regex]::Escape("Marklore-Setup-v$version-x64.exe"))
     Check "Unicode installer" ($logText -match '(?m)^Unicode:\s+true\r?$')
-    Check "InstallDir is per-user Marklore Preview" ($logText -match [regex]::Escape('InstallDir: "$LOCALAPPDATA\Programs\Marklore Preview"'))
+    Check "InstallDir is per-user Marklore" ($logText -match [regex]::Escape('InstallDir: "$LOCALAPPDATA\Programs\Marklore"'))
     Check "English and SimpChinese languages" (($logText -match 'MUI_LANGUAGE.*English' -or $logText -match '2 language tables') -and ($logText -match '2 language tables'))
 
-    $uninstKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MarklorePreview'
+    $uninstKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Marklore'
     foreach ($valName in @('DisplayName', 'DisplayVersion', 'Publisher', 'DisplayIcon', 'InstallLocation', 'EstimatedSize', 'UninstallString', 'QuietUninstallString')) {
         Check "Uninstall key writes $valName" ($logText -match [regex]::Escape("$uninstKey\$valName="))
     }
-    Check "Uninstaller deletes own Uninstall key" ($logText -match [regex]::Escape("DeleteRegKey: $uninstKey"))
+    Check "Uninstaller deletes own Uninstall key" ($logText -match ([regex]::Escape("DeleteRegKey: $uninstKey") + '\r?(\n|$)'))
 
     foreach ($installedFile in @('Marklore.exe', 'marklore-mcp.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
         Check "Installer packs $installedFile" ($logText -match ('->"' + [regex]::Escape($installedFile) + '"'))
         Check "Uninstaller deletes $installedFile" ($logText -match [regex]::Escape("Delete: `"`$INSTDIR\$installedFile`""))
     }
     Check "Uninstaller executable written and deleted" (($logText -match [regex]::Escape('WriteUninstaller: "$R7"')) -and ($logText -match [regex]::Escape('Delete: "$INSTDIR\Uninstall Marklore.exe"')))
-    Check "Start menu shortcut created and deleted" (($logText -match [regex]::Escape('CreateShortcut: "$SMPROGRAMS\Marklore Preview.lnk"')) -and ($logText -match [regex]::Escape('Delete: "$SMPROGRAMS\Marklore Preview.lnk"')))
+    Check "Start menu shortcut created and deleted" (($logText -match [regex]::Escape('CreateShortcut: "$SMPROGRAMS\Marklore.lnk"')) -and ($logText -match [regex]::Escape('Delete: "$SMPROGRAMS\Marklore.lnk"')))
+    Check "Setup deletes the entry and the shortcut of Marklore Preview" (($logText -match [regex]::Escape("DeleteRegKey: ${uninstKey}Preview")) -and ($logText -match [regex]::Escape('Delete: "$SMPROGRAMS\Marklore Preview.lnk"')))
     Check "Uninstaller removes only empty INSTDIR" ($logText -match '(?m)^RMDir:\s+"\$INSTDIR"\r?$')
     Check "Marklore.Other uninstall removes .diff/.patch Capabilities" (($logText -match [regex]::Escape('DeleteRegValue: HKCU\Software\Marklore\Capabilities\FileAssociations\.diff')) -and ($logText -match [regex]::Escape('DeleteRegValue: HKCU\Software\Marklore\Capabilities\FileAssociations\.patch')))
 }
@@ -126,7 +127,8 @@ function Audit-NsisLines([string]$name, [string[]]$lines) {
             continue
         }
         if ($line -match '^(?:DeleteRegKey|DeleteRegValue)\b') {
-            $isOwnUninstall = ($line -match 'HKCU\s+"\$\{UNINST_KEY\}"')
+            # The last three are the entries of the older versions that setup replaces.
+            $isOwnUninstall = ($line -match 'HKCU\s+"\$\{(?:UNINST_KEY|PREVIEW_KEY|ELECTRON_KEY|ELECTRON_APP_KEY)\}"')
             $insideOurGuard = ($ifStack.ToArray() -contains 'OUR_GUARD')
             if (-not ($isOwnUninstall -or $insideOurGuard)) {
                 $unguarded.Add("${name}:$($idx+1): $line")
@@ -156,8 +158,27 @@ $selfCheckLines = @(
 )
 $selfCheck = Audit-NsisLines "self-check.nsh" $selfCheckLines
 Check 'Static audit detects unguarded DeleteRegValue after ${EndIf}' ($selfCheck.UnguardedRegDeletes.Count -eq 1 -and $selfCheck.UnguardedRegDeletes[0] -like 'self-check.nsh:5:*') ($selfCheck.UnguardedRegDeletes -join "; ")
-Check "Every DeleteRegKey/DeleteRegValue guarded by `"`$INSTDIR\Marklore.exe`" or own Uninstall key" ($unguardedRegDeletes.Count -eq 0) ($unguardedRegDeletes -join "; ")
+Check "Every DeleteRegKey/DeleteRegValue guarded by `"`$INSTDIR\Marklore.exe`" or an own or older Uninstall key" ($unguardedRegDeletes.Count -eq 0) ($unguardedRegDeletes -join "; ")
 Check "No `$APPDATA, Marklore-Electron, data\, or RMDir /r deletions" ($unsafePaths.Count -eq 0) ($unsafePaths -join "; ")
+
+# Electron's uninstaller deletes the folder that its key names, with all in it.
+$oldText = [IO.File]::ReadAllText((Join-Path $root "installer\older-versions.nsh"))
+$ownFolder = [regex]::Escape('WriteRegStr HKCU "${ELECTRON_APP_KEY}" "InstallLocation" "${ELECTRON_OLD}"') + '\s+' +
+    [regex]::Escape('ReadRegStr $0 HKCU "${ELECTRON_APP_KEY}" "InstallLocation"') + '\s+' +
+    [regex]::Escape('${If} $0 != "${ELECTRON_OLD}"') + '\s+Return\s+\$\{EndIf\}[\s\S]*?' +
+    [regex]::Escape('--updated _?=${ELECTRON_OLD}''')
+Check "Electron's uninstaller runs only on the folder that setup made for it" ($oldText -match $ownFolder -and
+    $oldText -match [regex]::Escape('!define ELECTRON_OLD "$ElectronDir\marklore-setup-old-electron"') -and
+    [regex]::Matches($oldText, '(?m)^\s*ExecWait\b').Count -eq 2)
+$dataDirText = [IO.File]::ReadAllText((Join-Path $root "crates\marklore-core\src\data_dir.rs"))
+$ownData = [regex]::Match($dataDirText, 'const OWN_DATA: &\[&str\] = &\[([^\]]*)\]').Groups[1].Value
+$dataNames = @([regex]::Matches($ownData, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }) +
+    [regex]::Match($dataDirText, 'const DATA_MARKER: &str = "([^"]+)"').Groups[1].Value
+$uninstName = [regex]::Match($dataDirText, 'pub const UNINSTALLER: &str = "([^"]+)"').Groups[1].Value
+Check "Setup and data_dir.rs name the uninstaller alike" ($uninstName -and
+    [IO.File]::ReadAllText((Join-Path $root "installer\marklore.nsi")).Contains("!define UNINST_EXE `"$uninstName`""))
+$notMoved = @($dataNames | Where-Object { $oldText -notmatch ('!insertmacro (?:\$\{ACTION\}|markloreMoveData) "' + [regex]::Escape($_) + '"') })
+Check "Setup moves all data that data_dir.rs keeps beside a program" ($dataNames.Count -ge 2 -and $notMoved.Count -eq 0) ($notMoved -join ', ')
 
 # 3. Release assets, portable zip, and SHA256SUMS audit
 $setupName = "Marklore-Setup-v$version-x64.exe"

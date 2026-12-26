@@ -12,7 +12,7 @@
 
 从 [GitHub Releases](https://github.com/eigenfold/marklore/releases) 下载，两种方式都不需要管理员权限；原生可执行文件已静态链接 Windows 运行库，无需另装 Visual C++ Redistributable：
 
-- **安装包**（`Marklore-Setup-vX.Y.Z-x64.exe`）：默认按当前用户安装到 `%LOCALAPPDATA%\Programs\Marklore Preview`（也可自选目录，如 `D:` 盘），创建开始菜单快捷方式并在 Windows `设置 → 应用` 中登记卸载项。它与旧版 Marklore 0.6.8（Electron）并存安装，不会覆盖旧版程序文件。
+- **安装包**（`Marklore-Setup-vX.Y.Z-x64.exe`）：默认按当前用户安装到 `%LOCALAPPDATA%\Programs\Marklore`（也可自选目录，如 `D:` 盘），创建开始菜单快捷方式并在 Windows `设置 → 应用` 中登记卸载项。安装时会移除旧版 Marklore（0.6.8 和各预览版，包括装在其他文件夹里的），笔记和设置都会保留。如果旧版装在自选目录，安装程序会再次给出那个目录。
 - **便携压缩包**（`Marklore-vX.Y.Z-win-x64-portable.zip`）：解压到任意目录后运行 `Marklore.exe`。不同于早期 Electron 压缩包，原生版 `Marklore.exe` 是独立单文件主程序（同目录附带 `LICENSE`、`THIRD-PARTY-NOTICES.txt` 与 `README.txt`）。
 
 预览版目前未做代码签名，首次运行时 Windows SmartScreen 可能提示“未知发布者”，请选择**更多信息 → 仍要运行**。如需对照 `SHA256SUMS-vX.Y.Z.txt` 校验文件完整性：
@@ -28,7 +28,7 @@ Get-FileHash .\Marklore-Setup-v0.7.0-preview.4-x64.exe -Algorithm SHA256
 除非由环境变量 `MARKLORE_DATA_DIR`、非安装版 `Marklore.exe` 同级的 `data` 文件夹，或程序所在目录中已有的 `marklore.data`／`marklore-gate.*` 文件优先接管，原生版默认将用户配置保存在 `%APPDATA%\Marklore`（内含 `marklore.data` 标记文件，后续启动检测到该标记即直接复用）。（若 `%APPDATA%\Marklore` 中已有其他无关程序的文件，安装版会停止启动，非安装版则在当次运行回退使用程序所在文件夹。）
 
 - **首次启动时的配置迁移**：当 `%APPDATA%\Marklore` 中无 `marklore.data`、含有 Electron 配置项且 `%APPDATA%\Marklore-Electron` 尚不存在时，首次启动会把原有的 Electron 配置目录从 `%APPDATA%\Marklore` 重命名为 `%APPDATA%\Marklore-Electron`——而 Marklore 0.6.8（Electron 版）默认不会去那里读取——随后新建写入 `marklore.data` 的原生 `%APPDATA%\Marklore` 目录。首次启动前请先完全退出 Marklore 0.6.8（包括托盘图标）；若含 Electron 数据的 `%APPDATA%\Marklore` 与 `%APPDATA%\Marklore-Electron` 同时存在，启动会停止且不改动任一文件夹。
-- **与 0.6.8 并存或退回**：若要让 0.6.8 读取自身旧数据且预览版不读写它，可在启动 0.6.8 的快捷方式或终端中设置 `FOLIO_DATA_DIR=%APPDATA%\Marklore-Electron`（勿在未设 `MARKLORE_DATA_DIR` 时将 `FOLIO_DATA_DIR` 设为全局用户变量），让预览版继续用 `%APPDATA%\Marklore`；**或者**用便携版配合 `Marklore.exe` 同级的 `data` 文件夹（或设置 `MARKLORE_DATA_DIR=%APPDATA%\Marklore-Preview`，且不直接裸跑安装版预览）隔离预览版，**先删除或重命名原生的 `%APPDATA%\Marklore` 文件夹**（移除其中的 `marklore.data`），再**把 `%APPDATA%\Marklore-Electron` 复制回 `%APPDATA%\Marklore`** 供 0.6.8 使用。若要彻底退回 0.6.8，退出并卸载 Marklore Preview 后，删除或重命名原生 `%APPDATA%\Marklore`，再将 `%APPDATA%\Marklore-Electron` 移回或复制回 `%APPDATA%\Marklore`；完整步骤见 **[0.7.0-preview.1 发布说明](release-notes-0.7.0-preview.1.md)**。
+- **与 0.6.8 并存或退回**：安装包会移除已安装的 0.6.8，并存时请使用 0.6.8 的便携压缩包。若要让 0.6.8 读取自身旧数据且新版不读写它，可在启动 0.6.8 的快捷方式或终端中设置 `FOLIO_DATA_DIR=%APPDATA%\Marklore-Electron`（勿在未设 `MARKLORE_DATA_DIR` 时将 `FOLIO_DATA_DIR` 设为全局用户变量），让新版继续用 `%APPDATA%\Marklore`；**或者**用便携版配合 `Marklore.exe` 同级的 `data` 文件夹（或设置 `MARKLORE_DATA_DIR=%APPDATA%\Marklore-Preview`，且不直接裸跑安装版）隔离新版，**先删除或重命名原生的 `%APPDATA%\Marklore` 文件夹**（移除其中的 `marklore.data`），再**把 `%APPDATA%\Marklore-Electron` 复制回 `%APPDATA%\Marklore`** 供 0.6.8 使用。若要彻底退回 0.6.8，退出并卸载 Marklore，重新安装 0.6.8，删除或重命名原生 `%APPDATA%\Marklore`，再将 `%APPDATA%\Marklore-Electron` 移回或复制回 `%APPDATA%\Marklore`；完整步骤见 **[0.7.0-preview.1 发布说明](release-notes-0.7.0-preview.1.md)**。
 
 ### 便携模式
 

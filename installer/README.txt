@@ -1,12 +1,12 @@
-Marklore Preview (Native Windows x64 Portable)
+Marklore (Native Windows x64 Portable)
 
 Running
 - Double-click Marklore.exe to launch.
 - Statically linked against the Windows CRT; no Visual C++ Redistributable is required.
-- Unsigned preview build: Windows SmartScreen may show a prompt on first launch ("More info" -> "Run anyway").
+- Unsigned build: Windows SmartScreen may show a prompt on first launch ("More info" -> "Run anyway").
 
 Data storage
-- By default, Marklore Preview stores app state in %APPDATA%\Marklore (never touches Electron's %APPDATA%\Marklore-Electron).
+- By default, Marklore stores app state in %APPDATA%\Marklore (never touches Electron's %APPDATA%\Marklore-Electron).
 - To keep app state beside Marklore.exe instead, create a "data" folder next to Marklore.exe (or toggle Portable Mode in Settings).
 
 Licenses
@@ -14,12 +14,12 @@ Licenses
 
 ---
 
-Marklore Preview（原生 Windows x64 便携版）
+Marklore（原生 Windows x64 便携版）
 
 运行说明
 - 双击 Marklore.exe 即可启动。
 - 已静态链接 Windows 运行库，无需额外安装 VC++ Redistributable。
-- 当前为未签名预览版，首次运行时 Windows SmartScreen 可能提示风险（可点击“更多信息” -> “仍要运行”）。
+- 程序未做代码签名，首次运行时 Windows SmartScreen 可能提示风险（可点击“更多信息” -> “仍要运行”）。
 
 数据目录
 - 默认将应用状态保存在 %APPDATA%\Marklore（不会读写 Electron 版的 %APPDATA%\Marklore-Electron）。
