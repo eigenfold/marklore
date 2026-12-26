@@ -314,25 +314,23 @@ fn plain_opened(file: &std::fs::File) -> Option<PathBuf> {
 /// not on a local disk.
 fn local_parts(path: &Path) -> Option<(PathBuf, Vec<&std::ffi::OsStr>)> {
     use std::path::Component;
+    if !path.is_absolute() {
+        return None;
+    }
     let mut root = PathBuf::new();
     let mut parts = Vec::new();
-    let mut rooted = false;
     for part in path.components() {
         match part {
-            Component::Prefix(prefix) if !rooted && local_prefix(prefix.kind()) => root.push(part),
-            Component::RootDir if !rooted => {
-                root.push(part);
-                rooted = true;
-            }
-            Component::CurDir if rooted => {}
-            Component::ParentDir if rooted => {
+            Component::Prefix(prefix) if !local_prefix(prefix.kind()) => return None,
+            Component::Prefix(_) | Component::RootDir => root.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
                 parts.pop();
             }
-            Component::Normal(name) if rooted => parts.push(name),
-            _ => return None,
+            Component::Normal(name) => parts.push(name),
         }
     }
-    rooted.then_some((root, parts))
+    Some((root, parts))
 }
 
 /// Opening never follows the last name, waits for a pipe or takes a terminal.
