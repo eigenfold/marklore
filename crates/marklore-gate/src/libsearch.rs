@@ -43,7 +43,7 @@ use crate::linkpreview::{
     PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekStepControl, PeekTrigger,
 };
 use crate::shell::Shell;
-use crate::shell_style::{motion, radius, search as css, space, typography, ui_font};
+use crate::shell_style::{motion, radius, search as css, space, ui_font};
 
 actions!(library_search, [SearchLibrary, ResultUp, ResultDown, ResultOpen, ResultOpenNewTab, ResultPeek, InputPeek, ResultLeave, ResultSwallow]);
 
@@ -1509,8 +1509,9 @@ fn search_box(s: &LibrarySearch, focus: SearchFocus, cx: &Context<Shell>) -> Any
 
 fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, cx: &Context<Shell>) -> AnyElement {
     let p = crate::theme::palette();
-    let nav = crate::settings::current().navigation_size as f32;
-    let (xs, sm) = (typography::CHROME_XS, typography::CHROME_SM);
+    let ui = crate::shell_style::ui_scale();
+    let (xs, sm) = (ui.xs, ui.sm);
+    let nav = sm.size;
     let active = shell.active_path();
     // The result whose preview card is open stays lit while the pointer is on the card.
     let peek_open = shell.note_peek().read(cx).list_row();
@@ -2479,7 +2480,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -2760,7 +2761,7 @@ mod tests {
                 Default::default(),
                 crate::editor::state_tests::test_style(),
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -3060,7 +3061,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test-libsearch-results-pin",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

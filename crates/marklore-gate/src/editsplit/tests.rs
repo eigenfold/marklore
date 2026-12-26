@@ -690,14 +690,14 @@ mod suite {
             crate::editor::bind_keys(cx);
             crate::shell::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1200.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             let mut s = Shell::new(
                 Some(note),
                 Default::default(),
                 style,
                 "test-split-resize",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

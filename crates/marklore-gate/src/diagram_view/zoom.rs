@@ -502,7 +502,7 @@ pub(crate) fn with_error(el: AnyElement, error: Option<String>, style: &crate::t
             div()
                 .mt(px(crate::shell_style::space::S3))
                 .font(style.mono.clone())
-                .text_size(px(12.0))
+                .text_size(px(crate::shell_style::ui_scale().sm.size))
                 .text_color(p.danger)
                 .flex()
                 .flex_col()

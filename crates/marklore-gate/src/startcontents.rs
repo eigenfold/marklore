@@ -32,7 +32,7 @@ use crate::foldguide::{self, RowGuides, SlotGuide};
 use crate::indexrow;
 use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
-use crate::shell_style::{radius, sidebar, space, start as css, typography, ui_font};
+use crate::shell_style::{radius, space, start as css, ui_font};
 
 /// Read again when shown after this long (the library changes on disk).
 const FRESH_SECS: u64 = 2;
@@ -697,7 +697,7 @@ fn flatten_subtree(
 
 /// The height a row of the list takes, before it is measured.
 fn row_step(row: &FlatRow) -> f32 {
-    sidebar::ROW + row.top_pad
+    crate::shell_style::ui_scale().row_h + row.top_pad
 }
 
 impl StartContents {
@@ -744,7 +744,7 @@ impl StartContents {
             pending_expand_key: None,
             fold_rev: 0,
             last_had_library: None,
-            nav_size: crate::settings::with_current(|s| s.navigation_size as f32),
+            nav_size: crate::shell_style::ui_scale().sm.size,
             cached_vp_h: crate::motion::FOLD_SHORT_PX,
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
@@ -1420,23 +1420,25 @@ impl StartContents {
                     space::S0
                 } else {
                     css::SECTION_GAP
-                        + css::ROW_H
-                        + (recent_len as f32) * (css::ROW_H + css::LIST_GAP)
+                        + crate::shell_style::ui_scale().row_h
+                        + (recent_len as f32) * (crate::shell_style::ui_scale().row_h + css::LIST_GAP)
                 };
                 let slot0_h = if library {
                     css::LIB_TOP
-                        + typography::CHROME_LG.line_height
+                        + crate::shell_style::ui_scale().brand_title_lh.max(crate::shell_style::ui_scale().control_h)
                         + css::SECTION_GAP
-                        + css::LIB_ACTION_H
+                        + crate::shell_style::ui_scale().lib_action_h
                         + recent_h
                         + css::SECTION_GAP
-                        + typography::CHROME_SM.line_height
+                        + crate::shell_style::ui_scale().sm.line_height
                         + css::CONTENTS_HEAD_GAP
                 } else {
                     css::TOP
-                        + typography::CHROME_LG.line_height
+                        + crate::shell_style::ui_scale().brand_title_lh.max(crate::shell_style::ui_scale().control_h)
+                        + css::BRAND_SUBTITLE_GAP
+                        + crate::shell_style::ui_scale().md.line_height
                         + css::SECTION_GAP
-                        + (css::ACTION_H * 4.0)
+                        + (crate::shell_style::ui_scale().control_h * 4.0)
                         + (css::LIST_GAP * 3.0)
                         + recent_h
                         + css::SECTION_GAP
@@ -1803,7 +1805,7 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
-        let nav_size = crate::settings::with_current(|s| s.navigation_size as f32);
+        let nav_size = crate::shell_style::ui_scale().sm.size;
         let resized = self.nav_size != nav_size;
         if resized {
             self.nav_size = nav_size;
@@ -2548,10 +2550,10 @@ mod tests {
             crate::ctxmenu::bind_keys(cx);
             crate::treedialogs::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let (shell, vcx) = cx.add_window_view(move |w, cx| {
             w.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-contents", 100, settings, w, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-contents", 18, settings, w, cx);
             s.sidebar_visible = true;
             let mut tree = crate::tree::Tree::new(roots, cx);
             tree.refresh_all(&[], cx);
@@ -2984,11 +2986,11 @@ mod tests {
             crate::shell::bind_keys(cx);
             crate::treedialogs::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.path().join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, recent, style, "test-start-peek", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, recent, style, "test-start-peek", 18, settings_path, window, cx);
             s.sidebar_visible = false;
             let mut roots = LibraryRoots::default();
             roots.add(lib);
@@ -3416,8 +3418,8 @@ mod tests {
         use gpui::{ListOffset, size};
 
         let mut settings = crate::settings::current();
-        settings.navigation_size = 10;
-        settings.zoom = 50;
+        settings.ui_size = 10;
+        settings.body_size = 9;
         crate::settings::set(settings.clone());
         let dir = fixture("rescale");
         // More rows than the list measures while idle: the far ones keep their estimates.
@@ -3449,20 +3451,21 @@ mod tests {
             })
         };
         let (small, _, far) = state(vcx);
+        let rh10 = crate::shell_style::ui_scale_for(10).row_h;
         assert_eq!(small, 10.0);
-        assert_eq!(far, sidebar::ROW);
+        assert_eq!(far, rh10);
 
         // Reading size and width leave both the row and the offset in it alone.
-        settings.zoom = 200;
+        settings.body_size = 36;
         crate::settings::set(settings.clone());
         vcx.simulate_resize(size(px(1920.0), px(400.0)));
         vcx.run_until_parked();
         let (wide, top, far) = state(vcx);
-        assert_eq!((wide, far), (small, sidebar::ROW));
+        assert_eq!((wide, far), (small, rh10));
         assert_eq!(top.item_ix, 100);
         assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5);
 
-        settings.navigation_size = 14;
+        settings.ui_size = 14;
         crate::settings::set(settings);
         vcx.update(|window, cx| {
             window.refresh();
@@ -3470,9 +3473,11 @@ mod tests {
         });
         vcx.run_until_parked();
         let (large, top, far) = state(vcx);
-        assert_eq!((large, far), (14.0, sidebar::ROW));
+        let rh14 = crate::shell_style::ui_scale_for(14).row_h;
+        assert_eq!((large, far), (14.0, rh14));
         assert_eq!(top.item_ix, 100);
-        assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5, "{:?}", top.offset_in_item);
+        let expected_off = 20.0 * rh14 / rh10;
+        assert!((f32::from(top.offset_in_item) - expected_off).abs() < 0.5, "{:?}", top.offset_in_item);
     }
 
     #[cfg(feature = "shot")]
@@ -3553,6 +3558,7 @@ mod tests {
             let x2 = f32::from(b.rows.get("GroupA").expect("L2 painted").origin.x);
             let x3 = f32::from(b.rows.get("Child1").expect("L3 painted").origin.x);
             let x4 = f32::from(b.rows.get("Deep1").expect("L4 painted").origin.x);
+            use crate::shell_style::sidebar;
             let step = sidebar::STEP + sidebar::GUIDE;
             assert!(((x2 - x1) - step).abs() < 0.5);
             assert!(((x3 - x2) - step).abs() < 0.5);

@@ -5,7 +5,7 @@
 //!
 //! Adapted from:
 //! - Gate `dialog.rs` (`Dialog`, `DialogFocus`, `scrim`, `ButtonTone`) and
-//!   `ctxmenu.rs` (`place_menu`, `ROW_H`, `SEP_H`, `PAD`, `BORDER`, `EDGE`).
+//!   `ctxmenu.rs` (`place_menu`, `row_h`, `SEP_H`, `PAD`, `BORDER`, `EDGE`).
 //! - Ely-GPUI-Components `lists/tree/{mod,row}.rs` (MIT): a row's rename
 //!   box, taken on Enter or when it loses focus.
 
@@ -28,7 +28,7 @@ use marklore_core::treeops::{
     self, AffectedNote, FolderOption, MovePlan, RenamePlan, UndoBatch,
 };
 
-use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cursor};
+use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, SEP_H, step_list_cursor};
 use crate::editor::OpenDisposition;
 use crate::find::SearchEvent;
 use crate::shell::Shell;
@@ -90,7 +90,6 @@ pub fn bind_keys(cx: &mut App) {
 
 pub(super) const TREE_MENU_W: f32 = 200.0;
 pub(super) const TREE_MENU_WIDE_W: f32 = 248.0;
-pub(super) const DETAIL_ROW_H: f32 = 44.0;
 
 #[derive(Debug, Clone)]
 pub struct TreeMenuTarget {
@@ -473,8 +472,8 @@ pub(super) fn tree_menu_size(entries: &[TreeMenuEntry]) -> (f32, Size<Pixels>) {
     let mut h = 2.0 * (PAD + BORDER);
     for entry in entries {
         h += match entry {
-            TreeMenuEntry::Item { detail: Some(_), .. } => DETAIL_ROW_H,
-            TreeMenuEntry::Item { detail: None, .. } => ROW_H,
+            TreeMenuEntry::Item { detail: Some(_), .. } => crate::ctxmenu::detail_row_h(),
+            TreeMenuEntry::Item { detail: None, .. } => crate::ctxmenu::row_h(),
             TreeMenuEntry::Separator => SEP_H,
         };
     }
@@ -942,7 +941,7 @@ pub(super) fn render_checkbox(
     p: &crate::theme::Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let box_el = div()
         .relative()
         .size(px(crate::shell_style::space::S4))
@@ -1572,7 +1571,7 @@ impl Shell {
                 crate::tree::TreeEditing::Rename(folder.join(old_name))
             }
         };
-        let size = crate::settings::current().navigation_size as f32;
+        let size = crate::shell_style::ui_scale().sm.size;
         self.tree_input.update(cx, |f, cx| {
             f.set_placeholder("", cx);
             f.set_text_style(Some(size), false, cx);

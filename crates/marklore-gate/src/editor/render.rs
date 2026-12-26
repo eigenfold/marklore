@@ -1,6 +1,15 @@
 use super::*;
 
 impl Editor {
+    /// The places of the blocks and the text size they are for, unless the text
+    /// or a setting changed since they were laid out.
+    pub(crate) fn places_now(&self) -> Option<(f32, Vec<crate::sections::Place>)> {
+        let font_px = f32::from(self.style.size);
+        (self.places_rev == self.doc_rev
+            && self.places_cache.matches(font_px, crate::settings::revision(), self.doc.blocks.len()))
+        .then(|| (font_px, self.places.clone()))
+    }
+
     fn text_block(&self, this: &Entity<Editor>, path: TextPath, style: TextStyle) -> AnyElement {
         let el = TextBlock::new(this.clone(), path.clone(), style)
             .aligned(crate::rawdraw::html::wrap_text_align())
@@ -593,6 +602,7 @@ impl Render for Editor {
         } else {
             self.source_list = None;
         }
+        self.sync_scale_factor(window.scale_factor());
         if let Some(el) = self.render_source(window, cx) {
             crate::trace::end(t_render, "render", "");
             return el;
@@ -617,7 +627,6 @@ impl Render for Editor {
         if (live || previous_w <= 1.0) && preview_w > 1.0 && (preview_w - previous_w).abs() > 0.5 {
             self.last_list_w = preview_w;
         }
-        self.sync_viewport_style(window.scale_factor(), f32::from(window.viewport_size().width));
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
         self.sync_cached_hit_positions();
@@ -653,7 +662,7 @@ impl Render for Editor {
         let this = cx.entity();
         crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());
         let name = self.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let zoom_badge = if self.zoom_pct != 100 { format!("{}% · ", self.zoom_pct) } else { String::new() };
+        let zoom_badge = if self.body_size != crate::settings::BODY_SIZE_DEFAULT { format!("{} px · ", self.body_size) } else { String::new() };
         let header = format!(
             "{}{} · {}{} · {} · Ctrl+S saves",
             if self.dirty { "● " } else { "" },
@@ -1081,7 +1090,7 @@ impl Render for Editor {
                             if crate::keys::primary_or_ctrl(&ev.modifiers) {
                                 cx.stop_propagation();
                                 if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
-                                    zoomer.update(cx, |e, cx| e.zoom_by(step, window, cx));
+                                    zoomer.update(cx, |e, cx| e.step_body_size(step, cx));
                                 }
                             } else {
                                 let view = zoomer.read(cx).list.viewport_bounds();
@@ -1120,7 +1129,7 @@ impl Render for Editor {
                 d
             })
             .when_some(banner, |d, (color, text)| {
-                let sm = crate::shell_style::typography::CHROME_SM;
+                let sm = crate::shell_style::ui_scale().sm;
                 d.child(
                     div()
                         .px(px(crate::shell_style::space::S6))

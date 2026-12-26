@@ -650,7 +650,7 @@ mod suite {
                 Default::default(),
                 style,
                 "test-picker-clamp",
-                100,
+                18,
                 PathBuf::from("test-settings.cfg"),
                 window,
                 cx,
@@ -893,7 +893,7 @@ mod suite {
             cjk: "".into(),
             dpr: 1.0,
         };
-        cx.new(|cx| crate::editor::Editor::from_text(path, text.into(), None, style, "test", 100, PathBuf::new(), cx))
+        cx.new(|cx| crate::editor::Editor::from_text(path, text.into(), None, style, "test", 18, PathBuf::new(), cx))
     }
 
     #[cfg(feature = "shot")]
@@ -2808,7 +2808,7 @@ mod suite {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 PathBuf::from("test-settings.cfg"),
                 window,
                 cx,
@@ -2917,7 +2917,7 @@ mod suite {
                 Default::default(),
                 style,
                 "test-pickfolder-pin",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -3211,7 +3211,7 @@ mod suite {
                 Default::default(),
                 style,
                 "test-pickfolder-reveal",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

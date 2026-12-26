@@ -90,7 +90,7 @@ fn an_index_section_with_a_footnote_definition_animates_on_its_first_fold() {
     cx.update(|cx| cx.set_reduce_motion(false));
     let (ed, vcx) = cx.add_window_view(|_, cx| {
         let path = PathBuf::from("Folder").join("index.md");
-        let mut ed = crate::editor::Editor::from_text(path, src.into(), None, style, "test", 100, Default::default(), cx);
+        let mut ed = crate::editor::Editor::from_text(path, src.into(), None, style, "test", 18, Default::default(), cx);
         ed.index_view = Some(super::IndexViewState::new());
         ed
     });
@@ -204,7 +204,7 @@ fn nested_section_fold_keeps_index_row_width_equal_to_rest() {
             None,
             style,
             "test",
-            100,
+            18,
             Default::default(),
             cx,
         );

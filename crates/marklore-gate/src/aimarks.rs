@@ -39,7 +39,7 @@ use crate::icons::{self, Icon};
 use crate::linkpreview::{ContentsRow, ContentsSurface};
 use crate::settings_ui::TemplateInput;
 use crate::shell::Shell;
-use crate::shell_style::{elevation, layout, radius, space, typography, ui_font};
+use crate::shell_style::{elevation, layout, radius, space, ui_font};
 use crate::tooltip::Tooltip;
 use crate::watch::Watcher;
 
@@ -168,7 +168,6 @@ const CARD_W: f32 = 340.0;
 const CARD_MAX_H: f32 = 520.0;
 const PANEL_W: f32 = 380.0;
 const PANEL_MAX_H: f32 = 640.0;
-const BADGE_SIZE: f32 = 16.0;
 
 pub(crate) fn request_mark(window: &mut Window, cx: &mut App) {
     window.defer(cx, |window, cx| window.dispatch_action(Box::new(CreateMark), cx));
@@ -1180,12 +1179,12 @@ impl Shell {
             }))
             .child(record_bounds(self.ai_marks.button_bounds.clone(), None))
             .when(count > 0 || answered || working, |d| {
-                let size = if count > 0 { BADGE_SIZE } else { space::S2 };
+                let size = if count > 0 { crate::shell_style::ui_scale().aimark_badge } else { space::S2 };
                 d.child(div().absolute().right_0().top_0()
                     .min_w(px(size)).h(px(size)).rounded(px(radius::PILL))
                     .flex().items_center().justify_center()
                     .bg(p.accent)
-                    .text_color(p.paper).text_size(px(typography::CHROME_XS.size))
+                    .text_color(p.paper).text_size(px(crate::shell_style::ui_scale().xs.size))
                     .font_features(crate::shell_style::tabular_nums())
                     .when(count > 0, |d| d.px(px(space::S1)).child(count.to_string())))
             });
@@ -1274,7 +1273,7 @@ impl Shell {
 
     fn marks_surface(&self, panel: bool, has_input: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let ctx = if panel {
             "AiMarksPanel"
         } else if !has_input {
@@ -1326,7 +1325,7 @@ impl Shell {
 
     fn ai_mark_card(&self, card: &Card, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let mut body = div().flex().flex_col().gap(px(space::S2));
         let mut actions = div().flex().items_center().gap(px(space::S2));
         let (anchor, mark, follow_up) = match &card.kind {
@@ -1527,6 +1526,11 @@ impl Shell {
                 self.enter_proposal_review(&prop.id, window, cx);
             }
         }
+    }
+
+    /// The rows of an open review take a changed text size.
+    pub(crate) fn remeasure_open_review(&self, cx: &App) {
+        self.ai_marks.proposals.read(cx).remeasure_active_list();
     }
 
     pub(crate) fn remeasure_review_if_active(&self, tab_id: gpui::EntityId, cx: &mut Context<Self>) {
@@ -2154,7 +2158,7 @@ impl Shell {
 
     fn ai_marks_run_row(&self, run: &marks::RunSummary, cx: &mut Context<Self>) -> Div {
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let id = run.id.clone();
         let line = run_line_text(run);
         let box_el = div()
@@ -2167,7 +2171,7 @@ impl Shell {
         if run.status == marks::RunStatus::Running {
             let stop_disabled = self.ai_marks.run_busy;
             let stop_btn = keys::apply_outer_focus(
-                keys::bar_btn_styled("ai-run-stop", t("停止"), keys::BarBtnTone::Secondary, layout::ROW_H, stop_disabled, false)
+                keys::bar_btn_styled("ai-run-stop", t("停止"), keys::BarBtnTone::Secondary, crate::shell_style::ui_scale().row_h, stop_disabled, false)
                     .when(!stop_disabled, |d| {
                         d.on_click(cx.listener(move |s, _, w, cx| s.stop_ai_run(id.clone(), w, cx)))
                     }),
@@ -2234,9 +2238,9 @@ impl Shell {
 
     fn ai_marks_panel_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = crate::theme::palette();
-        let xs = typography::CHROME_XS;
-        let sm = typography::CHROME_SM;
-        let md = typography::CHROME_MD;
+        let xs = crate::shell_style::ui_scale().xs;
+        let sm = crate::shell_style::ui_scale().sm;
+        let md = crate::shell_style::ui_scale().md;
         let mut items: Vec<AnyElement> = Vec::new();
         let mut child_ix: HashMap<PanelFocus, usize> = HashMap::new();
         let close = keys::apply_outer_focus(
@@ -2390,7 +2394,7 @@ impl Shell {
                     "ai-run-start",
                     tf!("交给后台 AI（{waiting} 条）", waiting => waiting),
                     keys::BarBtnTone::Primary,
-                    layout::ROW_H,
+                    crate::shell_style::ui_scale().row_h,
                     disabled,
                     false,
                 )
@@ -2531,7 +2535,7 @@ fn status(state: State) -> &'static str {
 
 /// Says that a mark's passage is gone from the note; its quote stays above.
 fn lost_line(selector: &'static str) -> Div {
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     div().debug_selector(move || selector.into())
         .text_size(px(sm.size)).line_height(px(sm.line_height))
         .text_color(crate::theme::palette().danger)
@@ -2552,7 +2556,7 @@ fn turn_text_and_highlight(prefix: &str, text: &str) -> (String, Range<usize>) {
 
 fn turn(owner: bool, text: String) -> Div {
     let p = crate::theme::palette();
-    let md = typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let prefix = if owner { t("你：") } else { t("AI：") };
     let (content, hl) = turn_text_and_highlight(prefix, &text);
     div().px(px(space::S2)).rounded(px(radius::SM))
@@ -2567,7 +2571,7 @@ fn turn(owner: bool, text: String) -> Div {
 }
 
 fn mark_button(id: &'static str, label: impl Into<SharedString>, tone: keys::BarBtnTone) -> Stateful<Div> {
-    keys::bar_btn_styled(id, label, tone, layout::ROW_H, false, false)
+    keys::bar_btn_styled(id, label, tone, crate::shell_style::ui_scale().row_h, false, false)
 }
 
 fn icon_button(id: impl Into<gpui::ElementId>, title: &'static str) -> Stateful<Div> {
@@ -2955,7 +2959,7 @@ mod tests {
         };
         let cfg_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(|window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -3127,7 +3131,7 @@ mod tests {
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
             let text = "Take it\n\n\\[x + y\\]\n\nLast\n".to_owned();
-            crate::editor::Editor::from_text("a.md".into(), text, None, style, "test", 100, std::path::PathBuf::new(), cx)
+            crate::editor::Editor::from_text("a.md".into(), text, None, style, "test", 18, std::path::PathBuf::new(), cx)
         });
         vcx.run_until_parked();
         let marked = |e: &crate::editor::Editor| {
@@ -3190,7 +3194,7 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let cfg_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(|window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
         });
         vcx.run_until_parked();
         vcx.update(|w, cx| shell.update(cx, |s, cx| {
@@ -3275,11 +3279,11 @@ mod tests {
             crate::shell::bind_keys(cx);
             bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            Shell::new(Some(index), Default::default(), style, "test-aimarks-peek", 100, settings_path, window, cx)
+            Shell::new(Some(index), Default::default(), style, "test-aimarks-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

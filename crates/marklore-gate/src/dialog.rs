@@ -244,11 +244,11 @@ pub(crate) fn modal_danger_text_button(
     on_press: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let p = crate::theme::palette();
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     div()
         .id(id)
         .relative()
-        .h(px(crate::shell_style::layout::CONTROL_H))
+        .h(px(crate::shell_style::ui_scale().control_h))
         .px(px(crate::shell_style::space::S3))
         .rounded(px(crate::shell_style::radius::SM))
         .text_size(px(md.size))
@@ -492,7 +492,7 @@ impl Dialog {
 
     pub fn title(self, s: impl Into<SharedString>) -> Self {
         let title: SharedString = s.into();
-        let lg = crate::shell_style::typography::CHROME_LG;
+        let lg = crate::shell_style::ui_scale().lg;
         self.header(div().text_size(px(lg.size)).line_height(px(lg.line_height))
             .font_weight(lg.weight_strong).child(title))
     }
@@ -717,7 +717,7 @@ impl RenderOnce for Dialog {
         let close = close.filter(|_| !alert);
         let caller = std::mem::take(base.style());
         let p = crate::theme::palette();
-        let md = crate::shell_style::typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let header = title.map(|el| fixed_row(el).when(description.is_some(), |d| d.mb(px(space::S2 - space::S4))));
         if let Some(desc) = description {
             let mut lines_div = div().flex().flex_col().gap(px(space::INSET_HAIR)).text_color(p.muted);
@@ -1044,12 +1044,12 @@ pub(crate) fn render_dialog_button(
         ButtonTone::Secondary if default_accent => (p.panel, p.ink, p.accent, p.hover),
         ButtonTone::Secondary => (p.paper, p.ink, p.line, p.hover),
     };
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let id = id.into();
     div()
         .debug_selector(|| id.to_string())
         .id(id)
-        .h(px(crate::shell_style::layout::CONTROL_H))
+        .h(px(crate::shell_style::ui_scale().control_h))
         .px(px(crate::shell_style::space::S3))
         .rounded(px(crate::shell_style::radius::SM))
         .bg(bg)
@@ -1381,7 +1381,7 @@ mod tests {
             });
             let (editor, vcx) = cx.add_window_view(|_, cx| {
                 Editor::from_text("Note.md".into(), "Text".into(), None, test_style(),
-                    "test", 100, PathBuf::new(), cx)
+                    "test", 18, PathBuf::new(), cx)
             });
             vcx.update(|w, cx| editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
             let focus = |vcx: &mut VisualTestContext| {
@@ -1460,7 +1460,7 @@ mod tests {
                 crate::bind_all(cx);
             });
             let (shell, vcx) = cx.add_window_view(|w, cx| {
-                crate::shell::Shell::new(None, Default::default(), test_style(), "test", 100,
+                crate::shell::Shell::new(None, Default::default(), test_style(), "test", 18,
                     PathBuf::new(), w, cx)
             });
             resize(vcx, 280.0);
@@ -1586,7 +1586,7 @@ mod tests {
                         Default::default(),
                         style,
                         "test",
-                        100,
+                        18,
                         settings_path,
                         window,
                         cx,

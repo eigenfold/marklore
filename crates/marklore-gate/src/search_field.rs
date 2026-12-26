@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::icons::{self, Icon};
-use crate::shell_style::{focus, layout, radius, search as css, space};
+use crate::shell_style::{focus, radius, search as css, space};
 
 use super::{FindInput, FindInputEvent};
 
@@ -115,10 +115,10 @@ pub(crate) struct SearchField {
 
 impl SearchField {
     pub(crate) fn new(id: impl Into<ElementId>, input: Entity<FindInput>, focused: bool) -> Self {
-        Self { id: id.into(), input, focused, height: Some(css::BOX_H), tone: Tone::Recessed { hover_border: false }, clear: None }
+        Self { id: id.into(), input, focused, height: Some(crate::shell_style::ui_scale().row_h), tone: Tone::Recessed { hover_border: false }, clear: None }
     }
 
-    pub(crate) fn control_height(mut self) -> Self { self.height = Some(layout::CONTROL_H); self }
+    pub(crate) fn control_height(mut self) -> Self { self.height = Some(crate::shell_style::ui_scale().control_h); self }
     pub(crate) fn hover_border(mut self) -> Self { self.tone = Tone::Recessed { hover_border: true }; self }
     pub(crate) fn floating_bar(mut self) -> Self { self.tone = Tone::FloatingBar; self }
     pub(crate) fn code_toolbar(mut self) -> Self { self.tone = Tone::CodeToolbar; self.height = None; self }

@@ -47,7 +47,7 @@ use crate::scrollbar::{OVERDRAW, Scrollbar};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
-    ChromeInsets, elevation, layout, radius, space, tabular_nums, typography, ui_font,
+    ChromeInsets, elevation, layout, radius, space, tabular_nums, ui_font,
 };
 use crate::smooth_scroll::SmoothScroller;
 use crate::theme::{self, ProposalPalette};
@@ -75,7 +75,6 @@ pub(crate) struct ReasonPopup {
     pub anchor: Bounds<Pixels>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
-const BADGE_SIZE: f32 = 16.0;
 const SUMMARY_MIN_W: f32 = 120.0;
 const COUNT_MIN_W: f32 = 64.0;
 const PROGRESS_MIN_W: f32 = 76.0;
@@ -1272,15 +1271,15 @@ impl Proposals {
                     .absolute()
                     .right_0()
                     .top_0()
-                    .min_w(px(BADGE_SIZE))
-                    .h(px(BADGE_SIZE))
+                    .min_w(px(crate::shell_style::ui_scale().aimark_badge))
+                    .h(px(crate::shell_style::ui_scale().aimark_badge))
                     .rounded(px(radius::PILL))
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(p.accent)
                     .text_color(p.paper)
-                    .text_size(px(typography::CHROME_XS.size))
+                    .text_size(px(crate::shell_style::ui_scale().xs.size))
                     .font_features(tabular_nums())
                     .px(px(space::S1))
                     .child(count.to_string()),
@@ -1317,7 +1316,7 @@ impl Proposals {
     ) -> AnyElement {
         let (origin, width) = place_review_popup(anchor, max_w, window.viewport_size());
         let p = theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let weak = self.shell.clone();
         let surface = elevation::apply_depth(
             div()
@@ -1448,11 +1447,11 @@ impl Proposals {
                             .justify_end()
                             .gap(px(space::S2))
                             .child(
-                                bar_btn_styled("proposal-reason-cancel", t("取消"), BarBtnTone::Secondary, layout::CONTROL_H, false, false)
+                                bar_btn_styled("proposal-reason-cancel", t("取消"), BarBtnTone::Secondary, crate::shell_style::ui_scale().control_h, false, false)
                                     .on_click(click_shell(&weak, |s, window, cx| s.cancel_proposal_reason(window, cx))),
                             )
                             .child(
-                                bar_btn_styled("proposal-reason-submit", t("确定"), BarBtnTone::Primary, layout::CONTROL_H, false, false)
+                                bar_btn_styled("proposal-reason-submit", t("确定"), BarBtnTone::Primary, crate::shell_style::ui_scale().control_h, false, false)
                                     .on_click(click_shell(&weak, |s, window, cx| s.submit_proposal_reason(window, cx))),
                             ),
                     )
@@ -1467,7 +1466,7 @@ impl Proposals {
         let trigger = self.button_bounds.get()?;
         let max_h = (window.viewport_size().height * 0.7).min(px(MENU_MAX_H));
         let p = theme::palette();
-        let (xs, sm, md) = (typography::CHROME_XS, typography::CHROME_SM, typography::CHROME_MD);
+        let (xs, sm, md) = (crate::shell_style::ui_scale().xs, crate::shell_style::ui_scale().sm, crate::shell_style::ui_scale().md);
         let weak = self.shell.clone();
         let mut rows = Vec::with_capacity(self.list.len());
         for (ix, prop) in self.list.iter().enumerate() {
@@ -1593,8 +1592,8 @@ impl Proposals {
         let prop = self.chosen_for_tab(tab_id, note_path)?;
         let p = theme::palette();
         let pp = theme::proposal_palette();
-        let sm = typography::CHROME_SM;
-        let md = typography::CHROME_MD;
+        let sm = crate::shell_style::ui_scale().sm;
+        let md = crate::shell_style::ui_scale().md;
         let weak = self.shell.clone();
         let left_clear = insets.left_toggle_clear.max(insets.left_overlay_w + space::S3).max(space::S3);
         let right_clear = insets.right_toggle_clear.max(insets.right_overlay_w + space::S3).max(space::S3);
@@ -1700,7 +1699,7 @@ impl Proposals {
             let pid_key = pid.clone();
             let err_key = err.clone();
             ends = ends.child(
-                bar_btn_styled("proposal-dismiss-stale", t("关闭提议"), BarBtnTone::DangerSecondary, layout::ROW_H, self.busy, false)
+                bar_btn_styled("proposal-dismiss-stale", t("关闭提议"), BarBtnTone::DangerSecondary, crate::shell_style::ui_scale().row_h, self.busy, false)
                     .focusable()
                     .track_focus(&self.bar_enter_focus)
                     .focus_visible(|s| s.border_color(p.accent))
@@ -1779,7 +1778,7 @@ impl Proposals {
             .text_color(p.ink)
             .flex_none()
             .w_full()
-            .min_h(px(layout::TOPBAR_H))
+            .min_h(px(crate::shell_style::ui_scale().topbar_h))
             .pl(px(left_clear))
             .pr(px(right_clear))
             .py(px(space::S2))
@@ -1855,7 +1854,7 @@ impl Proposals {
                 "proposal-accept-one",
                 t("接受这处"),
                 accept_one_tone,
-                layout::ROW_H,
+                crate::shell_style::ui_scale().row_h,
                 single || self.busy,
                 !single && !self.busy && bf == Some(ReviewFocus::AcceptOne),
             );
@@ -1874,7 +1873,7 @@ impl Proposals {
                 "proposal-reject-one",
                 t("拒绝这处"),
                 reject_one_tone,
-                layout::ROW_H,
+                crate::shell_style::ui_scale().row_h,
                 single || self.busy,
                 !single && !self.busy && bf == Some(ReviewFocus::RejectOne),
             );
@@ -1941,7 +1940,7 @@ impl Proposals {
                         "proposal-accept-all",
                         t("全部接受"),
                         BarBtnTone::Primary,
-                        layout::ROW_H,
+                        crate::shell_style::ui_scale().row_h,
                         self.busy,
                         !self.busy && bf == Some(ReviewFocus::AcceptAll),
                     )
@@ -1961,7 +1960,7 @@ impl Proposals {
                         "proposal-reject-all",
                         t("全部拒绝"),
                         BarBtnTone::DangerSecondary,
-                        layout::ROW_H,
+                        crate::shell_style::ui_scale().row_h,
                         self.busy,
                         !self.busy && bf == Some(ReviewFocus::RejectAll),
                     )
@@ -2122,7 +2121,7 @@ mod tests {
         };
         let cfg_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(|window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -2250,7 +2249,7 @@ mod tests {
             assert!(p.reject_menu_focus.is_focused(w));
             (p.reject_one_bounds.get().unwrap(), p.reject_menu_bounds.get().expect("reject menu painted"))
         });
-        assert_eq!(rej_b.size, size(px(REJECT_MENU_W), px(layout::ROW_H * 2.0 + space::S1 * 2.0)));
+        assert_eq!(rej_b.size, size(px(REJECT_MENU_W), px(crate::shell_style::ui_scale().row_h * 2.0 + space::S1 * 2.0)));
         assert_eq!(rej_b.top(), round_px(trig_b.bottom() + px(space::S1)));
         assert_eq!(
             rej_b.left(),
@@ -2375,7 +2374,7 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -2775,11 +2774,11 @@ mod tests {
             crate::shell::bind_keys(cx);
             crate::aimarks::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            Shell::new(Some(open), Default::default(), style, "test-proposals-peek", 100, settings_path, window, cx)
+            Shell::new(Some(open), Default::default(), style, "test-proposals-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

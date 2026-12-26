@@ -12,7 +12,6 @@ mod suite {
     use crate::editor::state_tests::test_editor;
     use crate::modes::Mode;
     use crate::settings::IndexExcerptMode;
-    use crate::shell_style::sidebar;
 
     use super::super::{
         EntryRowData, FolderChild, FolderInfo, IndexSlot, IndexViewState, LAYOUT_READS, LoadStatus, NewEntryKind,
@@ -95,7 +94,7 @@ mod suite {
     #[test]
     fn an_open_index_remeasures_for_navigation_size_and_keeps_the_place() {
         let mut settings = crate::settings::current();
-        settings.navigation_size = 10;
+        settings.ui_size = 10;
         crate::settings::set(settings.clone());
         let mut cx = TestAppContext::single();
         // More rows than the list measures while idle: the far ones keep their estimates.
@@ -116,18 +115,18 @@ mod suite {
             })
         };
         let (small, _, _, far) = state(vcx);
-        assert_eq!((small.nav_size, far), (10.0, sidebar::ROW));
+        assert_eq!((small.nav_size, far), (10.0, crate::shell_style::ui_scale_for(10).row_h));
 
         vcx.simulate_resize(size(px(1920.0), px(400.0)));
         vcx.run_until_parked();
         let (wide, generation, top, far) = state(vcx);
-        assert!(wide.note_px > small.note_px);
-        assert_eq!((wide.nav_size, far), (small.nav_size, sidebar::ROW));
+        assert_eq!(wide.note_px, small.note_px);
+        assert_eq!((wide.nav_size, far), (small.nav_size, crate::shell_style::ui_scale_for(10).row_h));
         assert_eq!(top.item_ix, 100);
         assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5);
 
-        // A new name size can rewrap excerpts, but a plain row keeps the tree height.
-        settings.navigation_size = 14;
+        // A new ui_size remeasures rows and preserves the scrolled share of the top row.
+        settings.ui_size = 14;
         crate::settings::set(settings);
         vcx.update(|window, cx| {
             window.refresh();
@@ -135,10 +134,13 @@ mod suite {
         });
         vcx.run_until_parked();
         let (large, next_generation, top, far) = state(vcx);
+        let rh10 = crate::shell_style::ui_scale_for(10).row_h;
+        let rh14 = crate::shell_style::ui_scale_for(14).row_h;
         assert_ne!(generation, next_generation);
-        assert_eq!((large.nav_size, far), (14.0, sidebar::ROW));
+        assert_eq!((large.nav_size, far), (14.0, rh14));
         assert_eq!(top.item_ix, 100);
-        assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5, "{:?}", top.offset_in_item);
+        let expected_off = 20.0 * rh14 / rh10;
+        assert!((f32::from(top.offset_in_item) - expected_off).abs() < 0.5, "{:?}", top.offset_in_item);
     }
 
     /// The rows that replace the placeholder of a folder being read are a new
@@ -250,7 +252,7 @@ mod suite {
         let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
         let resize = |vcx: &mut VisualTestContext, width: f32, nav: u16| {
             let mut settings = crate::settings::current();
-            settings.navigation_size = nav;
+            settings.ui_size = nav;
             crate::settings::set(settings);
             vcx.simulate_resize(size(px(width), px(400.0)));
             vcx.run_until_parked();

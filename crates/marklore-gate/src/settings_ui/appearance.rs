@@ -1,12 +1,15 @@
 use gpui::{AnyElement, Context};
 use marklore_core::i18n::t;
-use crate::settings::{Language, Settings, TableStyle, TableWidth, TextRendering};
+use crate::settings::{
+    Language, Settings, TableStyle, TableWidth, TextRendering, UI_SIZE_DEFAULT, UI_SIZE_MAX,
+    UI_SIZE_MIN,
+};
 use crate::shell::Shell;
 use crate::theme::Theme;
 
 use super::focus::FocusCollector;
 use super::{PageId, RowDef, SelectOption, SettingsPanelState};
-use super::widgets::{switch_widget, select_widget};
+use super::widgets::{px_stepper_widget, select_widget, switch_widget};
 
 pub(super) const ROWS: &[RowDef] = &[
     // Theme & UI
@@ -40,6 +43,16 @@ pub(super) const ROWS: &[RowDef] = &[
         synonyms: "",
         implemented: true,
     },
+    RowDef {
+        key: "ui-size",
+        page: PageId::Appearance,
+        group: "appearance-theme",
+        parent: None,
+        name: "界面字号", // i18n-key
+        note: "",
+        synonyms: "导航字号 标签页字号 文件夹与大纲字号 ui size font", // i18n-ignore
+        implemented: true,
+    },
     // Sidebar & Tabs
     RowDef {
         key: "library-placement",
@@ -59,26 +72,6 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "大纲", // i18n-key
         note: "",
         synonyms: "布局与侧栏 侧栏 大纲 layout sidebar outline", // i18n-ignore
-        implemented: true,
-    },
-    RowDef {
-        key: "navigation-size",
-        page: PageId::Appearance,
-        group: "appearance-sidebar",
-        parent: None,
-        name: "文件夹与大纲字号", // i18n-key
-        note: "",
-        synonyms: "",
-        implemented: true,
-    },
-    RowDef {
-        key: "tab-size",
-        page: PageId::Appearance,
-        group: "appearance-sidebar",
-        parent: None,
-        name: "标签页字号", // i18n-key
-        note: "",
-        synonyms: "",
         implemented: true,
     },
     RowDef {
@@ -158,6 +151,11 @@ pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str
             }
             s.language = Language::from_setting(&low);
         }
+        "ui-size" | "ui_size" => {
+            s.ui_size = super::parse_px_stepper(
+                s.ui_size, v, value, key, UI_SIZE_MIN, UI_SIZE_MAX, UI_SIZE_DEFAULT,
+            )?;
+        }
         "text-rendering" | "text_rendering" => {
             if !TextRendering::ALL.iter().any(|m| m.as_str() == v) {
                 return Err(format!("invalid text-rendering {value:?}"));
@@ -211,6 +209,15 @@ pub(super) fn row_control(
 ) -> AnyElement {
     match row.key {
         "color-theme" => select_widget(row.key, disabled, panel, s, focus, cx),
+        "ui-size" => px_stepper_widget(
+            "ui-size",
+            s.ui_size,
+            UI_SIZE_MIN,
+            UI_SIZE_MAX,
+            UI_SIZE_DEFAULT,
+            focus,
+            cx,
+        ),
         key if is_switch_key(key) => {
             let on = match row.key {
                 "rich-edit" => s.rich_edit,

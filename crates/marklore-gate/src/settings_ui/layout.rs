@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, div, px};
 use marklore_core::i18n::t;
-use crate::settings::{LibraryPlacement, NAV_SIZE_MAX, NAV_SIZE_MIN, OutlineAnchorsMode, OutlinePlacement, Settings, TAB_SIZE_MAX, TAB_SIZE_MIN};
+use crate::settings::{LibraryPlacement, OutlineAnchorsMode, OutlinePlacement, Settings};
 use crate::shell::Shell;
 
 use super::focus::FocusCollector;
@@ -25,27 +25,12 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
             SelectOption::new("referenced", t("被引用的位置")),
             SelectOption::new("all", t("所有锚点")),
         ],
-        "navigation-size" => vec![
-            SelectOption::new("10", "10 px"),
-            SelectOption::new("11", "11 px"),
-            SelectOption::new("12", "12 px"),
-            SelectOption::new("13", "13 px"),
-            SelectOption::new("14", "14 px"),
-        ],
-        "tab-size" => vec![
-            SelectOption::new("10", "10 px"),
-            SelectOption::new("11", "11 px"),
-            SelectOption::new("12", "12 px"),
-            SelectOption::new("13", "13 px"),
-        ],
         _ => return None,
     };
     let cur_val = match key {
         "library-placement" => s.library_placement.as_str().to_string(),
         "outline-placement" => s.outline_placement.as_str().to_string(),
         "outline-anchors" => s.outline_anchors.as_str().to_string(),
-        "navigation-size" => s.navigation_size.to_string(),
-        "tab-size" => s.tab_size.to_string(),
         _ => opts[0].value.to_string(),
     };
     let ix = opts.iter().position(|o| o.value == cur_val).unwrap_or(0);
@@ -80,22 +65,6 @@ pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str
                 _ => return Err(format!("invalid bool {value:?}")),
             };
         }
-        "navigation-size" | "navigation_size" => {
-            let n: u16 = v
-                .trim_end_matches("px")
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid navigation-size {value:?}"))?;
-            s.navigation_size = n.clamp(NAV_SIZE_MIN, NAV_SIZE_MAX);
-        }
-        "tab-size" | "tab_size" => {
-            let n: u16 = v
-                .trim_end_matches("px")
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid tab-size {value:?}"))?;
-            s.tab_size = n.clamp(TAB_SIZE_MIN, TAB_SIZE_MAX);
-        }
         "excluded-folders" | "search-exclude" | "search_exclude" => {
             if v == "clear" {
                 s.search_exclude.clear();
@@ -128,7 +97,7 @@ pub(super) fn row_control(
     let p = crate::theme::palette();
     match row.key {
         "excluded-folders" => {
-            let xs = crate::shell_style::typography::CHROME_XS;
+            let xs = crate::shell_style::ui_scale().xs;
             if s.search_exclude.is_empty() {
                 return div()
                     .w_full()
@@ -200,7 +169,7 @@ pub(super) fn row_control(
 
 pub(super) fn render_layout_sample(s: &Settings) -> AnyElement {
     let p = crate::theme::palette();
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let panel_box = |label: &'static str| {
         div()
             .w(px(68.0))

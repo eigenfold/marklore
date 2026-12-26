@@ -2207,7 +2207,7 @@ mod tests {
         }
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {
@@ -2292,10 +2292,10 @@ mod tests {
             std::fs::write(p, text).unwrap();
         }
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let names = |vcx: &mut gpui::VisualTestContext| -> Vec<String> {
             vcx.update(|_, cx| shell.read(cx).tabs.iter().take(3).map(crate::tabbar_ext::tab_display_name).collect())
@@ -2352,10 +2352,10 @@ mod tests {
         std::fs::write(&summary, "# Summary Heading\n\n- [A](a.md)\n").unwrap();
 
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let ix = vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
@@ -2406,10 +2406,10 @@ mod tests {
         std::fs::write(&paths[1], "# Summary\n").unwrap();
 
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let first = vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
@@ -2477,10 +2477,10 @@ mod tests {
         std::fs::write(&old_idx, "- [A](a.md)\n").unwrap();
 
         let mut cx = gpui::TestAppContext::single();
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let base_tab = |p: &PathBuf| TabState {
             path: p.clone(),

@@ -871,7 +871,7 @@ fn characterize_export_dialog_frame_scrim_popups_focus_and_keys() {
             Default::default(),
             style,
             "test",
-            100,
+            18,
             settings_path,
             window,
             cx,
@@ -1292,7 +1292,7 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
     use marklore_core::export_multi::MultiExportPlan;
     use marklore_core::images::ImageGrants;
     use crate::settings::Settings;
-    use crate::shell_style::{layout, space};
+    use crate::shell_style::space;
     use super::{
         MultiExportDialog, MultiExportFocus, MultiExportSource, PlanningState, RunningExport,
     };
@@ -1470,7 +1470,7 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
 
         let lb = d.list_bounds();
         let item_sz = d.scroll.0.borrow().last_item_size.expect("uniform_list measured");
-        assert_eq!(item_sz.contents.height, px(rows.len() as f32 * layout::ROW_H));
+        assert_eq!(item_sz.contents.height, px(rows.len() as f32 * crate::shell_style::ui_scale().row_h));
 
         // Checkbox quads (16x16 logical px) inside list_bounds pin rendered indentation for depths 0..=6.
         let sf = w.scale_factor();
@@ -1486,7 +1486,7 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
                     && qx >= f32::from(lb.left())
                     && qx < f32::from(lb.right())
                     && qy >= f32::from(lb.top()) - 1.0
-                    && qy <= f32::from(lb.bottom()) + layout::ROW_H)
+                    && qy <= f32::from(lb.bottom()) + crate::shell_style::ui_scale().row_h)
                     .then_some((qx - f32::from(lb.left()), qy))
             })
             .collect();
@@ -1501,7 +1501,7 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
                 chk_quads[depth].0
             );
             if depth > 0 {
-                assert!(((chk_quads[depth].1 - chk_quads[depth - 1].1) - layout::ROW_H).abs() < 0.5);
+                assert!(((chk_quads[depth].1 - chk_quads[depth - 1].1) - crate::shell_style::ui_scale().row_h).abs() < 0.5);
             }
         }
         rows.len()
@@ -1526,7 +1526,7 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
         assert_eq!(d.list_cursor, Some(7));
         let lb = d.list_bounds();
         let off_y = f32::from(d.scroll.0.borrow().base_handle.offset().y);
-        let row7_y = f32::from(lb.top()) + 7.0 * layout::ROW_H + off_y;
+        let row7_y = f32::from(lb.top()) + 7.0 * crate::shell_style::ui_scale().row_h + off_y;
         let sf = w.scale_factor();
         let deep7_x = w
             .painted_quads()
@@ -1538,7 +1538,7 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
                     && (h_px - space::S4).abs() < 0.5
                     && q.border_widths.left.as_f32() > 0.0
                     && qx >= f32::from(lb.left())
-                    && (qy - row7_y).abs() < layout::ROW_H * 0.5)
+                    && (qy - row7_y).abs() < crate::shell_style::ui_scale().row_h * 0.5)
                     .then_some(qx - f32::from(lb.left()))
             })
             .expect("depth-7 checkbox quad painted");
@@ -1560,8 +1560,8 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
         let h = f32::from(d.list_bounds().size.height);
         let off_y = f32::from(d.scroll.0.borrow().base_handle.offset().y);
         assert!(off_y < 0.0, "scrolled down to reveal row 20");
-        let top = 20.0 * layout::ROW_H + off_y;
-        assert!(top >= -1.0 && top + layout::ROW_H <= h + 1.0, "row 20 revealed: top={top}, h={h}");
+        let top = 20.0 * crate::shell_style::ui_scale().row_h + off_y;
+        assert!(top >= -1.0 && top + crate::shell_style::ui_scale().row_h <= h + 1.0, "row 20 revealed: top={top}, h={h}");
     });
 
     // Home -> 0 (revealed at top); Up wraps 0 -> last (revealed at bottom); Down wraps last -> 0; End -> last.
@@ -1581,8 +1581,8 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
         assert_eq!(d.list_cursor, Some(last), "Up from 0 wraps to last row");
         let h = f32::from(d.list_bounds().size.height);
         let off_y = f32::from(d.scroll.0.borrow().base_handle.offset().y);
-        let top = last as f32 * layout::ROW_H + off_y;
-        assert!(top >= -1.0 && top + layout::ROW_H <= h + 1.0, "wrapped last row revealed: top={top}, h={h}");
+        let top = last as f32 * crate::shell_style::ui_scale().row_h + off_y;
+        assert!(top >= -1.0 && top + crate::shell_style::ui_scale().row_h <= h + 1.0, "wrapped last row revealed: top={top}, h={h}");
     });
 
     vcx.simulate_keystrokes("down");
@@ -1741,7 +1741,7 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
         assert_eq!(d.plan.items.len(), 31);
         assert_eq!(
             d.scroll.0.borrow().last_item_size.expect("folder preview measured").contents.height,
-            px(31.0 * layout::ROW_H)
+            px(31.0 * crate::shell_style::ui_scale().row_h)
         );
     });
 }

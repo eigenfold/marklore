@@ -506,14 +506,14 @@ impl Editor {
         };
         let est = size(
             px(est_w),
-            px(crate::shell_style::layout::ROW_H + 2.0 * crate::shell_style::space::S1),
+            px(crate::shell_style::ui_scale().row_h + 2.0 * crate::shell_style::space::S1),
         );
         let viewport = self.popup_viewport(window);
         let avoid = self.popup_avoid(Popup::LinkBox);
         let spec = link_box_spec(state.anchor_rect, est, viewport, &avoid);
         let danger = p.danger;
         let danger_soft = p.danger_soft;
-        let md = crate::shell_style::typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let active_ctrl = (state.focus.is_focused(window) && focus::visible(window))
             .then_some(state.focused_control)
             .flatten();
@@ -523,7 +523,7 @@ impl Editor {
                 .id(id)
                 .relative()
                 .flex_none()
-                .h(px(crate::shell_style::layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .px(px(crate::shell_style::space::S2))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()

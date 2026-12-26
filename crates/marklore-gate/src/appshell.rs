@@ -33,7 +33,7 @@ use crate::session::MAX_TABS;
 use crate::shell::{AfterClose, Shell};
 use crate::tabs::{Tab, TabId};
 use crate::textblock::TextStyle;
-use crate::shell_style::{radius, start as css, typography};
+use crate::shell_style::{radius, start as css};
 
 /// Where the wish to open something comes from: it decides the place of a new tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1046,20 +1046,18 @@ impl Shell {
         }
     }
 
-    /// The text size was changed in `from`: the other notes, their source
-    /// views and an open preview take it over, as after a change in Settings.
-    pub(crate) fn follow_zoom(&mut self, from: &Entity<Editor>, cx: &mut Context<Self>) {
-        let (zoom, vp_w, size) = {
+    /// The body text size was changed in `from`: the other notes and their
+    /// source views take it over, as after a change in Settings. The preview
+    /// card is independent of the body size.
+    pub(crate) fn follow_body_size(&mut self, from: &Entity<Editor>, cx: &mut Context<Self>) {
+        let (body_size, size) = {
             let ed = from.read(cx);
-            (ed.zoom_pct, ed.last_vp_w, ed.style.size)
+            (ed.body_size, ed.style.size)
         };
         self.style.size = size;
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
-            ed.update(cx, |ed, cx| ed.take_zoom(zoom, vp_w, cx));
+            ed.update(cx, |ed, cx| ed.take_body_size(body_size, cx));
         }
-        let style = self.style.clone();
-        let preview_zoom = crate::settings::with_current(|s| s.preview_zoom);
-        self.note_peek().clone().update(cx, |pk, cx| pk.apply_settings(style, preview_zoom, cx));
         cx.notify();
     }
 
@@ -1253,10 +1251,10 @@ impl Shell {
         use crate::startcontents::{StartAction, StartFocus};
         let p = crate::theme::palette();
         let (md, sm, xs, lg) = (
-            typography::CHROME_MD,
-            typography::CHROME_SM,
-            typography::CHROME_XS,
-            typography::CHROME_LG,
+            crate::shell_style::ui_scale().md,
+            crate::shell_style::ui_scale().sm,
+            crate::shell_style::ui_scale().xs,
+            crate::shell_style::ui_scale().lg,
         );
         let action = |id: &'static str,
                       target: StartAction,
@@ -1270,7 +1268,7 @@ impl Shell {
             div()
                 .id(id)
                 .relative()
-                .h(px(if library { css::LIB_ACTION_H } else { css::ACTION_H }))
+                .h(px(if library { crate::shell_style::ui_scale().lib_action_h } else { crate::shell_style::ui_scale().control_h }))
                 .px(px(if library { css::LIB_ACTION_PAD_X } else { css::ROW_PAD_X }))
                 .flex()
                 .items_center()
@@ -1343,7 +1341,7 @@ impl Shell {
             let sh_clear = shell.clone();
             let clear_focused = focused == Some(&StartFocus::ClearRecent);
             let header = div()
-                .h(px(css::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .px(px(css::ROW_PAD_X))
                 .flex()
                 .items_center()
@@ -1392,7 +1390,7 @@ impl Shell {
                 div()
                     .id(("recent-item", i))
                     .relative()
-                    .h(px(css::ROW_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(css::ROW_PAD_X))
                     .flex()
                     .items_center()
@@ -1489,11 +1487,11 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(css::BRAND_GAP))
-                            .child(icons::brand_logo(css::LOGO_SIZE))
+                            .child(icons::brand_logo(crate::shell_style::ui_scale().control_h))
                             .child(
                                 div()
-                                    .text_size(px(css::BRAND_TITLE_SIZE))
-                                    .line_height(px(css::BRAND_TITLE_LH))
+                                    .text_size(px(crate::shell_style::ui_scale().brand_title_size))
+                                    .line_height(px(crate::shell_style::ui_scale().brand_title_lh))
                                     .font_weight(lg.weight_strong)
                                     .text_color(p.ink)
                                     .child("Marklore"),
@@ -1858,7 +1856,11 @@ impl Shell {
         (!tab_ed.is_diff()).then(|| crate::linkpreview::LivePreviewDoc::of(tab_ed, need_source))
     }
 
-    pub(super) fn build_note_peek(style: TextStyle, cx: &mut Context<Self>) -> Entity<crate::linkpreview::NotePeek> {
+    pub(super) fn build_note_peek(
+        style: TextStyle,
+        settings_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::linkpreview::NotePeek> {
         let weak_peek = cx.weak_entity();
         let peek = cx.new(|cx| {
             let w_tab = weak_peek.clone();
@@ -1952,6 +1954,7 @@ impl Shell {
                             .map(|s| s.read(cx).peek_snap_guides(viewport))
                             .unwrap_or_default()
                     }),
+                    settings_path,
                 },
                 cx,
             )
@@ -2315,25 +2318,25 @@ mod tests {
                 (a, b)
             })
             .unwrap();
-        shell.update(&mut cx, |_, w, cx| a.update(cx, |e, cx| e.set_zoom(130, w, cx))).unwrap();
+        shell.update(&mut cx, |_, _, cx| a.update(cx, |e, cx| e.set_body_size(20, cx))).unwrap();
         cx.run_until_parked();
         shell
-            .update(&mut cx, |s, w, cx| {
+            .update(&mut cx, |s, _, cx| {
                 let size = a.read(cx).style.size;
-                assert_eq!((b.read(cx).zoom_pct, b.read(cx).style.size), (130, size));
+                assert_eq!((b.read(cx).body_size, b.read(cx).style.size), (20, size));
                 assert_eq!(s.style.size, size);
                 let new = s.make_editor(dir.join("c.md"), "text\n".into(), None, cx);
-                assert_eq!(new.read(cx).zoom_pct, 130);
+                assert_eq!(new.read(cx).body_size, 20);
                 // The next step starts from the size in force, whichever note it is made in.
-                b.update(cx, |e, cx| e.set_zoom(e.zoom_pct + 10, w, cx));
+                b.update(cx, |e, cx| e.set_body_size(e.body_size + 1, cx));
             })
             .unwrap();
         cx.run_until_parked();
         shell
             .update(&mut cx, |s, _, cx| {
-                assert_eq!(a.read(cx).zoom_pct, 140);
+                assert_eq!(a.read(cx).body_size, 21);
                 assert_eq!(a.read(cx).style.size, b.read(cx).style.size);
-                assert_eq!(crate::settings::Settings::load(s.settings_path()).zoom, 140);
+                assert_eq!(crate::settings::Settings::load(s.settings_path()).body_size, 21);
             })
             .unwrap();
         drop(cx);
@@ -2445,7 +2448,7 @@ mod tests {
                     crate::treedialogs::bind_keys(cx);
                     crate::tree::bind_keys(cx);
                 });
-                let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+                let style = crate::initial_text_style(&crate::settings::current());
                 let (shell, vcx) = cx.add_window_view(move |w, cx| {
                     w.set_scroll_layers(false);
                     let mut s = Shell::new(None, Default::default(), style, "test-opening", 100, settings, w, cx);

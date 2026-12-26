@@ -24,7 +24,7 @@ use crate::dialog::Dialog;
 use crate::editor::Editor;
 use crate::find::FindInput;
 use crate::propcard::PropEdit;
-use crate::shell_style::{layout, radius, space, typography};
+use crate::shell_style::{radius, space};
 
 /// Anchor target context for `复制指向这里的链接` when opening the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -570,7 +570,7 @@ impl Editor {
         let p = crate::theme::palette();
         let n = f32::from(self.style.size);
 
-        let sm = crate::shell_style::typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         Some(
             div()
                 .w_full()
@@ -587,7 +587,7 @@ impl Editor {
                     d
                 })
                 .child(self.render_prop_pair_row(
-                    crate::shell_style::layout::ROW_H,
+                    crate::shell_style::ui_scale().row_h,
                     crate::shell_style::space::S2,
                     crate::shell_style::space::S2,
                     p.bg,
@@ -607,8 +607,8 @@ pub(crate) fn render_anchor_dialog_card(
     cx: &mut Context<Editor>,
 ) -> Dialog {
     let p = crate::theme::palette();
-    let md = typography::CHROME_MD;
-    let sm = typography::CHROME_SM;
+    let md = crate::shell_style::ui_scale().md;
+    let sm = crate::shell_style::ui_scale().sm;
     let border = if error.is_some() {
         p.danger
     } else if field.read(cx).is_focused(window) {
@@ -644,7 +644,7 @@ pub(crate) fn render_anchor_dialog_card(
                 )
                 .child(
                     div()
-                        .h(px(layout::CONTROL_H))
+                        .h(px(crate::shell_style::ui_scale().control_h))
                         .px(px(space::S2))
                         .bg(p.bg)
                         .border_1()

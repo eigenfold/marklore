@@ -1053,7 +1053,7 @@ pub(crate) fn next_backlink_selection(current: Option<usize>, down: bool, total:
 pub(crate) fn place_backlinks_card(anchor: Bounds<Pixels>, count: usize, vp: Size<Pixels>) -> (Point<Pixels>, f32, f32) {
     let card_w = (f32::from(vp.width) - space::S6).clamp(240.0, 420.0);
     let max_h = (f32::from(vp.height) * 0.6).min(520.0).max(160.0);
-    let est_h = (36.0 + count as f32 * 60.0).min(max_h);
+    let est_h = (crate::shell_style::ui_scale().card_header_h + count as f32 * 60.0).min(max_h);
     let placed = place_floating(FloatSpec {
         gap: space::S1,
         align: Align::End,
@@ -1134,7 +1134,7 @@ pub(crate) fn badge_first_line_top(block: &Block, style: &TextStyle) -> f32 {
         }
         _ => f32::from(style.size) * style.line_height,
     };
-    ((first_line_h - crate::shell_style::layout::BACKLINK_BADGE_H) * 0.5).max(0.0)
+    ((first_line_h - crate::shell_style::ui_scale().badge_h) * 0.5).max(0.0)
 }
 
 /// Whether leaving the backlinks badge/list/preview should arm `CARD_CLOSE_GRACE`.
@@ -1154,7 +1154,7 @@ fn show_more_button(
     hidden: usize,
     p: &'static crate::theme::Palette,
 ) -> gpui::Stateful<gpui::Div> {
-    let sm = crate::shell_style::typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     div()
         .id(id)
         .flex_none()
@@ -1576,11 +1576,11 @@ impl Editor {
         let badge_bounds = Rc::new(Cell::new(None));
         let bb = badge_bounds.clone();
 
-        let xs = crate::shell_style::typography::CHROME_XS;
+        let xs = crate::shell_style::ui_scale().xs;
         let mut pill = div()
             .id(("backlink-badge", block_ix))
             .flex_none()
-            .h(px(crate::shell_style::layout::BACKLINK_BADGE_H))
+            .h(px(crate::shell_style::ui_scale().badge_h))
             .px(px(crate::shell_style::space::S2))
             .rounded(px(crate::shell_style::radius::PILL))
             .flex()
@@ -2113,8 +2113,8 @@ impl Editor {
             marklore_core::i18n::tf!("引用了这里（{}）", target.count)
         };
 
-        let sm = crate::shell_style::typography::CHROME_SM;
-        let xs = crate::shell_style::typography::CHROME_XS;
+        let sm = crate::shell_style::ui_scale().sm;
+        let xs = crate::shell_style::ui_scale().xs;
         let mut list = div()
             .id("backlinks-list")
             .flex_1()
@@ -2376,7 +2376,7 @@ impl Editor {
             .child(
                 div()
                     .flex_none()
-                    .h(px(36.0))
+                    .h(px(crate::shell_style::ui_scale().card_header_h))
                     .px(px(crate::shell_style::space::S3))
                     .border_b_1()
                     .border_color(p.line)
@@ -2851,7 +2851,7 @@ fn render_snippet_element(
     if flat.text.is_empty() {
         return div().into_any_element();
     }
-    let sm = crate::shell_style::typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let mut st = style.clone();
     st.font = crate::shell_style::ui_font(cx);
     #[cfg(feature = "shot")]

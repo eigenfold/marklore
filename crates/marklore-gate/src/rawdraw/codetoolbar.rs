@@ -674,7 +674,7 @@ fn open_picker(
         let mut inp = FindInput::new_search("code-lang-input", "LinkInput", "text", false, on_event, cx);
         inp.set_text(&orig_params, cx);
         inp.select_all_text(cx);
-        inp.set_text_style(Some(11.0), false, cx);
+        inp.set_text_style(Some(crate::shell_style::ui_scale().xs.size), false, cx);
         inp.set_text_color(Some(p.code_toolbar_lang_hover_fg), cx);
         inp
     });
@@ -812,7 +812,7 @@ fn render_lang_menu(
             .child(
                 div()
                     .font(ui.clone())
-                    .text_size(px(12.0))
+                    .text_size(px(crate::shell_style::ui_scale().sm.size))
                     .text_color(p.ink)
                     .whitespace_nowrap()
                     .child(entry.title),
@@ -820,7 +820,7 @@ fn render_lang_menu(
             .child(
                 div()
                     .font(mono.clone())
-                    .text_size(px(11.0))
+                    .text_size(px(crate::shell_style::ui_scale().xs.size))
                     .text_color(p.muted)
                     .overflow_hidden()
                     .text_ellipsis()
@@ -1786,7 +1786,7 @@ fn build_toolbar_bar(m: ToolbarMetrics, left_slot: AnyElement, actions: AnyEleme
         .justify_between()
         .gap(px(12.0))
         .font(ui_font(cx))
-        .text_size(px(11.0))
+        .text_size(px(crate::shell_style::ui_scale().xs.size))
         .line_height(relative(m.line_h))
         .text_color(p.code_toolbar_fg)
         .child(div().min_w_0().flex_1().child(left_slot))
@@ -2411,7 +2411,7 @@ mod tests {
                 None,
                 style,
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )
@@ -2571,7 +2571,7 @@ mod tests {
                 None,
                 style,
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )

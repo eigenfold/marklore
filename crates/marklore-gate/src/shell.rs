@@ -105,7 +105,6 @@ pub struct Shell {
     pub(crate) style: TextStyle,
     pub(crate) last_vp_w: f32,
     backend: &'static str,
-    zoom: u16,
     settings: PathBuf,
     window_handle: gpui::AnyWindowHandle,
 }
@@ -113,7 +112,7 @@ pub struct Shell {
 impl Shell {
     /// `file`: a note, or a folder to open as the library; None: the start page.
     pub fn new(file: Option<PathBuf>, recent: crate::appshell::Recent, style: TextStyle, backend: &'static str,
-               zoom: u16, settings: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+               body_size: u16, settings: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::settings_ui::bind_keys(cx);
         let start = crate::trace::begin();
         let initial_cfg = crate::settings::current();
@@ -171,7 +170,7 @@ impl Shell {
                 cx,
             )
         });
-        let note_peek = Self::build_note_peek(style.clone(), cx);
+        let note_peek = Self::build_note_peek(style.clone(), settings.clone(), cx);
         let mut shell = Self {
             tree: None, library_index: None, search: None, tabs: Vec::new(), tab_groups: Vec::new(), group_seq: 0, active: None, tab_scroll: ScrollHandle::new(),
             tab_ext: crate::tabbar_ext::TabExtraState::new(cx.weak_entity(), cx), sidebar_visible, last_library_side, outline_view, outline_visible,
@@ -211,7 +210,7 @@ impl Shell {
             file_drop_over: false,
             #[cfg(feature = "shot")]
             icon_sheet: false,
-            focus: cx.focus_handle(), focus_origin: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, zoom, settings, window_handle: window.window_handle(),
+            focus: cx.focus_handle(), focus_origin: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, settings, window_handle: window.window_handle(),
         };
         let folder = file.as_ref().filter(|p| p.is_dir());
         // A scripted single-note fixture with no library setting keeps its
@@ -302,7 +301,7 @@ impl Shell {
                     let editor = if lib_root.is_some() {
                         shell.make_editor(canon.clone(), text, lib_root, cx)
                     } else {
-                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, zoom, shell.settings.clone(), cx));
+                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, body_size, shell.settings.clone(), cx));
                         shell.wire_editor(&ed, cx);
                         ed
                     };
@@ -484,7 +483,7 @@ impl Shell {
             crate::editor::EditorEvent::ManualScroll => {
                 self.outline_view.update(cx, |ov, cx| ov.release_pin(cx));
             }
-            crate::editor::EditorEvent::Zoomed => self.follow_zoom(editor, cx),
+            crate::editor::EditorEvent::Zoomed => self.follow_body_size(editor, cx),
         }
     }
 
@@ -895,7 +894,7 @@ impl Shell {
     ) -> Entity<Editor> {
         let cfg = crate::settings::current();
         let mut style = self.style.clone();
-        crate::settings::apply_to_text_style(&mut style, &cfg, self.style.dpr, self.last_vp_w, cx);
+        crate::settings::apply_to_text_style(&mut style, &cfg, self.style.dpr, cx);
         crate::theme::apply_to_text_style(&mut style, crate::theme::palette());
         let editor = cx.new(|cx| {
             Editor::from_text(
@@ -904,7 +903,7 @@ impl Shell {
                 library_root,
                 style,
                 self.backend,
-                cfg.zoom,
+                cfg.body_size,
                 self.settings.clone(),
                 cx,
             )
@@ -1447,9 +1446,17 @@ impl Shell {
         cx.notify();
     }
 
+    fn sync_dock_visibility(&mut self, next: &Settings) {
+        self.sidebar_visible = next.library_placement != LibraryPlacement::Hidden;
+        if self.sidebar_visible { self.last_library_side = next.library_placement; }
+        self.outline_visible = next.outline_placement != OutlinePlacement::Hidden;
+        if self.outline_visible { self.last_outline_side = next.outline_placement; }
+    }
+
     pub(crate) fn apply_settings(&mut self, next: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let prev = crate::settings::current();
-        let layout_changed = prev.zoom != next.zoom
+        let layout_changed = prev.body_size != next.body_size
+            || prev.ui_size != next.ui_size
             || prev.typeface != next.typeface
             || prev.reading_cjk != next.reading_cjk
             || prev.reading_latin != next.reading_latin
@@ -1487,8 +1494,8 @@ impl Shell {
             self.show_toast(tf!("保存设置失败：{e}", e => e), false, cx);
         }
         if only_split_changed {
-            self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_zoom, cx));
-        self.settings_search.update(cx, |_, cx| cx.notify());
+            self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_size, cx));
+            self.settings_search.update(cx, |_, cx| cx.notify());
             cx.notify();
             return;
         }
@@ -1496,14 +1503,7 @@ impl Shell {
             self.dismiss_list_peek(cx);
         }
         if only_dock_changed {
-            self.sidebar_visible = next.library_placement != LibraryPlacement::Hidden;
-            if next.library_placement != LibraryPlacement::Hidden {
-                self.last_library_side = next.library_placement;
-            }
-            self.outline_visible = next.outline_placement != OutlinePlacement::Hidden;
-            if next.outline_placement != OutlinePlacement::Hidden {
-                self.last_outline_side = next.outline_placement;
-            }
+            self.sync_dock_visibility(&next);
             if self.outline_visible && prev.outline_placement == OutlinePlacement::Hidden {
                 self.outline_view.update(cx, |_, cx| cx.notify());
             } else if !self.outline_visible && self.outline_view.read(cx).has_any_focus(window) {
@@ -1538,52 +1538,39 @@ impl Shell {
             }
             self.library_search_refresh(cx);
         }
-        cx.set_text_rendering_mode(next.text_rendering.to_gpui_mode());
-        self.zoom = next.zoom;
-        self.sidebar_visible = next.library_placement != LibraryPlacement::Hidden;
-        if next.library_placement != LibraryPlacement::Hidden {
-            self.last_library_side = next.library_placement;
-        }
-        self.outline_visible = next.outline_placement != OutlinePlacement::Hidden;
-        if next.outline_placement != OutlinePlacement::Hidden {
-            self.last_outline_side = next.outline_placement;
-        }
-        // The panel is a cached view: any setting (theme, sizes) redraws it.
-        self.outline_view.update(cx, |_, cx| cx.notify());
-        if !self.outline_visible && self.outline_view.read(cx).has_any_focus(window) {
-            self.restore_focus_origin(window, cx);
-        }
-
         if theme_changed {
             crate::theme::set(next.theme);
             crate::theme::apply_window_theme(next.theme, cx);
         }
         if prev.language != next.language { self.apply_language(next.language, window, cx); }
+        cx.set_text_rendering_mode(next.text_rendering.to_gpui_mode());
+        self.sync_dock_visibility(&next);
+        if !self.outline_visible && self.outline_view.read(cx).has_any_focus(window) {
+            self.restore_focus_origin(window, cx);
+        }
         crate::rawdraw::invalidate_color_caches();
         crate::fonts::ensure_registered_for_settings(&next, cx);
         let dpr = window.scale_factor();
-        let vp_w = f32::from(window.viewport_size().width);
-        self.last_vp_w = vp_w;
-        let p = crate::theme::palette();
-        crate::theme::apply_to_text_style(&mut self.style, p);
-        crate::settings::apply_to_text_style(&mut self.style, &next, dpr, vp_w, cx);
-
-        for tab in &self.tabs {
-            if let Some(ed) = tab.editor() {
-                ed.update(cx, |ed, cx| {
-                    if outline_anchors_changed {
-                        ed.outline_dirty = true;
-                    }
-                    ed.apply_settings(&next, layout_changed, dpr, vp_w, cx);
-                    if split_changed {
-                        ed.apply_edit_split_settings(window, cx);
-                    }
-                });
-            }
+        self.last_vp_w = f32::from(window.viewport_size().width);
+        crate::theme::apply_to_text_style(&mut self.style, crate::theme::palette());
+        crate::settings::apply_to_text_style(&mut self.style, &next, dpr, cx);
+        for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
+            ed.update(cx, |ed, cx| {
+                if outline_anchors_changed {
+                    ed.outline_dirty = true;
+                }
+                ed.apply_settings(&next, layout_changed, dpr, cx);
+                if split_changed {
+                    ed.apply_edit_split_settings(window, cx);
+                }
+            });
         }
-        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_zoom, cx));
-        self.settings_search.update(cx, |_, cx| cx.notify());
+        if layout_changed {
+            self.remeasure_open_review(cx);
+        }
+        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_size, cx));
         cx.notify();
+        // Every cached view (the outline, the inputs) is built anew.
         window.refresh();
     }
 
@@ -1602,19 +1589,18 @@ impl Shell {
         let s = crate::settings::current();
         crate::fonts::ensure_registered_for_settings(&s, cx);
         let dpr = window.scale_factor();
-        let vp_w = f32::from(window.viewport_size().width);
-        self.last_vp_w = vp_w;
+        self.last_vp_w = f32::from(window.viewport_size().width);
         let p = crate::theme::palette();
         crate::theme::apply_to_text_style(&mut self.style, p);
-        crate::settings::apply_to_text_style(&mut self.style, &s, dpr, vp_w, cx);
+        crate::settings::apply_to_text_style(&mut self.style, &s, dpr, cx);
         for tab in &self.tabs {
             if let Some(ed) = tab.editor() {
                 ed.update(cx, |ed, cx| {
-                    ed.apply_settings(&s, true, dpr, vp_w, cx);
+                    ed.apply_settings(&s, true, dpr, cx);
                 });
             }
         }
-        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), s.preview_zoom, cx));
+        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), s.preview_size, cx));
         self.outline_view.update(cx, |_, cx| cx.notify());
         self.settings_search.update(cx, |_, cx| cx.notify());
         cx.notify();
@@ -2231,11 +2217,11 @@ impl Shell {
     #[cfg(feature = "shot")]
     fn render_icon_sheet(&self, cx: &Context<Self>) -> AnyElement {
         use crate::icons::{Icon, compact_icon_box, standard_icon_box};
-        use crate::shell_style::{space, typography, ui_font};
+        use crate::shell_style::{space, ui_font};
 
         let p = crate::theme::palette();
-        let xs = typography::CHROME_XS;
-        let sm = typography::CHROME_SM;
+        let xs = crate::shell_style::ui_scale().xs;
+        let sm = crate::shell_style::ui_scale().sm;
         let surface = |label: &'static str, bg: gpui::Hsla| {
             let mut cells = Vec::with_capacity(Icon::ALL.len());
             for (ix, ic) in Icon::ALL.iter().copied().enumerate() {
@@ -2369,8 +2355,11 @@ impl Render for Shell {
         let vp_size = window.viewport_size();
         let viewport = f32::from(vp_size.width);
         self.last_vp_w = viewport;
-        self.style.dpr = window.scale_factor();
         let cfg = crate::settings::current();
+        if self.style.dpr != window.scale_factor() {
+            crate::settings::apply_to_text_style(&mut self.style, &cfg, window.scale_factor(), cx);
+            self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), cfg.preview_size, cx));
+        }
         let lib_btn_right = match cfg.library_placement {
             LibraryPlacement::Right => true,
             LibraryPlacement::Left => false,
@@ -2595,7 +2584,7 @@ impl Render for Shell {
                     .absolute()
                     .top(px(layout::PANEL_PAD_Y))
                     .left(px(space::S2))
-                    .h(px(layout::CONTROL_H))
+                    .h(px(crate::shell_style::ui_scale().control_h))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2614,7 +2603,7 @@ impl Render for Shell {
                     .absolute()
                     .top(px(layout::PANEL_PAD_Y))
                     .right(px(space::S3))
-                    .h(px(layout::CONTROL_H))
+                    .h(px(crate::shell_style::ui_scale().control_h))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2681,10 +2670,10 @@ impl Render for Shell {
             };
             let editor_column = div().flex_1().min_w_0().h_full().flex().flex_col()
                 .when(self.accepting_input(), |d| d.children(self.message.clone().map(|msg| {
-                    use crate::shell_style::{layout, space, typography};
-                    let sm = typography::CHROME_SM;
+                    use crate::shell_style::space;
+                    let sm = crate::shell_style::ui_scale().sm;
                     div()
-                        .min_h(px(layout::CONTROL_H))
+                        .min_h(px(crate::shell_style::ui_scale().control_h))
                         .flex()
                         .items_center()
                         .text_size(px(sm.size))

@@ -363,7 +363,7 @@ impl Render for IndexHoverOverlayView {
             .text_ellipsis()
             .font(slot.font)
             .text_size(px(self.props.borrow().excerpt_size))
-            .line_height(px(sidebar::NOTE_LINE))
+            .line_height(px(crate::shell_style::ui_scale().md.line_height))
             .font_weight(FontWeight::NORMAL)
             .text_color(p.muted)
             .child(slot.text);
