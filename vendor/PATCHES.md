@@ -85,6 +85,9 @@ gpui-fast crates goes with them.
   its modifiers and U+200D joins) is given to `Segoe UI Emoji`. DirectWrite
   kept it in the first font that had all its characters, so keycaps drew a
   monochrome frame apart from the digit, and U+00A9 + U+FE0F stayed a text glyph.
+- `src/direct_write.rs` `order_keycap_marks` (marklore): a keycap written as
+  digit, U+20E3, U+FE0F is shaped in the standard order (U+FE0F first). The emoji
+  font does not join the other order, and the frame covered the next character.
 - `src/direct_write.rs` `layout_line` (marklore): cache `IDWriteTextFormat1`
   by `(FontId, font_size, tab_interval)` and reading direction, and run cached
   shaping under a shared read lock (`self.state.read()`) so off-thread
