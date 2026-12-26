@@ -207,6 +207,34 @@ fn timeout_and_shutdown_end_children_and_release_claims() -> Result<()> {
     Ok(())
 }
 
+// A process that is still working in the run's folder keeps Windows from
+// removing it, so the folder goes only when all of them have ended.
+#[cfg(windows)]
+#[test]
+fn stopping_a_run_ends_the_processes_it_started() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.run_fixture("seed")?;
+    for stop in [true, false] {
+        let engine = fixture.engine(Some("--family"), RUN_TIMEOUT);
+        let id = engine.start()?;
+        let folder = fixture.root.join("marklore-gate.ai/runs").join(&id);
+        let start = Instant::now();
+        while !folder.join("child").exists() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the child did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        if stop {
+            engine.stop(&id)?;
+        } else {
+            engine.close();
+        }
+        assert_eq!(fixture.finished(&id)?["status"], "stopped");
+        assert!(!folder.exists());
+        engine.close();
+    }
+    Ok(())
+}
+
 #[test]
 fn recovery_ends_a_stale_run_with_its_claims() -> Result<()> {
     let fixture = Fixture::new()?;

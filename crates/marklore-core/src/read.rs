@@ -585,6 +585,14 @@ fn mask_math_pipes(src: &str) -> Option<(String, char)> {
     (out != src).then_some((out, marker))
 }
 
+/// `text` as the Markdown parser is given it here: every formula in the form
+/// the parser knows, each byte where it was. `None` when that is `text` itself.
+pub fn mask_formulas(text: &str) -> Option<String> {
+    let piped = mask_math_pipes(text).map(|(masked, _)| masked);
+    let masked = crate::mathdelim::mask_for_parse(piped.as_deref().unwrap_or(text)).map(|m| m.src);
+    masked.or(piped)
+}
+
 fn push_span(src: &str, spans: &mut Vec<Span>, range: Range<usize>, raw: Option<RawKind>) {
     let from = range.start.min(src.len());
     let mut end = range.end.min(src.len());

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, ElementId, div, px};
 use marklore_core::font_catalog::{
-    CODE_JETBRAINS_LABEL, FONT_PACKS, PackStatus, font_pack, megabytes, pack_size,
+    CODE_DEFAULT_LABEL, FONT_PACKS, PackStatus, font_pack, megabytes, pack_size,
 };
 use marklore_core::i18n::{is_en, t, tf};
 use marklore_core::system_fonts::{FontClass, SystemFontFamily};
@@ -344,7 +344,7 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
             };
             let mut opts = vec![SelectOption::grouped(
                 "default",
-                preset_option_label("ui-font", "default", t("Inter + 思源黑体（默认）")),
+                preset_option_label("ui-font", "default", t("系统字体 + 思源黑体（默认）")),
                 t("Marklore 字体"),
                 false,
             )];
@@ -358,7 +358,7 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
                 s.code_font.as_str().to_string()
             };
             let presets = [
-                ("jetbrains", CODE_JETBRAINS_LABEL),
+                ("jetbrains", CODE_DEFAULT_LABEL),
                 ("maple", "Maple Mono CN"),
             ];
             let mut opts: Vec<SelectOption> = presets

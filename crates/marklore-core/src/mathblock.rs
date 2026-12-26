@@ -117,6 +117,15 @@ pub fn merge_math(origin_source: &str, tex: &str) -> String {
     format!("{}{}{}{}{}", parts.lead, &old[..from], &tex[pre..tex.len() - suf], &old[to..], parts.tail)
 }
 
+/// `tex` without its blank lines: a display formula read from a file ends at
+/// one. A formula with nothing but blanks stays as it is.
+pub fn without_blank_lines(tex: &str) -> String {
+    if tex.trim().is_empty() {
+        return tex.to_string();
+    }
+    tex.split('\n').filter(|line| !line.trim().is_empty()).collect::<Vec<_>>().join("\n")
+}
+
 impl Document {
     /// Whether `p` addresses an editable `Block::MathDisplay`.
     pub fn is_math_display(&self, p: &TextPath) -> bool {
@@ -170,6 +179,19 @@ impl Document {
         }
         *tex = next_tex.to_string();
         true
+    }
+
+    /// The formula at `p` is no longer edited in its place: its blank lines
+    /// go. One that is as the file holds it keeps its bytes. `true` if it changed.
+    pub fn close_math_display(&mut self, p: &TextPath) -> bool {
+        let Some(tex) = self.math_display_tex(p) else {
+            return false;
+        };
+        let kept = without_blank_lines(tex);
+        if kept == tex || self.matching_slot(p.block).is_some() {
+            return false;
+        }
+        self.set_math_display_tex(p, &kept)
     }
 
     /// Removes the display formula at `p` (emptied in the editor's popover,
@@ -361,6 +383,37 @@ mod tests {
         d.set_math_display_tex(&p, &tex);
         assert_eq!(d.save(), "\\[\r\nx+1\r\ny\r\n\\]\r\n");
         assert_eq!(merge_math("$$\r\na\r\nb\r\n$$", "a\nc\nb"), "$$\r\na\r\nc\nb\r\n$$");
+    }
+
+    #[test]
+    fn a_closed_formula_has_no_blank_lines_and_reads_back_the_same() {
+        for (src, saved) in [
+            ("$$\na\n$$\n\nAfter.\n", "$$\na\nb\n$$\n\nAfter.\n"),
+            ("$$\r\na\r\n$$\r\n\r\nAfter.\r\n", "$$\r\na\nb\r\n$$\r\n\r\nAfter.\r\n"),
+            ("> $$\n> a\n> $$\n", "> $$\n> a\n> b\n> $$\n"),
+        ] {
+            let mut d = Document::open(src);
+            let p = d.places_in(0).into_iter().find(|p| d.is_math_display(p)).unwrap();
+            d.paste(&Caret { path: p.clone(), at: 1 }, "\n\n \t\nb\n");
+            assert_eq!(d.math_display_tex(&p), Some("a\n\n \t\nb\n"), "kept while it is typed");
+            assert!(d.close_math_display(&p));
+            assert_eq!(d.save(), saved);
+            assert_eq!(Document::open(saved).math_display_tex(&p), Some("a\nb"));
+            assert!(!d.close_math_display(&p));
+        }
+        assert_eq!(without_blank_lines("a\\\\\n\n  b"), "a\\\\\n  b");
+        assert_eq!(without_blank_lines("\n\n"), "\n\n");
+    }
+
+    #[test]
+    fn a_formula_closed_unchanged_keeps_its_bytes() {
+        for src in ["$$\nx\n   $$\n", "> $$\n> x\n>   $$\n"] {
+            let mut d = Document::open(src);
+            for p in d.places_in(0) {
+                assert!(!d.close_math_display(&p), "{src:?}");
+            }
+            assert_eq!(d.save(), src);
+        }
     }
 
     #[test]

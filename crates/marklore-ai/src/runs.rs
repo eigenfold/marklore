@@ -6,7 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::Stdio,
     sync::{Arc, LazyLock, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -20,6 +20,7 @@ use crate::{
     claude_cli::Claude,
     connect::Setup,
     library::Access,
+    run_process::RunProcess,
     store::{Result, Store, is_lapsed, locked, now, string, timestamp},
     tools::truthy,
 };
@@ -190,12 +191,6 @@ impl Runs {
             .stdin(Stdio::null())
             .stdout(out.try_clone()?)
             .stderr(err.try_clone()?);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
 
         let (send_child, receive_child) = mpsc::channel();
         let (stop, cancelled) = mpsc::channel();
@@ -218,7 +213,7 @@ impl Runs {
                 });
                 notify();
             })?;
-        let child = command.spawn()?;
+        let child = RunProcess::spawn(&mut command)?;
         let _ = self.store.change_run(id, |r| {
             r["pid"] = json!(child.id());
             Ok(())
@@ -403,7 +398,7 @@ fn finish(store: &Store, id: &str, end: End) -> Result<()> {
 }
 
 fn wait(
-    mut child: Child,
+    mut child: RunProcess,
     stop: mpsc::Receiver<()>,
     timeout: Duration,
     out: File,
@@ -429,8 +424,7 @@ fn wait(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
-    let _ = child.kill();
-    let _ = child.wait();
+    child.end();
     end
 }
 

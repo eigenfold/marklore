@@ -24,7 +24,7 @@ use marklore_core::refdefs::RefDefs;
 use marklore_core::{Block, Inline, Marks, RawKind};
 
 use crate::find::{HitSpan, current_match_bg, match_bg};
-use crate::formula::formula_element;
+use crate::formula::display_formula;
 use crate::images::ImageContext;
 use crate::textblock::{BlockLayout, Formulas, TextStyle, formula, layout_with_footnotes_at};
 
@@ -762,7 +762,6 @@ fn extract_html_mark_segments(
 pub struct RawMarksCtx<'a> {
     pub spans: &'a crate::aimarks::RawMarkMap,
     pub editor: gpui::Entity<crate::editor::Editor>,
-    pub list: gpui::ListState,
     pub popup: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub rects: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pub pressed: Rc<RefCell<Option<String>>>,
@@ -772,7 +771,6 @@ pub struct RawMarksCtx<'a> {
 #[derive(Clone)]
 struct RawMarkClick {
     editor: gpui::Entity<crate::editor::Editor>,
-    list: gpui::ListState,
     popup: Rc<Cell<Option<Bounds<Pixels>>>>,
     rects: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pressed: Rc<RefCell<Option<String>>>,
@@ -786,7 +784,6 @@ impl<'a> RawMarksCtx<'a> {
             spans.as_slice(),
             RawMarkClick {
                 editor: self.editor.clone(),
-                list: self.list.clone(),
                 popup: self.popup.clone(),
                 rects: self.rects.clone(),
                 pressed: self.pressed.clone(),
@@ -829,14 +826,14 @@ fn register_raw_mark_clicks(
         let hits = hits.clone();
         let click = click.clone();
         let on_link = Rc::clone(&on_link);
-        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
                 || ev.button != MouseButton::Left
                 || ev.modifiers.shift
                 || ev.modifiers.control
                 || ev.modifiers.alt
                 || ev.modifiers.platform
-                || !click.list.viewport_bounds().contains(&ev.position)
+                || !click.editor.read(cx).takes_press_at(ev.position, window)
                 || click.popup.get().is_some_and(|b| b.contains(&ev.position))
                 || on_link(ev.position)
                 || click.editor.read(cx).preview_paint_is_stale()
@@ -862,7 +859,7 @@ fn register_raw_mark_clicks(
             || ev.modifiers.control
             || ev.modifiers.alt
             || ev.modifiers.platform
-            || !click.list.viewport_bounds().contains(&ev.position)
+            || !click.editor.read(cx).takes_press_at(ev.position, window)
             || click.popup.get().is_some_and(|b| b.contains(&ev.position))
             || on_link(ev.position)
             || click.editor.read(cx).preview_paint_is_stale()
@@ -2082,13 +2079,12 @@ pub(super) fn render_inner_block(
             inline_element(content, &style.heading(*level), formulas, seg_hits, seg_marks, Some((path, fn_occ)), img)
         }
         Block::MathDisplay { tex } => match formula(formulas, tex, true) {
-            Some(f) => div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .py(px(f32::from(style.size) * 0.125))
-                .child(formula_element(f, f32::from(style.size), true, style.color, style.cjk.clone()))
-                .into_any_element(),
+            Some(f) => {
+                // One raw block can hold several formulas under one path.
+                display_formula(f, style, max_width, format!("raw-math:{path:?}:{slot}:{tex}"))
+                    .py(px(f32::from(style.size) * 0.125))
+                    .into_any_element()
+            }
             None => crate::formula::render_math_error_block(tex, style),
         },
         Block::List {

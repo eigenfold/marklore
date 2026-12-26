@@ -136,14 +136,26 @@ pub(crate) fn selected_written_rows(rect: &CellRect, order: Option<&[usize]>) ->
 impl Editor {
     /// Returns the active cell selection only if its table and bounds still exist.
     pub(crate) fn valid_cell_sel(&mut self) -> Option<CellRect> {
-        let sel = self.cells.sel.as_ref()?;
-        let dims = self.doc.table_cells(&sel.table);
-        if cell_rect_is_valid(sel, dims) {
-            Some(sel.clone())
-        } else {
+        let sel = self.live_cell_sel().cloned();
+        if sel.is_none() {
             self.cells.sel = None;
-            None
         }
+        sel
+    }
+
+    /// `valid_cell_sel`, leaving one that is no longer valid where it is.
+    pub(crate) fn live_cell_sel(&self) -> Option<&CellRect> {
+        self.cells.sel.as_ref().filter(|sel| cell_rect_is_valid(sel, self.doc.table_cells(&sel.table)))
+    }
+
+    /// Every cell `sel` holds, in the order shown.
+    pub(crate) fn cell_places(&self, sel: &CellRect) -> Vec<TextPath> {
+        let order = self.sorted_order(&sel.table);
+        selected_written_rows(sel, order.as_deref())
+            .into_iter()
+            .flat_map(|r| sel.cols().map(move |c| (r, c)))
+            .map(|rc| sel.cell(rc))
+            .collect()
     }
 
     /// The cells of the table at `table` drawn as text blocks taking a caret,
@@ -665,19 +677,15 @@ impl Editor {
     /// selected. `false` when no cells are selected.
     pub(crate) fn toggle_format_in_cells(&mut self, kind: marklore_core::rules::FormatMark, cx: &mut Context<Self>) -> bool {
         let Some(sel) = self.valid_cell_sel() else { return false };
-        let order = self.sorted_order(&sel.table);
-        let places: Vec<TextPath> = selected_written_rows(&sel, order.as_deref())
-            .into_iter()
-            .flat_map(|r| sel.cols().map(move |c| (r, c)))
-            .map(|rc| sel.cell(rc))
-            .collect();
+        let was_sorted = self.sorted_order(&sel.table).is_some();
+        let places = self.cell_places(&sel);
         let snap = self.snapshot();
         if marklore_core::rules::toggle_format_places(&mut self.doc, &places, kind) {
             self.undo.isolated(snap);
             self.stored_marks = None;
             self.edited(sel.table.block, cx);
             let still_sorted = self.sorted_order(&sel.table).is_some();
-            self.cells.sel = post_sorted_edit_selection(sel, order.is_some(), still_sorted);
+            self.cells.sel = post_sorted_edit_selection(sel, was_sorted, still_sorted);
         }
         true
     }
@@ -775,6 +783,7 @@ impl Editor {
             None
         };
         if order.is_some() && is_multi_row_paste(parsed_cells.as_deref()) {
+            self.show_toast(marklore_core::i18n::t("表格正在排序，先恢复原始顺序再粘贴多行"), cx);
             return true;
         }
         self.checkpoint_isolated();
@@ -1097,6 +1106,32 @@ mod tests {
         assert_eq!(cells[2][1].text, "1");
         assert_eq!(cells[3][0].text, "X");
         assert_eq!(cells[3][1].text, "X");
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn several_rows_pasted_into_a_sorted_table_say_why_they_stay_out() {
+        let source = "| N | M |\n| --- | --- |\n| 3 | c |\n| 1 | a |\n| 2 | b |\n";
+        let rows = "| A | B |\n| --- | --- |\n| x | y |\n";
+        let mut cx = gpui::TestAppContext::single();
+        for sorted in [true, false] {
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        if sorted {
+                            e.sort_table(&TextPath::top(0), 0, cx);
+                        }
+                        e.caret = Caret { path: TextPath { cell: Some((1, 0)), ..TextPath::top(0) }, at: 0 };
+                        e.paste_text(rows, cx);
+                        assert_eq!(e.img_insert.toast.is_some(), sorted);
+                        assert_eq!(e.doc.save() == source, sorted, "sorted: {sorted}");
+                    });
+                })
+                .unwrap();
+        }
     }
 
     /// Sorted by its first column the table shows 1, 2, 3, so the row shown

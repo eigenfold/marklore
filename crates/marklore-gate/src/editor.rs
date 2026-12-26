@@ -754,6 +754,9 @@ impl Editor {
         if self.close_frontmatter_source_quiet() {
             cx.notify();
         }
+        if self.prop_card.source_emptied {
+            self.take_away_emptied_frontmatter(cx);
+        }
         self.close_open_block_editors();
         self.close_all_open_inlines();
         self.close_dialog(window, cx);
@@ -1222,7 +1225,7 @@ impl Editor {
             .as_ref()
             .and_then(|p| p.as_ref())
             .is_some_and(|p| *p == self.caret.path && self.doc.is_math_display(p));
-        self.close_math_quiet();
+        self.close_math_as_it_is();
         self.sync_diagram_open_after_restore(snap.node_sel.is_some());
         self.math_pop = None;
         self.math_edit.pressed = None;
@@ -2468,7 +2471,7 @@ impl Editor {
         }
     }
 
-    fn bump_rev_keep_redo(&mut self) {
+    pub(crate) fn bump_rev_keep_redo(&mut self) {
         let prev = self.bump_rev();
         self.undo.follow_rev(prev, self.doc_rev);
         self.undo.follow_shadow_rev(prev, self.doc_rev);

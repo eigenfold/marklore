@@ -557,6 +557,14 @@ impl Document {
         }
     }
 
+    /// Whether `wrap_or_lift_details` lifts a fold around `a..b`.
+    pub fn lifts_details(&self, a: &Caret, b: &Caret) -> bool {
+        a.path.cell.is_none()
+            && b.path.cell.is_none()
+            && common_enclosing_details(&a.path, &b.path)
+                .is_some_and(|fold| matches!(self.node(&fold), Some(Block::Details { .. })))
+    }
+
     /// Wraps the selected blocks (or caret's block) in a `<details>` fold with the
     /// caret in its empty `<summary>`, or lifts an enclosing `<details>` when
     /// invoked inside one. Returns `(new_caret, lo, old_hi)` for `edited_span`.
@@ -1469,10 +1477,12 @@ Body.
         let mut doc = Document::open("One\n\nTwo\n");
         let a = Caret { path: TextPath::top(0), at: 0 };
         let b = Caret { path: TextPath::top(1), at: 3 };
+        assert!(!doc.lifts_details(&a, &b));
         let (caret, lo, hi) = doc.wrap_or_lift_details(&a, &b).unwrap();
         assert_eq!((lo, hi), (0, 2));
         assert_eq!(caret, Caret { path: dpath(0, &[Step::Details(0)]), at: 0 });
         assert_eq!(doc.save(), "<details>\n<summary></summary>\n\nOne\n\nTwo\n\n</details>\n");
+        assert!(doc.lifts_details(&caret, &caret));
 
         // Toggling default open inserts and removes `open` while preserving tags.
         assert!(doc.toggle_details_open(&TextPath::top(0)));

@@ -1,7 +1,7 @@
 //! Shared TeX math delimiter scanning for parsing (`read.rs`) and HTML/PDF
 //! export (`export.rs`):
 //! - Inline `\(...\)` outside fenced code, inline code spans, and `$...$`/`$$...$$`
-//! - Display blocks `\[...\]`, `\\[\n...\n\\]`, and `\begin{align*|aligned|equation*|equation|gather*|gathered|align}...\end{...}`
+//! - Display blocks `\[...\]`, `\\[\n...\n\\]`, and `\begin{align*|aligned|equation*|equation|gather*|gathered|gather|multline*|multline|align}...\end{...}`
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -74,7 +74,7 @@ fn match_display_open_mode(trimmed: &str, export_mode: bool) -> Option<(String, 
     if trimmed.starts_with("\\[") {
         return Some(("\\[".to_string(), "\\]".to_string(), false));
     }
-    for env in ["align*", "aligned", "equation*", "equation", "gather*", "gathered", "align"] {
+    for env in ["align*", "aligned", "equation*", "equation", "gather*", "gathered", "gather", "multline*", "multline", "align"] {
         let open = format!("\\begin{{{env}}}");
         if trimmed.starts_with(&open) {
             return Some((open, format!("\\end{{{env}}}"), false));
@@ -126,7 +126,7 @@ fn has_tex_command(s: &str) -> bool {
         .any(|w| w[0] == b'\\' && w[1].is_ascii_alphabetic())
 }
 
-fn strip_list_marker_prefix(trimmed: &str) -> Option<usize> {
+pub(crate) fn strip_list_marker_prefix(trimmed: &str) -> Option<usize> {
     let bytes = trimmed.as_bytes();
     let mut pos = if matches!(bytes.first(), Some(b'-' | b'*' | b'+'))
         && bytes.get(1).is_some_and(|b| b.is_ascii_whitespace())
@@ -1504,6 +1504,20 @@ mod tests {
         assert_eq!(sorted[2].tex, "a+b");
         assert_eq!(sorted[3].tex, "x_1");
         assert_eq!(sorted[4].tex, "\\begin{align*}a&=b\\end{align*}");
+    }
+
+    #[test]
+    fn every_environment_starts_a_formula_of_its_own() {
+        for env in ["align", "align*", "aligned", "equation", "equation*", "gather", "gather*", "gathered", "multline", "multline*"] {
+            for tex in [
+                format!("\\begin{{{env}}}a + b \\\\ c\\end{{{env}}}"),
+                format!("\\begin{{{env}}}\na + b \\\\\nc\n\\end{{{env}}}"),
+            ] {
+                let masked = mask_for_parse(&format!("Before.\n\n{tex}\n\nAfter.\n")).expect(env);
+                assert_eq!(masked.display_ranges.len(), 1, "{env}");
+                assert_eq!(masked.tokens.values().map(|token| token.tex.as_str()).collect::<Vec<_>>(), [tex.as_str()]);
+            }
+        }
     }
 
     #[test]

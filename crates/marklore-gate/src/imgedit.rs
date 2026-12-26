@@ -1,7 +1,7 @@
 //! Resizing and aligning an image in Edit, as Electron's editor does
 //! (`src/rich/image-layout.js`): a click on an image standing in a line of
 //! images selects it; a handle on each side of it changes its width (a
-//! share of the text column, written `width="NN%"`), and a bar above it
+//! share of the text column, written `width="NN%"`), and a bar below it
 //! aligns an image alone on its line (left, centre, right) or gives it back
 //! its own size. Each change is one undo step; what it writes is
 //! `marklore_core::imglayout`.
@@ -1483,7 +1483,7 @@ impl Editor {
                         let ed = e.read(cx);
                         (!ed.img_edit.shown.is_empty() || ed.img_edit.selected.is_some())
                             && !ed.preview_paint_is_stale()
-                            && ed.list.viewport_bounds().contains(&ev.position)
+                            && ed.takes_press_at(ev.position, window)
                     };
                     if may_hit {
                         if let Some(focus) = e.update(cx, |e, cx| e.image_mouse_down(ev.position, cx)) {
@@ -2721,6 +2721,50 @@ mod tests {
     fn type_alt(ed: &Editor, text: &str, cx: &mut Context<Editor>) {
         let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
         alt.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
+    /// An image takes no press meant for a panel that lies over it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_press_on_a_panel_over_an_image_leaves_the_image() {
+        use gpui::Modifiers;
+
+        struct Pane {
+            editor: Entity<Editor>,
+            covered: bool,
+        }
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let panel = self.covered.then(|| div().absolute().top_0().left_0().size_full().occlude());
+                div().relative().size_full().child(self.editor.clone()).children(panel)
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let (pane, vcx) = cx.add_window_view(|_, cx| Pane {
+            editor: cx.new(|cx| {
+                let style = crate::editor::state_tests::test_style();
+                Editor::from_text("image.md".into(), "![A](a.png)\n".into(), None, style, "test", 100, "".into(), cx)
+            }),
+            covered: true,
+        });
+        let editor = pane.read_with(vcx, |pane, _| pane.editor.clone());
+        vcx.update(|window, cx| editor.update(cx, |ed, cx| ed.set_mode(crate::modes::Mode::Edit, window, cx)));
+        vcx.run_until_parked();
+        for covered in [true, false] {
+            pane.update(vcx, |pane, cx| {
+                pane.covered = covered;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let at = editor.read_with(vcx, |ed, _| ed.shown_images()[0].bounds.center());
+            vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            let taken = editor.read_with(vcx, |ed, _| ed.img_edit.moving.is_some());
+            assert_eq!(taken, !covered, "with the panel: {covered}");
+            vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+        }
     }
 
     /// A is dragged to the right of B; an edit deletes A before the next frame. The same drop

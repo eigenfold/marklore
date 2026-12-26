@@ -31,8 +31,7 @@ $version = $verMatch.Groups[1].Value
 
 $setupPath = Join-Path $OutDir "Marklore-Setup-v$version-x64.exe"
 $zipPath = Join-Path $OutDir "Marklore-v$version-win-x64-portable.zip"
-$rawPath = Join-Path $OutDir "Marklore-v$version-win-x64.exe"
-foreach ($p in @($setupPath, $zipPath, $rawPath)) {
+foreach ($p in @($setupPath, $zipPath)) {
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing release asset: $p" }
 }
 
@@ -252,7 +251,7 @@ try {
     $installedExe = Join-Path $instDir 'Marklore.exe'
     $installedMcp = Join-Path $instDir 'marklore-mcp.exe'
     if (Test-Path -LiteralPath $installedExe) {
-        Check "installed Marklore.exe matches the raw release exe" ((Get-FileHash -LiteralPath $installedExe).Hash -eq (Get-FileHash -LiteralPath $rawPath).Hash)
+        Check "installed Marklore.exe matches the portable one" ((Get-FileHash -LiteralPath $installedExe).Hash -eq (Get-FileHash -LiteralPath (Join-Path $portDir 'Marklore.exe')).Hash)
     }
     if ((Test-Path -LiteralPath $installedExe) -and (Test-Path -LiteralPath $installedMcp)) {
         $appVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedExe)

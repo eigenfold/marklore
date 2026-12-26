@@ -52,7 +52,7 @@ More and more notes are no longer typed by hand alone but written together with 
 - **Find without leaving**: library search (`Ctrl+Shift+F`) searches file names and full text as you type (including single CJK characters), lands directly on the matching sentence—or previews it via `Space`—and keeps the result list open for the next match.
 - **Reorganize without breaking links**: renaming or moving a note lists every affected link across the library, rewrites them on confirmation (patching open unsaved drafts in memory without forcing a save), and restores everything with a single undo. Folder index pages (`_目录.md` / `SUMMARY.md`) and the file tree maintain multi-level page hierarchies.
 - **Give AI context without describing it**: connected AI assistants automatically know which note is open and which passage is selected, and your marks can span multiple notes in one batch.
-- **Take it out in one step**: export a single note or merge a folder, subpage tree, or tab group into standalone offline HTML or bookmarked PDF (or an HTML folder / `.zip`), preserving `#` section folds and `<details>` folds, the outline, and cross-note links.
+- **Take it out in one step**: export a single note or merge a folder, subpage tree, or tab group into standalone offline HTML or bookmarked PDF (or an HTML folder / `.zip`), preserving `#` section folds and `<details>` folds, the outline, and cross-note links. PDF export uses an installed Google Chrome or Microsoft Edge.
 - **The data layer closes too**: plain `.md` files plus standard `#heading` and `<a id="…"></a>` anchors mean any editor, Git repository, or AI agent sees the exact same knowledge web—with zero lock-in files inside your folders.
 
 ![Closed-loop overview — left: five-step time loop from AI draft and marking to in-place proposal review and plain Markdown; right: single-window space loop combining library search, backlinks popover, pinned floating preview, and AI marks and proposals](docs/media/overview-pair-en.png)
@@ -66,7 +66,7 @@ Each pillar exists to make one step of that closed loop effortless over hours of
 Long technical and bilingual notes read like a book rather than a raw editor buffer:
 
 - **Paired Latin and CJK typography**: built-in and on-demand SHA-256-verified font pairings—including Source Serif 4 or Literata paired with Source Han Serif (Noto Serif SC), LXGW WenKai, Noto Sans SC, and Maple Mono CN—align Latin lowercase x-height to CJK characters, add automatic `+100` weight compensation to Song serif CJK runs so fine horizontal strokes match Latin density, and tune weights across light/dark themes and display DPI.
-- **Curtain-style `#` section folding with guide rails**: headings fold and unfold level by level (`Alt+Shift+[` / `]`) with left-margin guide rails that bend cleanly into thematic breaks (`---`) and nest naturally with `<details>` fold blocks.
+- **Curtain-style `#` section folding with guide rails**: headings fold and unfold level by level in Read mode (`Alt+Shift+[` / `]`) with left-margin guide rails that bend cleanly into thematic breaks (`---`) and nest naturally with `<details>` fold blocks.
 - **Select-to-mark while reading**: add AI marks (`Ctrl+Alt+M`) straight from Read mode without editing utensils in the way, or optionally enable the selection format bar in Read mode for one-click highlights and text colors saved as standard inline HTML.
 
 ![Serif reading view — Source Serif 4 typography, curtain-style section fold guide rails, a horizontal rule and a details block, and selecting a passage to mark while reading](docs/media/reading-typography-en.png)
@@ -85,7 +85,7 @@ Navigate a multi-hundred-note library without losing your train of thought:
 
 Write and cross-reference math-heavy notes without leaving plain Markdown:
 
-- **Native RaTeX math layout**: typesets `$…$`, `$$…$$`, `\(…\)`, `\[…\]`, and multi-line environments (`align`, `equation`, `gather`, `multline`) using KaTeX fonts drawn directly via DirectWrite—crisp at every display scale, optically scaled to serif or sans body text, and keeping vertical bars (`$|x|$`, `$\|f\|_2$`) intact inside Markdown table cells.
+- **Native RaTeX math layout**: typesets `$…$`, `$$…$$`, `\(…\)`, `\[…\]`, and multi-line environments (`align`, `equation`, `gather`, `multline`) using KaTeX fonts drawn directly through the system's text engine (DirectWrite on Windows)—crisp at every display scale, optically scaled to serif or sans body text, and keeping vertical bars (`$|x|$`, `$\|f\|_2$`) intact inside Markdown table cells.
 - **Equation-level `\tag` and clickable references**: display equations with `\tag{1}` (or `\tag*{…}`) keep the formula centered and baseline-align the tag at the right margin. Pair an equation with `<a id="eq-…"></a>` (or right-click any display formula and choose **Copy link to here**), and every reference such as `[equation (1)](#eq-ft)` or `[Parseval's identity](Fourier%20Analysis.md#eq-parseval)` becomes clickable, hover-previewed, counted in backlinks, and shown as rendered math symbols in the outline.
 
 ![Rigorous equation numbering and references — right-aligned equation tags, rendered math anchors in the outline, hover formula preview card, and smooth anchor jump](docs/media/equation-references-en.gif)

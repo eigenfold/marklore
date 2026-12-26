@@ -527,6 +527,28 @@ impl UndoLog {
         }
     }
 
+    /// Drops the last steps at which the front matter was already emptied and
+    /// everything below it as in `doc`: they lead back only to a card without
+    /// properties.
+    pub(crate) fn drop_emptied_frontmatter_steps(&mut self, doc: &Document) {
+        use marklore_core::model::{Block, RawKind};
+        let emptied = |b: &SavedBlock| {
+            matches!(b, SavedBlock::Owned(e) if matches!(
+                &e.block,
+                Block::Raw { source, kind: RawKind::FrontMatter }
+                    if marklore_core::properties::frontmatter_is_blank(source)
+            ))
+        };
+        while self.past.last().is_some_and(|s| {
+            s.raw_text.is_none()
+                && s.blocks.len() == doc.blocks.len()
+                && s.blocks.first().is_some_and(emptied)
+                && s.blocks.iter().zip(&doc.blocks).skip(1).all(|(b, e)| b.eq_entry(e, doc))
+        }) {
+            self.past.pop();
+        }
+    }
+
     /// The note stopped being the index page its steps were made in: undo and
     /// redo travel its text, but no longer recycle or restore pages created from it.
     pub(crate) fn forget_index_effects(&mut self) {

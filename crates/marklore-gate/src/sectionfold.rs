@@ -492,7 +492,9 @@ pub struct FoldState {
     /// fold state in the same step (e.g. Fold All), so the moving clip keeps
     /// drawing what was visible inside until the motion ends.
     clip_folded: HashMap<String, Rc<HashSet<String>>>,
-    code_open: HashSet<TextPath>,
+    pub(crate) code_open: HashSet<TextPath>,
+    /// The code blocks whose long lines run on instead of wrapping.
+    pub(crate) code_unwrapped: HashSet<TextPath>,
 }
 
 impl FoldState {
@@ -722,18 +724,6 @@ impl Editor {
         }
         if changed {
             self.folds_changed(&map);
-        }
-    }
-
-    pub(crate) fn is_code_open(&self, path: &TextPath) -> bool {
-        self.modes.folds.code_open.contains(path)
-    }
-
-    pub(crate) fn set_code_open(&mut self, path: &TextPath, open: bool) -> bool {
-        if open {
-            self.modes.folds.code_open.insert(path.clone())
-        } else {
-            self.modes.folds.code_open.remove(path)
         }
     }
 
@@ -2719,8 +2709,9 @@ fn summary_canvas(ed: Entity<Editor>, s: usize, head: usize, count: usize, lit: 
             let _ = shaped.paint(point(x, y), line_h, gpui::TextAlign::Left, None, window, cx);
             let hit = Bounds { origin: point(x, y), size: gpui::size(shaped.width(), line_h) };
             let ed = ed.clone();
-            window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
-                if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left && hit.contains(&ev.position) {
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left && hit.contains(&ev.position)
+                    && ed.read(cx).takes_press_at(ev.position, window) {
                     cx.stop_propagation();
                     ed.update(cx, |e, cx| {
                         if !e.preview_hit_is_stale(paint_rev) {

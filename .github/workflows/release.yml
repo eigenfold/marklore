@@ -154,7 +154,7 @@ jobs:
           key: release-package-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: release-package-registry-
 
-      - name: Build and package (exe, portable zip)
+      - name: Build and package (portable zip)
         shell: bash
         run: bash scripts/package.sh dist
 

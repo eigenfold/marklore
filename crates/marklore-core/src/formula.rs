@@ -42,6 +42,21 @@ impl Flat {
     }
 }
 
+/// `$ x $` without the blanks next to its dollars, which keep it from being
+/// read as a formula. A final `\ ` (a space in the formula) stays, with `{}`
+/// after it. `None` if there is nothing to take away.
+fn without_end_blanks(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('$')?.strip_suffix('$')?;
+    let from_start = inner.trim_start();
+    let kept = from_start.trim_end();
+    if kept.len() == inner.len() || kept.is_empty() {
+        return None;
+    }
+    let slashes = kept.len() - kept.trim_end_matches('\\').len();
+    let spaced = slashes % 2 == 1 && kept.len() < from_start.len();
+    Some(format!("${kept}{}$", if spaced { " {}" } else { "" }))
+}
+
 /// The source text, if it reads as a single inline formula or footnote ref.
 fn inline_of(text: &str) -> Option<Inline> {
     let blocks = parse_blocks(text);
@@ -136,7 +151,8 @@ impl Document {
                 continue;
             }
             let text = f.text[r.clone()].to_string();
-            let piece = match crate::read::with_ref_defs_arc(self.ref_defs_arc(), || inline_of(&text)) {
+            let read = || inline_of(&text).or_else(|| inline_of(&without_end_blanks(&text)?));
+            let piece = match crate::read::with_ref_defs_arc(self.ref_defs_arc(), read) {
                 Some(m) => {
                     let mut wrapped = m;
                     for hm in f.html_marks_at_byte(r.start).iter().rev() {
@@ -331,6 +347,38 @@ mod tests {
         assert_eq!(d.set_formula(&TextPath::top(0), 2, ""), Some(0));
         assert_eq!(d.save(), "a  b\n");
         assert_eq!(d.set_formula(&TextPath::top(0), 0, "y"), None);
+    }
+
+    #[test]
+    fn blanks_at_the_ends_of_a_formula_go_when_it_closes() {
+        for (tex, saved) in [
+            ("\\alpha ", "a $\\alpha$ b\n"),
+            (" x+1 ", "a $x+1$ b\n"),
+            ("x\\ ", "a $x\\ {}$ b\n"),
+            ("x\\   ", "a $x\\ {}$ b\n"),
+        ] {
+            let p = TextPath::top(0);
+            let mut d = doc("a $y$ b\n");
+            assert_eq!(d.set_formula(&p, 2, tex), Some(ATOM.len_utf8()), "{tex:?}");
+            assert_eq!(d.save(), saved);
+            assert!(matches!(doc(saved).flat(&p).unwrap().atom_at(2), Some(Inline::Math { .. })), "{saved:?}");
+            // The source edited in its place.
+            let mut d = doc("a $y$ b\n");
+            let r = d.open_formula(&p, 2).unwrap();
+            d.delete_range(&p, r.start + 1, r.end - 1);
+            d.insert_text(&crate::edit::Caret { path: p.clone(), at: r.start + 1 }, tex);
+            d.close_formulas(&p, None);
+            assert_eq!(d.save(), saved);
+        }
+        // `\\` is a line break, not a space.
+        assert_eq!(without_end_blanks("$x\\\\ $").as_deref(), Some("$x\\\\$"));
+        assert_eq!(without_end_blanks("$ $"), None);
+        // These blanks the reader takes: the formula keeps its bytes.
+        let src = "a \\( x \\) b\n";
+        let mut d = doc(src);
+        d.open_formula(&TextPath::top(0), 2);
+        d.close_formulas(&TextPath::top(0), None);
+        assert_eq!(d.save(), src);
     }
 
     #[test]

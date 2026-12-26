@@ -158,7 +158,7 @@ impl Editor {
             Block::Paragraph(_) => self.text_block(this, path.clone(), s.clone()),
             Block::Heading { level, .. } => self.text_block(this, path.clone(), s.heading(*level)),
             Block::List { start, marker, items, .. } => self.render_list(this, items, *start, *marker, path, max_width, window),
-            Block::MathDisplay { tex } => self.render_math_display(this, path, tex, window),
+            Block::MathDisplay { tex } => self.render_math_display(this, path, tex, max_width),
             Block::Quote(children) => self.render_quote_block(this, children, path, max_width, window),
             Block::Details { fold, children } => self.render_details_block(this, fold, children, path, max_width, window),
             Block::Columns(cols) => self.render_columns_block(this, cols, path, max_width, window),
@@ -202,7 +202,6 @@ impl Editor {
                 let raw_marks = self.ai_marks.raw.get(path).map(|spans| crate::rawdraw::RawMarksCtx {
                     spans,
                     editor: this.clone(),
-                    list: self.list.clone(),
                     popup: self.ai_marks.popup.clone(),
                     rects: self.ai_marks.raw_rects.clone(),
                     pressed: self.ai_marks.pressed_raw.clone(),
@@ -498,6 +497,14 @@ impl Render for Editor {
         let t_render = crate::trace::begin();
         self.snapshot_images();
         self.follow_note_with_drop_line();
+        if self.prop_card.source_emptied {
+            // Changing the note while it is drawn would tell no one.
+            cx.defer_in(window, |e, _, cx| {
+                if e.prop_card.source_emptied {
+                    e.take_away_emptied_frontmatter(cx);
+                }
+            });
+        }
         self.modes.end_preview_press();
         #[cfg(feature = "shot")]
         crate::diagram_view::prune_invisible_paint_state(cx.entity_id(), self.doc_rev);
@@ -805,7 +812,8 @@ impl Render for Editor {
                 let ctx_mouse = this.clone();
                 canvas(
                     |area, window, _| window.insert_hitbox(area, gpui::HitboxBehavior::Normal),
-                    move |_, editor_hit, window, _| {
+                    move |_, editor_hit, window, cx| {
+                        ctx_mouse.read(cx).modes.note_page_hit(editor_hit.clone());
                         let ctx_mouse = ctx_mouse.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {

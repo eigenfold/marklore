@@ -927,6 +927,36 @@ impl Document {
         Some((p.block, p.block + 1, delta))
     }
 
+    /// The source of the footnote definition at `p` closes: what was typed
+    /// below its first paragraph becomes part of it (see
+    /// `footnotes::indented_def`). A definition that is as the file holds it
+    /// keeps its bytes. `true` if it changed.
+    pub fn close_footnote_def(&mut self, p: &TextPath) -> bool {
+        let Some(closed) = self.closed_footnote_def(p) else {
+            return false;
+        };
+        if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
+            *source = closed;
+        }
+        self.refresh_ref_defs();
+        true
+    }
+
+    /// Whether `close_footnote_def` would change the definition at `p`.
+    pub fn footnote_def_changes_on_close(&self, p: &TextPath) -> bool {
+        self.closed_footnote_def(p).is_some()
+    }
+
+    fn closed_footnote_def(&self, p: &TextPath) -> Option<String> {
+        if !self.is_footnote_def(p) || self.matching_slot(p.block).is_some() {
+            return None;
+        }
+        let Some(Block::Raw { source, .. }) = self.node(p) else {
+            return None;
+        };
+        crate::footnotes::indented_def(source)
+    }
+
     fn raw_block_flat(&self, p: &TextPath) -> Option<Flat> {
         if !self.is_open_raw_block(p) {
             return None;
@@ -1407,9 +1437,12 @@ impl Document {
         if self.is_code(p) || self.is_frontmatter(p) || self.is_open_raw_block(p) || self.is_math_display(p) {
             let Some(mut f) = self.flat(p) else { return caret.clone() };
             let at = caret.at.min(f.text.len());
-            f.insert(at, "\n");
+            // A new line of code begins with the blanks of the line it leaves.
+            let blanks = if self.is_code(p) { crate::codeblock::leading_blanks(&f.text, at) } else { "" };
+            let line_break = format!("\n{blanks}");
+            f.insert(at, &line_break);
             self.set_flat(p, &f);
-            return Caret { path: p.clone(), at: at + 1 };
+            return Caret { path: p.clone(), at: at + line_break.len() };
         }
         if matches!(p.steps.last(), Some(Step::Quote(_))) {
             return self.enter_in_quote(caret);

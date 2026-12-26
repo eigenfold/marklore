@@ -160,18 +160,16 @@ Check "Every DeleteRegKey/DeleteRegValue guarded by `"`$INSTDIR\Marklore.exe`" o
 Check "No `$APPDATA, Marklore-Electron, data\, or RMDir /r deletions" ($unsafePaths.Count -eq 0) ($unsafePaths -join "; ")
 
 # 3. Release assets, portable zip, and SHA256SUMS audit
-$rawName = "Marklore-v$version-win-x64.exe"
 $setupName = "Marklore-Setup-v$version-x64.exe"
 $zipName = "Marklore-v$version-win-x64-portable.zip"
 $sumsName = "SHA256SUMS-v$version.txt"
 $electronZipName = "Marklore-v$version-win-x64.zip"
 
 $actualFiles = @(Get-ChildItem -LiteralPath $OutDir -File | Select-Object -ExpandProperty Name | Sort-Object)
-$expectedFiles = @($rawName, $setupName, $zipName, $sumsName) | Sort-Object
-Check "Exactly 4 expected release assets in OutDir" (($actualFiles -join '|') -eq ($expectedFiles -join '|')) ($actualFiles -join ', ')
+$expectedFiles = @($setupName, $zipName, $sumsName) | Sort-Object
+Check "Exactly 3 expected release assets in OutDir" (($actualFiles -join '|') -eq ($expectedFiles -join '|')) ($actualFiles -join ', ')
 Check "Electron zip name not reused" (-not (Test-Path -LiteralPath (Join-Path $OutDir $electronZipName)))
 
-$rawPath = Join-Path $OutDir $rawName
 $setupPath = Join-Path $OutDir $setupName
 if (Test-Path -LiteralPath $setupPath) {
     $setupBytes = [IO.File]::ReadAllBytes($setupPath)
@@ -207,9 +205,6 @@ if (Test-Path -LiteralPath $zipPath) {
             $zipMcpPath = Join-Path $tempDir 'marklore-mcp.exe'
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($appEntry, $zipAppPath, $true)
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($mcpEntry, $zipMcpPath, $true)
-            if (Test-Path -LiteralPath $rawPath) {
-                Check "Portable Marklore.exe matches raw release exe" ((Get-FileHash -LiteralPath $zipAppPath).Hash -eq (Get-FileHash -LiteralPath $rawPath).Hash)
-            }
             # Read the compiled NSIS payload without launching setup.
             $setupDir = Join-Path $tempDir 'setup'
             $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue).Source
@@ -251,7 +246,7 @@ if (Test-Path -LiteralPath $sumsPath) {
             $badLines++
         }
     }
-    Check "SHA256SUMS covers exe, setup, and portable zip cleanly" ($badLines -eq 0 -and $parsed.Count -eq 3 -and $parsed.ContainsKey($rawName) -and $parsed.ContainsKey($setupName) -and $parsed.ContainsKey($zipName))
+    Check "SHA256SUMS covers setup and portable zip cleanly" ($badLines -eq 0 -and $parsed.Count -eq 2 -and $parsed.ContainsKey($setupName) -and $parsed.ContainsKey($zipName))
     $hashMismatches = New-Object System.Collections.Generic.List[string]
     foreach ($k in $parsed.Keys) {
         $p = Join-Path $OutDir $k

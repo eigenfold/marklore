@@ -18,7 +18,8 @@ pub const FAMILY_SERIF_SC: &str = "Marklore Serif SC";
 pub const FAMILY_WENKAI: &str = "Marklore WenKai";
 pub const FAMILY_LITERATA: &str = "Marklore Literata";
 pub const FAMILY_MAPLE_MONO: &str = "Marklore Maple Mono";
-pub const CODE_JETBRAINS_LABEL: &str = "JetBrains Mono（默认）"; // i18n-key
+/// The default code font is the first of CODE_DEFAULT_CANDIDATES the system has; none comes with Marklore.
+pub const CODE_DEFAULT_LABEL: &str = "系统等宽字体（默认）"; // i18n-key
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FontFileSpec {

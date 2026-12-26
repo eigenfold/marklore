@@ -11,5 +11,4 @@ pat:frontmatter:crates/marklore-core/src/rawview.rs 2
 pat:frontmatter:crates/marklore-core/src/treeops/naming.rs 2
 pat:frontmatter:crates/marklore-gate/src/indexview/actions.rs 2
 pat:lock-retry:crates/marklore-ai/src/store.rs 1
-pat:lock-retry:crates/marklore-gate-migrate/src/guard.rs 1
 pat:lock-retry:crates/marklore-gate/src/session.rs 1

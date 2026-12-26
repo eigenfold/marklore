@@ -3838,18 +3838,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "marklore-gate-migrate"
-version = "0.7.0-preview.4"
-dependencies = [
- "chrono",
- "marklore-ai",
- "marklore-core",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
-
-[[package]]
 name = "marklore-index"
 version = "0.7.0-preview.4"
 dependencies = [

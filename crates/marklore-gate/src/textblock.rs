@@ -2947,7 +2947,7 @@ impl Element for TextBlock {
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left
                     || ev.modifiers.shift || ev.modifiers.control || ev.modifiers.alt || ev.modifiers.platform
-                    || !list.viewport_bounds().contains(&ev.position)
+                    || !editor.read(cx).takes_press_at(ev.position, window)
                     || mark_popup.get().is_some_and(|b| b.contains(&ev.position))
                 {
                     return;
@@ -2979,7 +2979,7 @@ impl Element for TextBlock {
         {
             let (editor, path, lay) = (editor.clone(), path.clone(), lay.clone());
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !editor.read(cx).takes_press_at(ev.position, window) {
                     return;
                 }
                 editor.update(cx, |e, _| e.sync_cached_hit_positions());

@@ -209,6 +209,124 @@ mod list_width {
     }
 }
 
+/// Rows are painted past the note's edges and hear every press in the window:
+/// one on the tab bar, or on what lies over the note, is not theirs.
+mod outside_presses {
+    use super::*;
+    use crate::modes::Mode;
+    use gpui::{
+        Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement, Pixels, Point, Render, Styled,
+        VisualTestContext, Window, div, point, px,
+    };
+    use marklore_core::edit::{Caret, TextPath};
+
+    const BAR: f32 = 240.0;
+    const COVER: f32 = 480.0;
+    const HEIGHT: f32 = 700.0;
+
+    /// The note under a bar, with a panel over its lower part.
+    struct Pane {
+        editor: Entity<Editor>,
+    }
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().h(px(BAR)).w_full().flex_none())
+                .child(div().w_full().h(px(HEIGHT - BAR)).child(self.editor.clone()))
+                .child(div().absolute().left_0().top(px(COVER)).w_full().h(px(HEIGHT - COVER)).occlude())
+        }
+    }
+
+    /// A point in the text of a painted paragraph whose line lies between `top` and `bottom`.
+    fn text_between(vcx: &mut VisualTestContext, ed: &Entity<Editor>, top: f32, bottom: f32) -> (usize, Point<Pixels>) {
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let mut found: Vec<_> = e
+                .painted
+                .iter()
+                .filter_map(|(path, (bounds, lay))| {
+                    let line = lay.caret_rect(3, false);
+                    let at = bounds.origin + line.origin + point(px(1.0), line.size.height * 0.5);
+                    (at.y > px(top) && at.y < px(bottom)).then_some((path.block, at))
+                })
+                .collect();
+            found.sort_by_key(|(block, _)| *block);
+            *found.first().unwrap_or_else(|| panic!("no paragraph is painted between {top} and {bottom}"))
+        })
+    }
+
+    fn check(mode: Mode) {
+        let text: String = (0..80).map(|i| format!("Paragraph number {i} here.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (pane, vcx) = cx.add_window_view(|_, cx| {
+            let editor = cx.new(|cx| {
+                Editor::from_text("Bar.md".into(), text, None, test_style(), "test", 100, PathBuf::new(), cx)
+            });
+            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+            Pane { editor }
+        });
+        let ed = pane.read_with(vcx, |pane, _| pane.editor.clone());
+        vcx.simulate_resize(gpui::size(px(1000.0), px(HEIGHT)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+        vcx.run_until_parked();
+        // Rows go on being painted above the note only while it scrolls as by the wheel.
+        for _ in 0..6 {
+            vcx.update(|w, cx| {
+                let list = ed.read(cx).list.clone();
+                list.scroll_by_as_wheel(px(200.0), ed.entity_id(), w, cx);
+            });
+            vcx.run_until_parked();
+        }
+        ed.update(vcx, |e, _| e.sync_cached_hit_positions());
+
+        let state = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                (e.caret.clone(), e.sel(), e.dragging)
+            })
+        };
+        let press = |vcx: &mut VisualTestContext, at: Point<Pixels>| {
+            vcx.simulate_mouse_move(at, None, Modifiers::default());
+            vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+        };
+        let release = |vcx: &mut VisualTestContext, at: Point<Pixels>| {
+            vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+        };
+
+        let before = state(vcx);
+        for (top, bottom, place) in [(0.0, BAR - 4.0, "the bar above"), (COVER + 4.0, HEIGHT, "the panel over the note")] {
+            let (block, at) = text_between(vcx, &ed, top, bottom);
+            press(vcx, at);
+            assert_eq!(state(vcx), before, "{mode:?}: a press on {place} reached paragraph {block}");
+            release(vcx, at);
+            assert_eq!(state(vcx), before, "{mode:?}: a click on {place} reached paragraph {block}");
+        }
+
+        let (block, at) = text_between(vcx, &ed, BAR + 80.0, COVER - 4.0);
+        press(vcx, at);
+        assert_eq!(state(vcx).0, Caret { path: TextPath::top(block), at: 3 }, "{mode:?}: a press on the text still counts");
+        release(vcx, at);
+    }
+
+    #[test]
+    fn a_press_beside_or_over_the_note_leaves_the_caret_in_edit() {
+        check(Mode::Edit);
+    }
+
+    #[test]
+    fn a_press_beside_or_over_the_note_leaves_the_caret_in_read() {
+        check(Mode::Read);
+    }
+}
+
 mod drag {
     use super::*;
     use crate::modes::Mode;
