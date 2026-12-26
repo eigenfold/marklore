@@ -208,8 +208,8 @@ mod suite {
                 page_count: None,
             })
             .collect();
-        // At the smaller excerpt size, use enough text to still wrap in a narrow window.
-        let text: String = names.iter().map(|name| format!("- [{name}]({name}) {}\n", "word ".repeat(20))).collect();
+        // One line in the wide window, two in the narrow one.
+        let text: String = names.iter().map(|name| format!("- [{name}]({name}) {}\n", "word ".repeat(16))).collect();
         let view = view_of(&folder, children);
         let mut cx = TestAppContext::single();
         let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view, Mode::Read);
