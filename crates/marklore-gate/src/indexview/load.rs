@@ -475,7 +475,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             ix.new_page = None;
             ix.close_relocate();
             ix.row_bounds.invalidate();
-            ix.focused_row_bounds.invalidate();
+            ix.menu_row_bounds.invalidate();
         } else if rev_changed {
             ix.doc_rev = doc_rev;
         }

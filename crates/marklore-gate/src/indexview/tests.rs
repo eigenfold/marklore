@@ -358,16 +358,16 @@ mod suite {
         assert_eq!(ix.painted_row("own:0", 0), None, "nothing before the first paint");
         let row = PaintedRowBound { entry_index: 0, line: 1, href: "A.md".into(), bounds: at(10.0) };
         ix.row_bounds.begin(3).insert("own:0".into(), row);
-        ix.focused_row_bounds.begin(3);
+        ix.menu_row_bounds.begin(3);
         assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)));
-        ix.focused_row_bounds.record(3, |row| *row = Some(("unlisted:header".into(), at(50.0))));
+        ix.menu_row_bounds.record(3, |rows| { rows.insert("unlisted:header".into(), at(50.0)); });
         assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)), "another row has the focus");
         assert_eq!(ix.painted_row("unlisted:header", 3), Some(at(50.0)));
         for id in ["own:0", "unlisted:header"] {
             assert_eq!(ix.painted_row(id, 4), None, "{id}: changed since the paint");
         }
         ix.row_bounds.invalidate();
-        ix.focused_row_bounds.invalidate();
+        ix.menu_row_bounds.invalidate();
         assert_eq!(ix.painted_row("own:0", 3), None);
     }
 

@@ -639,8 +639,8 @@ pub(crate) struct IndexViewState {
     pub(crate) drag: Option<IxDragState>,
     /// The index's own rows that can be edited, by row id.
     pub(crate) row_bounds: HitMap<HashMap<String, PaintedRowBound>>,
-    /// The focused row (or header, or unlisted page) with its id.
-    pub(crate) focused_row_bounds: HitMap<Option<(String, Bounds<Pixels>)>>,
+    /// Live rows and the focused header control, without moving fold copies.
+    pub(crate) menu_row_bounds: HitMap<HashMap<String, Bounds<Pixels>>>,
     pub(crate) folder_task: Option<Task<()>>,
     pub(crate) prep_gen: u64,
     /// Entries created, deleted or renamed elsewhere while a cold snapshot
@@ -726,7 +726,7 @@ impl IndexViewState {
             just_undid_rename: None,
             drag: None,
             row_bounds: HitMap::default(),
-            focused_row_bounds: HitMap::default(),
+            menu_row_bounds: HitMap::default(),
             folder_task: None,
             prep_gen: 0,
             prep_changes: Some(Vec::new()),
@@ -756,9 +756,7 @@ impl IndexViewState {
 
     /// Where row `id` was painted, if that paint shows revision `rev`.
     pub(crate) fn painted_row(&self, id: &str, rev: u64) -> Option<Bounds<Pixels>> {
-        self.focused_row_bounds
-            .get(rev)
-            .and_then(|row| row.as_ref().filter(|(k, _)| k == id).map(|(_, b)| *b))
+        self.menu_row_bounds.get(rev).and_then(|rows| rows.get(id).copied())
             .or_else(|| self.row_bounds.get(rev).and_then(|rows| rows.get(id).map(|rb| rb.bounds)))
     }
 
@@ -1878,7 +1876,7 @@ impl Editor {
             ix.last_raw_open_block = raw_open;
             ix.last_details_sig = details_sig;
             ix.row_bounds.begin(ix.doc_rev);
-            ix.focused_row_bounds.begin(ix.doc_rev);
+            ix.menu_row_bounds.begin(ix.doc_rev);
             #[cfg(feature = "shot")]
             {
                 let mut b = ix.shot_bounds.borrow_mut();
@@ -2778,19 +2776,15 @@ pub(crate) fn try_step(
                         .and_then(|ix| ix.focused_ix_id.clone());
                     let row_bounds = e.index_view.as_ref().and_then(|ix| {
                         let id = ix.focused_ix_id.as_deref()?;
-                        ix.focused_row_bounds
-                            .borrow()
-                            .as_ref()
-                            .filter(|(k, _)| k == id)
-                            .map(|(_, b)| {
-                                format!(
-                                    "({:.0},{:.0},{:.0},{:.0})",
-                                    f32::from(b.origin.x),
-                                    f32::from(b.origin.y),
-                                    f32::from(b.size.width),
-                                    f32::from(b.size.height),
-                                )
-                            })
+                        ix.menu_row_bounds.borrow().get(id).map(|b| {
+                            format!(
+                                "({:.0},{:.0},{:.0},{:.0})",
+                                f32::from(b.origin.x),
+                                f32::from(b.origin.y),
+                                f32::from(b.size.width),
+                                f32::from(b.size.height),
+                            )
+                        })
                     });
                     let editor_focused = e.focus.is_focused(w);
                     let Some(m) = &e.ctx_menu else {

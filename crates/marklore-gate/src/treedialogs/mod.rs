@@ -1,4 +1,4 @@
-//! Sidebar context menu, the name typed in place in the tree (`NamePrompt`,
+//! Library context menu, the name typed in place in the tree (`NamePrompt`,
 //! drawn by `tree.rs`), file operation dialogs (`AskCreateIndex`,
 //! `PickFolder`, `AskLinks`, `ConfirmTrash`), and toast banner matching
 //! Electron's `src/library.js`, `src/tree-dialogs.js`, and `src/menus.js`.
@@ -549,10 +549,42 @@ pub struct TreeMenuState {
     pub selected: Option<usize>,
     pub focus: FocusHandle,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    cancel_focus: Option<FocusHandle>,
+    previous_focus: Option<FocusHandle>,
     pub(crate) probe_id: u64,
     pub(crate) probe_pending: bool,
     pub(super) _probe: Option<gpui::Task<()>>,
     pub(super) _subs: Vec<Subscription>,
+}
+
+impl TreeMenuState {
+    pub(crate) fn select_first(&mut self) {
+        self.selected = crate::ctxmenu::edge_menu_index(&self.items, false, is_menu_entry_enabled);
+    }
+}
+
+/// The target and the draft probe can both read the editor that received the press.
+pub(crate) fn defer_library_menu(
+    owner: gpui::WeakEntity<Shell>, path: PathBuf, is_dir: bool, pos: Point<Pixels>,
+    keyboard: bool, window: &mut Window, cx: &mut App,
+) {
+    window.defer(cx, move |w, cx| {
+        let _ = owner.update(cx, |s, cx| {
+            if s.has_l3_modal(cx) || s.tree_dialog.is_some() || s.library_root_for(&path).is_none() {
+                return;
+            }
+            let top = s.tree.as_ref().is_some_and(|t| t.roots.index_of(&path).is_some());
+            if let Some(target) = s.menu_target(&path, top, is_dir, cx) {
+                if keyboard {
+                    s.note_peek().update(cx, |p, cx| p.close_contents(None, cx));
+                }
+                s.open_path_menu(target, pos, None, w, cx);
+                if keyboard && let Some(menu) = &mut s.tree_menu {
+                    menu.select_first();
+                }
+            }
+        });
+    });
 }
 
 static TREE_MENU_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1047,6 +1079,10 @@ impl Shell {
     }
 
     pub(crate) fn tree_target_for_row(&self, path: &Path, top: bool, cx: &gpui::App) -> Option<TreeMenuTarget> {
+        self.menu_target(path, top, top || path.is_dir(), cx)
+    }
+
+    fn menu_target(&self, path: &Path, top: bool, is_dir: bool, cx: &App) -> Option<TreeMenuTarget> {
         let tree = self.tree.as_ref()?;
         let top = if top && tree.outside.as_deref() == Some(path) {
             Some(TreeTop::Outside)
@@ -1055,7 +1091,6 @@ impl Shell {
         } else {
             None
         };
-        let is_dir = top.is_some() || path.is_dir();
         let name = path
             .file_name()
             .unwrap_or(path.as_os_str())
@@ -1136,12 +1171,23 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tree_menu = None;
+        let cancel_focus = self.tree.as_mut().map(|tree| {
+            tree.selected_row = Some(target.path.clone());
+            tree.focus.clone()
+        });
+        self.open_path_menu(target, pos, cancel_focus, window, cx);
+    }
+
+    fn open_path_menu(
+        &mut self, target: TreeMenuTarget, pos: Point<Pixels>, cancel_focus: Option<FocusHandle>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let previous_focus = match self.tree_menu.take() {
+            Some(menu) if menu.focus.is_focused(window) => menu.previous_focus,
+            _ => window.focused(cx),
+        };
         self.tab_ext.menu = None;
         self.hide_tab_preview(None, cx);
-        if let Some(tree) = &mut self.tree {
-            tree.selected_row = Some(target.path.clone());
-        }
         let excluded = crate::settings::current().search_exclude;
         let items = build_tree_menu_entries(&target, self.tree_queue.last_move(), &excluded);
         self.capture_focus_origin(window, cx);
@@ -1217,6 +1263,8 @@ impl Shell {
             items,
             selected: None,
             focus,
+            cancel_focus,
+            previous_focus,
             bounds: Rc::new(Cell::new(None)),
             probe_id,
             probe_pending: probe_task.is_some(),
@@ -1232,10 +1280,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tree_menu.take().is_some() {
-            if restore_focus {
-                if let Some(tree) = &self.tree {
-                    window.focus(&tree.focus, cx);
+        if let Some(menu) = self.tree_menu.take() {
+            if restore_focus || (menu.cancel_focus.is_none() && menu.focus.is_focused(window)) {
+                if let Some(handle) = menu.cancel_focus.or(menu.previous_focus) {
+                    window.focus(&handle, cx);
                 } else {
                     self.restore_focus(window, cx);
                 }
@@ -1258,14 +1306,16 @@ impl Shell {
         }) else {
             return false;
         };
-        // An entry that opens no dialog, note or renaming gives the keys back to where they went before the menu.
-        let give_back = matches!(action, TreeMenuAction::CopyLink | TreeMenuAction::CopyIndexLink | TreeMenuAction::RevealInExplorer
-            | TreeMenuAction::RevealIndexInExplorer | TreeMenuAction::ToggleExclude | TreeMenuAction::UndoLastMove);
-        let menu_focus = self.tree_menu.as_ref().filter(|_| give_back).map(|m| m.focus.clone());
-        self.close_tree_menu(false, window, cx);
+        let menu = self.tree_menu.take().unwrap();
+        cx.notify();
         self.run_tree_menu_action(action, target, window, cx);
-        if menu_focus.is_some_and(|f| f.is_focused(window)) {
-            self.restore_focus_origin(window, cx);
+        // A refused command can leave focus on the menu just as a copy does.
+        if menu.focus.is_focused(window) {
+            if let Some(handle) = menu.previous_focus {
+                window.focus(&handle, cx);
+            } else {
+                self.restore_focus_origin(window, cx);
+            }
         }
         true
     }
@@ -1307,6 +1357,7 @@ impl Shell {
                 }
             }
             TreeMenuAction::FocusFolder => {
+                self.show_tree_for_action(window, cx);
                 if let Some(tree) = self.tree.as_mut() {
                     tree.focus_folder(target.path, cx);
                     window.focus(&tree.focus, cx);
@@ -1316,22 +1367,10 @@ impl Shell {
                 self.start_create_child_page(target.folder, target.name, window, cx);
             }
             TreeMenuAction::CreateNote => {
-                self.open_name_prompt(
-                    NamePromptKind::CreateNote,
-                    target.path,
-                    "",
-                    window,
-                    cx,
-                );
+                self.open_name_prompt(NamePromptKind::CreateNote, target.path, "", window, cx);
             }
             TreeMenuAction::CreateFolder => {
-                self.open_name_prompt(
-                    NamePromptKind::CreateFolder,
-                    target.path,
-                    "",
-                    window,
-                    cx,
-                );
+                self.open_name_prompt(NamePromptKind::CreateFolder, target.path, "", window, cx);
             }
             TreeMenuAction::Rename => {
                 let fallback_title = (!target.is_dir && !target.is_index && target.heading.is_none())
@@ -1485,6 +1524,15 @@ impl Shell {
         }
     }
 
+    fn show_tree_for_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_search_results_shown() {
+            self.clear_library_search(cx);
+        }
+        if !self.sidebar_visible {
+            self.toggle_sidebar(window, cx);
+        }
+    }
+
     pub(crate) fn open_name_prompt(
         &mut self,
         kind: NamePromptKind,
@@ -1493,6 +1541,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_tree_for_action(window, cx);
         // Electron's askName: a box in the tree, no placeholder; the text is
         // selected up to `selectTo` (a file name without its extension).
         let select_to = match &kind {
@@ -2547,6 +2596,8 @@ impl Shell {
     }
 
     fn relist_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+        let paths: Vec<_> = moves.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+        self.start_contents.update(cx, |sc, cx| sc.on_disk_changes(paths.is_empty(), &paths, &[], cx));
         if let Some(tree) = &mut self.tree {
             tree.refresh_all(moves, cx);
         }

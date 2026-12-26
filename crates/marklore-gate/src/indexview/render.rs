@@ -32,17 +32,17 @@ fn focus_ring(this_ed: &Editor, kind: focus::Kind) -> Option<gpui::Div> {
         .then(|| focus::ring(radius::SM, kind))
 }
 
-fn record_focused_row_bounds<E: ParentElement>(el: E, focused: bool, ix_id: &str, ix: &IndexViewState) -> E {
-    if !focused {
+fn record_menu_row_bounds<E: ParentElement>(el: E, record: bool, ix_id: &str, ix: &IndexViewState) -> E {
+    if !record {
         return el;
     }
-    let (store, rev) = (ix.focused_row_bounds.clone(), ix.doc_rev);
+    let (store, rev) = (ix.menu_row_bounds.clone(), ix.doc_rev);
     let id = ix_id.to_string();
     el.child(
         canvas(
             |_, _, _| (),
             move |bounds, _, _, _| {
-                store.record(rev, |row| *row = Some((id.clone(), bounds)));
+                store.record(rev, |rows| { rows.insert(id.clone(), bounds); });
             },
         )
         .absolute()
@@ -247,7 +247,7 @@ fn render_slot_inner(
             child,
             display,
             can_unify,
-        } => render::render_unlisted_item(this_ed, this, ix, child, display, *can_unify, col_w, cx),
+        } => render::render_unlisted_item(this_ed, this, ix, child, display, *can_unify, col_w, in_fold_clip, cx),
     }
 }
 
@@ -538,7 +538,7 @@ pub(super) fn render_run_header(
                 Some((ix.shot_bounds.clone(), _shot_key)),
             );
             let wrap = div().relative().flex_none().child(btn);
-            tools = tools.child(record_focused_row_bounds(
+            tools = tools.child(record_menu_row_bounds(
                 wrap,
                 btn_focused,
                 &header_id,
@@ -1509,7 +1509,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             );
         }
     }
-    row_div = render::record_focused_row_bounds(row_div, focused, &row.ix_id, ix);
+    row_div = render::record_menu_row_bounds(row_div, !in_fold_clip, &row.ix_id, ix);
 
     #[cfg(feature = "shot")]
     {
@@ -1762,7 +1762,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         )
         .child(div().flex_1().h(px(ix_css::GUIDE_W)).bg(p.line));
 
-    btn = render::record_focused_row_bounds(btn, focused, "unlisted:header", ix);
+    btn = render::record_menu_row_bounds(btn, focused, "unlisted:header", ix);
 
     #[cfg(feature = "shot")]
     {
@@ -1800,6 +1800,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     display: &str,
     can_unify: bool,
     col_w: Pixels,
+    in_fold_clip: bool,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
@@ -1963,7 +1964,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         .child(title_el)
         .children(edit_actions);
 
-    row = render::record_focused_row_bounds(row, row_focused, &uid, ix);
+    row = render::record_menu_row_bounds(row, !in_fold_clip, &uid, ix);
 
     #[cfg(feature = "shot")]
     {

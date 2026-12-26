@@ -41,6 +41,8 @@ pub(crate) enum Kind {
     Folder(PathBuf),
     /// A note, or a page an index links deeper ("a/b.md").
     Note(PathBuf),
+    /// An existing deep link the library cannot manage as a tree entry.
+    LinkedNote(PathBuf),
     /// An index entry whose page is not there.
     Missing,
     /// The pages an index leaves out.
@@ -55,11 +57,21 @@ pub(crate) struct Node {
     pub page_count: Option<usize>,
 }
 
+impl Kind {
+    fn menu_target(&self) -> Option<(PathBuf, bool)> {
+        match self {
+            Self::Folder(p) => Some((p.clone(), true)),
+            Self::Note(p) => Some((p.clone(), false)),
+            Self::LinkedNote(_) | Self::Missing | Self::Group => None,
+        }
+    }
+}
+
 impl Node {
     fn key(&self, parent: &str) -> String {
         match &self.kind {
             Kind::Folder(p) => format!("folder:{}", lower(p)),
-            Kind::Note(p) => format!("note:{}", lower(p)),
+            Kind::Note(p) | Kind::LinkedNote(p) => format!("note:{}", lower(p)),
             Kind::Missing => format!("missing:{parent}:{}", self.title),
             Kind::Group => format!("group:{parent}"),
         }
@@ -179,7 +191,14 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
                 return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
             match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
-                Some(path) => Node { kind: Kind::Note(path), title, children: kids, page_count: None },
+                Some(path) => {
+                    let kind = if path.strip_prefix(folder).is_ok_and(|rel| library::resolve(folder, rel).is_ok()) {
+                        Kind::Note(path)
+                    } else {
+                        Kind::LinkedNote(path)
+                    };
+                    Node { kind, title, children: kids, page_count: None }
+                }
                 None => Node { kind: Kind::Missing, title, children: kids, page_count: None },
             }
         }
@@ -534,7 +553,7 @@ fn folds_path() -> PathBuf {
 
 fn node_target(node: &Node) -> Option<String> {
     match &node.kind {
-        Kind::Folder(p) | Kind::Note(p) => Some(lower(p)),
+        Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) => Some(lower(p)),
         Kind::Missing | Kind::Group => None,
     }
 }
@@ -616,7 +635,7 @@ fn flatten_subtree(
             let own = merged.as_ref().map(|rows| count_descendants(rows) - nested);
             indexrow::closed_count(nested, own, node.page_count, &lower(folder), &listed)
         }
-        Kind::Note(_) => nested,
+        Kind::Note(_) | Kind::LinkedNote(_) => nested,
         Kind::Missing => 0,
     };
     let heading_override = known.and_then(|(heading, _)| heading).filter(|_| level == 1 && !closed);
@@ -876,6 +895,21 @@ impl StartContents {
         if mods.control || mods.platform {
             return false;
         }
+        if matches!((key, mods.shift), ("menu", false) | ("f10", true))
+            && let Some(StartFocus::Row(fk)) = &self.kb_focus
+            && let Some(i) = self.hierarchy.index_of_id(fk)
+            && let Some(row) = i.checked_sub(1).and_then(|i| self.flat_rows.get(i))
+            && let Some((path, is_dir)) = row.kind.menu_target()
+            && let Some(shell) = self.shell_weak.clone()
+        {
+            let bounds = self.list.bounds_for_item(i).unwrap_or_else(|| {
+                self.hierarchy.reveal_index(i);
+                self.list.viewport_bounds()
+            });
+            let pos = crate::ctxmenu::anchor_point_for_bounds(bounds);
+            crate::treedialogs::defer_library_menu(shell, path, is_dir, pos, true, window, cx);
+            return true;
+        }
         if key == "tab" {
             let order = start_focus_order(!self.roots.is_empty(), self.recent_shown.len(), &self.flat_rows);
             if let Some(next) = step_start_tab(&order, self.kb_focus.as_ref(), mods.shift) {
@@ -962,7 +996,7 @@ impl StartContents {
                     return;
                 };
                 match row.kind {
-                    Kind::Note(p) => {
+                    Kind::Note(p) | Kind::LinkedNote(p) => {
                         if let Some(f) = self.on_open.clone() {
                             window.defer(cx, move |w, cx| f(Open::Note(p), keep, w, cx));
                         }
@@ -1430,7 +1464,7 @@ impl StartContents {
         self.sanitize_kb_focus();
     }
 
-    fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, cx: &App) -> AnyElement {
+    fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, in_fold_clip: bool, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
         let z = self.scale;
         let is_group = row.kind == Kind::Group;
@@ -1492,14 +1526,14 @@ impl StartContents {
         let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
         let (peek, peek_open) = match &row.kind {
             // A note may be listed twice: the place in the list tells the rows apart.
-            Kind::Note(note) => {
+            Kind::Note(note) | Kind::LinkedNote(note) => {
                 self.peek_row(this.entity_id(), &format!("{}:{}", row.id_path, row.fold_key), note, cx).unzip()
             }
             _ => (None, None),
         };
         let peek_open = peek_open.unwrap_or(false);
         let tip = match &row.kind {
-            Kind::Folder(p) | Kind::Note(p) if !peek_open => Some(crate::ai_settings::plain(p)),
+            Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) if !peek_open => Some(crate::ai_settings::plain(p)),
             _ => None,
         };
         let display_title = if is_group {
@@ -1531,7 +1565,7 @@ impl StartContents {
 
         let open_kind = match &row.kind {
             Kind::Folder(p) => Some(Open::Folder(p.clone())),
-            Kind::Note(p) => Some(Open::Note(p.clone())),
+            Kind::Note(p) | Kind::LinkedNote(p) => Some(Open::Note(p.clone())),
             _ => None,
         };
         let open_mid = open_kind.clone();
@@ -1540,6 +1574,7 @@ impl StartContents {
         let fold_key = row.fold_key.clone();
         let expandable = row.expandable;
         let click_this = this.clone();
+        let menu = self.shell_weak.clone().filter(|_| !in_fold_clip).zip(row.kind.menu_target());
 
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut row_div = indexrow::row_shell(
@@ -1553,6 +1588,12 @@ impl StartContents {
             p,
         )
         .when_some(peek, |d, row| row.follow(d))
+        .when_some(menu, |d, (shell, (path, is_dir))| {
+            d.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                cx.stop_propagation();
+                crate::treedialogs::defer_library_menu(shell.clone(), path.clone(), is_dir, ev.position, false, window, cx);
+            })
+        })
         .when(focused, |d| {
             d.child(
                 crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Row),
@@ -1872,7 +1913,7 @@ impl Render for StartContents {
                         return div().into_any_element();
                     };
                     let is_last = row_ix + 1 == sc.flat_rows.len();
-                    let row_el = sc.render_flat_row(&weak, row, cx);
+                    let row_el = sc.render_flat_row(&weak, row, false, cx);
                     let key = crate::motion::FoldKey::StartGroup(row.fold_key.clone());
                     let fold_clip = sc.fold_clips.get(&key).and_then(|children| {
                         indexrow::render_fold_clip(
@@ -1881,7 +1922,7 @@ impl Render for StartContents {
                             children.len(),
                             sc.cached_vp_h,
                             |i| row_step(&children[i], z),
-                            |i| sc.render_flat_row(&weak, &children[i], cx),
+                            |i| sc.render_flat_row(&weak, &children[i], true, cx),
                         )
                     });
                     div()
@@ -2504,6 +2545,252 @@ mod tests {
     }
 
     #[cfg(feature = "shot")]
+    fn menu_window<'a>(root: &Path, cx: &'a mut gpui::TestAppContext) -> (Entity<Shell>, &'a mut gpui::VisualTestContext) {
+        let mut roots = crate::settings::LibraryRoots::default();
+        roots.add(root.to_owned());
+        let settings = root.join("settings.cfg");
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::ctxmenu::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-contents", 100, settings, w, cx);
+            s.sidebar_visible = true;
+            let mut tree = crate::tree::Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(1000.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        (shell, vcx)
+    }
+
+    #[cfg(feature = "shot")]
+    fn right_press(vcx: &mut gpui::VisualTestContext, at: gpui::Point<Pixels>) {
+        vcx.simulate_mouse_move(at, None, Default::default());
+        vcx.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        vcx.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        vcx.run_until_parked();
+    }
+
+    #[cfg(feature = "shot")]
+    fn check_menu(shell: &Entity<Shell>, path: &Path, vcx: &mut gpui::VisualTestContext) {
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            let target = s.tree_target_for_path(path, cx).unwrap();
+            let expected = crate::treedialogs::build_tree_menu_entries(
+                &target, s.tree_queue.last_move(), &crate::settings::current().search_exclude,
+            );
+            let menu = s.tree_menu.as_ref().expect("library menu");
+            assert!(menu.focus.is_focused(w));
+            assert_eq!(menu.target.path, path);
+            assert_eq!(menu.items, expected);
+            assert!(s.editor().is_none_or(|ed| ed.read(cx).ctx_menu.is_none()));
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn start_rows_keep_focus_and_selection_and_create_in_the_clicked_folder() {
+        let dir = fixture("start-menu");
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("Part2");
+        let note = root.join("Real.md");
+        std::fs::write(root.join("_目录.md"), "# Course\n\n- [Real](Real.md)\n- [Part2](Part2/)\n- [Gone](Gone.md)\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = menu_window(&root, &mut cx);
+        let sc = vcx.update(|w, cx| {
+            let sc = shell.read(cx).start_contents.clone();
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().focus_row(root.clone(), w, cx));
+            let focus = sc.read(cx).focus.clone();
+            w.focus(&focus, cx);
+            sc
+        });
+        let at = |title: &str, vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| sc.read(cx).shot_bounds.borrow().rows[title].center())
+        };
+        let gone = at("Gone", vcx);
+        right_press(vcx, gone);
+        assert!(vcx.update(|_, cx| shell.read(cx).tree_menu.is_none()));
+        let real = at("Real", vcx);
+        vcx.simulate_mouse_move(real, None, Default::default());
+        vcx.simulate_modifiers_change(gpui::Modifiers { control: true, ..Default::default() });
+        vcx.executor().advance_clock(crate::shell_style::motion::LINK_PREVIEW_CTRL);
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| sc.read(cx).peek_open.is_some()));
+        vcx.simulate_modifiers_change(Default::default());
+        right_press(vcx, real);
+        check_menu(&shell, &note, vcx);
+        assert!(vcx.update(|_, cx| sc.read(cx).peek_open.is_none()));
+        vcx.simulate_keystrokes("escape");
+        assert!(vcx.update(|w, cx| sc.read(cx).focus.is_focused(w)));
+        vcx.simulate_keystrokes("down down");
+        for key in ["menu", "shift-f10"] {
+            vcx.simulate_keystrokes(key);
+            check_menu(&shell, &note, vcx);
+            assert!(vcx.update(|_, cx| shell.read(cx).tree_menu.as_ref().unwrap().selected.is_some()));
+            vcx.simulate_keystrokes("escape");
+            assert!(vcx.update(|w, cx| sc.read(cx).focus.is_focused(w)));
+        }
+        let sub = at("Part2", vcx);
+        right_press(vcx, sub);
+        check_menu(&shell, &folder, vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            assert_eq!(s.tree.as_ref().unwrap().selected_row.as_ref(), Some(&root));
+            let ix = crate::treedialogs::find_tree_menu_entry(&s.tree_menu.as_ref().unwrap().items, "new-note").unwrap();
+            assert!(s.activate_tree_menu_entry(ix, w, cx));
+            assert!(s.tree_input.read(cx).is_focused(w));
+            s.tree_input.update(cx, |f, cx| f.set_text("Created", cx));
+            s.submit_tree_dialog(w, cx);
+        }));
+        vcx.run_until_parked();
+        assert!(folder.join("Created.md").is_file());
+        assert!(!root.join("Created.md").exists());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn index_rows_share_the_tree_menu_and_prose_and_missing_rows_keep_the_page_menu() {
+        use crate::indexview::IndexSlot;
+        use crate::modes::Mode;
+
+        let dir = fixture("index-menu");
+        let root = dir.path().canonicalize().unwrap();
+        let index = root.join("_目录.md");
+        let folder = root.join("Part2");
+        let note = root.join("Real.md");
+        std::fs::create_dir(folder.join("Sub")).unwrap();
+        std::fs::write(&index, "# Course\n\nIntroduction\n\n- [Real](Real.md)\n- [Part2](Part2/)\n- [Gone](Gone.md)\n- [Web](https://example.org/)\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = menu_window(&root, &mut cx);
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        let row = |href: &str, vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let e = shell.read(cx).editor().unwrap().read(cx);
+                let ix = e.index_view.as_ref().unwrap();
+                let id = ix.slots.iter().find_map(|slot| match slot {
+                    IndexSlot::Entry(r) if r.href == href => Some(&r.ix_id),
+                    _ => None,
+                }).expect("listed row");
+                ix.shot_bounds.borrow().rows[id].center()
+            })
+        };
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open(&index, w, cx)));
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().unwrap().clone());
+        for mode in [Mode::Read, Mode::Edit] {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+            draw(vcx);
+            let prose = vcx.update(|_, cx| {
+                let ix = ed.read(cx).index_view.as_ref().unwrap();
+                ix.shot_bounds.borrow().prose.iter().max_by_key(|(block, _)| **block).unwrap().1.center()
+            });
+            for at in [prose, row("Gone.md", vcx), row("https://example.org/", vcx)] {
+                right_press(vcx, at);
+                vcx.update(|w, cx| {
+                    assert!(shell.read(cx).tree_menu.is_none());
+                    assert!(ed.read(cx).ctx_menu.is_some());
+                    ed.update(cx, |e, cx| e.close_ctx_menu(true, w, cx));
+                });
+                draw(vcx);
+            }
+            for (href, path) in [("Real.md", &note), ("Part2/", &folder)] {
+                let at = row(href, vcx);
+                right_press(vcx, at);
+                check_menu(&shell, path, vcx);
+                vcx.simulate_keystrokes("escape");
+                assert!(vcx.update(|w, cx| ed.read(cx).focus.is_focused(w)));
+            }
+        }
+        let at = row("Real.md", vcx);
+        vcx.simulate_click(at, Default::default());
+        draw(vcx);
+        for key in ["shift-f10", "menu"] {
+            vcx.simulate_keystrokes(key);
+            check_menu(&shell, &note, vcx);
+            vcx.simulate_keystrokes("escape");
+            assert!(vcx.update(|w, cx| ed.read(cx).focus.is_focused(w)));
+        }
+        vcx.simulate_mouse_down(at, MouseButton::Right, Default::default());
+        vcx.simulate_mouse_move(at + gpui::point(px(0.0), px(40.0)), MouseButton::Right, Default::default());
+        assert!(vcx.update(|_, cx| ed.read(cx).index_view.as_ref().unwrap().drag.is_none()));
+        vcx.simulate_mouse_up(at, MouseButton::Right, Default::default());
+        check_menu(&shell, &note, vcx);
+        vcx.simulate_keystrokes("escape");
+
+        let draft = "# Course\n\nUnsaved\n\n- [Real](Real.md)\n";
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.replace_text_in_memory(draft.into(), cx)));
+        draw(vcx);
+        let at = row("Real.md", vcx);
+        right_press(vcx, at);
+        check_menu(&shell, &note, vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            let ix = crate::treedialogs::find_tree_menu_entry(&s.tree_menu.as_ref().unwrap().items, "new-child").unwrap();
+            assert!(s.activate_tree_menu_entry(ix, w, cx));
+            assert!(s.tree_dialog.is_none());
+            assert!(ed.read(cx).focus.is_focused(w));
+            assert!(ed.read(cx).has_changes());
+            assert_eq!(ed.read(cx).file_text(), draft);
+        }));
+
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_folder_page(folder.clone(), false, w, cx)));
+        draw(vcx);
+        for (href, path) in [("Series.md", folder.join("Series.md")), ("Sub/", folder.join("Sub"))] {
+            let at = row(href, vcx);
+            right_press(vcx, at);
+            check_menu(&shell, &path, vcx);
+            vcx.simulate_keystrokes("escape");
+            vcx.update(|w, cx| {
+                let e = shell.read(cx).editor().unwrap().read(cx);
+                assert!(e.is_generated_index() && e.focus.is_focused(w));
+            });
+        }
+
+        let parent = row("Series.md", vcx);
+        right_press(vcx, parent);
+        let generated = vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            let id = s.editor().unwrap().entity_id();
+            let ix = crate::treedialogs::find_tree_menu_entry(&s.tree_menu.as_ref().unwrap().items, "new-child").unwrap();
+            assert!(s.activate_tree_menu_entry(ix, w, cx));
+            assert!(matches!(s.tree_dialog, Some(crate::treedialogs::TreeDialog::AskCreateIndex { .. })));
+            s.submit_tree_dialog(w, cx);
+            id
+        }));
+        draw(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            assert!(s.tree_input.read(cx).is_focused(w));
+            s.tree_input.update(cx, |f, cx| f.set_text("Child", cx));
+            s.submit_tree_dialog(w, cx);
+        }));
+        draw(vcx);
+        assert!(folder.join("Child.md").is_file());
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            let tab = s.index_of(generated).unwrap();
+            s.activate(tab, w, cx);
+        }));
+        draw(vcx);
+        vcx.update(|_, cx| {
+            let e = shell.read(cx).editor().unwrap().read(cx);
+            assert!(!e.is_generated_index());
+            let ix = e.index_view.as_ref().unwrap();
+            assert!(ix.slots.windows(2).any(|pair| matches!((&pair[0], &pair[1]),
+                (IndexSlot::Entry(p), IndexSlot::Entry(c))
+                    if p.href == "Series.md" && c.href == "Child.md" && c.level == p.level + 1 && !c.missing
+            )));
+        });
+    }
+
+    #[cfg(feature = "shot")]
     #[test]
     fn ctrl_over_a_listed_note_or_a_recent_one_previews_it_until_the_page_goes() {
         use crate::shell_style::motion;
@@ -2520,6 +2807,7 @@ mod tests {
             cx.set_reduce_motion(true);
             crate::editor::bind_keys(cx);
             crate::shell::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
         });
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let settings_path = dir.path().join("settings.cfg");
@@ -2581,6 +2869,9 @@ mod tests {
         vcx.simulate_mouse_move(listed, None, Modifiers::default());
         vcx.simulate_mouse_down(listed, gpui::MouseButton::Right, Modifiers::default());
         vcx.simulate_mouse_up(listed, gpui::MouseButton::Right, Modifiers::default());
+        assert!(vcx.update(|_, cx| shell.read(cx).tree_menu.is_some()));
+        vcx.simulate_keystrokes("escape");
+        assert!(vcx.update(|_, cx| shell.read(cx).tree_menu.is_none()));
         vcx.simulate_modifiers_change(ctrl);
         let waiting = |vcx: &mut VisualTestContext| {
             vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_waiting_for_contents())

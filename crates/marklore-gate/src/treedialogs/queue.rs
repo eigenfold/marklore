@@ -1146,11 +1146,24 @@ fn set_active_task(shell: &mut Shell, task: gpui::Task<()>) {
     shell.tree_queue.set_active(task);
 }
 
-/// A sidebar create or trash that rewrote its folder's index on disk: notes
-/// open on that index forget their saved identity before the watcher reload.
-fn forget_rewritten_index(shell: &mut Shell, change: &treeops::ParentIndexChange, cx: &mut Context<Shell>) {
+fn refresh_folder_contents(shell: &mut Shell, folders: Vec<PathBuf>, cx: &mut Context<Shell>) {
+    shell.start_contents.update(cx, |sc, cx| sc.on_disk_changes(false, &folders, &[], cx));
+    let changes = [crate::backlinks::LibraryChange::Folders(folders)];
+    for tab in &shell.tabs {
+        if let Some(ed) = tab.editor() {
+            ed.update(cx, |e, cx| e.invalidate_index_from_changes(&changes, cx));
+        }
+    }
+}
+
+/// A create or trash can patch a draft or rewrite a saved index. The latter
+/// needs a fresh read even if the watcher has not reported the write yet.
+fn apply_parent_index_change(shell: &mut Shell, change: &treeops::ParentIndexChange, cx: &mut Context<Shell>) {
+    if let Some(patch) = &change.draft {
+        shell.apply_draft_patch(patch, cx);
+    }
     if let Some(idx) = &change.rewritten {
-        shell.forget_saved_identity_of(idx, &change.twins, cx);
+        apply_tree_index_rewrite(shell, idx, None, &change.twins, cx);
     }
 }
 
@@ -1840,10 +1853,8 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     clear_active_task(shell, false);
                     match res {
                         Ok((folder, created_path, change, twins)) => {
-                            if let Some(patch) = &change.draft {
-                                shell.apply_draft_patch(patch, cx);
-                            }
-                            forget_rewritten_index(shell, &change, cx);
+                            apply_parent_index_change(shell, &change, cx);
+                            refresh_folder_contents(shell, vec![folder.clone()], cx);
                             // A note open where the create put the new entry (one deleted
                             // outside, its tab kept) saved against what is gone.
                             shell.forget_saved_identity_of(&created_path, &twins, cx);
@@ -1885,6 +1896,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     clear_active_task(shell, false);
                     match res {
                         Ok((folder, index_path, text)) => {
+                            refresh_folder_contents(shell, vec![folder.clone()], cx);
                             if !matches!(after, CreateIndexAfter::IndexEdit(_)) {
                                 if let Some(tree) = &mut shell.tree {
                                     tree.refresh_all(&[], cx);
@@ -1899,6 +1911,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     shell.open_paths_inner(vec![index_path], false, window, cx);
                                 }
                                 CreateIndexAfter::ChildPage(under_name) => {
+                                    // A generated page has no hierarchy of its own. Let the
+                                    // new index show the parent and the child in that tab.
+                                    let generated = shell.tabs.iter().find(|tab| {
+                                        tab.is_generated_folder(cx) && marklore_core::backlinks::same_path(&tab.path, &folder)
+                                    }).and_then(|tab| tab.editor_id());
+                                    if let Some(id) = generated {
+                                        upgrade_generated_editor_tab(shell, id, index_path, text, window, cx);
+                                    }
                                     shell.open_name_prompt(
                                         NamePromptKind::CreateChildPage { under_name },
                                         folder,
@@ -2172,10 +2192,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     clear_active_task(shell, false);
                     match res {
                         Ok((target_path, patch, twins, ai_err)) => {
-                            if let Some(p) = &patch.draft {
-                                shell.apply_draft_patch(p, cx);
+                            apply_parent_index_change(shell, &patch, cx);
+                            if let Some(folder) = target_path.parent() {
+                                refresh_folder_contents(shell, vec![folder.to_owned()], cx);
                             }
-                            forget_rewritten_index(shell, &patch, cx);
                             // Before the queue moves on: nothing queued writes into a
                             // replacement at the trashed path.
                             shell.tree_queue.mark_trashed_in_queue(&target_path, &twins);
@@ -2734,16 +2754,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 l.on_folders_changed(Some(restored_folders.clone()), cx);
                             });
                         }
-                        let changes = [crate::backlinks::LibraryChange::Folders(
-                            restored_folders.clone(),
-                        )];
-                        for tab in &shell.tabs {
-                            if let Some(ed) = tab.editor().cloned() {
-                                ed.update(cx, |e, cx| {
-                                    e.invalidate_index_from_changes(&changes, cx);
-                                });
-                            }
-                        }
+                        refresh_folder_contents(shell, restored_folders, cx);
                     }
                     if let Some(msg) = crate::indexview::format_case_recovery_toast(&report) {
                         shell.show_toast(msg, false, cx);

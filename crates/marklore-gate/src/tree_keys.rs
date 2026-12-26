@@ -300,15 +300,7 @@ pub(super) fn open_tree_menu_by_keyboard(
     if let Some(target) = shell.tree_target_for_row(&path, top, cx) {
         shell.open_tree_menu(target, pos, window, cx);
         if let Some(menu) = shell.tree_menu.as_mut() {
-            menu.selected = crate::ctxmenu::edge_menu_index(&menu.items, false, |e| {
-                matches!(
-                    e,
-                    crate::treedialogs::TreeMenuEntry::Item {
-                        disabled: false,
-                        ..
-                    }
-                )
-            });
+            menu.select_first();
         }
         cx.notify();
     }

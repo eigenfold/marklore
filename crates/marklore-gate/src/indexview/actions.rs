@@ -2359,13 +2359,71 @@ pub(super) fn index_row_menu_anchor(
     }
 }
 
+fn menu_path(ix: &IndexViewState, slot: usize) -> Option<(PathBuf, bool)> {
+    let (path, is_dir) = match ix.slots.get(slot)? {
+        IndexSlot::UnlistedItem { child, .. } => (&child.path, child.directory),
+        IndexSlot::Entry(row) if !row.missing => {
+            let raw = index_list::link_target(&row.href);
+            if !index_list::is_local_href(&raw) {
+                return None;
+            }
+            // A direct child comes from the listing. For a deeper link or an
+            // explicit index, wait for the check of the link itself as well.
+            if let Some(child) = &row.child_path && explicit_folder_index_name(&row.href).is_none() {
+                (child, row.is_folder)
+            } else {
+                let key = status_check_key(&row.owner_folder, &raw);
+                let info = ix.folder.as_ref()?;
+                let (_, path, index_file, _, via_link) = info.status_targets.get(&key)?;
+                if *via_link || info.statuses.get(&key) != Some(&true) {
+                    return None;
+                }
+                if *index_file {
+                    return Some((path.parent()?.to_owned(), true));
+                }
+                (path, info.linked_folders.contains_key(&key))
+            }
+        }
+        _ => return None,
+    };
+    (is_dir || index_list::is_note_name(path.file_name()?.to_str()?)).then(|| (path.clone(), is_dir))
+}
+
+fn open_row_menu(
+    ed: &mut Editor, slot: Option<usize>, pos: Point<Pixels>, keyboard: bool,
+    window: &mut Window, cx: &mut Context<Editor>,
+) -> bool {
+    let Some(ix) = ed.index_view.as_ref() else { return false };
+    if ix.doc_rev != ed.doc_rev() || ix.slots_rev != ix.list_rev || ix.has_inline_edit() || ed.has_l3_modal() {
+        return false;
+    }
+    let Some((path, is_dir)) = slot.and_then(|i| menu_path(ix, i)) else { return false };
+    let Some(shell) = ed.ai_marks.shell.clone() else { return false };
+    if !shell.upgrade().is_some_and(|s| s.read(cx).library_root_for(&path).is_some()) {
+        return false;
+    }
+    if let Some(ix) = &mut ed.index_view {
+        ix.close_relocate();
+    }
+    ed.close_ctx_menu(true, window, cx);
+    crate::treedialogs::defer_library_menu(shell, path, is_dir, pos, keyboard, window, cx);
+    true
+}
+
 pub(super) fn open_index_ctx_menu(
     this_ed: &mut Editor,
     pos: Point<Pixels>,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
-    open_index_ctx_menu_inner(this_ed, pos, true, window, cx);
+    let slot = this_ed.index_view.as_ref().and_then(|ix| {
+        let rows = ix.menu_row_bounds.get(this_ed.doc_rev())?;
+        let (id, _) = rows.iter().find(|(_, bounds)| bounds.contains(&pos))?;
+        slots::live_hierarchy(ix).index_of_id(id)
+    });
+    if !open_row_menu(this_ed, slot, pos, false, window, cx) {
+        open_index_ctx_menu_inner(this_ed, pos, true, window, cx);
+    }
 }
 
 pub(super) fn open_index_ctx_menu_by_keyboard(
@@ -2378,7 +2436,6 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
         || !this_ed.focus.is_focused(window)
         || this_ed.has_l3_modal()
         || this_ed.is_diff()
-        || this_ed.is_generated_index()
         || actions::index_has_inline_edit(this_ed)
     {
         return false;
@@ -2402,6 +2459,9 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
         }
     }
     let pos = index_row_menu_anchor(focused_bounds, slot_bounds, this_ed.list.viewport_bounds());
+    if open_row_menu(this_ed, slot_ix, pos, true, window, cx) {
+        return true;
+    }
     open_index_ctx_menu_inner(this_ed, pos, false, window, cx);
     let Some(menu) = &this_ed.ctx_menu else {
         return false;

@@ -1031,10 +1031,17 @@ impl Tree {
         if let Some(TreeEditing::New { parent, child: true }) = &editing {
             self.folded_pages.remove(parent);
         }
-        let target = match &editing {
-            Some(TreeEditing::Rename(p)) | Some(TreeEditing::New { parent: p, .. }) => Some(p.clone()),
-            None => None,
-        };
+        let target = editing.as_ref().map(|e| e.target_path().to_owned());
+        if let Some(path) = &target && self.active_index(path).is_none() {
+            let renaming = matches!(editing, Some(TreeEditing::Rename(_)));
+            if self.focused_folder.as_ref().is_some_and(|f| !path.starts_with(f) || (renaming && path == f)) {
+                self.set_focused_folder(None, cx);
+            }
+            if self.focused_folder.is_none() && let Some(root) = self.root_for(path).filter(|p| self.top_folded(p)).map(Path::to_owned) {
+                self.toggle_top(&root, cx);
+            }
+            self.reveal(path, cx);
+        }
         self.editing = editing;
         self.rebuild();
         if let Some(p) = target { self.follow(&p); }
