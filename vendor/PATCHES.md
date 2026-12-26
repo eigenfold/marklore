@@ -171,6 +171,10 @@ gpui-fast crates goes with them.
   the list's wheel listener does (notes the scroll for the scroll layer,
   notifies the view), so a smooth-scroll frame is taken for one that only
   scrolled and the layer's rows are composited instead of painted again.
+- `src/elements/list.rs` (marklore): `ListState::scroll_by` upwards past items
+  of unknown height counted them as 0 px high and so went back over all of
+  them at once; it now leaves `PendingScroll::Above` to the next layout, which
+  measures upwards from the last known item until the distance is covered.
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore):
   `ListState::measure_in_idle_frames` measures the items not yet shown in
   later frames, the deferred measurement's budget (4 ms) a frame, unless

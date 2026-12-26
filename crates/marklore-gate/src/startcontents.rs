@@ -860,7 +860,15 @@ impl StartContents {
         }
     }
 
+    /// Ends the page's glide and lets go of its scrollbar thumb: either would
+    /// pull the page back from where it is put next.
+    fn stop_scrolling(&self) {
+        self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
+    }
+
     fn reveal_kb_focus(&self) {
+        self.stop_scrolling();
         match &self.kb_focus {
             Some(StartFocus::Action(_)) | Some(StartFocus::ClearRecent) | Some(StartFocus::Recent(_)) => {
                 self.hierarchy.reveal_index(0);
@@ -903,6 +911,7 @@ impl StartContents {
             let viewport = self.list.viewport_bounds();
             let in_view = || self.list.bounds_for_item(i).filter(|b| b.intersects(&viewport));
             let bounds = in_view().unwrap_or_else(|| {
+                self.stop_scrolling();
                 self.hierarchy.reveal_index(i);
                 in_view().unwrap_or(viewport)
             });
@@ -1024,8 +1033,7 @@ impl StartContents {
         if self.stale {
             return;
         }
-        self.smooth.cancel();
-        self.scrollbar.cancel(&self.list);
+        self.stop_scrolling();
         if let Some((peek, _)) = &self.peek {
             // Called while the window is drawn: the card goes with the next frame.
             let (peek, list) = (peek.clone(), cx.entity_id());
@@ -1047,8 +1055,7 @@ impl StartContents {
     }
 
     pub(crate) fn scroll_edge(&mut self, end: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        self.smooth.cancel();
-        self.scrollbar.cancel(&self.list);
+        self.stop_scrolling();
         if end {
             self.list.scroll_to_end();
         } else {
@@ -3600,8 +3607,14 @@ mod tests {
             assert!(s.script_state().contains("last_visible=true"), "state={}", s.script_state());
         });
 
-        // Tab from last row wraps to action:open and reveals the header slot (item 0).
+        // Tab from last row wraps to action:open and reveals the header slot (item 0),
+        // whatever thumb is held.
+        vcx.update(|_, cx| {
+            let s = sc.read(cx);
+            s.scrollbar.hold_for_test(&s.list, &s.smooth);
+        });
         vcx.simulate_keystrokes("tab");
+        vcx.update(|_, cx| assert!(!sc.read(cx).scrollbar.is_held()));
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             let s = sc.read(cx);

@@ -1460,6 +1460,7 @@ impl Editor {
                 return;
             }
             if let Some(last_ix) = (0..self.doc.blocks.len()).rev().find(|&j| !self.folded_away(j)) {
+                self.stop_scrolling();
                 self.list.scroll_to_reveal_item(last_ix);
                 self.set_pending_heading(anchor.to_string());
                 window.refresh();

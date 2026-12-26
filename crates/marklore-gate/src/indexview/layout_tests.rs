@@ -191,6 +191,26 @@ mod suite {
         });
     }
 
+    /// Neither a held thumb nor a glide pulls the page back from the row the keys went to.
+    #[test]
+    fn a_row_reached_by_a_key_ends_the_scroll_under_way() {
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_pages(&mut cx, 300, Mode::Read);
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix: 150, offset_in_item: px(0.0) });
+                e.scrollbar.hold_for_test(&e.list, &e.smooth_scroll);
+                let glide = e.smooth_scroll.generation();
+                super::super::slots::handle_index_home_end(e, false, cx);
+                assert!(!e.scrollbar.is_held());
+                assert_ne!(e.smooth_scroll.generation(), glide);
+            });
+        });
+        vcx.run_until_parked();
+        let top = ed.read_with(vcx, |e, _| e.list.logical_scroll_top());
+        assert!(top.item_ix < 5, "{top:?}");
+    }
+
     #[test]
     fn a_row_whose_excerpt_takes_fewer_lines_in_a_wider_window_stays_at_the_top() {
         let mut settings = crate::settings::current();

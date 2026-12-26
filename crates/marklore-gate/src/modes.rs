@@ -1215,8 +1215,7 @@ impl Editor {
         self.close_ctx_menu(false, window, cx);
         self.close_color_picker(false, window, cx);
         self.clear_focused_link(cx);
-        self.smooth_scroll.cancel();
-        self.scrollbar.cancel(&self.list);
+        self.stop_scrolling();
         self.stop_source_scrolling(cx);
         self.reveal = 0;
         self.zoom_pin = None;

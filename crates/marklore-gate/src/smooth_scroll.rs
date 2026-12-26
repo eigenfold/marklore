@@ -358,9 +358,11 @@ impl State {
     /// Moves the target by `delta` (`min_delta..=max_delta` from where the
     /// list is now), as Electron's `by`: a glide under way keeps its speed.
     fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
-        let was_active = self.active;
         let prev_motion = self.motion;
-        if !self.active {
+        // Another motion takes over from a dragged thumb where the page is:
+        // what was left of the way to the thumb is not the reader's any more.
+        let was_active = self.active && (prev_motion != Motion::Drag || motion == Motion::Drag);
+        if !was_active {
             self.active = true;
             self.current = 0.0;
             self.target = 0.0;
@@ -856,8 +858,13 @@ impl SmoothScroller {
     }
 
     fn schedule(self: &Rc<Self>, window: &mut Window) {
-        let me = self.clone();
-        window.on_next_frame(move |window, cx| me.tick(window, cx));
+        // A scroller whose page or dialog is gone does not go on scrolling it.
+        let me = Rc::downgrade(self);
+        window.on_next_frame(move |window, cx| {
+            if let Some(me) = me.upgrade() {
+                me.tick(window, cx);
+            }
+        });
     }
 
     /// One frame of the glide: steps the motion by the frame's time and
@@ -1855,6 +1862,24 @@ mod tests {
             frames += 1;
         }
         assert!(frames < 20, "{frames} frames");
+    }
+
+    #[test]
+    fn a_wheel_or_key_takes_over_from_a_dragged_thumb_where_the_page_is() {
+        for motion in [Motion::Wheel, Motion::Touchpad, Motion::Caret] {
+            let mut s = State::new();
+            s.by(5000.0, Motion::Drag, -1e4, 1e4);
+            s.step(FRAME);
+            assert!(s.current > 0.0);
+            // The page is short of the thumb: up means up from here.
+            s.by(-600.0, motion, -1e4, 1e4);
+            assert_eq!((s.target - s.current, s.velocity), (-600.0, 0.0), "{motion:?}");
+            let from = s.current;
+            while s.step(FRAME) {
+                assert!(s.current <= from, "{motion:?} went on down");
+            }
+            assert_eq!(s.current, from - 600.0, "{motion:?}");
+        }
     }
 
     #[test]

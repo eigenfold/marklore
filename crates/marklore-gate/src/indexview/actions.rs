@@ -2451,6 +2451,7 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
     let in_view = |i| this_ed.list.bounds_for_item(i).filter(|b| b.intersects(&viewport));
     let mut slot_bounds = slot_ix.and_then(in_view);
     if slot_bounds.is_none() && let Some(i) = slot_ix {
+        this_ed.stop_scrolling();
         this_ed.list.scroll_to_reveal_item(i);
         slot_bounds = in_view(i);
     }

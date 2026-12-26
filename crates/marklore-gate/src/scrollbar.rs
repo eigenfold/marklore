@@ -58,7 +58,7 @@ pub(crate) const OVERDRAW: f32 = 720.0;
 /// Re-aims left before taking the current estimate as settled.
 const TRIES: u8 = 8;
 /// How long the pointer rests before the page is aimed again.
-const REST: Duration = Duration::from_millis(80);
+pub(crate) const REST: Duration = Duration::from_millis(80);
 
 /// A thumb being dragged, taken hold of where it is or brought to the pointer
 /// by a press beside it. It stays under the pointer, and the page follows it:
@@ -73,6 +73,12 @@ struct Grab {
     h: Pixels,
     /// Where the thumb is, 0 (top) to 1 (end).
     f: f32,
+    /// Where the thumb and the page were at the press, each 0 to 1: rows
+    /// measured since the thumb last moved may have set the two apart, and the
+    /// page starts from where it is. Both 0 for a press beside the thumb.
+    from: (f32, f32),
+    /// The pointer's height at the last press or move: only up and down count.
+    y: Pixels,
     /// Re-aims left before the estimate is taken as it is.
     tries: u8,
     /// The last move.
@@ -202,10 +208,11 @@ impl Scrollbar {
         let travel = (bounds.size.height - px(INSET * 2.0) - g.h).max(px(1.0));
         let f = ((y - g.dy - bounds.top() - px(INSET)) / travel).clamp(0.0, 1.0);
         let (offset, content, view) = estimated_metrics(list);
-        let to = aim(f, content, view).min(content);
+        let to = aim(f, g.from, content, view).min(content);
         smooth.scroll_to_drag(f32::from(to - offset), window, cx);
         self.held.set(Some(Grab {
             f,
+            y,
             tries: TRIES,
             moved: Instant::now(),
             glide: smooth.generation(),
@@ -265,6 +272,8 @@ impl Scrollbar {
             dy: px(0.0),
             h: px(40.0),
             f: 0.5,
+            from: (0.0, 0.0),
+            y: px(0.0),
             tries: TRIES,
             moved: Instant::now(),
             down: true,
@@ -421,12 +430,21 @@ impl gpui::Render for ScrollbarView {
                         sb.rest_task.set(None);
                         set_overdraw(&list, px(0.0));
                         let on_thumb = ev.position.y >= top && ev.position.y <= top + h;
+                        let from = if on_thumb {
+                            let (offset, content, view) = estimated_metrics(&list);
+                            (f, offset / (content - view).max(px(1.0)))
+                        } else {
+                            (0.0, 0.0)
+                        };
                         let g = Grab {
                             // Beside the thumb: its middle comes to the pointer.
                             dy: if on_thumb { ev.position.y - top } else { h * 0.5 },
                             h,
                             f,
-                            tries: TRIES,
+                            from,
+                            y: ev.position.y,
+                            // Nothing to aim at before the thumb moves.
+                            tries: 0,
                             moved: Instant::now(),
                             down: true,
                             glide: smooth.generation(),
@@ -447,9 +465,16 @@ impl gpui::Render for ScrollbarView {
                             return;
                         }
                         match sb.held.get().filter(|g| g.down) {
+                            // Something else has scrolled the page since the last frame.
+                            Some(g) if g.glide != smooth.generation() => {
+                                sb.cancel(&list);
+                                cx.notify(view_id);
+                            }
                             Some(g) if ev.pressed_button == Some(MouseButton::Left) => {
                                 cx.stop_propagation();
-                                sb.follow(g, ev.position.y, bounds, &list, &smooth, view_id, window, cx);
+                                if ev.position.y != g.y {
+                                    sb.follow(g, ev.position.y, bounds, &list, &smooth, view_id, window, cx);
+                                }
                             }
                             // The button went up somewhere we didn't see.
                             Some(g) => {
@@ -577,19 +602,24 @@ fn thumb_step(
     Some(((track - h) * f, h, f))
 }
 
-/// Where a thumb at `f` puts the page in `content`: the end is the real end,
-/// which the estimate may put short of it.
-fn aim(f: f32, content: Pixels, view: Pixels) -> Pixels {
-    if f >= 1.0 {
-        px(f32::MAX)
+/// Where a thumb at `f` puts the page in `content`, both having started
+/// `from` where they were at the press: top is top, and the end is the real
+/// end, which the estimate may put short of it.
+fn aim(f: f32, from: (f32, f32), content: Pixels, view: Pixels) -> Pixels {
+    let (thumb, page) = from;
+    let page = if f >= 1.0 {
+        return px(f32::MAX);
+    } else if f < thumb {
+        page * (f / thumb)
     } else {
-        (content - view).max(px(0.0)) * f
-    }
+        page + (1.0 - page) * ((f - thumb) / (1.0 - thumb))
+    };
+    (content - view).max(px(0.0)) * page
 }
 
 /// Whether the page has drifted from a held thumb (the estimate changed).
 fn drifted(g: &Grab, offset: Pixels, content: Pixels, view: Pixels) -> bool {
-    let to = aim(g.f, content, view).min((content - view).max(px(0.0)));
+    let to = aim(g.f, g.from, content, view).min((content - view).max(px(0.0)));
     g.tries > 0 && (offset - to).abs() > px(0.5)
 }
 
@@ -609,7 +639,7 @@ fn scrolled_since(g: &Grab, glide: u64, delta: Option<Pixels>) -> bool {
 /// the way make the page longer than the glide knew.
 fn reaim(g: &Grab, offset: Pixels, content: Pixels, view: Pixels, now: Instant) -> Option<Pixels> {
     let due = if g.down { now.duration_since(g.moved) >= REST } else { g.f >= 1.0 };
-    (due && drifted(g, offset, content, view)).then(|| aim(g.f, content, view))
+    (due && drifted(g, offset, content, view)).then(|| aim(g.f, g.from, content, view))
 }
 
 pub(crate) fn estimated_metrics(list: &ListState) -> (Pixels, Pixels, Pixels) {
@@ -653,7 +683,17 @@ mod tests {
     use std::time::Instant;
 
     fn held(f: f32) -> Option<Grab> {
-        Some(Grab { dy: px(0.0), h: px(40.0), f, tries: TRIES, moved: Instant::now(), down: true, glide: 7 })
+        Some(Grab {
+            dy: px(0.0),
+            h: px(40.0),
+            f,
+            from: (0.0, 0.0),
+            y: px(0.0),
+            tries: TRIES,
+            moved: Instant::now(),
+            down: true,
+            glide: 7,
+        })
     }
 
     #[test]
@@ -673,14 +713,30 @@ mod tests {
     #[test]
     fn a_held_thumb_takes_the_page_with_it() {
         let view = px(600.0);
-        assert_eq!(aim(1.0, px(10_000.0), view), px(f32::MAX));
-        assert_eq!(aim(0.5, px(10_600.0), view), px(5_000.0));
+        assert_eq!(aim(1.0, (0.0, 0.0), px(10_000.0), view), px(f32::MAX));
+        assert_eq!(aim(0.5, (0.0, 0.0), px(10_600.0), view), px(5_000.0));
         let g = held(0.5).unwrap();
         assert!(drifted(&g, px(5_000.0), px(4_600.0), view));
         assert!(!drifted(&g, px(2_000.0), px(4_600.0), view));
         assert!(drifted(&held(1.0).unwrap(), px(3_900.0), px(4_600.0), view), "short of the end");
         assert!(!drifted(&held(1.0).unwrap(), px(4_000.0), px(4_600.0), view), "at the end");
         assert!(!drifted(&Grab { tries: 0, ..g }, px(5_000.0), px(4_600.0), view));
+    }
+
+    /// Rows measured since have set the thumb and the page apart.
+    #[test]
+    fn a_thumb_taken_hold_of_moves_the_page_from_where_it_is() {
+        let (content, view) = (px(10_600.0), px(600.0));
+        let from = (0.25, 0.5);
+        assert_eq!(aim(0.25, from, content, view), px(5_000.0), "not moved yet");
+        assert_eq!(aim(0.125, from, content, view), px(2_500.0));
+        assert_eq!(aim(0.0, from, content, view), px(0.0), "the top");
+        assert_eq!(aim(0.625, from, content, view), px(7_500.0));
+        assert_eq!(aim(1.0, from, content, view), px(f32::MAX), "the end");
+        let g = Grab { from, ..held(0.25).unwrap() };
+        assert_eq!(reaim(&g, px(5_000.0), content, view, g.moved + REST), None, "where it is");
+        let pressed = Grab { tries: 0, ..held(0.25).unwrap() };
+        assert_eq!(reaim(&pressed, px(5_000.0), content, view, g.moved + REST), None, "not moved");
     }
 
     #[test]
