@@ -1227,6 +1227,49 @@ mod tests {
         assert!(stderr.contains("popup.rs: [border-2]"), "{stderr}");
         assert!(stderr.contains("tree.rs: [border-2]"), "{stderr}");
         assert!(!stderr.contains("imginsert.rs"), "{stderr}");
+        let _ = std::fs::remove_file(dir.join("popup.rs"));
+        let _ = std::fs::remove_file(dir.join("tree.rs"));
+
+        // Hard [text-size] check covers both chrome and skipped body files, while
+        // allowing shell_style.rs, comments, and #[cfg(test)] mod blocks.
+        std::fs::write(
+            dir.join("shell_style.rs"),
+            "fn ok() { let _ = div().text_size(px(12.0)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ok_comment_test.rs"),
+            "// div().text_size(px(12.0))\n#[cfg(test)]\nmod tests { fn t() { let _ = div().text_size(px(11.0)); } }\n",
+        )
+        .unwrap();
+        let ts_clean = Command::new("bash")
+            .arg(&script)
+            .arg("--dir")
+            .arg(&dir)
+            .arg("--baseline")
+            .arg(&base_ok)
+            .output()
+            .unwrap();
+        assert!(ts_clean.status.success(), "comments, tests, and shell_style.rs must pass [text-size]");
+
+        std::fs::write(dir.join("bad_chrome.rs"), "fn f() { let _ = div().text_size(px(12.0)); }\n").unwrap();
+        std::fs::write(dir.join("bad_assign.rs"), "fn f(s: &mut S) { s.size = px(13.0); }\n").unwrap();
+        std::fs::write(dir.join("rawdraw.rs"), "fn body() { let _ = div().text_size(px(12.5)); }\n").unwrap();
+        let ts_fail = Command::new("bash")
+            .arg(&script)
+            .arg("--dir")
+            .arg(&dir)
+            .arg("--baseline")
+            .arg(&base_ok)
+            .output()
+            .unwrap();
+        assert!(!ts_fail.status.success(), "expected exit 1 for text size literals outside shell_style.rs");
+        let ts_err = String::from_utf8_lossy(&ts_fail.stderr);
+        assert!(ts_err.contains("bad_chrome.rs:1 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("bad_assign.rs:1 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("rawdraw.rs:1 [text-size]:"), "{ts_err}");
+        assert!(!ts_err.contains("shell_style.rs"), "{ts_err}");
+        assert!(!ts_err.contains("ok_comment_test.rs"), "{ts_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -463,7 +463,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             if let Some(reason) = children_error {
                 d = d.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(crate::shell_style::ui_scale().sm.size))
+                        .line_height(px(crate::shell_style::ui_scale().sm.line_height))
                         .text_color(p.muted)
                         .child(tf!("子页不能一起移动：{reason}", reason => reason)),
                 );

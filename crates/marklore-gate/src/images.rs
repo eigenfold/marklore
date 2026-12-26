@@ -2224,13 +2224,12 @@ const CARD_PADDING: f32 = 16.0;
 const CARD_BORDER: f32 = 1.0;
 const CARD_GAP_X: f32 = 12.0;
 const CARD_GAP_Y: f32 = 8.0;
-const CARD_TEXT: f32 = 13.0;
-const CARD_LINE: f32 = CARD_TEXT * 1.6;
 const CARD_REASON_MIN: f32 = 150.0;
 const CARD_BUTTON_H: f32 = 28.0;
 const CARD_BUTTON_PAD: f32 = 8.0;
 
 fn local_card_height(card: &LocalProblemCard, width: Pixels, window: &mut Window, cx: &App) -> Pixels {
+    let md = crate::shell_style::ui_scale().md;
     let inner = (width - px(2.0 * (CARD_PADDING + CARD_BORDER))).max(px(1.0));
     let text_system = window.text_system();
     let run = |text: &str| TextRun {
@@ -2242,15 +2241,15 @@ fn local_card_height(card: &LocalProblemCard, width: Pixels, window: &mut Window
         strikethrough: None,
     };
     let label = card.action_label();
-    let button = text_system.shape_line(label.into(), px(CARD_TEXT), &[run(label)], None).width
+    let button = text_system.shape_line(label.into(), px(md.size), &[run(label)], None).width
         + px(2.0 * CARD_BUTTON_PAD);
     let inline_reason = inner - button - px(CARD_GAP_X);
     let stacked = inline_reason < px(CARD_REASON_MIN);
     let height = |text: &str, width: Pixels| {
-        let lines = text_system.shape_text(text.to_owned().into(), px(CARD_TEXT), &[run(text)], Some(width), None)
+        let lines = text_system.shape_text(text.to_owned().into(), px(md.size), &[run(text)], Some(width), None)
             .map(|lines| lines.iter().map(|line| 1 + line.wrap_boundaries.len()).sum::<usize>())
             .unwrap_or(1);
-        px(CARD_LINE * lines as f32)
+        px(md.line_height * lines as f32)
     };
     let without_button = card.failure.unsupported;
     let reason = height(&card.failure.reason, if stacked || without_button { inner } else { inline_reason });
@@ -2288,8 +2287,8 @@ fn render_local_problem_card(
         .flex_col()
         .gap_y(px(CARD_GAP_Y))
         .font(crate::shell_style::ui_font(cx))
-        .text_size(px(CARD_TEXT))
-        .line_height(px(CARD_LINE))
+        .text_size(px(crate::shell_style::ui_scale().md.size))
+        .line_height(px(crate::shell_style::ui_scale().md.line_height))
         .text_color(p.ink)
         .when_some(title, |card, path| card.tooltip(crate::tooltip::Tooltip::text(path)))
         .child(div().w_full().child(card.title.clone()))

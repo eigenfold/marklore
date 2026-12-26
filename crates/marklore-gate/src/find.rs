@@ -1330,9 +1330,10 @@ impl Element for FindInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> ShapedLine {
+        let ui_scale = crate::shell_style::ui_scale();
         let font_size = px(self
             .custom_size_px
-            .unwrap_or(if self.use_mono { 12.0 } else { 12.5 }));
+            .unwrap_or(if self.use_mono { ui_scale.sm.size } else { ui_scale.md.size }));
         let ui = crate::shell_style::ui_font(cx);
         let mut font = if self.use_mono {
             crate::shell_style::mono_font(cx)
