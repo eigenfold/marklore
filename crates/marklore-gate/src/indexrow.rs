@@ -20,6 +20,7 @@ use gpui::{
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::foldguide::{SlotGuide, guide_ink};
 use crate::icons::{self, Icon};
 use crate::motion::{self, FoldClip, FoldKey};
 use crate::scrollbar::{self, Scrollbar};
@@ -826,14 +827,14 @@ pub(crate) fn render_twisty(
     tw_grp: SharedString,
     expandable: bool,
     closed: bool,
-    lit: bool,
+    fold_key: &str,
+    guide: Option<&SlotGuide>,
     p: &Palette,
-    on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] on_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>>,
 ) -> AnyElement {
-    let marker_col = if lit { p.ink } else { p.muted };
     if expandable {
+        let marker_col = p.muted;
         let hover_fg = p.ink;
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut tw = div()
@@ -854,7 +855,7 @@ pub(crate) fn render_twisty(
                 icons::icon(Icon::ChevronRight, sidebar::ARROW_SIZE, marker_col)
                     .group_hover(tw_grp, move |s| s.text_color(hover_fg))
             }))
-            .on_hover(move |on, window, cx| on_hover(*on, window, cx))
+            .children(guide.map(|guide| guide.triangle(fold_key, closed)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -965,54 +966,28 @@ pub(crate) fn render_count(
     div().flex_none().ml_auto().h(px(ix_css::INNER_H)).flex().items_center().child(cnt).into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The row's piece of the line of each folder it is in, at rest. `guide` gets
+/// their places, and `foldguide::render_row_guides` lights them.
 pub(crate) fn render_ancestor_rails(
-    id_prefix: &str,
-    row_id: &str,
     ancestor_rails: &[(usize, String)],
-    hover_fold_key: Option<&str>,
+    guide: Option<&SlotGuide>,
     p: &Palette,
-    on_hover: impl Fn(String, bool, &mut Window, &mut App) + Clone + 'static,
-    on_click: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
     #[cfg(feature = "shot")] on_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>>,
 ) -> Vec<AnyElement> {
-    // Use the whole indent for the rail, ending where the child row starts.
-    let mut rails = Vec::with_capacity(ancestor_rails.len());
-    for (anc_depth, anc_key) in ancestor_rails {
-        let rail_lit = hover_fold_key == Some(anc_key.as_str());
-        let rail_col = if rail_lit { p.accent } else { p.line };
-        let fk = anc_key.clone();
-        let fk_h = anc_key.clone();
-        let hover_cb = on_hover.clone();
-        let click_cb = on_click.clone();
+    let mut rails = Vec::with_capacity(ancestor_rails.len() + 1);
+    for ancestor in ancestor_rails {
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut rail_el = div()
-            .id(SharedString::from(format!("{id_prefix}:{row_id}:{anc_depth}")))
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(indent_px(*anc_depth)))
-            .w(px(indent_px(1)))
-            .cursor_pointer()
-            .on_hover(move |on, window, cx| hover_cb(fk_h.clone(), *on, window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                click_cb(fk.clone(), window, cx);
-            })
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right_0()
-                    .w(px(sidebar::GUIDE))
-                    .bg(rail_col),
-            );
+            .left(px(rail_axis_x_px(ancestor.0)))
+            .w(px(sidebar::GUIDE))
+            .bg(guide_ink(p, false, false));
         #[cfg(feature = "shot")]
         if let Some(cb) = &on_bounds {
             let cb = cb.clone();
-            let rkey = anc_key.clone();
+            let rkey = ancestor.1.clone();
             rail_el = rail_el.child(
                 canvas(
                     |_, _, _| (),
@@ -1023,6 +998,9 @@ pub(crate) fn render_ancestor_rails(
             );
         }
         rails.push(rail_el.into_any_element());
+    }
+    if !ancestor_rails.is_empty() {
+        rails.extend(guide.map(|guide| guide.lines(ancestor_rails)));
     }
     rails
 }

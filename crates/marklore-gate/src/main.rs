@@ -39,6 +39,7 @@ mod extsync;
 mod find;
 mod find_replace;
 mod floating;
+mod foldguide;
 mod fonts;
 mod formula;
 mod highlight;

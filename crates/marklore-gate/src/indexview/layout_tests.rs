@@ -4,8 +4,8 @@ mod suite {
     use std::path::{Path, PathBuf};
 
     use gpui::{
-        Context, Entity, IntoElement, ListOffset, ParentElement as _, Styled as _, TestAppContext, VisualTestContext,
-        Window, div, px, size,
+        Context, Entity, IntoElement, ListOffset, Modifiers, MouseButton, ParentElement as _, Pixels, Point,
+        ScrollDelta, ScrollEvent, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px, size,
     };
 
     use crate::editor::Editor;
@@ -678,5 +678,132 @@ mod suite {
             f32::from(listed.origin.x),
             f32::from(unlisted.origin.x)
         );
+    }
+
+    /// The index page of a library whose `Outer` holds `Leaf` and `Inner`, and
+    /// `Inner` more pages than the window shows.
+    fn open_nested<'a>(cx: &'a mut TestAppContext, name: &str, mode: Mode) -> (TempDir, Entity<Editor>, &'a mut VisualTestContext) {
+        let mut text = String::from("- [Outer](Outer.md)\n  - [Leaf](Leaf.md)\n  - [Inner](Inner.md)\n");
+        for n in 0..40 {
+            text.push_str(&format!("    - [Deep{n:02}](Deep{n:02}.md)\n"));
+        }
+        text.push_str("- [After](After.md)\n");
+        let dir = library(name, &[("_目录.md", text.as_str())]);
+        let (ed, vcx) = open_index(cx, dir.0.join("_目录.md"), text, IndexViewState::new(), mode);
+        vcx.simulate_resize(size(px(900.0), px(700.0)));
+        fold(&ed, vcx, "Inner", false);
+        (dir, ed, vcx)
+    }
+
+    /// The middle of the line of the folder `title`, and the middle of the row `row`.
+    fn on_line(ed: &Entity<Editor>, vcx: &mut VisualTestContext, title: &str, row: &str) -> Point<Pixels> {
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let bounds = e.index_view.as_ref().unwrap().shot_bounds.borrow();
+            let line = bounds.rails.get(&entry(e, title).fold_key).expect("the line is painted");
+            let row = bounds.rows.get(&entry(e, row).ix_id).expect("the row is painted");
+            point(line.center().x, row.center().y)
+        })
+    }
+
+    /// The folder whose line is lit once the pointer is at `at`.
+    fn lit_at(ed: &Entity<Editor>, vcx: &mut VisualTestContext, at: Point<Pixels>) -> Option<String> {
+        vcx.simulate_mouse_move(at, None, Modifiers::default());
+        vcx.run_until_parked();
+        lit(ed, vcx)
+    }
+
+    fn lit(ed: &Entity<Editor>, vcx: &mut VisualTestContext) -> Option<String> {
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let key = e.index_view.as_ref().unwrap().guides.lit_key()?;
+            Some(entries(e).into_iter().find(|row| row.fold_key == key).expect("a row of the page").title.clone())
+        })
+    }
+
+    #[test]
+    fn a_line_stays_lit_along_its_rows_through_a_key_and_the_wheel() {
+        let mut cx = TestAppContext::single();
+        let (_dir, ed, vcx) = open_nested(&mut cx, "guide-along", Mode::Read);
+        let from = on_line(&ed, vcx, "Outer", "Leaf");
+        let to = on_line(&ed, vcx, "Outer", "Deep05");
+        let mut at = from;
+        while at.y < to.y {
+            assert_eq!(lit_at(&ed, vcx, at).as_deref(), Some("Outer"), "{at:?}, from {from:?} to {to:?}");
+            if at.y > from.y + (to.y - from.y) / 2.0 {
+                vcx.simulate_keystrokes("ctrl-f9");
+                assert_eq!(lit(&ed, vcx).as_deref(), Some("Outer"), "after a key at {at:?}");
+            }
+            at.y += px(5.0);
+        }
+        let top = |vcx: &mut VisualTestContext| vcx.update(|_, cx| ed.read(cx).list.logical_scroll_top().item_ix);
+        let before = top(vcx);
+        vcx.simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+        assert!(top(vcx) > before, "the wheel scrolls the page");
+        assert_eq!(lit(&ed, vcx).as_deref(), Some("Outer"), "after the wheel");
+        at.x -= px(30.0);
+        assert_eq!(lit_at(&ed, vcx, at), None);
+    }
+
+    #[test]
+    fn a_line_answers_the_pointer_as_wide_as_one_in_a_note() {
+        let mut cx = TestAppContext::single();
+        let (_dir, ed, vcx) = open_nested(&mut cx, "guide-width", Mode::Read);
+        let beside = |at: Point<Pixels>, dx: f32| point(at.x + px(dx), at.y);
+        let outer = on_line(&ed, vcx, "Outer", "Leaf");
+        let inner = on_line(&ed, vcx, "Inner", "Deep02");
+        assert_eq!(lit_at(&ed, vcx, beside(outer, -10.0)).as_deref(), Some("Outer"));
+        assert_eq!(lit_at(&ed, vcx, beside(outer, -13.0)), None);
+        assert_eq!(lit_at(&ed, vcx, beside(outer, 10.0)).as_deref(), Some("Outer"));
+        assert_eq!(lit_at(&ed, vcx, beside(outer, 13.0)), None);
+        assert_eq!(lit_at(&ed, vcx, beside(inner, 10.0)).as_deref(), Some("Inner"));
+        assert_eq!(lit_at(&ed, vcx, beside(inner, 13.0)), None);
+
+        // Both lines reach the points between them: the inner one has them.
+        let outer = on_line(&ed, vcx, "Outer", "Deep02");
+        assert!(inner.x - outer.x < px(crate::foldguide::HALF_HIT * 2.0));
+        assert_eq!(lit_at(&ed, vcx, beside(inner, -10.0)).as_deref(), Some("Inner"));
+        assert_eq!(lit_at(&ed, vcx, outer).as_deref(), Some("Outer"));
+    }
+
+    #[test]
+    fn a_press_on_a_line_folds_its_folder_and_one_on_a_triangle_its_own() {
+        let mut cx = TestAppContext::single();
+        let (_dir, ed, vcx) = open_nested(&mut cx, "guide-press", Mode::Edit);
+        let titles = |vcx: &mut VisualTestContext| {
+            rows(&ed, vcx).into_iter().map(|(title, _)| title).filter(|t| !t.starts_with("Deep")).collect::<Vec<_>>()
+        };
+        let closed = |vcx: &mut VisualTestContext, title: &str| vcx.update(|_, cx| entry(ed.read(cx), title).closed);
+
+        // The triangle of `Inner` stands within reach of the line of `Outer`.
+        let triangle = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            e.index_view.as_ref().unwrap().shot_bounds.borrow().twisties[&entry(e, "Inner").ix_id]
+        });
+        let line = on_line(&ed, vcx, "Outer", "Inner");
+        let at = point(triangle.left() + px(2.0), triangle.center().y);
+        assert!(at.x - line.x < px(crate::foldguide::HALF_HIT));
+        assert_eq!(lit_at(&ed, vcx, at).as_deref(), Some("Inner"));
+        vcx.simulate_click(at, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(closed(vcx, "Inner") && !closed(vcx, "Outer"));
+        fold(&ed, vcx, "Inner", false);
+
+        let at = on_line(&ed, vcx, "Outer", "Deep02");
+        lit_at(&ed, vcx, at);
+        vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(titles(vcx), ["Outer", "After"], "folded before the button comes up");
+        assert!(closed(vcx, "Outer"));
+        assert!(vcx.update(|_, cx| ed.read(cx).index_view.as_ref().unwrap().drag.is_none()));
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(titles(vcx), ["Outer", "After"]);
+        assert_eq!(lit(&ed, vcx), None, "the line is gone");
     }
 }

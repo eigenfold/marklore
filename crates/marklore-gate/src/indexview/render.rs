@@ -376,27 +376,6 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         .into_any_element()
 }
 
-fn push_hover_rail_recorder(
-    rails: &mut Vec<AnyElement>,
-    ix: &IndexViewState,
-    slot_ix: usize,
-    row_id: &str,
-    ancestor_rails: &[(usize, String)],
-    in_fold_clip: bool,
-) {
-    if !in_fold_clip && !ancestor_rails.is_empty() {
-        let (hover_rec, anc_rec, id_rec) = (ix.hover.clone(), ancestor_rails.to_vec(), row_id.to_string());
-        rails.push(
-            canvas(|_, _, _| (), move |bounds, _, _, _| {
-                hover_rec.borrow_mut().record_row_rails(slot_ix, &id_rec, &anc_rec, bounds);
-            })
-            .absolute()
-            .inset_0()
-            .into_any_element(),
-        );
-    }
-}
-
 // As in the tree, take the name box's border and padding out of the leading
 // space. After a folder's icon there is none to take.
 fn name_box(id: &'static str, after_icon: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
@@ -430,20 +409,14 @@ pub(super) fn render_new_page_input_row(
     };
     let p = theme::palette();
     let left_indent = indexrow::indent_px(level.saturating_sub(1)) + ix_css::ROW_BORDER + ix_css::TWISTY_W;
-    let mut rails: Vec<AnyElement> = ancestor_rails
-        .iter()
-        .map(|(anc_depth, _)| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(indexrow::rail_axis_x_px(*anc_depth)))
-                .w(px(sidebar::GUIDE))
-                .bg(p.line)
-                .into_any_element()
-        })
-        .collect();
-    push_hover_rail_recorder(&mut rails, ix, slot_ix, "new", ancestor_rails, in_fold_clip);
+    let guide = (!in_fold_clip).then(|| ix.guides.slot(slot_ix));
+    let rails = indexrow::render_ancestor_rails(
+        ancestor_rails,
+        guide.as_ref(),
+        p,
+        #[cfg(feature = "shot")]
+        None,
+    );
     div()
         .w_full()
         .flex()
@@ -684,12 +657,10 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 
     // 1. Tree disclosure target or spacer
     let fk = row.fold_key.clone();
-    let fk_h = row.fold_key.clone();
     let def_closed = row.default_closed;
     let child_folder = row.child_path.clone();
     let ed_click = this.clone();
-    let ed_tw_h = this.clone();
-    let hover_tw = ix.hover.clone();
+    let guide = (!in_fold_clip).then(|| ix.guides.slot(slot_ix));
     #[cfg(feature = "shot")]
     let twisty_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>> = {
         let bounds_map = ix.shot_bounds.clone();
@@ -698,25 +669,15 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             bounds_map.borrow_mut().twisties.insert(key.clone(), bounds);
         }))
     };
-    let twisty_raw = indexrow::render_twisty(
+    let twisty = indexrow::render_twisty(
         SharedString::from(format!("ix-twisty:{}", row.ix_id)),
         SharedString::from(format!("ix-arrow:{}", row.ix_id)),
         SharedString::from(format!("ix-twg:{}", row.ix_id)),
         row.expandable,
         row.closed,
-        false,
+        &row.fold_key,
+        guide.as_ref(),
         p,
-        move |on, window, cx| {
-            let under = on && {
-                let e = ed_tw_h.read(cx);
-                motion::pointer_under_toolbar_cover(
-                    window.mouse_position(),
-                    e.list.viewport_bounds(),
-                    e.toolbar_cover(),
-                )
-            };
-            hover::IndexHoverState::set_fold_hover(&hover_tw, &fk_h, on && !under, false, cx);
-        },
         move |window, cx| {
             ed_click.update(cx, |e, cx| {
                 window.focus(&e.focus, cx);
@@ -726,33 +687,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         #[cfg(feature = "shot")]
         twisty_bounds,
     );
-    let twisty = if row.expandable && !in_fold_clip {
-        let hover_rec = ix.hover.clone();
-        let fk_rec = row.fold_key.clone();
-        let closed_rec = row.closed;
-        div()
-            .relative()
-            .flex_none()
-            .child(twisty_raw)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| {
-                        hover_rec.borrow_mut().record_twisty(
-                            slot_ix,
-                            fk_rec.clone(),
-                            bounds,
-                            closed_rec,
-                        );
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .into_any_element()
-    } else {
-        twisty_raw
-    };
 
     // 2. Folder icon on the title axis
     let folder_icon_el = row.is_folder.then(|| indexrow::render_folder_icon(p));
@@ -1468,9 +1402,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     }
 
     // 10. Continuous vertical guide rails for all open ancestors (to the left of row_div)
-    let ed_r = this.clone();
-    let ed_r_h = this.clone();
-    let hover_r = ix.hover.clone();
     #[cfg(feature = "shot")]
     let rail_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>> = {
         let bounds_map = ix.shot_bounds.clone();
@@ -1478,33 +1409,13 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             bounds_map.borrow_mut().rails.entry(rkey).or_insert(bounds);
         }))
     };
-    let mut rails = indexrow::render_ancestor_rails(
-        "ix-rail",
-        &row.ix_id,
+    let rails = indexrow::render_ancestor_rails(
         &row.ancestor_rails,
-        None,
+        guide.as_ref(),
         p,
-        move |fk_h, on, window, cx| {
-            let under = on && {
-                let e = ed_r_h.read(cx);
-                motion::pointer_under_toolbar_cover(
-                    window.mouse_position(),
-                    e.list.viewport_bounds(),
-                    e.toolbar_cover(),
-                )
-            };
-            hover::IndexHoverState::set_fold_hover(&hover_r, &fk_h, on && !under, true, cx);
-        },
-        move |fk, window, cx| {
-            ed_r.update(cx, |e, cx| {
-                window.focus(&e.focus, cx);
-                render::toggle_index_fold_by_key(e, &fk, cx);
-            });
-        },
         #[cfg(feature = "shot")]
         rail_bounds,
     );
-    push_hover_rail_recorder(&mut rails, ix, slot_ix, &row.ix_id, &row.ancestor_rails, in_fold_clip);
 
     div()
         .w_full()
