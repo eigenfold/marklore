@@ -1103,6 +1103,8 @@ fn main() {
             viewports: 1.0,
             frame_budget: Some(std::time::Duration::from_micros(1500)),
         });
+        #[cfg(windows)]
+        gpui_fast_windows::set_save_overwrite_prompt(appshell::save_overwrite_prompt);
         let guard = single_guard.take();
         let backend = "gpui-fast 0.1.24";
         cx.set_global(AppHost {

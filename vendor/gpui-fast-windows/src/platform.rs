@@ -1730,6 +1730,26 @@ pub struct SaveOverwriteInfo {
 static LAST_SAVE_OVERWRITE: parking_lot::Mutex<Option<SaveOverwriteInfo>> =
     parking_lot::Mutex::new(None);
 
+/// Text and title of the question before an existing file is replaced, for its name.
+pub type SaveOverwritePrompt = fn(&str) -> (String, String);
+
+static SAVE_OVERWRITE_PROMPT: std::sync::OnceLock<SaveOverwritePrompt> = std::sync::OnceLock::new();
+
+/// Sets the words of that question, which follow the language of the app. The first call counts.
+pub fn set_save_overwrite_prompt(prompt: SaveOverwritePrompt) {
+    let _ = SAVE_OVERWRITE_PROMPT.set(prompt);
+}
+
+fn save_overwrite_prompt(file_name: &str) -> (String, String) {
+    match SAVE_OVERWRITE_PROMPT.get() {
+        Some(prompt) => prompt(file_name),
+        None => (
+            format!("{file_name} already exists.\nDo you want to replace it?"),
+            "Confirm Save As".into(),
+        ),
+    }
+}
+
 pub fn take_save_dialog_overwrite(path: &Path) -> Option<SaveOverwriteInfo> {
     let mut guard = LAST_SAVE_OVERWRITE.lock();
     let info = guard.take()?;
@@ -1875,7 +1895,7 @@ impl IFileDialogEvents_Impl for SaveDialogOverwriteEvents_Impl {
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
-        let prompt = format!("“{file_name}”已存在。\n要替换它吗？");
+        let (prompt, title) = save_overwrite_prompt(&file_name);
         let parent = pfd
             .ok()
             .ok()
@@ -1886,7 +1906,7 @@ impl IFileDialogEvents_Impl for SaveDialogOverwriteEvents_Impl {
             MessageBoxW(
                 parent,
                 &HSTRING::from(prompt),
-                &HSTRING::from("确认另存为"),
+                &HSTRING::from(title),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             )
         };

@@ -258,6 +258,12 @@ pub enum SaveAsTarget {
     Other(PathBuf),
 }
 
+/// Text and title of the question before Save As replaces a file, in the language of the app.
+#[cfg(any(windows, test))]
+pub(crate) fn save_overwrite_prompt(file_name: &str) -> (String, String) {
+    (tf!("“{file_name}”已存在。\n要替换它吗？", file_name => file_name), t("确认另存为").into())
+}
+
 fn take_native_save_overwrite(path: &Path) -> Option<marklore_core::treeops::FileIdentity> {
     #[cfg(windows)]
     {
@@ -1987,6 +1993,19 @@ mod tests {
         assert!(!recent.retain_present(Path::is_file));
         assert_eq!(std::fs::read_to_string(&recent.entries[0]).unwrap(), "Text\n");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_as_asks_in_the_language_of_the_app() {
+        use marklore_core::i18n::{Lang, lang, set_lang};
+        let before = lang();
+        set_lang(Lang::En);
+        let (text, title) = save_overwrite_prompt("a.md");
+        assert!(text.contains("a.md") && text.contains("already exists"), "{text}");
+        assert_eq!(title, "Confirm Save As");
+        set_lang(Lang::Zh);
+        assert_eq!(save_overwrite_prompt("a.md").1, "确认另存为");
+        set_lang(before);
     }
 
     #[test]
