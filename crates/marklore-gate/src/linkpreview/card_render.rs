@@ -240,7 +240,7 @@ impl NotePeek {
         let rect = self.resolved_rect(vp, cx);
         let (left, top, card_w, card_h) = (rect.left, rect.top, rect.width, rect.height);
 
-        let preview_size = crate::settings::current().preview_size;
+        let preview_size = self.preview_size;
         #[cfg(feature = "shot")]
         {
             self.zoom_buttons.borrow_mut().clear();

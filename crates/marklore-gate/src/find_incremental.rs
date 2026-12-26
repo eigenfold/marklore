@@ -691,6 +691,8 @@ fn render_find_bar_in_editor(
     let count_w = crate::shell_style::find_count_w(&ui, window, cx);
     let chrome_w = count_w + if is_read_bar {
         ui.find_read_chrome_w
+            + crate::shell_style::space::S2 * 2.0
+            + crate::shell_style::chrome_text_width(marklore_core::i18n::t("源码"), ui.sm, window, cx)
     } else {
         ui.find_edit_chrome_w
     };

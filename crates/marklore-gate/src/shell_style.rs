@@ -196,6 +196,7 @@ pub(crate) struct UiScale {
     pub image_bar_label_w: f32,
     /// The find bar besides its input and its count (`find_count_w`).
     pub find_edit_chrome_w: f32,
+    /// Without its text button (`源码`), which is as wide as its text.
     pub find_read_chrome_w: f32,
 }
 
@@ -273,7 +274,7 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
         style_width_en: (100.0 * sm.size / 12.0).ceil(),
         image_bar_label_w: (56.0 * xs.size / 11.0).ceil(),
         find_edit_chrome_w: 232.0,
-        find_read_chrome_w: 152.0,
+        find_read_chrome_w: 112.0,
     }
 }
 
@@ -327,9 +328,8 @@ pub(crate) mod layout {
     pub const MATH_POP_DISPLAY_MIN_W: f32 = 320.0;
     pub const MATH_POP_DISPLAY_MAX_W: f32 = 440.0;
 
-    /// The image bar (`imgedit.rs`): its width and its label column.
+    /// The image bar's width (`imgedit.rs`).
     pub const IMAGE_BAR_W: f32 = 360.0;
-    pub const IMAGE_BAR_LABEL_W: f32 = 56.0;
 
     /// Find bar sizing (`find.rs`, `DESIGN.md` §11).
     pub const FIND_INPUT_W: f32 = 200.0;
@@ -363,10 +363,6 @@ pub(crate) mod layout {
     pub const PEEK_WIN_MIN_H: f32 = 200.0;
     pub const PEEK_WIN_MAX_W: f32 = 840.0;
     pub const PEEK_WIN_MARGIN: f32 = 12.0;
-    pub const PEEK_WIN_TOP_MIN: f32 = 48.0;
-    pub const PEEK_WIN_TOP_EDIT: f32 = 84.0;
-    pub const PEEK_WIN_HEADER_H: f32 = 36.0;
-    pub const PEEK_WIN_FOOTER_H: f32 = 28.0;
     pub const PEEK_WIN_EDGE_HIT: f32 = 8.0;
     pub const PEEK_WIN_CORNER_HIT: f32 = 16.0;
     pub const PEEK_WIN_OUTER_PAD: f32 = 4.0;
@@ -919,7 +915,7 @@ pub(crate) mod search {
 }
 
 /// The start page (Electron's `#home`): one column on `paper`, a title,
-/// three `32 px` action rows and the recent notes as `28 px` list rows.
+/// three action rows (`control_h`) and the recent notes as list rows (`row_h`).
 pub(crate) mod start {
     use super::space;
 
@@ -935,7 +931,7 @@ pub(crate) mod start {
     pub const CLEAR_H: f32 = crate::icons::COMPACT_BOX;
     pub const CLEAR_PAD_X: f32 = space::S2;
     /// With a library open (`#home.with-library`): a wider column from the
-    /// top, the actions on one row of 36 px buttons, four recent notes, then
+    /// top, the actions on one row of buttons (`lib_action_h`), four recent notes, then
     /// the library's contents (`startcontents.rs`).
     pub const LIB_WIDTH: f32 = 620.0;
     pub const LIB_TOP: f32 = 32.0;
@@ -1023,7 +1019,7 @@ mod tests {
         assert_eq!((ui.detail_row_h, ui.lib_action_h, ui.aimark_badge, ui.prop_row_h), (44.0, 36.0, 16.0, 30.0));
         assert_eq!((ui.index_inner_h, ui.find_replace_row_offset, ui.select_row_est_h), (26.0, 32.0, 30.0));
         assert_eq!((ui.style_width_zh, ui.style_width_en, ui.image_bar_label_w), (76.0, 100.0, 56.0));
-        assert_eq!((ui.find_edit_chrome_w, ui.find_read_chrome_w), (232.0, 152.0));
+        assert_eq!((ui.find_edit_chrome_w, ui.find_read_chrome_w), (232.0, 112.0));
         let ui14 = ui_scale_for(14);
         assert_eq!((ui14.xs.size, ui14.sm.size, ui14.md.size, ui14.lg.size), (13.0, 14.0, 15.0, 18.0));
         assert_eq!((ui14.row_h, ui14.control_h, ui14.topbar_h), (30.0, 34.0, 42.0));

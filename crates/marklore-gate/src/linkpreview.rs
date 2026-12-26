@@ -922,21 +922,12 @@ impl NotePeek {
         if (preview_changed || non_size_changed)
             && let Some(loaded) = &mut self.loaded
         {
-            let sz = self.preview_size as f32;
             let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
-            loaded.places = Arc::new(sections::places(&blocks, sz));
-            let hints = preview_height_hints(
-                &loaded.doc,
-                &loaded.places,
-                &loaded.footnotes,
-                sz,
-                self.style.line_height,
-                PREVIEW_HINT_COL_W,
-                loaded.is_footnote_preview,
-            );
-            crate::scrollbar::set_item_height_hints(&loaded.list, hints);
-            loaded.user_scrolled.set(true);
-            loaded.align_pending.set(false);
+            loaded.places = Arc::new(sections::places(&blocks, preview_size as f32));
+            if preview_changed {
+                loaded.user_scrolled.set(true);
+                loaded.align_pending.set(false);
+            }
             loaded.list.remeasure();
         }
         cx.notify();
@@ -1555,7 +1546,7 @@ impl NotePeek {
         anchor_opt: Option<String>,
         cx: &mut Context<Self>,
     ) -> Option<Task<()>> {
-        let preview_px = crate::settings::current().preview_size as f32;
+        let preview_px = self.preview_size as f32;
         let line_height = self.style.line_height;
         let cjk_on = marklore_core::read::cjk_emphasis();
         let reading_style = crate::settings::current().reading_style;
@@ -1751,6 +1742,7 @@ impl NotePeek {
         if !prepared.bundle.is_partial {
             self.store_cache_bundle(prepared.bundle.clone());
         }
+        let prepared = prepared.at_size(self.preview_size as f32, self.style.line_height);
         let path_for_upgrade = prepared.path.clone();
         let list = crate::scrollbar::with_item_height_hints(
             ListState::new(prepared.bundle.doc.blocks.len(), ListAlignment::Top, px(80.0)),
@@ -1881,6 +1873,7 @@ impl NotePeek {
         let Some(old) = self.loaded.take() else {
             return;
         };
+        let full = full.at_size(self.preview_size as f32, self.style.line_height);
         let list = crate::scrollbar::with_item_height_hints(
             ListState::new(full.bundle.doc.blocks.len(), ListAlignment::Top, px(80.0)),
             full.hints,
@@ -2078,7 +2071,7 @@ impl NotePeek {
     }
 
     pub(crate) fn step_preview_size(&mut self, delta: i16, cx: &mut Context<Self>) {
-        let cur = crate::settings::current().preview_size;
+        let cur = self.preview_size;
         let next = if delta == 0 {
             crate::settings::PREVIEW_SIZE_DEFAULT
         } else {

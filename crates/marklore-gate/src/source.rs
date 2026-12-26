@@ -2245,7 +2245,11 @@ impl Render for SourceView {
                             }
                             cx.stop_propagation();
                             if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
-                                let _ = zoomer.update(cx, |e, cx| e.step_body_size(step, cx));
+                                let _ = zoomer.update(cx, |e, cx| {
+                                    e.dismiss_link_preview(false, cx);
+                                    e.close_ctx_menu(true, window, cx);
+                                    e.step_body_size(step, cx);
+                                });
                             }
                         });
                         let focus = post.read(cx).focus.clone();

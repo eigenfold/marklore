@@ -11,8 +11,7 @@ use marklore_core::write::write_inlines;
 
 use crate::shell_style::layout::{
     PEEK_WIN_DEFAULT_H, PEEK_WIN_DEFAULT_W, PEEK_WIN_DOCK_GAP, PEEK_WIN_MARGIN, PEEK_WIN_MAX_W,
-    PEEK_WIN_MIN_H, PEEK_WIN_MIN_W, PEEK_WIN_SNAP_PX, PEEK_WIN_TOP_EDIT,
-    PEEK_WIN_TOP_MIN,
+    PEEK_WIN_MIN_H, PEEK_WIN_MIN_W, PEEK_WIN_SNAP_PX,
 };
 
 use super::PeekLocation;
@@ -429,7 +428,7 @@ mod tests {
         assert_eq!(read_r, FloatRect::new(1280.0 - 420.0 - 12.0, 52.0, 420.0, 540.0));
 
         let edit_r = default_pinned_rect(1280.0, 800.0, true, SnapGuides::default());
-        assert_eq!(edit_r.top, PEEK_WIN_TOP_EDIT);
+        assert_eq!(edit_r.top, crate::shell_style::ui_scale_for(12).peek_win_top_edit);
         assert_eq!(edit_r.left, 1280.0 - 420.0 - 12.0);
 
         let docked_r = default_pinned_rect(
@@ -447,7 +446,7 @@ mod tests {
         let narrow = clamp_to_viewport(pref, 720.0, 700.0, true, false);
         assert_eq!(narrow.width, 420.0);
         assert_eq!(narrow.right(), 720.0 - 12.0);
-        assert!(narrow.top >= PEEK_WIN_TOP_MIN);
+        assert!(narrow.top >= crate::shell_style::ui_scale_for(12).peek_win_top_min);
         assert!(narrow.bottom() <= 700.0 - 12.0);
 
         let tiny = clamp_to_viewport(FloatRect::new(10.0, 10.0, 900.0, 900.0), 360.0, 320.0, false, false);
@@ -490,7 +489,7 @@ mod tests {
 
         // Dragging N grows up, clamped at top = 48 while keeping bottom pinned at 550.
         let n = apply_resize(orig, ResizeEdge::N, 0.0, -300.0, 1280.0, 800.0);
-        assert_eq!(n.top, PEEK_WIN_TOP_MIN);
+        assert_eq!(n.top, crate::shell_style::ui_scale_for(12).peek_win_top_min);
         assert_eq!(n.bottom(), 550.0);
 
         // Dragging SE grows right/down clamped to viewport & MAX_W.
@@ -531,7 +530,7 @@ mod tests {
         // Keyboard nudge clamps cleanly to viewport margins.
         let nudged = nudge_move(FloatRect::new(20.0, 56.0, 400.0, 300.0), -24.0, -24.0, 1280.0, 800.0);
         assert_eq!(nudged.left, PEEK_WIN_MARGIN);
-        assert_eq!(nudged.top, PEEK_WIN_TOP_MIN);
+        assert_eq!(nudged.top, crate::shell_style::ui_scale_for(12).peek_win_top_min);
     }
 
     #[test]

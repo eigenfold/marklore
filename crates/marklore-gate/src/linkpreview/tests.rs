@@ -1063,6 +1063,69 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_long_preview_is_laid_out_at_a_size_changed_while_it_loads() {
+        use super::super::{NotePeek, NotePeekHost};
+        use gpui::AppContext;
+        use std::rc::Rc;
+
+        let dir = std::env::temp_dir().join(format!("marklore-size-while-loading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("long.md");
+        std::fs::write(&note, "## Part\n\n- one\n  - two\n\nSome words of a paragraph.\n\n".repeat(1200)).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        let settings_path = dir.join("settings.cfg");
+        let peek = vcx.update(|_, cx| {
+            let host = NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(|_, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (None, false, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path,
+            };
+            let style = crate::initial_text_style(&crate::settings::current());
+            cx.new(|cx| NotePeek::new(style, host, cx))
+        });
+        let size = vcx.update(|_, cx| {
+            let req = row_preview(&note, peek.entity_id(), PeekLocation::Top);
+            peek.update(cx, |pk, cx| {
+                pk.request(req, cx);
+                assert!(pk.loaded.is_none() && pk.load_task.is_some());
+                pk.step_preview_size(1, cx);
+                pk.preview_size()
+            })
+        });
+        let laid_out_at = |vcx: &mut gpui::VisualTestContext, size: u16| {
+            vcx.update(|_, cx| {
+                let pk = peek.read(cx);
+                let loaded = pk.loaded.as_ref().unwrap();
+                let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
+                assert_eq!(pk.preview_size(), size);
+                let gaps = |places: &[sections::Place]| places.iter().map(|p| p.space_above).collect::<Vec<_>>();
+                assert_eq!(gaps(&loaded.places), gaps(&sections::places(&blocks, size as f32)));
+                assert_ne!(gaps(&loaded.places), gaps(&sections::places(&blocks, (size - 1) as f32)));
+                blocks.len()
+            })
+        };
+        // The first piece is in place, the whole note still being prepared.
+        while !vcx.update(|_, cx| peek.read(cx).upgrade_task.is_some()) {
+            assert!(vcx.executor().tick(), "the note was never shown in part");
+        }
+        let part = laid_out_at(vcx, size);
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| pk.step_preview_size(1, cx)));
+        assert_eq!(laid_out_at(vcx, size + 1), part);
+        vcx.run_until_parked();
+        assert!(laid_out_at(vcx, size + 1) > part);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_note_not_drawn_since_its_reload_is_previewed_with_its_new_definitions() {
         gpui::TestAppContext::single().update(|cx| {
             let ed = crate::editor::state_tests::test_editor("Note.md".into(), "a\n", cx);
