@@ -2406,10 +2406,6 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.outline_target = None;
-        self.outline_dirty = true;
-        self.smooth_scroll.cancel();
-        self.scrollbar.cancel(&self.list);
         if self.is_index_view() && anchor.target_id.is_none()
             && !self.index_view.as_ref().is_some_and(crate::indexview::index_slots_ready)
         {
@@ -2417,8 +2413,13 @@ impl Editor {
             cx.notify();
             return;
         }
-        let converted = self.anchor_for_mode(anchor, cx);
-        let anchor = converted.as_ref().unwrap_or(anchor);
+        self.pending_index_scroll = None;
+        let Some(converted) = self.anchor_for_mode(anchor, cx) else { return };
+        let anchor = converted.as_ref();
+        self.outline_target = None;
+        self.outline_dirty = true;
+        self.smooth_scroll.cancel();
+        self.scrollbar.cancel(&self.list);
         if self.modes.is_source()
             && let Some(src) = self.modes.source.clone()
         {
@@ -2445,7 +2446,6 @@ impl Editor {
             return;
         }
         if self.is_index_view() {
-            self.pending_index_scroll = None;
             if let Some(id) = &anchor.target_id {
                 self.scroll_to_heading_internal(id, false, window, cx);
             } else if let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, self.list.item_count()) {

@@ -370,10 +370,14 @@ impl Editor {
 
     /// Convert only at restoration: the editor that captured a line may
     /// have left Source or even closed in the meantime.
-    pub(crate) fn anchor_for_mode(&self, anchor: &crate::history::NavAnchor, cx: &App) -> Option<crate::history::NavAnchor> {
+    /// An unmapped row has no position in the other view.
+    pub(crate) fn anchor_for_mode<'a>(
+        &self, anchor: &'a crate::history::NavAnchor, cx: &App,
+    ) -> Option<std::borrow::Cow<'a, crate::history::NavAnchor>> {
+        use std::borrow::Cow;
         let in_source = self.modes.is_source();
         if anchor.target_id.is_some() || anchor.in_source == in_source {
-            return None;
+            return Some(Cow::Borrowed(anchor));
         }
         let block = if in_source {
             let src = self.modes.source.as_ref()?.read(cx);
@@ -389,7 +393,7 @@ impl Editor {
             let block = self.block_for_source_offset(at, text.len());
             if self.is_index_view() { self.block_to_list_item(block)? } else { block }
         };
-        Some(crate::history::NavAnchor { block, in_source, offset_y: 0.0, ..anchor.clone() })
+        Some(Cow::Owned(crate::history::NavAnchor { block, in_source, offset_y: 0.0, ..anchor.clone() }))
     }
 
     fn jump_source_to_offset(

@@ -30,7 +30,7 @@ use crate::tabgroups::{GroupColor, MAX_GROUPS, TabGroup, normalize_name};
 
 const HEADER: &str = "marklore-gate session 1";
 /// Electron debounces session writes by 700 ms (`src/app.js:3160`).
-const DEBOUNCE_MS: u64 = 700;
+pub(crate) const DEBOUNCE_MS: u64 = 700;
 /// Electron writes at most every 5 s while typing; so does the gate.
 const AUTOSAVE_MS: u64 = 5000;
 /// Electron's session persistence cap (`desktop/main.mjs:588`: 64 MB).
@@ -559,7 +559,7 @@ impl Session {
 }
 
 #[cfg(test)]
-pub(crate) fn persist_captured_session(
+fn persist_captured_session(
     path: &Path,
     captured: Option<Session>,
     has_over_cap: bool,
@@ -587,6 +587,8 @@ pub(crate) fn persist_captured_session(
 
 static SESSION_WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SESSION_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub(crate) static SESSION_EPOCH_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct PreparedSessionWrite {
     path: PathBuf,
@@ -1053,8 +1055,12 @@ impl Shell {
         if let Some(kept) = &self.disk.kept_session {
             opt = crate::startup_tabs::merge_quick_look(kept, opt);
         }
+        #[cfg(test)]
+        let path = self.settings_path().with_extension("session");
+        #[cfg(not(test))]
+        let path = session_path();
         let res = plan_session_write(
-            session_path(),
+            path,
             opt,
             !over_cap.is_empty() || lazy_over_cap,
             max_bytes,
@@ -3246,6 +3252,7 @@ mod tests {
 
     #[test]
     fn async_session_write_runs_off_thread_drops_stale_epoch_and_clears_when_empty() {
+        let _epoch = SESSION_EPOCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("marklore-async-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

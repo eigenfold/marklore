@@ -46,6 +46,17 @@ pub(crate) enum Opener {
     After(TabId),
 }
 
+/// Anything that can change the destination while an open waits for the disk.
+#[derive(PartialEq)]
+pub(crate) struct OpenSnapshot {
+    front: Option<TabId>,
+    tabs: Vec<(TabId, PathBuf, bool)>,
+    roots: crate::settings::LibraryRoots,
+    other_formats: bool,
+    open_in_current_tab: bool,
+    replaceable: bool,
+}
+
 /// Disk-dependent parts of opening a page. History prepares them before
 /// returning to the window, including the check for an already open alias.
 pub(crate) struct OpenPage {
@@ -90,12 +101,11 @@ impl OpenPage {
 
     pub(crate) fn prepare(
         target: OpenTarget,
-        roots: &crate::settings::LibraryRoots,
-        tabs: &[(TabId, PathBuf, bool)],
+        snapshot: &OpenSnapshot,
     ) -> Result<Self, String> {
         let mut page = Self::resolve(target)?;
-        let existing = tabs.iter().find(|(_, path, generated)| page.matches(path, *generated)).map(|t| t.0);
-        let text = (existing.is_none() && !page.generated).then(|| page.read(roots.root_for(&page.path))).transpose()?;
+        let existing = snapshot.tabs.iter().find(|(_, path, generated)| page.matches(path, *generated)).map(|t| t.0);
+        let text = (existing.is_none() && !page.generated).then(|| page.read(snapshot.roots.root_for(&page.path))).transpose()?;
         page.prepared = Some((existing, text));
         Ok(page)
     }
@@ -235,6 +245,11 @@ fn absolute(p: &Path) -> bool {
 pub struct Recent {
     pub entries: Vec<PathBuf>,
 }
+
+/// All windows share one file. Await the preceding write off the UI thread.
+#[derive(Default)]
+struct RecentWrites(Option<gpui::Task<()>>);
+impl gpui::Global for RecentWrites {}
 
 impl Recent {
     fn same(a: &Path, b: &Path) -> bool {
@@ -380,23 +395,23 @@ impl Shell {
         self.has_l3_modal(cx) || self.tree_dialog.is_some()
     }
 
-    pub(crate) fn recent_add(&mut self, p: &Path) {
+    pub(crate) fn recent_add(&mut self, p: &Path, cx: &mut App) {
         if self.tabs.iter().any(|t| t.untitled && t.path == p) {
             return;
         }
         self.recent.add(p);
-        self.save_recent();
+        self.save_recent(cx);
     }
 
-    pub(crate) fn recent_moved(&mut self, moves: &[(PathBuf, PathBuf)]) {
+    pub(crate) fn recent_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut App) {
         if self.recent.rename(moves) {
-            self.save_recent();
+            self.save_recent(cx);
         }
     }
 
-    pub(crate) fn recent_trashed(&mut self, gone: &Path) {
+    pub(crate) fn recent_trashed(&mut self, gone: &Path, cx: &mut App) {
         if self.recent.remove_under(gone) {
-            self.save_recent();
+            self.save_recent(cx);
         }
     }
 
@@ -504,12 +519,20 @@ impl Shell {
         cx.refresh_windows();
     }
 
-    fn save_recent(&mut self) {
+    fn save_recent(&mut self, cx: &mut App) {
         // A test run must not write over the list of the app installed on the same computer.
-        if !cfg!(test)
-            && let Err(e) = self.recent.save(&recent_path())
-        {
-            crate::log(&format!("recent list not written: {e}"));
+        if !cfg!(test) {
+            let recent = self.recent.clone();
+            let previous = cx.default_global::<RecentWrites>().0.take();
+            let write = cx.background_executor().spawn(async move {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                if let Err(e) = recent.save(&recent_path()) {
+                    crate::log(&format!("recent list not written: {e}"));
+                }
+            });
+            cx.default_global::<RecentWrites>().0 = Some(write);
         }
         self.refresh_jump_list();
     }
@@ -670,7 +693,7 @@ impl Shell {
             });
             match opened {
                 Ok((path, tab)) => {
-                    self.recent_add(&path);
+                    self.recent_add(&path, cx);
                     if let Some(tab) = tab {
                         disposition = OpenDisposition::NewTab;
                         if opener != Opener::Elsewhere {
@@ -709,7 +732,7 @@ impl Shell {
         let anchor = page.anchor.take();
         if let Some(id) = open {
             if page.via_index {
-                self.recent_add(&page.path);
+                self.recent_add(&page.path, cx);
             }
             if start.is_some() && disposition == OpenDisposition::NewTab {
                 return Ok(None);
@@ -744,7 +767,7 @@ impl Shell {
             };
             let ed = self.make_editor(page.path.clone(), text, root, cx);
             if page.via_index {
-                self.recent_add(&page.path);
+                self.recent_add(&page.path, cx);
             }
             self.make_editor_tab(page.path, ed, false, cx)
         };
@@ -768,11 +791,47 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(e) = OpenPage::resolve(target).and_then(|page| self.open_target(page, disposition, opener, window, cx)) {
+        self.show_page(OpenPage::resolve(target), disposition, opener, window, cx);
+    }
+
+    fn show_page(
+        &mut self, page: Result<OpenPage, String>, disposition: OpenDisposition, opener: Opener,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = page.and_then(|page| self.open_target(page, disposition, opener, window, cx)) {
             self.show_toast(e, false, cx);
             self.restore_focus(window, cx);
             cx.notify();
         }
+    }
+
+    /// A heading in a preview belongs to the note on the card, even if another
+    /// tab is in front. Use the open buffer before resolving any aliases.
+    fn open_preview_note(
+        &mut self, path: PathBuf, anchor: Option<String>, disposition: OpenDisposition,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let opener = self.front_opener();
+        if let Some(tab) = self.tabs.iter().find(|t| t.editor().is_some() && same_path(&t.path, &path)) {
+            let page = OpenPage {
+                path, anchor, generated: tab.is_generated_folder(cx), via_index: false,
+                prepared: Some((Some(tab.id), None)),
+            };
+            return self.show_page(Ok(page), disposition, opener, window, cx);
+        }
+        let snapshot = self.open_snapshot(cx);
+        let read = cx.background_executor().spawn(async move {
+            let target = OpenTarget::Note { path: path.canonicalize().unwrap_or(path), anchor };
+            (OpenPage::prepare(target, &snapshot), snapshot)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (page, snapshot) = read.await;
+            let _ = this.update_in(cx, |shell, w, cx| {
+                if shell.open_snapshot(cx) == snapshot {
+                    shell.show_page(page, disposition, opener, w, cx);
+                }
+            });
+        }).detach();
     }
 
     /// A link followed: its note as the disk spells it.
@@ -833,7 +892,25 @@ impl Shell {
         if let Some(ed) = self.editor().cloned() {
             ed.update(cx, |ed, cx| ed.commit_before_leaving(window, cx));
         }
-        self.index_of_tab(front).filter(|&ix| !self.tabs[ix].has_changes(cx) && !self.file_work_needs(ix, cx))
+        self.index_of_tab(front).filter(|&ix| self.replaceable(ix, cx))
+    }
+
+    fn replaceable(&self, ix: usize, cx: &App) -> bool {
+        !self.tabs[ix].has_changes(cx) && !self.file_work_needs(ix, cx)
+    }
+
+    pub(crate) fn open_snapshot(&self, cx: &App) -> OpenSnapshot {
+        let (other_formats, open_in_current_tab) = crate::settings::with_current(|s| (s.other_formats, s.open_in_current_tab));
+        OpenSnapshot {
+            front: self.active_tab().map(|t| t.id),
+            tabs: self.tabs.iter().filter(|t| t.is_note_tab())
+                .map(|t| (t.id, t.path.clone(), t.is_generated_folder(cx))).collect(),
+            roots: self.tree.as_ref().map(|t| t.roots.clone()).unwrap_or_default(),
+            other_formats,
+            open_in_current_tab,
+            replaceable: open_in_current_tab && self.active.is_some_and(|ix| self.replaceable(ix, cx)
+                && self.tabs[ix].editor().is_none_or(|ed| !ed.read(cx).has_active_input(cx))),
+        }
     }
 
     /// Whether the tab at `ix` holds what a file does not: a write or an import
@@ -1449,7 +1526,7 @@ impl Shell {
     /// list for good as it is shown.
     pub(crate) fn start_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.recent.retain_present(Path::is_file) {
-            self.save_recent();
+            self.save_recent(cx);
         }
         let roots = self.roots();
         let library = !roots.is_empty();
@@ -1473,7 +1550,7 @@ impl Shell {
         let Some(p) = self.recent.entries.get(i).cloned() else { return };
         if !p.is_file() {
             self.recent.retain_present(Path::is_file);
-            self.save_recent();
+            self.save_recent(cx);
             self.show_toast(t("该文件已不存在"), false, cx);
             return cx.notify();
         }
@@ -1521,7 +1598,7 @@ impl Shell {
 
     pub(crate) fn clear_recent(&mut self, cx: &mut Context<Self>) {
         self.recent.entries.clear();
-        self.save_recent();
+        self.save_recent(cx);
         cx.notify();
     }
 }
@@ -1795,7 +1872,7 @@ impl Shell {
                     }),
                     on_open_note: std::rc::Rc::new(move |path, anchor, disposition, window, cx| {
                         let _ = w_note.update(cx, |shell, cx| {
-                            shell.follow_link(OpenTarget::Note { path, anchor }, disposition, shell.front_opener(), window, cx);
+                            shell.open_preview_note(path, anchor, disposition, window, cx);
                         });
                     }),
                     on_open_link: std::rc::Rc::new(move |base_path, dest, disposition, window, cx| {
@@ -1803,8 +1880,7 @@ impl Shell {
                             use crate::links::ResolvedLink;
                             let resolved = crate::links::resolve_link(&base_path, &dest);
                             if let ResolvedLink::Heading { anchor } = resolved {
-                                let target = OpenTarget::Note { path: base_path, anchor: Some(anchor) };
-                                shell.follow_link(target, disposition, shell.front_opener(), window, cx);
+                                shell.open_preview_note(base_path, Some(anchor), disposition, window, cx);
                             } else if let Some(ed) = shell.editor().cloned() {
                                 ed.update(cx, |e, cx| e.open_resolved_link(resolved, disposition, window, cx));
                             } else {
@@ -2905,15 +2981,20 @@ mod tests {
             desk.tree("c.md", Press::Plain);
             let [d, e] = ["d.md", "e.md"].map(|name| desk.path(name));
             desk.act(|s, w, cx| {
-                let id = s.editor().unwrap().entity_id();
+                let running = s.editor().unwrap().entity_id();
                 s.save_active(w, cx);
-                assert!(s.tree_queue.needs_editor(id));
-                s.save_active(w, cx);
+                assert!(s.tree_queue.needs_editor(running));
                 s.open(&d, OpenDisposition::Default, w, cx);
                 assert_eq!(s.tabs.len(), 2);
+                let queued = s.editor().unwrap().entity_id();
+                assert_ne!(running, queued);
+                s.save_active(w, cx);
+                assert!(s.tree_queue.needs_editor(queued));
                 s.open(&e, OpenDisposition::Default, w, cx);
+                assert_eq!(s.tabs.len(), 3);
+                s.open(&d.with_file_name("b.md"), OpenDisposition::Default, w, cx);
             });
-            assert_eq!(desk.strip(), "c *e");
+            assert_eq!(desk.strip(), "c d *b");
         }
 
         #[test]
@@ -2992,6 +3073,47 @@ mod tests {
         }
 
         #[test]
+        fn unmapped_index_positions_leave_both_views_in_place() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("unmapped", &mut cx);
+            let index = desk.path("sub/SUMMARY.md");
+            let text = format!("# Contents\n\n<!-- hidden -->\n\n{}", "body\n\n".repeat(80));
+            std::fs::write(&index, text).unwrap();
+            desk.act(|s, w, cx| s.open(&index, OpenDisposition::Default, w, cx));
+            desk.mode(Mode::Read);
+            let row = desk.with(|s, w, cx| {
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, cx| {
+                    let ix = e.index_view.as_ref().unwrap();
+                    assert!(crate::indexview::index_slots_ready(ix));
+                    let row = ix.item_to_block.iter().position(Option::is_none).unwrap();
+                    let mut hidden = e.nav_anchor(None);
+                    hidden.in_source = true;
+                    hidden.block = 2;
+                    assert!(e.anchor_for_mode(&hidden, cx).is_none());
+                    e.list.scroll_to(gpui::ListOffset { item_ix: 10, offset_in_item: px(0.0) });
+                    let before = e.nav_anchor(None);
+                    assert_ne!(before.block, hidden.block);
+                    e.restore_nav_anchor(&hidden, w, cx);
+                    assert_eq!(e.nav_anchor(None), before);
+                    crate::history::NavAnchor { block: row, ..before }
+                })
+            });
+            desk.mode(Mode::Source);
+            desk.with(|s, w, cx| {
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, cx| {
+                    let before = e.nav_anchor(None);
+                    assert!(before.in_source);
+                    assert_ne!(before.block, row.block);
+                    assert!(e.anchor_for_mode(&row, cx).is_none());
+                    e.restore_nav_anchor(&row, w, cx);
+                    assert_eq!(e.nav_anchor(None), before);
+                });
+            });
+        }
+
+        #[test]
         fn back_waits_for_a_history_only_rename_over_another_note() {
             use crate::watch::{Action, Batch, Change};
             let mut cx = TestAppContext::single();
@@ -3026,6 +3148,18 @@ mod tests {
             desk.act(|s, w, cx| s.travel_history(-1, w, cx));
             assert_eq!(desk.strip(), "*a");
             assert_eq!(desk.text(), text);
+
+            let outside = desk.dir.join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let note = outside.join("lone.md");
+            std::fs::write(&note, "# Lone\n").unwrap();
+            assert!(!desk.with(|s, _, _| s.disk.watches_folder(&outside)));
+            desk.act(|s, w, cx| s.open(&note, OpenDisposition::Default, w, cx));
+            desk.tree("c.md", Press::Plain);
+            assert_eq!(desk.strip(), "*c");
+            assert!(desk.with(|s, _, _| s.disk.watches_folder(&outside)));
+            desk.act(|s, w, cx| s.close_trashed_tabs(&note, w, cx));
+            assert!(!desk.with(|s, _, _| s.disk.watches_folder(&outside)));
         }
 
         #[test]
@@ -3043,7 +3177,58 @@ mod tests {
             assert_eq!(desk.strip(), "*d");
             desk.act(|s, w, cx| s.travel_history(-1, w, cx));
             assert_eq!(desk.strip(), "*c");
+            let cursor = desk.with(|s, _, _| s.nav_history.cursor_index());
+            opens_in_current_tab(false);
+            desk.act(|s, w, cx| {
+                s.travel_history(-1, w, cx);
+                opens_in_current_tab(true);
+            });
+            assert_eq!(desk.strip(), "*c");
+            assert_eq!(desk.with(|s, _, _| s.nav_history.cursor_index()), cursor);
+            let other = desk.dir.join("other");
+            std::fs::create_dir(&other).unwrap();
+            let roots = desk.with(|s, w, cx| {
+                s.travel_history(-1, w, cx);
+                let roots = &mut s.tree.as_mut().unwrap().roots;
+                let old = roots.clone();
+                assert!(roots.add(other));
+                old
+            });
+            desk.draw();
+            assert_eq!(desk.strip(), "*c");
+            assert_eq!(desk.with(|s, _, _| s.nav_history.cursor_index()), cursor);
+            desk.act(|s, w, cx| {
+                s.tree.as_mut().unwrap().roots = roots;
+                s.travel_history(-1, w, cx);
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, cx| e.replace_text_in_memory("mine".into(), cx));
+            });
+            assert_eq!(desk.strip(), "*c+");
+            assert_eq!(desk.with(|s, _, _| s.nav_history.cursor_index()), cursor);
+            // A dirty tab cannot give way under either setting. The setting
+            // itself must still invalidate a pending forward step.
+            desk.act(|s, w, cx| {
+                s.travel_history(1, w, cx);
+                opens_in_current_tab(false);
+            });
+            assert_eq!(desk.strip(), "*c+");
+            assert_eq!(desk.with(|s, _, _| s.nav_history.cursor_index()), cursor);
+            opens_in_current_tab(true);
             std::fs::remove_file(desk.path("a.md")).unwrap();
+            desk.act(|s, w, cx| {
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, cx| e.replace_text_in_memory(e.saved_text().clone(), cx));
+                s.travel_history_with_probe(-1, |path| {
+                    if path.parent().is_some() {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(true)
+                    }
+                }, w, cx);
+            });
+            assert_eq!(desk.strip(), "*c");
+            assert_eq!(desk.with(|s, _, _| s.nav_history.cursor_index()), cursor);
+            assert!(desk.with(|s, _, cx| s.can_navigate(-1, cx)));
             desk.act(|s, w, cx| s.travel_history(-1, w, cx));
             assert_eq!(desk.strip(), "*c");
             assert!(!desk.with(|s, _, cx| s.can_navigate(-1, cx)));
@@ -3055,6 +3240,7 @@ mod tests {
             let mut desk = Desk::new("generated", &mut cx);
             let [from, middle, to] = ["sub", "middle", "end"].map(|n| desk.path(n));
             desk.act(|s, w, cx| s.open_folder_page(from.clone(), OpenDisposition::Default, w, cx));
+            let checks = desk.with(|s, _, _| s.disk.disk_checks);
             std::fs::rename(&from, &middle).unwrap();
             std::fs::rename(&middle, &to).unwrap();
             let batch = crate::watch::Batch {
@@ -3073,10 +3259,42 @@ mod tests {
                 assert!(ed.read(cx).is_generated_index());
                 assert!(!s.disk.differs(ed.entity_id()));
                 assert!(s.nav_history.paths().contains(&to));
+                assert_eq!(s.disk.disk_checks, checks);
             });
             desk.act(|s, w, cx| s.new_note(w, cx));
             desk.act(|s, w, cx| s.on_disk_batch(crate::watch::Batch { rescan: true, ..Default::default() }, w, cx));
             assert!(!desk.with(|s, _, _| s.disk.differs(s.editor().unwrap().entity_id())));
+            assert_eq!(desk.with(|s, _, _| s.disk.disk_checks), checks);
+        }
+
+        #[test]
+        fn opening_a_new_index_replaces_the_folder_history_and_parent_watch() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("new-index", &mut cx);
+            opens_in_current_tab(true);
+            let outside = desk.dir.join("outside");
+            let folder = outside.join("chapter");
+            std::fs::create_dir_all(&folder).unwrap();
+            desk.act(|s, w, cx| s.open_folder_page(folder.clone(), OpenDisposition::Default, w, cx));
+            desk.tree("c.md", Press::Plain);
+            assert_eq!(desk.strip(), "*c");
+            assert!(desk.with(|s, _, _| s.disk.watches_folder(&outside)));
+            let index = folder.join("SUMMARY.md");
+            std::fs::write(&index, "# Chapter\n").unwrap();
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            desk.with(|s, _, _| {
+                assert_eq!(s.active_path(), Some(index.as_path()));
+                assert!(s.nav_history.paths().contains(&index));
+                assert!(!s.nav_history.paths().contains(&folder));
+                assert!(!s.disk.watches_folder(&outside));
+                assert!(s.disk.watches_folder(&folder));
+            });
+            desk.act(|s, w, cx| s.close(0, w, cx));
+            desk.with(|s, _, cx| {
+                assert!(!s.can_navigate(-1, cx));
+                assert!(!s.nav_history.paths().contains(&index));
+                assert!(!s.disk.watches_folder(&folder));
+            });
         }
 
         #[test]
@@ -3096,6 +3314,7 @@ mod tests {
         #[test]
         fn a_replacement_is_kept_in_the_session_and_within_the_limit() {
             let mut cx = TestAppContext::single();
+            let _epoch = crate::session::SESSION_EPOCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
             let mut desk = Desk::new("session", &mut cx);
             let notes: Vec<_> = (0..MAX_TABS).map(|n| desk.path(&format!("sub/n{n:03}.md"))).collect();
             for note in &notes {
@@ -3108,18 +3327,22 @@ mod tests {
                 s.disk.session_on = true;
                 s.disk.session_debounce = None;
                 s.open(&d, OpenDisposition::Default, w, cx);
-                assert!(s.disk.session_debounce.take().is_some());
-                s.disk.session_on = false;
+                assert!(s.disk.session_debounce.is_some());
             });
             assert_eq!(desk.with(|s, _, _| (s.tabs.len(), s.active, s.toast.is_none())), (MAX_TABS, Some(MAX_TABS - 1), true));
             let session = desk.with(|s, _, cx| s.capture_session(cx)).unwrap();
             assert_eq!(session.tabs.len(), MAX_TABS);
             assert!(session.tabs.last().is_some_and(|tab| same_path(&tab.path, &d)));
             assert!(session.active.as_ref().is_some_and(|path| same_path(path, &d)));
-            let path = desk.dir.join("replacement.session");
-            assert!(crate::session::persist_captured_session(
-                &path, Some(session), false, crate::session::MAX_SESSION_BYTES, &mut String::new(),
-            ).unwrap());
+            let path = desk.dir.join("settings.session");
+            assert!(!path.exists());
+            desk.vcx.executor().advance_clock(std::time::Duration::from_millis(crate::session::DEBOUNCE_MS));
+            desk.draw();
+            desk.with(|s, _, _| {
+                s.disk.session_on = false;
+                assert!(s.disk.session_debounce.is_none());
+                assert!(!s.disk.session_written.is_empty());
+            });
             let loaded = crate::session::Session::load(&path).unwrap();
             assert_eq!(loaded.tabs.len(), MAX_TABS);
             for (tab, original) in loaded.tabs.iter().zip(&notes).take(MAX_TABS - 1) {

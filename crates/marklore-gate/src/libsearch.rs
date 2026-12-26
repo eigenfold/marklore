@@ -1202,7 +1202,7 @@ impl Shell {
         if self.active_path() != Some(path.as_path()) {
             return;
         }
-        self.recent_add(&path);
+        self.recent_add(&path, cx);
         if let (Some((line, column, term)), Some(ed)) = (target, self.editor().cloned()) {
             ed.update(cx, |e, cx| e.reveal_search_hit(line, column, &term, window, cx));
         }
@@ -1987,6 +1987,30 @@ pub(crate) fn script_status(shell: &gpui::WindowHandle<Shell>, cx: &App) -> Opti
 mod tests {
     use super::*;
     use marklore_index::query::Hit;
+
+    #[cfg(feature = "shot")]
+    impl LibrarySearch {
+        pub(crate) fn show_test_hit(&mut self, path: &Path) {
+            let result = NoteResult {
+                path: path.to_string_lossy().into_owned(),
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                title: None,
+                name_hit: false,
+                count: 1,
+                hits: vec![hit(3, false, "", "target")],
+            };
+            let terms = vec!["target".to_owned()];
+            let mut shown = Shown {
+                query: "target".into(), terms: terms.clone(), titles: vec![None], folders: vec![None],
+                found: Results { terms, total: 1, results: vec![result] },
+                notes: Vec::new(), rows: Vec::new(), info: Vec::new(),
+                no_roots_notice: false, outside_root: None, outside_from: 1,
+            };
+            rebuild_shown_rows(&mut shown, &self.expanded);
+            self.shown = Some(shown);
+            self.sync_hierarchy();
+        }
+    }
 
     fn hit(line: u32, heading: bool, section: &str, text: &str) -> Hit {
         Hit { line, column: 1, section: section.into(), heading, snippet: vec![(text.into(), false)] }

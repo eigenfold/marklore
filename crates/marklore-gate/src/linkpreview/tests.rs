@@ -816,22 +816,89 @@ mod suite {
             vcx.run_until_parked();
             assert_eq!(opened.borrow_mut().take(), Some((path.into(), Some(heading.into()))));
         }
-        let result = Rc::new(RefCell::new(None));
-        let record = result.clone();
+
+        // Both row owners must use the path the pinned card passes to them.
+        for search in [false, true] {
+            open_moved_row(search);
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn open_moved_row(search: bool) {
+        use crate::editor::OpenDisposition;
+        use gpui::AppContext;
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-moved-row-{search}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        let hub = dir.join("hub.md");
+        let old = dir.join("old.md");
+        let moved = dir.join("new/moved.md");
+        std::fs::write(&hub, "# Hub\n").unwrap();
+        std::fs::write(&old, "# First\n\ntarget [Hub](../hub.md)\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let original = crate::settings::current();
+        let mut settings = original.clone();
+        settings.open_in_current_tab = true;
+        crate::settings::set(settings);
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let (shell, vcx) = cx.add_window_view(|w, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test-row", 100, dir.join("settings.cfg"), w, cx)
+        });
+        let (ed, peek) = vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            s.stop_disk_watch();
+            s.open(&hub, OpenDisposition::Default, w, cx);
+            (s.editor().unwrap().clone(), s.note_peek().clone())
+        }));
+        vcx.run_until_parked();
         vcx.update(|w, cx| {
-            let mut req = row_preview(Path::new("a.md"), peek.entity_id(), PeekLocation::Anchor("first".into()));
-            req.on_open = Some(Rc::new(move |path, disposition, _, _| {
-                *record.borrow_mut() = Some((path, disposition));
-            }));
+            if search {
+                shell.update(cx, |s, cx| {
+                    s.search.as_mut().unwrap().show_test_hit(&old);
+                    s.peek_library_result(0, false, false, w, cx);
+                });
+            } else {
+                ed.update(cx, |e, cx| {
+                    let entry = marklore_core::backlinks::BacklinkEntry {
+                        source: old.clone(), name: "old.md".into(), fragment: String::new(),
+                        section: String::new(), snippet: "target".into(), line: 3, column: 1,
+                    };
+                    e.backlinks.targets = vec![crate::backlinks::BacklinkTarget {
+                        block_ix: 0, is_title: true, has_missing: false, count: 1, own_count: 1,
+                        groups: vec![("Hub".into(), vec![entry])],
+                    }];
+                    e.open_backlinks_card(0, true, Bounds::default(), cx).unwrap();
+                    e.peek_backlink_entry(0, false, w, cx);
+                });
+            }
             peek.update(cx, |pk, cx| {
-                pk.request(req, cx);
                 assert!(pk.toggle_pin(Some(w), cx));
-                pk.on_paths_moved(&[("a.md".into(), "moved.md".into())], cx);
-                pk.open_current(crate::editor::OpenDisposition::NewTab, w, cx);
+                assert!(pk.is_loading());
+                assert_eq!(pk.active_path(), Some(old.as_path()));
+                std::fs::rename(&old, &moved).unwrap();
+                pk.on_paths_moved(&[(old.clone(), moved.clone())], cx);
             });
         });
         vcx.run_until_parked();
-        assert_eq!(result.borrow_mut().take(), Some(("moved.md".into(), crate::editor::OpenDisposition::NewTab)));
+        vcx.update(|w, cx| peek.update(cx, |pk, cx| {
+            assert_eq!(pk.active_path(), Some(moved.as_path()));
+            assert_eq!(pk.loaded().unwrap().note_path, moved);
+            assert!(pk.on_open.is_some());
+            pk.open_current(OpenDisposition::NewTab, w, cx);
+        }));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active_path(), Some(moved.as_path()));
+            assert_eq!(s.tabs.len(), 2);
+            assert_eq!(s.tabs[0].editor_id(), Some(ed.entity_id()));
+            if search {
+                assert_eq!(s.recent.entries.first(), Some(&crate::appshell::plain_path(&moved)));
+            }
+        });
+        crate::settings::set(original);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "shot")]

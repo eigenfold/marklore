@@ -2586,7 +2586,7 @@ impl Shell {
     /// Everything beside the tabs that names a path follows `moves`: recent
     /// notes, the preview, the index, the library folders and the settings.
     fn follow_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)], window: &mut Window, cx: &mut Context<Self>) {
-        self.recent_moved(moves);
+        self.recent_moved(moves, cx);
         self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(moves, cx));
         if let Some(lib) = self.library_index.clone() {
             lib.update(cx, |l, _| l.record_renames(moves));

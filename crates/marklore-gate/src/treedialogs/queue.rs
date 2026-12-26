@@ -1601,7 +1601,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     tree.reveal(&target, cx);
                                 }
                                 shell.follow_disk(cx);
-                                shell.recent_add(&target);
+                                shell.recent_add(&target, cx);
                                 let draft_unchanged = ed.read(cx).file_text() == text;
                                 finish_after_close(shell, Some(cur_ix), after, draft_unchanged, false, window, cx);
                             } else if closing {
@@ -2216,7 +2216,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             // Before the queue moves on: nothing queued writes into a
                             // replacement at the trashed path.
                             shell.tree_queue.mark_trashed_in_queue(&target_path, &twins);
-                            shell.recent_trashed(&target_path);
+                            shell.recent_trashed(&target_path, cx);
                             shell.close_trashed_tabs(&target_path, window, cx);
                             shell.refresh_ai_marks(window, cx);
                             if let Some(tree) = &mut shell.tree {
@@ -2959,7 +2959,7 @@ pub(crate) fn upgrade_generated_editor_tab(
             tree.reveal(&index_path, cx);
         }
         this_shell.follow_disk(cx);
-        this_shell.recent_add(&index_path);
+        this_shell.recent_add(&index_path, cx);
         this_shell.schedule_session_save(cx);
         if this_shell.active == Some(cur_ix) {
             let focus = ed.read(cx).focus.clone();

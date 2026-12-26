@@ -590,9 +590,27 @@ impl NotePeek {
             rel
         };
         if let Some(loaded) = &mut self.loaded {
-            loaded.note_path = next;
+            loaded.note_path = next.clone();
         }
         self.source_deleted = false;
+        // Invalidate both the first result and any full-text upgrade. The
+        // host is still applying the rename, so look up its live tab later.
+        self.generation = self.generation.wrapping_add(1);
+        if self.visible && (self.loading || self.load_task.is_some() || self.upgrade_task.is_some() || self.live_refresh_task.is_some()) {
+            self.upgrade_task = None;
+            self.live_refresh_task = None;
+            if let Some(loaded) = &self.loaded && loaded.user_scrolled.get() {
+                self.pending_restore_scroll = Some(loaded.list.logical_scroll_top());
+            }
+            let generation = self.generation;
+            self.load_task = Some(cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |pk, cx| {
+                    if pk.visible && !pk.source_deleted && pk.generation == generation {
+                        pk.start_load(next, None, pk.current_location.clone(), generation, cx);
+                    }
+                });
+            }));
+        }
         cx.notify();
     }
 

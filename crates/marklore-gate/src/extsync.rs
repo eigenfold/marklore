@@ -123,6 +123,11 @@ pub struct DiskState {
 }
 
 impl DiskState {
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn watches_folder(&self, folder: &Path) -> bool {
+        self.watcher.as_ref().unwrap().watched().iter().any(|(dir, _)| same_path(dir, folder))
+    }
+
     pub(crate) fn conflict_handles(&self, cx: &App) -> [FocusHandle; 3] {
         let mut slot = self.conflict_focuses.borrow_mut();
         slot.get_or_insert_with(|| {
@@ -1149,7 +1154,7 @@ impl Shell {
                 self.sync_library_services(cx);
             }
             self.follow_active_tree(cx);
-            self.recent_moved(&moved_pairs);
+            self.recent_moved(&moved_pairs, cx);
             self.follow_disk(cx);
             self.schedule_session_save(cx);
             cx.notify();
@@ -1589,7 +1594,13 @@ impl Shell {
         let path = self.tabs[ix].path.clone();
         let Some(cached) = self.disk.conflicts.get(&id).map(|c| c.disk.clone()) else { return };
         let Some(ed) = self.tabs[ix].editor() else { return };
-        let (rev, saved) = (ed.read(cx).doc_rev(), ed.read(cx).saved_rev());
+        // The confirmation covers edits already made, including pending Source text.
+        ed.update(cx, |e, cx| e.commit_pending_source(cx));
+        let revision = |e: &Editor, cx: &App| {
+            let source = e.modes.source.as_ref().map(|src| (src.entity_id(), src.read(cx).edit_revision()));
+            (e.doc_rev(), e.saved_rev(), source)
+        };
+        let confirmed = revision(ed.read(cx), cx);
         // Read off the UI thread; if gone or unreadable, fall back to the
         // cached conflict copy, keeping the conflict until a successful read.
         let expected_path = path.clone();
@@ -1603,7 +1614,8 @@ impl Shell {
                     return;
                 }
                 let Some(ed) = shell.tabs[ix].editor().cloned() else { return };
-                if ed.read(cx).doc_rev() != rev || ed.read(cx).saved_rev() != saved
+                let e = ed.read(cx);
+                if revision(e, cx) != confirmed || e.modes.source_pending() || e.has_active_input(cx)
                     || shell.disk.conflicts.get(&id).is_none_or(|c| c.disk != cached)
                 {
                     return;
@@ -1644,8 +1656,9 @@ impl Shell {
 
     /// "继续编辑": the bar goes until the disk changes again.
     pub(crate) fn conflict_keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ed) = self.editor() else { return };
-        if let Some(c) = self.disk.conflicts.get_mut(&ed.entity_id()) {
+        let Some(id) = self.editor().map(|ed| ed.entity_id()) else { return };
+        if let Some(c) = self.disk.conflicts.get_mut(&id) {
+            self.disk.manual_refresh_tasks.remove(&id);
             c.hidden = true;
             self.show_toast(t("保留编辑；原文件仍有冲突，保存时会再次检查。"), false, cx);
             self.restore_focus(window, cx);
@@ -1956,6 +1969,57 @@ mod tests {
             assert!(!s.disk.differs(id));
             assert_eq!(s.tabs[s.index_of(id).unwrap()].editor().unwrap().read(cx).file_text(), "fresh\n");
         }).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn typing_or_keep_while_loading_a_conflict_preserves_source_and_undo() {
+        use gpui::EntityInputHandler;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-conflict-type", &SEQ);
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("a.md");
+        std::fs::write(&path, "disk\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, root.join("settings.json"), Some(vec![root.clone()]), false);
+        let ed = shell.update(&mut cx, |s, w, cx| {
+            let ed = s.make_editor(path.clone(), "base\n".into(), Some(root), cx);
+            let ix = s.insert_tab(path, ed.clone(), false, cx);
+            s.activate(ix, w, cx);
+            ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx));
+            ed
+        }).unwrap();
+        let id = ed.entity_id();
+        for (keep, typed) in [(true, ""), (true, "X"), (false, "Y")] {
+            let expected = shell.update(&mut cx, |s, w, cx| {
+                s.disk.conflicts.insert(id, Conflict { disk: "disk\n".into(), hidden: false });
+                s.load_conflict(id, w, cx);
+                assert!(s.disk.manual_refresh_tasks.contains_key(&id));
+                if keep {
+                    s.conflict_keep(w, cx);
+                    assert!(!s.disk.manual_refresh_tasks.contains_key(&id));
+                }
+                let rev = ed.read(cx).doc_rev();
+                let src = ed.read(cx).modes.source.clone().unwrap();
+                if !typed.is_empty() {
+                    src.update(cx, |v, cx| v.replace_text_in_range(None, typed, w, cx));
+                    assert!(ed.read(cx).modes.source_pending());
+                    assert_eq!(ed.read(cx).doc_rev(), rev);
+                    assert!(src.read(cx).text().contains(typed));
+                }
+                src.read(cx).text().to_owned()
+            }).unwrap();
+            cx.run_until_parked();
+            shell.update(&mut cx, |s, _, cx| {
+                assert_eq!(s.disk.conflicts[&id].hidden, keep);
+                assert_eq!(ed.read(cx).note_text(), expected);
+                if !typed.is_empty() {
+                    let src = ed.read(cx).modes.source.clone().unwrap();
+                    src.update(cx, |v, cx| v.edit_history(false, cx));
+                    assert_eq!(ed.read(cx).note_text(), "base\n");
+                }
+            }).unwrap();
+        }
     }
 
     #[test]
