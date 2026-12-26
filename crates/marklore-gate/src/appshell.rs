@@ -1744,8 +1744,7 @@ impl Shell {
                     }),
                     on_open_note: std::rc::Rc::new(move |path, anchor, disposition, window, cx| {
                         let _ = w_note.update(cx, |shell, cx| {
-                            let opener = shell.editor().map_or(Opener::Elsewhere, |_| shell.front_opener());
-                            shell.follow_link(OpenTarget::Note { path, anchor }, disposition, opener, window, cx);
+                            shell.follow_link(OpenTarget::Note { path, anchor }, disposition, shell.front_opener(), window, cx);
                         });
                     }),
                     on_open_link: std::rc::Rc::new(move |base_path, dest, disposition, window, cx| {
@@ -1757,10 +1756,10 @@ impl Shell {
                             } else {
                                 match crate::links::resolve_link(&base_path, &dest) {
                                     crate::links::ResolvedLink::Note { path, anchor, .. } => {
-                                        shell.follow_link(OpenTarget::Note { path, anchor }, disposition, Opener::Elsewhere, window, cx);
+                                        shell.follow_link(OpenTarget::Note { path, anchor }, disposition, shell.front_opener(), window, cx);
                                     }
                                     crate::links::ResolvedLink::Heading { anchor } => {
-                                        shell.follow_link(OpenTarget::Note { path: base_path, anchor: Some(anchor) }, disposition, Opener::Elsewhere, window, cx);
+                                        shell.follow_link(OpenTarget::Note { path: base_path, anchor: Some(anchor) }, disposition, shell.front_opener(), window, cx);
                                     }
                                     crate::links::ResolvedLink::Folder { path, .. } => shell.open_folder_page(path, disposition, window, cx),
                                     crate::links::ResolvedLink::Web(url) => {

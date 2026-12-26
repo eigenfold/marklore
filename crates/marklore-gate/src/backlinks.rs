@@ -55,6 +55,15 @@ use crate::textblock::{Formulas, TextStyle};
 
 actions!(backlinks_card, [BacklinkUp, BacklinkDown, BacklinkOpen, BacklinkOpenNewTab, BacklinkPeek, BacklinkClose]);
 
+/// The link itself in the note that holds it.
+fn link_place(entry: &BacklinkEntry) -> OpenTarget {
+    let anchor = format!("L{}C{}", entry.line, entry.column);
+    if crate::links::is_script_mode() {
+        crate::log(&format!("followed backlink {}#{anchor}", entry.name));
+    }
+    OpenTarget::Note { path: entry.source.clone(), anchor: Some(anchor) }
+}
+
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("BacklinksCard");
     crate::keys::bind_keys(cx, [
@@ -1779,12 +1788,14 @@ impl Editor {
             }),
         });
         let weak_open = cx.weak_entity();
+        let shell = self.ai_marks.shell.clone();
         let open_entry = entry.clone();
+        // A pinned preview outlives the note it was shown for.
         let on_open: Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)> = Rc::new(move |disposition, window, cx| {
-            let ent = open_entry.clone();
-            let _ = weak_open.update(cx, |ed, cx| {
-                ed.follow_backlink_entry(&ent, disposition, window, cx);
-            });
+            let _ = weak_open.update(cx, |ed, cx| ed.close_backlinks_card(cx));
+            if let Some(shell) = shell.as_ref().and_then(|shell| shell.upgrade()) {
+                shell.update(cx, |s, cx| s.follow_link(link_place(&open_entry), disposition, s.front_opener(), window, cx));
+            }
         });
         // An explicit preview can run inside this editor's update. Supply
         // the live source for line and column lookup without reading it again.
@@ -2044,12 +2055,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.close_backlinks_card(cx);
-        let anchor = format!("L{}C{}", entry.line, entry.column);
-        let path = entry.source.clone();
-        if crate::links::is_script_mode() {
-            crate::log(&format!("followed backlink {}#{anchor}", entry.name));
-        }
-        self.emit_event(EditorEvent::Open { target: OpenTarget::Note { path, anchor: Some(anchor) }, disposition }, cx);
+        self.emit_event(EditorEvent::Open { target: link_place(entry), disposition }, cx);
     }
 
     /// Puts the caret on the `ordinal`-th link of top-level block `block_ix`
