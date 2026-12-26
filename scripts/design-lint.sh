@@ -192,28 +192,53 @@ while IFS= read -r file; do
       sub(/[ \t\r\n]+$/, "", s)
       return s
     }
-    FNR == 1 { pending_cfg_test = 0 }
+    # Items under #[cfg(test)] or #[cfg(all(test, ...))] are passed over, up to
+    # the brace that closes them; the code after them counts again.
     {
       raw = $0
       sub(/\r$/, "", raw)
-      if (raw ~ /^[ \t]*#\[cfg\(test\)\]/) {
-        pending_cfg_test = 1
-        next
-      }
       code = raw
       sub(/\/\/.*$/, "", code)
-      if (trim(code) == "") {
+      line = trim(code)
+      if (line == "") {
         next
       }
-      if (pending_cfg_test) {
-        pending_cfg_test = 0
-        if (code ~ /^[ \t]*(pub(\([a-z]+\))?[ \t]+)?mod[ \t]+/) {
-          exit
+      if (part == "body") {
+        if (index(code, indent "}") == 1) {
+          part = ""
         }
+        next
       }
-      if (code ~ /\.text_size\(px\([0-9]/ || code ~ /\.size[ \t]*=[ \t]*px\([0-9]/) {
-        printf "%s:%d [text-size]: %s\n", fname, NR, trim(raw)
+      if (line ~ /^#\[cfg\((all\()?test[,)]/) {
+        part = "attr"
+        next
       }
+      if (part == "attr") {
+        if (line ~ /^#\[/) {
+          next
+        }
+        match(code, /^[ \t]*/)
+        indent = substr(code, 1, RLENGTH)
+        part = (line ~ /,$/) ? "" : "head"
+      }
+      if (part == "head") {
+        if (line ~ /\{$/) {
+          part = "body"
+        } else if (line ~ /[;}]$/) {
+          part = ""
+        }
+        next
+      }
+      # A call may run over several lines: look at it without its white space.
+      gsub(/[ \t]/, "", code)
+      seen = substr(seen, length(seen) - 400) code
+      if (seen ~ /\.text_size\(px\([0-9]/ || seen ~ /\.size=px\([0-9]/ ||
+          seen ~ /font_size[:=]px\([0-9]/ || seen ~ /set_text_style\(Some\([0-9]/ ||
+          seen ~ /shape_(ui_)?line\([^;]*,px\([0-9]/) {
+        printf "%s:%d [text-size]: %s\n", fname, FNR, trim(raw)
+        seen = ""
+      }
+      sub(/^.*;/, "", seen)
     }
   ' "$file")"
   if [[ -n "$ts_hits" ]]; then

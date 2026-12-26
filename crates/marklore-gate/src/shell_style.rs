@@ -1305,6 +1305,18 @@ mod tests {
         std::fs::write(dir.join("bad_chrome.rs"), "fn f() { let _ = div().text_size(px(12.0)); }\n").unwrap();
         std::fs::write(dir.join("bad_assign.rs"), "fn f(s: &mut S) { s.size = px(13.0); }\n").unwrap();
         std::fs::write(dir.join("rawdraw.rs"), "fn body() { let _ = div().text_size(px(12.5)); }\n").unwrap();
+        // A call over several lines, the code after a test item, and the other forms of a size.
+        std::fs::write(dir.join("bad_multi.rs"), "fn f() {\n    let _ = div()\n        .text_size(\n            px(12.0),\n        );\n}\n").unwrap();
+        std::fs::write(
+            dir.join("after_test.rs"),
+            "#[cfg(test)]\nmod tests {\n    fn t() { let _ = div().text_size(px(11.0)); }\n}\n#[cfg(all(test, feature = \"shot\"))]\nfn helper() {\n    let _ = div().text_size(px(9.0));\n}\nfn f() { let _ = div().text_size(px(10.0)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bad_forms.rs"),
+            "fn a(w: &mut W) { w.set_text_style(Some(14.0)); }\nfn b() -> T { T { font_size: px(13.0) } }\nfn c(w: &W) { w.shape_line(s, px(16.0), &runs, None); }\n",
+        )
+        .unwrap();
         let ts_fail = Command::new("bash")
             .arg(&script)
             .arg("--dir")
@@ -1318,6 +1330,12 @@ mod tests {
         assert!(ts_err.contains("bad_chrome.rs:1 [text-size]:"), "{ts_err}");
         assert!(ts_err.contains("bad_assign.rs:1 [text-size]:"), "{ts_err}");
         assert!(ts_err.contains("rawdraw.rs:1 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("bad_multi.rs:4 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("after_test.rs:9 [text-size]:"), "{ts_err}");
+        assert!(!ts_err.contains("after_test.rs:3 ") && !ts_err.contains("after_test.rs:7 "), "{ts_err}");
+        for n in 1..=3 {
+            assert!(ts_err.contains(&format!("bad_forms.rs:{n} [text-size]:")), "{ts_err}");
+        }
         assert!(!ts_err.contains("shell_style.rs"), "{ts_err}");
         assert!(!ts_err.contains("ok_comment_test.rs"), "{ts_err}");
 
