@@ -402,13 +402,14 @@ fn push_hover_rail_recorder(
     }
 }
 
-// As in the tree, take the name box's border and padding out of the leading space.
-fn name_box(id: &'static str, p: &Palette) -> gpui::Stateful<gpui::Div> {
+// As in the tree, take the name box's border and padding out of the leading
+// space. After a folder's icon there is none to take.
+fn name_box(id: &'static str, after_icon: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_1()
         .min_w_0()
-        .ml(px(-space::S1 - ix_css::ROW_BORDER))
+        .when(!after_icon, |d| d.ml(px(-space::S1 - ix_css::ROW_BORDER)))
         .px(px(space::S1))
         .h(px(icons::COMPACT_BOX))
         .flex()
@@ -462,7 +463,7 @@ pub(super) fn render_new_page_input_row(
                 .pr(px(sidebar::NOTE_RIGHT + ix_css::ROW_BORDER))
                 .flex()
                 .items_center()
-                .child(name_box("ix-new-page-input-wrap", p).child(np.input.clone()))
+                .child(name_box("ix-new-page-input-wrap", false, p).child(np.input.clone()))
                 .children(rails),
         )
         .into_any_element()
@@ -784,7 +785,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .as_ref()
         .filter(|t| t.ix_id == row.ix_id)
     {
-        name_box("ix-title-edit-wrap", p).child(te.input.clone()).into_any_element()
+        name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input.clone()).into_any_element()
     } else {
         let allow_link_hover = !row.missing && !ix.mode_is_edit;
         let find_hits = row
