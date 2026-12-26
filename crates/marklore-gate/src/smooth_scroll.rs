@@ -133,7 +133,7 @@ pub(crate) fn set_first_item_inset(list: &ListState, inset: &mut Pixels, next: P
 }
 
 /// Why the frame carrying a smooth-scroll tick ran.
-#[cfg_attr(not(all(windows, feature = "fast")), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameReason {
     Paced,
@@ -1005,15 +1005,8 @@ fn apply_scroll_step(list: &ListState, step_px: f32) {
 
 /// A wheel or touchpad event in pixels, `line` px a line. With "one screen at
 /// a time" chosen in the Windows mouse settings a notch is one `page`.
-#[cfg(feature = "fast")]
 pub(crate) fn wheel_px(delta: gpui::ScrollDelta, line: Pixels, page: Size<Pixels>) -> gpui::Point<Pixels> {
     delta.pixel_delta_for_viewport(line, page)
-}
-
-/// A wheel or touchpad event in pixels, `line` px a line.
-#[cfg(not(feature = "fast"))]
-pub(crate) fn wheel_px(delta: gpui::ScrollDelta, line: Pixels, _page: Size<Pixels>) -> gpui::Point<Pixels> {
-    delta.pixel_delta(line)
 }
 
 /// The vertical part of a wheel or touchpad event over a view of size `page`
@@ -1888,12 +1881,9 @@ mod tests {
         assert_eq!(m, Motion::Wheel);
         assert_eq!(wheel_dy(ScrollDelta::Lines(point(5.0, -1.0)), page), None);
         assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0))), page), Some((6.0, Motion::Touchpad)));
-        #[cfg(feature = "fast")]
-        {
-            let notch = ScrollDelta::Pages(point(0.0, -1.0));
-            assert_eq!(wheel_dy(notch, page), Some((600.0, Motion::Wheel)), "a screen a notch");
-            assert_eq!(ctrl_wheel_zoom(notch), Some(-10));
-        }
+        let notch = ScrollDelta::Pages(point(0.0, -1.0));
+        assert_eq!(wheel_dy(notch, page), Some((600.0, Motion::Wheel)), "a screen a notch");
+        assert_eq!(ctrl_wheel_zoom(notch), Some(-10));
     }
 
     #[test]
@@ -2186,7 +2176,7 @@ fn frame_log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("MARKLORE_FRAME_LOG").is_some_and(|v| v == "1"))
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 fn current_frame_reason() -> FrameReason {
     match gpui_fast_windows::present_stats::active_draw_reason() {
         gpui_fast_windows::present_stats::DrawReason::Paced => FrameReason::Paced,
@@ -2196,22 +2186,22 @@ fn current_frame_reason() -> FrameReason {
     }
 }
 
-#[cfg(not(all(windows, feature = "fast")))]
+#[cfg(not(windows))]
 fn current_frame_reason() -> FrameReason {
     FrameReason::Other
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 fn current_present_count() -> u32 {
     gpui_fast_windows::present_stats::last_present_count()
 }
 
-#[cfg(not(all(windows, feature = "fast")))]
+#[cfg(not(windows))]
 fn current_present_count() -> u32 {
     0
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 fn attach_present_refreshes(
     records: &mut [FrameRecord],
     samples: &[gpui_fast_windows::present_stats::PresentSample],
@@ -2231,7 +2221,7 @@ fn attach_present_refreshes(
     }
 }
 
-#[cfg(not(all(windows, feature = "fast")))]
+#[cfg(not(windows))]
 fn attach_present_refreshes(_records: &mut [FrameRecord], _samples: &[()]) {}
 
 fn format_frame_record(index: usize, rec: &FrameRecord) -> String {
@@ -2305,12 +2295,12 @@ pub(crate) fn refresh_period_ms() -> f64 {
 }
 
 /// The swap chain's present samples since the last call (Windows, gpui-fast).
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 pub(crate) fn present_samples() -> Vec<gpui_fast_windows::present_stats::PresentSample> {
     gpui_fast_windows::present_stats::take()
 }
 
-#[cfg(not(all(windows, feature = "fast")))]
+#[cfg(not(windows))]
 pub(crate) fn present_samples() -> Vec<()> {
     Vec::new()
 }
@@ -2319,7 +2309,7 @@ pub(crate) fn present_samples() -> Vec<()> {
 /// spanned (more refreshes than frames: a frame stayed up twice, a stutter),
 /// and how many presents were queued behind the one on screen. Frames shown
 /// before the glide are left out (the gap after them is idle time).
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 pub(crate) fn present_summary(samples: Vec<gpui_fast_windows::present_stats::PresentSample>) -> String {
     // Only frames presented during the glide (the first sample's own present
     // onwards): earlier ones were shown before it, after the idle time.
@@ -2354,7 +2344,7 @@ pub(crate) fn present_summary(samples: Vec<gpui_fast_windows::present_stats::Pre
     )
 }
 
-#[cfg(not(all(windows, feature = "fast")))]
+#[cfg(not(windows))]
 pub(crate) fn present_summary(_: Vec<()>) -> String {
     String::new()
 }

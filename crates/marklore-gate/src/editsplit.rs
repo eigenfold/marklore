@@ -1928,7 +1928,6 @@ impl SplitDragState {
     }
 }
 
-#[cfg(feature = "fast")]
 pub(crate) fn set_split_drag_lists_fast(ed: &Entity<Editor>, fast: bool, cx: &App) {
     let overdraw = if fast {
         px(0.0)
@@ -1945,9 +1944,6 @@ pub(crate) fn set_split_drag_lists_fast(ed: &Entity<Editor>, fast: bool, cx: &Ap
         sl.set_overdraw(overdraw);
     }
 }
-
-#[cfg(not(feature = "fast"))]
-pub(crate) fn set_split_drag_lists_fast(_ed: &Entity<Editor>, _fast: bool, _cx: &App) {}
 
 fn resolve_split_panes_width(
     live_editor_w: f32,

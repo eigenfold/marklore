@@ -893,7 +893,7 @@ impl Editor {
             return;
         }
         #[cfg(windows)]
-        let owner = crate::save_dialog_pre::active_window();
+        let owner = crate::open_dialog::active_window();
         #[cfg(not(windows))]
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -905,7 +905,7 @@ impl Editor {
             #[cfg(windows)]
             let picked = match cx
                 .background_executor()
-                .spawn(async move { crate::save_dialog_pre::choose_open(owner, req) })
+                .spawn(async move { crate::open_dialog::choose_open(owner, req) })
                 .await
             {
                 Ok(res) => res,

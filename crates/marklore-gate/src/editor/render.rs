@@ -1177,17 +1177,13 @@ impl Render for Editor {
                                 .size_full()
                             })
                             .child(
-                                {
-                                    let rows = list(self.list.clone(), move |ix, window, cx| {
-                                        let t_rb = crate::trace::begin();
-                                        let el = items.read(cx).render_list_item(&items, ix, window, cx);
-                                        crate::trace::end(t_rb, "render_blocks", "");
-                                        el
-                                    });
-                                    #[cfg(feature = "fast")]
-                                    let rows = rows.when(correcting, |list| list.pause_idle_on_width_change());
-                                    rows
-                                }
+                                list(self.list.clone(), move |ix, window, cx| {
+                                    let t_rb = crate::trace::begin();
+                                    let el = items.read(cx).render_list_item(&items, ix, window, cx);
+                                    crate::trace::end(t_rb, "render_blocks", "");
+                                    el
+                                })
+                                .when(correcting, |list| list.pause_idle_on_width_change())
                                 .size_full()
                                 // Keep text inset inside the list clip in both Read and Edit so
                                 // margin fold/section controls can paint and receive input.

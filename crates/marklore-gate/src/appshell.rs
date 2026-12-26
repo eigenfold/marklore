@@ -258,47 +258,8 @@ pub enum SaveAsTarget {
     Other(PathBuf),
 }
 
-#[derive(Default)]
-pub(crate) struct SaveOverwriteTracker {
-    approved: Option<(PathBuf, marklore_core::treeops::FileIdentity)>,
-}
-
-impl SaveOverwriteTracker {
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn clear(&mut self) {
-        self.approved = None;
-    }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn record_prompt_decision(
-        &mut self,
-        path: PathBuf,
-        before: Option<marklore_core::treeops::FileIdentity>,
-        after: Option<marklore_core::treeops::FileIdentity>,
-        accepted: bool,
-    ) {
-        self.approved = None;
-        if accepted
-            && let (Some(b), Some(a)) = (before, after)
-            && b == a
-        {
-            self.approved = Some((path, a));
-        }
-    }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn take_for_accepted_result(
-        &mut self,
-        final_path: &Path,
-    ) -> Option<marklore_core::treeops::FileIdentity> {
-        let (path, id) = self.approved.take()?;
-        same_path(&path, final_path).then_some(id)
-    }
-}
-
-#[cfg(not(all(windows, not(feature = "fast"))))]
 fn take_native_save_overwrite(path: &Path) -> Option<marklore_core::treeops::FileIdentity> {
-    #[cfg(all(windows, feature = "fast"))]
+    #[cfg(windows)]
     {
         gpui_fast_windows::take_save_dialog_overwrite(path).map(|info| {
             marklore_core::treeops::FileIdentity {
@@ -310,7 +271,7 @@ fn take_native_save_overwrite(path: &Path) -> Option<marklore_core::treeops::Fil
             }
         })
     }
-    #[cfg(not(all(windows, feature = "fast")))]
+    #[cfg(not(windows))]
     {
         let _ = path;
         None
@@ -510,11 +471,11 @@ impl Shell {
         }
         #[cfg(windows)]
         {
-            let owner = crate::save_dialog_pre::active_window();
+            let owner = crate::open_dialog::active_window();
             cx.spawn_in(window, async move |this, cx| {
                 let answer = match cx
                     .background_executor()
-                    .spawn(async move { crate::save_dialog_pre::choose_open(owner, req) })
+                    .spawn(async move { crate::open_dialog::choose_open(owner, req) })
                     .await
                 {
                     Ok(res) => res,
@@ -567,35 +528,13 @@ impl Shell {
         }
         let folder = req.start_folder.unwrap_or_default();
         let name = req.suggested_name;
-        #[cfg(all(windows, not(feature = "fast")))]
-        {
-            let owner = crate::save_dialog_pre::active_window();
-            cx.spawn_in(window, async move |this, cx| {
-                let (answer, overwrite) = match cx
-                    .background_executor()
-                    .spawn(async move { crate::save_dialog_pre::choose(owner, folder, name) })
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(e) => {
-                        crate::log(&format!("save dialog failed: {e}"));
-                        (None, None)
-                    }
-                };
-                let _ = this.update_in(cx, |s, w, cx| then(s, answer, overwrite, w, cx));
-            })
-            .detach();
-        }
-        #[cfg(not(all(windows, not(feature = "fast"))))]
-        {
-            let rx = cx.prompt_for_new_path(&folder, Some(&name));
-            cx.spawn_in(window, async move |this, cx| {
-                let answer = rx.await.ok().and_then(|r| r.ok()).flatten();
-                let overwrite = answer.as_deref().and_then(take_native_save_overwrite);
-                let _ = this.update_in(cx, |s, w, cx| then(s, answer, overwrite, w, cx));
-            })
-            .detach();
-        }
+        let rx = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let overwrite = answer.as_deref().and_then(take_native_save_overwrite);
+            let _ = this.update_in(cx, |s, w, cx| then(s, answer, overwrite, w, cx));
+        })
+        .detach();
     }
 
     /// `Ctrl+O`: notes picked in the system's dialog, each in its tab.
@@ -2048,37 +1987,6 @@ mod tests {
         assert!(!recent.retain_present(Path::is_file));
         assert_eq!(std::fs::read_to_string(&recent.entries[0]).unwrap(), "Text\n");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn save_overwrite_tracker_scopes_approval_to_accepted_submission() {
-        let id = |n| marklore_core::treeops::FileIdentity {
-            volume_or_dev: 1,
-            file_id: n,
-            size: 10,
-            modified: None,
-            born: None,
-        };
-        let target = p(r"D:\lib\Target.md");
-        let mut tracker = SaveOverwriteTracker::default();
-
-        // Scenario (finding 4): decline prompt for Target.md, retry after file moves away and returns -> None.
-        tracker.record_prompt_decision(target.clone(), Some(id(1)), Some(id(1)), false);
-        assert_eq!(tracker.take_for_accepted_result(&target), None);
-
-        // File changed while prompt was open -> None even if accepted.
-        tracker.record_prompt_decision(target.clone(), Some(id(1)), Some(id(2)), true);
-        assert_eq!(tracker.take_for_accepted_result(&target), None);
-
-        // Accepted then cleared on navigation / selection change -> None.
-        tracker.record_prompt_decision(target.clone(), Some(id(1)), Some(id(1)), true);
-        tracker.clear();
-        assert_eq!(tracker.take_for_accepted_result(&target), None);
-
-        // Accepted for matching path (case-insensitive) -> Some(id) once.
-        tracker.record_prompt_decision(target.clone(), Some(id(7)), Some(id(7)), true);
-        assert_eq!(tracker.take_for_accepted_result(&p(r"D:\LIB\target.md")), Some(id(7)));
-        assert_eq!(tracker.take_for_accepted_result(&target), None);
     }
 
     #[test]

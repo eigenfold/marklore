@@ -1698,7 +1698,6 @@ impl Shell {
         cx.notify();
     }
 
-    #[cfg(feature = "fast")]
     fn set_tree_drag_fast(&self, pause: bool, cx: &gpui::App) {
         if let Some(ed) = self.editor() {
             let overdraw = if pause { px(0.0) } else { px(crate::scrollbar::OVERDRAW) };
@@ -1707,9 +1706,6 @@ impl Shell {
             e.list.pause_idle_measure(pause);
         }
     }
-
-    #[cfg(not(feature = "fast"))]
-    fn set_tree_drag_fast(&self, _pause: bool, _cx: &gpui::App) {}
 
     pub(crate) fn refresh_library_tree(&mut self, cx: &mut Context<Self>) {
         self.clear_library_search(cx);

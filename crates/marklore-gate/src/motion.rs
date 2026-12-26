@@ -108,7 +108,7 @@ fn tracing() -> bool {
 
 /// The display's refresh period (DWM on Windows), else 60 Hz.
 pub(crate) fn refresh_period() -> Duration {
-    #[cfg(all(windows, feature = "fast"))]
+    #[cfg(windows)]
     if let Some(period) = gpui_fast_windows::present_stats::refresh_period() {
         return period;
     }
@@ -1546,7 +1546,7 @@ impl gpui::Render for TintFace {
             }
             fill
         };
-        #[cfg(all(feature = "shot", windows, feature = "fast"))]
+        #[cfg(all(feature = "shot", windows))]
         if self.last_painted_fill != Some(fill) {
             self.last_painted_fill = Some(fill);
             LAST_TINT_CHANGE_QPC.store(

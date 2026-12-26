@@ -656,7 +656,7 @@ impl MultiExportDialog {
                 prompt: req.title.map(Into::into),
             });
             #[cfg(windows)]
-            let owner = crate::save_dialog_pre::active_window();
+            let owner = crate::open_dialog::active_window();
 
             self.prompting = true;
             cx.notify();
@@ -665,7 +665,7 @@ impl MultiExportDialog {
                 #[cfg(windows)]
                 let chosen = cx
                     .background_executor()
-                    .spawn(async move { crate::save_dialog_pre::choose_open(owner, req) })
+                    .spawn(async move { crate::open_dialog::choose_open(owner, req) })
                     .await
                     .map(|opt| opt.and_then(|v| v.into_iter().next()));
                 #[cfg(not(windows))]

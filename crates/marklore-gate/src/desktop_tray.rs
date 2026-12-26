@@ -11,7 +11,7 @@ type Hwnd = isize;
 type Menu = isize;
 type SubclassProc = unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize;
 
-const GPUI_CLASS: &str = if cfg!(feature = "fast") { "GpuiFast::Window" } else { "Zed::Window" };
+const GPUI_CLASS: &str = "GpuiFast::Window";
 const CALLBACK: u32 = 0x8000 + 14; // WM_APP + 14
 const ICON_ID: u32 = 1;
 const APP_ICON_RESOURCE_ID: usize = 1;

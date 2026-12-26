@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg_attr(feature = "fast", allow(unused_imports))]
 use gpui::{
     DevicePixels, Image, ImageFormat, ImageRepeat, ParsedSvg, Pixels, RenderImage, Size,
-    SvgRenderer, SvgSize, normalize_gif_delay, px,
+    SvgRenderer, SvgSize, normalize_gif_delay,
 };
 use marklore_core::images::{
     DENSITY_BYTES, ImageGrants, ImageWidth, LocalImageError, MAX_LOCAL_IMAGE_BYTES,
@@ -596,42 +595,12 @@ pub(super) fn svg_content(
     bytes: &[u8],
     local: bool,
 ) -> Result<(ImageContent, ImageMeta), String> {
-    #[cfg(feature = "fast")]
     let svg = if local {
         renderer.parse_svg_without_file_images(bytes)
     } else {
         renderer.parse_svg(bytes)
     }.map_err(|_| decode_error())?;
-    #[cfg(not(feature = "fast"))]
-    let svg = {
-        // The control renderer has no configurable href resolver. Check the
-        // same SVG with file loading disabled before handing it to that renderer.
-        if local {
-            use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-            let external = AtomicBool::new(false);
-            let options = usvg::Options {
-                image_href_resolver: usvg::ImageHrefResolver {
-                    resolve_string: Box::new(|_, _| {
-                        external.store(true, Relaxed);
-                        None
-                    }),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            usvg::Tree::from_data(bytes, &options).map_err(|_| decode_error())?;
-            if external.load(Relaxed) {
-                return Err(decode_error());
-            }
-        }
-        renderer.parse_svg(bytes).map_err(|_| decode_error())?
-    };
-    #[cfg(feature = "fast")]
     let natural = svg.size();
-    // The unvendored control renderer exposes the parsed tree but not its size.
-    #[cfg(not(feature = "fast"))]
-    let natural = renderer.render_parsed(&svg, SvgSize::ScaleFactor(1.0))
-        .map_err(|_| decode_error())?.size(0).map(|v| px(v.0 as f32 / 2.0));
     let mut digest = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut digest);
     Ok((ImageContent::Svg { tree: Arc::new(svg), natural }, ImageMeta::Svg(natural, digest.finish())))
