@@ -1202,7 +1202,6 @@ mod suite {
         }
     }
 
-    #[cfg(feature = "fast")]
     #[test]
     fn dynamic_texture_version_wraps_without_setting_anim_flag() {
         for (input, expected) in [

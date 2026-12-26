@@ -238,7 +238,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 保存失败：{}	Save failed: {}
 保存失败：{}：{}	Save failed: {}: {}
 保存失败：无效路径	Save failed: invalid path
-保存对话框失败（{}）	Save dialog failed ({})
 保存对话框线程异常	Save dialog thread failed
 保存导出文件夹失败：{}	Failed to save export folder: {}
 保存时更新修改时间	Update the modified time on save
@@ -865,7 +864,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 无法定位“文档”文件夹，无法创建示例笔记库。	Could not find the Documents folder to create the sample library.
 无法应用提议：{}	Could not apply proposal: {}
 无法打开 {name}：{err}	Can't open {name}: {err}
-无法打开保存对话框（{}）	Couldn't open save dialog ({})
 无法打开导出对话框（{}）	Cannot open export dialog ({})
 无法打开文件对话框（{}）	Couldn't open file dialog ({})
 无法撤销：“{name}”在改名后又有修改，未改动任何文件	Cannot undo: “{name}” was modified after renaming; no files were changed

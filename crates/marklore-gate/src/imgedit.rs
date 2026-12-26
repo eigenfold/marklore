@@ -314,16 +314,12 @@ fn divider_bounds(left: Bounds<Pixels>, right: Bounds<Pixels>) -> Option<Bounds<
 }
 
 impl Editor {
-    #[cfg(feature = "fast")]
     fn set_img_drag_fast(&mut self, pause: bool) {
         if self.img_edit.drag_paused_idle != pause {
             self.img_edit.drag_paused_idle = pause;
             self.list.pause_idle_measure(pause);
         }
     }
-
-    #[cfg(not(feature = "fast"))]
-    fn set_img_drag_fast(&mut self, _pause: bool) {}
 
     pub(crate) fn image_editing(&self) -> bool {
         self.editable && self.modes.mode == crate::modes::Mode::Edit

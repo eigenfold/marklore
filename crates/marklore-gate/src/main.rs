@@ -4,14 +4,8 @@
 //! block, Enter, Backspace, Tab and Shift+Tab, arrows, Ctrl+S to save.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(feature = "fast")]
 extern crate gpui_fast as gpui;
-#[cfg(feature = "fast")]
 extern crate gpui_fast_platform as gpui_platform;
-#[cfg(all(feature = "pre", not(feature = "fast")))]
-extern crate gpui_pre as gpui;
-#[cfg(all(feature = "pre", not(feature = "fast")))]
-extern crate gpui_pre_platform as gpui_platform;
 
 mod ai_runs;
 #[allow(unsafe_code)]
@@ -74,6 +68,9 @@ mod mathpop;
 mod memprof;
 mod menu_bar;
 mod modes;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod open_dialog;
 mod outline;
 #[cfg(unix)]
 #[allow(unsafe_code)]
@@ -87,10 +84,6 @@ mod pickers;
 mod propcard;
 mod quoteedit;
 mod rawdraw;
-#[cfg(windows)]
-#[cfg_attr(feature = "fast", allow(dead_code))]
-#[allow(unsafe_code)]
-mod save_dialog_pre;
 mod scroll_prefetch;
 mod scroll_trace;
 mod scrollbar;
@@ -1106,13 +1099,14 @@ fn main() {
         scroll_trace::start(cx);
         // Notes hold rows that are costly to render, so lists keep fewer of
         // them ready past the viewport than GPUI does, within a time budget.
-        #[cfg(feature = "fast")]
         cx.set_list_overscan(gpui::ListOverscan {
             viewports: 1.0,
             frame_budget: Some(std::time::Duration::from_micros(1500)),
         });
+        #[cfg(windows)]
+        gpui_fast_windows::set_save_overwrite_prompt(appshell::save_overwrite_prompt);
         let guard = single_guard.take();
-        let backend = if cfg!(feature = "fast") { "gpui-fast 0.1.24" } else { "gpui-pre 0.3.16" };
+        let backend = "gpui-fast 0.1.24";
         cx.set_global(AppHost {
             active_window: None,
             opening_window: true,

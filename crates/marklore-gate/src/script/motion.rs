@@ -80,7 +80,7 @@ pub(super) async fn present_measure(
     }
     let samples = crate::smooth_scroll::present_samples();
     let summary = crate::smooth_scroll::present_summary(samples.clone());
-    #[cfg(all(windows, feature = "fast"))]
+    #[cfg(windows)]
     let (steps, intervals) = {
         let period_ms = crate::motion::refresh_period().as_secs_f64() * 1000.0;
         let mut deltas = Vec::new();
@@ -113,7 +113,7 @@ pub(super) async fn present_measure(
         };
         (deltas.join(","), iv_summary)
     };
-    #[cfg(not(all(windows, feature = "fast")))]
+    #[cfg(not(windows))]
     let (steps, intervals) = (String::new(), String::new());
     crate::trace::flush();
     format!("present-measure {rest} -> {summary}; {intervals}; steps(dp:dr)=[{steps}]")

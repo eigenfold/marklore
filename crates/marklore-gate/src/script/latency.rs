@@ -100,7 +100,7 @@ fn summarize(kind: &str, samples: &[Sample]) -> String {
     )
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 async fn measure_one(
     cx: &mut AsyncApp,
     label: &str,
@@ -206,7 +206,7 @@ fn editor_drag_points(handle: &ActiveWindow, min_points: usize, cx: &App) -> Res
     Ok(pts)
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 async fn wait_scroll_settled(handle: &ActiveWindow, cx: &mut AsyncApp) {
     let deadline = Instant::now() + Duration::from_millis(SAMPLE_TIMEOUT_MS * 2);
     while Instant::now() < deadline {
@@ -218,7 +218,7 @@ async fn wait_scroll_settled(handle: &ActiveWindow, cx: &mut AsyncApp) {
     }
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 pub(super) async fn measure(
     root: WindowHandle<Shell>,
     handle: ActiveWindow,
@@ -241,7 +241,7 @@ pub(super) async fn measure(
 
 // Use visible, single-line plain paragraphs so interpolation stays over text
 // and does not exercise edge scrolling. Re-read after each previous release.
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 fn drag_span(handle: ActiveWindow, source: bool, across: bool, cx: &App) -> Result<(Point<Pixels>, Point<Pixels>), String> {
     let ed = handle.read(cx)?;
     let mut spans = Vec::new();
@@ -281,7 +281,7 @@ fn drag_span(handle: ActiveWindow, source: bool, across: bool, cx: &App) -> Resu
     Ok((spans[0].1, spans[if across { spans.len() - 1 } else { 0 }].2))
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, source: bool, cx: &mut AsyncApp) -> Result<String, String> {
     use gpui_fast_windows::present_stats::{qpc_now, qpc_to_ms, take_timings};
 
@@ -379,7 +379,7 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, source: boo
     Ok("continuous drag complete".into())
 }
 
-#[cfg(not(all(windows, feature = "fast")))]
+#[cfg(not(windows))]
 pub(super) async fn measure(
     _root: WindowHandle<Shell>,
     _handle: ActiveWindow,
@@ -387,10 +387,10 @@ pub(super) async fn measure(
     _arg: &str,
     _cx: &mut AsyncApp,
 ) -> Result<String, String> {
-    Err("latency-measure requires windows + fast feature".into())
+    Err("latency-measure requires windows".into())
 }
 
-#[cfg(all(windows, feature = "fast"))]
+#[cfg(windows)]
 async fn measure_all(
     root: WindowHandle<Shell>,
     handle: ActiveWindow,

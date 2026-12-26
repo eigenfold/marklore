@@ -13,15 +13,10 @@ workspace = true
 name = "marklore-gate"
 path = "src/main.rs"
 
-# L9: gpui-fast by default; `--no-default-features --features pre` builds the
-# same app on gpui-pre as the control.
 [features]
-default = ["fast"]
-fast = ["dep:gpui_fast", "dep:gpui_fast_platform", "dep:gpui_fast_windows"]
-pre = ["dep:gpui_pre", "dep:gpui_pre_platform", "dep:usvg"]
 # Tests drive the window from a script and read frames back without ever
 # showing it (src/script.rs). Not in release builds.
-shot = ["fast", "gpui_fast/test-support", "gpui_fast_platform/test-support"]
+shot = ["gpui_fast/test-support", "gpui_fast_platform/test-support"]
 
 [dependencies]
 marklore-ai = { path = "../marklore-ai" }
@@ -37,17 +32,15 @@ ratex-katex-fonts.workspace = true
 image = { version = "0.25.1", default-features = false }
 flate2 = "1"
 log = "0.4"
-gpui_fast = { package = "gpui-fast", version = "=0.1.24", optional = true }
+# L9: built on vendored gpui-fast.
+gpui_fast = { package = "gpui-fast", version = "=0.1.24" }
 # `font-kit` is CoreText on macOS; without it GPUI draws no text there. Other systems ignore it.
-gpui_fast_platform = { package = "gpui-fast-platform", version = "=0.1.24", features = ["font-kit"], optional = true }
-gpui_pre = { package = "gpui-pre", version = "=0.3.16", optional = true }
-gpui_pre_platform = { package = "gpui-pre-platform", version = "=0.3.16", optional = true }
-usvg = { version = "0.46", default-features = false, optional = true }
+gpui_fast_platform = { package = "gpui-fast-platform", version = "=0.1.24", features = ["font-kit"] }
 icu_segmenter = "2.4.0"
 
 # Present statistics for the glide log (vendored patch, vendor/PATCHES.md).
 [target.'cfg(windows)'.dependencies]
-gpui_fast_windows = { package = "gpui-fast-windows", version = "=0.1.24", optional = true }
+gpui_fast_windows = { package = "gpui-fast-windows", version = "=0.1.24" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_fast_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.24" }

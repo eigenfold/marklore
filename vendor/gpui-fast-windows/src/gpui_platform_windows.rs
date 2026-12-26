@@ -35,7 +35,10 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
-pub use platform::{SaveOverwriteInfo, WindowsPlatform, take_save_dialog_overwrite};
+pub use platform::{
+    SaveOverwriteInfo, SaveOverwritePrompt, WindowsPlatform, set_save_overwrite_prompt,
+    take_save_dialog_overwrite,
+};
 #[cfg(feature = "d3d11")]
 pub use gpui_renderer_d3d11::present_stats;
 #[cfg(feature = "d3d11")]

@@ -58,7 +58,7 @@ gpui-fast crates goes with them.
 
 - `src/gpui_platform_windows.rs` (marklore): re-exports
   `gpui_renderer_d3d11::{present_stats, window_theme}` (under `feature = "d3d11"`) and `SaveOverwriteInfo` /
-  `take_save_dialog_overwrite` so downstream callers keep stable imports.
+  `take_save_dialog_overwrite` / `set_save_overwrite_prompt` so downstream callers keep stable imports.
 - `src/window.rs` `render_to_image` and `present_to_image` (marklore,
   `test-support` only, used by the gate's scripted runs): a window that is
   never shown gets no `WM_SIZE`, so its render target stays 1×1 and the
@@ -141,7 +141,8 @@ gpui-fast crates goes with them.
   a Markdown/HTML filter (including `.mkd` and `.mdown`), `SetDefaultExtension`
   (`"md"`/`"html"`) from the suggested file name, returns `S_OK` from
   `OnFolderChanging`, and implements `OnOverwrite`/`OnFileOk`
-  (`take_save_dialog_overwrite`) with an explicit confirmation prompt so
+  (`take_save_dialog_overwrite`) with an explicit confirmation prompt, whose
+  words the app gives (`set_save_overwrite_prompt`), so
   approved target identities are scoped to the accepted submission and cleared
   when declined or changed.
 - `src/events.rs` `handle_ime_composition_inner` (marklore): an empty

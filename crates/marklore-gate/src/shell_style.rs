@@ -110,19 +110,10 @@ pub(crate) fn mono_font(cx: &App) -> Font {
 }
 
 /// OpenType features by tag and value (0 off, 1 on).
-#[cfg(feature = "fast")]
 pub(crate) fn font_features(features: &[([u8; 4], u32)]) -> gpui::FontFeatures {
     gpui::FontFeatures::new(
         features.iter().map(|&(tag, value)| (gpui::FontFeatureTag::expect_valid(tag), value)),
     )
-}
-
-/// OpenType features by tag and value (0 off, 1 on).
-#[cfg(not(feature = "fast"))]
-pub(crate) fn font_features(features: &[([u8; 4], u32)]) -> gpui::FontFeatures {
-    gpui::FontFeatures(std::sync::Arc::new(
-        features.iter().map(|(tag, value)| (String::from_utf8_lossy(tag).into_owned(), *value)).collect(),
-    ))
 }
 
 /// OpenType tabular figures (`tnum=1`) for chrome numeric counters (`DESIGN.md` §4).

@@ -609,86 +609,18 @@ fn reaim(g: &Grab, offset: Pixels, content: Pixels, view: Pixels, now: Instant) 
     (due && drifted(g, offset, content, view)).then(|| aim(g.f, content, view))
 }
 
-#[cfg(feature = "fast")]
 pub(crate) fn estimated_metrics(list: &ListState) -> (Pixels, Pixels, Pixels) {
     list.estimated_scroll_metrics()
 }
 
-#[cfg(not(feature = "fast"))]
-pub(crate) fn estimated_metrics(list: &ListState) -> (Pixels, Pixels, Pixels) {
-    let count = list.item_count();
-    let view = list.viewport_bounds().size.height;
-    if count == 0 {
-        return (px(0.0), px(0.0), view);
-    }
-    let mut sum = px(0.0);
-    let mut measured = 0usize;
-    for ix in 0..count {
-        if let Some(b) = list.bounds_for_item(ix) {
-            sum += b.size.height;
-            measured += 1;
-        }
-    }
-    let avg = if measured == 0 { px(24.0) } else { sum / measured as f32 };
-    let top = list.logical_scroll_top();
-    let mut before = px(0.0);
-    for ix in 0..top.item_ix.min(count) {
-        before += list.bounds_for_item(ix).map_or(avg, |b| b.size.height);
-    }
-    let offset = before + top.offset_in_item;
-    let content = sum + avg * (count - measured) as f32;
-    (offset, content, view)
-}
-
-#[cfg(feature = "fast")]
 pub(crate) fn scroll_to_estimated(list: &ListState, offset: Pixels) {
     list.scroll_to_estimated_offset(offset);
 }
 
-#[cfg(not(feature = "fast"))]
-pub(crate) fn scroll_to_estimated(list: &ListState, offset: Pixels) {
-    let count = list.item_count();
-    if count == 0 {
-        return;
-    }
-    if offset >= px(f32::MAX / 2.0) {
-        list.scroll_to_end();
-        return;
-    }
-    let mut sum = px(0.0);
-    let mut measured = 0usize;
-    for ix in 0..count {
-        if let Some(b) = list.bounds_for_item(ix) {
-            sum += b.size.height;
-            measured += 1;
-        }
-    }
-    let avg = if measured == 0 { px(24.0) } else { sum / measured as f32 };
-    let mut y = px(0.0);
-    let mut top = gpui::ListOffset::default();
-    for ix in 0..count {
-        let h = list.bounds_for_item(ix).map_or(avg, |b| b.size.height);
-        if y + h > offset || ix + 1 == count {
-            top = gpui::ListOffset {
-                item_ix: ix,
-                offset_in_item: (offset - y).max(px(0.0)).min(h),
-            };
-            break;
-        }
-        y += h;
-    }
-    list.scroll_to(top);
-}
-
-#[cfg(feature = "fast")]
 fn set_overdraw(list: &ListState, overdraw: Pixels) {
     list.set_overdraw(overdraw);
 }
 
-#[cfg(not(feature = "fast"))]
-fn set_overdraw(_list: &ListState, _overdraw: Pixels) {}
-
-#[cfg(feature = "fast")]
 pub(crate) fn with_item_height_hints(
     list: ListState,
     heights: impl IntoIterator<Item = Pixels>,
@@ -696,15 +628,6 @@ pub(crate) fn with_item_height_hints(
     list.with_item_height_hints(heights)
 }
 
-#[cfg(not(feature = "fast"))]
-pub(crate) fn with_item_height_hints(
-    list: ListState,
-    _heights: impl IntoIterator<Item = Pixels>,
-) -> ListState {
-    list
-}
-
-#[cfg(feature = "fast")]
 pub(crate) fn set_item_height_hints(
     list: &ListState,
     heights: impl IntoIterator<Item = Pixels>,
@@ -712,29 +635,12 @@ pub(crate) fn set_item_height_hints(
     list.set_item_height_hints(heights);
 }
 
-#[cfg(not(feature = "fast"))]
-pub(crate) fn set_item_height_hints(
-    _list: &ListState,
-    _heights: impl IntoIterator<Item = Pixels>,
-) {
-}
-
-#[cfg(feature = "fast")]
 fn scroll_delta_from(
     list: &ListState,
     prev: gpui::ListOffset,
     prev_gen: u64,
 ) -> (Option<Pixels>, gpui::ListOffset, u64) {
     list.scroll_delta_from(prev, prev_gen)
-}
-
-#[cfg(not(feature = "fast"))]
-fn scroll_delta_from(
-    list: &ListState,
-    _prev: gpui::ListOffset,
-    _prev_gen: u64,
-) -> (Option<Pixels>, gpui::ListOffset, u64) {
-    (None, list.logical_scroll_top(), 0)
 }
 
 #[cfg(test)]

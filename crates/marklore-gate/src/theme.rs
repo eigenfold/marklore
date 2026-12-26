@@ -457,7 +457,7 @@ pub fn apply_to_text_style(style: &mut TextStyle, p: &Palette) {
 }
 
 pub fn apply_window_theme(theme: Theme, cx: &gpui::App) {
-    #[cfg(all(windows, feature = "fast"))]
+    #[cfg(windows)]
     {
         let p = palette_for(theme);
         gpui_fast_windows::window_theme::set(theme.is_dark(), p.bg_rgb);
@@ -473,7 +473,7 @@ pub fn apply_window_theme(theme: Theme, cx: &gpui::App) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = cx;
-    #[cfg(not(any(all(windows, feature = "fast"), target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = theme;
 }
 

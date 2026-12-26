@@ -1043,15 +1043,11 @@ impl Shell {
         });
     }
 
-    #[cfg(feature = "fast")]
     pub(crate) fn set_tab_drag_fast(&self, pause: bool, cx: &gpui::App) {
         if let Some(ed) = self.editor() {
             ed.read(cx).list.pause_idle_measure(pause);
         }
     }
-
-    #[cfg(not(feature = "fast"))]
-    pub(crate) fn set_tab_drag_fast(&self, _pause: bool, _cx: &gpui::App) {}
 
     pub(crate) fn recompute_tab_drag_target(&self) {
         let Some((subject, x)) = self

@@ -1557,13 +1557,10 @@ impl Editor {
     pub(crate) fn set_window_live_resize(&self, active: bool, cx: &App) {
         self.modes.window_live_resize.set(active);
         self.images.read(cx).set_defer_svg_raster(active);
-        #[cfg(feature = "fast")]
-        {
-            self.list.set_live_resize(active);
-            self.list.pause_idle_measure(active);
-            if let Some(src) = &self.modes.source {
-                src.read(cx).list.set_live_resize(active);
-            }
+        self.list.set_live_resize(active);
+        self.list.pause_idle_measure(active);
+        if let Some(src) = &self.modes.source {
+            src.read(cx).list.set_live_resize(active);
         }
     }
 
@@ -1571,13 +1568,10 @@ impl Editor {
         self.modes.window_live_resize.set(false);
         let _ = self.images.read(cx).set_defer_svg_raster(false);
         if clear_list_live {
-            #[cfg(feature = "fast")]
-            {
-                self.list.set_live_resize(false);
-                self.list.pause_idle_measure(false);
-                if let Some(src) = &self.modes.source {
-                    src.read(cx).list.set_live_resize(false);
-                }
+            self.list.set_live_resize(false);
+            self.list.pause_idle_measure(false);
+            if let Some(src) = &self.modes.source {
+                src.read(cx).list.set_live_resize(false);
             }
         }
         if let Some(vp_w) = self.modes.pending_fluid_vp_w.take() {

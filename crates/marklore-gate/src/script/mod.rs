@@ -2105,7 +2105,7 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
         "open-dialog-guard-test" => {
             #[cfg(windows)]
             {
-                crate::save_dialog_pre::test_open_dialog_reentrancy_guard()?;
+                crate::open_dialog::test_open_dialog_reentrancy_guard()?;
                 Ok("ok".to_string())
             }
             #[cfg(not(windows))]
@@ -2620,11 +2620,7 @@ fn window_icon_step() -> Result<String, String> {
         fn DeleteObject(h: isize) -> i32;
     }
 
-    const GPUI_CLASS: &str = if cfg!(feature = "fast") {
-        "GpuiFast::Window"
-    } else {
-        "Zed::Window"
-    };
+    const GPUI_CLASS: &str = "GpuiFast::Window";
     const GCLP_HICON: i32 = -14;
     const GCLP_HICONSM: i32 = -34;
     const WM_GETICON: u32 = 0x007F;
