@@ -3165,7 +3165,12 @@ mod tests {
         let (src, vcx) = source_window(&mut cx, &"line\n\n".repeat(200));
         frame(vcx);
         let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
-        let place = |vcx: &mut gpui::VisualTestContext| src.read_with(vcx, |s, _| s.list.logical_scroll_top().item_ix);
+        let place = |vcx: &mut gpui::VisualTestContext| {
+            src.read_with(vcx, |s, _| {
+                let top = s.list.logical_scroll_top();
+                (top.item_ix, f32::from(top.offset_in_item))
+            })
+        };
         let (before, top) = (ed.read_with(vcx, |e, _| e.body_size), place(vcx));
         // The source fills the window: its middle is over the source text.
         let position = point(px(500.0), px(350.0));
@@ -3178,8 +3183,8 @@ mod tests {
             source: Default::default(),
         });
         frame(vcx);
-        assert_eq!(ed.read_with(vcx, |e, _| e.body_size), before - 1);
-        assert_eq!(place(vcx), top);
+        // Both at once: a failure shows whether the wheel scrolled instead.
+        assert_eq!((ed.read_with(vcx, |e, _| e.body_size), place(vcx)), (before - 1, top));
     }
 
     /// Presses in the view, then holds the button 200 px below its bottom edge.
