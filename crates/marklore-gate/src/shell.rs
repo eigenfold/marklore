@@ -1014,7 +1014,11 @@ impl Shell {
     }
 
     pub(crate) fn note_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
-        self.editor().map_or_else(Vec::new, |e| crate::breadcrumb::note_focus_handles(e.read(cx), cx))
+        match self.editor() {
+            Some(e) => crate::breadcrumb::note_focus_handles(e.read(cx), cx),
+            None if self.is_showing_start() => vec![self.start_contents.read(cx).focus_handle()],
+            None => Vec::new(),
+        }
     }
 
     pub(crate) fn capture_focus_origin(&mut self, window: &Window, cx: &App) {
@@ -1678,6 +1682,14 @@ impl Shell {
         self.apply_settings(s, window, cx);
     }
 
+    pub(crate) fn show_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar_visible {
+            let mut s = crate::settings::current();
+            s.library_placement = self.last_library_side;
+            self.apply_settings(s, window, cx);
+        }
+    }
+
     pub(crate) fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut s = crate::settings::current();
         if s.outline_placement == OutlinePlacement::Hidden {
@@ -1693,11 +1705,8 @@ impl Shell {
         if let Some(tree) = self.tree.as_mut() {
             tree.reveal(folder, cx);
         }
-        if !self.sidebar_visible {
-            self.toggle_sidebar(window, cx);
-        } else {
-            cx.notify();
-        }
+        self.show_sidebar(window, cx);
+        cx.notify();
     }
 
     pub(crate) fn open_settings(&mut self, page: Option<PageId>, window: &mut Window, cx: &mut Context<Self>) {

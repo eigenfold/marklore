@@ -107,6 +107,12 @@ impl IndexHoverState {
         Some((slot_ix, self.slot_origins.get(&slot_ix).copied(), self.slot_origins.len()))
     }
 
+    /// Where `painted`, a box of the row in slot `slot_ix`, is now that the slot is at `live`.
+    pub(super) fn moved_with_slot(&self, slot_ix: usize, painted: Bounds<Pixels>, live: Point<Pixels>) -> Option<Bounds<Pixels>> {
+        let origin = self.slot_origins.get(&slot_ix).copied()?;
+        Some(shift_bounds(painted, origin, live))
+    }
+
     pub(crate) fn record_slot_origin(&mut self, slot_ix: usize, origin: Point<Pixels>) {
         self.slot_origins.insert(slot_ix, origin);
     }

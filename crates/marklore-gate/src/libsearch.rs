@@ -1440,9 +1440,7 @@ impl Shell {
         if self.search.is_none() {
             return;
         }
-        if !self.sidebar_visible {
-            self.toggle_sidebar(window, cx);
-        }
+        self.show_sidebar(window, cx);
         let seed = self.editor().and_then(|e| selection_query(e.read(cx), window, cx));
         let Some(s) = self.search.as_ref() else { return };
         let input = s.input.clone();

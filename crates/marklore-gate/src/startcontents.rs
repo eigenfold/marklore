@@ -1012,6 +1012,10 @@ impl StartContents {
         }
     }
 
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     /// The start page left the window: what is shown next time is read again.
     pub(crate) fn hidden(&mut self, cx: &mut Context<Self>) {
         if !self.stale
@@ -2626,6 +2630,15 @@ mod tests {
             vcx.simulate_keystrokes("escape");
             assert!(vcx.update(|w, cx| sc.read(cx).focus.is_focused(w)));
         }
+        right_press(vcx, real);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            let ix = crate::treedialogs::find_tree_menu_entry(&s.tree_menu.as_ref().unwrap().items, "rename").unwrap();
+            assert!(s.activate_tree_menu_entry(ix, w, cx));
+            assert!(s.tree_input.read(cx).is_focused(w));
+            s.close_tree_dialog(w, cx);
+            assert!(sc.read(cx).focus.is_focused(w));
+        }));
+        vcx.run_until_parked();
         let sub = at("Part2", vcx);
         right_press(vcx, sub);
         check_menu(&shell, &folder, vcx);
@@ -2774,6 +2787,122 @@ mod tests {
                     if p.href == "Series.md" && c.href == "Child.md" && c.level == p.level + 1 && !c.missing
             )));
         });
+    }
+
+    /// A scroll moves the painted rows without painting them again.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_scrolled_index_row_opens_its_own_menu() {
+        use crate::indexview::IndexSlot;
+        use crate::modes::Mode;
+
+        let dir = fixture("index-menu-scroll");
+        let root = dir.path().canonicalize().unwrap();
+        let index = root.join("_目录.md");
+        let mut text = String::from("# Course\n\n");
+        for n in 0..80 {
+            std::fs::write(root.join(format!("N{n:02}.md")), "x\n").unwrap();
+            if n < 60 {
+                text.push_str(&format!("- [N{n:02}](N{n:02}.md)\n"));
+            }
+        }
+        std::fs::write(&index, text).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = menu_window(&root, &mut cx);
+        vcx.update(|w, cx| {
+            w.set_scroll_layers(true);
+            shell.update(cx, |s, cx| s.open(&index, w, cx));
+        });
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().unwrap().clone());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        draw(vcx);
+        // Where a slot is now, by the list and not by what was painted.
+        let live = |e: &crate::editor::Editor, is: &dyn Fn(&IndexSlot) -> bool| {
+            let slot = e.index_view.as_ref().unwrap().slots.iter().position(is).expect("a slot");
+            (slot, e.list.bounds_for_item(slot))
+        };
+        let row = |name: &'static str| move |slot: &IndexSlot| match slot {
+            IndexSlot::Entry(r) => r.href == name,
+            IndexSlot::UnlistedItem { child, .. } => child.name == name,
+            _ => false,
+        };
+        let center = |name: &'static str, vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| live(ed.read(cx), &row(name)).1.expect("a row on screen").center())
+        };
+
+        // Before the next paint: N15 is where N05 was painted.
+        let at = center("N05.md", vcx);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let by = live(e, &row("N15.md")).1.unwrap().top() - live(e, &row("N05.md")).1.unwrap().top();
+            e.list.scroll_by(by);
+            assert!(live(e, &row("N15.md")).1.unwrap().contains(&at));
+            assert!(e.try_open_index_ctx_menu(at, w, cx));
+        }));
+        vcx.run_until_parked();
+        check_menu(&shell, &root.join("N15.md"), vcx);
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+
+        // After a turn of the wheel.
+        let before = center("N25.md", vcx);
+        vcx.simulate_mouse_move(before, None, Default::default());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: before,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-100.0))),
+            ..Default::default()
+        });
+        draw(vcx);
+        let after = center("N25.md", vcx);
+        assert!(after.y < before.y, "the wheel moved the rows");
+        right_press(vcx, after);
+        check_menu(&shell, &root.join("N25.md"), vcx);
+        vcx.simulate_keystrokes("escape");
+        draw(vcx);
+
+        // By keyboard, a row that was scrolled away comes back for its menu.
+        vcx.simulate_click(after, Default::default());
+        draw(vcx);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.list.scroll_to_reveal_item(live(e, &row("N59.md")).0);
+            cx.notify();
+        }));
+        draw(vcx);
+        vcx.simulate_keystrokes("shift-f10");
+        check_menu(&shell, &root.join("N25.md"), vcx);
+        let menu_at = vcx.update(|_, cx| shell.read(cx).tree_menu.as_ref().unwrap().pos);
+        let row_at = center("N25.md", vcx);
+        assert!((menu_at.y - row_at.y).abs() < px(40.0), "{menu_at:?} is not at the row {row_at:?}");
+        vcx.simulate_keystrokes("escape");
+
+        // Rows that the page does not list.
+        let to_end = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.list.scroll_to_reveal_item(e.index_view.as_ref().unwrap().slots.len() - 1);
+                w.refresh();
+                cx.notify();
+            }));
+            draw(vcx);
+        };
+        to_end(vcx);
+        let toggle = vcx.update(|_, cx| {
+            ed.read(cx).index_view.as_ref().unwrap().shot_bounds.borrow().unlisted_toggle.expect("the toggle").center()
+        });
+        vcx.simulate_click(toggle, Default::default());
+        draw(vcx);
+        to_end(vcx);
+        let at = vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.list.scroll_by(px(-60.0));
+            let at = live(e, &row("N75.md")).1.expect("a row on screen").center();
+            assert!(e.try_open_index_ctx_menu(at, w, cx));
+            at
+        }));
+        vcx.run_until_parked();
+        check_menu(&shell, &root.join("N75.md"), vcx);
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree_menu.as_ref().unwrap().pos), at);
     }
 
     #[cfg(feature = "shot")]

@@ -2409,6 +2409,10 @@ fn open_row_menu(
     true
 }
 
+fn slot_at(ed: &Editor, ix: &IndexViewState, pos: Point<Pixels>) -> Option<usize> {
+    (0..ix.slots.len()).find(|&i| ed.list.bounds_for_item(i).is_some_and(|b| b.contains(&pos)))
+}
+
 pub(super) fn open_index_ctx_menu(
     this_ed: &mut Editor,
     pos: Point<Pixels>,
@@ -2416,9 +2420,9 @@ pub(super) fn open_index_ctx_menu(
     cx: &mut Context<Editor>,
 ) {
     let slot = this_ed.index_view.as_ref().and_then(|ix| {
-        let rows = ix.menu_row_bounds.get(this_ed.doc_rev())?;
-        let (id, _) = rows.iter().find(|(_, bounds)| bounds.contains(&pos))?;
-        slots::live_hierarchy(ix).index_of_id(id)
+        let slot = slot_at(this_ed, ix, pos)?;
+        let rows = slots::live_hierarchy(ix);
+        this_ed.index_row_bounds(&rows.row(slot)?.id).filter(|b| b.contains(&pos)).map(|_| slot)
     });
     if !open_row_menu(this_ed, slot, pos, false, window, cx) {
         open_index_ctx_menu_inner(this_ed, pos, true, window, cx);
@@ -2439,25 +2443,22 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
     {
         return false;
     }
-    let rev = this_ed.doc_rev();
-    let Some((focused_id, focused_bounds, slot_ix)) = this_ed.index_view.as_ref().and_then(|ix| {
+    let Some((focused_id, slot_ix)) = this_ed.index_view.as_ref().and_then(|ix| {
         let id = ix.focused_ix_id.clone()?;
         let slot_ix = slots::live_hierarchy(ix).index_of_id(&id);
-        let fb = ix.painted_row(&id, rev);
-        Some((id, fb, slot_ix))
+        Some((id, slot_ix))
     }) else {
         return false;
     };
-    let _ = focused_id;
-    let slot_bounds = slot_ix.and_then(|i| this_ed.list.bounds_for_item(i));
-    if focused_bounds.is_none() && slot_bounds.is_none() && let Some(i) = slot_ix {
-        if let Some(ix) = &this_ed.index_view && ix.hierarchy.len() == ix.slots.len() {
-            ix.hierarchy.reveal_index(i);
-        } else {
-            this_ed.list.scroll_to_reveal_item(i);
-        }
+    let viewport = this_ed.list.viewport_bounds();
+    let in_view = |i| this_ed.list.bounds_for_item(i).filter(|b| b.intersects(&viewport));
+    let mut slot_bounds = slot_ix.and_then(in_view);
+    if slot_bounds.is_none() && let Some(i) = slot_ix {
+        this_ed.list.scroll_to_reveal_item(i);
+        slot_bounds = in_view(i);
     }
-    let pos = index_row_menu_anchor(focused_bounds, slot_bounds, this_ed.list.viewport_bounds());
+    let focused_bounds = slot_bounds.and_then(|_| this_ed.index_row_bounds(&focused_id));
+    let pos = index_row_menu_anchor(focused_bounds, slot_bounds, viewport);
     if open_row_menu(this_ed, slot_ix, pos, true, window, cx) {
         return true;
     }
@@ -2491,9 +2492,7 @@ fn open_index_ctx_menu_inner(
     }
     let anchor_ctx = allow_prose_anchor.then(|| {
         this_ed.index_view.as_ref().and_then(|ix| {
-            let slot_ix = (0..ix.slots.len())
-                .find(|&i| this_ed.list.bounds_for_item(i).is_some_and(|b| b.contains(&pos)))?;
-            let IndexSlot::Prose { block_ix, .. } = ix.slots.get(slot_ix)? else {
+            let IndexSlot::Prose { block_ix, .. } = ix.slots.get(slot_at(this_ed, ix, pos)?)? else {
                 return None;
             };
             let spot = marklore_core::ctxanchor::anchor_spot_at_block(

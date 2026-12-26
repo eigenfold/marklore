@@ -1830,7 +1830,7 @@ pub(super) fn handle_index_activate(
                 }
                 (IndexSlot::Entry(row), IxRowAction::RelocateMissing) => {
                     let (Some(ei), Some(ln)) = (row.entry_index, row.line) else { return };
-                    let bounds = ix.painted_row(&row.ix_id, this_ed.doc_rev());
+                    let bounds = this_ed.index_row_bounds(&row.ix_id);
                     Activate::MissingRelocate(
                         ClickedRowTarget {
                             ix_id: row.ix_id.clone(),

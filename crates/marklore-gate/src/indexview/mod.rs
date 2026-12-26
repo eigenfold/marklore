@@ -2711,6 +2711,15 @@ impl Editor {
         self.set_mode(crate::modes::Mode::Edit, window, cx);
     }
 
+    /// Where index row `id` is now. Scrolling moves a row without painting it again.
+    pub(crate) fn index_row_bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
+        let ix = self.index_view.as_ref()?;
+        let slot = slots::live_hierarchy(ix).index_of_id(id)?;
+        let painted = ix.painted_row(id, self.doc_rev())?;
+        let live = self.list.bounds_for_item(slot)?;
+        ix.hover.borrow().moved_with_slot(slot, painted, live.origin)
+    }
+
     pub(crate) fn index_entry_source_range_at(
         &self,
         pos: Point<Pixels>,

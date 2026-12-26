@@ -1182,11 +1182,12 @@ impl Shell {
         &mut self, target: TreeMenuTarget, pos: Point<Pixels>, cancel_focus: Option<FocusHandle>,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
+        // Gives the keys back to what had them before the tab's menu.
+        self.close_tab_menu(true, window, cx);
         let previous_focus = match self.tree_menu.take() {
             Some(menu) if menu.focus.is_focused(window) => menu.previous_focus,
             _ => window.focused(cx),
         };
-        self.tab_ext.menu = None;
         self.hide_tab_preview(None, cx);
         let excluded = crate::settings::current().search_exclude;
         let items = build_tree_menu_entries(&target, self.tree_queue.last_move(), &excluded);
@@ -1528,9 +1529,7 @@ impl Shell {
         if self.is_search_results_shown() {
             self.clear_library_search(cx);
         }
-        if !self.sidebar_visible {
-            self.toggle_sidebar(window, cx);
-        }
+        self.show_sidebar(window, cx);
     }
 
     pub(crate) fn open_name_prompt(
