@@ -3012,7 +3012,7 @@ mod tests {
         for c in ['题', '正', '粗', '乙', '尾', '头', '格', '二'] {
             assert!(r.0.contains(&c), "{c} used");
         }
-        for c in ['题', '粗', '乙', '头', '二', '目'] {
+        for c in ['题', '粗', '乙', '头', '二', '纲'] {
             assert!(r.1.contains(&c), "{c} heavy");
         }
         for c in ['正', '尾', '格'] {
