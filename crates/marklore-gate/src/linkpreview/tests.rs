@@ -1162,8 +1162,8 @@ mod suite {
         let peek = vcx.update(|_, cx| {
             let host = NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),
-                on_open_note: Rc::new(|_, _, _, _| {}),
-                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_note: Rc::new(|_, _, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
                 on_open_diagram: Rc::new(|_, _, _| {}),
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, false, false)),

@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use crate::motion;
-use crate::shell_style::{motion as motion_style, sidebar};
+use crate::shell_style::motion as motion_style;
 
 #[derive(Clone)]
 struct ExcerptPaint {
