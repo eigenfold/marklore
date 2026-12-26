@@ -691,6 +691,8 @@ mod suite {
         let dir = library(name, &[("_目录.md", text.as_str())]);
         let (ed, vcx) = open_index(cx, dir.0.join("_目录.md"), text, IndexViewState::new(), mode);
         vcx.simulate_resize(size(px(900.0), px(700.0)));
+        // Past the threshold every folder starts closed: open `Outer`, then `Inner`.
+        fold(&ed, vcx, "Outer", false);
         fold(&ed, vcx, "Inner", false);
         (dir, ed, vcx)
     }
