@@ -59,8 +59,7 @@ pub(crate) struct HitEpoch {
     doc_rev: u64,
     mode: crate::modes::Mode,
     fold_rev: u64,
-    zoom_pct: u16,
-    vp_w_bits: u32,
+    body_size: u16,
     list_w_bits: u32,
     dpr_bits: u32,
     note_top_inset: Pixels,
@@ -2721,8 +2720,7 @@ impl Editor {
             doc_rev: self.doc_rev(),
             mode: self.modes.mode,
             fold_rev: self.modes.folds.rev(),
-            zoom_pct: self.zoom_pct,
-            vp_w_bits: self.last_vp_w.to_bits(),
+            body_size: self.body_size,
             list_w_bits: list_w.to_bits(),
             dpr_bits: self.style.dpr.to_bits(),
             note_top_inset: self.note_top_inset,
@@ -3065,14 +3063,13 @@ mod tests {
     }
 
     #[test]
-    fn hit_epoch_detects_dpr_viewport_editable_and_inset_changes() {
+    fn hit_epoch_detects_dpr_width_editable_and_inset_changes() {
         use super::HitEpoch;
         let base = HitEpoch {
             doc_rev: 3,
             mode: crate::modes::Mode::Edit,
             fold_rev: 1,
-            zoom_pct: 100,
-            vp_w_bits: 1280.0f32.to_bits(),
+            body_size: crate::settings::BODY_SIZE_DEFAULT,
             list_w_bits: 900.0f32.to_bits(),
             dpr_bits: 1.0f32.to_bits(),
             note_top_inset: px(0.0),
@@ -3081,7 +3078,6 @@ mod tests {
         };
         assert_eq!(base, base);
         assert_ne!(base, HitEpoch { dpr_bits: 1.5f32.to_bits(), ..base });
-        assert_ne!(base, HitEpoch { vp_w_bits: 900.0f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { list_w_bits: 860.0f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { editable: false, ..base });
         assert_ne!(base, HitEpoch { note_top_inset: px(36.0), ..base });

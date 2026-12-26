@@ -1559,7 +1559,6 @@ mod suite {
     fn index_rows_keep_tree_sizes_across_reading_sizes_and_widths() {
         use crate::indexrow::{RowKind, excerpt_size, row_look};
         use crate::settings::{self, Typeface};
-        use crate::shell_style::sidebar;
 
         let p = crate::theme::palette();
         let slots = vec![
@@ -1590,29 +1589,34 @@ mod suite {
         ];
         // The body still scales. Interface slots keep the space their controls use.
         let mut s = settings::current();
-        for nav in [10, 12, 14] {
-            s.navigation_size = nav;
-            for (zoom, width, face) in [
-                (50, 900.0, Typeface::Serif),
-                (80, 1280.0, Typeface::Balanced),
-                (100, 1280.0, Typeface::Balanced),
-                (150, 1280.0, Typeface::Balanced),
-                (200, 1920.0, Typeface::Serif),
+        for nav in [10, 12, 14, 16] {
+            s.ui_size = nav;
+            let ui = crate::shell_style::ui_scale_for(nav);
+            for (body_size, face) in [
+                (9, Typeface::Serif),
+                (14, Typeface::Balanced),
+                (18, Typeface::Balanced),
+                (27, Typeface::Balanced),
+                (36, Typeface::Serif),
             ] {
-                s.zoom = zoom;
+                s.body_size = body_size;
                 s.typeface = face;
                 settings::set(s.clone());
-                let layout = IndexLayout::read(settings::note_size_px(face, zoom, width));
+                let layout = IndexLayout::read(body_size as f32);
                 let folder = row_look(RowKind::Folder, false, layout.nav_size, p);
                 let note = row_look(RowKind::Note, false, layout.nav_size, p);
-                let tree = s.navigation_size as f32;
-                assert_eq!((folder.size, folder.line_height), (tree, sidebar::FOLDER_LINE));
-                assert_eq!((note.size, note.line_height), (tree, sidebar::NOTE_LINE));
+                let tree = s.ui_size as f32;
+                assert_eq!((folder.size, folder.line_height), (tree, ui.md.line_height));
+                assert_eq!((note.size, note.line_height), (tree, ui.md.line_height));
                 assert_eq!(excerpt_size(layout.nav_size), tree - 1.0);
                 let heights = estimate_slot_heights(
                     &slots, None, layout.note_px, 1.7, layout.nav_size, layout.col_w, IndexExcerptMode::Hover, None,
                 );
-                assert_eq!(heights, [56.0, 52.0, 49.0, 28.0, 21.0, 36.0].map(px));
+                let rh = ui.row_h;
+                assert_eq!(
+                    heights,
+                    [ui.sm.line_height + 40.0, ui.md.line_height + 32.0, 49.0, rh, 21.0, rh + 8.0].map(px)
+                );
             }
         }
     }
@@ -2032,28 +2036,11 @@ mod suite {
     }
 
     #[test]
-    fn index_hover_state_apply_fold_hover_and_quiet_clear() {
+    fn index_hover_state_shifts_with_its_slot_and_clears_quietly() {
         let mut st = super::super::hover::IndexHoverState::default();
-        assert!(st.apply_fold_hover("folder-a", false, false).is_none());
-        assert_eq!(st.hover_fold_key, None);
-
-        assert!(st.apply_fold_hover("folder-a", true, true).is_none());
-        assert_eq!(st.hover_fold_key.as_deref(), Some("folder-a"));
-        assert!(st.hover_fold_from_rail);
-
-        assert!(st.apply_fold_hover("folder-a", true, true).is_none());
-        assert!(st.apply_fold_hover("folder-b", false, false).is_none());
-        assert_eq!(st.hover_fold_key.as_deref(), Some("folder-a"));
-
-        st.apply_fold_hover("folder-a", false, true);
-        assert_eq!(st.hover_fold_key, None);
-        assert!(!st.hover_fold_from_rail);
-
         let bounds = gpui::Bounds::new(point(px(10.0), px(20.0)), gpui::size(px(300.0), px(28.0)));
         st.sync_geometry_sig((1, 0, 2), |_| None);
         st.record_slot_origin(0, point(px(0.0), px(100.0)));
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds);
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds);
         let shifted = super::super::hover::shift_bounds(
             bounds,
             point(px(0.0), px(100.0)),
@@ -2061,8 +2048,6 @@ mod suite {
         );
         assert_eq!(shifted.origin, point(px(10.0), px(-20.0)));
         assert_eq!(shifted.size, bounds.size);
-        st.sync_geometry_sig((1, 0, 2), |_| None);
-        assert!(st.apply_fold_hover("folder-a", true, true).is_none());
         st.sync_geometry_sig((2, 0, 2), |_| None);
         st.hover_row_ix_id = Some("ix-1".to_string());
         st.hover_excerpt_ix_id = Some("ix-1".to_string());
@@ -2554,19 +2539,6 @@ mod suite {
     }
 
     #[test]
-    fn hover_state_clears_cached_rails_while_fold_moves() {
-        let mut st = super::super::hover::IndexHoverState::default();
-        let bounds = gpui::Bounds::new(point(px(10.0), px(20.0)), gpui::size(px(300.0), px(28.0)));
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".into())], bounds);
-        st.record_twisty(0, "folder-a".into(), bounds, false);
-        assert!(!st.fold_moving);
-        let _ = st.set_fold_moving(true);
-        assert!(st.fold_moving);
-        let _ = st.set_fold_moving(false);
-        assert!(!st.fold_moving);
-    }
-
-    #[test]
     fn hovered_excerpt_survives_slot_changes_of_its_own_fold() {
         let mut st = super::super::hover::IndexHoverState::default();
         let bounds = gpui::Bounds::new(point(px(10.0), px(20.0)), gpui::size(px(300.0), px(28.0)));
@@ -2673,7 +2645,7 @@ mod suite {
             // The line holds a compact icon button in both modes, at every size.
             let line = run_header_line_h();
             assert!(line >= crate::icons::COMPACT_BOX);
-            assert!(line >= crate::shell_style::typography::CHROME_XS.line_height);
+            assert!(line >= crate::shell_style::ui_scale().xs.line_height);
             let est = |slots: &[IndexSlot]| {
                 estimate_slot_heights(
                     slots,
@@ -3218,9 +3190,9 @@ mod suite {
 
             let tw1 = f32::from(b.twisties.get(&group_a_id).expect("L1 twisty painted").center().x);
             let tw2 = f32::from(b.twisties.get(&child1_id).expect("L2 twisty painted").center().x);
-            // The guide runs down the right edge of its hit area, clear of the next twisty.
+            // The guide stands clear of the next twisty.
             let rail = b.rails.get(&group_a_fk).expect("rail 0 painted");
-            assert_eq!(rail.size.width, px(step));
+            assert_eq!(rail.size.width, px(crate::shell_style::sidebar::GUIDE));
             assert!(rail.right() <= b.twisties[&child1_id].left());
             assert_eq!(b.twisties[&child1_id].size, gpui::size(px(21.0), px(26.0)));
             let half_guide = crate::shell_style::sidebar::GUIDE * 0.5;

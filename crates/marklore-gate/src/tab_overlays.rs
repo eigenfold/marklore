@@ -21,7 +21,7 @@ use super::{
     TabMenuLeft, TabMenuRight, TabMenuState, TabMenuUp, step_color_index, tab_display_name,
     tab_menu_size,
 };
-use crate::ctxmenu::{EDGE, MenuRow, PAD, ROW_H, menu_panel, menu_separator, place_menu};
+use crate::ctxmenu::{EDGE, MenuRow, PAD, menu_panel, menu_separator, place_menu};
 use crate::floating::{
     FloatSpec, Side, mount_fading_in_window, mount_in_window, place_floating, record_bounds,
 };
@@ -32,7 +32,7 @@ use crate::linkpreview::{
 use crate::sections;
 use crate::shell::Shell;
 use crate::shell_style::{
-    elevation, radius, space, tab_preview as css, tabs as tab_css, typography, ui_font,
+    elevation, radius, space, tab_preview as css, tabs as tab_css, ui_font,
 };
 use crate::tabgroups::GroupColor;
 use crate::tabs::TabId;
@@ -395,8 +395,8 @@ impl Render for TabPreviewView {
 
         let p = crate::theme::palette();
         let theme = crate::theme::current();
-        let sm = typography::CHROME_SM;
-        let xs = typography::CHROME_XS;
+        let sm = crate::shell_style::ui_scale().sm;
+        let xs = crate::shell_style::ui_scale().xs;
 
         let name = tab_display_name(tab);
         let lib_root = shell.library_root_for(&tab.path);
@@ -522,8 +522,9 @@ impl Render for TabPreviewView {
             let end_ix = (start_ix + css::MAX_BLOCKS).min(doc.blocks.len());
             let blocks_ref: Vec<&marklore_core::Block> =
                 doc.blocks.iter().map(|e| &e.block).collect();
-            let places = sections::places(&blocks_ref, css::NOTE_PX);
-            p_style.size = px(css::NOTE_PX);
+            let note_px = crate::shell_style::ui_scale().xs.size;
+            let places = sections::places(&blocks_ref, note_px);
+            p_style.size = px(note_px);
             p_style.line_height = 1.6;
             let page_w = px(css::WIDTH - 2.0 * css::PAGE_PAD_X);
 
@@ -545,7 +546,7 @@ impl Render for TabPreviewView {
                     continue;
                 }
                 let place = places.get(b_ix).copied().unwrap_or_default();
-                let inner_w = (page_w - px(place.indent)).max(px(css::NOTE_PX * 8.0));
+                let inner_w = (page_w - px(place.indent)).max(px(note_px * 8.0));
                 let img_ctx = self.images.as_ref().map(|store| {
                     crate::images::ImageContext::for_note(
                         store.clone(),
@@ -837,7 +838,7 @@ impl Render for TabMenuView {
                     let mut row = div()
                         .id("tab-ctx-color-row")
                         .mx(px(PAD))
-                        .h(px(ROW_H))
+                        .h(px(crate::ctxmenu::row_h()))
                         .px(px(space::S2))
                         .rounded(px(radius::SM))
                         .when(row_kb, |d| d.bg(p.hover))
@@ -935,7 +936,7 @@ impl Render for TabMenuView {
 mod tests {
     use super::*;
     #[cfg(feature = "shot")]
-    use crate::ctxmenu::SEP_H;
+    use crate::ctxmenu::{SEP_H, row_h};
 
     #[test]
     fn characterize_tab_preview_placement_and_timings() {
@@ -1054,12 +1055,12 @@ mod tests {
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(4));
 
         // Hover row 0 selects it; hovering disabled row 3 does not select row 3.
-        let row0 = point(painted.center().x, painted.top() + px(PAD + ROW_H * 0.5));
+        let row0 = point(painted.center().x, painted.top() + px(PAD + row_h() * 0.5));
         vcx.simulate_mouse_move(row0, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(0));
         let row3 = point(
             painted.center().x,
-            painted.top() + px(PAD + ROW_H + SEP_H + ROW_H + ROW_H * 0.5),
+            painted.top() + px(PAD + row_h() + SEP_H + row_h() + row_h() * 0.5),
         );
         vcx.simulate_mouse_move(row3, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(0));
@@ -1131,14 +1132,14 @@ mod tests {
         assert!(right_x > painted.left() + expected_sz.width);
         let close_row = point(
             right_x,
-            painted.top() + px(PAD + 8.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 8.0 * row_h() + 2.0 * SEP_H + row_h() * 0.5),
         );
         vcx.simulate_mouse_move(close_row, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(10));
 
         let new_group_row = point(
             right_x,
-            painted.top() + px(PAD + 5.0 * ROW_H + SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 5.0 * row_h() + SEP_H + row_h() * 0.5),
         );
         vcx.simulate_mouse_move(new_group_row, None, gpui::Modifiers::default());
         assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(6));
@@ -1174,7 +1175,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -1203,11 +1204,11 @@ mod tests {
         });
         let close_row = point(
             painted.center().x,
-            painted.top() + px(PAD + 6.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 6.0 * row_h() + 2.0 * SEP_H + row_h() * 0.5),
         );
         let disabled_row = point(
             painted.center().x,
-            painted.top() + px(PAD + 7.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 7.0 * row_h() + 2.0 * SEP_H + row_h() * 0.5),
         );
 
         // Pressing on enabled CloseTab row (8) and releasing off the row cancels activation.
@@ -1258,7 +1259,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

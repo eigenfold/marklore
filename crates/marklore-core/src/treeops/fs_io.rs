@@ -2890,7 +2890,7 @@ pub fn create_entry_with_template(
     under: Option<&str>,
     drafts: &HashMap<String, String>,
     backups: &Path,
-    template: Option<(&str, crate::ctxanchor::LocalTimestamp)>,
+    template: Option<(&str, crate::localtime::LocalTime)>,
 ) -> Result<(PathBuf, ParentIndexChange), String> {
     let _lock = lock_tree_writes();
     create_entry_in(
@@ -2908,7 +2908,7 @@ pub(super) fn create_entry_in(
     under: Option<&str>,
     drafts: &HashMap<String, String>,
     backups: &Path,
-    template: Option<(&str, crate::ctxanchor::LocalTimestamp)>,
+    template: Option<(&str, crate::localtime::LocalTime)>,
     find_index: impl FnOnce(&Path) -> Option<SelectedIndex>,
 ) -> Result<(PathBuf, ParentIndexChange), String> {
     let folder_canon = ensure_inside_root(root, folder)?;

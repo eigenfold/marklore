@@ -14,7 +14,7 @@ use super::Editor;
 /// A file-backed editor on `text`, as a tab opens it (no window).
 pub(crate) fn test_editor(path: PathBuf, text: &str, cx: &mut App) -> Entity<Editor> {
     let style = test_style();
-    cx.new(|cx| Editor::from_text(path, text.into(), None, style, "test", 100, PathBuf::new(), cx))
+    cx.new(|cx| Editor::from_text(path, text.into(), None, style, "test", 18, PathBuf::new(), cx))
 }
 
 /// `test_editor` as the root of a window, which draws it whenever it is notified
@@ -28,7 +28,7 @@ pub(crate) fn test_editor_in_window(
     let style = test_style();
     let text = text.to_string();
     let window = cx.add_window(|_, cx| {
-        let mut ed = Editor::from_text(path, text.into(), None, style, "test", 100, PathBuf::new(), cx);
+        let mut ed = Editor::from_text(path, text.into(), None, style, "test", 18, PathBuf::new(), cx);
         init(&mut ed, cx);
         ed
     });
@@ -266,7 +266,7 @@ mod outside_presses {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (pane, vcx) = cx.add_window_view(|_, cx| {
             let editor = cx.new(|cx| {
-                Editor::from_text("Bar.md".into(), text, None, test_style(), "test", 100, PathBuf::new(), cx)
+                Editor::from_text("Bar.md".into(), text, None, test_style(), "test", 18, PathBuf::new(), cx)
             });
             cx.observe(&editor, |_, _, cx| cx.notify()).detach();
             Pane { editor }
@@ -340,7 +340,7 @@ mod drag {
     fn in_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext)) {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 100, PathBuf::new(), cx)
+            Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 18, PathBuf::new(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
@@ -546,6 +546,95 @@ mod drag {
             });
             assert!((thumb(vcx) - page).abs() < 0.01, "{} is not at {page}", thumb(vcx));
         });
+    }
+
+    /// A press beside the thumb brings its middle to the pointer and the page
+    /// to its place, and holds it; a press on the thumb moves nothing.
+    #[test]
+    fn a_press_on_the_track_takes_the_page_there() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        for mode in [Mode::Edit, Mode::Source] {
+            in_note(&text, mode, |ed, vcx| {
+                vcx.update(|_, cx| cx.set_reduce_motion(true));
+                let (list, bar) = ed.read_with(vcx, |e, cx| match e.modes.source.as_ref().filter(|_| mode == Mode::Source) {
+                    Some(src) => (src.read(cx).list.clone(), src.read(cx).scrollbar.clone()),
+                    None => (e.list.clone(), e.scrollbar.clone()),
+                });
+                // The thumb's top, height and centre, and how far down the page is, 0 to 1.
+                let now = |vcx: &mut gpui::VisualTestContext| {
+                    vcx.run_until_parked();
+                    let (top, h, _, x) = bar.snapshot().expect("the note is long");
+                    let (offset, content, view) = crate::scrollbar::estimated_metrics(&list);
+                    (top, h, x, offset / (content - view))
+                };
+                let pane = list.viewport_bounds();
+                let (top, h, x, _) = now(vcx);
+                assert!(x < pane.right() && x > pane.right() - px(crate::scrollbar::HIT_W), "{mode:?}: {x:?} in {pane:?}");
+                assert!(top >= pane.top() && top + h < pane.center().y, "{mode:?}: {top:?} in {pane:?}");
+
+                let on_thumb = point(x, top + h * 0.25);
+                vcx.simulate_mouse_down(on_thumb, MouseButton::Left, Modifiers::default());
+                assert_eq!((now(vcx).0, now(vcx).3), (top, 0.0), "{mode:?}: a press on the thumb");
+                vcx.simulate_mouse_up(on_thumb, MouseButton::Left, Modifiers::default());
+
+                let middle = point(x, pane.center().y);
+                vcx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::default());
+                let (top, h, _, page) = now(vcx);
+                assert!((top + h * 0.5 - middle.y).abs() < px(1.0), "{mode:?}: {top:?} + {h:?} / 2 at {middle:?}");
+                assert!((page - 0.5).abs() < 0.05, "{mode:?}: the page is at {page}");
+
+                let lower = point(x, middle.y + px(100.0));
+                vcx.simulate_mouse_move(lower, MouseButton::Left, Modifiers::default());
+                let (top, h, _, further) = now(vcx);
+                assert!((top + h * 0.5 - lower.y).abs() < px(1.0), "{mode:?}: dragged on to {top:?}");
+                assert!(further > page + 0.1, "{mode:?}: {page} to {further}");
+                vcx.simulate_mouse_up(lower, MouseButton::Left, Modifiers::default());
+
+                // Below the thumb's last place: as far as the track goes.
+                let end = point(x, pane.bottom() - px(4.0));
+                vcx.simulate_mouse_down(end, MouseButton::Left, Modifiers::default());
+                vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+                for _ in 0..12 {
+                    vcx.update(|w, cx| w.simulate_next_frame(cx));
+                    vcx.run_until_parked();
+                }
+                let last = list.item_count() - 1;
+                let bottom = list.bounds_for_item(last).unwrap_or_else(|| panic!("{mode:?}: the last row is in view")).bottom();
+                assert!(bottom <= pane.bottom() + px(1.0), "{mode:?}: the last row ends at {bottom:?}");
+                assert!(now(vcx).3 > 0.99, "{mode:?}: the page is at {}", now(vcx).3);
+            });
+        }
+    }
+
+    /// A thumb brought back to where the page is, before the page has moved
+    /// toward the press beside it, leaves the page there.
+    #[test]
+    fn a_thumb_brought_back_before_the_page_moves_leaves_it_there() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        for mode in [Mode::Edit, Mode::Source] {
+            in_note(&text, mode, |ed, vcx| {
+                vcx.update(|_, cx| cx.set_reduce_motion(false));
+                let (list, bar) = ed.read_with(vcx, |e, cx| match e.modes.source.as_ref().filter(|_| mode == Mode::Source) {
+                    Some(src) => (src.read(cx).list.clone(), src.read(cx).scrollbar.clone()),
+                    None => (e.list.clone(), e.scrollbar.clone()),
+                });
+                vcx.run_until_parked();
+                let (top, h, _, x) = bar.snapshot().expect("the note is long");
+                let pane = list.viewport_bounds();
+                let middle = point(x, pane.center().y);
+                vcx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::default());
+                // The middle of the thumb back where it was: the page's place.
+                let back = point(x, top + h * 0.5);
+                vcx.simulate_mouse_move(back, MouseButton::Left, Modifiers::default());
+                vcx.simulate_mouse_up(back, MouseButton::Left, Modifiers::default());
+                for _ in 0..30 {
+                    vcx.update(|w, cx| w.simulate_next_frame(cx));
+                    vcx.run_until_parked();
+                }
+                let (offset, _, _) = crate::scrollbar::estimated_metrics(&list);
+                assert_eq!(offset, px(0.0), "{mode:?}: the page went on toward the press");
+            });
+        }
     }
 
     /// Lines recorded at one width are not kept beside those of another.

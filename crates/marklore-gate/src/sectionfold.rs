@@ -35,6 +35,7 @@ use marklore_core::edit::TextPath;
 use marklore_core::footnotes::FootnoteIndex;
 
 use crate::editor::Editor;
+use crate::foldguide::{GuideTweens, HALF_HIT, HIT, guide_ink, lane, pointed};
 use crate::motion::{self, CHEVRON, HoverVisual, OverlayKey};
 
 /// Electron refuses to unfold a level that would show more than this many
@@ -45,9 +46,6 @@ pub const MAX_NEXT_ROWS: usize = 300;
 const NESTED_INSET: f32 = 18.0;
 /// `--section-axis`: the marker and rail centre, left of the heading text.
 const AXIS: f32 = 13.0;
-/// The marker's and the rail's hit box (`.fold`, `.section-rail`: 24 px).
-const HIT: f32 = 24.0;
-const HALF_HIT: f32 = HIT / 2.0;
 /// The marker's triangle box (`.fold::after`: 12 px).
 const MARK: f32 = 12.0;
 /// The rail's line starts this far below the marker's centre.
@@ -440,7 +438,7 @@ struct BreakRow {
 #[derive(Default)]
 struct RailLayerState {
     hot: Cell<Option<usize>>,
-    tweens: RefCell<HashMap<usize, motion::Tween<f32>>>,
+    tweens: GuideTweens<usize>,
     tweens_doc_rev: Cell<u64>,
     head0_offset: Cell<Option<(u64, u64, u32, bool, Pixels)>>,
     head0_inner_top: Cell<Option<(u64, u64, u32, bool, Pixels)>>,
@@ -513,16 +511,6 @@ impl FoldState {
 
     pub(crate) fn set_owner_id(&self, id: gpui::EntityId) {
         self.owner_id.set(Some(id));
-    }
-}
-
-fn guide_ink(p: &crate::theme::Palette, folded: bool, hot: bool) -> Hsla {
-    if hot {
-        p.accent.opacity(if folded { 0.75 } else { 0.55 })
-    } else if folded {
-        p.accent.opacity(0.45)
-    } else {
-        p.reading_ink.opacity(0.12)
     }
 }
 
@@ -1424,18 +1412,12 @@ struct RailHit {
 /// `.note-section` / `.section-rail` / `.fold` DOM hit regions (innermost /
 /// latest section in document order wins).
 fn hit_section(pos: Point<Pixels>, rails: &[RailHit], view_unoccluded: bool) -> Option<usize> {
-    if !view_unoccluded {
-        return None;
-    }
-    rails
-        .iter()
-        .rev()
-        .find(|r| {
-            r.marker_rect.is_some_and(|b| b.contains(&pos))
-                || r.rail_rect.contains(&pos)
-                || r.body_rect.contains(&pos)
-        })
-        .map(|r| r.section)
+    pointed(rails, view_unoccluded, |r| {
+        r.marker_rect.is_some_and(|b| b.contains(&pos))
+            || r.rail_rect.contains(&pos)
+            || r.body_rect.contains(&pos)
+    })
+    .map(|r| r.section)
 }
 
 #[derive(Clone, Copy)]
@@ -1608,16 +1590,8 @@ fn collect_rail_geoms(
         let hit_bottom = line_bottom.min(viewport.bottom());
         let body_top = sec_top.max(viewport.top());
         let body_bottom = sec_bottom.min(viewport.bottom()).max(body_top);
-        let marker_rect = marker_y.map(|my| {
-            Bounds::from_corners(
-                point(axis_x - px(HALF_HIT), my - px(HALF_HIT)),
-                point(axis_x + px(HALF_HIT), my + px(HALF_HIT)),
-            )
-        });
-        let rail_rect = Bounds::from_corners(
-            point(axis_x - px(HALF_HIT), body_top),
-            point(axis_x + px(HALF_HIT), body_bottom),
-        );
+        let marker_rect = marker_y.map(|my| lane(axis_x, my - px(HALF_HIT), my + px(HALF_HIT)));
+        let rail_rect = lane(axis_x, body_top, body_bottom);
         let box_left = col_left + px((head_place.indent - NESTED_INSET).max(0.0));
         let body_rect = Bounds::from_corners(point(box_left, body_top), point(col_right, body_bottom));
         let mut out_push_geom = |g: RailGeom| g;
@@ -1856,14 +1830,7 @@ impl gpui::Render for SectionRailView {
                 let out: Vec<DrawnRail> = geoms
                     .into_iter()
                     .map(|g| {
-                        let hit_rect = if g.hit_bottom > g.hit_top {
-                            Some(Bounds::from_corners(
-                                point(g.hit.axis_x - px(HALF_HIT), g.hit_top),
-                                point(g.hit.axis_x + px(HALF_HIT), g.hit_bottom),
-                            ))
-                        } else {
-                            None
-                        };
+                        let hit_rect = (g.hit_bottom > g.hit_top).then(|| lane(g.hit.axis_x, g.hit_top, g.hit_bottom));
                         let rail_hitbox = hit_rect.map(|rb| window.insert_hitbox(rb, HitboxBehavior::Normal));
                         DrawnRail {
                             hit: g.hit,
@@ -1919,89 +1886,14 @@ impl gpui::Render for SectionRailView {
                 );
                 rails_state.hot.set(hot);
 
-                let animate = motion::enabled(cx);
-                let mut any_running = false;
-                let mut amounts: Vec<f32> = Vec::with_capacity(rails.len());
-                if animate {
-                    // Section indices survive a fold and its settlement. Keep
-                    // the current hover tint across both layout revisions.
-                    if rails_state.tweens_doc_rev.replace(doc_rev) != doc_rev {
-                        rails_state.tweens.borrow_mut().clear();
-                    }
-                    let any_need_tick = {
-                        let tweens = rails_state.tweens.borrow();
-                        let hot_needs = hot.is_some_and(|s| tweens.get(&s).is_none_or(|tw| !tw.settled(1.0)));
-                        hot_needs
-                            || tweens.iter().any(|(&s, tw)| {
-                                let target = if hot == Some(s) { 1.0 } else { 0.0 };
-                                !tw.settled(target)
-                            })
-                    };
-                    if any_need_tick {
-                        let tick = motion::frame_tick(window, cx);
-                        let mut tweens = rails_state.tweens.borrow_mut();
-                        let mut keep: Vec<usize> = Vec::new();
-                        for r in &rails {
-                            let s = r.hit.section;
-                            let target = if hot == Some(s) { 1.0 } else { 0.0 };
-                            let (amount, running) = if let Some(tw) = tweens.get_mut(&s) {
-                                tw.sample_immediate(
-                                    target,
-                                    tick,
-                                    (CHEVRON, motion::EASE),
-                                    motion::mix_number,
-                                    || format!("section-rail-{s}"),
-                                )
-                            } else if target > 0.0 {
-                                let mut tw = motion::Tween::new(0.0);
-                                let res = tw.sample_immediate(
-                                    1.0,
-                                    tick,
-                                    (CHEVRON, motion::EASE),
-                                    motion::mix_number,
-                                    || format!("section-rail-{s}"),
-                                );
-                                tweens.insert(s, tw);
-                                res
-                            } else {
-                                (0.0, false)
-                            };
-                            any_running |= running;
-                            if hot == Some(s) || running || amount > 0.0 {
-                                keep.push(s);
-                            }
-                            amounts.push(amount);
-                        }
-                        for (&s, tw) in tweens.iter_mut() {
-                            if !rails.iter().any(|r| r.hit.section == s) {
-                                let target = if hot == Some(s) { 1.0 } else { 0.0 };
-                                let (a, running) = tw.sample_immediate(
-                                    target,
-                                    tick,
-                                    (CHEVRON, motion::EASE),
-                                    motion::mix_number,
-                                    || format!("section-rail-{s}"),
-                                );
-                                any_running |= running;
-                                if hot == Some(s) || running || a > 0.0 {
-                                    keep.push(s);
-                                }
-                            }
-                        }
-                        tweens.retain(|s, _| keep.contains(s));
-                        if any_running {
-                            window.request_animation_frame();
-                        }
-                    } else {
-                        for r in &rails {
-                            amounts.push(if hot == Some(r.hit.section) { 1.0 } else { 0.0 });
-                        }
-                    }
-                } else {
-                    for r in &rails {
-                        amounts.push(if hot == Some(r.hit.section) { 1.0 } else { 0.0 });
-                    }
+                // Section indices survive a fold and its settlement. Keep
+                // the current hover tint across both layout revisions.
+                if rails_state.tweens_doc_rev.replace(doc_rev) != doc_rev {
+                    rails_state.tweens.clear();
                 }
+                let lit = rails_state.tweens.sample(hot.as_ref(), "section-rail", window, cx);
+                let amounts: Vec<f32> =
+                    rails.iter().map(|r| lit.get(&r.hit.section).copied().unwrap_or(0.0)).collect();
                 #[cfg(feature = "shot")]
                 {
                     if hot != rails_state.last_painted_hot.get() {
@@ -2344,7 +2236,7 @@ pub(crate) fn render_preview_section_decor(
                         .id(("preview-sec-summary", s))
                         .flex_none()
                         .cursor_pointer()
-                        .text_size(px(crate::shell_style::typography::CHROME_XS.size))
+                        .text_size(px(crate::shell_style::ui_scale().xs.size))
                         .text_color(p.muted)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| sum_cb(s, cx))
@@ -2613,7 +2505,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                                 }
                             }
                             col = col.child(el);
-                            est_h += crate::shell_style::sidebar::ROW;
+                            est_h += crate::shell_style::ui_scale().row_h;
                             built += 1;
                         }
                     }
@@ -3471,7 +3363,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(false));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -3528,7 +3420,7 @@ mod tests {
         let src = NESTED_BREAK.replace("q\n\n---", "q[^a]\n\n[^a]: note\n\n---");
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let path = std::path::Path::new("Folder").join("index.md");
-            let mut ed = Editor::from_text(path, src, None, text_style(), "test", 100, Default::default(), cx);
+            let mut ed = Editor::from_text(path, src, None, text_style(), "test", 18, Default::default(), cx);
             ed.index_view = Some(crate::indexview::IndexViewState::new());
             ed
         });
@@ -3587,7 +3479,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -3651,7 +3543,7 @@ mod tests {
                 None,
                 text_style(),
                 "test",
-                100,
+                18,
                 Default::default(),
                 cx,
             );
@@ -3779,7 +3671,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(false));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), src.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), src.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -3865,7 +3757,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(false));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -4106,7 +3998,7 @@ mod tests {
                     None,
                     style,
                     "test",
-                    100,
+                    18,
                     std::path::PathBuf::new(),
                     cx,
                 )

@@ -20,10 +20,11 @@ use gpui::{
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::foldguide::{SlotGuide, guide_ink};
 use crate::icons::{self, Icon};
 use crate::motion::{self, FoldClip, FoldKey};
 use crate::scrollbar::{self, Scrollbar};
-use crate::shell_style::{index_page as ix_css, radius, sidebar, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{index_page as ix_css, radius, sidebar, space, tabular_nums, ui_font};
 use crate::theme::Palette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,8 +632,9 @@ pub(crate) fn render_fold_clip(
     let frame = motion::fold_state(owner, &key)?;
     let build = frame.need_measure || (frame.cur_h > 0.5 && frame.cur_opacity > 0.001);
     let content = if build && child_count > 0 {
-        let max_b = viewport_h + sidebar::ROW * 2.0;
-        let budget = if frame.need_measure { max_b } else { (frame.cur_h + sidebar::ROW * 2.0).min(max_b) };
+        let rh = crate::shell_style::ui_scale().row_h;
+        let max_b = viewport_h + rh * 2.0;
+        let budget = if frame.need_measure { max_b } else { (frame.cur_h + rh * 2.0).min(max_b) };
         let (mut col, mut est_h) = (div().w_full().flex().flex_col(), 0.0f32);
         for i in 0..child_count {
             if est_h >= budget && i >= 1 {
@@ -654,10 +656,11 @@ pub(crate) fn excerpt_size(nav_size: f32) -> f32 {
 
 /// Only a visible excerpt below the title adds to the tree row.
 pub(crate) fn row_height(excerpt_lines: f32) -> f32 {
+    let ui = crate::shell_style::ui_scale();
     if excerpt_lines > 0.0 {
-        sidebar::ROW + ix_css::EXCERPT_BELOW_MT + sidebar::NOTE_LINE * excerpt_lines
+        ui.row_h + ix_css::EXCERPT_BELOW_MT + ui.md.line_height * excerpt_lines
     } else {
-        sidebar::ROW
+        ui.row_h
     }
 }
 
@@ -802,12 +805,13 @@ pub(crate) struct RowLook {
 
 /// `unlisted`: the index leaves the row out, which only mutes its ink.
 pub(crate) fn row_look(kind: RowKind, unlisted: bool, nav_size: f32, p: &Palette) -> RowLook {
+    let ui = crate::shell_style::ui_scale();
     let (size, line_height, weight, ink) = match kind {
-        RowKind::Folder => (nav_size, sidebar::FOLDER_LINE, FontWeight::SEMIBOLD, p.ink),
-        RowKind::Note => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.ink),
-        RowKind::Missing => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.danger),
+        RowKind::Folder => (nav_size, ui.md.line_height, FontWeight::SEMIBOLD, p.ink),
+        RowKind::Note => (nav_size, ui.md.line_height, sidebar::ROW_WEIGHT, p.ink),
+        RowKind::Missing => (nav_size, ui.md.line_height, sidebar::ROW_WEIGHT, p.danger),
         RowKind::UnlistedGroup => {
-            let xs = typography::CHROME_XS;
+            let xs = ui.xs;
             (xs.size, xs.line_height, xs.weight, p.muted)
         }
     };
@@ -823,26 +827,23 @@ pub(crate) fn rail_axis_x_px(anc_depth: usize) -> f32 {
 pub(crate) fn render_twisty(
     twisty_id: SharedString,
     arrow_id: SharedString,
-    tw_grp: SharedString,
     expandable: bool,
     closed: bool,
-    lit: bool,
+    fold_key: &str,
+    guide: Option<&SlotGuide>,
     p: &Palette,
-    on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] on_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>>,
 ) -> AnyElement {
-    let marker_col = if lit { p.ink } else { p.muted };
     if expandable {
-        let hover_fg = p.ink;
+        let marker_col = p.muted;
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut tw = div()
             .id(twisty_id)
-            .group(tw_grp.clone())
             .relative()
             .flex_none()
             .w(px(ix_css::TWISTY_W))
-            .h(px(ix_css::INNER_H))
+            .h(px(crate::shell_style::ui_scale().index_inner_h))
             .pl(px(sidebar::ROW_LEFT))
             .pr(px(sidebar::ARROW_GAP))
             .rounded(px(radius::SM))
@@ -852,9 +853,8 @@ pub(crate) fn render_twisty(
             .cursor_pointer()
             .child(motion::disclosure(arrow_id, !closed, move |_| {
                 icons::icon(Icon::ChevronRight, sidebar::ARROW_SIZE, marker_col)
-                    .group_hover(tw_grp, move |s| s.text_color(hover_fg))
             }))
-            .on_hover(move |on, window, cx| on_hover(*on, window, cx))
+            .children(guide.map(|guide| guide.triangle(fold_key, closed)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
@@ -876,7 +876,7 @@ pub(crate) fn render_twisty(
         div()
             .flex_none()
             .w(px(ix_css::TWISTY_W))
-            .h(px(ix_css::INNER_H))
+            .h(px(crate::shell_style::ui_scale().index_inner_h))
             .into_any_element()
     }
 }
@@ -884,7 +884,7 @@ pub(crate) fn render_twisty(
 pub(crate) fn render_folder_icon(p: &Palette) -> AnyElement {
     div()
         .flex_none()
-        .h(px(ix_css::INNER_H))
+        .h(px(crate::shell_style::ui_scale().index_inner_h))
         .mr(px(sidebar::ARROW_GAP))
         .flex()
         .items_center()
@@ -926,7 +926,7 @@ pub(crate) fn render_title(
 }
 
 pub(crate) fn render_missing_tag(p: &Palette, cx: &App) -> AnyElement {
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .flex_none()
         .px(px(space::S1))
@@ -947,7 +947,7 @@ pub(crate) fn render_count(
     p: &Palette,
     cx: &App,
 ) -> AnyElement {
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let label = marklore_core::i18n::t_plural(count, "{n} 页", "{n} page", "{n} pages");
     let cnt = div()
         .flex_none()
@@ -962,57 +962,32 @@ pub(crate) fn render_count(
                 .when(focused, |f| f.opacity(0.0))
         })
         .child(label);
-    div().flex_none().ml_auto().h(px(ix_css::INNER_H)).flex().items_center().child(cnt).into_any_element()
+    div().flex_none().ml_auto().h(px(crate::shell_style::ui_scale().index_inner_h)).flex().items_center().child(cnt).into_any_element()
 }
 
+/// The row's piece of the line of each folder it is in, at rest. `guide` gets
+/// their places, and `foldguide::render_row_guides` lights them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_ancestor_rails(
-    id_prefix: &str,
-    row_id: &str,
     ancestor_rails: &[(usize, String)],
-    hover_fold_key: Option<&str>,
+    guide: Option<&SlotGuide>,
     p: &Palette,
-    on_hover: impl Fn(String, bool, &mut Window, &mut App) + Clone + 'static,
-    on_click: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
     #[cfg(feature = "shot")] on_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>>,
 ) -> Vec<AnyElement> {
-    // Use the whole indent for the rail, ending where the child row starts.
-    let mut rails = Vec::with_capacity(ancestor_rails.len());
-    for (anc_depth, anc_key) in ancestor_rails {
-        let rail_lit = hover_fold_key == Some(anc_key.as_str());
-        let rail_col = if rail_lit { p.accent } else { p.line };
-        let fk = anc_key.clone();
-        let fk_h = anc_key.clone();
-        let hover_cb = on_hover.clone();
-        let click_cb = on_click.clone();
+    let mut rails = Vec::with_capacity(ancestor_rails.len() + 1);
+    for ancestor in ancestor_rails {
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut rail_el = div()
-            .id(SharedString::from(format!("{id_prefix}:{row_id}:{anc_depth}")))
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(indent_px(*anc_depth)))
-            .w(px(indent_px(1)))
-            .cursor_pointer()
-            .on_hover(move |on, window, cx| hover_cb(fk_h.clone(), *on, window, cx))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                click_cb(fk.clone(), window, cx);
-            })
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right_0()
-                    .w(px(sidebar::GUIDE))
-                    .bg(rail_col),
-            );
+            .left(px(rail_axis_x_px(ancestor.0)))
+            .w(px(sidebar::GUIDE))
+            .bg(guide_ink(p, false, false));
         #[cfg(feature = "shot")]
         if let Some(cb) = &on_bounds {
             let cb = cb.clone();
-            let rkey = anc_key.clone();
+            let rkey = ancestor.1.clone();
             rail_el = rail_el.child(
                 canvas(
                     |_, _, _| (),
@@ -1023,6 +998,9 @@ pub(crate) fn render_ancestor_rails(
             );
         }
         rails.push(rail_el.into_any_element());
+    }
+    if !ancestor_rails.is_empty() {
+        rails.extend(guide.map(|guide| guide.lines(ancestor_rails)));
     }
     rails
 }
@@ -1054,7 +1032,7 @@ pub(crate) fn row_shell(
         .flex()
         .flex_row()
         .when(below, |d| d.items_start())
-        .when(!below, |d| d.h(px(sidebar::ROW)).items_center())
+        .when(!below, |d| d.h(px(crate::shell_style::ui_scale().row_h)).items_center())
         .when(clickable, |d| d.cursor_pointer())
 }
 
@@ -1134,7 +1112,7 @@ mod tests {
         assert_eq!(row_height(0.0), 28.0);
         assert_eq!(row_height(1.0), 49.0);
         assert_eq!(row_height(2.0), 69.0);
-        assert_eq!(ix_css::INNER_H + 2.0 * ix_css::ROW_BORDER, sidebar::ROW);
+        assert_eq!(crate::shell_style::ui_scale().index_inner_h + 2.0 * ix_css::ROW_BORDER, crate::shell_style::ui_scale().row_h);
         assert_eq!(ix_css::TWISTY_W, 21.0);
     }
 

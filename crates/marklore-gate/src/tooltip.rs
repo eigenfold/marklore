@@ -56,7 +56,7 @@ pub const MAX_WIDTH: f32 = 360.0;
 pub fn surface(content: AnyElement, cx: &App) -> Div {
     let theme = crate::theme::current();
     let p = crate::theme::palette_for(theme);
-    let sm = crate::shell_style::typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let d = crate::shell_style::elevation::apply_depth(
         div()
             .relative()
@@ -171,7 +171,7 @@ impl Render for Tooltip {
 }
 
 fn meta_row(title: SharedString, meta: SharedString) -> Div {
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .flex()
         .items_center()
@@ -417,8 +417,8 @@ pub fn link_tip_content(
     cx: &App,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let sm = crate::shell_style::typography::CHROME_SM;
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let sm = crate::shell_style::ui_scale().sm;
+    let xs = crate::shell_style::ui_scale().xs;
     let gap = crate::shell_style::space::INSET_HAIR;
     let mut col = div().flex().flex_col().gap(px(gap));
     if let Some(title) = title.filter(|s| !s.is_empty()) {
@@ -466,8 +466,8 @@ pub fn estimate_tip_size(
     let max_inner = MAX_WIDTH - h_chrome;
     let ui_font = crate::shell_style::ui_font(cx);
     let mono_font = crate::shell_style::mono_font(cx);
-    let sm = crate::shell_style::typography::CHROME_SM;
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let sm = crate::shell_style::ui_scale().sm;
+    let xs = crate::shell_style::ui_scale().xs;
     let gap = crate::shell_style::space::INSET_HAIR;
     let measure_line =
         |text: &str, font: gpui::Font, step: crate::shell_style::typography::TypeStep, window: &mut Window| -> (f32, f32) {

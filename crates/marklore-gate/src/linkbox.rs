@@ -26,6 +26,7 @@ actions!(
         LinkBoxTab,
         LinkBoxShiftTab,
         LinkBoxActivate,
+        LinkBoxOpenNewTab,
         LinkBoxCancel,
         LinkBoxSwallow
     ]
@@ -45,6 +46,7 @@ pub(crate) fn ensure_keys_bound(cx: &mut App) {
         KeyBinding::new("tab", LinkBoxTab, lb),
         KeyBinding::new("shift-tab", LinkBoxShiftTab, lb),
         KeyBinding::new("enter", LinkBoxActivate, lb),
+        KeyBinding::new("ctrl-enter", LinkBoxOpenNewTab, lb),
         KeyBinding::new("space", LinkBoxActivate, lb),
         KeyBinding::new("escape", LinkBoxCancel, lb),
         // Overrides find::bind_keys LinkInput tab/shift-tab when inside LinkBox.
@@ -415,16 +417,20 @@ impl Editor {
 
     pub(crate) fn activate_link_box_control(
         &mut self,
+        disposition: OpenDisposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ctrl = self.link_box.as_ref().and_then(|b| b.focused_control);
+        if disposition == OpenDisposition::NewTab && ctrl != Some(LinkBoxFocus::Open) {
+            return;
+        }
         match ctrl {
             Some(LinkBoxFocus::Apply) => self.apply_link_box(window, cx),
             Some(LinkBoxFocus::Open) => {
                 if let Some(href) = self.link_box.as_ref().map(|b| b.target.href.clone()) {
                     self.close_link_box(true, window, cx);
-                    self.open_link(&href, crate::editor::OpenDisposition::Default, window, cx);
+                    self.open_link(&href, disposition, window, cx);
                 }
             }
             Some(LinkBoxFocus::Remove) => {
@@ -500,14 +506,14 @@ impl Editor {
         };
         let est = size(
             px(est_w),
-            px(crate::shell_style::layout::ROW_H + 2.0 * crate::shell_style::space::S1),
+            px(crate::shell_style::ui_scale().row_h + 2.0 * crate::shell_style::space::S1),
         );
         let viewport = self.popup_viewport(window);
         let avoid = self.popup_avoid(Popup::LinkBox);
         let spec = link_box_spec(state.anchor_rect, est, viewport, &avoid);
         let danger = p.danger;
         let danger_soft = p.danger_soft;
-        let md = crate::shell_style::typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let active_ctrl = (state.focus.is_focused(window) && focus::visible(window))
             .then_some(state.focused_control)
             .flatten();
@@ -517,7 +523,7 @@ impl Editor {
                 .id(id)
                 .relative()
                 .flex_none()
-                .h(px(crate::shell_style::layout::ROW_H))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .px(px(crate::shell_style::space::S2))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()
@@ -552,7 +558,11 @@ impl Editor {
             }))
             .on_action(cx.listener(|e, _: &LinkBoxActivate, w, cx| {
                 cx.stop_propagation();
-                e.activate_link_box_control(w, cx);
+                e.activate_link_box_control(OpenDisposition::Default, w, cx);
+            }))
+            .on_action(cx.listener(|e, _: &LinkBoxOpenNewTab, w, cx| {
+                cx.stop_propagation();
+                e.activate_link_box_control(OpenDisposition::NewTab, w, cx);
             }))
             .on_action(cx.listener(|e, _: &LinkBoxCancel, w, cx| {
                 cx.stop_propagation();

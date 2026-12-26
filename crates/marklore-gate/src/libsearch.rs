@@ -43,7 +43,7 @@ use crate::linkpreview::{
     PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekStepControl, PeekTrigger,
 };
 use crate::shell::Shell;
-use crate::shell_style::{motion, radius, search as css, space, typography, ui_font};
+use crate::shell_style::{motion, radius, search as css, space, ui_font};
 
 actions!(library_search, [SearchLibrary, ResultUp, ResultDown, ResultOpen, ResultOpenNewTab, ResultPeek, InputPeek, ResultLeave, ResultSwallow]);
 
@@ -1202,7 +1202,7 @@ impl Shell {
         if self.active_path() != Some(path.as_path()) {
             return;
         }
-        self.recent_add(&path);
+        self.recent_add(&path, cx);
         if let (Some((line, column, term)), Some(ed)) = (target, self.editor().cloned()) {
             ed.update(cx, |e, cx| e.reveal_search_hit(line, column, &term, window, cx));
         }
@@ -1277,9 +1277,7 @@ impl Shell {
             }),
         });
         let weak_open = cx.weak_entity();
-        let open_path = path.clone();
-        let on_open: Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)> = Rc::new(move |disposition, window, cx| {
-            let open_path = open_path.clone();
+        let on_open: Rc<dyn Fn(PathBuf, OpenDisposition, &mut Window, &mut App)> = Rc::new(move |open_path, disposition, window, cx| {
             let target = target.clone();
             let _ = weak_open.update(cx, |shell, cx| {
                 shell.open_search_target(open_path, target, row_ix, disposition, window, cx);
@@ -1511,8 +1509,9 @@ fn search_box(s: &LibrarySearch, focus: SearchFocus, cx: &Context<Shell>) -> Any
 
 fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, cx: &Context<Shell>) -> AnyElement {
     let p = crate::theme::palette();
-    let nav = crate::settings::current().navigation_size as f32;
-    let (xs, sm) = (typography::CHROME_XS, typography::CHROME_SM);
+    let ui = crate::shell_style::ui_scale();
+    let (xs, sm) = (ui.xs, ui.sm);
+    let nav = sm.size;
     let active = shell.active_path();
     // The result whose preview card is open stays lit while the pointer is on the card.
     let peek_open = shell.note_peek().read(cx).list_row();
@@ -1990,6 +1989,30 @@ mod tests {
     use super::*;
     use marklore_index::query::Hit;
 
+    #[cfg(feature = "shot")]
+    impl LibrarySearch {
+        pub(crate) fn show_test_hit(&mut self, path: &Path) {
+            let result = NoteResult {
+                path: path.to_string_lossy().into_owned(),
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                title: None,
+                name_hit: false,
+                count: 1,
+                hits: vec![hit(3, false, "", "target")],
+            };
+            let terms = vec!["target".to_owned()];
+            let mut shown = Shown {
+                query: "target".into(), terms: terms.clone(), titles: vec![None], folders: vec![None],
+                found: Results { terms, total: 1, results: vec![result] },
+                notes: Vec::new(), rows: Vec::new(), info: Vec::new(),
+                no_roots_notice: false, outside_root: None, outside_from: 1,
+            };
+            rebuild_shown_rows(&mut shown, &self.expanded);
+            self.shown = Some(shown);
+            self.sync_hierarchy();
+        }
+    }
+
     fn hit(line: u32, heading: bool, section: &str, text: &str) -> Hit {
         Hit { line, column: 1, section: section.into(), heading, snippet: vec![(text.into(), false)] }
     }
@@ -2457,7 +2480,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -2738,7 +2761,7 @@ mod tests {
                 Default::default(),
                 crate::editor::state_tests::test_style(),
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -3038,7 +3061,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test-libsearch-results-pin",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

@@ -7,7 +7,7 @@ mod common;
 use common::rust_lex::{K_CHAR, K_IDENT, K_NUM, K_STR, K_STR_ESC, Tok, lex};
 
 const BASELINE_REL: &str = "scripts/arch-audit-baseline.txt";
-const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter"];
+const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter", "local-time"];
 
 fn parse_int(raw: &str) -> Option<u64> {
     let mut s = raw.replace('_', "");
@@ -177,6 +177,7 @@ struct FileScan {
     win_prefix: usize,
     lock_retry: usize,
     frontmatter: usize,
+    local_time: usize,
 }
 
 fn strip_cfg_test_mods(
@@ -746,6 +747,24 @@ fn scan_file(
                         })
                 }) {
                     sc.lock_retry += 1;
+                }
+            } else if matches!(id, "GetLocalTime" | "SystemTimeToTzSpecificLocalTime" | "localtime_r" | "localtime_s") {
+                sc.local_time += 1;
+            } else if id == "chrono" && adj2(toks, i + 1, b':', b':') && i + 3 < toks.len() {
+                let next_id = |idx: usize| toks.get(idx).and_then(|tk| tk.ident(src)).map(|s| s.strip_prefix("r#").unwrap_or(s));
+                if next_id(i + 3) == Some("Local")
+                    || (next_id(i + 3) == Some("offset")
+                        && adj2(toks, i + 4, b':', b':')
+                        && next_id(i + 6) == Some("Local"))
+                {
+                    sc.local_time += 1;
+                } else if toks[i + 3].kind == b'{' {
+                    let close = match_delim(toks, i + 3, b'{', b'}');
+                    for j in (i + 4)..close {
+                        if next_id(j) == Some("Local") && next_id(j - 1) != Some("as") {
+                            sc.local_time += 1;
+                        }
+                    }
                 }
             } else if fm_consts.contains(id) && let Some(ps) = path_start(toks, i) && is_comparison_or_match_span(src, toks, ps, i) {
                 sc.frontmatter += 1;
@@ -1421,6 +1440,7 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
         if sc.win_prefix > 0 && !owners["win-prefix"].contains(rel) { m.insert(format!("pat:win-prefix:{rel}"), sc.win_prefix); }
         if sc.lock_retry > 0 && !owners["lock-retry"].contains(rel) { m.insert(format!("pat:lock-retry:{rel}"), sc.lock_retry); }
         if sc.frontmatter > 0 && !owners["frontmatter"].contains(rel) { m.insert(format!("pat:frontmatter:{rel}"), sc.frontmatter); }
+        if sc.local_time > 0 && !owners["local-time"].contains(rel) { m.insert(format!("pat:local-time:{rel}"), sc.local_time); }
     }
     let mut test_toks = Vec::with_capacity(4096);
     for rel in &test_files {
@@ -1474,6 +1494,7 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
             let hint = if k.starts_with("allow:") { "Do not add guarded #[allow]/#[expect] suppressions; route side effects through AGENTS.md OWNERS." }
                 else if k.starts_with("pat:win-prefix:") { "Route \\\\?\\ and //?/ stripping through AGENTS.md OWNERS 'win-prefix'." }
                 else if k.starts_with("pat:lock-retry:") { "Route sharing/lock-violation (32/33) retries through AGENTS.md OWNERS 'lock-retry'." }
+                else if k.starts_with("pat:local-time:") { "Route local-time reads through AGENTS.md OWNERS 'local-time' (crates/marklore-core/src/localtime.rs)." }
                 else { "Route YAML frontmatter '---' parsing through AGENTS.md OWNERS 'frontmatter'." };
             errs.push(format!("ARCH AUDIT FAIL: {k} = {cv} (baseline {bv}). {hint}"));
         }
@@ -1545,7 +1566,7 @@ mod fixture_tests {
     }
     impl Drop for ScratchRepo { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
-    const VALID_AGENTS: &str = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n<!-- /OWNERS -->\n";
+    const VALID_AGENTS: &str = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n<!-- /OWNERS -->\n";
 
     #[test]
     fn fixture_owners_existence_case_and_required_ids() {
@@ -1559,7 +1580,9 @@ mod fixture_tests {
         assert!(run_arch_audit(&bad_case.0, false).unwrap_err().join("\n").contains("Owners.rs"));
 
         let no_req = ScratchRepo::new("owners-req", &[("AGENTS.md", "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs` | p |\n<!-- /OWNERS -->\n"), (BASELINE_REL, "# b\n"), ("crates/demo/src/owners.rs", "pub fn ok() {}\n")]);
-        assert!(run_arch_audit(&no_req.0, false).unwrap_err().join("\n").contains("missing required id 'lock-retry'"));
+        let no_req_errs = run_arch_audit(&no_req.0, false).unwrap_err().join("\n");
+        assert!(no_req_errs.contains("missing required id 'lock-retry'"), "{no_req_errs}");
+        assert!(no_req_errs.contains("missing required id 'local-time'"), "{no_req_errs}");
     }
 
     #[test]
@@ -1656,7 +1679,7 @@ mod fixture_tests {
 
     #[test]
     fn fixture_counter_owners_must_be_single_file() {
-        let padded_agents = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs`, `crates/demo/src/extra.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n<!-- /OWNERS -->\n";
+        let padded_agents = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs`, `crates/demo/src/extra.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n<!-- /OWNERS -->\n";
         let padded = ScratchRepo::new("owners-padded", &[
             ("AGENTS.md", padded_agents),
             (BASELINE_REL, "# e\n"),
@@ -2304,5 +2327,86 @@ path = \"extra_tests/it.rs\"
         let errs = run_arch_audit(&custom.0, false).expect_err("custom and helper test files must be scanned").join("\n");
         assert!(errs.contains("allow:crates/demo/tests/common/helper.rs = 1"), "{errs}");
         assert!(errs.contains("allow:crates/demo/extra_tests/it.rs = 1"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_local_time_pattern() {
+        let owners_code = "\
+pub fn read_all() {
+    GetLocalTime();
+    SystemTimeToTzSpecificLocalTime();
+    localtime_r();
+    localtime_s();
+    let _ = chrono::Local::now();
+}
+";
+        let safe_non_owner = "\
+struct Local;
+pub fn safe() -> &'static str {
+    // GetLocalTime SystemTimeToTzSpecificLocalTime localtime_r localtime_s chrono::Local
+    /* localtime_r() */
+    let _ = [\"GetLocalTime\", \"SystemTimeToTzSpecificLocalTime\", \"localtime_r\", \"localtime_s\", \"chrono::Local\"];
+    let _ = chrono::Utc::now();
+    use chrono::{DateTime, Utc};
+    use chrono::{Utc as Local};
+    let _ = Local;
+    let _ = LocalTime::now();
+    \"ok\"
+}
+";
+        let ok = ScratchRepo::new("lt-ok", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", owners_code),
+            ("crates/demo/src/other.rs", safe_non_owner),
+        ]);
+        assert!(run_arch_audit(&ok.0, false).is_ok());
+
+        let bad_non_owner = "\
+use chrono::{DateTime, Local};
+pub fn sneaky() {
+    GetLocalTime();
+    SystemTimeToTzSpecificLocalTime();
+    localtime_r();
+    localtime_s();
+    let _ = chrono::Local::now();
+    let _ = chrono::offset::Local::now();
+}
+macro_rules! m { () => { localtime_r(); }; }
+";
+        let bad = ScratchRepo::new("lt-bad", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", owners_code),
+            ("crates/demo/src/other.rs", bad_non_owner),
+        ]);
+        let errs = run_arch_audit(&bad.0, false).expect_err("local-time APIs outside owner must fail").join("\n");
+        assert!(errs.contains("pat:local-time:crates/demo/src/other.rs = 8"), "{errs}");
+        assert!(errs.contains("AGENTS.md OWNERS 'local-time' (crates/marklore-core/src/localtime.rs)"), "{errs}");
+
+        let padded_lt = VALID_AGENTS.replace(
+            "| local-time | `crates/demo/src/owners.rs` | local time |",
+            "| local-time | `crates/demo/src/owners.rs`, `crates/demo/src/extra.rs` | local time |",
+        );
+        let multi = ScratchRepo::new("lt-multi", &[
+            ("AGENTS.md", &padded_lt),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/extra.rs", "pub fn dup() {}\n"),
+        ]);
+        let errs = run_arch_audit(&multi.0, false).expect_err("multi-file local-time owner must fail").join("\n");
+        assert!(errs.contains("single owner file"), "{errs}");
+
+        let real_lt = fs::read_to_string(workspace_root().join("crates/marklore-core/src/localtime.rs")).unwrap();
+        let sc_lt = scan_file(
+            "crates/marklore-core/src/localtime.rs",
+            &real_lt,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(sc_lt.local_time, 4, "real localtime.rs owner must register 4 FFI mentions");
     }
 }

@@ -7,7 +7,7 @@ mod suite {
     };
     use super::super::{
         CTRL_DELAY, DEFAULT_DELAY, FOCUS_DELAY, LEAVE_GRACE, PeekLocation, PeekPlacement,
-        SELECTION_QUIET, ZOOM_IN_LABEL, ZOOM_IN_TIP, ZOOM_OUT_LABEL, ZOOM_OUT_TIP, ZOOM_RESET_TIP,
+        SELECTION_QUIET, ZOOM_IN_TIP, ZOOM_OUT_TIP, ZOOM_RESET_TIP,
         place_beside_pane, place_peek_card, preview_grant_dialog_active, preview_path_label,
     };
     use gpui::{Bounds, point, px, size};
@@ -572,12 +572,10 @@ mod suite {
     }
 
     #[test]
-    fn preview_zoom_labels_and_tooltips_match_electron() {
-        assert_eq!(ZOOM_OUT_LABEL, "A\u{2212}");
-        assert_eq!(ZOOM_IN_LABEL, "A+");
-        assert_eq!(ZOOM_OUT_TIP, "缩小预览字号");
+    fn preview_zoom_labels_and_tooltips_show_px_steps() {
+        assert_eq!(ZOOM_OUT_TIP, "减小预览字号（-1 px）");
         assert_eq!(ZOOM_RESET_TIP, "重置预览字号");
-        assert_eq!(ZOOM_IN_TIP, "放大预览字号");
+        assert_eq!(ZOOM_IN_TIP, "增大预览字号（+1 px）");
     }
 
     #[test]
@@ -733,10 +731,10 @@ mod suite {
         let path = path.canonicalize().unwrap();
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let (shell, vcx) = cx.add_window_view(|w, cx| {
             w.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-preview-web", 100, dir.join("settings.cfg"), w, cx)
+            crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-preview-web", 18, dir.join("settings.cfg"), w, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();
@@ -797,8 +795,9 @@ mod suite {
                 active_note_info: Rc::new(|_| (None, false, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path: std::path::PathBuf::new(),
             };
-            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            let style = crate::initial_text_style(&crate::settings::current());
             cx.new(|cx| NotePeek::new(style, host, cx))
         });
         for (path, heading) in [("a.md", "first"), ("b.md", "next")] {
@@ -816,6 +815,89 @@ mod suite {
             vcx.run_until_parked();
             assert_eq!(opened.borrow_mut().take(), Some((path.into(), Some(heading.into()))));
         }
+
+        // Both row owners must use the path the pinned card passes to them.
+        for search in [false, true] {
+            open_moved_row(search);
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn open_moved_row(search: bool) {
+        use crate::editor::OpenDisposition;
+        use gpui::AppContext;
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-moved-row-{search}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        let hub = dir.join("hub.md");
+        let old = dir.join("old.md");
+        let moved = dir.join("new/moved.md");
+        std::fs::write(&hub, "# Hub\n").unwrap();
+        std::fs::write(&old, "# First\n\ntarget [Hub](../hub.md)\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let original = crate::settings::current();
+        let mut settings = original.clone();
+        settings.open_in_current_tab = true;
+        crate::settings::set(settings);
+        let style = crate::initial_text_style(&crate::settings::current());
+        let (shell, vcx) = cx.add_window_view(|w, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test-row", 100, dir.join("settings.cfg"), w, cx)
+        });
+        let (ed, peek) = vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            s.stop_disk_watch();
+            s.open(&hub, OpenDisposition::Default, w, cx);
+            (s.editor().unwrap().clone(), s.note_peek().clone())
+        }));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            if search {
+                shell.update(cx, |s, cx| {
+                    s.search.as_mut().unwrap().show_test_hit(&old);
+                    s.peek_library_result(0, false, false, w, cx);
+                });
+            } else {
+                ed.update(cx, |e, cx| {
+                    let entry = marklore_core::backlinks::BacklinkEntry {
+                        source: old.clone(), name: "old.md".into(), fragment: String::new(),
+                        section: String::new(), snippet: "target".into(), line: 3, column: 1,
+                    };
+                    e.backlinks.targets = vec![crate::backlinks::BacklinkTarget {
+                        block_ix: 0, is_title: true, has_missing: false, count: 1, own_count: 1,
+                        groups: vec![("Hub".into(), vec![entry])],
+                    }];
+                    e.open_backlinks_card(0, true, Bounds::default(), cx).unwrap();
+                    e.peek_backlink_entry(0, false, w, cx);
+                });
+            }
+            peek.update(cx, |pk, cx| {
+                assert!(pk.toggle_pin(Some(w), cx));
+                assert!(pk.is_loading());
+                assert_eq!(pk.active_path(), Some(old.as_path()));
+                std::fs::rename(&old, &moved).unwrap();
+                pk.on_paths_moved(&[(old.clone(), moved.clone())], cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| peek.update(cx, |pk, cx| {
+            assert_eq!(pk.active_path(), Some(moved.as_path()));
+            assert_eq!(pk.loaded().unwrap().note_path, moved);
+            assert!(pk.on_open.is_some());
+            pk.open_current(OpenDisposition::NewTab, w, cx);
+        }));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active_path(), Some(moved.as_path()));
+            assert_eq!(s.tabs.len(), 2);
+            assert_eq!(s.tabs[0].editor_id(), Some(ed.entity_id()));
+            if search {
+                assert_eq!(s.recent.entries.first(), Some(&crate::appshell::plain_path(&moved)));
+            }
+        });
+        crate::settings::set(original);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "shot")]
@@ -846,8 +928,9 @@ mod suite {
                 active_note_info: Rc::new(|_| (None, false, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path: std::path::PathBuf::new(),
             };
-            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            let style = crate::initial_text_style(&crate::settings::current());
             cx.new(|cx| NotePeek::new(style, host, cx))
         });
         let show_and_open = |vcx: &mut gpui::VisualTestContext, dest: &str, pinned: bool| {
@@ -911,11 +994,11 @@ mod suite {
             crate::shell::bind_keys(cx);
             crate::find::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |w, cx| {
             w.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(path), Default::default(), style, "test-hover", 100, settings, w, cx)
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-hover", 18, settings, w, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();
@@ -971,6 +1054,161 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn the_size_keys_and_the_preview_size_buttons_step_their_own_size_by_one_px() {
+        use gpui::{Modifiers, VisualTestContext};
+
+        let dir = std::env::temp_dir().join(format!("marklore-own-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("here.md");
+        std::fs::write(&path, "# Here\n\nSee [this note](here.md).\n").unwrap();
+        let mut s = crate::settings::current();
+        s.body_size = crate::settings::BODY_SIZE_DEFAULT;
+        s.preview_size = crate::settings::PREVIEW_SIZE_DEFAULT;
+        crate::settings::set(s);
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current());
+        let settings = dir.join("settings.cfg");
+        let file = settings.clone();
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-sizes", 18, file, w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx));
+            let fh = ed.read(cx).focus.clone();
+            w.focus(&fh, cx);
+        });
+        vcx.run_until_parked();
+        let sizes = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                (e.body_size, f32::from(e.style.size), shell.read(cx).note_peek().read(cx).preview_size())
+            })
+        };
+        let saved = |key: &str| {
+            let text = std::fs::read_to_string(&settings).unwrap_or_default();
+            text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')?.parse::<u16>().ok())
+        };
+
+        vcx.simulate_keystrokes("ctrl-=");
+        assert_eq!(sizes(vcx), (19, 19.0, 18));
+        assert_eq!(saved("body_size"), Some(19));
+        vcx.simulate_keystrokes("ctrl--");
+        vcx.simulate_keystrokes("ctrl--");
+        assert_eq!(sizes(vcx), (17, 17.0, 18));
+        vcx.simulate_keystrokes("ctrl-0");
+        assert_eq!(sizes(vcx), (18, 18.0, 18));
+        assert_eq!(saved("body_size"), Some(18));
+
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        let pos = vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let (bounds, layout) = &ed.read(cx).painted[&TextPath::top(1)];
+            bounds.origin + layout.rects(layout.links[0].0.clone())[0].center()
+        });
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        vcx.executor().advance_clock(DEFAULT_DELAY * 2);
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_prose_active()));
+        let press = |vcx: &mut VisualTestContext, id: &str| {
+            let at = vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let btns = shell.read(cx).note_peek().read(cx).zoom_buttons_snapshot();
+                btns.iter().find(|b| b.0 == id).and_then(|b| b.4).map(|r| r.center())
+            });
+            let at = at.unwrap_or_else(|| panic!("{id} not painted"));
+            vcx.simulate_mouse_move(at, None, Modifiers::default());
+            vcx.simulate_click(at, Modifiers::default());
+            vcx.run_until_parked();
+        };
+        press(vcx, "preview-zoom-in");
+        assert_eq!(sizes(vcx), (18, 18.0, 19));
+        assert_eq!(saved("preview_size"), Some(19));
+        press(vcx, "preview-zoom-out");
+        press(vcx, "preview-zoom-out");
+        assert_eq!(sizes(vcx), (18, 18.0, 17));
+        press(vcx, "preview-zoom-reset");
+        assert_eq!(sizes(vcx), (18, 18.0, 18));
+        assert_eq!(saved("preview_size"), Some(18));
+        assert_eq!(saved("body_size"), Some(18));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_long_preview_is_laid_out_at_a_size_changed_while_it_loads() {
+        use super::super::{NotePeek, NotePeekHost};
+        use gpui::AppContext;
+        use std::rc::Rc;
+
+        let dir = std::env::temp_dir().join(format!("marklore-size-while-loading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("long.md");
+        std::fs::write(&note, "## Part\n\n- one\n  - two\n\nSome words of a paragraph.\n\n".repeat(1200)).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        let settings_path = dir.join("settings.cfg");
+        let peek = vcx.update(|_, cx| {
+            let host = NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(|_, _, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (None, false, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path,
+            };
+            let style = crate::initial_text_style(&crate::settings::current());
+            cx.new(|cx| NotePeek::new(style, host, cx))
+        });
+        let size = vcx.update(|_, cx| {
+            let req = row_preview(&note, peek.entity_id(), PeekLocation::Top);
+            peek.update(cx, |pk, cx| {
+                pk.request(req, cx);
+                assert!(pk.loaded.is_none() && pk.load_task.is_some());
+                pk.step_preview_size(1, cx);
+                pk.preview_size()
+            })
+        });
+        let laid_out_at = |vcx: &mut gpui::VisualTestContext, size: u16| {
+            vcx.update(|_, cx| {
+                let pk = peek.read(cx);
+                let loaded = pk.loaded.as_ref().unwrap();
+                let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
+                assert_eq!(pk.preview_size(), size);
+                let gaps = |places: &[sections::Place]| places.iter().map(|p| p.space_above).collect::<Vec<_>>();
+                assert_eq!(gaps(&loaded.places), gaps(&sections::places(&blocks, size as f32)));
+                assert_ne!(gaps(&loaded.places), gaps(&sections::places(&blocks, (size - 1) as f32)));
+                blocks.len()
+            })
+        };
+        // The first piece is in place, the whole note still being prepared.
+        while !vcx.update(|_, cx| peek.read(cx).upgrade_task.is_some()) {
+            assert!(vcx.executor().tick(), "the note was never shown in part");
+        }
+        let part = laid_out_at(vcx, size);
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| pk.step_preview_size(1, cx)));
+        assert_eq!(laid_out_at(vcx, size + 1), part);
+        vcx.run_until_parked();
+        assert!(laid_out_at(vcx, size + 1) > part);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_note_not_drawn_since_its_reload_is_previewed_with_its_new_definitions() {
         gpui::TestAppContext::single().update(|cx| {
             let ed = crate::editor::state_tests::test_editor("Note.md".into(), "a\n", cx);
@@ -979,6 +1217,10 @@ mod suite {
                 let live = super::super::LivePreviewDoc::of(ed, false);
                 assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev()));
                 assert!(live.footnotes.is_def_block(1), "the definition of the new text is known");
+                assert!(live.places.is_none_or(|(_, places)| places.len() == 2));
+                ed.take_body_size(ed.body_size + 1, cx);
+                let resized = super::super::LivePreviewDoc::of(ed, false);
+                assert!(resized.places.is_none(), "no places are handed over before the new size is laid out");
             });
         });
     }

@@ -44,7 +44,7 @@ use crate::find::FindInputEvent;
 use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::htmlstyle::rgba8_to_hsla;
 use crate::shell_style::focus::{self, Kind};
-use crate::shell_style::{frame_2, layout, radius, space, typography, ui_font};
+use crate::shell_style::{frame_2, layout, radius, space, ui_font};
 use crate::tooltip::Tooltip;
 
 const PICKER_W: f32 = 216.0;
@@ -577,7 +577,7 @@ impl Editor {
         let avoid = self.popup_avoid(Popup::ColorPicker);
         let spec = color_picker_spec(open.anchor, est, viewport, &avoid);
         let keyboard = focus::visible(window);
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
 
         let mut swatches = div()
             .flex()
@@ -635,7 +635,7 @@ impl Editor {
             .id("color-picker-apply")
             .relative()
             .flex_none()
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .px(px(space::S2))
             .rounded(px(radius::SM))
             .flex()
@@ -659,7 +659,7 @@ impl Editor {
             .relative()
             .flex_1()
             .min_w(px(64.0))
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .child(
                 div()
                     .size_full()
@@ -679,7 +679,7 @@ impl Editor {
             .items_center()
             .justify_between()
             .gap(px(space::S1))
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .child(
                 div()
                     .flex_none()
@@ -708,7 +708,7 @@ impl Editor {
             .id("color-picker-clear")
             .relative()
             .w_full()
-            .h(px(layout::ROW_H))
+            .h(px(crate::shell_style::ui_scale().row_h))
             .rounded(px(radius::SM))
             .flex()
             .items_center()

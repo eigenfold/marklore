@@ -2991,14 +2991,14 @@ mod tests {
             crate::editor::bind_keys(cx);
             crate::shell::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1100.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             let mut s = crate::shell::Shell::new(
                 Some(note_path),
                 Default::default(),
                 style,
                 "test-hover-cover",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

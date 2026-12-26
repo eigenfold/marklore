@@ -30,7 +30,7 @@ const INITIAL_BATCH_SIZE: usize = 48;
 const BATCH_SIZE: usize = 16;
 const MAX_IN_FLIGHT: usize = 1;
 
-type PrefetchSig = (u64, u64, bool, u32, u32, u64, u32);
+type PrefetchSig = (u64, u64, bool, u32, u64, u32);
 
 pub(crate) struct ScrollPrefetch {
     epoch: Arc<AtomicU64>,
@@ -103,7 +103,6 @@ impl ScrollPrefetch {
             settings_revision(),
             theme.is_dark(),
             f32::from(ed.style.size).to_bits(),
-            ed.last_vp_w.to_bits(),
             broken.key(),
             scale_factor.to_bits(),
         );

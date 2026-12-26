@@ -323,7 +323,7 @@ fn render_loading_box(label: &str, w: f32, h: f32, style: &TextStyle) -> AnyElem
         .items_center()
         .justify_center()
         .px(px(8.0))
-        .text_size(px(12.5))
+        .text_size(px(crate::shell_style::ui_scale().md.size))
         .text_color(style.muted)
         .child(label.to_string())
         .when(cfg!(feature = "shot"), |d| {
@@ -353,13 +353,13 @@ fn render_problem_card(title: &str, reason: &str, style: &TextStyle) -> AnyEleme
         .gap(px(4.0))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(crate::shell_style::ui_scale().md.size))
                 .text_color(style.color)
                 .child(title.to_string()),
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(crate::shell_style::ui_scale().sm.size))
                 .text_color(style.muted)
                 .child(reason.to_string()),
         )

@@ -180,6 +180,73 @@ while IFS= read -r file; do
   fi
 done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
 
+# Hard check, outside the ratchet and across ALL modules (including body
+# modules): text size literals belong exclusively in shell_style.rs.
+TEXT_SIZE_FAIL=0
+while IFS= read -r file; do
+  base="${file#"$SRC_DIR"/}"
+  [[ "$base" == "shell_style.rs" ]] && continue
+  ts_hits="$(awk -v fname="$base" '
+    function trim(s) {
+      sub(/^[ \t\r\n]+/, "", s)
+      sub(/[ \t\r\n]+$/, "", s)
+      return s
+    }
+    # Items under #[cfg(test)] or #[cfg(all(test, ...))] are passed over, up to
+    # the brace that closes them; the code after them counts again.
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      code = raw
+      sub(/\/\/.*$/, "", code)
+      line = trim(code)
+      if (line == "") {
+        next
+      }
+      if (part == "body") {
+        if (index(code, indent "}") == 1) {
+          part = ""
+        }
+        next
+      }
+      if (line ~ /^#\[cfg\((all\()?test[,)]/) {
+        part = "attr"
+        next
+      }
+      if (part == "attr") {
+        if (line ~ /^#\[/) {
+          next
+        }
+        match(code, /^[ \t]*/)
+        indent = substr(code, 1, RLENGTH)
+        part = (line ~ /,$/) ? "" : "head"
+      }
+      if (part == "head") {
+        if (line ~ /\{$/) {
+          part = "body"
+        } else if (line ~ /[;}]$/) {
+          part = ""
+        }
+        next
+      }
+      # A call may run over several lines: look at it without its white space.
+      gsub(/[ \t]/, "", code)
+      seen = substr(seen, length(seen) - 400) code
+      if (seen ~ /\.text_size\(px\([0-9]/ || seen ~ /\.size=px\([0-9]/ ||
+          seen ~ /font_size[:=]px\([0-9]/ || seen ~ /set_text_style\(Some\([0-9]/ ||
+          seen ~ /shape_(ui_)?line\([^;]*,px\([0-9]/) {
+        printf "%s:%d [text-size]: %s\n", fname, FNR, trim(raw)
+        seen = ""
+      }
+      sub(/^.*;/, "", seen)
+    }
+  ' "$file")"
+  if [[ -n "$ts_hits" ]]; then
+    printf '%s\n' "$ts_hits" >&2
+    TEXT_SIZE_FAIL=1
+  fi
+done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
+
 echo "--- Per-file chrome lint counts ---"
 printf '%s' "$SUMMARY"
 echo "TOTAL: $TOTAL"
@@ -226,5 +293,10 @@ fi
 
 if [[ "$BORDER2_FAIL" -ne 0 ]]; then
   echo "FAIL: border_2() outside shell_style.rs" >&2
+  exit 1
+fi
+
+if [[ "$TEXT_SIZE_FAIL" -ne 0 ]]; then
+  echo "FAIL: text size literal outside shell_style.rs" >&2
   exit 1
 fi

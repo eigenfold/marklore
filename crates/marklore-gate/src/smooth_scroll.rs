@@ -23,8 +23,8 @@
 
 //! Smooth scrolling for `ListState`, stepped once per frame as Electron's
 //! reader does (`src/smooth-scroll.js`, setting "触控板、滚轮与滚动条"):
-//! wheel notches, PageUp/PageDown, scrollbar track clicks and large caret
-//! reveals glide on a critically damped spring (tau 70 ms on the first notch;
+//! wheel notches, PageUp/PageDown and large caret reveals
+//! glide on a critically damped spring (tau 70 ms on the first notch;
 //! once a same-direction notch train establishes an interval, `aim` ramps at
 //! the tracked notch rate and the spring tightens to tau 25 ms so the start
 //! stays crisp while steady notches glide without pulses); precision-touchpad
@@ -59,7 +59,7 @@ pub enum Motion {
     /// the view (arrows, typing). Electron jumps there at once; the gate
     /// follows it as it follows the touchpad.
     Caret,
-    /// Critically damped spring, tau 30 ms: the page follows a dragged
+    /// Critically damped spring, tau 30 ms: the page follows a held
     /// scrollbar thumb (Electron's `scrollbar` motion).
     Drag,
 }
@@ -733,7 +733,7 @@ impl SmoothScroller {
     }
 
     /// Starts or extends a spring glide by `delta` pixels (`> 0`: down):
-    /// wheel notches, pages, track clicks.
+    /// wheel notches, pages.
     pub fn scroll_by(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
         self.start(delta, Motion::Wheel, false, window, cx);
     }
@@ -752,9 +752,14 @@ impl SmoothScroller {
         self.start(delta, Motion::Wheel, true, window, cx);
     }
 
-    /// Moves the page toward a dragged thumb's place, `delta` pixels from
-    /// where the list is now, with Electron's scrollbar spring.
+    /// Moves the page toward a held thumb's place, `delta` pixels from
+    /// where the list is now, with Electron's scrollbar spring. Back where the
+    /// list is, a glide toward an earlier place stops.
     pub fn scroll_to_drag(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
+        if delta == 0.0 {
+            self.cancel();
+            return;
+        }
         self.start(delta, Motion::Drag, false, window, cx);
     }
 
@@ -1022,13 +1027,12 @@ pub(crate) fn wheel_dy(delta: gpui::ScrollDelta, page: Size<Pixels>) -> Option<(
     (dy != 0.0 && dy.abs() >= dx.abs()).then_some((-dy, motion))
 }
 
-/// The note zoom step for a wheel event with Ctrl held: 10 % a mouse-wheel
-/// notch, as Electron's `zoom-changed`. A touchpad (`Pixels`: a pinch, or two
-/// fingers moving while Ctrl is held) zooms nothing, as Electron's page, whose
-/// pinch zoom is off.
+/// The body text size step for a wheel event with Ctrl held: 1 px a mouse-wheel
+/// notch. A touchpad (`Pixels`: a pinch, or two fingers moving while Ctrl is
+/// held) changes nothing, as Electron's page, whose pinch zoom is off.
 pub(crate) fn ctrl_wheel_zoom(delta: gpui::ScrollDelta) -> Option<i16> {
     let dy = f32::from(delta.pixel_delta(px(1.0)).y);
-    (!delta.precise() && dy != 0.0).then_some(if dy > 0.0 { 10 } else { -10 })
+    (!delta.precise() && dy != 0.0).then_some(if dy > 0.0 { 1 } else { -1 })
 }
 
 /// Phase-aware handler helper so `DispatchPhase::Capture` filters cleanly.
@@ -1433,8 +1437,8 @@ mod tests {
 
     #[test]
     fn ctrl_wheel_zooms_on_notches_only() {
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, 1.0))), Some(10));
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, -1.0))), Some(-10));
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, 1.0))), Some(1));
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, -1.0))), Some(-1));
         assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(1.0, 0.0))), None);
         // A touchpad with Ctrl held: pinch or a two-finger move.
         assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(3.0)))), None);
@@ -1883,7 +1887,7 @@ mod tests {
         assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0))), page), Some((6.0, Motion::Touchpad)));
         let notch = ScrollDelta::Pages(point(0.0, -1.0));
         assert_eq!(wheel_dy(notch, page), Some((600.0, Motion::Wheel)), "a screen a notch");
-        assert_eq!(ctrl_wheel_zoom(notch), Some(-10));
+        assert_eq!(ctrl_wheel_zoom(notch), Some(-1));
     }
 
     #[test]

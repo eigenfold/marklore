@@ -482,7 +482,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 子页刚被修改，请重试	Child pages were just changed. Please try again.
 字体下载	Font downloads
 字体服务器没有提供这个文件	The font server does not have this file
-字号	Text size
 字面输入（自动转义）	Literal typing (escape symbols)
 存放设置、会话、备份与字体等程序数据	Stores settings, sessions, backups, fonts, and other app data
 安装版不支持；需要随身携带请使用 zip 版	Not in the installed version; use the zip version to carry it with you
@@ -625,8 +624,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 接受 / 拒绝这处修改	Accept / reject this change
 插入指向预览位置的链接	Insert a link to the previewed place
 搜索全部笔记	Search all notes
-放大 / 缩小	Zoom in / out
-放大 / 缩小预览	Zoom the preview in / out
 新标签页	New tab
 未能统一名字	Could not unify names
 已重命名 {moved} 个文件，更新了 {total} 个文件的内容	Renamed {moved} file(s) and updated the contents of {total} file(s)
@@ -777,7 +774,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 改连这一份	Switch here
 放大图表	Zoom in
 放大图表 (+)	Zoom in (+)
-放大预览字号	Increase preview text size
 放弃修改	Discard changes
 放弃当前未保存修改，加载磁盘版本？建议先另存副本。	Discard your unsaved changes and load the disk version? Saving a copy first is recommended.
 数据目录	Data folder
@@ -794,8 +790,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 文件在写入前变化	The file changed before writing
 文件夹	Folders
 文件夹“{name_for_msg}”里没有目录文件	The folder “{name_for_msg}” has no index file
-文件夹与大纲当前均已隐藏，显示任一侧栏后生效	Folders and outline are both hidden; applies once a sidebar is shown
-文件夹与大纲字号	Folder and outline text size
 文件夹在检查后有变化，请重新统一名字	The folder changed after it was checked; unify its names again
 文件夹浏览	Folder browser
 文件夹目录页摘要	Folder index excerpts
@@ -995,7 +989,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 标准（默认）	Standard (default)
 标签	Tags
 标签页与视图	Tabs & view
-标签页字号	Tab text size
 标记	Marks
 标记的文字太长，请选短一些	The selection is too long for a mark; select less
 标记给 AI	Mark for AI
@@ -1228,7 +1221,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 编辑链接	Edit link
 缩小图表	Zoom out
 缩小图表 (-)	Zoom out (-)
-缩小预览字号	Decrease preview text size
 缩进 / 取消缩进列表项	Indent / outdent a list item
 缩进 / 取消缩进源码行	Indent / outdent source lines
 翻页	Page navigation
@@ -1367,7 +1359,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 重置图表缩放以适应宽度	Reset zoom to fit width
 重置缩放以适应窗口 (0)	Reset zoom to fit window (0)
 重置预览字号	Reset preview text size
-重置预览缩放	Reset the preview's zoom
 重试	Retry
 铺满正文	Full text width
 链接	Link
@@ -1454,9 +1445,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 阅读模式	Read Mode
 编辑模式	Edit Mode
 源码模式	Source Mode
-放大	Zoom In
-缩小	Zoom Out
-重置缩放	Reset Zoom
 折叠一层	Fold Level
 展开一层	Unfold Level
 后退	Back
@@ -1469,3 +1457,14 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 帮助	Help
 有新版本时打开 GitHub 发布页，由你下载安装	Opens the GitHub release page when a new version is out; you download and install it
 {n} 个标签页无法打开，未列入导出：{e}	{n} tab(s) could not be opened and are left out of the export: {e}
+正文字号	Body text size
+预览字号	Preview text size
+恢复默认（{default} px）	Reset to default ({default} px)
+增大正文字号	Increase body text size
+减小正文字号	Decrease body text size
+重置正文字号	Reset body text size
+增大 / 减小正文字号（1 px）	Increase / decrease body text size (1 px)
+增大 / 减小预览字号（1 px）	Increase / decrease preview text size (1 px)
+减小预览字号（-1 px）	Decrease preview text size (-1 px)
+增大预览字号（+1 px）	Increase preview text size (+1 px)
+界面字号	Interface text size

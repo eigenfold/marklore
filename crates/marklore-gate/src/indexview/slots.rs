@@ -13,7 +13,7 @@ use crate::indexrow::{
     self, Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep,
 };
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{index_page as ix_css, sidebar, space, typography};
+use crate::shell_style::{index_page as ix_css, sidebar, space};
 use super::*;
 
 fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
@@ -2165,8 +2165,8 @@ pub(super) fn estimate_slot_heights(
     slots
         .iter()
         .map(|slot| match slot {
-            IndexSlot::Loading => px(typography::CHROME_SM.line_height + space::S5 * 2.0),
-            IndexSlot::Empty(_) => px(typography::CHROME_MD.line_height + space::S4 * 2.0),
+            IndexSlot::Loading => px(crate::shell_style::ui_scale().sm.line_height + space::S5 * 2.0),
+            IndexSlot::Empty(_) => px(crate::shell_style::ui_scale().md.line_height + space::S4 * 2.0),
             IndexSlot::Entry(row) => {
                 let top = if row.level == 1 && row.first_top_in_run {
                     space::S2
@@ -2201,9 +2201,9 @@ pub(super) fn estimate_slot_heights(
                 px((*space_above + body).max(0.0))
             }
             IndexSlot::RunHeader { .. } => px(render::run_header_line_h() + space::S4 + space::S2 + sidebar::GUIDE),
-            IndexSlot::NewPageRow { .. } | IndexSlot::UnlistedItem { .. } => px(sidebar::ROW),
+            IndexSlot::NewPageRow { .. } | IndexSlot::UnlistedItem { .. } => px(crate::shell_style::ui_scale().row_h),
             IndexSlot::RunFooter { .. } => px(space::S2 + space::S3 + sidebar::GUIDE),
-            IndexSlot::UnlistedHeader { .. } => px(sidebar::ROW + space::S2),
+            IndexSlot::UnlistedHeader { .. } => px(crate::shell_style::ui_scale().row_h + space::S2),
         })
         .collect()
 }

@@ -24,7 +24,7 @@ use super::keys::{
     bar_icon_btn, click_shell, key_shell, more_btn, seg_btn, with_shot_probe,
 };
 use super::{
-    ProposalsMenuClose, ProposalsMenuConfirm, ProposalsMenuDown, ProposalsMenuEnd,
+    ProposalsMenuClose, ProposalsMenuConfirm, ProposalsMenuOpenNewTab, ProposalsMenuDown, ProposalsMenuEnd,
     ProposalsMenuHome, ProposalsMenuPageDown, ProposalsMenuPageUp, ProposalsMenuUp,
     RejectMenuClose, RejectMenuConfirm, RejectMenuDown, RejectMenuUp,
 };
@@ -36,18 +36,20 @@ use super::review_doc::{
 };
 #[cfg(feature = "shot")]
 use super::review_doc::ReviseRow;
+use crate::editor::{OpenDisposition, on_open_click};
 use crate::ctxmenu::{ListEdge, ListStep, MenuRow, step_list_cursor};
 use crate::floating::{
     Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds, record_scroll_bounds,
 };
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
-use crate::scrollbar::OVERDRAW;
+use crate::scrollbar::{OVERDRAW, Scrollbar};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
-    ChromeInsets, elevation, layout, radius, space, tabular_nums, typography, ui_font,
+    ChromeInsets, elevation, layout, radius, space, tabular_nums, ui_font,
 };
+use crate::smooth_scroll::SmoothScroller;
 use crate::theme::{self, ProposalPalette};
 use crate::tooltip::Tooltip;
 
@@ -73,7 +75,6 @@ pub(crate) struct ReasonPopup {
     pub anchor: Bounds<Pixels>,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
-const BADGE_SIZE: f32 = 16.0;
 const SUMMARY_MIN_W: f32 = 120.0;
 const COUNT_MIN_W: f32 = 64.0;
 const PROGRESS_MIN_W: f32 = 76.0;
@@ -122,6 +123,8 @@ pub(crate) struct ActiveReview {
     pub focus: FocusHandle,
     pub bar_focus: Option<ReviewFocus>,
     pub list: ListState,
+    scrollbar: Rc<Scrollbar>,
+    smooth: Rc<SmoothScroller>,
     rail_height: Rc<Cell<f32>>,
     last_diagram_compiles: Cell<u64>,
     cache: RefCell<Option<CachedView>>,
@@ -210,9 +213,12 @@ impl ActiveReview {
                 (CachedBody::Source(src), row_count, change_row, change_kinds)
             }
         };
-        let reset_list = guard
-            .as_ref()
+        let old = guard.as_ref();
+        let reset_list = old
             .is_none_or(|old| old.row_count != row_count || old.key.render != key.render || old.key.scope != key.scope);
+        if reset_list || old.is_some_and(|old| old.key.font_bits != key.font_bits) {
+            self.stop_scrolling();
+        }
         if reset_list {
             self.list.reset(row_count);
         }
@@ -230,8 +236,24 @@ impl ActiveReview {
             && let Some(&row) = cache.change_row.get(self.at)
             && row < cache.row_count
         {
+            self.stop_scrolling();
             self.list.scroll_to_reveal_item(row);
         }
+    }
+
+    /// Ends the glide and lets go of a held thumb: the rows change, or
+    /// something else places the page.
+    fn stop_scrolling(&self) {
+        self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
+    }
+}
+
+/// A review left, switched or withdrawn stops its glide: its frames would
+/// draw the window again for a page nobody shows.
+impl Drop for ActiveReview {
+    fn drop(&mut self) {
+        self.stop_scrolling();
     }
 }
 
@@ -377,21 +399,24 @@ impl Proposals {
         cx.notify();
     }
 
-    pub(crate) fn scroll_review(&mut self, dir: ReviewScrollDir, cx: &mut Context<Self>) {
+    pub(crate) fn scroll_review(&mut self, dir: ReviewScrollDir, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = &self.active else { return };
         let view_h = active.rail_height.get().max(160.0);
         let page = (view_h * 0.85).max(160.0);
         let line = space::S6 * 2.0;
         match dir {
-            ReviewScrollDir::Up => active.list.scroll_by(px(-line)),
-            ReviewScrollDir::Down => active.list.scroll_by(px(line)),
-            ReviewScrollDir::PageUp => active.list.scroll_by(px(-page)),
-            ReviewScrollDir::PageDown => active.list.scroll_by(px(page)),
-            ReviewScrollDir::Top => active.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.0) }),
+            ReviewScrollDir::Up => active.smooth.scroll_by(-line, window, cx),
+            ReviewScrollDir::Down => active.smooth.scroll_by(line, window, cx),
+            ReviewScrollDir::PageUp => active.smooth.scroll_by(-page, window, cx),
+            ReviewScrollDir::PageDown => active.smooth.scroll_by(page, window, cx),
+            // The ends are jumps, as on the start page: a glide only knows the estimated length.
+            ReviewScrollDir::Top => {
+                active.stop_scrolling();
+                active.list.scroll_to(ListOffset::default());
+            }
             ReviewScrollDir::Bottom => {
-                let last = active.list.item_count().saturating_sub(1);
-                active.list.scroll_to_reveal_item(last);
-                active.list.scroll_by(px(view_h * 2.0));
+                active.stop_scrolling();
+                active.list.scroll_to_end();
             }
         }
         cx.notify();
@@ -925,6 +950,9 @@ impl Proposals {
         };
         let at = prev.map_or(0, |a| a.at.min(max_at));
         let focus = prev.map_or_else(|| cx.focus_handle(), |a| a.focus.clone());
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
+        // The window's view draws the pane, so it is the one a glide draws again.
+        let smooth = Rc::new(SmoothScroller::for_view(list.clone(), self.shell.entity_id()));
         let active = ActiveReview {
             tab_id,
             proposal_id: prop.id.clone(),
@@ -940,7 +968,9 @@ impl Proposals {
             saved_anchor: kept_anchor,
             focus: focus.clone(),
             bar_focus: None,
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            list,
+            scrollbar: Rc::default(),
+            smooth,
             rail_height: Rc::new(Cell::new(0.0)),
             last_diagram_compiles: Cell::new(crate::diagram_view::stats().compiles),
             cache: RefCell::new(None),
@@ -958,9 +988,9 @@ impl Proposals {
         self.reject_menu = None;
         self.reject_menu_bounds.set(None);
         self.reason_popup = None;
-        let gone = self.active.take()?;
+        let mut gone = self.active.take()?;
         cx.notify();
-        Some((gone.tab_id, gone.saved_anchor))
+        Some((gone.tab_id, gone.saved_anchor.take()))
     }
 
     pub(crate) fn set_look(
@@ -1241,15 +1271,15 @@ impl Proposals {
                     .absolute()
                     .right_0()
                     .top_0()
-                    .min_w(px(BADGE_SIZE))
-                    .h(px(BADGE_SIZE))
+                    .min_w(px(crate::shell_style::ui_scale().aimark_badge))
+                    .h(px(crate::shell_style::ui_scale().aimark_badge))
                     .rounded(px(radius::PILL))
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(p.accent)
                     .text_color(p.paper)
-                    .text_size(px(typography::CHROME_XS.size))
+                    .text_size(px(crate::shell_style::ui_scale().xs.size))
                     .font_features(tabular_nums())
                     .px(px(space::S1))
                     .child(count.to_string()),
@@ -1286,7 +1316,7 @@ impl Proposals {
     ) -> AnyElement {
         let (origin, width) = place_review_popup(anchor, max_w, window.viewport_size());
         let p = theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let weak = self.shell.clone();
         let surface = elevation::apply_depth(
             div()
@@ -1417,11 +1447,11 @@ impl Proposals {
                             .justify_end()
                             .gap(px(space::S2))
                             .child(
-                                bar_btn_styled("proposal-reason-cancel", t("取消"), BarBtnTone::Secondary, layout::CONTROL_H, false, false)
+                                bar_btn_styled("proposal-reason-cancel", t("取消"), BarBtnTone::Secondary, crate::shell_style::ui_scale().control_h, false, false)
                                     .on_click(click_shell(&weak, |s, window, cx| s.cancel_proposal_reason(window, cx))),
                             )
                             .child(
-                                bar_btn_styled("proposal-reason-submit", t("确定"), BarBtnTone::Primary, layout::CONTROL_H, false, false)
+                                bar_btn_styled("proposal-reason-submit", t("确定"), BarBtnTone::Primary, crate::shell_style::ui_scale().control_h, false, false)
                                     .on_click(click_shell(&weak, |s, window, cx| s.submit_proposal_reason(window, cx))),
                             ),
                     )
@@ -1436,7 +1466,7 @@ impl Proposals {
         let trigger = self.button_bounds.get()?;
         let max_h = (window.viewport_size().height * 0.7).min(px(MENU_MAX_H));
         let p = theme::palette();
-        let (xs, sm, md) = (typography::CHROME_XS, typography::CHROME_SM, typography::CHROME_MD);
+        let (xs, sm, md) = (crate::shell_style::ui_scale().xs, crate::shell_style::ui_scale().sm, crate::shell_style::ui_scale().md);
         let weak = self.shell.clone();
         let mut rows = Vec::with_capacity(self.list.len());
         for (ix, prop) in self.list.iter().enumerate() {
@@ -1467,7 +1497,16 @@ impl Proposals {
                     .hover(|s| s.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(click_shell(&weak, move |s, window, cx| s.open_proposal_by_id(&pid, window, cx)))
+                    .map(|row| {
+                        if prop.kind == ProposalKind::Edit {
+                            let shell = weak.clone();
+                            on_open_click(row, move |ev, w, cx| {
+                                let _ = shell.update(cx, |s, cx| s.open_proposal_by_id(&pid, OpenDisposition::of_click(ev), w, cx));
+                            })
+                        } else {
+                            row.on_click(click_shell(&weak, move |s, w, cx| s.open_proposal_by_id(&pid, OpenDisposition::Default, w, cx)))
+                        }
+                    })
                     .child(
                         div()
                             .overflow_hidden()
@@ -1515,7 +1554,8 @@ impl Proposals {
                     .on_action(action_shell::<ProposalsMenuPageDown>(&weak, |s, _, cx| s.move_proposals_menu(5, None, cx)))
                     .on_action(action_shell::<ProposalsMenuHome>(&weak, |s, _, cx| s.move_proposals_menu(0, Some(false), cx)))
                     .on_action(action_shell::<ProposalsMenuEnd>(&weak, |s, _, cx| s.move_proposals_menu(0, Some(true), cx)))
-                    .on_action(action_shell::<ProposalsMenuConfirm>(&weak, |s, w, cx| s.confirm_proposals_menu(w, cx)))
+                    .on_action(action_shell::<ProposalsMenuConfirm>(&weak, |s, w, cx| s.confirm_proposals_menu(OpenDisposition::Default, w, cx)))
+                    .on_action(action_shell::<ProposalsMenuOpenNewTab>(&weak, |s, w, cx| s.confirm_proposals_menu(OpenDisposition::NewTab, w, cx)))
                     .on_action(action_shell::<ProposalsMenuClose>(&weak, |s, w, cx| s.close_proposals_menu(true, w, cx)))
                     .child(
                         div()
@@ -1552,8 +1592,8 @@ impl Proposals {
         let prop = self.chosen_for_tab(tab_id, note_path)?;
         let p = theme::palette();
         let pp = theme::proposal_palette();
-        let sm = typography::CHROME_SM;
-        let md = typography::CHROME_MD;
+        let sm = crate::shell_style::ui_scale().sm;
+        let md = crate::shell_style::ui_scale().md;
         let weak = self.shell.clone();
         let left_clear = insets.left_toggle_clear.max(insets.left_overlay_w + space::S3).max(space::S3);
         let right_clear = insets.right_toggle_clear.max(insets.right_overlay_w + space::S3).max(space::S3);
@@ -1659,7 +1699,7 @@ impl Proposals {
             let pid_key = pid.clone();
             let err_key = err.clone();
             ends = ends.child(
-                bar_btn_styled("proposal-dismiss-stale", t("关闭提议"), BarBtnTone::DangerSecondary, layout::ROW_H, self.busy, false)
+                bar_btn_styled("proposal-dismiss-stale", t("关闭提议"), BarBtnTone::DangerSecondary, crate::shell_style::ui_scale().row_h, self.busy, false)
                     .focusable()
                     .track_focus(&self.bar_enter_focus)
                     .focus_visible(|s| s.border_color(p.accent))
@@ -1738,7 +1778,7 @@ impl Proposals {
             .text_color(p.ink)
             .flex_none()
             .w_full()
-            .min_h(px(layout::TOPBAR_H))
+            .min_h(px(crate::shell_style::ui_scale().topbar_h))
             .pl(px(left_clear))
             .pr(px(right_clear))
             .py(px(space::S2))
@@ -1814,7 +1854,7 @@ impl Proposals {
                 "proposal-accept-one",
                 t("接受这处"),
                 accept_one_tone,
-                layout::ROW_H,
+                crate::shell_style::ui_scale().row_h,
                 single || self.busy,
                 !single && !self.busy && bf == Some(ReviewFocus::AcceptOne),
             );
@@ -1833,7 +1873,7 @@ impl Proposals {
                 "proposal-reject-one",
                 t("拒绝这处"),
                 reject_one_tone,
-                layout::ROW_H,
+                crate::shell_style::ui_scale().row_h,
                 single || self.busy,
                 !single && !self.busy && bf == Some(ReviewFocus::RejectOne),
             );
@@ -1900,7 +1940,7 @@ impl Proposals {
                         "proposal-accept-all",
                         t("全部接受"),
                         BarBtnTone::Primary,
-                        layout::ROW_H,
+                        crate::shell_style::ui_scale().row_h,
                         self.busy,
                         !self.busy && bf == Some(ReviewFocus::AcceptAll),
                     )
@@ -1920,7 +1960,7 @@ impl Proposals {
                         "proposal-reject-all",
                         t("全部拒绝"),
                         BarBtnTone::DangerSecondary,
-                        layout::ROW_H,
+                        crate::shell_style::ui_scale().row_h,
                         self.busy,
                         !self.busy && bf == Some(ReviewFocus::RejectAll),
                     )
@@ -2081,7 +2121,7 @@ mod tests {
         };
         let cfg_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(|window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -2209,7 +2249,7 @@ mod tests {
             assert!(p.reject_menu_focus.is_focused(w));
             (p.reject_one_bounds.get().unwrap(), p.reject_menu_bounds.get().expect("reject menu painted"))
         });
-        assert_eq!(rej_b.size, size(px(REJECT_MENU_W), px(layout::ROW_H * 2.0 + space::S1 * 2.0)));
+        assert_eq!(rej_b.size, size(px(REJECT_MENU_W), px(crate::shell_style::ui_scale().row_h * 2.0 + space::S1 * 2.0)));
         assert_eq!(rej_b.top(), round_px(trig_b.bottom() + px(space::S1)));
         assert_eq!(
             rej_b.left(),
@@ -2334,7 +2374,7 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -2478,6 +2518,204 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The review's own scrollbar: there when its rows are taller than the
+    /// pane, beside the rail of changes, and it moves the review alone.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_long_review_has_a_scrollbar_of_its_own() {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext};
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-scrollbar-{}", std::process::id()));
+        let filler: String = (0..120).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("Alpha line.\n\n{filler}Beta line.\n"),
+            &[&[("Alpha line.", "Alpha revised."), ("Beta line.", "Beta revised.")]],
+        );
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.ai_marks.proposals.read(cx).list()[0].id.clone();
+                s.enter_proposal_review(&id, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let parts = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                let active = s.ai_marks.proposals.read(cx).active.as_ref().expect("a review");
+                (active.list.clone(), active.scrollbar.clone(), s.editor().unwrap().read(cx).list.clone())
+            })
+        };
+        let look = |vcx: &mut VisualTestContext, render, scope| {
+            vcx.update(|_, cx| shell.update(cx, |s, cx| s.set_proposal_look(Some(render), Some(scope), cx)));
+            vcx.run_until_parked();
+        };
+        let page = |list: &ListState| {
+            let (offset, content, view) = crate::scrollbar::estimated_metrics(list);
+            offset / (content - view)
+        };
+        let (list, bar, note) = parts(vcx);
+        let note_top = note.logical_scroll_top();
+        let pane = vcx.debug_bounds("proposal-review-pane").expect("the pane is painted");
+        // The thumb's middle, and that of the first mark of the rail.
+        let places = |vcx: &mut VisualTestContext| {
+            let (top, h, _, x) = bar.snapshot().expect("the rows are taller than the pane");
+            assert!(x < pane.right() && x > pane.right() - px(crate::scrollbar::HIT_W), "{x:?} in {pane:?}");
+            let mark = vcx.debug_bounds("proposal-rail-mark:0").expect("the rail is painted");
+            assert!(mark.right() <= pane.right() - px(crate::scrollbar::HIT_W), "{mark:?} lies under the scrollbar");
+            (point(x, top + h * 0.5), mark.center())
+        };
+        // The thumb taken to the middle of the pane, the button still down.
+        let hold = |vcx: &mut VisualTestContext| {
+            let (grab, _) = places(vcx);
+            vcx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+            let to = point(grab.x, pane.center().y);
+            vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            let (top, h, _, _) = bar.snapshot().unwrap();
+            assert!((top + h * 0.5 - to.y).abs() < px(1.0), "{top:?} + {h:?} / 2 at {to:?}");
+            assert!((page(&list) - 0.5).abs() < 0.1, "the page is at {}", page(&list));
+            assert!(bar.is_held());
+            to
+        };
+        look(vcx, RenderKind::Rendered, ScopeKind::Full);
+        let to = hold(vcx);
+        // Another long text lets go of the thumb, and the button is still down.
+        look(vcx, RenderKind::Source, ScopeKind::Full);
+        assert!(bar.snapshot().is_some() && !bar.is_held());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        let to = hold(vcx);
+        // So do the two changed passages alone, which fit.
+        look(vcx, RenderKind::Source, ScopeKind::Changes);
+        assert!(!bar.is_held());
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert!(bar.snapshot().is_none(), "nothing to scroll");
+
+        // The keys bound to the review, and the wheel over the text, the
+        // thumb and the rail, move the same page.
+        look(vcx, RenderKind::Rendered, ScopeKind::Full);
+        let key = |vcx: &mut VisualTestContext, keys: &str| {
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+            page(&list)
+        };
+        let wheel = |vcx: &mut VisualTestContext, position| {
+            vcx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                ..Default::default()
+            });
+            vcx.run_until_parked();
+            page(&list)
+        };
+        let end = key(vcx, "end");
+        assert!(end > 0.99, "the end is at {end}");
+        assert_eq!(key(vcx, "home"), 0.0);
+        let one = key(vcx, "pagedown");
+        assert!(one > 0.0);
+        let two = key(vcx, "down");
+        assert!(two > one, "{one} to {two}");
+        let mut at = two;
+        let (thumb, mark) = places(vcx);
+        for position in [pane.center(), thumb, mark] {
+            let next = wheel(vcx, position);
+            assert!(next > at, "the wheel at {position:?}: {at} to {next}");
+            at = next;
+        }
+        let up = key(vcx, "up");
+        assert!(up < at, "{at} to {up}");
+        assert!(key(vcx, "pageup") < up);
+
+        // A key while the track is held takes the page over: moving the
+        // pointer does not bring it back to the thumb.
+        assert_eq!(key(vcx, "home"), 0.0);
+        let middle = point(thumb.x, pane.center().y);
+        vcx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::default());
+        let held = page(&list);
+        assert!((held - 0.5).abs() < 0.1 && bar.is_held(), "the page is at {held}");
+        let paged = key(vcx, "pagedown");
+        assert!(paged > held && !bar.is_held(), "{held} to {paged}");
+        // The place, not the fraction: a row measured on the way changes the total.
+        let keyed = list.logical_scroll_top();
+        vcx.simulate_mouse_move(point(middle.x, middle.y + px(space::S2)), MouseButton::Left, Modifiers::default());
+        assert_eq!(list.logical_scroll_top(), keyed, "the page stays where the key took it");
+        vcx.simulate_mouse_up(middle, MouseButton::Left, Modifiers::default());
+        assert_eq!(list.logical_scroll_top(), keyed);
+        assert_eq!(note.logical_scroll_top(), note_top, "the note behind stays where it is");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A review that is switched, left or withdrawn stops its glide.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_review_switched_left_or_withdrawn_stops_its_glide() {
+        use gpui::VisualTestContext;
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-glide-{}", std::process::id()));
+        let filler: String = (0..120).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("Alpha line.\n\n{filler}"),
+            // Both near the top, where a page down has room to go.
+            &[&[("Alpha line.", "Alpha revised.")], &[("Filler 3.", "Filler three.")]],
+        );
+        vcx.update(|_, cx| cx.set_reduce_motion(false));
+        let enter = |vcx: &mut VisualTestContext, at: usize| {
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    let id = s.ai_marks.proposals.read(cx).list()[at].id.clone();
+                    s.enter_proposal_review(&id, w, cx);
+                });
+            });
+            vcx.run_until_parked();
+        };
+        // A page down in the review under way, and the glide it starts.
+        let glide = |vcx: &mut VisualTestContext| {
+            vcx.simulate_keystrokes("pagedown");
+            vcx.run_until_parked();
+            let smooth = vcx.update(|_, cx| {
+                shell.read(cx).ai_marks.proposals.read(cx).active.as_ref().expect("a review").smooth.clone()
+            });
+            assert!(smooth.is_animating());
+            smooth
+        };
+        let reviewing = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).ai_marks.proposals.read(cx).active.as_ref().map(|a| a.proposal_id.clone()))
+        };
+
+        enter(vcx, 0);
+        let first = reviewing(vcx).expect("a review");
+        let smooth = glide(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.switch_review_proposal(1, None, w, cx)));
+        vcx.run_until_parked();
+        assert!(reviewing(vcx).is_some_and(|id| id != first), "the other proposal is under review");
+        assert!(!smooth.is_animating(), "switched");
+
+        let smooth = glide(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.leave_proposal_review(w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(reviewing(vcx), None);
+        assert!(!smooth.is_animating(), "left");
+
+        enter(vcx, 0);
+        let smooth = glide(vcx);
+        let gone = reviewing(vcx).expect("a review");
+        vcx.update(|_, cx| {
+            let props = shell.read(cx).ai_marks.proposals.clone();
+            props.update(cx, |p, cx| {
+                let rest: Vec<Proposal> = p.list().iter().filter(|p| p.id != gone).cloned().collect();
+                p.take(rest, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(reviewing(vcx), None);
+        assert!(!smooth.is_animating(), "withdrawn");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A proposed change previews the note it is for; a proposed new note has
     /// no file to show yet.
     #[cfg(feature = "shot")]
@@ -2536,11 +2774,11 @@ mod tests {
             crate::shell::bind_keys(cx);
             crate::aimarks::bind_keys(cx);
         });
-        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let style = crate::initial_text_style(&crate::settings::current());
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            Shell::new(Some(open), Default::default(), style, "test-proposals-peek", 100, settings_path, window, cx)
+            Shell::new(Some(open), Default::default(), style, "test-proposals-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

@@ -1333,6 +1333,7 @@ mod render_io {
                     active_note_info: Rc::new(|_| (None, false, false)),
                     on_insert_link: Rc::new(|_, _, _, _| false),
                     snap_guides: Rc::new(|_, _| Default::default()),
+                    settings_path: PathBuf::new(),
                 };
                 let peek = cx.new(|cx| NotePeek::new(style, peek_host, cx));
                 ed.update(cx, |e, _| {

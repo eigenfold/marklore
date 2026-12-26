@@ -18,7 +18,7 @@ use crate::indexrow;
 use crate::linkpreview::ContentsRow;
 use crate::motion;
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{elevation, focus, index_page as ix_css, radius, sidebar, space, typography, ui_font};
+use crate::shell_style::{elevation, focus, index_page as ix_css, radius, sidebar, space, ui_font};
 use crate::theme::{self, Palette};
 use super::*;
 
@@ -124,7 +124,7 @@ fn render_slot_inner(
     match slot {
         IndexSlot::Loading => {
             let p = theme::palette();
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
             let mut el = div()
                 .w_full()
@@ -148,7 +148,7 @@ fn render_slot_inner(
         }
         IndexSlot::Empty(msg) => {
             let p = theme::palette();
-            let md = typography::CHROME_MD;
+            let md = crate::shell_style::ui_scale().md;
             div()
                 .w_full()
                 .max_w(col_w)
@@ -279,7 +279,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         .flatten();
     let mut gen_cta = (slot_ix == 0 && ix.generated_folder.is_some()).then(|| {
         let p = theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let ed_cta = this.clone();
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut btn = div()
@@ -353,7 +353,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
             key,
             children.len(),
             vp_h,
-            |_| sidebar::ROW,
+            |_| crate::shell_style::ui_scale().row_h,
             |i| render_slot_inner(this_ed, this, ix, slot_ix, &children[i], col_w, true, window, cx),
         )
     });
@@ -374,27 +374,6 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         .when(cta_after_inner, |d| d.children(gen_cta.take()))
         .children(fold_clip)
         .into_any_element()
-}
-
-fn push_hover_rail_recorder(
-    rails: &mut Vec<AnyElement>,
-    ix: &IndexViewState,
-    slot_ix: usize,
-    row_id: &str,
-    ancestor_rails: &[(usize, String)],
-    in_fold_clip: bool,
-) {
-    if !in_fold_clip && !ancestor_rails.is_empty() {
-        let (hover_rec, anc_rec, id_rec) = (ix.hover.clone(), ancestor_rails.to_vec(), row_id.to_string());
-        rails.push(
-            canvas(|_, _, _| (), move |bounds, _, _, _| {
-                hover_rec.borrow_mut().record_row_rails(slot_ix, &id_rec, &anc_rec, bounds);
-            })
-            .absolute()
-            .inset_0()
-            .into_any_element(),
-        );
-    }
 }
 
 // As in the tree, take the name box's border and padding out of the leading
@@ -430,20 +409,14 @@ pub(super) fn render_new_page_input_row(
     };
     let p = theme::palette();
     let left_indent = indexrow::indent_px(level.saturating_sub(1)) + ix_css::ROW_BORDER + ix_css::TWISTY_W;
-    let mut rails: Vec<AnyElement> = ancestor_rails
-        .iter()
-        .map(|(anc_depth, _)| {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(indexrow::rail_axis_x_px(*anc_depth)))
-                .w(px(sidebar::GUIDE))
-                .bg(p.line)
-                .into_any_element()
-        })
-        .collect();
-    push_hover_rail_recorder(&mut rails, ix, slot_ix, "new", ancestor_rails, in_fold_clip);
+    let guide = (!in_fold_clip).then(|| ix.guides.slot(slot_ix));
+    let rails = indexrow::render_ancestor_rails(
+        ancestor_rails,
+        guide.as_ref(),
+        p,
+        #[cfg(feature = "shot")]
+        None,
+    );
     div()
         .w_full()
         .flex()
@@ -453,7 +426,7 @@ pub(super) fn render_new_page_input_row(
                 .relative()
                 .w_full()
                 .max_w(col_w)
-                .h(px(sidebar::ROW))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .pl(px(left_indent))
                 .pr(px(sidebar::NOTE_RIGHT + ix_css::ROW_BORDER))
                 .flex()
@@ -479,7 +452,7 @@ pub(super) fn render_run_header(
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let line_h = run_header_line_h();
     let label = marklore_core::i18n::tf!("目录 · {count} 项", count => count);
     let mut tools = div()
@@ -684,12 +657,10 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 
     // 1. Tree disclosure target or spacer
     let fk = row.fold_key.clone();
-    let fk_h = row.fold_key.clone();
     let def_closed = row.default_closed;
     let child_folder = row.child_path.clone();
     let ed_click = this.clone();
-    let ed_tw_h = this.clone();
-    let hover_tw = ix.hover.clone();
+    let guide = (!in_fold_clip).then(|| ix.guides.slot(slot_ix));
     #[cfg(feature = "shot")]
     let twisty_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>> = {
         let bounds_map = ix.shot_bounds.clone();
@@ -698,25 +669,14 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             bounds_map.borrow_mut().twisties.insert(key.clone(), bounds);
         }))
     };
-    let twisty_raw = indexrow::render_twisty(
+    let twisty = indexrow::render_twisty(
         SharedString::from(format!("ix-twisty:{}", row.ix_id)),
         SharedString::from(format!("ix-arrow:{}", row.ix_id)),
-        SharedString::from(format!("ix-twg:{}", row.ix_id)),
         row.expandable,
         row.closed,
-        false,
+        &row.fold_key,
+        guide.as_ref(),
         p,
-        move |on, window, cx| {
-            let under = on && {
-                let e = ed_tw_h.read(cx);
-                motion::pointer_under_toolbar_cover(
-                    window.mouse_position(),
-                    e.list.viewport_bounds(),
-                    e.toolbar_cover(),
-                )
-            };
-            hover::IndexHoverState::set_fold_hover(&hover_tw, &fk_h, on && !under, false, cx);
-        },
         move |window, cx| {
             ed_click.update(cx, |e, cx| {
                 window.focus(&e.focus, cx);
@@ -726,33 +686,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         #[cfg(feature = "shot")]
         twisty_bounds,
     );
-    let twisty = if row.expandable && !in_fold_clip {
-        let hover_rec = ix.hover.clone();
-        let fk_rec = row.fold_key.clone();
-        let closed_rec = row.closed;
-        div()
-            .relative()
-            .flex_none()
-            .child(twisty_raw)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| {
-                        hover_rec.borrow_mut().record_twisty(
-                            slot_ix,
-                            fk_rec.clone(),
-                            bounds,
-                            closed_rec,
-                        );
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .into_any_element()
-    } else {
-        twisty_raw
-    };
 
     // 2. Folder icon on the title axis
     let folder_icon_el = row.is_folder.then(|| indexrow::render_folder_icon(p));
@@ -985,7 +918,9 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         }
     }
     let has_tools = !tool_btns.is_empty();
-    let tools_top = (ix_css::INNER_H - icons::COMPACT_BOX) * 0.5;
+    let ui_ih = crate::shell_style::ui_scale().index_inner_h;
+    let ui_lh = crate::shell_style::ui_scale().md.line_height;
+    let tools_top = (ui_ih - icons::COMPACT_BOX) * 0.5;
     let tools_cluster = has_tools.then(|| {
         div()
             .absolute()
@@ -1130,7 +1065,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         div()
             .flex_none()
             .ml_auto()
-            .h(px(ix_css::INNER_H))
+            .h(px(ui_ih))
             .flex()
             .items_center()
             .child(repair)
@@ -1155,7 +1090,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .min_w_0()
             .flex()
             .flex_col()
-            .py(px((ix_css::INNER_H - look.line_height) * 0.5))
+            .py(px((ui_ih - look.line_height) * 0.5))
             .child(line1);
         if should_show_row_excerpt(IndexExcerptMode::Below, !excerpt_text.is_empty(), is_touch) {
             col = col.child(
@@ -1164,7 +1099,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     .mt(px(ix_css::EXCERPT_BELOW_MT))
                     .font(excerpt_font.clone())
                     .text_size(px(excerpt_size))
-                    .line_height(px(sidebar::NOTE_LINE))
+                    .line_height(px(ui_lh))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(p.muted)
                     .child(excerpt_text),
@@ -1190,7 +1125,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 .text_ellipsis()
                 .font(excerpt_font.clone())
                 .text_size(px(excerpt_size))
-                .line_height(px(sidebar::NOTE_LINE))
+                .line_height(px(ui_lh))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(p.muted)
                 .child(excerpt_text.clone());
@@ -1468,9 +1403,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     }
 
     // 10. Continuous vertical guide rails for all open ancestors (to the left of row_div)
-    let ed_r = this.clone();
-    let ed_r_h = this.clone();
-    let hover_r = ix.hover.clone();
     #[cfg(feature = "shot")]
     let rail_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>> = {
         let bounds_map = ix.shot_bounds.clone();
@@ -1478,33 +1410,13 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             bounds_map.borrow_mut().rails.entry(rkey).or_insert(bounds);
         }))
     };
-    let mut rails = indexrow::render_ancestor_rails(
-        "ix-rail",
-        &row.ix_id,
+    let rails = indexrow::render_ancestor_rails(
         &row.ancestor_rails,
-        None,
+        guide.as_ref(),
         p,
-        move |fk_h, on, window, cx| {
-            let under = on && {
-                let e = ed_r_h.read(cx);
-                motion::pointer_under_toolbar_cover(
-                    window.mouse_position(),
-                    e.list.viewport_bounds(),
-                    e.toolbar_cover(),
-                )
-            };
-            hover::IndexHoverState::set_fold_hover(&hover_r, &fk_h, on && !under, true, cx);
-        },
-        move |fk, window, cx| {
-            ed_r.update(cx, |e, cx| {
-                window.focus(&e.focus, cx);
-                render::toggle_index_fold_by_key(e, &fk, cx);
-            });
-        },
         #[cfg(feature = "shot")]
         rail_bounds,
     );
-    push_hover_rail_recorder(&mut rails, ix, slot_ix, &row.ix_id, &row.ancestor_rails, in_fold_clip);
 
     div()
         .w_full()
@@ -1586,7 +1498,7 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] shot_target: Option<(Rc<RefCell<IndexShotBounds>>, String)>,
 ) -> gpui::Stateful<gpui::Div> {
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let hover_bg = if danger { p.danger_soft } else { p.paper };
     let hover_fg = if danger { p.danger } else { p.accent };
     let btn = div()
@@ -1647,7 +1559,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .group("ix-unlisted-hdr-grp")
         .relative()
         .w_full()
-        .h(px(sidebar::ROW))
+        .h(px(crate::shell_style::ui_scale().row_h))
         .rounded(px(radius::SM))
         .flex()
         .flex_row()
@@ -1956,7 +1868,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
     let p = theme::palette();
     let current_theme = theme::current();
     let origin = place_relocate_popover(menu.bounds, this_ed.list.viewport_bounds());
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
 
     let mut list_col = div()
         .id("ix-relocate-list")
@@ -1973,7 +1885,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
             div()
                 .w_full()
                 .flex_none()
-                .h(px(sidebar::ROW))
+                .h(px(crate::shell_style::ui_scale().row_h))
                 .px(px(space::S2))
                 .flex()
                 .items_center()
@@ -1992,7 +1904,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
                     .id(SharedString::from(format!("ix-rel-choice:{ci}")))
                     .w_full()
                     .flex_none()
-                    .h(px(sidebar::ROW))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()

@@ -1959,7 +1959,7 @@ fn script_image_outcome(message: &str) {
 
 fn screen_signature(
     doc_rev: u64,
-    zoom_pct: u16,
+    body_size: u16,
     scroll: gpui::ListOffset,
     visible: std::ops::Range<usize>,
     viewport: Size<Pixels>,
@@ -1967,7 +1967,7 @@ fn screen_signature(
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc_rev.hash(&mut h);
-    zoom_pct.hash(&mut h);
+    body_size.hash(&mut h);
     scroll.item_ix.hash(&mut h);
     f32::from(scroll.offset_in_item).to_bits().hash(&mut h);
     visible.start.hash(&mut h);
@@ -2003,7 +2003,7 @@ impl Editor {
     pub(crate) fn begin_media_paint_frame(&self, window: &Window, cx: &App) {
         let main_sig = screen_signature(
             self.doc_rev(),
-            self.zoom_pct,
+            self.body_size,
             self.list.logical_scroll_top(),
             self.list.laid_out_item_range(),
             window.viewport_size(),
@@ -2202,13 +2202,11 @@ const CARD_PADDING: f32 = 16.0;
 const CARD_BORDER: f32 = 1.0;
 const CARD_GAP_X: f32 = 12.0;
 const CARD_GAP_Y: f32 = 8.0;
-const CARD_TEXT: f32 = 13.0;
-const CARD_LINE: f32 = CARD_TEXT * 1.6;
 const CARD_REASON_MIN: f32 = 150.0;
-const CARD_BUTTON_H: f32 = 28.0;
 const CARD_BUTTON_PAD: f32 = 8.0;
 
 fn local_card_height(card: &LocalProblemCard, width: Pixels, window: &mut Window, cx: &App) -> Pixels {
+    let md = crate::shell_style::ui_scale().md;
     let inner = (width - px(2.0 * (CARD_PADDING + CARD_BORDER))).max(px(1.0));
     let text_system = window.text_system();
     let run = |text: &str| TextRun {
@@ -2220,24 +2218,24 @@ fn local_card_height(card: &LocalProblemCard, width: Pixels, window: &mut Window
         strikethrough: None,
     };
     let label = card.action_label();
-    let button = text_system.shape_line(label.into(), px(CARD_TEXT), &[run(label)], None).width
+    let button = text_system.shape_line(label.into(), px(md.size), &[run(label)], None).width
         + px(2.0 * CARD_BUTTON_PAD);
     let inline_reason = inner - button - px(CARD_GAP_X);
     let stacked = inline_reason < px(CARD_REASON_MIN);
     let height = |text: &str, width: Pixels| {
-        let lines = text_system.shape_text(text.to_owned().into(), px(CARD_TEXT), &[run(text)], Some(width), None)
+        let lines = text_system.shape_text(text.to_owned().into(), px(md.size), &[run(text)], Some(width), None)
             .map(|lines| lines.iter().map(|line| 1 + line.wrap_boundaries.len()).sum::<usize>())
             .unwrap_or(1);
-        px(CARD_LINE * lines as f32)
+        px(md.line_height * lines as f32)
     };
     let without_button = card.failure.unsupported;
     let reason = height(&card.failure.reason, if stacked || without_button { inner } else { inline_reason });
     let footer = if without_button {
         reason
     } else if stacked {
-        reason + px(CARD_GAP_Y + CARD_BUTTON_H)
+        reason + px(CARD_GAP_Y + crate::shell_style::ui_scale().row_h)
     } else {
-        reason.max(px(CARD_BUTTON_H))
+        reason.max(px(crate::shell_style::ui_scale().row_h))
     };
     px(2.0 * (CARD_PADDING + CARD_BORDER) + CARD_GAP_Y)
         + height(&card.title, inner) + footer
@@ -2266,8 +2264,8 @@ fn render_local_problem_card(
         .flex_col()
         .gap_y(px(CARD_GAP_Y))
         .font(crate::shell_style::ui_font(cx))
-        .text_size(px(CARD_TEXT))
-        .line_height(px(CARD_LINE))
+        .text_size(px(crate::shell_style::ui_scale().md.size))
+        .line_height(px(crate::shell_style::ui_scale().md.line_height))
         .text_color(p.ink)
         .when_some(title, |card, path| card.tooltip(crate::tooltip::Tooltip::text(path)))
         .child(div().w_full().child(card.title.clone()))
@@ -2286,7 +2284,7 @@ fn render_local_problem_card(
                     .flex_none()
                     .flex()
                     .items_center()
-                    .h(px(CARD_BUTTON_H))
+                    .h(px(crate::shell_style::ui_scale().row_h))
                     .px(px(CARD_BUTTON_PAD))
                     .rounded(px(crate::shell_style::radius::SM))
                     .text_color(p.accent)
@@ -2527,6 +2525,7 @@ pub fn build_inline_image(
     window: &mut Window,
 ) -> InlineImageLayout {
     let col_w = f32::from(col_width).max(40.0);
+    let ui = crate::shell_style::ui_scale();
     let alt_title = if spec.alt.trim().is_empty() {
         marklore_core::i18n::t("图片").to_string()
     } else {
@@ -2534,8 +2533,8 @@ pub fn build_inline_image(
     };
 
     let Some((ctx, cx)) = ctx else {
-        let title = shape_ui_line(window, alt_title, px(13.0), style.color, style);
-        let detail = shape_ui_line(window, spec.src.to_string(), px(12.0), style.muted, style);
+        let title = shape_ui_line(window, alt_title, px(ui.md.size), style.color, style);
+        let detail = shape_ui_line(window, spec.src.to_string(), px(ui.sm.size), style.muted, style);
         let (w, h) = problem_card_size(col_width, &title, &detail);
         return InlineImageLayout {
             pending: None,
@@ -2553,8 +2552,8 @@ pub fn build_inline_image(
     let (key, resolved) = match resolve_for_display(ctx, &spec.src) {
         Err(ImageProblem::Remote(url)) => {
             let title_text = marklore_core::i18n::tf!("{alt_title}（远程图片默认禁用）", alt_title => alt_title);
-            let title = shape_ui_line(window, title_text, px(13.0), style.color, style);
-            let detail = shape_ui_line(window, url, px(12.0), style.muted, style);
+            let title = shape_ui_line(window, title_text, px(ui.md.size), style.color, style);
+            let detail = shape_ui_line(window, url, px(ui.sm.size), style.muted, style);
             let (w, h) = problem_card_size(col_width, &title, &detail);
             return InlineImageLayout {
                 pending: None,
@@ -2569,8 +2568,8 @@ pub fn build_inline_image(
             };
         }
         Err(ImageProblem::Invalid(reason)) => {
-            let title = shape_ui_line(window, alt_title, px(13.0), style.color, style);
-            let detail = shape_ui_line(window, reason.to_string(), px(12.0), style.muted, style);
+            let title = shape_ui_line(window, alt_title, px(ui.md.size), style.color, style);
+            let detail = shape_ui_line(window, reason.to_string(), px(ui.sm.size), style.muted, style);
             let (w, h) = problem_card_size(col_width, &title, &detail);
             return InlineImageLayout {
                 pending: None,
@@ -2633,8 +2632,8 @@ pub fn build_inline_image(
                     caption: None,
                 };
             }
-            let title = shape_ui_line(window, alt_title, px(13.0), style.color, style);
-            let detail = shape_ui_line(window, reason.reason, px(12.0), style.muted, style);
+            let title = shape_ui_line(window, alt_title, px(ui.md.size), style.color, style);
+            let detail = shape_ui_line(window, reason.reason, px(ui.sm.size), style.muted, style);
             let (w, h) = problem_card_size(col_width, &title, &detail);
             InlineImageLayout {
                 pending: None,
@@ -2650,7 +2649,7 @@ pub fn build_inline_image(
         }
         ImageLookup::Loading(meta) => {
             let (w, h) = placeholder_size(spec.width, meta, col_w, ctx.viewport_h);
-            let label = shape_ui_line(window, alt_title, px(12.5), style.muted, style);
+            let label = shape_ui_line(window, alt_title, px(ui.sm.size), style.muted, style);
             let target = DecodeTarget::Display {
                 explicit_width: spec.width,
                 col_w,
@@ -2671,7 +2670,7 @@ pub fn build_inline_image(
         }
         ImageLookup::Unloaded(meta) => {
             let (w, h) = placeholder_size(spec.width, meta, col_w, ctx.viewport_h);
-            let label = shape_ui_line(window, alt_title, px(12.5), style.muted, style);
+            let label = shape_ui_line(window, alt_title, px(ui.sm.size), style.muted, style);
             let target = DecodeTarget::Display {
                 explicit_width: spec.width,
                 col_w,
@@ -2914,7 +2913,7 @@ pub fn layout_image_row(
                     visual: ImageVisual::Loading(shape_ui_line(
                         window,
                         String::new(),
-                        px(12.0),
+                        style.size,
                         style.muted,
                         style,
                     )),

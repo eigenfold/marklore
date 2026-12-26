@@ -5,7 +5,7 @@
 //!
 //! Adapted from:
 //! - Gate `dialog.rs` (`Dialog`, `DialogFocus`, `scrim`, `ButtonTone`) and
-//!   `ctxmenu.rs` (`place_menu`, `ROW_H`, `SEP_H`, `PAD`, `BORDER`, `EDGE`).
+//!   `ctxmenu.rs` (`place_menu`, `row_h`, `SEP_H`, `PAD`, `BORDER`, `EDGE`).
 //! - Ely-GPUI-Components `lists/tree/{mod,row}.rs` (MIT): a row's rename
 //!   box, taken on Enter or when it loses focus.
 
@@ -28,7 +28,7 @@ use marklore_core::treeops::{
     self, AffectedNote, FolderOption, MovePlan, RenamePlan, UndoBatch,
 };
 
-use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cursor};
+use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, SEP_H, step_list_cursor};
 use crate::editor::OpenDisposition;
 use crate::find::SearchEvent;
 use crate::shell::Shell;
@@ -51,6 +51,7 @@ actions!(
         TreeMenuHome,
         TreeMenuEnd,
         TreeMenuConfirm,
+        TreeMenuOpenNewTab,
         TreeMenuClose,
         TreeRenameKey,
         TreeTrashKey,
@@ -67,6 +68,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", TreeMenuHome, mc),
         KeyBinding::new("end", TreeMenuEnd, mc),
         KeyBinding::new("enter", TreeMenuConfirm, mc),
+        KeyBinding::new("ctrl-enter", TreeMenuOpenNewTab, mc),
         KeyBinding::new("space", TreeMenuConfirm, mc),
         KeyBinding::new("escape", TreeMenuClose, mc),
     ]);
@@ -88,7 +90,6 @@ pub fn bind_keys(cx: &mut App) {
 
 pub(super) const TREE_MENU_W: f32 = 200.0;
 pub(super) const TREE_MENU_WIDE_W: f32 = 248.0;
-pub(super) const DETAIL_ROW_H: f32 = 44.0;
 
 #[derive(Debug, Clone)]
 pub struct TreeMenuTarget {
@@ -471,8 +472,8 @@ pub(super) fn tree_menu_size(entries: &[TreeMenuEntry]) -> (f32, Size<Pixels>) {
     let mut h = 2.0 * (PAD + BORDER);
     for entry in entries {
         h += match entry {
-            TreeMenuEntry::Item { detail: Some(_), .. } => DETAIL_ROW_H,
-            TreeMenuEntry::Item { detail: None, .. } => ROW_H,
+            TreeMenuEntry::Item { detail: Some(_), .. } => crate::ctxmenu::detail_row_h(),
+            TreeMenuEntry::Item { detail: None, .. } => crate::ctxmenu::row_h(),
             TreeMenuEntry::Separator => SEP_H,
         };
     }
@@ -940,7 +941,7 @@ pub(super) fn render_checkbox(
     p: &crate::theme::Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let box_el = div()
         .relative()
         .size(px(crate::shell_style::space::S4))
@@ -1300,6 +1301,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.activate_tree_menu_with(ix, OpenDisposition::Default, window, cx)
+    }
+
+    fn activate_tree_menu_with(
+        &mut self, ix: usize, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
         let Some((action, target)) = self.tree_menu.as_ref().and_then(|m| match m.items.get(ix) {
             Some(TreeMenuEntry::Item { action, disabled: false, .. }) => {
                 Some((*action, m.target.clone()))
@@ -1308,9 +1315,12 @@ impl Shell {
         }) else {
             return false;
         };
+        if disposition == OpenDisposition::NewTab && !matches!(action, TreeMenuAction::Open | TreeMenuAction::OpenIndex) {
+            return false;
+        }
         let menu = self.tree_menu.take().unwrap();
         cx.notify();
-        self.run_tree_menu_action(action, target, window, cx);
+        self.run_tree_menu_action(action, target, disposition, window, cx);
         // A refused command can leave focus on the menu just as a copy does.
         if menu.focus.is_focused(window) {
             if let Some(handle) = menu.previous_focus {
@@ -1322,18 +1332,18 @@ impl Shell {
         true
     }
 
-    fn run_tree_menu_action(&mut self, action: TreeMenuAction, target: TreeMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_tree_menu_action(&mut self, action: TreeMenuAction, target: TreeMenuTarget, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             TreeMenuAction::Open => {
                 if !target.is_dir {
-                    self.open(&target.path, OpenDisposition::Default, window, cx);
+                    self.open(&target.path, disposition, window, cx);
                 }
             }
             TreeMenuAction::OpenIndex => {
                 if let Some(index_path) = target.index_path {
-                    self.open(&index_path, OpenDisposition::Default, window, cx);
+                    self.open(&index_path, disposition, window, cx);
                 } else {
-                    self.open_folder_page(target.path, OpenDisposition::Default, window, cx);
+                    self.open_folder_page(target.path, disposition, window, cx);
                 }
             }
             TreeMenuAction::CreateIndex => {
@@ -1561,7 +1571,7 @@ impl Shell {
                 crate::tree::TreeEditing::Rename(folder.join(old_name))
             }
         };
-        let size = crate::settings::current().navigation_size as f32;
+        let size = crate::shell_style::ui_scale().sm.size;
         self.tree_input.update(cx, |f, cx| {
             f.set_placeholder("", cx);
             f.set_text_style(Some(size), false, cx);
@@ -2575,7 +2585,7 @@ impl Shell {
     /// Everything beside the tabs that names a path follows `moves`: recent
     /// notes, the preview, the index, the library folders and the settings.
     fn follow_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)], window: &mut Window, cx: &mut Context<Self>) {
-        self.recent_moved(moves);
+        self.recent_moved(moves, cx);
         self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(moves, cx));
         if let Some(lib) = self.library_index.clone() {
             lib.update(cx, |l, _| l.record_renames(moves));
@@ -2667,7 +2677,7 @@ impl Shell {
                                 ed.mark_saved_external(after_t.to_string());
                                 cx.notify();
                             });
-                            self.disk.conflicts.remove(&ed_id);
+                            self.disk.accept_text(ed_id);
                         }
                     }
                     queue::RewrittenOpenNoteAction::PatchAndMarkSavedExternal => {
@@ -2681,7 +2691,7 @@ impl Shell {
                                 applied
                             });
                             skipped_conflicts += applied.skipped_conflicts;
-                            self.disk.conflicts.remove(&ed_id);
+                            self.disk.accept_text(ed_id);
                             if undo.is_some() && !applied.applied_edits.is_empty() && updated_keys.insert(key) {
                                 pending_updates.push(PendingDraftUndoUpdate { path: p.clone(), live_before, applied });
                             }
@@ -2699,7 +2709,7 @@ impl Shell {
             } else if let Some((path, text)) = reload
                 && ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, None, text, cx))
             {
-                self.disk.conflicts.remove(&ed_id);
+                self.disk.accept_text(ed_id);
             }
             ed_ent.update(cx, |ed, cx| {
                 if let Some(ix) = &mut ed.index_view {

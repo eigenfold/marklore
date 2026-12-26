@@ -120,17 +120,19 @@ impl NavigationHistory {
         }
     }
 
-    pub fn visit(&mut self, entry: NavEntry, origin: Option<NavEntry>) {
+    /// Returns whether old entries were dropped, so their watches can be released.
+    pub fn visit(&mut self, entry: NavEntry, origin: Option<NavEntry>) -> bool {
         self.update(origin);
         if self.cursor >= 0 {
             if let Some(cur) = self.entries.get(self.cursor as usize) {
                 if cur.same_place(&entry) {
-                    return;
+                    return false;
                 }
             }
         }
         let next_start = (self.cursor + 1).max(0) as usize;
-        if next_start <= self.entries.len() {
+        let dropped = next_start < self.entries.len() || next_start == self.limit;
+        if next_start < self.entries.len() {
             self.entries.truncate(next_start);
         }
         self.entries.push(entry);
@@ -138,6 +140,7 @@ impl NavigationHistory {
             self.entries.remove(0);
         }
         self.cursor = self.entries.len() as isize - 1;
+        dropped
     }
 
     fn target(&self, direction: i32, shown: Option<&NavTarget>, current_only: bool) -> Option<usize> {
@@ -159,6 +162,10 @@ impl NavigationHistory {
 
     pub fn can(&self, direction: i32, shown: Option<&NavTarget>, current_only: bool) -> bool {
         self.target(direction, shown, current_only).is_some()
+    }
+
+    pub fn destination(&self, direction: i32, shown: Option<&NavTarget>, current_only: bool) -> Option<&NavEntry> {
+        self.entries.get(self.target(direction, shown, current_only)?)
     }
 
     pub fn go(
@@ -196,15 +203,6 @@ impl NavigationHistory {
     pub fn replace(&mut self, old: &NavTarget, new: &NavTarget) {
         for entry in self.entries.iter_mut().filter(|e| e.target == *old) {
             entry.target = new.clone();
-        }
-    }
-
-    /// `note` will open anew: `to` gives the places that show it there.
-    pub fn reanchor(&mut self, note: &NavTarget, to: impl Fn(&NavAnchor) -> Option<NavAnchor>) {
-        for entry in self.entries.iter_mut().filter(|e| e.target == *note) {
-            if let Some(anchor) = to(&entry.anchor) {
-                entry.anchor = anchor;
-            }
         }
     }
 

@@ -285,7 +285,7 @@ pub(super) fn row_ix_at(
     if rel_y < 0.0 {
         return None;
     }
-    let ix = (rel_y / css::ROW) as usize;
+    let ix = (rel_y / crate::shell_style::ui_scale().row_h) as usize;
     (ix < rows_len).then_some(ix)
 }
 
@@ -349,8 +349,9 @@ fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>) {
     };
     let scroll_y = tree.scroll.0.borrow().base_handle.offset().y;
     let scroll_top = (-f32::from(scroll_y)).max(0.0);
-    let first = (scroll_top / css::ROW).floor() as usize;
-    let end = ((scroll_top + f32::from(list_bounds.size.height)) / css::ROW)
+    let rh = crate::shell_style::ui_scale().row_h;
+    let first = (scroll_top / rh).floor() as usize;
+    let end = ((scroll_top + f32::from(list_bounds.size.height)) / rh)
         .ceil()
         .min(tree.rows.len() as f32) as usize;
     let mut row_bounds = tree.row_bounds.borrow_mut();
@@ -369,9 +370,9 @@ fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>) {
         let b = Bounds {
             origin: gpui::point(
                 list_bounds.origin.x + indent,
-                list_bounds.origin.y + scroll_y + px(ix as f32 * css::ROW),
+                list_bounds.origin.y + scroll_y + px(ix as f32 * rh),
             ),
-            size: gpui::size((list_bounds.size.width - indent).max(px(0.0)), px(css::ROW)),
+            size: gpui::size((list_bounds.size.width - indent).max(px(0.0)), px(rh)),
         };
         if row.separator {
             #[cfg(feature = "shot")]
@@ -533,7 +534,7 @@ impl Render for TreeListView {
         let row_ctx = Rc::new(TreeRowRenderCtx {
             palette: crate::theme::palette(),
             ui_font: crate::shell_style::ui_font(cx),
-            nav_size: settings.navigation_size as f32,
+            nav_size: crate::shell_style::ui_scale().sm.size,
             search_exclude: settings.search_exclude,
             active_row_path: state.active_path().map(|p| tree_row_path(p).to_path_buf()),
             tree_focused: focus_handle.is_focused(window),
