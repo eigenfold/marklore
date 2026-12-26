@@ -46,7 +46,7 @@ use windows::{
 
 use crate::D3D11Renderer as DirectXRenderer;
 use crate::directx_renderer::{
-    BUFFER_COUNT, DirectComposition, DirectXRendererDevices, RENDER_TARGET_FORMAT, clear_color,
+    DirectComposition, DirectXRendererDevices, RENDER_TARGET_FORMAT, buffer_count, clear_color,
     create_render_target_and_its_view, create_swap_chain_for_composition,
 };
 
@@ -637,7 +637,7 @@ impl OverlayResources {
         self.render_target_view.take();
         unsafe {
             self.swap_chain.ResizeBuffers(
-                BUFFER_COUNT as u32,
+                buffer_count() as u32,
                 width,
                 height,
                 RENDER_TARGET_FORMAT,

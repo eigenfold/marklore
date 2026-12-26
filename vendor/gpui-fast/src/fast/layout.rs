@@ -309,6 +309,13 @@ fn remove_node(taffy: &mut TaffyTree<NodeContext>, id: LayoutId) {
     taffy.remove(id.into()).expect(EXPECT_MESSAGE);
 }
 
+/// How many children the parent of `id` has.
+fn siblings(taffy: &TaffyTree<NodeContext>, id: LayoutId) -> usize {
+    taffy
+        .parent(id.into())
+        .map_or(0, |parent| taffy.child_count(parent))
+}
+
 /// A node kept from one frame to the next, alongside enough of the request
 /// that produced it to tell whether this frame can leave it alone.
 ///
@@ -1047,7 +1054,20 @@ pub(crate) fn release_unclaimed_nodes(engine: &mut TaffyLayoutEngine) {
     let retention = &mut engine.retention;
     retention.stats.frames += 1;
 
+    use crate::fast::layers::trace::{self, probe};
+    let traced = trace::is_enabled().then(std::time::Instant::now);
+    let freed_before = retention.stats.nodes_freed;
+    let mut widest = 0;
+    let parents_first = probe::parents_first();
+    if parents_first {
+        // Children are requested before their parents.
+        retention.transient.reverse();
+    }
+
     for id in retention.transient.drain(..) {
+        if traced.is_some() {
+            widest = widest.max(siblings(&engine.taffy, id));
+        }
         retention.unstretched_styles.remove(&id);
         if !retention.robbed_parents.is_empty() {
             retention.robbed_parents.remove(&id);
@@ -1065,6 +1085,7 @@ pub(crate) fn release_unclaimed_nodes(engine: &mut TaffyLayoutEngine) {
         let unstretched_styles = &mut retention.unstretched_styles;
         let robbed_parents = &mut retention.robbed_parents;
         let freed = &mut retention.stats.nodes_freed;
+        let mut dying = FxHashSet::default();
         retention.retained.retain(|_, node| {
             if node.claimed_in_frame == frame
                 || node.lingers && frame - node.claimed_in_frame < linger_frames
@@ -1073,9 +1094,52 @@ pub(crate) fn release_unclaimed_nodes(engine: &mut TaffyLayoutEngine) {
             }
             unstretched_styles.remove(&node.id);
             robbed_parents.remove(&node.id);
-            remove_node(taffy, node.id);
             *freed += 1;
+            if parents_first {
+                dying.insert(node.id);
+                return false;
+            }
+            if traced.is_some() {
+                widest = widest.max(siblings(taffy, node.id));
+            }
+            remove_node(taffy, node.id);
             false
+        });
+        let mut next: Vec<LayoutId> = dying
+            .iter()
+            .copied()
+            .filter(|&id| {
+                taffy
+                    .parent(id.into())
+                    .is_none_or(|parent| !dying.contains(&parent.into()))
+            })
+            .collect();
+        while let Some(id) = next.pop() {
+            if !dying.remove(&id) {
+                continue;
+            }
+            if traced.is_some() {
+                widest = widest.max(siblings(taffy, id));
+            }
+            let children = taffy.children(id.into()).expect(EXPECT_MESSAGE);
+            remove_node(taffy, id);
+            next.extend(children.into_iter().map(LayoutId::from));
+        }
+        debug_assert!(dying.is_empty());
+    }
+
+    if let Some(start) = traced {
+        let time = start.elapsed().as_nanos() as u64;
+        let stats = &retention.stats;
+        let retained = retention.retained.len() as u64;
+        probe::update(|counts| {
+            counts[probe::SWEEP_NS] += time;
+            counts[probe::FREED] += stats.nodes_freed - freed_before;
+            counts[probe::WIDEST] = counts[probe::WIDEST].max(widest as u64);
+            counts[probe::CREATED] = stats.nodes_created;
+            counts[probe::REUSED] = stats.nodes_reused;
+            counts[probe::VIEWS_REUSED] = stats.views_reused;
+            counts[probe::RETAINED] = retained;
         });
     }
 

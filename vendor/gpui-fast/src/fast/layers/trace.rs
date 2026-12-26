@@ -14,6 +14,61 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Counters of the measuring build, and its switches, each read once.
+pub mod probe {
+    use std::{cell::Cell, sync::OnceLock};
+
+    /// How many counters there are.
+    pub const N: usize = 9;
+    /// Splices given up though no view in the subtree needs building, for an
+    /// offset version kept from before.
+    pub const STALE_OFFSET: usize = 0;
+    /// Nanoseconds spent releasing layout nodes.
+    pub const SWEEP_NS: usize = 1;
+    /// Nodes released.
+    pub const FREED: usize = 2;
+    /// The most children a parent of a released node had.
+    pub const WIDEST: usize = 3;
+    /// Frames asked for while drawing, and dropped.
+    pub const DROPPED_REQUESTS: usize = 4;
+    /// Totals so far of the window's layout engine.
+    pub const CREATED: usize = 5;
+    pub const REUSED: usize = 6;
+    pub const VIEWS_REUSED: usize = 7;
+    /// Nodes retained after the frame.
+    pub const RETAINED: usize = 8;
+
+    thread_local! {
+        static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
+    }
+
+    pub(crate) fn update(f: impl FnOnce(&mut [u64; N])) {
+        if super::is_enabled() {
+            let mut counts = COUNTS.get();
+            f(&mut counts);
+            COUNTS.set(counts);
+        }
+    }
+
+    pub(crate) fn take() -> [u64; N] {
+        COUNTS.take()
+    }
+
+    fn on(name: &str) -> bool {
+        std::env::var(name).is_ok_and(|value| value == "1")
+    }
+
+    pub(crate) fn fresh_offsets() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| on("MARKLORE_PROBE_OFFSETS"))
+    }
+
+    pub(crate) fn parents_first() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| on("MARKLORE_PROBE_SWEEP"))
+    }
+}
+
 /// A frame drawn.
 #[derive(Clone, Debug)]
 pub struct TracedFrame {
@@ -33,6 +88,8 @@ pub struct TracedFrame {
     /// The rows laid out since the frame before it, outside the prepaint of
     /// their list: to size the list.
     pub measured: Vec<TracedRow>,
+    /// See [`probe`].
+    pub probe: [u64; probe::N],
 }
 
 /// A `list` on one frame. The times include those of its rows.
@@ -178,6 +235,7 @@ pub(crate) fn begin_draw(window: &Window, cx: &App) {
             present: Duration::ZERO,
             lists: Vec::new(),
             measured: Vec::new(),
+            probe: [0; probe::N],
         });
     });
 }
@@ -187,6 +245,7 @@ pub(crate) fn end_draw() {
         if let Some(mut frame) = recorder.drawing.take() {
             frame.draw = frame.start.elapsed();
             frame.measured = mem::take(&mut recorder.measured);
+            frame.probe = probe::take();
             recorder.frames.push(frame);
         }
     });

@@ -589,6 +589,10 @@ impl Window {
             index += nested.nested + 1;
         }
         if gaps.is_empty() {
+            if offset_read_changed(self, &record.dependencies) {
+                use crate::fast::layers::trace::probe;
+                probe::update(|counts| counts[probe::STALE_OFFSET] += 1);
+            }
             return None;
         }
         if self.deferred_beside_gaps_changed(previous, &gaps) {
@@ -1215,6 +1219,25 @@ impl Window {
             .written_up_to(writes_now);
         dependencies.states = kept_states;
         dependencies.focus_reads = kept_focus_reads;
+        if crate::fast::layers::trace::probe::fresh_offsets() {
+            // Those the gaps read anew are added below.
+            let records = &self.rendered_frame.retained.records;
+            dependencies.offset_reads =
+                offset_readers
+                    .iter()
+                    .fold(Default::default(), |reads, &reader| {
+                        let record = &records[reader];
+                        let kept = if reader == previous {
+                            &record.own_dependencies
+                        } else {
+                            &record.dependencies
+                        };
+                        crate::fast::layers::invalidate::OffsetReads::union(
+                            &reads,
+                            &kept.offset_reads,
+                        )
+                    });
+        }
         // Advance only the aggregate; each view keeps its own read checkpoint.
         dependencies.updates = entity_updates;
         for gap in &gaps {

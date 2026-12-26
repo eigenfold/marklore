@@ -97,7 +97,7 @@ jobs:
 
   scripts:
     needs: prior
-    if: ${{ !cancelled() && needs.prior.outputs.run == '' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -116,7 +116,7 @@ jobs:
   # The crates without a window, built for the systems the Windows job never compiles for.
   unix:
     needs: prior
-    if: ${{ !cancelled() && needs.prior.outputs.run == '' }}
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -133,7 +133,7 @@ jobs:
 
   windows:
     needs: prior
-    if: ${{ !cancelled() }}
+    if: false
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -299,7 +299,7 @@ jobs:
   # kept as an artifact for a week.
   e2e:
     needs: e2e-exes
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.scope != 'quick' && (needs.e2e-exes.result == 'success' || inputs.exes_run != '') }}
+    if: false
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:

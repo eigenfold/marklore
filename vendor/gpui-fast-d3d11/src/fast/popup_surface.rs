@@ -31,7 +31,7 @@ use windows::Win32::{
 use crate::{
     D3D11Renderer as DirectXRenderer,
     directx_renderer::{
-        BUFFER_COUNT, RENDER_TARGET_FORMAT, clear_color, create_depth_stencil_texture_and_view,
+        RENDER_TARGET_FORMAT, buffer_count, clear_color, create_depth_stencil_texture_and_view,
         create_render_target_and_its_view, create_swap_chain_for_composition,
     },
     fast::frame::FrameState,
@@ -174,7 +174,7 @@ impl Surface {
         self.depth_stencil_texture = None;
         unsafe {
             self.swap_chain.ResizeBuffers(
-                BUFFER_COUNT as u32,
+                buffer_count() as u32,
                 width,
                 height,
                 RENDER_TARGET_FORMAT,

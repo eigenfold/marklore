@@ -13,7 +13,7 @@ const FLUSH: Duration = Duration::from_secs(1);
 
 /// What the lines hold, times in microseconds.
 const HEADER: &str = "\
-# F\tframe\twindow\trefresh (0: not known)\tstart\tdraw\tpresent
+# F\tframe\twindow\trefresh (0: not known)\tstart\tdraw\tpresent\tstale_offset\tsweep_ns\tfreed\twidest\tdropped_requests\tcreated_total\treused_total\tviews_reused_total\tretained
 # L\tframe\tlist\tnested\titems\tcontent_gen\tscroll_top\twidth\theight\tlayer\tvisible_start\tvisible_end\theld_start\theld_end\theld_rows\tkept_rows\tprepaint\tpaint
 # R\tframe\tlist (0: measured outside its prepaint)\trow\theight\tplaced\thas_states\trender\tlayout\tprepaint\tpaint\tnodes_created\tnodes_reused";
 
@@ -54,7 +54,11 @@ fn lines(frames: &[TracedFrame], first: usize, origin: Instant) -> String {
     for (n, frame) in (first..).zip(frames) {
         let start = us(frame.start.saturating_duration_since(origin));
         let (window, refresh) = (frame.window.as_u64(), us(frame.refresh.unwrap_or_default()));
-        let _ = writeln!(out, "F\t{n}\t{window}\t{refresh}\t{start}\t{}\t{}", us(frame.draw), us(frame.present));
+        let _ = write!(out, "F\t{n}\t{window}\t{refresh}\t{start}\t{}\t{}", us(frame.draw), us(frame.present));
+        for count in frame.probe {
+            let _ = write!(out, "\t{count}");
+        }
+        out.push('\n');
         for row in &frame.measured {
             row_line(&mut out, n, 0, row);
         }

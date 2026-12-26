@@ -827,7 +827,7 @@ impl D3D11Renderer {
             unsafe {
                 swap_chain
                     .ResizeBuffers(
-                        BUFFER_COUNT as u32,
+                        buffer_count() as u32,
                         width,
                         height,
                         RENDER_TARGET_FORMAT,
@@ -1646,7 +1646,7 @@ pub(crate) fn create_swap_chain_for_composition(
             Quality: 0,
         },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: BUFFER_COUNT as u32,
+        BufferCount: buffer_count() as u32,
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -1673,7 +1673,7 @@ fn create_swap_chain_for_composition_with_flags(
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: BUFFER_COUNT as u32,
+            BufferCount: buffer_count() as u32,
             // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -1710,7 +1710,7 @@ fn create_swap_chain_with_flags(
                 Quality: 0,
             },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: BUFFER_COUNT as u32,
+            BufferCount: buffer_count() as u32,
             Scaling: DXGI_SCALING_NONE,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -1817,7 +1817,11 @@ pub(crate) fn create_depth_stencil_texture_and_view(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_D32_FLOAT,
+            Format: if probe("MARKLORE_PROBE_DEPTH16") {
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D16_UNORM
+            } else {
+                DXGI_FORMAT_D32_FLOAT
+            },
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -2073,7 +2077,19 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
-pub(crate) const BUFFER_COUNT: usize = 3;
+pub(crate) fn buffer_count() -> usize {
+    static TWO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TWO.get_or_init(|| probe("MARKLORE_PROBE_BUFFERS2")) {
+        2
+    } else {
+        3
+    }
+}
+
+/// A switch of the measuring build.
+fn probe(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value == "1")
+}
 
 pub(crate) mod shader_resources {
     use std::borrow::Cow;

@@ -51,6 +51,8 @@ thread_local! {
 /// upstream does.
 pub(crate) fn defer_frame_request(handle: AnyWindowHandle, cx: &AsyncApp) -> bool {
     if crate::window::draw_in_progress() {
+        use crate::fast::layers::trace::probe;
+        probe::update(|counts| counts[probe::DROPPED_REQUESTS] += 1);
         return true;
     }
     if app_is_free(cx) {
