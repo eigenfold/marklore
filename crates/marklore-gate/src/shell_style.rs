@@ -371,7 +371,6 @@ pub(crate) mod layout {
     pub const PEEK_WIN_MAX_W: f32 = 840.0;
     pub const PEEK_WIN_MARGIN: f32 = 12.0;
     pub const PEEK_WIN_TOP_MIN: f32 = 48.0;
-    pub const PEEK_WIN_TOP_DEFAULT: f32 = 52.0;
     pub const PEEK_WIN_TOP_EDIT: f32 = 84.0;
     pub const PEEK_WIN_HEADER_H: f32 = 36.0;
     pub const PEEK_WIN_FOOTER_H: f32 = 28.0;

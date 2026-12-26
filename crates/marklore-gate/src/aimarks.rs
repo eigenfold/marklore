@@ -1516,7 +1516,7 @@ impl Shell {
 
     /// The rows of an open review take a changed text size.
     pub(crate) fn remeasure_open_review(&self, cx: &App) {
-        self.proposals.read(cx).remeasure_active_list();
+        self.ai_marks.proposals.read(cx).remeasure_active_list();
     }
 
     pub(crate) fn remeasure_review_if_active(&self, tab_id: gpui::EntityId, cx: &mut Context<Self>) {

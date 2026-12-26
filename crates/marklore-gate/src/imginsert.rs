@@ -264,7 +264,7 @@ pub(crate) fn format_drop_errors(errors: &[String]) -> Option<String> {
 }
 
 pub(crate) fn window_drop_overlay_box() -> gpui::Div {
-    use crate::shell_style::{layout, radius, space};
+    use crate::shell_style::{radius, space};
     let d = crate::theme::drop_overlay();
     let lg = crate::shell_style::ui_scale().lg;
     div()

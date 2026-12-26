@@ -21,7 +21,7 @@ use super::{
     TabMenuLeft, TabMenuRight, TabMenuState, TabMenuUp, step_color_index, tab_display_name,
     tab_menu_size,
 };
-use crate::ctxmenu::{EDGE, MenuRow, PAD, ROW_H, menu_panel, menu_separator, place_menu};
+use crate::ctxmenu::{EDGE, MenuRow, PAD, menu_panel, menu_separator, place_menu};
 use crate::floating::{
     FloatSpec, Side, mount_fading_in_window, mount_in_window, place_floating, record_bounds,
 };
@@ -936,7 +936,7 @@ impl Render for TabMenuView {
 mod tests {
     use super::*;
     #[cfg(feature = "shot")]
-    use crate::ctxmenu::SEP_H;
+    use crate::ctxmenu::{ROW_H, SEP_H};
 
     #[test]
     fn characterize_tab_preview_placement_and_timings() {

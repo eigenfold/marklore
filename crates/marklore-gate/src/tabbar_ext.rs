@@ -22,14 +22,14 @@ use gpui::{
 use marklore_core::i18n::{t, tf};
 
 use crate::appshell::{UNTITLED, plain_path};
-use crate::ctxmenu::{BORDER, PAD, ROW_H, SEP_H};
+use crate::ctxmenu::{BORDER, PAD, SEP_H};
 use crate::dialog::{
     ButtonTone, Dialog, DialogFocus, ModalFrame, ModalPlacement, modal_button, modal_footer,
 };
 use crate::find::{FindInput, FindInputEvent};
 use crate::shell::{AfterClose, Shell};
 use crate::shell_style::{
-    layout, radius, space, tab_preview as css, tabs as tab_css, ui_font,
+    radius, space, tab_preview as css, tabs as tab_css, ui_font,
 };
 use crate::tabgroups::{
     GroupColor, MAX_NAME_CHARS, StripItem, TabGroup, assign_tab_to_group, drop_target,

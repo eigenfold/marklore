@@ -24,7 +24,7 @@ use crate::dialog::Dialog;
 use crate::editor::Editor;
 use crate::find::FindInput;
 use crate::propcard::PropEdit;
-use crate::shell_style::{layout, radius, space};
+use crate::shell_style::{radius, space};
 
 /// Anchor target context for `复制指向这里的链接` when opening the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]

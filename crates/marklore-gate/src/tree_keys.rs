@@ -9,7 +9,7 @@ use gpui::{
 
 use super::Tree;
 use crate::shell::Shell;
-use crate::shell_style::{focus, radius, sidebar as css, space};
+use crate::shell_style::{focus, radius, space};
 
 actions!(
     empty_tree_btn,

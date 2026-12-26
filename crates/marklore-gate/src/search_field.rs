@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::icons::{self, Icon};
-use crate::shell_style::{focus, layout, radius, search as css, space};
+use crate::shell_style::{focus, radius, search as css, space};
 
 use super::{FindInput, FindInputEvent};
 

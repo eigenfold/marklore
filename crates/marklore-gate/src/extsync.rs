@@ -1604,7 +1604,7 @@ impl Shell {
     /// as docked chrome: a `panel` strip with a `line` under it, the message
     /// and three buttons.
     pub(crate) fn conflict_bar(&self, insets: crate::shell_style::ChromeInsets, cx: &Context<Self>) -> Option<AnyElement> {
-        use crate::shell_style::{layout, radius, space};
+        use crate::shell_style::{radius, space};
         let (_, c) = self.active_conflict()?;
         if c.hidden {
             return None;

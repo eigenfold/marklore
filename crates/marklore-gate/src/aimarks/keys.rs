@@ -10,7 +10,7 @@ use gpui::{
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::icons::{self, Icon};
 use crate::shell::Shell;
-use crate::shell_style::{focus, layout, radius, space, ui_font};
+use crate::shell_style::{focus, radius, space, ui_font};
 use crate::theme::{self, Palette, ProposalPalette};
 use crate::tooltip::Tooltip;
 

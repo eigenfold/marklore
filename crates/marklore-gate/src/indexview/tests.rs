@@ -1559,7 +1559,6 @@ mod suite {
     fn index_rows_keep_tree_sizes_across_reading_sizes_and_widths() {
         use crate::indexrow::{RowKind, excerpt_size, row_look};
         use crate::settings::{self, Typeface};
-        use crate::shell_style::sidebar;
 
         let p = crate::theme::palette();
         let slots = vec![

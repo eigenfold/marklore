@@ -99,7 +99,6 @@ pub struct Shell {
     pub(crate) style: TextStyle,
     pub(crate) last_vp_w: f32,
     backend: &'static str,
-    body_size: u16,
     settings: PathBuf,
     window_handle: gpui::AnyWindowHandle,
 }
@@ -205,7 +204,7 @@ impl Shell {
             file_drop_over: false,
             #[cfg(feature = "shot")]
             icon_sheet: false,
-            focus: cx.focus_handle(), focus_origin: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, body_size, settings, window_handle: window.window_handle(),
+            focus: cx.focus_handle(), focus_origin: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, settings, window_handle: window.window_handle(),
         };
         let folder = file.as_ref().filter(|p| p.is_dir());
         // A scripted single-note fixture with no library setting keeps its
@@ -1585,7 +1584,6 @@ impl Shell {
         }
         if prev.language != next.language { self.apply_language(next.language, window, cx); }
         cx.set_text_rendering_mode(next.text_rendering.to_gpui_mode());
-        self.body_size = next.body_size;
         self.sync_dock_visibility(&next);
         if !self.outline_visible && self.outline_view.read(cx).has_any_focus(window) {
             self.restore_focus_origin(window, cx);
@@ -1608,7 +1606,7 @@ impl Shell {
             });
         }
         if layout_changed {
-            self.ai_marks.remeasure_open_review(cx);
+            self.remeasure_open_review(cx);
         }
         self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_size, cx));
         cx.notify();
@@ -2721,7 +2719,7 @@ impl Render for Shell {
             };
             let editor_column = div().flex_1().min_w_0().h_full().flex().flex_col()
                 .when(self.accepting_input(), |d| d.children(self.message.clone().map(|msg| {
-                    use crate::shell_style::{layout, space};
+                    use crate::shell_style::space;
                     let sm = crate::shell_style::ui_scale().sm;
                     div()
                         .min_h(px(crate::shell_style::ui_scale().control_h))

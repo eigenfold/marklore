@@ -28,7 +28,7 @@ use marklore_core::treeops::{
     self, AffectedNote, FolderOption, MovePlan, RenamePlan, UndoBatch,
 };
 
-use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cursor};
+use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, SEP_H, step_list_cursor};
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 

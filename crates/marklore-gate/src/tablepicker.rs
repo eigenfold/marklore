@@ -15,7 +15,7 @@ use marklore_core::i18n::{t, tf};
 
 use crate::editor::toolbar::markdown::TableShape;
 use crate::icons::{self, Icon};
-use crate::shell_style::{elevation, layout, radius, space, tabular_nums, ui_font};
+use crate::shell_style::{elevation, radius, space, tabular_nums, ui_font};
 
 actions!(table_picker, [PickUp, PickDown, PickLeft, PickRight, PickHome, PickConfirm, PickTab, PickShiftTab, PickClose, PickHeader]);
 

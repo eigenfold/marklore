@@ -880,11 +880,8 @@ impl Editor {
             PaintKind::Color => self.toolbar.bounds.color.get(),
         }
         .unwrap_or_else(|| {
-            Bounds::new(
-                point(px(space::S4), px(self.toolbar_top())),
-                let ctrl = crate::shell_style::ui_scale().editing_toolbar_control;
-                size(px(ctrl), px(ctrl)),
-            )
+            let ctrl = px(crate::shell_style::ui_scale().editing_toolbar_control);
+            Bounds::new(point(px(space::S4), px(self.toolbar_top())), size(ctrl, ctrl))
         });
         self.open_color_picker(kind, anchor, window, cx);
         if let Some(open) = &mut self.color_picker.open {

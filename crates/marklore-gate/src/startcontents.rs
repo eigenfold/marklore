@@ -30,7 +30,7 @@ use marklore_core::treeops;
 use crate::indexrow;
 use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
-use crate::shell_style::{radius, sidebar, space, start as css, ui_font};
+use crate::shell_style::{radius, space, start as css, ui_font};
 
 /// Read again when shown after this long (the library changes on disk).
 const FRESH_SECS: u64 = 2;
@@ -3530,6 +3530,7 @@ mod tests {
             let x2 = f32::from(b.rows.get("GroupA").expect("L2 painted").origin.x);
             let x3 = f32::from(b.rows.get("Child1").expect("L3 painted").origin.x);
             let x4 = f32::from(b.rows.get("Deep1").expect("L4 painted").origin.x);
+            use crate::shell_style::sidebar;
             let step = sidebar::STEP + sidebar::GUIDE;
             assert!(((x2 - x1) - step).abs() < 0.5);
             assert!(((x3 - x2) - step).abs() < 0.5);

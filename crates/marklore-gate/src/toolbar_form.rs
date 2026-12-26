@@ -15,7 +15,7 @@ use crate::dialog::{
 };
 use crate::find::{FindInput, FindInputEvent};
 use crate::shell_style::focus::{self, Kind};
-use crate::shell_style::{layout, radius, space};
+use crate::shell_style::{radius, space};
 
 actions!(
     insert_form,

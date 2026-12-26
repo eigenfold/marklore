@@ -28,7 +28,7 @@ use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::editor::Editor;
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
-use crate::shell_style::{breadcrumb as bcss, layout, radius, space, ui_font};
+use crate::shell_style::{breadcrumb as bcss, radius, space, ui_font};
 
 actions!(
     breadcrumb,
@@ -1991,13 +1991,13 @@ mod tests {
                 painted.top() >= tall_bounds.top() - px(0.5) && painted.bottom() <= tall_bounds.bottom() + px(0.5),
                 "{key}"
             );
-            assert_eq!(painted.size.height, px(super::layout::ROW_H), "a long list does not squeeze its rows");
+            assert_eq!(painted.size.height, px(crate::shell_style::layout::ROW_H), "a long list does not squeeze its rows");
         }
 
         vcx.simulate_resize(size(px(1000.0), px(340.0)));
         vcx.run_until_parked();
         let short_bounds = vcx.update(|_, cx| ed.read(cx).breadcrumb.menu_bounds.get().unwrap());
-        assert_eq!(short_bounds.origin.y, px(super::layout::POPUP_CLAMP_MARGIN));
+        assert_eq!(short_bounds.origin.y, px(crate::shell_style::layout::POPUP_CLAMP_MARGIN));
     }
 
     #[cfg(feature = "shot")]
