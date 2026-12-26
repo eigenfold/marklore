@@ -185,7 +185,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 - **Table Sort Buttons**: `24×24` hit box, `12 px` SVG `sortNeutral`/`sortAsc`/`sortDesc`; hidden at rest on unsorted columns, shown on header hover/focus; stays visible in `accent` when actively sorted.
 - **Toasts**: `L1` surface (`toast-bg`/`toast-fg`), bottom-center `24 px` inset, `8 px 16 px` pad, `r-md`, `chrome-md`, optional `4 px 8 px` bordered undo button; suppressed whenever an `L3` modal is open.
 - **Tooltips**: `L1` surface, `4 px 8 px` pad, `r-md`, `chrome-sm` (`chrome-xs` `muted` meta), `max-w 360 px`, `8 px` anchor gap, `12 px` viewport clamp.
-- **Scrollbars**: Trackless `4 px` pill thumb (`r-pill`), `2 px` right inset inside `12 px` hit lane, `min-h 32 px`, `20%` -> `35%` ink opacity on hover/drag across editor, tree, outline, settings, backlinks, and pickers.
+- **Scrollbars**: Trackless `4 px` pill thumb (`r-pill`), `2 px` right inset inside `12 px` hit lane, `min-h 32 px`, `20%` -> `35%` ink opacity on hover/drag across editor, proposal review, tree, outline, settings, backlinks, and pickers. A press in the lane beside the thumb brings the thumb's middle to the pointer, and the page with it, and goes on as a drag.
 
 ## 12. Explicit Bans
 

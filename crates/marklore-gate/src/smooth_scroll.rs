@@ -23,8 +23,8 @@
 
 //! Smooth scrolling for `ListState`, stepped once per frame as Electron's
 //! reader does (`src/smooth-scroll.js`, setting "触控板、滚轮与滚动条"):
-//! wheel notches, PageUp/PageDown, scrollbar track clicks and large caret
-//! reveals glide on a critically damped spring (tau 70 ms on the first notch;
+//! wheel notches, PageUp/PageDown and large caret reveals
+//! glide on a critically damped spring (tau 70 ms on the first notch;
 //! once a same-direction notch train establishes an interval, `aim` ramps at
 //! the tracked notch rate and the spring tightens to tau 25 ms so the start
 //! stays crisp while steady notches glide without pulses); precision-touchpad
@@ -59,7 +59,7 @@ pub enum Motion {
     /// the view (arrows, typing). Electron jumps there at once; the gate
     /// follows it as it follows the touchpad.
     Caret,
-    /// Critically damped spring, tau 30 ms: the page follows a dragged
+    /// Critically damped spring, tau 30 ms: the page follows a held
     /// scrollbar thumb (Electron's `scrollbar` motion).
     Drag,
 }
@@ -733,7 +733,7 @@ impl SmoothScroller {
     }
 
     /// Starts or extends a spring glide by `delta` pixels (`> 0`: down):
-    /// wheel notches, pages, track clicks.
+    /// wheel notches, pages.
     pub fn scroll_by(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
         self.start(delta, Motion::Wheel, false, window, cx);
     }
@@ -752,7 +752,7 @@ impl SmoothScroller {
         self.start(delta, Motion::Wheel, true, window, cx);
     }
 
-    /// Moves the page toward a dragged thumb's place, `delta` pixels from
+    /// Moves the page toward a held thumb's place, `delta` pixels from
     /// where the list is now, with Electron's scrollbar spring.
     pub fn scroll_to_drag(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
         self.start(delta, Motion::Drag, false, window, cx);
