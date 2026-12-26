@@ -173,7 +173,7 @@ impl OutlineView {
             following: true,
             saw_offscreen: false,
             came_back: false,
-            row_h: Cell::new(ocss::ROW_MIN_H),
+            row_h: Cell::new(crate::shell_style::ui_scale().row_h),
             scroll: UniformListScrollHandle::default(),
             on_select,
             on_escape,
@@ -1506,7 +1506,7 @@ mod tests {
                 .expect("outline uniform_list measured")
                 .contents
                 .height;
-            assert_eq!(contents_h, px(pairs.len() as f32 * ocss::ROW_MIN_H));
+            assert_eq!(contents_h, px(pairs.len() as f32 * crate::shell_style::ui_scale().row_h));
             assert!(!ov.in_view(21), "last row starts off screen in 360px window");
             pairs.len()
         });
@@ -1698,7 +1698,7 @@ mod tests {
                 );
                 if depth > 0 {
                     assert!(
-                        ((code_quads[depth].1 - code_quads[depth - 1].1) - ocss::ROW_MIN_H).abs() < 0.75
+                        ((code_quads[depth].1 - code_quads[depth - 1].1) - crate::shell_style::ui_scale().row_h).abs() < 0.75
                     );
                 }
             }
@@ -1715,7 +1715,8 @@ mod tests {
     ) -> (Entity<Editor>, &'a mut gpui::VisualTestContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            let style = crate::editor::state_tests::test_style();
+            let mut style = crate::editor::state_tests::test_style();
+            style.size = px(f32::from(body_size));
             Editor::from_text("Note.md".into(), text, None, style, "test", body_size, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(500.0)));
@@ -1750,13 +1751,13 @@ mod tests {
             let body = "Body.\n\n".repeat(60);
             let long = format!("# Title\n\n## First\n\n{body}## Near\n\nNear the end.\n\n## Last\n\nThe end.\n");
             let mut cx = gpui::TestAppContext::single();
-            let (ed, vcx) = open_for_spy(&mut cx, long, 100, mode);
+            let (ed, vcx) = open_for_spy(&mut cx, long, 18, mode);
             assert_eq!(spy_after(&ed, vcx, |list| list.scroll_to_end()).as_deref(), Some("Last"), "{mode:?}");
 
             // All of a short note is on screen: its end says nothing about the place read.
             let short = "## First\n\n## Last\n\nThe end.\n".to_string();
             let mut cx = gpui::TestAppContext::single();
-            let (ed, vcx) = open_for_spy(&mut cx, short, 100, mode);
+            let (ed, vcx) = open_for_spy(&mut cx, short, 18, mode);
             assert_ne!(spy_after(&ed, vcx, |list| list.scroll_to_end()).as_deref(), Some("Last"), "{mode:?}");
         }
     }
@@ -1770,7 +1771,7 @@ mod tests {
             let body = "Body.\n\n".repeat(60);
             let text = format!("# Title\n\n## First\n\n{body}## Middle\n\n{body}");
             let mut cx = gpui::TestAppContext::single();
-            let (ed, vcx) = open_for_spy(&mut cx, text, 100, mode);
+            let (ed, vcx) = open_for_spy(&mut cx, text, 18, mode);
             vcx.update(|w, cx| {
                 ed.update(cx, |e, cx| {
                     let path = e.outline_items.iter().find(|i| i.label == "Middle").unwrap().path.clone();
@@ -1801,9 +1802,9 @@ mod tests {
         let text = format!(
             "# Title\n\n## Top\n\n### Inner\n\nInner text.\n\n## After\n\n<details>\n<summary>More</summary>\n\n### Within\n\nText.\n\n</details>\n\n{body}"
         );
-        // At this zoom the space above a heading is taller than the reading line is low.
+        // At this size the space above a heading is taller than the reading line is low.
         let mut cx = gpui::TestAppContext::single();
-        let (ed, vcx) = open_for_spy(&mut cx, text, 200, crate::modes::Mode::Read);
+        let (ed, vcx) = open_for_spy(&mut cx, text, 36, crate::modes::Mode::Read);
         let (after, details) = ed.update(vcx, |e, cx| {
             let block = |label: &str| e.outline_items.iter().find(|i| i.label == label).unwrap().path.block;
             let (top, after, details) = (block("Top"), block("After"), block("Within"));
