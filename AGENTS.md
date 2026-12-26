@@ -39,6 +39,8 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | settings-session | `crates/marklore-gate/src/settings.rs`, `crates/marklore-gate/src/ai_settings.rs`, `crates/marklore-gate/src/session.rs` | App settings, AI settings, and window session persistence |
 | desktop-io | `crates/marklore-gate/src/desktop.rs`, `crates/marklore-gate/src/desktop_handoff.rs`, `crates/marklore-gate/src/desktop_portable.rs`, `crates/marklore-gate/src/desktop_tray.rs` | Single-instance pipe and handoff protocol, portable adapter, file associations, and tray |
 | data-dir | `crates/marklore-core/src/data_dir.rs` | Shared data-folder resolution, portable mode, and startup block messages for desktop and headless MCP |
+| note-images | `crates/marklore-core/src/note_images.rs` | Finding the pictures of a note, with their lines, in its document model (`note_images`) |
+| ai-access | `crates/marklore-ai/src/library.rs` | Which files an AI may read, notes and pictures alike (`Access::holds`) |
 | raster-cache | `crates/marklore-gate/src/raster_cache.rs` | Versioned image and diagram raster cache |
 | chrome-tokens | `crates/marklore-gate/src/theme.rs`, `crates/marklore-gate/src/shell_style.rs`, `crates/marklore-gate/src/icons.rs` | Chrome color palette, spacing/radius/elevation/motion tokens, and icons |
 | overlays-dialogs | `crates/marklore-gate/src/dialog.rs`, `crates/marklore-gate/src/floating.rs`, `crates/marklore-gate/src/tooltip.rs`, `crates/marklore-gate/src/ctxmenu.rs` | Modal frames, anchored popovers, tooltips, and context menus |

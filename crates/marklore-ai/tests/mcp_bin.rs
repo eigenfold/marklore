@@ -122,3 +122,48 @@ fn marklore_mcp_binary_completes_initialize_over_stdio() {
 fn marklore_mcp_binary_uses_legacy_folio_data_dir_when_primary_unset() {
     assert_initialize_and_ping("FOLIO_DATA_DIR");
 }
+
+#[test]
+fn marklore_mcp_binary_shows_the_pictures_of_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, notes) = (dir.path().join("data"), dir.path().join("Notes"));
+    std::fs::create_dir(&data).unwrap();
+    std::fs::create_dir(&notes).unwrap();
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend(2u32.to_be_bytes());
+    png.extend(3u32.to_be_bytes());
+    std::fs::write(notes.join("dot.png"), &png).unwrap();
+    std::fs::write(notes.join("Pic.md"), "Look:\n\n![Dot](dot.png)\n").unwrap();
+    marklore_ai::store::Store::beside_session(&data.join(marklore_core::data_dir::SESSION_FILE))
+        .write_access(&json!({"libraries": [{"path": notes}], "excluded": []}))
+        .unwrap();
+    let mut child = command("MARKLORE_DATA_DIR", &data).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for message in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_note","arguments":{"note":"Notes/Pic.md"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_images","arguments":{"note":"Notes/Pic.md","images":[1]}}}),
+    ] {
+        writeln!(stdin, "{message}").unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+    let note: Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        note["images"],
+        json!([{"index":1,"line":3,"src":"dot.png","alt":"Dot","mime":"image/png","width":2,"height":3,"bytes":png.len()}])
+    );
+    let content = replies[2]["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(
+        content[2],
+        json!({"type":"image","data":marklore_core::export::base64_encode(&png),"mimeType":"image/png"})
+    );
+}

@@ -9,7 +9,7 @@ use std::{
 
 use marklore_core::excluded::{excluded_keys, is_excluded_by_keys};
 use marklore_core::i18n::t;
-use marklore_core::paths::{resolve_spelling, strip_verbatim_path};
+use marklore_core::paths::{opened_image_path, resolve_spelling, strip_verbatim_path};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -37,11 +37,32 @@ pub(crate) struct Note {
 }
 
 pub(crate) fn real(path: &Path) -> io::Result<PathBuf> {
-    let resolved = path.canonicalize()?;
+    path.canonicalize().map(plain)
+}
+
+fn plain(resolved: PathBuf) -> PathBuf {
     if cfg!(windows) {
-        Ok(strip_verbatim_path(&resolved).into_owned())
+        strip_verbatim_path(&resolved).into_owned()
     } else {
-        Ok(resolved)
+        resolved
+    }
+}
+
+/// Opens `path` and says where the open file really is, for the check that
+/// comes before reading. For one that does not open, where it would be: its
+/// longest existing part resolved.
+pub(crate) fn open_file(path: &Path) -> (io::Result<File>, Option<PathBuf>) {
+    let opened = File::open(path).and_then(|file| Ok((opened_image_path(&file, path)?, file)));
+    match opened {
+        Ok((at, file)) => (Ok(file), Some(plain(at))),
+        Err(error) => {
+            let at = path.ancestors().find_map(|known| {
+                let mut at = real(known).ok()?;
+                at.extend(path.strip_prefix(known).ok()?);
+                Some(at)
+            });
+            (Err(error), at)
+        }
     }
 }
 
@@ -205,6 +226,18 @@ impl Access {
         format!("{value} is not in a library opened to AI. Open libraries: {names}.")
     }
 
+    /// The rule for a file or folder of `library`, a note or a picture: its
+    /// real path lies in there, and nothing on the way is hidden, skipped or
+    /// excluded.
+    pub fn holds(&self, library: &Library, real: &Path) -> bool {
+        real.starts_with(&library.path) && self.permits(library, real)
+    }
+
+    /// Whether an open library [holds](Self::holds) `real`.
+    pub fn permits_anywhere(&self, real: &Path) -> bool {
+        self.libraries.iter().any(|library| self.holds(library, real))
+    }
+
     pub fn permits(&self, library: &Library, path: &Path) -> bool {
         relative(&library.path, path)
             .is_some_and(|inside| !inside.iter().any(|part| skipped(&part.to_string_lossy())))
@@ -248,10 +281,7 @@ impl Access {
                 )
             })?;
             let file = folder.join(file.file_name().ok_or_else(|| self.not_open(value))?);
-            if file.starts_with(&library.path)
-                && self.permits(library, &file)
-                && fs::symlink_metadata(&file).is_ok()
-            {
+            if self.holds(library, &file) && fs::symlink_metadata(&file).is_ok() {
                 return Err(
                     format!("{value} exists already; use propose_edit to change it.").into(),
                 );
@@ -261,7 +291,7 @@ impl Access {
         if !markdown(&file) {
             return Err(format!("{value} is not a Markdown note (.md, .markdown).").into());
         }
-        if !file.starts_with(&library.path) || !self.permits(library, &file) {
+        if !self.holds(library, &file) {
             return Err(format!(
                 "{value} is in a folder that is not open to AI (hidden, or left out of search)."
             )

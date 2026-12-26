@@ -15,6 +15,7 @@ use crate::{
     anchors::{line_at, locate_anchor},
     edits::{Edit, MAX_EDITS, unix},
     library::{Access, Content, Library, Note, in_folder, markdown, parts, real, skipped},
+    pictures,
     review::{self, Author},
     store::{Result, Store, is_lapsed, now, string, timestamp},
 };
@@ -109,7 +110,7 @@ fn walk(access: &Access, roots: &[Library], start: Option<&Path>, limit: usize) 
     for library in roots {
         let Some(root) = real(start.unwrap_or(&library.path))
             .ok()
-            .filter(|path| path.starts_with(&library.path) && access.permits(library, path))
+            .filter(|path| access.holds(library, path))
         else {
             continue;
         };
@@ -503,7 +504,34 @@ fn propose_edit(
     Ok(result)
 }
 
+pub(crate) fn text_block(text: String) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+pub(crate) fn open_note(store: &Store, args: &Value) -> Result<(Access, Note, Content)> {
+    let access = Access::load(store)?;
+    access.open()?;
+    let note = access.locate(text(&args["note"], "note", 1024, true, false)?, true)?;
+    let content = Content::read(&note.file)?;
+    Ok((access, note, content))
+}
+
+/// The content blocks of a tool's answer.
 pub(crate) fn call(
+    name: &str,
+    store: &Store,
+    args: &Value,
+    author: Author<'_>,
+    run: Option<&str>,
+) -> Result<Vec<Value>> {
+    if name == "read_images" {
+        return pictures::read_images(store, args);
+    }
+    let answer = answer(name, store, args, author, run)?;
+    Ok(vec![text_block(serde_json::to_string_pretty(&answer)?)])
+}
+
+fn answer(
     name: &str,
     store: &Store,
     args: &Value,
@@ -535,13 +563,10 @@ pub(crate) fn call(
         "list_notes" => list_notes(store, args),
         "search_notes" => search_notes(store, args),
         "read_note" => {
-            let access = Access::load(store)?;
-            access.open()?;
-            let note = access.locate(text(&args["note"], "note", 1024, true, false)?, true)?;
-            let content = Content::read(&note.file)?;
-            Ok(
-                json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text}),
-            )
+            let (access, note, content) = open_note(store, args)?;
+            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text});
+            pictures::describe(&mut result, &access, &note.file, &content.text);
+            Ok(result)
         }
         "propose_edit" => propose_edit(store, args, author, run),
         "propose_note" => {

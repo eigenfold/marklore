@@ -1,5 +1,5 @@
 {
-  "instructions": "Marklore is the owner's Markdown notebook. You can read the notes in the libraries (folders) the owner opened to AI in Marklore, and propose changes: edits to a note (propose_edit) or a new note (propose_note). Nothing changes until the owner previews the proposal in Marklore and accepts it, so do not claim a change is made until get_proposal says it was accepted. Name a note as \"<library>/<path inside it>\", as list_notes and search_notes return it. Edits replace exact text: read_note first and copy old_text from it exactly, with enough around it to occur once. Put related edits to one note in one proposal; list_proposals shows what is still waiting (look before proposing again), and withdraw_proposal takes back one of yours. When the owner rejects an edit, get_proposal may give their reason. The owner also marks passages in Marklore with what they want about each. When they mention their marks, call get_marks; when they say \"this\", \"here\" or \"the selected text\", or refer to the note they are reading, call get_context (the note open in Marklore, the text selected there, and its marks). Make the changes a mark asks for with propose_edit, one proposal per note, passing the ids of the marks it answers; a mark you do not act on, or a question about it, gets a short reply_mark.",
+  "instructions": "Marklore is the owner's Markdown notebook. You can read the notes in the libraries (folders) the owner opened to AI in Marklore, and propose changes: edits to a note (propose_edit) or a new note (propose_note). Nothing changes until the owner previews the proposal in Marklore and accepts it, so do not claim a change is made until get_proposal says it was accepted. Name a note as \"<library>/<path inside it>\", as list_notes and search_notes return it. Edits replace exact text: read_note first and copy old_text from it exactly, with enough around it to occur once. read_note gives the text only and lists the note's pictures: when the task depends on what a picture shows, or the owner's mark stands on one, look at it with read_images; never claim to have seen a picture it did not show, and say so when one you needed could not be shown. Put related edits to one note in one proposal; list_proposals shows what is still waiting (look before proposing again), and withdraw_proposal takes back one of yours. When the owner rejects an edit, get_proposal may give their reason. The owner also marks passages in Marklore with what they want about each. When they mention their marks, call get_marks; when they say \"this\", \"here\" or \"the selected text\", or refer to the note they are reading, call get_context (the note open in Marklore, the text selected there, and its marks). Make the changes a mark asks for with propose_edit, one proposal per note, passing the ids of the marks it answers; a mark you do not act on, or a question about it, gets a short reply_mark.",
   "tools": [
     {
       "name": "list_libraries",
@@ -66,12 +66,43 @@
     {
       "name": "read_note",
       "title": "Read a note",
-      "description": "A note's Markdown text as it is on disk, with its version. Copy old_text for propose_edit from this text.",
+      "description": "A note's Markdown text as it is on disk, with its version. Copy old_text for propose_edit from this text. It is the text only: the note's pictures, if any, are listed in `images` (index, line, source, description, kind and size, or why one cannot be shown), and read_images shows them.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "note": {
             "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "read_images",
+      "title": "Look at a note's pictures",
+      "description": "The pictures of a note, to look at: all of them, or those named in `images` by their index in read_note. Call it when the task depends on what a picture shows or the owner's mark stands on one, not for every note. `shown` lists the pictures in this answer, `skipped` those that cannot be shown and why, `remaining` those that did not fit: call again with them if you need them. PNG, JPEG, GIF and WebP files in the open libraries can be shown.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "images": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Indexes from read_note; all pictures when left out."
           }
         },
         "required": [

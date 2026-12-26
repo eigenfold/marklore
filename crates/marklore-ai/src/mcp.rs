@@ -80,7 +80,7 @@ impl Server {
         self.session.as_mut().map_or_else(Vec::new, Session::poll)
     }
 
-    fn call(&mut self, name: &str, args: &Value) -> crate::store::Result<Value> {
+    fn call(&mut self, name: &str, args: &Value) -> crate::store::Result<Vec<Value>> {
         self.check_root();
         let store = self.store.as_ref().map_err(|&key| t(key))?;
         let author = Author {
@@ -162,11 +162,11 @@ impl Server {
                     ));
                 };
                 match self.call(name, &params["arguments"]) {
-                    Ok(value) => {
+                    Ok(content) => {
                         if let Some(session) = &mut self.session {
                             session.touch();
                         }
-                        json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap()}]})
+                        json!({"content": content})
                     }
                     Err(e) => {
                         json!({"content": [{"type": "text", "text": e.to_string()}], "isError": true})
@@ -662,6 +662,7 @@ mod tests {
                 "list_notes",
                 "search_notes",
                 "read_note",
+                "read_images",
                 "propose_edit",
                 "propose_note",
                 "list_proposals",
@@ -728,6 +729,216 @@ mod tests {
         );
         drop(ai);
         assert!(fixture.store.live_sessions(now(), |_| true)?.is_empty());
+        Ok(())
+    }
+
+    /// A PNG up to its size, and whatever `tail` tells it from another.
+    fn png(width: u32, height: u32, tail: &[u8]) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(tail);
+        bytes
+    }
+
+    fn content(server: &mut Server, args: Value) -> Vec<Value> {
+        let response = request(server, "tools/call", json!({"name": "read_images", "arguments": args}));
+        assert!(response["result"]["isError"].is_null(), "{response}");
+        response["result"]["content"].as_array().unwrap().clone()
+    }
+
+    fn image(mime: &str, bytes: &[u8]) -> Value {
+        json!({"type": "image", "data": marklore_core::export::base64_encode(bytes), "mimeType": mime})
+    }
+
+    #[test]
+    fn a_note_tells_its_pictures_and_read_images_sends_them() -> Result<()> {
+        let fixture = setup()?;
+        let chart = png(320, 200, b"chart");
+        let photo = b"GIF89a\x0a\0\x14\0".to_vec();
+        // Longer than a path may be.
+        let inline = png(40, 30, &[7; 9000]);
+        let uri = format!("data:image/png;base64,{}", marklore_core::export::base64_encode(&inline));
+        assert!(uri.len() > 8192);
+        fs::create_dir(fixture.notes.join("img"))?;
+        fs::write(fixture.notes.join("img/chart.png"), &chart)?;
+        fs::write(fixture.notes.join("img/photo.txt"), &photo)?;
+        let text = format!(
+            "# Pics\r\n\r\n![Chart](img/chart.png) and ![](img/photo.txt)\r\n\r\n\
+             | a | b |\r\n|---|---|\r\n\
+             | <img src=\"img/chart.png\" alt=\"Again\"> | `![code](img/chart.png)` |\r\n\r\n\
+             ![inline]({uri})\r\n"
+        );
+        fs::write(fixture.notes.join("Pics.md"), &text)?;
+        let mut ai = Server::new(fixture.store, "1", None);
+
+        let plain = call(&mut ai, "read_note", json!({"note":"Notes/Plan.md"}));
+        assert_eq!(
+            plain.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["note", "version", "modified", "text"]
+        );
+
+        let note = call(&mut ai, "read_note", json!({"note":"Notes/Pics.md"}));
+        assert_eq!(note["text"], text.replace("\r\n", "\n"));
+        assert!(note["next"].as_str().unwrap().contains("read_images"));
+        let data_src = format!("data:image/png ({} characters)", uri.len());
+        assert_eq!(
+            note["images"],
+            json!([
+                {"index":1,"line":3,"src":"img/chart.png","alt":"Chart",
+                    "mime":"image/png","width":320,"height":200,"bytes":chart.len()},
+                {"index":2,"line":3,"src":"img/photo.txt","alt":"",
+                    "mime":"image/gif","width":10,"height":20,"bytes":photo.len()},
+                {"index":3,"line":7,"src":"img/chart.png","alt":"Again",
+                    "mime":"image/png","width":320,"height":200,"bytes":chart.len()},
+                {"index":4,"line":9,"src":data_src,"alt":"inline",
+                    "mime":"image/png","width":40,"height":30,"bytes":inline.len()},
+            ])
+        );
+
+        let all = content(&mut ai, json!({"note":"Notes/Pics.md"}));
+        assert_eq!(
+            serde_json::from_str::<Value>(all[0]["text"].as_str().unwrap())?,
+            json!({"note":"Notes/Pics.md","version":note["version"],"shown":[1,2,3,4],"skipped":[],"remaining":[]})
+        );
+        assert_eq!(all[1]["text"], "Picture 1, line 3, img/chart.png, description: Chart");
+        assert_eq!(all[2], image("image/png", &chart));
+        assert_eq!(all[3]["text"], "Picture 2, line 3, img/photo.txt, no description");
+        assert_eq!(all[4], image("image/gif", &photo));
+        assert_eq!(
+            all[5]["text"],
+            "Picture 3, line 7, img/chart.png, description: Again\nThe same picture as 1, sent above."
+        );
+        assert_eq!(all[6]["text"], format!("Picture 4, line 9, {data_src}, description: inline"));
+        assert_eq!(all[7], image("image/png", &inline));
+        assert_eq!(all.len(), 8);
+
+        let some = content(&mut ai, json!({"note":"Notes/Pics.md","images":[3,2]}));
+        assert_eq!(some.len(), 5);
+        assert_eq!(some[2], image("image/png", &chart));
+        assert_eq!(some[4], image("image/gif", &photo));
+
+        for images in [json!([5]), json!([1, 0]), json!(["1"])] {
+            let error = call(&mut ai, "read_images", json!({"note":"Notes/Pics.md","images":images}));
+            assert!(error["error"].as_str().unwrap().ends_with("its pictures are 1 to 4."), "{error}");
+        }
+        for images in [json!([]), json!(1)] {
+            let error = call(&mut ai, "read_images", json!({"note":"Notes/Pics.md","images":images}));
+            assert!(error["error"].as_str().unwrap().contains("must be a list"), "{error}");
+        }
+        assert_eq!(
+            call(&mut ai, "read_images", json!({"note":"Notes/Plan.md","images":[1]}))["error"],
+            "Notes/Plan.md has no pictures."
+        );
+        assert_eq!(call(&mut ai, "read_images", json!({"note":"Notes/Plan.md"}))["shown"], json!([]));
+        assert!(call(&mut ai, "read_images", json!({"note":"Private/Diary.md"}))["error"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn pictures_beyond_one_answer_come_with_the_next_call() -> Result<()> {
+        let fixture = setup()?;
+        let mut text = String::new();
+        for n in 1..=7u8 {
+            fs::write(fixture.notes.join(format!("{n}.png")), png(8000, 8000, &[n]))?;
+            text.push_str(&format!("![]({n}.png)\n"));
+        }
+        fs::write(fixture.notes.join("Many.md"), text)?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        let first = content(&mut ai, json!({"note":"Notes/Many.md"}));
+        let answer: Value = serde_json::from_str(first[0]["text"].as_str().unwrap())?;
+        assert_eq!(answer["shown"], json!([1, 2, 3, 4, 5, 6]));
+        assert_eq!(answer["remaining"], json!([7]));
+        assert_eq!(answer["next"], "Call read_images with images [7] to see the rest.");
+        assert_eq!(first.len(), 13);
+        let rest = content(&mut ai, json!({"note":"Notes/Many.md","images":answer["remaining"]}));
+        assert_eq!(rest.len(), 3);
+        assert_eq!(rest[2], image("image/png", &png(8000, 8000, &[7])));
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_shown_says_why() -> Result<()> {
+        const CLOSED: &str = "outside the libraries opened to AI, or in a hidden or excluded folder";
+        let fixture = setup()?;
+        let picture = png(1, 1, b"");
+        for file in [
+            fixture.other.join("secret.png"),
+            fixture.notes.join(".hidden/a.png"),
+            fixture.notes.join("Data/a.png"),
+        ] {
+            fs::write(file, &picture)?;
+        }
+        // The window shows pictures of this folder; that opens nothing to AI.
+        fs::write(
+            fixture.notes.with_file_name("marklore-gate.image-dirs"),
+            fixture.other.to_str().unwrap(),
+        )?;
+        let of_size = |size: usize| {
+            let mut bytes = png(8000, 1, b"");
+            bytes.resize(size, 0);
+            bytes
+        };
+        fs::write(fixture.notes.join("heavy.png"), of_size(3_750_001))?;
+        fs::write(fixture.notes.join("largest.png"), of_size(3_750_000))?;
+        fs::write(fixture.notes.join("wide.png"), png(8001, 1, b""))?;
+        fs::write(fixture.notes.join("short.png"), &picture[..20])?;
+        fs::write(fixture.notes.join("drawing.png"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")?;
+        let absolute = fixture.other.join("secret.png").to_str().unwrap().replace('\\', "/");
+        let network = t("暂不支持网络共享路径，请使用本机磁盘文件");
+        #[allow(unused_mut)]
+        let mut refused = vec![
+            ("../Private/secret.png".to_owned(), CLOSED),
+            ("../Private/missing.png".into(), CLOSED),
+            ("../Private".into(), CLOSED),
+            (absolute.clone(), CLOSED),
+            (format!("file:///{}", absolute.trim_start_matches('/')), CLOSED),
+            (".hidden/a.png".into(), CLOSED),
+            ("Data/a.png".into(), CLOSED),
+            (r"\\server\share\a.png".into(), network),
+            ("file://server/share/a.png".into(), network),
+            ("https://example.com/a.png".into(), "web address"),
+            ("missing.png".into(), "no such file"),
+            ("Projects".into(), "a folder"),
+            ("image.png".into(), "not a PNG, JPEG, GIF or WebP picture"),
+            ("drawing.png".into(), "SVG is not supported"),
+            ("data:image/svg+xml,%3Csvg/%3E".into(), "image/svg+xml"),
+            ("short.png".into(), "cut short"),
+            ("heavy.png".into(), "8000 x 1 pixels, 3750001 bytes"),
+            ("wide.png".into(), "8001 x 1 pixels, 24 bytes"),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fixture.other.join("secret.png"), fixture.notes.join("link.png"))?;
+            std::os::unix::fs::symlink(&fixture.other, fixture.notes.join("Link"))?;
+            refused.push(("link.png".into(), CLOSED));
+            refused.push(("Link/secret.png".into(), CLOSED));
+            refused.push(("Link/missing.png".into(), CLOSED));
+        }
+        let mut text = String::new();
+        for (src, _) in &refused {
+            text.push_str(&format!("<img src=\"{src}\">\n\n"));
+        }
+        fs::write(fixture.notes.join("Refused.md"), &text)?;
+        fs::write(fixture.notes.join("Shown.md"), "![](largest.png)\n")?;
+        let mut ai = Server::new(fixture.store, "1", None);
+
+        let note = call(&mut ai, "read_note", json!({"note":"Notes/Refused.md"}));
+        assert!(note["next"].is_null());
+        let images = note["images"].as_array().unwrap();
+        assert_eq!(images.len(), refused.len(), "{note}");
+        let answer = content(&mut ai, json!({"note":"Notes/Refused.md"}));
+        assert_eq!(answer.len(), 1);
+        let answer: Value = serde_json::from_str(answer[0]["text"].as_str().unwrap())?;
+        assert_eq!(answer["shown"], json!([]));
+        for (n, (src, why)) in refused.iter().enumerate() {
+            let reason = images[n]["unavailable"].as_str().unwrap_or_else(|| panic!("{src} is shown"));
+            assert!(reason.contains(why), "{src}: {reason}");
+            assert!(!reason.contains("Private"), "{src}: {reason}");
+            assert_eq!(answer["skipped"][n], json!({"index": n + 1, "reason": reason}));
+        }
+        let largest = content(&mut ai, json!({"note":"Notes/Shown.md"}));
+        assert_eq!(largest[2], image("image/png", &of_size(3_750_000)));
         Ok(())
     }
 

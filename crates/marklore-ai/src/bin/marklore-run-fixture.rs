@@ -14,7 +14,7 @@ use marklore_ai::store::{Result, Store, now};
 use serde_json::{Value, json};
 
 const NOTE: &str = "# Plan\n\nSend the draft.\n";
-const PROMPT: &str = "The owner of a Marklore notebook handed you the marks they made on their notes, to work on while they are away; they cannot answer questions now. Call get_marks. For each note, read_note, then make the changes its marks ask for in one propose_edit, copying old_text exactly and passing the ids of the marks it answers. A mark you cannot or should not act on, or one that needs the owner's decision, gets a short reply_mark saying why or what you need. Change nothing a mark does not ask for. Write replies and summaries in the language the owner wrote the marks in. End with one or two sentences on what you proposed.";
+const PROMPT: &str = "The owner of a Marklore notebook handed you the marks they made on their notes, to work on while they are away; they cannot answer questions now. Call get_marks. For each note, read_note, then make the changes its marks ask for in one propose_edit, copying old_text exactly and passing the ids of the marks it answers. read_note gives the text only: when a mark stands on a picture, or what it asks depends on what one shows, look at it with read_images; never claim to have seen a picture it did not show, and say so when one you needed could not be shown. A mark you cannot or should not act on, or one that needs the owner's decision, gets a short reply_mark saying why or what you need. Change nothing a mark does not ask for. Write replies and summaries in the language the owner wrote the marks in. End with one or two sentences on what you proposed.";
 
 fn seed(data: &Path, notes: &Path) -> Result<()> {
     let note = notes.join("Plan.md");

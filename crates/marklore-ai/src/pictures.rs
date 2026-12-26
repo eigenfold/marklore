@@ -1,0 +1,244 @@
+//! The pictures of a note for an AI: `read_note` lists them, `read_images`
+//! sends them as they are on disk.
+
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Cursor, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+use marklore_core::{
+    export::base64_encode,
+    images::{DataMime, ImageHeader, ImageSource, image_header, resolve_editor_image_source},
+    note_images::{NoteImage, note_images},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    library::{Access, open_file},
+    store::{Result, Store},
+    tools::{open_note, text_block},
+};
+
+/// 5 MB of base64, the most one picture may have on Amazon Bedrock (10 MB on
+/// the Claude API): platform.claude.com/docs/en/build-with-claude/vision
+const MAX_BYTES: u64 = 3_750_000;
+/// The most pixels a side the Claude API takes; same page.
+const MAX_SIDE: u32 = 8000;
+/// A picture costs a token for every patch of this many pixels a side; same page.
+const PATCH_SIDE: u32 = 28;
+/// The most a picture costs, however large (standard resolution); same page.
+const MAX_PICTURE_TOKENS: u32 = 1568;
+/// The size of a tool's answer above which Claude Code warns:
+/// code.claude.com/docs/en/mcp. Several of the costliest pictures fit in it,
+/// so an answer always has room for one.
+const ANSWER_TOKENS: u32 = 10_000;
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+struct Picture {
+    content: Box<dyn ReadSeek>,
+    mime: DataMime,
+    width: u32,
+    height: u32,
+    bytes: u64,
+}
+
+impl Picture {
+    /// Opens the picture `src` of the note file `note`, or says why it cannot be shown.
+    fn open(access: &Access, note: &Path, src: &str) -> std::result::Result<Self, String> {
+        let mut content: Box<dyn ReadSeek> = match resolve_editor_image_source(note, src) {
+            ImageSource::DataUri { bytes, .. } => Box::new(Cursor::new(bytes)),
+            ImageSource::Local(path) => Box::new(open_image_file(access, &path)?),
+            ImageSource::RemoteDisabled { .. } => {
+                return Err("It is a web address; Marklore loads nothing from the web.".into());
+            }
+            ImageSource::Invalid { reason } => {
+                return Err(match data_type(src) {
+                    Some(kind) => format!("{reason} ({kind})"),
+                    None => reason.into(),
+                });
+            }
+        };
+        let bytes = content.seek(SeekFrom::End(0)).map_err(unreadable)?;
+        let (mime, (width, height)) = match image_header(&mut content).map_err(unreadable)? {
+            ImageHeader::Raster { mime, size: Some(size) } => (mime, size),
+            ImageHeader::Raster { mime, size: None } => {
+                return Err(format!("The {} file is cut short or damaged.", mime.as_str()));
+            }
+            ImageHeader::Other(kind) => {
+                return Err(format!("{kind} is not supported, only PNG, JPEG, GIF and WebP."));
+            }
+            ImageHeader::Unknown => {
+                return Err("Its content is not a PNG, JPEG, GIF or WebP picture.".into());
+            }
+        };
+        if bytes > MAX_BYTES || width.max(height) > MAX_SIDE {
+            return Err(format!(
+                "It is too large: {width} x {height} pixels, {bytes} bytes (at most {MAX_SIDE} pixels a side and {MAX_BYTES} bytes)."
+            ));
+        }
+        Ok(Self { content, mime, width, height, bytes })
+    }
+
+    fn read(&mut self) -> std::result::Result<Vec<u8>, String> {
+        let mut data = Vec::new();
+        self.content.seek(SeekFrom::Start(0)).map_err(unreadable)?;
+        self.content.by_ref().take(self.bytes).read_to_end(&mut data).map_err(unreadable)?;
+        Ok(data)
+    }
+
+    fn tokens(&self) -> u32 {
+        (self.width.div_ceil(PATCH_SIDE) * self.height.div_ceil(PATCH_SIDE)).min(MAX_PICTURE_TOKENS)
+    }
+}
+
+fn unreadable(error: io::Error) -> String {
+    format!("It cannot be read: {}.", error.kind())
+}
+
+/// Opens an image file by the rule for notes. Where it is comes before
+/// whether it is there, so an answer tells nothing about other folders.
+fn open_image_file(access: &Access, path: &Path) -> std::result::Result<File, String> {
+    let (file, real) = open_file(path);
+    let Some(real) = real.filter(|real| access.permits_anywhere(real)) else {
+        return Err("It is outside the libraries opened to AI, or in a hidden or excluded folder.".into());
+    };
+    if real.is_dir() {
+        return Err("It is a folder.".into());
+    }
+    file.map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => "There is no such file.".into(),
+        _ => unreadable(error),
+    })
+}
+
+/// The media type of a data URI.
+fn data_type(src: &str) -> Option<&str> {
+    let src = src.trim();
+    let rest = src.get(..5)?.eq_ignore_ascii_case("data:").then(|| &src[5..])?;
+    Some(rest.split_once([';', ','])?.0)
+}
+
+/// `src` as the note has it, a data URI as its type and size.
+fn source(src: &str) -> String {
+    match data_type(src) {
+        Some(kind) => format!("data:{kind} ({} characters)", src.chars().count()),
+        None => src.into(),
+    }
+}
+
+/// Adds what `read_note` says about the pictures in `text`, if there are any.
+pub(crate) fn describe(answer: &mut Value, access: &Access, note: &Path, text: &str) {
+    let mut images = Vec::new();
+    let mut any_shown = false;
+    for (index, NoteImage { line, src, alt }) in (1usize..).zip(note_images(text)) {
+        let mut image = json!({"index": index, "line": line, "src": source(&src), "alt": alt});
+        match Picture::open(access, note, &src) {
+            Ok(picture) => {
+                any_shown = true;
+                image["mime"] = json!(picture.mime.as_str());
+                image["width"] = json!(picture.width);
+                image["height"] = json!(picture.height);
+                image["bytes"] = json!(picture.bytes);
+            }
+            Err(reason) => image["unavailable"] = json!(reason),
+        }
+        images.push(image);
+    }
+    if !images.is_empty() {
+        answer["images"] = json!(images);
+    }
+    if any_shown {
+        answer["next"] = json!(
+            "The text does not show the pictures: when the task depends on what one shows, look at it with read_images."
+        );
+    }
+}
+
+fn wanted(images: Option<&Value>, note: &str, count: usize) -> Result<Vec<usize>> {
+    let Some(images) = images else {
+        return Ok((1..=count).collect());
+    };
+    let images = images
+        .as_array()
+        .filter(|images| !images.is_empty())
+        .ok_or("images must be a list of picture indexes from read_note.")?;
+    let mut wanted = Vec::new();
+    for value in images {
+        let index = value
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|index| (1..=count).contains(index))
+            .ok_or_else(|| match count {
+                0 => format!("{note} has no pictures."),
+                _ => format!("{note} has no picture {value}; its pictures are 1 to {count}."),
+            })?;
+        if !wanted.contains(&index) {
+            wanted.push(index);
+        }
+    }
+    Ok(wanted)
+}
+
+pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
+    let (access, note, content) = open_note(store, args)?;
+    let images = note_images(&content.text);
+    let wanted = wanted(args.get("images"), &note.name, images.len())?;
+    let mut shown = Vec::new();
+    let mut skipped = Vec::new();
+    let mut remaining: &[usize] = &[];
+    let mut blocks = Vec::new();
+    let mut sent = HashMap::<[u8; 32], usize>::new();
+    let mut tokens = 0;
+    for (at, &index) in wanted.iter().enumerate() {
+        let NoteImage { line, src, alt } = &images[index - 1];
+        let opened = Picture::open(&access, &note.file, src).and_then(|mut picture| {
+            let data = picture.read()?;
+            Ok((picture, data))
+        });
+        let (picture, data) = match opened {
+            Ok(opened) => opened,
+            Err(reason) => {
+                skipped.push(json!({"index": index, "reason": reason}));
+                continue;
+            }
+        };
+        let mut caption = format!("Picture {index}, line {line}, {}, ", source(src));
+        if alt.is_empty() {
+            caption.push_str("no description");
+        } else {
+            caption.push_str(&format!("description: {alt}"));
+        }
+        let digest: [u8; 32] = Sha256::digest(&data).into();
+        if let Some(first) = sent.get(&digest) {
+            blocks.push(text_block(format!("{caption}\nThe same picture as {first}, sent above.")));
+            shown.push(index);
+            continue;
+        }
+        if tokens + picture.tokens() > ANSWER_TOKENS {
+            remaining = &wanted[at..];
+            break;
+        }
+        tokens += picture.tokens();
+        sent.insert(digest, index);
+        blocks.push(text_block(caption));
+        blocks.push(json!({"type": "image", "data": base64_encode(&data), "mimeType": picture.mime.as_str()}));
+        shown.push(index);
+    }
+    let mut answer = json!({
+        "note": note.name,
+        "version": content.version(),
+        "shown": shown,
+        "skipped": skipped,
+        "remaining": remaining,
+    });
+    if !remaining.is_empty() {
+        answer["next"] = json!(format!("Call read_images with images {remaining:?} to see the rest."));
+    }
+    blocks.insert(0, text_block(serde_json::to_string_pretty(&answer)?));
+    Ok(blocks)
+}

@@ -26,7 +26,7 @@ use crate::{
 };
 
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const PROMPT: &str = "The owner of a Marklore notebook handed you the marks they made on their notes, to work on while they are away; they cannot answer questions now. Call get_marks. For each note, read_note, then make the changes its marks ask for in one propose_edit, copying old_text exactly and passing the ids of the marks it answers. A mark you cannot or should not act on, or one that needs the owner's decision, gets a short reply_mark saying why or what you need. Change nothing a mark does not ask for. Write replies and summaries in the language the owner wrote the marks in. End with one or two sentences on what you proposed.";
+const PROMPT: &str = "The owner of a Marklore notebook handed you the marks they made on their notes, to work on while they are away; they cannot answer questions now. Call get_marks. For each note, read_note, then make the changes its marks ask for in one propose_edit, copying old_text exactly and passing the ids of the marks it answers. read_note gives the text only: when a mark stands on a picture, or what it asks depends on what one shows, look at it with read_images; never claim to have seen a picture it did not show, and say so when one you needed could not be shown. A mark you cannot or should not act on, or one that needs the owner's decision, gets a short reply_mark saying why or what you need. Change nothing a mark does not ask for. Write replies and summaries in the language the owner wrote the marks in. End with one or two sentences on what you proposed.";
 
 const ALREADY_RUNNING: &str = "后台 AI 正在处理标记"; // i18n-key
 const NO_CLAUDE: &str = "没有找到 Claude Code：先安装它，并登录一次"; // i18n-key
