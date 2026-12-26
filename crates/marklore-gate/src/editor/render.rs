@@ -474,15 +474,16 @@ impl Editor {
     fn table_pins_for(&self, table: &TextPath) -> crate::rawdraw::TablePins {
         let mut pins = crate::rawdraw::TablePins::default();
         let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
-        let mut push_path = |p: &TextPath| {
-            if same_table(p)
-                && let Some((r, _)) = p.cell
+        let row_of = |p: &TextPath| p.cell.map(|(r, _)| r);
+        let mut pin = |p: &TextPath, row: Option<usize>| {
+            if let Some(r) = row
+                && same_table(p)
                 && !pins.rows.contains(&r)
             {
                 pins.rows.push(r);
             }
         };
-        push_path(&self.caret.path);
+        pin(&self.caret.path, row_of(&self.caret.path));
         if same_table(&self.caret.path)
             && let Some((r, _)) = self.caret.path.cell
             && (self.marked.is_some() || self.open_block == Some(self.caret.path.block))
@@ -496,27 +497,27 @@ impl Editor {
         if let Some(f) = &self.find
             && let Some(m) = f.current.and_then(|i| f.matches.get(i))
         {
-            push_path(m.path());
+            pin(m.path(), row_of(m.path()));
         }
         if let Some(target) = &self.outline_target {
-            push_path(&target.path);
+            pin(&target.path, row_of(&target.path));
         }
         if let Some((path, _)) = &self.heading_refine {
-            push_path(path);
+            pin(path, row_of(path));
         }
         if let Some(locate) = &self.locate {
             match &locate.loc {
-                crate::editsplit::PreviewLocation::Text { path, .. } => push_path(path),
+                crate::editsplit::PreviewLocation::Text { path, .. } => pin(path, row_of(path)),
                 crate::editsplit::PreviewLocation::Block {
                     path,
                     kind: crate::editsplit::LocatedBlockKind::TableCell(r, _),
-                } if same_table(path) && !pins.rows.contains(r) => pins.rows.push(*r),
+                } => pin(path, Some(*r)),
                 _ => {}
             }
         }
         if let Some(pop) = &self.math_pop {
             let p = pop.target.path();
-            push_path(p);
+            pin(p, row_of(p));
             if same_table(p)
                 && let Some((r, _)) = p.cell
             {

@@ -892,14 +892,6 @@ struct TableBody {
     pins: TablePins,
 }
 
-impl IntoElement for TableBody {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TableBody {
     type RequestLayoutState = ();
     type PrepaintState = Vec<AnyElement>;
