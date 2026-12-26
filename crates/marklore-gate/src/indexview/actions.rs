@@ -2405,6 +2405,9 @@ fn open_row_menu(
 }
 
 fn slot_at(ed: &Editor, ix: &IndexViewState, pos: Point<Pixels>) -> Option<usize> {
+    if !ed.list.viewport_bounds().contains(&pos) {
+        return None;
+    }
     (0..ix.slots.len()).find(|&i| ed.list.bounds_for_item(i).is_some_and(|b| b.contains(&pos)))
 }
 
@@ -2416,8 +2419,7 @@ pub(super) fn open_index_ctx_menu(
 ) {
     let slot = this_ed.index_view.as_ref().and_then(|ix| {
         let slot = slot_at(this_ed, ix, pos)?;
-        let rows = slots::live_hierarchy(ix);
-        this_ed.index_row_bounds(&rows.row(slot)?.id).filter(|b| b.contains(&pos)).map(|_| slot)
+        this_ed.index_row_bounds(slot).filter(|b| b.contains(&pos)).map(|_| slot)
     });
     if !open_row_menu(this_ed, slot, pos, false, window, cx) {
         open_index_ctx_menu_inner(this_ed, pos, true, window, cx);
@@ -2438,10 +2440,9 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
     {
         return false;
     }
-    let Some((focused_id, slot_ix)) = this_ed.index_view.as_ref().and_then(|ix| {
-        let id = ix.focused_ix_id.clone()?;
-        let slot_ix = slots::live_hierarchy(ix).index_of_id(&id);
-        Some((id, slot_ix))
+    let Some(slot_ix) = this_ed.index_view.as_ref().and_then(|ix| {
+        let id = ix.focused_ix_id.as_deref()?;
+        Some(slots::live_hierarchy(ix).index_of_id(id))
     }) else {
         return false;
     };
@@ -2452,7 +2453,7 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
         this_ed.list.scroll_to_reveal_item(i);
         slot_bounds = in_view(i);
     }
-    let focused_bounds = slot_bounds.and_then(|_| this_ed.index_row_bounds(&focused_id));
+    let focused_bounds = slot_bounds.and_then(|_| this_ed.index_row_bounds(slot_ix?));
     let pos = index_row_menu_anchor(focused_bounds, slot_bounds, viewport);
     if open_row_menu(this_ed, slot_ix, pos, true, window, cx) {
         return true;

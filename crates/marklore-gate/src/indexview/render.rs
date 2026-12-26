@@ -32,19 +32,12 @@ fn focus_ring(this_ed: &Editor, kind: focus::Kind) -> Option<gpui::Div> {
         .then(|| focus::ring(radius::SM, kind))
 }
 
-fn record_menu_row_bounds<E: ParentElement>(el: E, record: bool, ix_id: &str, ix: &IndexViewState) -> E {
-    if !record {
-        return el;
-    }
-    let (store, rev) = (ix.menu_row_bounds.clone(), ix.doc_rev);
-    let id = ix_id.to_string();
+/// Notes where the row of slot `own_slot` is painted; `None` for a moving fold copy.
+fn record_row_bounds<E: ParentElement>(el: E, own_slot: Option<usize>, ix: &IndexViewState) -> E {
+    let Some(slot_ix) = own_slot else { return el };
+    let hover = ix.hover.clone();
     el.child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, _, _| {
-                store.record(rev, |rows| { rows.insert(id.clone(), bounds); });
-            },
-        )
+        canvas(|_, _, _| (), move |bounds, _, _, _| hover.borrow_mut().record_row(slot_ix, bounds))
         .absolute()
         .inset_0(),
     )
@@ -127,6 +120,7 @@ fn render_slot_inner(
     cx: &App,
 ) -> AnyElement {
     ix.kb_focus.set(focus::visible(window));
+    let own_slot = (!in_fold_clip).then_some(slot_ix);
     match slot {
         IndexSlot::Loading => {
             let p = theme::palette();
@@ -201,6 +195,7 @@ fn render_slot_inner(
             this_ed,
             this,
             ix,
+            own_slot,
             *run_idx,
             *count,
             *expandable,
@@ -234,13 +229,13 @@ fn render_slot_inner(
         ),
         IndexSlot::RunFooter { run_idx, .. } => render::render_run_footer(ix, *run_idx, col_w),
         IndexSlot::UnlistedHeader { count, open } => {
-            render::render_unlisted_header(this_ed, this, ix, *count, *open, col_w, cx)
+            render::render_unlisted_header(this_ed, this, ix, own_slot, *count, *open, col_w, cx)
         }
         IndexSlot::UnlistedItem {
             child,
             display,
             can_unify,
-        } => render::render_unlisted_item(this_ed, this, ix, child, display, *can_unify, col_w, in_fold_clip, cx),
+        } => render::render_unlisted_item(this_ed, this, ix, own_slot, child, display, *can_unify, col_w, in_fold_clip, cx),
     }
 }
 
@@ -402,13 +397,14 @@ fn push_hover_rail_recorder(
     }
 }
 
-// As in the tree, take the name box's border and padding out of the leading space.
-fn name_box(id: &'static str, p: &Palette) -> gpui::Stateful<gpui::Div> {
+// As in the tree, take the name box's border and padding out of the leading
+// space. After a folder's icon there is none to take.
+fn name_box(id: &'static str, after_icon: bool, p: &Palette) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_1()
         .min_w_0()
-        .ml(px(-space::S1 - ix_css::ROW_BORDER))
+        .when(!after_icon, |d| d.ml(px(-space::S1 - ix_css::ROW_BORDER)))
         .px(px(space::S1))
         .h(px(icons::COMPACT_BOX))
         .flex()
@@ -462,7 +458,7 @@ pub(super) fn render_new_page_input_row(
                 .pr(px(sidebar::NOTE_RIGHT + ix_css::ROW_BORDER))
                 .flex()
                 .items_center()
-                .child(name_box("ix-new-page-input-wrap", p).child(np.input.clone()))
+                .child(name_box("ix-new-page-input-wrap", false, p).child(np.input.clone()))
                 .children(rails),
         )
         .into_any_element()
@@ -473,6 +469,7 @@ pub(super) fn render_run_header(
     this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
+    own_slot: Option<usize>,
     run_idx: usize,
     count: usize,
     expandable: bool,
@@ -527,12 +524,7 @@ pub(super) fn render_run_header(
                 Some((ix.shot_bounds.clone(), _shot_key)),
             );
             let wrap = div().relative().flex_none().child(btn);
-            tools = tools.child(record_menu_row_bounds(
-                wrap,
-                btn_focused,
-                &header_id,
-                ix,
-            ));
+            tools = tools.child(record_row_bounds(wrap, own_slot.filter(|_| btn_focused), ix));
         }
     }
     if expandable {
@@ -784,7 +776,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .as_ref()
         .filter(|t| t.ix_id == row.ix_id)
     {
-        name_box("ix-title-edit-wrap", p).child(te.input.clone()).into_any_element()
+        name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input.clone()).into_any_element()
     } else {
         let allow_link_hover = !row.missing && !ix.mode_is_edit;
         let find_hits = row
@@ -1457,7 +1449,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             );
         }
     }
-    row_div = render::record_menu_row_bounds(row_div, !in_fold_clip, &row.ix_id, ix);
+    row_div = render::record_row_bounds(row_div, (!in_fold_clip).then_some(slot_ix), ix);
 
     #[cfg(feature = "shot")]
     {
@@ -1637,7 +1629,8 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
 
 pub(super) fn render_unlisted_header(this_ed: &Editor,
     this: &Entity<Editor>,
-    #[cfg_attr(not(feature = "shot"), allow(unused_variables))] ix: &IndexViewState,
+    ix: &IndexViewState,
+    own_slot: Option<usize>,
     count: usize,
     open: bool,
     col_w: Pixels,
@@ -1706,7 +1699,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         )
         .child(div().flex_1().h(px(sidebar::GUIDE)).bg(p.line));
 
-    btn = render::record_menu_row_bounds(btn, focused, "unlisted:header", ix);
+    btn = render::record_row_bounds(btn, own_slot.filter(|_| focused), ix);
 
     #[cfg(feature = "shot")]
     {
@@ -1739,7 +1732,8 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
 
 pub(super) fn render_unlisted_item(this_ed: &Editor,
     this: &Entity<Editor>,
-    #[cfg_attr(not(feature = "shot"), allow(unused_variables))] ix: &IndexViewState,
+    ix: &IndexViewState,
+    own_slot: Option<usize>,
     child: &FolderChild,
     display: &str,
     can_unify: bool,
@@ -1908,7 +1902,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         .child(title_el)
         .children(edit_actions);
 
-    row = render::record_menu_row_bounds(row, !in_fold_clip, &uid, ix);
+    row = render::record_row_bounds(row, own_slot, ix);
 
     #[cfg(feature = "shot")]
     {
