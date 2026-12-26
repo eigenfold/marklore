@@ -405,7 +405,7 @@ pub(super) fn action_button(
             .child(div().child(label.into())),
         ButtonWidth::Share(w) => el
             .min_w(px(w))
-            .flex_grow()
+            .flex_grow_1()
             .flex_shrink_0()
             .child(div().child(label.into())),
     }

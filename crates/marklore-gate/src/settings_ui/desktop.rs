@@ -238,7 +238,7 @@ pub(super) fn row_control(
                 Some(tip) => div()
                     .id("settings-update-action-tip")
                     .flex()
-                    .flex_grow()
+                    .flex_grow_1()
                     .flex_shrink_0()
                     .min_w(px(half))
                     .max_w_full()
