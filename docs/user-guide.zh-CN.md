@@ -272,7 +272,7 @@ Source Serif 4 与 KaTeX 数学字体已随 `Marklore.exe` 内置；中文、界
 | 插入脚注 | `Ctrl+Alt+F` | 折叠一层／展开一层章节（阅读模式） | `Alt+Shift+[`／`Alt+Shift+]` |
 | 标记给 AI／保存标记 | `Ctrl+Alt+M`／`Ctrl+Enter` | 文件树聚焦子文件夹／返回全库 | `Ctrl+Shift+.`／`Esc` |
 | 移动已聚焦的标签或分组 | `Ctrl+Shift+←`／`Ctrl+Shift+→` | 源码整行缩进／取消缩进 | `Ctrl+]`／`Ctrl+[` |
-| 增大／减小／重置正文字号（1 px，重置 18 px）／全屏 | `Ctrl+=`／`Ctrl+-`／`Ctrl+0`（或 `Ctrl+滚轮`）／`F11` | 文件树右键菜单／聚焦浮动格式栏 | `Shift+F10`／`Alt+F10` |
+| 增大／减小／重置正文字号（1 px，重置 18 px）／全屏 | `Ctrl+=`／`Ctrl+-`（或 `Ctrl+滚轮`）／`Ctrl+0`／`F11` | 文件树右键菜单／聚焦浮动格式栏 | `Shift+F10`／`Alt+F10` |
 | 下一个／上一个标签页 | `Ctrl+Tab`／`Ctrl+Shift+Tab` | 设置 | `Ctrl+,` |
 | AI 修改审阅中的下一处／上一处修改 | `N`／`P` | 接受／拒绝这处修改／退出审阅 | `A`／`R`／`Esc` |
 

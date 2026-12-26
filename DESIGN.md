@@ -13,7 +13,7 @@ Marklore's chrome is a quiet, dense local notebook desk: warm neutral paper and 
 
 ## 2. Reference Split: Electron vs. Gate Chrome
 
-- **Stays exactly as Electron** (do not redesign; numbers and checks in §15): rendered note body (`--reading-paper`, `--reading-ink`, fluid size, line heights, heading scale, lists, quotes, tables, code blocks, details, frontmatter properties, KaTeX math, selection & find-hit highlights, broken-link dashed underline), the 6 muted tab-group hues (`tab-bar.css`), and the thin `4 px` reading scrollbar.
+- **Stays exactly as Electron** (do not redesign; numbers and checks in §15): rendered note body (`--reading-paper`, `--reading-ink`, line heights, heading scale, lists, quotes, tables, code blocks, details, frontmatter properties, KaTeX math, selection & find-hit highlights, broken-link dashed underline), the 6 muted tab-group hues (`tab-bar.css`), and the thin `4 px` reading scrollbar.
 - **One body exception — diagrams** (Mermaid via Ondine). Electron passes no size options and only caps width, so a top-down flowchart is drawn at 16 px text and its full height (e.g. 457 × 1138 px). The gate draws them like a figure, not a page:
   - Render with Ondine `fontSize` = 0.8 × note size (13 px at 16 px), `responsive: false`, `maxWidth` = column width; never scale up.
   - Height cap `H = min(480 px, 60 % of the viewport)`. If the diagram fits at scale ≥ 0.8, scale it down to fit. Otherwise draw it at 0.8 inside an `H`-tall frame, clipped, with a `32 px` fade at the bottom edge.
@@ -32,7 +32,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 
 | Token | Light | Dark | Allowed Chrome Roles |
 | :--- | :--- | :--- | :--- |
-| `bg` | `#f6f5f1` | `#202523` | Recessed field fills (search, text inputs, selects, zoom stepper) |
+| `bg` | `#f6f5f1` | `#202523` | Recessed field fills (search, text inputs, selects, size steppers) |
 | `paper` | `#fffefa` | `#242a27` | Floating surfaces (menus, popovers, bubble, dialogs, settings), primary button text |
 | `panel` | `#eeede7` | `#1b211e` | Docked chrome (topbar, library sidebar, outline dock), modal list wells |
 | `ink` | `#292e2d` | `#dbe0d8` | Primary chrome labels, active icons, dialog/section headings |
@@ -124,7 +124,7 @@ All chrome text sizes derive from one setting, `ui_size` (`10–16 px`, default 
 
 - **Single set**: Marklore SVG paths (`src/icons.js`, `24×24` viewBox, `stroke-width="1.6"`, round caps/joins, `fill="none"` except theme half-disc). Add matching `1.6`-stroke SVGs for `bold`, `italic`, `strike`, `code`, `chevronUp`, `chevronDown`, `sortNeutral`, `sortAsc`, `sortDesc`, `externalLink`.
 - **Fixed box / glyph pairs**:
-  - **Compact**: `24×24 px` hit box, `12 px` glyph (`tab-close`, `tree-chevron`, `backlink-badge`, `table-sort`, `search-clear`, `outline fold/expand`, `preview zoom`).
+  - **Compact**: `24×24 px` hit box, `12 px` glyph (`tab-close`, `tree-chevron`, `backlink-badge`, `table-sort`, `search-clear`, `outline fold/expand`, `preview text size`).
   - **Standard**: `28×28 px` hit box, `16 px` glyph (`topbar` history/export/settings/theme, `sidebar/outline toggle`, `bubble` tools, `find` actions, `dialog/preview close`).
 - **Color**: `muted` at rest -> `ink` on hover -> `accent` when toggled on/active.
 - **Deviation from Electron**: normalized Electron's `12–18 px` icons and `22–32 px` boxes to 2 pairs, replacing raw Unicode (`×`, `✓`, `↑`, `↓`, `↕`, `↗`), custom `PathBuilder` strokes, and CSS-div theme circles.
@@ -208,7 +208,7 @@ All chrome text sizes derive from one setting, `ui_size` (`10–16 px`, default 
 
 Verify every UI pass on **both Light and Dark screenshots** at `1280×800` and `720×700`, judged by a reviewer who did not author the change:
 
-- [ ] **No chrome occlusion**: no control covers another with the library on/off, the outline right/left/hidden, in Read/Edit/Source, at `1400×900`, `1000×780`, `760×560` and the minimum width, at `100 %` and `150 %` zoom (toggles vs find bar, bubble vs find bar, badges vs long headings, banners vs toggles, narrow settings, modals suppressing menus and toasts).
+- [ ] **No chrome occlusion**: no control covers another with the library on/off, the outline right/left/hidden, in Read/Edit/Source, at `1400×900`, `1000×780`, `760×560` and the minimum width, at display scales `100 %` and `150 %`, and at interface sizes `10`, `12` and `16 px` (toggles vs find bar, bubble vs find bar, badges vs long headings, banners vs toggles, narrow settings, modals suppressing menus and toasts).
 - [ ] **Chrome font**: with the reading typeface set to serif, every chrome text uses the UI font (`chrome-fonts` script step).
 - [ ] **Tokens only**: zero raw hex colors, raw font strings, or off-grid pixel literals outside `theme.rs` / `shell_style.rs`.
 - [ ] **Depth hygiene**: light popovers/menus/modals show shadow with zero border; dark popovers/menus/modals show `1 px` `line` border with zero shadow; zero box-in-box nesting anywhere.
@@ -249,7 +249,7 @@ The body matches Electron. Values below are copied from Electron's code (cited),
 
 ### 15.3 Size, spacing between letters, and lines
 
-- Size: base `16 px` for `serif`, `18 px` for the others, × fluid factor `1.0` at ≤ 1366 CSS px to `1.09` at ≥ 1920 (linear), × zoom (`typography.js` `noteSize`, `fluidFactor`). Column `680 px` + `80 px` padding.
+- Size: the setting `body_size` in whole px (default `18`), the same for every typeface and window width. Column `680 px` + `80 px` padding.
 - Shaping: kerning on (`font-kerning: normal`), ligatures as Electron (`liga`, `clig`, `calt` on in prose, off in code); glyph advances fractional (no snapping to whole pixels). Whether the gate's DirectWrite path applies `kern` when other features are set: **measure first** (width of `AVATAR` with and without `kern`).
 - Chinese–Latin spacing: Electron's CSS adds none; Chromium 140+ may add `0.125 em` by default (`text-autospace`). **Measure first** in the Electron build (`中文English2026`) and match what it draws.
 - Line height (unitless × font size; leading split evenly above and below, as CSS): prose `1.7` (serif, and compact), `1.8` (other typefaces, standard), `1.85` (relaxed); fenced code `1.65` (standard, relaxed), `1.5` (compact); `pre` and tables `1.6` / `1.65` relaxed / `1.5` compact; headings `1.3`. A line holding inline code or math grows to fit it.

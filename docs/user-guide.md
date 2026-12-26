@@ -272,7 +272,7 @@ The full page is `Settings → Keyboard shortcuts`, with the keys of your system
 | Insert footnote | `Ctrl+Alt+F` | Fold / Unfold one section level (Read mode) | `Alt+Shift+[` / `Alt+Shift+]` |
 | Mark selection for AI / Save mark | `Ctrl+Alt+M` / `Ctrl+Enter` | Focus subfolder in tree / Exit focus | `Ctrl+Shift+.` / `Esc` |
 | Move focused tab or tab group | `Ctrl+Shift+←` / `Ctrl+Shift+→` | Indent / Outdent lines in Source | `Ctrl+]` / `Ctrl+[` |
-| Increase / Decrease / Reset body text size (1 px, reset 18 px) / Full screen | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (or `Ctrl+wheel`) / `F11` | Tree row context menu / Floating bar | `Shift+F10` / `Alt+F10` |
+| Increase / Decrease / Reset body text size (1 px, reset 18 px) / Full screen | `Ctrl+=` / `Ctrl+-` (or `Ctrl+wheel`) / `Ctrl+0` / `F11` | Tree row context menu / Floating bar | `Shift+F10` / `Alt+F10` |
 | Next / Previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Settings | `Ctrl+,` |
 | Next / Previous change in an AI review | `N` / `P` | Accept / Reject the change / Leave the review | `A` / `R` / `Esc` |
 

@@ -38,7 +38,7 @@ How code in this repository talks to GPUI (the vendored `gpui-fast`, imported as
 | Need | Use | File |
 |---|---|---|
 | Button in Settings | `action_button(id, label, width, disabled, on_press, cx)` | `settings_ui/widgets.rs` |
-| Switch / select / stepper | `switch_widget`, `select_widget`, `zoom_widget` | `settings_ui/widgets.rs` |
+| Switch / select / stepper | `switch_widget`, `select_widget`, `px_stepper_widget` | `settings_ui/widgets.rs` |
 | Settings row label + info icon | `render_label_with_info`, `render_row` | `settings_ui/widgets.rs` |
 | Confirmation dialog | `ModalDialog` + `Editor::open_dialog`, `scrim()` | `dialog.rs`, `editor.rs` |
 | Icon / icon button | `icons::icon`, `icons::standard_icon_box` | `icons.rs` |
