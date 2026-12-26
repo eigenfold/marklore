@@ -3166,8 +3166,9 @@ mod tests {
         frame(vcx);
         let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
         let place = |vcx: &mut gpui::VisualTestContext| src.read_with(vcx, |s, _| s.list.logical_scroll_top().item_ix);
-        let (before, top) = (ed.read_with(vcx, |e, _| e.style.size), place(vcx));
-        let position = src.read_with(vcx, |s, _| s.list.viewport_bounds()).center();
+        let (before, top) = (ed.read_with(vcx, |e, _| e.body_size), place(vcx));
+        // The source fills the window: its middle is over the source text.
+        let position = point(px(500.0), px(350.0));
         vcx.simulate_mouse_move(position, None, gpui::Modifiers::default());
         vcx.simulate_event(gpui::ScrollEvent {
             position,
@@ -3177,7 +3178,7 @@ mod tests {
             source: Default::default(),
         });
         frame(vcx);
-        assert_eq!(ed.read_with(vcx, |e, _| e.style.size), before - px(1.0));
+        assert_eq!(ed.read_with(vcx, |e, _| e.body_size), before - 1);
         assert_eq!(place(vcx), top);
     }
 
