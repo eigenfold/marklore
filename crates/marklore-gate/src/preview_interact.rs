@@ -269,7 +269,9 @@ pub(super) fn word_range_in(text: &str, at: usize) -> Range<usize> {
     start..end
 }
 
-pub(crate) type PaintedFlat = (TextPath, Bounds<Pixels>, Rc<BlockLayout>);
+/// A text of the card, where it is, its layout, and what it shows within (a
+/// table or code box scrolled sideways, a folded code box).
+pub(crate) type PaintedFlat = (TextPath, Bounds<Pixels>, Rc<BlockLayout>, Bounds<Pixels>);
 
 /// The card's texts as painted, and where. A frame that only scrolled paints
 /// just the rows that came into view (the others stay on the list's layer), so
@@ -295,8 +297,9 @@ impl PaintedFlats {
     pub(crate) fn moved(&mut self, dy: Option<Pixels>, held: Range<usize>) {
         self.fresh.clear();
         self.rows.retain(|(p, ..)| dy.is_some() && held.contains(&p.block));
-        for (_, bounds, _) in &mut self.rows {
+        for (_, bounds, _, shown) in &mut self.rows {
             bounds.origin.y -= dy.unwrap_or(px(0.0));
+            shown.origin.y -= dy.unwrap_or(px(0.0));
         }
     }
 }
@@ -308,7 +311,7 @@ pub(super) fn hit_painted_flat(
     if flats.is_empty() {
         return None;
     }
-    for (path, bounds, lay) in flats {
+    for (path, bounds, lay, _) in flats {
         if bounds.contains(&pos) {
             let local = pos - bounds.origin;
             let at = lay.index_for(local);
@@ -317,7 +320,7 @@ pub(super) fn hit_painted_flat(
         }
     }
     let mut best: Option<(f32, usize)> = None;
-    for (i, (_, bounds, _)) in flats.iter().enumerate() {
+    for (i, (_, bounds, ..)) in flats.iter().enumerate() {
         let dy = if pos.y < bounds.top() {
             f32::from(bounds.top() - pos.y)
         } else if pos.y > bounds.bottom() {
@@ -338,7 +341,7 @@ pub(super) fn hit_painted_flat(
         }
     }
     let (_, idx) = best?;
-    let (path, bounds, lay) = &flats[idx];
+    let (path, bounds, lay, _) = &flats[idx];
     let at = if pos.y < bounds.top() {
         0
     } else if pos.y > bounds.bottom() {

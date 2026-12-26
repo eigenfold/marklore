@@ -651,6 +651,21 @@ pub(crate) mod motion {
     pub const LINK_HOVER_TINT_PAD_PX: f32 = 2.0;
     /// Every link-preview card (body links, tree, backlinks, search) fades in.
     pub const LINK_PREVIEW_CARD_IN: Duration = BASE;
+    /// A place the reader is brought to is lit this long and then fades: the
+    /// split pane's place and the one a link preview was opened for.
+    pub const LOCATE_HOLD_MS: u64 = 1200;
+    pub const LOCATE_FADE_MS: u64 = 600;
+    pub const LOCATE_TOTAL_MS: u64 = LOCATE_HOLD_MS + LOCATE_FADE_MS;
+    pub const LOCATE_GROUND_ALPHA: f32 = 0.24;
+    /// The mark of that place in a link preview: its frame closes in from
+    /// `ARRIVAL_FROM_PX` outside to `ARRIVAL_PAD_PX` (its underline is drawn)
+    /// over `ARRIVAL_IN`; the frame thins to `ARRIVAL_REST_LINE_PX` as the
+    /// ground fades.
+    pub const ARRIVAL_IN: Duration = SLOW;
+    pub const ARRIVAL_FROM_PX: f32 = space::S2;
+    pub const ARRIVAL_PAD_PX: f32 = 2.0;
+    pub const ARRIVAL_LINE_PX: f32 = 2.0;
+    pub const ARRIVAL_REST_LINE_PX: f32 = 1.0;
     pub const BACKLINKS_OPEN_MS: u64 = 250;
     pub const BACKLINKS_LEAVE_GRACE_MS: u64 = 240;
     pub const SUBMENU_OPEN_MS: u64 = 120;
@@ -1102,6 +1117,8 @@ mod tests {
         assert_eq!(motion::effective_ms(motion::BASE_MS, false), 140);
         assert_eq!(motion::effective_ms(motion::BASE_MS, true), 0);
         assert_eq!(motion::effective_duration(motion::SLOW_MS, true), Duration::ZERO);
+        assert_eq!((motion::LOCATE_HOLD_MS, motion::LOCATE_FADE_MS), (1200, 600));
+        assert_eq!(motion::ARRIVAL_IN, motion::SLOW);
     }
 
     #[test]

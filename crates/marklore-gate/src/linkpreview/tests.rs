@@ -490,10 +490,53 @@ mod suite {
             &PeekHitHighlight::Backlink {
                 link_text: Some("second".into()),
                 link_ordinal: Some(1),
+                cell: None,
             },
         );
         assert_eq!(bl_ranges.len(), 1);
         assert_eq!(&flat.text[bl_ranges[0].clone()], "second");
+    }
+
+    #[test]
+    fn hits_in_a_table_and_in_code_are_found_there() {
+        let src = concat!(
+            "| a | b |\n|---|---|\n| [x](a.md) | [y](b.md) and [y](c.md) |\n\n",
+            "```\nlet needle = 1;\n```\n\n",
+            "needle\n",
+        );
+        let doc = Document::open(src);
+        let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = sections::places(&refs, 16.0);
+        let col = src.lines().nth(2).unwrap().find("[y](c.md)").unwrap() + 1;
+        let location = PeekLocation::LineCol {
+            line: 3,
+            col,
+            terms: Vec::new(),
+            link_text: Some("y".into()),
+            fallback_heading: None,
+        };
+        let found = resolve_preview_location(&doc, Some(src), &places, &location, false, None, None);
+        assert_eq!(found.path, Some(TextPath::top(0)));
+        let hit = found.hit_highlight.expect("the link");
+        assert_eq!(
+            *hit,
+            PeekHitHighlight::Backlink { link_text: Some("y".into()), link_ordinal: Some(1), cell: Some((1, 1)) }
+        );
+        let flat = doc.flat(&TextPath { cell: Some((1, 1)), ..TextPath::top(0) }).unwrap();
+        assert_eq!(find_inline_hit_ranges(&flat, &hit), vec![flat.link_ranges()[1].0.clone()]);
+
+        for (line, word, block) in [(3, "and", 0), (6, "needle", 1), (99, "let", 1)] {
+            let location = PeekLocation::LineCol {
+                line,
+                col: 1,
+                terms: vec![word.into()],
+                link_text: None,
+                fallback_heading: None,
+            };
+            let found = resolve_preview_location(&doc, Some(src), &places, &location, false, None, None);
+            assert_eq!(found.path, Some(TextPath::top(block)), "{word}");
+            assert_eq!(found.status.is_empty(), line != 99, "{word}: {}", found.status);
+        }
     }
 
     #[test]
@@ -559,8 +602,11 @@ mod suite {
             &doc,
             Some(src),
             &places,
-            &PeekLocation::Quote {
-                text: "nowhere".into(),
+            &PeekLocation::LineCol {
+                line: 99,
+                col: 1,
+                terms: vec!["nowhere".into()],
+                link_text: None,
                 fallback_heading: Some("Missing".into()),
             },
             false,
@@ -578,32 +624,201 @@ mod suite {
         assert_eq!(ZOOM_IN_TIP, "增大预览字号（+1 px）");
     }
 
+    /// Runs `run` with the preview of a window of its own, `text` the note open in it.
+    #[cfg(feature = "shot")]
+    fn with_preview(
+        name: &str,
+        text: &str,
+        reduce_motion: bool,
+        run: impl FnOnce(&Path, &gpui::Entity<super::super::NotePeek>, &mut gpui::VisualTestContext),
+    ) {
+        let dir = std::env::temp_dir().join(format!("marklore-preview-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("here.md");
+        std::fs::write(&path, text).unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+        let style = crate::initial_text_style(&crate::settings::current());
+        let (shell, vcx) = cx.add_window_view(|w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-preview-mark", 18, dir.join("settings.cfg"), w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let peek = vcx.update(|_, cx| shell.read(cx).note_peek().clone());
+        run(&path, &peek, vcx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Frames enough for the card to load, open at its place and paint it there.
+    #[cfg(feature = "shot")]
+    fn paint_preview(vcx: &mut gpui::VisualTestContext) {
+        for _ in 0..4 {
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+        }
+        vcx.run_until_parked();
+    }
+
+    #[cfg(feature = "shot")]
     #[test]
-    fn forward_anchor_target_gets_same_wash_and_tint_as_backlink() {
-        use super::super::prep::PeekHitHighlight;
-        use super::super::render::{anchor_target_tint, preview_target_wash};
+    fn a_heading_and_a_backlink_are_marked_the_same_way_and_stand_level_with_the_text() {
+        use super::super::arrival::Phase;
 
-        let p = crate::theme::palette();
-        let expected_wash = p.accent_soft.opacity(0.4);
-        assert_eq!(preview_target_wash(None), Some(expected_wash));
-        let backlink_hl = PeekHitHighlight::Backlink {
-            link_text: Some("target".into()),
-            link_ordinal: Some(0),
-        };
-        assert_eq!(preview_target_wash(Some(&backlink_hl)), Some(expected_wash));
-        assert_eq!(preview_target_wash(Some(&PeekHitHighlight::Terms(vec!["q".into()]))), None);
-
-        let target = TextPath::top(2);
-        let nested_in_target = TextPath { block: 2, steps: vec![Step::Quote(0)], cell: None };
-        let other = TextPath::top(3);
-        assert_eq!(anchor_target_tint(&target, Some(&target), None), Some(p.backlink_hit_bg));
-        assert_eq!(anchor_target_tint(&nested_in_target, Some(&target), None), Some(p.backlink_hit_bg));
-        assert_eq!(anchor_target_tint(&other, Some(&target), None), None);
-        assert_eq!(anchor_target_tint(&target, None, None), None);
-        assert_eq!(
-            anchor_target_tint(&target, Some(&target), Some(&(target.clone(), std::sync::Arc::new(backlink_hl)))),
-            None,
+        let text = concat!(
+            "Level text\n\n",
+            "## Target place\n\n",
+            "words [first](a.md) and [first](b.md) end\n\n",
+            "| a | b |\n|---|---|\n| [x](a.md) | [y](b.md) |\n\n",
+            "```\nlet needle = 1;\n```\n",
         );
+        let link = |source: &str, name: &str| {
+            let (ix, line) = text.lines().enumerate().find(|(_, l)| l.contains(source)).unwrap();
+            PeekLocation::LineCol {
+                line: ix + 1,
+                col: line.find(source).unwrap() + 1,
+                terms: Vec::new(),
+                link_text: Some(name.into()),
+                fallback_heading: None,
+            }
+        };
+        let hit = PeekLocation::LineCol {
+            line: 12,
+            col: 1,
+            terms: vec!["needle".into()],
+            link_text: None,
+            fallback_heading: None,
+        };
+        let cell = TextPath { cell: Some((1, 1)), ..TextPath::top(3) };
+        with_preview("places", text, true, |path, peek, vcx| {
+            for (location, target, words) in [
+                (PeekLocation::Anchor("target-place".into()), TextPath::top(1), "Target place"),
+                (link("[first](b.md)", "first"), TextPath::top(2), "first"),
+                (link("[y](b.md)", "y"), cell, "y"),
+                (hit, TextPath::top(4), "needle"),
+            ] {
+                vcx.update(|_, cx| {
+                    let req = row_preview(path, peek.entity_id(), location.clone());
+                    peek.update(cx, |pk, cx| pk.request(req, cx));
+                });
+                paint_preview(vcx);
+                vcx.update(|_, cx| {
+                    let pk = peek.read(cx);
+                    assert_eq!(pk.arrival.phase.get(), Phase::Still, "{location:?}: motion is reduced");
+                    let loaded = pk.loaded().expect("preview loaded");
+                    loaded.sync_flats();
+                    let places = loaded.places_to_mark();
+                    assert_eq!(places.len(), 1, "{location:?}: {places:?}");
+
+                    let flats = loaded.painted_flats.borrow();
+                    let text_of = |at: &TextPath| flats.rows.iter().find(|(p, ..)| p == at).expect("painted");
+                    let (_, bounds, layout, _) = text_of(&target);
+                    // Of the two links of one name, the one asked for: the last.
+                    let from = loaded.doc.flat(&target).unwrap().text.rfind(words).unwrap();
+                    let place = layout.rects(from..from + words.len())[0];
+                    assert_eq!(places[0].at.left(), bounds.left() + place.left(), "{location:?}");
+                    assert_eq!(places[0].at.size.width, place.size.width, "{location:?}");
+                    assert_eq!(places[0].code, target.block == 4, "{location:?}");
+                    if matches!(target.block, 1 | 2) {
+                        let (_, level, ..) = text_of(&TextPath::top(0));
+                        assert_eq!(bounds.left(), level.left(), "{location:?}: no bar moves the text");
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_mark_comes_in_again_only_for_a_place_gone_to() {
+        use super::super::NotePeek;
+        use super::super::arrival::{Arrival, Phase};
+        use gpui::{Context, Entity, VisualTestContext, Window};
+        use std::rc::Rc;
+
+        fn after(
+            peek: &Entity<NotePeek>,
+            vcx: &mut VisualTestContext,
+            change: impl FnOnce(&mut NotePeek, &mut Window, &mut Context<NotePeek>),
+        ) -> Rc<Arrival> {
+            vcx.update(|w, cx| peek.update(cx, |pk, cx| change(pk, w, cx)));
+            paint_preview(vcx);
+            vcx.update(|_, cx| Rc::clone(&peek.read(cx).arrival))
+        }
+
+        let text = "# First\n\ntext\n\n# Next\n\nmore\n";
+        with_preview("arrivals", text, false, |path, peek, vcx| {
+            let list = peek.entity_id();
+            let first = PeekLocation::Anchor("first".into());
+            let opened = after(peek, vcx, |pk, _, cx| pk.request(row_preview(path, list, first.clone()), cx));
+            assert_ne!(opened.phase.get(), Phase::Still, "a card opened");
+            opened.phase.set(Phase::Still);
+
+            let pinned = after(peek, vcx, |pk, w, cx| assert!(pk.toggle_pin(Some(w), cx)));
+            assert!(Rc::ptr_eq(&opened, &pinned), "a pin");
+            let sized = after(peek, vcx, |pk, _, cx| {
+                let (style, size) = (pk.style.clone(), pk.preview_size + 2);
+                pk.apply_settings(style, size, cx);
+            });
+            assert!(Rc::ptr_eq(&opened, &sized), "another text size");
+            let read_again = after(peek, vcx, |pk, _, cx| {
+                pk.start_load(path.to_owned(), None, first.clone(), pk.generation, cx);
+            });
+            assert!(Rc::ptr_eq(&opened, &read_again), "the note read again");
+            assert_eq!(read_again.phase.get(), Phase::Still);
+
+            let next = PeekLocation::Anchor("next".into());
+            let followed = after(peek, vcx, |pk, _, cx| pk.navigate_pinned_in_place(path.to_owned(), next, cx));
+            assert_ne!(followed.phase.get(), Phase::Still, "a link in the pinned card");
+            let back = after(peek, vcx, |pk, _, cx| assert!(pk.go_history_back(cx)));
+            assert_eq!(back.phase.get(), Phase::Still, "back");
+
+            let again = after(peek, vcx, |pk, w, cx| {
+                pk.toggle_pin(Some(w), cx);
+                pk.request(row_preview(path, list, first), cx);
+            });
+            assert_ne!(again.phase.get(), Phase::Still, "the next row, or the same one again");
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_frame_of_the_mark_leaves_the_cards_rows_alone() {
+        use super::super::arrival::Phase;
+        use std::time::{Duration, Instant};
+
+        with_preview("frames", "# First\n\ntext\n", false, |path, peek, vcx| {
+            vcx.update(|_, cx| {
+                let req = row_preview(path, peek.entity_id(), PeekLocation::Anchor("first".into()));
+                peek.update(cx, |pk, cx| pk.request(req, cx));
+            });
+            paint_preview(vcx);
+            // The card is in, and no longer painted for its own motion.
+            std::thread::sleep(crate::shell_style::motion::LINK_PREVIEW_CARD_IN);
+            paint_preview(vcx);
+
+            let past = Instant::now();
+            vcx.update(|_, cx| {
+                peek.read(cx).arrival.phase.set(Phase::Playing(past + Duration::from_secs(60)));
+                peek.update(cx, |_, cx| cx.notify());
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                let pk = peek.read(cx);
+                let flats = &pk.loaded().expect("preview loaded").painted_flats;
+                assert!(!flats.borrow().rows.is_empty());
+                flats.borrow_mut().rows.clear();
+                pk.arrival.phase.set(Phase::Playing(past - Duration::from_secs(2)));
+                assert!(w.simulate_next_frame(cx) > 0, "the mark asked for a frame");
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let pk = peek.read(cx);
+                assert_eq!(pk.arrival.phase.get(), Phase::Still, "the mark was painted");
+                assert!(pk.loaded().unwrap().painted_flats.borrow().rows.is_empty(), "the rows were not");
+            });
+        });
     }
 
     #[test]
@@ -757,7 +972,7 @@ mod suite {
                 let loaded = peek.read(cx).loaded().expect("preview loaded");
                 loaded.sync_flats();
                 let flats = loaded.painted_flats.borrow();
-                let (_, bounds, layout) = &flats.rows[0];
+                let (_, bounds, layout, _) = &flats.rows[0];
                 bounds.origin + layout.rects(layout.links[0].0.clone())[0].center()
             });
             vcx.simulate_mouse_move(pos, None, gpui::Modifiers::default());

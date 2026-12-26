@@ -807,6 +807,31 @@ impl LinkPreviewMode {
     }
 }
 
+/// The line that marks the place a link preview was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewMark {
+    Frame,
+    Underline,
+}
+
+impl PreviewMark {
+    pub const ALL: [Self; 2] = [Self::Frame, Self::Underline];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Frame => "frame",
+            Self::Underline => "underline",
+        }
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim() {
+            "underline" => Self::Underline,
+            _ => Self::Frame,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexExcerptMode {
     Below,
@@ -1140,6 +1165,7 @@ pub struct Settings {
     pub show_history_buttons: bool,
     pub group_counts: bool,
     pub link_preview: LinkPreviewMode,
+    pub preview_mark: PreviewMark,
     pub index_excerpt: IndexExcerptMode,
     pub smooth_scroll: SmoothScrollMode,
     pub rich_edit: bool,
@@ -1351,6 +1377,7 @@ impl Default for Settings {
             show_history_buttons: false,
             group_counts: false,
             link_preview: LinkPreviewMode::Hover,
+            preview_mark: PreviewMark::Frame,
             index_excerpt: IndexExcerptMode::Below,
             smooth_scroll: SmoothScrollMode::All,
             rich_edit: true,
@@ -1607,6 +1634,7 @@ impl Settings {
                 }
                 "tab_size" | "tabSize" => {}
                 "link_preview" => s.link_preview = LinkPreviewMode::from_setting(val),
+                "preview_mark" => s.preview_mark = PreviewMark::from_setting(val),
                 "index_excerpt" | "indexExcerpt" => {
                     s.index_excerpt = IndexExcerptMode::from_setting(val);
                 }
@@ -1768,6 +1796,7 @@ impl Settings {
              history_buttons={}\n\
              group_counts={}\n\
              link_preview={}\n\
+             preview_mark={}\n\
              index_excerpt={}\n\
              smooth_scroll={}\n\
              rich_edit={}\n\
@@ -1827,6 +1856,7 @@ impl Settings {
             if self.show_history_buttons { "visible" } else { "hidden" },
             self.group_counts,
             self.link_preview.as_str(),
+            self.preview_mark.as_str(),
             self.index_excerpt.as_str(),
             self.smooth_scroll.as_str(),
             self.rich_edit,
@@ -2367,6 +2397,7 @@ mod tests {
         s.show_history_buttons = true;
         s.group_counts = true;
         s.link_preview = LinkPreviewMode::Ctrl;
+        s.preview_mark = PreviewMark::Underline;
         s.index_excerpt = IndexExcerptMode::Hover;
         s.smooth_scroll = SmoothScrollMode::Touchpad;
         s.type_markdown = false;
@@ -2482,6 +2513,7 @@ mod tests {
              navigation_size=20\n\
              tab_size=8\n\
              link_preview=always\n\
+             preview_mark=halo\n\
              smooth_scroll=fast\n\
              type_markdown=false\n\
              future_key=kept_ignored\n",
@@ -2500,6 +2532,8 @@ mod tests {
         assert!(parsed.show_breadcrumb);
         assert_eq!(parsed.ui_size, UI_SIZE_MAX);
         assert_eq!(parsed.link_preview, LinkPreviewMode::Hover);
+        assert_eq!(parsed.preview_mark, PreviewMark::Frame);
+        assert_eq!(Settings::parse("preview_mark=underline\n").preview_mark, PreviewMark::Underline);
         assert_eq!(parsed.index_excerpt, IndexExcerptMode::Below);
         assert_eq!(Settings::parse("index_excerpt=hover\n").index_excerpt, IndexExcerptMode::Hover);
         assert_eq!(Settings::parse("index_excerpt=invalid\n").index_excerpt, IndexExcerptMode::Below);

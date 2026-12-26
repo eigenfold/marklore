@@ -144,6 +144,16 @@ pub(super) const ROWS: &[RowDef] = &[
         implemented: true,
     },
     RowDef {
+        key: "preview-mark",
+        page: PageId::Reading,
+        group: "reading-experience",
+        parent: None,
+        name: "预览定位标记", // i18n-key
+        note: "标出预览打开后要看的词、链接或段落；细线留到卡片关闭", // i18n-key
+        synonyms: "预览高亮 命中位置 preview highlight mark", // i18n-ignore
+        implemented: true,
+    },
+    RowDef {
         key: "smooth-scroll",
         page: PageId::Reading,
         group: "reading-experience",

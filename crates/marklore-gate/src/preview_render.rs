@@ -31,7 +31,6 @@ struct CardSelect {
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
     painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     peek_weak: Option<WeakEntity<super::NotePeek>>,
-    hit_highlight: Option<(TextPath, Arc<super::prep::PeekHitHighlight>)>,
 }
 
 thread_local! {
@@ -68,51 +67,10 @@ fn current_card_select() -> Option<CardSelect> {
     CARD_SELECT.with(|c| c.borrow().clone())
 }
 
-fn path_matches_hit(flat_path: &TextPath, target: &TextPath) -> bool {
+/// Whether the text at `flat_path` is in the block `target` a card was opened for.
+pub(super) fn path_matches_hit(flat_path: &TextPath, target: &TextPath) -> bool {
     flat_path.block == target.block
         && (target.steps.is_empty() || flat_path.steps.starts_with(&target.steps))
-}
-
-fn flat_hit_highlight(
-    flat_path: &TextPath,
-    hit: Option<&(TextPath, Arc<super::prep::PeekHitHighlight>)>,
-) -> Option<(Arc<super::prep::PeekHitHighlight>, gpui::Hsla)> {
-    let (tp, hl) = hit?;
-    if !path_matches_hit(flat_path, tp) {
-        return None;
-    }
-    let p = crate::theme::palette();
-    let bg = match hl.as_ref() {
-        super::prep::PeekHitHighlight::Backlink { .. } => p.backlink_hit_bg,
-        super::prep::PeekHitHighlight::Terms(_) | super::prep::PeekHitHighlight::Quote(_) => {
-            p.accent_soft
-        }
-    };
-    Some((Arc::clone(hl), bg))
-}
-
-pub(super) fn preview_target_wash(
-    hit: Option<&super::prep::PeekHitHighlight>,
-) -> Option<gpui::Hsla> {
-    let p = crate::theme::palette();
-    match hit {
-        Some(super::prep::PeekHitHighlight::Backlink { .. }) | None => {
-            Some(p.accent_soft.opacity(0.4))
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn anchor_target_tint(
-    flat_path: &TextPath,
-    target_path: Option<&TextPath>,
-    hit_highlight: Option<&(TextPath, Arc<super::prep::PeekHitHighlight>)>,
-) -> Option<gpui::Hsla> {
-    if hit_highlight.is_some() {
-        return None;
-    }
-    let tp = target_path?;
-    path_matches_hit(flat_path, tp).then(|| crate::theme::palette().backlink_hit_bg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,14 +83,12 @@ pub(super) fn render_preview_block_selectable(
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
     painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     peek_weak: Option<WeakEntity<super::NotePeek>>,
-    hit_highlight: Option<(TextPath, Arc<super::prep::PeekHitHighlight>)>,
     window: &mut Window,
 ) -> AnyElement {
     let _guard = CardSelectGuard::set(Some(CardSelect {
         selection,
         painted_flats,
         peek_weak,
-        hit_highlight,
     }));
     render_preview_block_with(block, path, max_width, style, ctx, window)
 }
@@ -402,8 +358,6 @@ fn render_footnotes_section_inner(
                         no_wrap: false,
                         selection: None,
                         painted_flats: None,
-                        hit_highlight: None,
-                        target_tint: None,
                         cell: Rc::new(RefCell::new(None)),
                     });
                     continue;
@@ -484,30 +438,22 @@ pub(crate) fn render_preview_block_with(
     )
 }
 
+/// The block a card was opened for: the card brings it to its top while
+/// `align_pending`, and `target_bounds` is where it was painted.
 pub(super) fn wrap_preview_target(
     el: AnyElement,
-    accent: gpui::Hsla,
-    paragraph_wash: Option<gpui::Hsla>,
     align_pending: Option<&Rc<Cell<bool>>>,
     target_bounds: Option<&Rc<Cell<Option<Bounds<Pixels>>>>>,
 ) -> AnyElement {
-    let mut wrapped = div()
+    let align_flag = align_pending.cloned();
+    let tb = target_bounds.cloned();
+    div()
         .w_full()
         .relative()
-        .border_l_2()
-        .border_color(accent)
-        .when_some(paragraph_wash, |d, wash| d.bg(wash))
-        .pl(px(space::S2))
-        .child(el);
-    if align_pending.is_some() || target_bounds.is_some() {
-        let align_flag = align_pending.cloned();
-        let tb = target_bounds.cloned();
-        wrapped = wrapped.child(
+        .child(el)
+        .child(
             canvas(
                 move |bounds, window, _| {
-                    if let Some(cell) = &tb {
-                        cell.set(Some(bounds));
-                    }
                     if let Some(flag) = &align_flag
                         && flag.get()
                     {
@@ -524,13 +470,16 @@ pub(super) fn wrap_preview_target(
                         }
                     }
                 },
-                |_, _, _, _| {},
+                move |bounds, _, _, _| {
+                    if let Some(cell) = &tb {
+                        cell.set(Some(bounds));
+                    }
+                },
             )
             .absolute()
             .inset_0(),
-        );
-    }
-    wrapped.into_any_element()
+        )
+        .into_any_element()
 }
 
 fn render_preview_block_inner(
@@ -543,16 +492,7 @@ fn render_preview_block_inner(
 ) -> AnyElement {
     let el = render_preview_block_node(block, path, max_width, style, ctx, window);
     if !path.steps.is_empty() && ctx.target_path == Some(path) {
-        let p = crate::theme::palette();
-        let hit = current_card_select().and_then(|c| c.hit_highlight);
-        let wash = preview_target_wash(hit.as_ref().map(|(_, h)| h.as_ref()));
-        return wrap_preview_target(
-            el,
-            p.accent,
-            wash,
-            ctx.align_pending,
-            ctx.target_bounds,
-        );
+        return wrap_preview_target(el, ctx.align_pending, ctx.target_bounds);
     }
     el
 }
@@ -773,9 +713,6 @@ fn render_preview_block_node(
                         let card = current_card_select();
                         let sel = card.as_ref().map(|c| c.selection.clone());
                         let pf = card.as_ref().map(|c| c.painted_flats.clone());
-                        let hl_ref = card.as_ref().and_then(|c| c.hit_highlight.as_ref());
-                        let hl_spec = flat_hit_highlight(&p, hl_ref);
-                        let tint = anchor_target_tint(&p, ctx.target_path, hl_ref);
                         let box_fn: Box<dyn Fn(&TextStyle) -> AnyElement> =
                             Box::new(move |cs: &TextStyle| {
                                 let code_style = crate::codeedit::readonly_code_style(cs);
@@ -795,8 +732,6 @@ fn render_preview_block_node(
                                         no_wrap,
                                         selection: sel.clone(),
                                         painted_flats: pf.clone(),
-                                        hit_highlight: hl_spec.clone(),
-                                        target_tint: tint,
                                         cell: Rc::new(RefCell::new(None)),
                                     }
                                     .into_any_element()
@@ -871,18 +806,15 @@ fn preview_cell_renderer(
     let card = current_card_select();
     let sel = card.as_ref().map(|c| c.selection.clone());
     let pf = card.as_ref().map(|c| c.painted_flats.clone());
-    let hit_spec = card.and_then(|c| c.hit_highlight);
-    let target_path = ctx.target_path.cloned();
     Some(Box::new(move |row, col, style, align, _| {
         let flat = flats
             .get(row)
             .and_then(|r| r.get(col))
             .and_then(|o| o.clone())
             .unwrap_or_else(|| Flat::from_inlines(&[]));
-        let cell_path = TextPath { cell: Some((row, col)), ..table.clone() };
         PreviewFlatElement {
             flat,
-            path: cell_path.clone(),
+            path: TextPath { cell: Some((row, col)), ..table.clone() },
             style: style.clone(),
             formulas: formulas.clone(),
             note_path: note_path.clone(),
@@ -895,8 +827,6 @@ fn preview_cell_renderer(
             no_wrap: false,
             selection: sel.clone(),
             painted_flats: pf.clone(),
-            hit_highlight: flat_hit_highlight(&cell_path, hit_spec.as_ref()),
-            target_tint: anchor_target_tint(&cell_path, target_path.as_ref(), hit_spec.as_ref()),
             cell: Rc::new(RefCell::new(None)),
         }
         .into_any_element()
@@ -1028,8 +958,6 @@ fn render_read_only_flat(
         no_wrap: false,
         selection: None,
         painted_flats: None,
-        hit_highlight: None,
-        target_tint: None,
         cell: Rc::new(RefCell::new(None)),
     }
     .into_any_element()
@@ -1045,9 +973,6 @@ fn render_preview_flat_with(
         .flat(path)
         .unwrap_or_else(|| Flat::from_inlines(&[]));
     let card = current_card_select();
-    let hl_ref = card.as_ref().and_then(|c| c.hit_highlight.as_ref());
-    let hit_highlight = flat_hit_highlight(path, hl_ref);
-    let target_tint = anchor_target_tint(path, ctx.target_path, hl_ref);
     let (selection, painted_flats) = card
         .map_or((None, None), |c| (Some(c.selection), Some(c.painted_flats)));
     PreviewFlatElement {
@@ -1065,8 +990,6 @@ fn render_preview_flat_with(
         no_wrap: false,
         selection,
         painted_flats,
-        hit_highlight,
-        target_tint,
         cell: Rc::new(RefCell::new(None)),
     }
     .into_any_element()
@@ -1087,8 +1010,6 @@ struct PreviewFlatElement {
     no_wrap: bool,
     selection: Option<Rc<RefCell<Option<interact::PreviewSelection>>>>,
     painted_flats: Option<Rc<RefCell<interact::PaintedFlats>>>,
-    hit_highlight: Option<(Arc<super::prep::PeekHitHighlight>, gpui::Hsla)>,
-    target_tint: Option<gpui::Hsla>,
     cell: Rc<RefCell<Option<Rc<BlockLayout>>>>,
 }
 
@@ -1265,26 +1186,9 @@ impl Element for PreviewFlatElement {
             window.set_cursor_style(*style, hb);
         }
         if let Some(pf) = &self.painted_flats {
-            pf.borrow_mut().record((self.path.clone(), bounds, lay.clone()));
+            pf.borrow_mut().record((self.path.clone(), bounds, lay.clone(), window.content_mask().bounds));
         }
         lay.paint_backgrounds(bounds.origin, lay.width, TextAlign::Left, window, cx);
-        if let Some((hl, bg)) = &self.hit_highlight {
-            for r in super::prep::find_inline_hit_ranges(&self.flat, hl) {
-                for b in lay.rects(r) {
-                    window.paint_quad(fill(
-                        Bounds { origin: bounds.origin + b.origin, size: b.size },
-                        *bg,
-                    ));
-                }
-            }
-        } else if let Some(bg) = self.target_tint {
-            for b in lay.rects(0..self.flat.text.len()) {
-                window.paint_quad(fill(
-                    Bounds { origin: bounds.origin + b.origin, size: b.size },
-                    bg,
-                ));
-            }
-        }
         if let Some(sel_rc) = &self.selection
             && let Some(sel) = sel_rc.borrow().as_ref()
             && let Some(r) = sel.range_for(&self.path, lay.len())

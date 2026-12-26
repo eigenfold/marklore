@@ -67,8 +67,9 @@ pub(crate) enum PeekHitHighlight {
     Backlink {
         link_text: Option<String>,
         link_ordinal: Option<usize>,
+        /// The table cell the numbered link is in.
+        cell: Option<(usize, usize)>,
     },
-    Quote(String),
 }
 
 #[derive(Clone)]
@@ -437,8 +438,7 @@ pub(crate) fn find_inline_hit_ranges(flat: &Flat, highlight: &PeekHitHighlight) 
                 push_flat_matches(flat, term, &mut out);
             }
         }
-        PeekHitHighlight::Quote(text) => push_flat_matches(flat, text, &mut out),
-        PeekHitHighlight::Backlink { link_text, link_ordinal } => {
+        PeekHitHighlight::Backlink { link_text, link_ordinal, .. } => {
             let links = flat.link_ranges();
             let lt = link_text.as_deref().filter(|s| !s.is_empty());
             if let Some(ord) = *link_ordinal
@@ -475,9 +475,6 @@ fn location_cache_key(location: &PeekLocation, draft: bool) -> String {
             terms.join("\x1f"),
             link_text.as_deref().unwrap_or("")
         ),
-        PeekLocation::Quote { text, fallback_heading } => {
-            format!("{draft}|Q:{text}:{fallback_heading:?}")
-        }
     }
 }
 
@@ -497,30 +494,30 @@ fn strip_cell(tp: TextPath) -> TextPath {
     TextPath { cell: None, ..tp }
 }
 
+/// The text of block `block_ix` its link `ord` is in (a table's is the cell),
+/// and the link's number there.
 fn ordinal_in_block(doc: &Document, block_ix: usize, ord: usize) -> Option<(TextPath, usize)> {
     let mut seen = 0usize;
-    for tp in doc.text_paths().into_iter().filter(|p| p.block == block_ix) {
+    for tp in doc.places_in(block_ix) {
         let Some(flat) = doc.flat(&tp) else { continue };
         let count = flat.link_ranges().len();
         if ord < seen + count {
-            return Some((strip_cell(tp), ord - seen));
+            return Some((tp, ord - seen));
         }
         seen += count;
     }
     None
 }
 
+/// A link found by its number `ord` comes with its cell in a table, as
+/// [`ordinal_in_block`] has it; words are looked for in the whole table.
 fn block_path_for_needles(
     doc: &Document,
     block_ix: usize,
     needles: &[&str],
     ord: Option<usize>,
 ) -> Option<(TextPath, Option<usize>)> {
-    let paths: Vec<TextPath> = doc
-        .text_paths()
-        .into_iter()
-        .filter(|p| p.block == block_ix)
-        .collect();
+    let paths = doc.places_in(block_ix);
     if needles.is_empty() {
         if let Some(o) = ord
             && let Some((tp, local_ord)) = ordinal_in_block(doc, block_ix, o)
@@ -552,7 +549,7 @@ fn search_doc_for_needles(doc: &Document, needles: &[&str]) -> Option<TextPath> 
     if needles.is_empty() {
         return None;
     }
-    let paths = doc.text_paths();
+    let paths: Vec<TextPath> = (0..doc.blocks.len()).flat_map(|b| doc.places_in(b)).collect();
     for tp in &paths {
         if doc.flat(tp).is_some_and(|f| flat_contains_all(&f.text, needles)) {
             return Some(strip_cell(tp.clone()));
@@ -632,13 +629,14 @@ pub(super) fn resolve_preview_location(
             } else {
                 link_text.as_deref().filter(|s| !s.is_empty()).into_iter().collect()
             };
-            let make_hl = |ord: Option<usize>| -> Option<Arc<PeekHitHighlight>> {
+            let make_hl = |ord: Option<usize>, cell: Option<(usize, usize)>| -> Option<Arc<PeekHitHighlight>> {
                 if !terms.is_empty() {
                     Some(Arc::new(PeekHitHighlight::Terms(terms.clone())))
                 } else if link_text.is_some() || ord.is_some() {
                     Some(Arc::new(PeekHitHighlight::Backlink {
                         link_text: link_text.clone(),
                         link_ordinal: ord,
+                        cell,
                     }))
                 } else {
                     None
@@ -651,12 +649,13 @@ pub(super) fn resolve_preview_location(
                 .flatten();
             if let Some((bix, ord)) = direct {
                 if let Some((tp, local_ord)) = block_path_for_needles(doc, bix, &needles, Some(ord)) {
-                    ResolvedLoc { path: Some(tp), hit_highlight: make_hl(local_ord), status }
+                    let hit_highlight = make_hl(local_ord, tp.cell);
+                    ResolvedLoc { path: Some(strip_cell(tp)), hit_highlight, status }
                 } else if needles.is_empty() {
-                    ResolvedLoc { path: Some(TextPath::top(bix)), hit_highlight: make_hl(Some(ord)), status }
+                    ResolvedLoc { path: Some(TextPath::top(bix)), hit_highlight: make_hl(Some(ord), None), status }
                 } else if let Some(tp) = search_doc_for_needles(doc, &needles) {
                     append_status(&mut status, marklore_core::i18n::t("文件已变动，已定位到匹配内容"));
-                    ResolvedLoc { path: Some(tp), hit_highlight: make_hl(None), status }
+                    ResolvedLoc { path: Some(tp), hit_highlight: make_hl(None, None), status }
                 } else if let Some(tp) = fallback_heading.as_deref().and_then(|h| find_fallback_heading(doc, h)) {
                     append_status(&mut status, marklore_core::i18n::t("原位置已变动，已定位到最近小节"));
                     ResolvedLoc { path: Some(tp), hit_highlight: None, status }
@@ -666,7 +665,7 @@ pub(super) fn resolve_preview_location(
                 }
             } else if let Some(tp) = search_doc_for_needles(doc, &needles) {
                 append_status(&mut status, marklore_core::i18n::t("文件已变动，已定位到匹配内容"));
-                ResolvedLoc { path: Some(tp), hit_highlight: make_hl(None), status }
+                ResolvedLoc { path: Some(tp), hit_highlight: make_hl(None, None), status }
             } else if let Some(tp) = fallback_heading.as_deref().and_then(|h| find_fallback_heading(doc, h)) {
                 append_status(&mut status, marklore_core::i18n::t("原位置已变动，已定位到最近小节"));
                 ResolvedLoc { path: Some(tp), hit_highlight: None, status }
@@ -677,21 +676,6 @@ pub(super) fn resolve_preview_location(
                     marklore_core::i18n::t("原位置已不存在，显示开头")
                 };
                 append_status(&mut status, msg);
-                ResolvedLoc { path: None, hit_highlight: None, status }
-            }
-        }
-        PeekLocation::Quote { text, fallback_heading } => {
-            if let Some(tp) = search_doc_for_needles(doc, &[text.as_str()]) {
-                ResolvedLoc {
-                    path: Some(tp),
-                    hit_highlight: Some(Arc::new(PeekHitHighlight::Quote(text.clone()))),
-                    status,
-                }
-            } else if let Some(tp) = fallback_heading.as_deref().and_then(|h| find_fallback_heading(doc, h)) {
-                append_status(&mut status, marklore_core::i18n::t("原位置已变动，已定位到最近小节"));
-                ResolvedLoc { path: Some(tp), hit_highlight: None, status }
-            } else {
-                append_status(&mut status, marklore_core::i18n::t("原位置已不存在，显示开头"));
                 ResolvedLoc { path: None, hit_highlight: None, status }
             }
         }
@@ -1035,7 +1019,7 @@ pub(super) fn try_cached_disk_preview(
                 guard.get(a)?;
             }
         }
-        PeekLocation::LineCol { .. } | PeekLocation::Quote { .. } => {
+        PeekLocation::LineCol { .. } => {
             let guard = cached.loc_cache.lock().ok()?;
             guard.get(&key)?;
         }
@@ -1126,7 +1110,6 @@ fn build_partial_slice_preview(
     } else {
         match location {
             PeekLocation::Top => ResolvedLoc { path: None, hit_highlight: None, status: String::new() },
-            PeekLocation::Quote { .. } => return None,
             PeekLocation::LineCol { line, col, terms, link_text, .. } => {
                 let rel_line = line.saturating_sub(slice.start_line) + 1;
                 let (bix, ord) = line_col_target(&bundle.doc, slice.text, rel_line, *col)?;
@@ -1148,11 +1131,12 @@ fn build_partial_slice_preview(
                     Some(Arc::new(PeekHitHighlight::Backlink {
                         link_text: link_text.clone(),
                         link_ordinal: local_ord,
+                        cell: tp.cell,
                     }))
                 } else {
                     None
                 };
-                ResolvedLoc { path: Some(tp), hit_highlight, status: String::new() }
+                ResolvedLoc { path: Some(strip_cell(tp)), hit_highlight, status: String::new() }
             }
             PeekLocation::Anchor(anchor_str) if anchor_str.is_empty() => {
                 ResolvedLoc { path: None, hit_highlight: None, status: String::new() }
@@ -1255,7 +1239,7 @@ pub(super) fn prepare_disk_preview_fast(
         PeekLocation::LineCol { line, col, .. } => Some(format!("L{line}C{col}")),
         _ => None,
     };
-    if allow_partial && text.len() >= preview_scan::PARTIAL_THRESHOLD_BYTES && !matches!(location, PeekLocation::Quote { .. }) {
+    if allow_partial && text.len() >= preview_scan::PARTIAL_THRESHOLD_BYTES {
         let (slice_opt, out_of_range) = match preview_scan::slice_for_preview(&text, slice_anchor.as_deref()) {
             ScanResult::Slice(s) => (Some(s), false),
             ScanResult::OutOfRange(s) => (Some(s), true),

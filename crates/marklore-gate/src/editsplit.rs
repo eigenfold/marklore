@@ -24,6 +24,7 @@ use crate::modes::{Mode, slot_offsets};
 use crate::settings::{SPLIT_DEFAULT, SPLIT_MAX, SPLIT_MIN};
 use crate::shell::Shell;
 use crate::shell_style::layout;
+use crate::shell_style::motion::{LOCATE_FADE_MS, LOCATE_GROUND_ALPHA, LOCATE_HOLD_MS, LOCATE_TOTAL_MS};
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,12 +186,8 @@ impl PreviewLocation {
     }
 }
 
-pub const LOCATE_HOLD_MS: u64 = 1200;
-pub const LOCATE_FADE_MS: u64 = 600;
-pub const LOCATE_TOTAL_MS: u64 = LOCATE_HOLD_MS + LOCATE_FADE_MS;
 const LOCATE_TOP_OFFSET: f32 = 32.0;
 const LOCATE_MAX_SCROLL_TRIES: u8 = 5;
-const LOCATE_TEXT_ALPHA: f32 = 0.24;
 const LOCATE_BLOCK_FILL_ALPHA: f32 = 0.20;
 const LOCATE_BLOCK_BORDER_ALPHA: f32 = 0.30;
 const LOCATE_BLOCK_BORDER_W: f32 = 2.0;
@@ -1641,7 +1638,7 @@ pub(crate) fn paint_location_highlight(ed_entity: &Entity<Editor>, window: &mut 
                     BorderStyle::Solid,
                 ));
             } else {
-                window.paint_quad(fill(rect, p.accent.opacity(LOCATE_TEXT_ALPHA * alpha)));
+                window.paint_quad(fill(rect, p.accent.opacity(LOCATE_GROUND_ALPHA * alpha)));
             }
         }
     });

@@ -21,7 +21,7 @@ use crate::shell_style::{
 use super::float_win::ResizeEdge;
 use super::interact;
 use super::render::{
-    PreviewRenderCtx, preview_target_wash, render_preview_block_selectable,
+    PreviewRenderCtx, render_preview_block_selectable,
     render_preview_footnotes_section, wrap_preview_target,
 };
 use super::{
@@ -140,12 +140,15 @@ impl super::PreviewLoaded {
         self.list.scroll_delta_from_untracked(gpui::ListOffset::default(), u64::MAX).1
     }
 
-    /// Moves the texts recorded to where the list has them now.
+    /// Moves the texts and the target recorded to where the list has them now.
     pub(super) fn sync_flats(&self) {
         let (was, generation) = self.flats_top.get();
         let (dy, top, now) = self.list.scroll_delta_from_untracked(was, generation);
         self.flats_top.set((top, now));
-        self.painted_flats.borrow_mut().moved(dy, self.list.retained_item_range());
+        let held = self.list.retained_item_range();
+        let target = dy.zip(self.target_bounds.get()).filter(|_| self.target_block.is_some_and(|b| held.contains(&b)));
+        self.target_bounds.set(target.map(|(dy, b)| Bounds { origin: point(b.origin.x, b.origin.y - dy), ..b }));
+        self.painted_flats.borrow_mut().moved(dy, held);
     }
 
     fn text_at(&self, pos: Point<Pixels>) -> Option<(TextPath, usize, Option<String>)> {
@@ -280,7 +283,6 @@ impl NotePeek {
             let prop_more_open = loaded.prop_more_open;
             let formulas = self.formulas.clone();
             let target_path = loaded.target_path.clone();
-            let hit_highlight = loaded.hit_highlight.clone();
             let target_bounds = loaded.target_bounds.clone();
             let align_pending = loaded.align_pending.clone();
             let selection = loaded.selection.clone();
@@ -383,7 +385,6 @@ impl NotePeek {
                             selection.clone(),
                             painted_flats.clone(),
                             Some(peek_weak.clone()),
-                            target_path.clone().zip(hit_highlight.clone()),
                             window,
                         );
                         crate::rawdraw::RULE_JOIN.with(|j| j.set(None));
@@ -401,14 +402,7 @@ impl NotePeek {
                             block_el
                         };
                         if is_target {
-                            let wash = preview_target_wash(hit_highlight.as_deref());
-                            content_el = wrap_preview_target(
-                                content_el,
-                                p.accent,
-                                wash,
-                                Some(&align_pending),
-                                Some(&target_bounds),
-                            );
+                            content_el = wrap_preview_target(content_el, Some(&align_pending), Some(&target_bounds));
                         }
                         let row = div()
                             .w_full()
@@ -460,6 +454,7 @@ impl NotePeek {
                     },
                     |_, _, _, _| {},
                 ).absolute().size_0())
+                .child(super::arrival::overlay(peek))
                 .child(crate::smooth_scroll::wheel_for_list(
                     "link-preview-smooth",
                     preview_list.clone(),
