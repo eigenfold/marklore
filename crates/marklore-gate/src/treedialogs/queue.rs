@@ -13,7 +13,8 @@ use super::*;
 /// and the last move that can be undone.
 pub(crate) struct TreeWriteQueue {
     queue: std::collections::VecDeque<TreeOpJob>,
-    active: Option<gpui::Task<()>>,
+    active: Option<(Option<gpui::EntityId>, gpui::Task<()>)>,
+    picking: HashSet<gpui::EntityId>,
     active_save_close: bool,
     last_move: Option<treeops::UndoBatch>,
     last_move_id: u64,
@@ -24,6 +25,7 @@ impl TreeWriteQueue {
         Self {
             queue: std::collections::VecDeque::new(),
             active: None,
+            picking: HashSet::new(),
             active_save_close: false,
             last_move,
             last_move_id: 0,
@@ -34,8 +36,18 @@ impl TreeWriteQueue {
         self.active.is_some() || !self.queue.is_empty()
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        self.active.is_some()
+    pub(crate) fn begin_pick(&mut self, id: gpui::EntityId) -> bool {
+        self.picking.insert(id)
+    }
+
+    pub(crate) fn end_pick(&mut self, id: gpui::EntityId) {
+        self.picking.remove(&id);
+    }
+
+    pub(crate) fn needs_editor(&self, id: gpui::EntityId) -> bool {
+        self.picking.contains(&id)
+            || self.active.as_ref().is_some_and(|(owner, _)| *owner == Some(id))
+            || self.queue.iter().any(|job| job.editor_id() == Some(id))
     }
 
     pub(crate) fn is_save_close(&self) -> bool {
@@ -77,10 +89,6 @@ impl TreeWriteQueue {
 
     pub(crate) fn pop_front(&mut self) -> Option<TreeOpJob> {
         self.queue.pop_front()
-    }
-
-    pub(crate) fn set_active(&mut self, task: gpui::Task<()>) {
-        self.active = Some(task);
     }
 
     pub(crate) fn clear_active(&mut self, clear_save_close: bool) {
@@ -436,7 +444,7 @@ pub(super) fn apply_backlink_rewrite(
                 conflicts = skipped;
                 if taken {
                     e.notify_index_saved(&text, cx);
-                    shell.disk.conflicts.remove(&editor_id);
+                    shell.disk.accept_text(editor_id);
                 }
             }
             e.status = message.clone();
@@ -969,6 +977,22 @@ pub(crate) fn enqueue_tree_op_deferred(
 }
 
 impl TreeOpJob {
+    fn editor_id(&self) -> Option<gpui::EntityId> {
+        match self {
+            Self::SaveNote { editor_id, .. }
+            | Self::SaveAsOther { editor_id, .. }
+            | Self::SavedHeadingRename { editor_id, .. }
+            | Self::BacklinkRepair { editor_id, .. }
+            | Self::AiAcceptEdit { editor_id, .. }
+            | Self::CreateIndex { after: CreateIndexAfter::UpgradeEditorToEdit(editor_id), .. }
+            | Self::UndoLastMove { index_origin: Some((editor_id, _)), .. } => Some(*editor_id),
+            Self::PlanRename { origin, .. } | Self::CommitRename { origin, .. } =>
+                origin.as_ref().map(|o| o.editor_id),
+            Self::IndexPageEffect { editor, .. } | Self::ImportAssets { editor, .. } => Some(editor.entity_id()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_save_close(&self) -> bool {
         match self {
             Self::SaveNote { after, .. } => after.is_closing(),
@@ -1147,10 +1171,6 @@ pub(super) fn read_conflict_disk_on_save_error(
         .filter(|disk| disk != baseline)
 }
 
-fn set_active_task(shell: &mut Shell, task: gpui::Task<()>) {
-    shell.tree_queue.set_active(task);
-}
-
 fn refresh_folder_contents(shell: &mut Shell, folders: Vec<PathBuf>, cx: &mut Context<Shell>) {
     shell.start_contents.update(cx, |sc, cx| sc.on_disk_changes(false, &folders, &[], cx));
     let changes = [crate::backlinks::LibraryChange::Folders(folders)];
@@ -1291,7 +1311,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
 }
 
 pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    if this_shell.tree_queue.is_active() {
+    if this_shell.tree_queue.active.is_some() {
         return;
     }
     let Some(job) = this_shell.tree_queue.pop_front() else {
@@ -1305,7 +1325,8 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
     let ai_store = this_shell.ai_marks.store().clone();
     let ai_roots = this_shell.roots();
 
-    match job {
+    let owner = job.editor_id();
+    let task = match job {
         TreeOpJob::SaveNote { editor_id, rename_heading, after, report } => {
             let tab_ed = this_shell
                 .index_of(editor_id)
@@ -1353,7 +1374,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 this_shell.tree_queue.matching_draft_undo(&path);
             let closing = after.is_closing();
             this_shell.tree_queue.begin_save(closing);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -1406,7 +1427,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                         cx,
                                     );
                                 });
-                                shell.disk.conflicts.remove(&editor_id);
+                                shell.disk.accept_text(editor_id);
                             }
                             if matches!(after, SaveAfter::ConfirmClose(crate::shell::AfterClose::Window)) {
                                 shell.clear_closing_draft(&path, false);
@@ -1496,15 +1517,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::SaveAsOther { editor_id, target, folder, root, text, overwrite_id, after } => {
             let (matching_undo, last_move_id_snap) =
                 this_shell.tree_queue.matching_draft_undo(&target);
             let closing = after.is_some();
             this_shell.tree_queue.begin_save(closing);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -1565,7 +1585,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 if switched_diff && after.is_none() {
                                     shell.restore_focus(window, cx);
                                 }
-                                shell.disk.conflicts.remove(&editor_id);
+                                shell.disk.forget(editor_id);
                                 if let Some(lib) = shell
                                     .library_index
                                     .clone()
@@ -1597,13 +1617,12 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::PlanRename { root, folder, old_name, typed, shown, origin } => {
             let roots = this_shell.link_roots(&root);
             let editors = open_editor_paths(this_shell);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 enum PlanOrCommit {
                     Ask(RenamePlan),
                     Committed(RenamePlan, treeops::OpOutcome, OutcomeReloads, Option<String>),
@@ -1678,8 +1697,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                 });
                 finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::CommitRename { plan, update_links, origin, shown } => {
             let Some(root) = this_shell.tree_root_for(&plan.source).map(Path::to_owned) else {
@@ -1689,7 +1707,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             let roots = this_shell.link_roots(&root);
             let affected_len = plan.affected.len();
             let editors = open_editor_paths(this_shell);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
                 let res = cx
                     .background_executor()
@@ -1747,8 +1765,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                 });
                 finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::SavedHeadingRename {
             editor_id,
@@ -1776,7 +1793,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             let roots = this_shell.roots();
             this_shell.tree_queue.begin_save(after_close.is_some());
             let editors = open_editor_paths(this_shell);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
                 let res = cx
                     .background_executor()
@@ -1826,14 +1843,13 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                 });
                 finish_deferred_undo(&this, deferred_undo, after_close, backups, last_move_path, cx).await;
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::CreateEntry { root, folder, typed, is_folder, under } => {
             let cfg = crate::settings::current();
             let template_str = cfg.new_note_properties.then(|| cfg.property_template.clone());
             let template_now = cfg.new_note_properties.then(crate::ctxprops::current_now);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -1884,11 +1900,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::CreateIndex { root, folder, after } => {
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -1953,15 +1968,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::OpenPickFolder { target } => {
             let roots = this_shell.roots();
             let src_dir_key = treeops::path_key(&target.folder.to_string_lossy());
             let src_path_str = target.path.to_string_lossy().into_owned();
             let is_dir = target.is_dir;
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let choices = cx
                     .background_executor()
                     .spawn(async move {
@@ -2008,12 +2022,11 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::PlanMove { bounds, source_root, source, dest } => {
             let roots = this_shell.link_roots(&source_root);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -2059,8 +2072,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::CommitMove { root, plan, with_children, update_links } => {
             let roots = this_shell.link_roots(&root);
@@ -2071,7 +2083,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 .unwrap_or(plan.to_dir.as_os_str())
                 .to_string_lossy()
                 .into_owned();
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
                 let res = cx
                     .background_executor()
@@ -2118,8 +2130,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                 });
                 finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::EditTreeIndex { root, request } => {
             let (Some(folder), Some(name)) = (
@@ -2132,7 +2143,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             let edit = request.edit.clone();
             let source = request.source.clone();
             let keep_focus = request.keep_focus;
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -2176,15 +2187,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     cx.notify();
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::TrashEntry { root, target_path } => {
             // Typed since the question was answered.
             if this_shell.changes_keep_from_trash(&target_path, cx) {
                 return pump_tree_op_queue(this_shell, window, cx);
             }
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -2229,11 +2239,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::OpenUnify { root, folder, only, note_title } => {
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -2271,11 +2280,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::ToggleUnifyDeep { root, folder, next_deep } => {
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move { treeops::plan_unify(&root, &folder, next_deep, None, &drafts) })
@@ -2303,12 +2311,11 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::ExecuteUnify { root, folder, deep, only, expect_key } => {
             let editors = open_editor_paths(this_shell);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
                 let res = cx
                     .background_executor()
@@ -2347,11 +2354,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                 });
                 finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::StartRepairIndex { folder } => {
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 enum StartRepairOut {
                     NoIndex,
                     Clean,
@@ -2417,15 +2423,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::OpenIndexRepairEntry { own_root, index_file, index_text, entry } => {
             let mut roots = this_shell.roots();
             if !roots.iter().any(|p| p == &own_root) {
                 roots.push(own_root);
             }
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (candidates, parent_dir_missing_target) = cx
                     .background_executor()
                     .spawn(async move {
@@ -2482,13 +2487,12 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     cx.notify();
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::IndexRepair { roots, index_file, href, action } => {
             let is_create = matches!(action, treeops::IndexRepairAction::Create);
             let editors = open_editor_paths(this_shell);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
                 let res = cx
                     .background_executor()
@@ -2538,8 +2542,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                 });
                 finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::BacklinkRepair {
             editor_id,
@@ -2563,7 +2566,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 Unchanged,
             }
             let roots = this_shell.roots();
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let np = note_path.clone();
                 let res = cx
                     .background_executor()
@@ -2647,8 +2650,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::UndoLastMove { move_id, index_origin } => {
             let Some(mut batch) = this_shell.tree_queue.take_last_move(move_id) else {
@@ -2657,7 +2659,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 return;
             };
             let editors = open_editor_paths(this_shell);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move {
@@ -2741,11 +2743,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::RecoverCaseTemps { folders } => {
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (report, restored_folders) = cx
                     .background_executor()
                     .spawn(async move { TreeOpJob::recover_case_temps_batch(&folders) })
@@ -2768,12 +2769,11 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::IndexPageEffect { editor, mut moved, write } => {
             moved.set_roots(ai_roots);
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let IndexWritten { apply, unlinked, changed } =
                     cx.background_executor().spawn(async move { write(&moved) }).await;
                 let editor_id = editor.entity_id();
@@ -2796,8 +2796,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::ImportAssets { editor, note, start } => {
             let open = this_shell.index_of(editor.entity_id()).is_some();
@@ -2806,18 +2805,17 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
             };
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let apply = cx.background_executor().spawn(async move { write() }).await;
                 let _ = editor.update(cx, |e, cx| apply(e, cx));
                 let _ = this.update_in(cx, |shell, window, cx| {
                     clear_active_task(shell, false);
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::AiAcceptEdit { editor_id, write } => {
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let apply = cx.background_executor().spawn(async move { write() }).await;
                 let _ = this.update_in(cx, |shell, window, cx| {
                     clear_active_task(shell, false);
@@ -2834,21 +2832,20 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
         TreeOpJob::AiWrite { write } => {
-            let task = cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let apply = cx.background_executor().spawn(async move { write(ai_roots) }).await;
                 let _ = this.update_in(cx, |shell, window, cx| {
                     clear_active_task(shell, false);
                     apply(shell, window, cx);
                     pump_tree_op_queue(shell, window, cx);
                 });
-            });
-            set_active_task(this_shell, task);
+            })
         }
-    }
+    };
+    this_shell.tree_queue.active = Some((owner, task));
 }
 
 pub(super) fn finish_tree_op(this_shell: &mut Shell,

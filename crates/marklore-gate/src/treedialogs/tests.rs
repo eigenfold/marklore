@@ -2447,6 +2447,8 @@ mod suite {
             report: None,
         });
         assert!(q.is_busy());
+        assert!(q.needs_editor(dummy_id));
+        assert!(!q.needs_editor(gpui::EntityId::from(2u64)));
         assert!(!q.is_save_close());
 
         q.push_back(TreeOpJob::SaveNote {

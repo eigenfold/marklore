@@ -646,10 +646,9 @@ impl Render for Editor {
             crate::trace::end(t_places, "places", "");
         }
         if self.prepare_index_view_render(window, cx)
-            && let Some((b, y)) = self.pending_index_scroll.take()
-            && let Some(off) = clamp_scroll_offset(b, y, self.list.item_count())
+            && let Some(anchor) = self.pending_index_scroll.take()
         {
-            self.list.scroll_to(off);
+            self.restore_nav_anchor(&anchor, window, cx);
         }
         let this = cx.entity();
         crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());

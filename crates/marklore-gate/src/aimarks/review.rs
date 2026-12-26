@@ -24,7 +24,7 @@ use super::keys::{
     bar_icon_btn, click_shell, key_shell, more_btn, seg_btn, with_shot_probe,
 };
 use super::{
-    ProposalsMenuClose, ProposalsMenuConfirm, ProposalsMenuDown, ProposalsMenuEnd,
+    ProposalsMenuClose, ProposalsMenuConfirm, ProposalsMenuOpenNewTab, ProposalsMenuDown, ProposalsMenuEnd,
     ProposalsMenuHome, ProposalsMenuPageDown, ProposalsMenuPageUp, ProposalsMenuUp,
     RejectMenuClose, RejectMenuConfirm, RejectMenuDown, RejectMenuUp,
 };
@@ -36,6 +36,7 @@ use super::review_doc::{
 };
 #[cfg(feature = "shot")]
 use super::review_doc::ReviseRow;
+use crate::editor::{OpenDisposition, on_open_click};
 use crate::ctxmenu::{ListEdge, ListStep, MenuRow, step_list_cursor};
 use crate::floating::{
     Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds, record_scroll_bounds,
@@ -1467,7 +1468,16 @@ impl Proposals {
                     .hover(|s| s.bg(p.hover))
                     .active(|s| s.bg(p.pressed))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(click_shell(&weak, move |s, window, cx| s.open_proposal_by_id(&pid, window, cx)))
+                    .map(|row| {
+                        if prop.kind == ProposalKind::Edit {
+                            let shell = weak.clone();
+                            on_open_click(row, move |ev, w, cx| {
+                                let _ = shell.update(cx, |s, cx| s.open_proposal_by_id(&pid, OpenDisposition::of_click(ev), w, cx));
+                            })
+                        } else {
+                            row.on_click(click_shell(&weak, move |s, w, cx| s.open_proposal_by_id(&pid, OpenDisposition::Default, w, cx)))
+                        }
+                    })
                     .child(
                         div()
                             .overflow_hidden()
@@ -1515,7 +1525,8 @@ impl Proposals {
                     .on_action(action_shell::<ProposalsMenuPageDown>(&weak, |s, _, cx| s.move_proposals_menu(5, None, cx)))
                     .on_action(action_shell::<ProposalsMenuHome>(&weak, |s, _, cx| s.move_proposals_menu(0, Some(false), cx)))
                     .on_action(action_shell::<ProposalsMenuEnd>(&weak, |s, _, cx| s.move_proposals_menu(0, Some(true), cx)))
-                    .on_action(action_shell::<ProposalsMenuConfirm>(&weak, |s, w, cx| s.confirm_proposals_menu(w, cx)))
+                    .on_action(action_shell::<ProposalsMenuConfirm>(&weak, |s, w, cx| s.confirm_proposals_menu(OpenDisposition::Default, w, cx)))
+                    .on_action(action_shell::<ProposalsMenuOpenNewTab>(&weak, |s, w, cx| s.confirm_proposals_menu(OpenDisposition::NewTab, w, cx)))
                     .on_action(action_shell::<ProposalsMenuClose>(&weak, |s, w, cx| s.close_proposals_menu(true, w, cx)))
                     .child(
                         div()

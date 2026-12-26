@@ -816,6 +816,22 @@ mod suite {
             vcx.run_until_parked();
             assert_eq!(opened.borrow_mut().take(), Some((path.into(), Some(heading.into()))));
         }
+        let result = Rc::new(RefCell::new(None));
+        let record = result.clone();
+        vcx.update(|w, cx| {
+            let mut req = row_preview(Path::new("a.md"), peek.entity_id(), PeekLocation::Anchor("first".into()));
+            req.on_open = Some(Rc::new(move |path, disposition, _, _| {
+                *record.borrow_mut() = Some((path, disposition));
+            }));
+            peek.update(cx, |pk, cx| {
+                pk.request(req, cx);
+                assert!(pk.toggle_pin(Some(w), cx));
+                pk.on_paths_moved(&[("a.md".into(), "moved.md".into())], cx);
+                pk.open_current(crate::editor::OpenDisposition::NewTab, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(result.borrow_mut().take(), Some(("moved.md".into(), crate::editor::OpenDisposition::NewTab)));
     }
 
     #[cfg(feature = "shot")]

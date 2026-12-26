@@ -559,7 +559,7 @@ impl Session {
 }
 
 #[cfg(test)]
-fn persist_captured_session(
+pub(crate) fn persist_captured_session(
     path: &Path,
     captured: Option<Session>,
     has_over_cap: bool,

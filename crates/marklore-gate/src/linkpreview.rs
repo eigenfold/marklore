@@ -290,7 +290,7 @@ pub(crate) struct PeekRequest {
     pub source: PeekSourceKind,
     pub return_focus: Option<FocusHandle>,
     pub step: Option<PeekStepControl>,
-    pub on_open: Option<Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)>>,
+    pub on_open: Option<Rc<dyn Fn(PathBuf, OpenDisposition, &mut Window, &mut App)>>,
     pub above_modal: bool,
     pub live_doc: Option<Option<LivePreviewDoc>>,
 }
@@ -443,7 +443,7 @@ pub struct NotePeek {
     prose_owner: Option<gpui::EntityId>,
     return_focus: Option<FocusHandle>,
     step: Option<PeekStepControl>,
-    on_open: Option<Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)>>,
+    on_open: Option<Rc<dyn Fn(PathBuf, OpenDisposition, &mut Window, &mut App)>>,
     host: NotePeekHost,
     generation: u64,
     /// Counts the times the card closed: each opening fades in afresh.
@@ -2217,8 +2217,8 @@ impl NotePeek {
         let href = self.href.clone();
         let anchor = self.current_anchor_str().map(str::to_owned);
         self.dismiss(true, None, cx);
-        if let Some(cb) = on_open {
-            window.defer(cx, move |w, cx| cb(disposition, w, cx));
+        if let (Some(cb), Some(path)) = (on_open, active_path.clone()) {
+            window.defer(cx, move |w, cx| cb(path, disposition, w, cx));
             return;
         }
         if let Some((base, href)) = href.filter(|(_, href)| !href.is_empty()) {

@@ -19,7 +19,8 @@ actions!(library_shell, [NextTab, PreviousTab, CloseTab, OpenSettings]);
 
 /// Not there, while its drive or share is.
 fn is_deleted(path: &Path) -> bool {
-    !path.exists() && path.ancestors().last().is_some_and(Path::exists)
+    matches!(path.try_exists(), Ok(false))
+        && path.ancestors().last().is_some_and(|root| matches!(root.try_exists(), Ok(true)))
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -464,7 +465,9 @@ impl Shell {
                     && let Some(target) = self.index_of(ed_id).and_then(|ix| self.tabs[ix].nav_target(cx))
                 {
                     let origin = NavEntry { target: target.clone(), anchor: origin.clone() };
-                    self.nav_history.visit(NavEntry { target, anchor: dest.clone() }, Some(origin));
+                    if self.nav_history.visit(NavEntry { target, anchor: dest.clone() }, Some(origin)) {
+                        self.follow_disk(cx);
+                    }
                     cx.notify();
                 }
             }
@@ -711,58 +714,101 @@ impl Shell {
         }
     }
 
-    pub(crate) fn travel_history(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() || self.settings_panel.is_some() || self.tree_dialog.is_some() {
-            return;
-        }
-        let current_only = crate::settings::current().navigation_current_only;
-        loop {
-            let (from, shown) = (self.nav_history.cursor_index(), self.nav_entry(None, cx));
-            let Some(destination) = self.nav_history.go(direction, shown, current_only) else { break };
-            self.replaying_history = true;
-            let opened = self.show_again(&destination.target, window, cx);
-            if let Ok(Some(ix)) = &opened
-                && let Some(ed) = self.tabs[*ix].editor().cloned()
-            {
-                ed.update(cx, |ed, cx| ed.restore_nav_anchor(&destination.anchor, window, cx));
-            }
-            self.replaying_history = false;
-            match opened {
-                Ok(Some(_)) => break,
-                // Deleted outside: on to the next one.
-                Err(_) if destination.target.path().is_some_and(is_deleted) => {
-                    self.nav_history.stay_at(from);
-                    self.nav_history.remove(&destination.target);
-                }
-                stopped => {
-                    self.nav_history.stay_at(from);
-                    if let Err(e) = stopped {
-                        self.show_toast(e, false, cx);
-                    }
-                    break;
-                }
-            }
-        }
-        cx.notify();
+    fn history_tabs(&self, cx: &App) -> Vec<(TabId, PathBuf, bool)> {
+        self.tabs.iter().filter(|t| t.is_note_tab())
+            .map(|t| (t.id, t.path.clone(), t.is_generated_folder(cx))).collect()
     }
 
-    /// Brings a note of the history to the front, opening it when its tab now
-    /// holds another one. None when something else is in front after all.
-    fn show_again(&mut self, note: &NavTarget, window: &mut Window, cx: &mut Context<Self>) -> Result<Option<usize>, String> {
-        let tab = if let Some(ix) = self.tabs.iter().position(|tab| tab.nav_target(cx).as_ref() == Some(note)) {
+    fn history_blocked(&self) -> bool {
+        self.pending.is_some() || self.settings_panel.is_some() || self.tree_dialog.is_some()
+    }
+
+    pub(crate) fn travel_history(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_blocked() {
+            return;
+        }
+        let (current_only, other_formats) = crate::settings::with_current(|s| (s.navigation_current_only, s.other_formats));
+        let shown = self.active_tab().and_then(|t| t.nav_target(cx));
+        let Some(dest) = self.nav_history.destination(direction, shown.as_ref(), current_only).cloned() else { return };
+        if dest.target.path().is_some_and(|p| self.rename_held(p)) {
+            return;
+        }
+        if let Some(ix) = self.tabs.iter().position(|t| t.nav_target(cx).as_ref() == Some(&dest.target)) {
             let id = self.tabs[ix].id;
-            self.activate(ix, window, cx);
-            Some(id)
-        } else {
-            let target = match note {
-                NavTarget::File(path) => OpenTarget::note(path),
-                NavTarget::Folder(path) => OpenTarget::Folder(path.clone()),
-                // Leaves the history with its tab.
-                NavTarget::Untitled(_) => return Ok(None),
-            };
-            self.open_target(target, OpenDisposition::Default, self.front_opener(), window, cx)?
+            return self.replay_step(direction, current_only, window, cx, |shell, w, cx| {
+                shell.activate(ix, w, cx);
+                Ok(Some(id))
+            });
+        }
+        let target = match &dest.target {
+            NavTarget::File(path) => OpenTarget::note(path),
+            NavTarget::Folder(path) => OpenTarget::Folder(path.clone()),
+            NavTarget::Untitled(_) => return,
         };
-        Ok(self.active.filter(|&ix| Some(self.tabs[ix].id) == tab))
+        let from = self.nav_history.cursor_index();
+        let front = self.active_tab().map(|t| t.id);
+        let tabs = self.history_tabs(cx);
+        let roots = self.tree.as_ref().map(|t| t.roots.clone()).unwrap_or_default();
+        let read = cx.background_executor().spawn(async move {
+            let page = crate::appshell::OpenPage::prepare(target, &roots, &tabs);
+            let deleted = page.is_err() && dest.target.path().is_some_and(is_deleted);
+            (page, deleted, dest, roots, tabs)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (page, deleted, dest, roots, tabs) = read.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                let now = crate::settings::current();
+                let next = s.nav_history.destination(direction, shown.as_ref(), current_only);
+                if s.history_blocked() || now.navigation_current_only != current_only
+                    || now.other_formats != other_formats
+                    || front != s.active_tab().map(|t| t.id) || tabs != s.history_tabs(cx)
+                    || roots != s.tree.as_ref().map(|t| t.roots.clone()).unwrap_or_default()
+                    || from != s.nav_history.cursor_index()
+                    || next != Some(&dest) || next.and_then(|e| e.target.path()) != dest.target.path()
+                    || dest.target.path().is_some_and(|p| s.rename_held(p))
+                {
+                    return;
+                }
+                if deleted {
+                    s.nav_history.remove(&dest.target);
+                    s.follow_disk(cx);
+                    cx.notify();
+                    s.travel_history(direction, w, cx);
+                } else {
+                    s.replay_step(direction, current_only, w, cx, |shell, w, cx| {
+                        shell.open_target(page?, OpenDisposition::Default, shell.front_opener(), w, cx)
+                    });
+                }
+            });
+        }).detach();
+    }
+
+    fn replay_step(
+        &mut self,
+        direction: i32,
+        current_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> Result<Option<TabId>, String>,
+    ) {
+        let from = self.nav_history.cursor_index();
+        let shown = self.nav_entry(None, cx);
+        let Some(destination) = self.nav_history.go(direction, shown, current_only) else { return };
+        self.replaying_history = true;
+        let opened = show(self, window, cx);
+        if let Ok(Some(id)) = &opened
+            && self.active_tab().is_some_and(|tab| tab.id == *id)
+            && let Some(ed) = self.editor().cloned()
+        {
+            ed.update(cx, |ed, cx| ed.restore_nav_anchor(&destination.anchor, window, cx));
+        } else {
+            self.nav_history.stay_at(from);
+            if let Err(e) = opened {
+                self.show_toast(e, false, cx);
+            }
+        }
+        self.replaying_history = false;
+        cx.notify();
     }
 
     pub(crate) fn hardware_navigate(
@@ -1004,7 +1050,11 @@ impl Shell {
         }
         if !self.replaying_history {
             match self.nav_entry(None, cx) {
-                Some(shown) => self.nav_history.visit(shown, origin),
+                Some(shown) => {
+                    if self.nav_history.visit(shown, origin) {
+                        self.follow_disk(cx);
+                    }
+                }
                 None => self.nav_history.update(origin),
             }
         }
@@ -1087,6 +1137,7 @@ impl Shell {
         self.follow_disk(cx);
         self.schedule_session_save(cx);
         if let Some(ed_id) = closed.editor_id() {
+            self.tree_queue.end_pick(ed_id);
             self.disk.forget(ed_id);
             self.drop_proposal_tab(ed_id, cx);
             #[cfg(feature = "shot")]
@@ -1113,10 +1164,10 @@ impl Shell {
         self.clear_closing_tab(ix, window, cx);
         let closing_focus = self.tabs[ix].focus.contains_focused(window, cx) || menu_had_focus;
         let closed = self.tabs.remove(ix);
-        self.forget_closed_tab(closed, cx);
         if let Some(note) = closing_note {
             self.nav_history.remove(&note);
         }
+        self.forget_closed_tab(closed, cx);
         let only_start = should_collapse_only_start(&self.tabs, Tab::is_start);
         if only_start {
             for tab in self.tabs.drain(..) {

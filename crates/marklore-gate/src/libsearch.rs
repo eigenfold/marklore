@@ -1277,9 +1277,7 @@ impl Shell {
             }),
         });
         let weak_open = cx.weak_entity();
-        let open_path = path.clone();
-        let on_open: Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)> = Rc::new(move |disposition, window, cx| {
-            let open_path = open_path.clone();
+        let on_open: Rc<dyn Fn(PathBuf, OpenDisposition, &mut Window, &mut App)> = Rc::new(move |open_path, disposition, window, cx| {
             let target = target.clone();
             let _ = weak_open.update(cx, |shell, cx| {
                 shell.open_search_target(open_path, target, row_ix, disposition, window, cx);

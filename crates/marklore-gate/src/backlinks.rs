@@ -56,12 +56,12 @@ use crate::textblock::{Formulas, TextStyle};
 actions!(backlinks_card, [BacklinkUp, BacklinkDown, BacklinkOpen, BacklinkOpenNewTab, BacklinkPeek, BacklinkClose]);
 
 /// The link itself in the note that holds it.
-fn link_place(entry: &BacklinkEntry) -> OpenTarget {
-    let anchor = format!("L{}C{}", entry.line, entry.column);
+fn link_place(path: PathBuf, line: usize, column: usize, name: &str) -> OpenTarget {
+    let anchor = format!("L{line}C{column}");
     if crate::links::is_script_mode() {
-        crate::log(&format!("followed backlink {}#{anchor}", entry.name));
+        crate::log(&format!("followed backlink {name}#{anchor}"));
     }
-    OpenTarget::Note { path: entry.source.clone(), anchor: Some(anchor) }
+    OpenTarget::Note { path, anchor: Some(anchor) }
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -1789,12 +1789,12 @@ impl Editor {
         });
         let weak_open = cx.weak_entity();
         let shell = self.ai_marks.shell.clone();
-        let open_entry = entry.clone();
+        let (line, column, name) = (entry.line, entry.column, entry.name.clone());
         // A pinned preview outlives the note it was shown for.
-        let on_open: Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)> = Rc::new(move |disposition, window, cx| {
+        let on_open: Rc<dyn Fn(PathBuf, OpenDisposition, &mut Window, &mut App)> = Rc::new(move |path, disposition, window, cx| {
             let _ = weak_open.update(cx, |ed, cx| ed.close_backlinks_card(cx));
             if let Some(shell) = shell.as_ref().and_then(|shell| shell.upgrade()) {
-                shell.update(cx, |s, cx| s.follow_link(link_place(&open_entry), disposition, s.front_opener(), window, cx));
+                shell.update(cx, |s, cx| s.follow_link(link_place(path, line, column, &name), disposition, s.front_opener(), window, cx));
             }
         });
         // An explicit preview can run inside this editor's update. Supply
@@ -2055,7 +2055,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.close_backlinks_card(cx);
-        self.emit_event(EditorEvent::Open { target: link_place(entry), disposition }, cx);
+        self.emit_event(EditorEvent::Open { target: link_place(entry.source.clone(), entry.line, entry.column, &entry.name), disposition }, cx);
     }
 
     /// Puts the caret on the `ordinal`-th link of top-level block `block_ix`

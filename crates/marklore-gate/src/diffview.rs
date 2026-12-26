@@ -368,13 +368,28 @@ impl Editor {
         }
     }
 
-    /// A place kept while Source was shown counts lines; a note opens as
-    /// blocks. The same place in blocks.
-    pub(crate) fn anchor_out_of_source(&self, anchor: &crate::history::NavAnchor, cx: &App) -> Option<crate::history::NavAnchor> {
-        let source = self.modes.source.as_ref().filter(|_| self.modes.is_source() && anchor.in_source)?.read(cx);
-        let at = source.buf.starts.get(anchor.block).copied()?;
-        let block = self.block_for_source_offset(at, source.text().len());
-        Some(crate::history::NavAnchor { block, offset_y: 0.0, in_source: false, ..anchor.clone() })
+    /// Convert only at restoration: the editor that captured a line may
+    /// have left Source or even closed in the meantime.
+    pub(crate) fn anchor_for_mode(&self, anchor: &crate::history::NavAnchor, cx: &App) -> Option<crate::history::NavAnchor> {
+        let in_source = self.modes.is_source();
+        if anchor.target_id.is_some() || anchor.in_source == in_source {
+            return None;
+        }
+        let block = if in_source {
+            let src = self.modes.source.as_ref()?.read(cx);
+            let block = match &self.index_view {
+                Some(ix) => ix.item_to_block.get(anchor.block).copied().flatten()?,
+                None => anchor.block,
+            };
+            src.buf.line_of(self.source_offset_for_block(block, src.text().len()))
+        } else {
+            let text = self.file_text();
+            let starts = crate::sourcebuf::line_starts(&text);
+            let at = starts.get(anchor.block).copied().unwrap_or(text.len());
+            let block = self.block_for_source_offset(at, text.len());
+            if self.is_index_view() { self.block_to_list_item(block)? } else { block }
+        };
+        Some(crate::history::NavAnchor { block, in_source, offset_y: 0.0, ..anchor.clone() })
     }
 
     fn jump_source_to_offset(

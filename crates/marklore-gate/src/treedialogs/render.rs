@@ -58,8 +58,8 @@ pub(super) fn render_tree_menu(this_shell: &Shell,
                             }
                         });
                     })
-                    .on_click(move |w, cx| {
-                        let _ = sh_click.update(cx, |s, cx| s.activate_tree_menu_entry(ix, w, cx));
+                    .on_press(matches!(action, TreeMenuAction::Open | TreeMenuAction::OpenIndex), move |disposition, w, cx| {
+                        let _ = sh_click.update(cx, |s, cx| s.activate_tree_menu_with(ix, disposition, w, cx));
                     })
                     .render()
                     .when(*disabled, |d| {
@@ -110,6 +110,12 @@ pub(super) fn render_tree_menu(this_shell: &Shell,
             if let Some(m) = &mut s.tree_menu {
                 m.selected = edge_menu_index(&m.items, true, is_menu_entry_enabled);
                 cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|s, _: &TreeMenuOpenNewTab, w, cx| {
+            cx.stop_propagation();
+            if let Some(ix) = s.tree_menu.as_ref().and_then(|m| m.selected) {
+                s.activate_tree_menu_with(ix, OpenDisposition::NewTab, w, cx);
             }
         }))
         .on_action(cx.listener(|s, _: &TreeMenuConfirm, w, cx| {

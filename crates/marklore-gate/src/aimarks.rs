@@ -60,6 +60,7 @@ actions!(
         PanelTab,
         PanelShiftTab,
         PanelActivate,
+        PanelOpenNewTab,
         CardTab,
         CardShiftTab,
         CardActivate,
@@ -70,6 +71,7 @@ actions!(
         ProposalsMenuHome,
         ProposalsMenuEnd,
         ProposalsMenuConfirm,
+        ProposalsMenuOpenNewTab,
         ProposalsMenuClose,
         RejectMenuUp,
         RejectMenuDown,
@@ -106,6 +108,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", PanelTab, Some("AiMarksPanel")),
         KeyBinding::new("shift-tab", PanelShiftTab, Some("AiMarksPanel")),
         KeyBinding::new("enter", PanelActivate, Some("AiMarksPanel")),
+        KeyBinding::new("ctrl-enter", PanelOpenNewTab, Some("AiMarksPanel")),
         KeyBinding::new("space", PanelActivate, Some("AiMarksPanel")),
         KeyBinding::new("escape", DismissMarks, Some("AiMarksCard")),
         KeyBinding::new("tab", CardTab, Some("AiMarksCard")),
@@ -121,6 +124,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", ProposalsMenuDown, Some("ProposalsMenu")),
         KeyBinding::new("shift-tab", ProposalsMenuUp, Some("ProposalsMenu")),
         KeyBinding::new("enter", ProposalsMenuConfirm, Some("ProposalsMenu")),
+        KeyBinding::new("ctrl-enter", ProposalsMenuOpenNewTab, Some("ProposalsMenu")),
         KeyBinding::new("space", ProposalsMenuConfirm, Some("ProposalsMenu")),
         KeyBinding::new("escape", ProposalsMenuClose, Some("ProposalsMenu")),
         KeyBinding::new("up", RejectMenuUp, Some("ProposalRejectMenu")),
@@ -1299,6 +1303,12 @@ impl Shell {
                 .on_action(cx.listener(|s, _: &PanelEnd, _, cx| s.step_ai_panel_marks(0, Some(true), cx)))
                 .on_action(cx.listener(|s, _: &PanelTab, _, cx| s.tab_ai_panel(false, cx)))
                 .on_action(cx.listener(|s, _: &PanelShiftTab, _, cx| s.tab_ai_panel(true, cx)))
+                .on_action(cx.listener(|s, _: &PanelOpenNewTab, w, cx| {
+                    cx.stop_propagation();
+                    if let Some(PanelFocus::Mark(id)) = s.ai_marks.panel_focus.clone() {
+                        s.reveal_ai_mark(&id, OpenDisposition::NewTab, w, cx);
+                    }
+                }))
                 .on_action(cx.listener(|s, _: &PanelActivate, w, cx| s.activate_ai_panel_focus(w, cx)));
         } else if !has_input {
             el = el
@@ -1463,7 +1473,7 @@ impl Shell {
         props.render_bar(tab_id, path, &text, dirty, insets, cx)
     }
 
-    pub(crate) fn open_proposal_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_proposal_by_id(&mut self, id: &str, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prop) = self
             .ai_marks
             .proposals
@@ -1475,10 +1485,13 @@ impl Shell {
         else {
             return;
         };
+        if disposition == OpenDisposition::NewTab && prop.kind != proposals::ProposalKind::Edit {
+            return;
+        }
         self.ai_marks.proposals.update(cx, |p, cx| p.set_menu_open(false, cx));
         match prop.kind {
             proposals::ProposalKind::Edit => {
-                self.open_note_link(prop.file.clone(), None, window, cx);
+                self.follow_link(OpenTarget::note(&prop.file), disposition, Opener::Elsewhere, window, cx);
                 if let Some(tab) = self.marked_tab()
                     && !tab.untitled
                     && same_note(&tab.path, &prop.file)
@@ -1736,9 +1749,9 @@ impl Shell {
         self.ai_marks.proposals.update(cx, |p, cx| p.move_menu(delta, jump_edge, cx));
     }
 
-    pub(crate) fn confirm_proposals_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_proposals_menu(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.ai_marks.proposals.read(cx).selected_menu_proposal_id() {
-            self.open_proposal_by_id(&id, window, cx);
+            self.open_proposal_by_id(&id, disposition, window, cx);
         }
     }
 

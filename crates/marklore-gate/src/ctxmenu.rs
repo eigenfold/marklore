@@ -40,7 +40,7 @@ use gpui::{
 };
 use marklore_core::edit::Caret;
 
-use crate::editor::{Cut, Editor, Paste, SelectAll};
+use crate::editor::{Cut, Editor, OpenDisposition, Paste, SelectAll};
 use crate::floating::{mount_in_window, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{elevation, layout, motion, radius, space, typography, ui_font};
@@ -55,6 +55,7 @@ actions!(
         CtxMenuHome,
         CtxMenuEnd,
         CtxMenuConfirm,
+        CtxMenuOpenNewTab,
         CtxMenuClose,
         CtxMenuTab,
         CtxMenuShiftTab,
@@ -73,6 +74,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", CtxMenuHome, c),
         KeyBinding::new("end", CtxMenuEnd, c),
         KeyBinding::new("enter", CtxMenuConfirm, c),
+        KeyBinding::new("ctrl-enter", CtxMenuOpenNewTab, c),
         KeyBinding::new("space", CtxMenuConfirm, c),
         KeyBinding::new("escape", CtxMenuClose, c),
         KeyBinding::new("tab", CtxMenuTab, c),
@@ -248,7 +250,8 @@ pub(crate) struct MenuRow<'a> {
     disabled: bool,
     danger: bool,
     on_hover: Option<MenuHandler>,
-    on_click: Option<MenuHandler>,
+    opens: bool,
+    on_press: Option<Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)>>,
 }
 
 impl<'a> MenuRow<'a> {
@@ -265,7 +268,8 @@ impl<'a> MenuRow<'a> {
             disabled: false,
             danger: false,
             on_hover: None,
-            on_click: None,
+            opens: false,
+            on_press: None,
         }
     }
 
@@ -298,8 +302,13 @@ impl<'a> MenuRow<'a> {
         self
     }
 
-    pub(crate) fn on_click(mut self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        self.on_click = Some(Box::new(f));
+    pub(crate) fn on_click(self, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_press(false, move |_, w, cx| f(w, cx))
+    }
+
+    pub(crate) fn on_press(mut self, opens: bool, f: impl Fn(OpenDisposition, &mut Window, &mut App) + 'static) -> Self {
+        self.opens = opens;
+        self.on_press = Some(Rc::new(f));
         self
     }
 
@@ -403,19 +412,25 @@ impl<'a> MenuRow<'a> {
         } else {
             let hover_bg = if self.danger { p.danger_soft } else { p.hover };
             let on_hover = self.on_hover;
-            let on_click = self.on_click;
+            let on_press = self.on_press;
+            let opens = self.opens;
+            let middle = opens.then(|| on_press.clone()).flatten();
             row.cursor_pointer()
                 .when(is_sel, |d| d.bg(hover_bg))
                 .when(is_sel && self.kb_ring, |d| d.child(menu_row_focus_ring()))
                 .when_some(on_hover, |d, f| {
                     d.on_mouse_move(move |_, w, cx| f(w, cx))
                 })
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
                     cx.stop_propagation();
-                    if let Some(f) = &on_click {
-                        f(w, cx);
+                    if let Some(f) = &on_press {
+                        f(if opens { OpenDisposition::of_press(ev) } else { OpenDisposition::Default }, w, cx);
                     }
                 })
+                .when_some(middle, |d, f| d.on_mouse_down(MouseButton::Middle, move |ev, w, cx| {
+                    cx.stop_propagation();
+                    f(OpenDisposition::of_press(ev), w, cx);
+                }))
         }
     }
 }
@@ -1619,6 +1634,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.activate_ctx_entry_with(ix, OpenDisposition::Default, window, cx)
+    }
+
+    fn activate_ctx_entry_with(
+        &mut self, ix: usize, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
         let Some((action, link_target)) = self.ctx_menu.as_ref().and_then(|m| match m.items.get(ix) {
             Some(MenuEntry::Item { action, disabled: false, .. }) => {
                 Some((*action, m.link_target.clone()))
@@ -1627,7 +1648,10 @@ impl Editor {
         }) else {
             return false;
         };
-        self.execute_ctx_action(action, link_target, window, cx)
+        if disposition == OpenDisposition::NewTab && action != CtxAction::OpenLink {
+            return false;
+        }
+        self.execute_ctx_action(action, link_target, disposition, window, cx)
     }
 
     pub(crate) fn activate_ctx_submenu_entry(
@@ -1650,13 +1674,14 @@ impl Editor {
         }) else {
             return false;
         };
-        self.execute_ctx_action(action, link_target, window, cx)
+        self.execute_ctx_action(action, link_target, OpenDisposition::Default, window, cx)
     }
 
     fn execute_ctx_action(
         &mut self,
         action: CtxAction,
         link_target: Option<crate::linkbox::LinkTarget>,
+        disposition: OpenDisposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1726,7 +1751,7 @@ impl Editor {
             | CtxAction::CopyAnchorLink => {}
             CtxAction::OpenLink => {
                 if let Some(target) = link_target {
-                    self.open_link(&target.href, crate::editor::OpenDisposition::Default, window, cx);
+                    self.open_link(&target.href, disposition, window, cx);
                 }
             }
             CtxAction::RemoveLink => {
@@ -1824,12 +1849,12 @@ impl Render for CtxMenuView {
                 .on_hover(move |_, cx| {
                     let _ = view_hover.update(cx, |m, cx| m.hover_top_row(ix, opens_sub, cx));
                 })
-                .on_click(move |window, cx| {
+                .on_press(matches!(entry, MenuEntry::Item { action: CtxAction::OpenLink, .. }), move |disposition, window, cx| {
                     if opens_sub {
                         let _ = view_click.update(cx, |m, cx| m.open_picker_row(ix, cx));
                     } else if let Some(ed) = ed_click.upgrade() {
                         ed.update(cx, |e, cx| {
-                            e.activate_ctx_entry(ix, window, cx);
+                            e.activate_ctx_entry_with(ix, disposition, window, cx);
                         });
                     }
                 });
@@ -2025,6 +2050,12 @@ impl Render for CtxMenuView {
                     m.selected = edge_selection(&m.items, true);
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|m, _: &CtxMenuOpenNewTab, window, cx| {
+                cx.stop_propagation();
+                if m.open_submenu.is_none() && let Some(ix) = m.selected {
+                    let _ = m.editor.update(cx, |e, cx| e.activate_ctx_entry_with(ix, OpenDisposition::NewTab, window, cx));
+                }
             }))
             .on_action(cx.listener(move |m, _: &CtxMenuConfirm, window, cx| {
                 if m.pick_key(crate::tablepicker::PickKey::Confirm, cx) {

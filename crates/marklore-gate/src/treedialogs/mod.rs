@@ -51,6 +51,7 @@ actions!(
         TreeMenuHome,
         TreeMenuEnd,
         TreeMenuConfirm,
+        TreeMenuOpenNewTab,
         TreeMenuClose,
         TreeRenameKey,
         TreeTrashKey,
@@ -67,6 +68,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", TreeMenuHome, mc),
         KeyBinding::new("end", TreeMenuEnd, mc),
         KeyBinding::new("enter", TreeMenuConfirm, mc),
+        KeyBinding::new("ctrl-enter", TreeMenuOpenNewTab, mc),
         KeyBinding::new("space", TreeMenuConfirm, mc),
         KeyBinding::new("escape", TreeMenuClose, mc),
     ]);
@@ -1300,6 +1302,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.activate_tree_menu_with(ix, OpenDisposition::Default, window, cx)
+    }
+
+    fn activate_tree_menu_with(
+        &mut self, ix: usize, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
         let Some((action, target)) = self.tree_menu.as_ref().and_then(|m| match m.items.get(ix) {
             Some(TreeMenuEntry::Item { action, disabled: false, .. }) => {
                 Some((*action, m.target.clone()))
@@ -1308,9 +1316,12 @@ impl Shell {
         }) else {
             return false;
         };
+        if disposition == OpenDisposition::NewTab && !matches!(action, TreeMenuAction::Open | TreeMenuAction::OpenIndex) {
+            return false;
+        }
         let menu = self.tree_menu.take().unwrap();
         cx.notify();
-        self.run_tree_menu_action(action, target, window, cx);
+        self.run_tree_menu_action(action, target, disposition, window, cx);
         // A refused command can leave focus on the menu just as a copy does.
         if menu.focus.is_focused(window) {
             if let Some(handle) = menu.previous_focus {
@@ -1322,18 +1333,18 @@ impl Shell {
         true
     }
 
-    fn run_tree_menu_action(&mut self, action: TreeMenuAction, target: TreeMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_tree_menu_action(&mut self, action: TreeMenuAction, target: TreeMenuTarget, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             TreeMenuAction::Open => {
                 if !target.is_dir {
-                    self.open(&target.path, OpenDisposition::Default, window, cx);
+                    self.open(&target.path, disposition, window, cx);
                 }
             }
             TreeMenuAction::OpenIndex => {
                 if let Some(index_path) = target.index_path {
-                    self.open(&index_path, OpenDisposition::Default, window, cx);
+                    self.open(&index_path, disposition, window, cx);
                 } else {
-                    self.open_folder_page(target.path, OpenDisposition::Default, window, cx);
+                    self.open_folder_page(target.path, disposition, window, cx);
                 }
             }
             TreeMenuAction::CreateIndex => {
@@ -2667,7 +2678,7 @@ impl Shell {
                                 ed.mark_saved_external(after_t.to_string());
                                 cx.notify();
                             });
-                            self.disk.conflicts.remove(&ed_id);
+                            self.disk.accept_text(ed_id);
                         }
                     }
                     queue::RewrittenOpenNoteAction::PatchAndMarkSavedExternal => {
@@ -2681,7 +2692,7 @@ impl Shell {
                                 applied
                             });
                             skipped_conflicts += applied.skipped_conflicts;
-                            self.disk.conflicts.remove(&ed_id);
+                            self.disk.accept_text(ed_id);
                             if undo.is_some() && !applied.applied_edits.is_empty() && updated_keys.insert(key) {
                                 pending_updates.push(PendingDraftUndoUpdate { path: p.clone(), live_before, applied });
                             }
@@ -2699,7 +2710,7 @@ impl Shell {
             } else if let Some((path, text)) = reload
                 && ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, None, text, cx))
             {
-                self.disk.conflicts.remove(&ed_id);
+                self.disk.accept_text(ed_id);
             }
             ed_ent.update(cx, |ed, cx| {
                 if let Some(ix) = &mut ed.index_view {

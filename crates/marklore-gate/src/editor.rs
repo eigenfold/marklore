@@ -292,7 +292,7 @@ pub struct Editor {
     /// Read, Edit or Source, and the folds of Read mode (`modes.rs`).
     pub(crate) modes: crate::modes::ModeState,
     source_list: Option<(gpui::EntityId, ListState)>,
-    pending_index_scroll: Option<(usize, f32)>,
+    pending_index_scroll: Option<crate::history::NavAnchor>,
     pub(crate) footnotes: std::sync::Arc<marklore_core::footnotes::FootnoteIndex>,
     pub(crate) footnotes_rev: u64,
     pub(crate) raw_block_open: Option<TextPath>,
@@ -2227,6 +2227,12 @@ impl Editor {
         library_root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if self.is_generated_index() {
+            self.file = path.clone();
+            self.library_root = library_root;
+            self.enable_generated_index(path, cx);
+            return;
+        }
         let now_diff = crate::diffview::is_diff(&path);
         let switching = self.is_diff() != now_diff;
         if switching {
@@ -2359,9 +2365,9 @@ impl Editor {
             };
         }
         if self.is_index_view()
-            && let Some((block, offset_y)) = self.pending_index_scroll
+            && let Some(anchor) = &self.pending_index_scroll
         {
-            return crate::history::NavAnchor { block, in_source: false, offset_y, caret_path: None, caret_at: 0, target_id };
+            return crate::history::NavAnchor { target_id, ..anchor.clone() };
         }
         let top = self.list.logical_scroll_top();
         let in_index = self.is_index_view();
@@ -2404,6 +2410,15 @@ impl Editor {
         self.outline_dirty = true;
         self.smooth_scroll.cancel();
         self.scrollbar.cancel(&self.list);
+        if self.is_index_view() && anchor.target_id.is_none()
+            && !self.index_view.as_ref().is_some_and(crate::indexview::index_slots_ready)
+        {
+            self.pending_index_scroll = Some(anchor.clone());
+            cx.notify();
+            return;
+        }
+        let converted = self.anchor_for_mode(anchor, cx);
+        let anchor = converted.as_ref().unwrap_or(anchor);
         if self.modes.is_source()
             && let Some(src) = self.modes.source.clone()
         {
@@ -2430,18 +2445,12 @@ impl Editor {
             return;
         }
         if self.is_index_view() {
+            self.pending_index_scroll = None;
             if let Some(id) = &anchor.target_id {
-                self.pending_index_scroll = None;
                 self.scroll_to_heading_internal(id, false, window, cx);
-            } else if self.index_view.as_ref().is_some_and(crate::indexview::index_slots_ready) {
-                self.pending_index_scroll = None;
-                if let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, self.list.item_count()) {
-                    self.list.scroll_to(off);
-                    window.refresh();
-                    cx.notify();
-                }
-            } else {
-                self.pending_index_scroll = (anchor.block > 0 || anchor.offset_y > 0.0).then_some((anchor.block, anchor.offset_y));
+            } else if let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, self.list.item_count()) {
+                self.list.scroll_to(off);
+                window.refresh();
                 cx.notify();
             }
             return;
