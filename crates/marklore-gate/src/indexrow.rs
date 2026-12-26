@@ -824,7 +824,6 @@ pub(crate) fn rail_axis_x_px(anc_depth: usize) -> f32 {
 pub(crate) fn render_twisty(
     twisty_id: SharedString,
     arrow_id: SharedString,
-    tw_grp: SharedString,
     expandable: bool,
     closed: bool,
     fold_key: &str,
@@ -835,11 +834,9 @@ pub(crate) fn render_twisty(
 ) -> AnyElement {
     if expandable {
         let marker_col = p.muted;
-        let hover_fg = p.ink;
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut tw = div()
             .id(twisty_id)
-            .group(tw_grp.clone())
             .relative()
             .flex_none()
             .w(px(ix_css::TWISTY_W))
@@ -853,7 +850,6 @@ pub(crate) fn render_twisty(
             .cursor_pointer()
             .child(motion::disclosure(arrow_id, !closed, move |_| {
                 icons::icon(Icon::ChevronRight, sidebar::ARROW_SIZE, marker_col)
-                    .group_hover(tw_grp, move |s| s.text_color(hover_fg))
             }))
             .children(guide.map(|guide| guide.triangle(fold_key, closed)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -968,6 +964,7 @@ pub(crate) fn render_count(
 
 /// The row's piece of the line of each folder it is in, at rest. `guide` gets
 /// their places, and `foldguide::render_row_guides` lights them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_ancestor_rails(
     ancestor_rails: &[(usize, String)],
     guide: Option<&SlotGuide>,

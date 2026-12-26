@@ -297,8 +297,8 @@ impl gpui::Render for ScrollbarView {
                 };
                 let mut grab = sb.held.get();
                 if grab.is_some_and(|g| scrolled_since(&g, following.generation(), delta)) {
-                    sb.held.set(None);
-                    set_overdraw(&list, px(OVERDRAW));
+                    // From where it was held the thumb follows that scroll.
+                    sb.cancel(&list);
                     grab = None;
                 }
                 let animating = following.is_animating();
@@ -593,12 +593,14 @@ fn drifted(g: &Grab, offset: Pixels, content: Pixels, view: Pixels) -> bool {
     g.tries > 0 && (offset - to).abs() > px(0.5)
 }
 
-/// Whether something else has scrolled the page since the thumb was let go: a
-/// wheel turn or a jump starts a new `glide`, keys and a search in the source
-/// move the list itself, here seen as a `delta` away from the end (`None`: the
-/// list was filled anew). The page is then theirs, and the thumb follows it.
+/// Whether something else has scrolled the page since the thumb was taken
+/// hold of: a wheel turn or a jump starts a new `glide`, while the thumb is
+/// held as after it was let go. Once let go at the end, keys and a search in
+/// the source move the list itself, here seen as a `delta` away from the end
+/// (`None`: the list was filled anew). The page is then theirs, and the thumb
+/// follows it.
 fn scrolled_since(g: &Grab, glide: u64, delta: Option<Pixels>) -> bool {
-    !g.down && (glide != g.glide || g.f >= 1.0 && delta.is_none_or(|d| d < px(-0.5)))
+    glide != g.glide || !g.down && g.f >= 1.0 && delta.is_none_or(|d| d < px(-0.5))
 }
 
 /// Where to aim the page again at `now`, if anywhere: not while the pointer
@@ -723,7 +725,9 @@ mod tests {
         assert!(scrolled_since(&up, 7, None), "another text");
         assert!(!scrolled_since(&halfway, 7, back), "its own glide upwards");
         assert!(scrolled_since(&halfway, 8, still));
-        assert!(!scrolled_since(&down, 8, back), "still held");
+        assert!(!scrolled_since(&down, 7, back), "still held, its own glide");
+        assert!(!scrolled_since(&down, 7, None), "still held");
+        assert!(scrolled_since(&down, 8, still), "held, and a wheel turn or a key takes over");
     }
 
     #[test]

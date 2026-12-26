@@ -1916,7 +1916,7 @@ impl Editor {
     pub(crate) fn render_index_overlays(
         &mut self,
         this: &Entity<Editor>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.is_index_view() {
@@ -1937,7 +1937,6 @@ impl Editor {
                     render::toggle_index_fold_by_key(e, fold_key, cx);
                 });
             },
-            window, cx,
         );
         Some(
             div()

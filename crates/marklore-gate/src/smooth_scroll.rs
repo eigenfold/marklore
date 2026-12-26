@@ -753,8 +753,13 @@ impl SmoothScroller {
     }
 
     /// Moves the page toward a held thumb's place, `delta` pixels from
-    /// where the list is now, with Electron's scrollbar spring.
+    /// where the list is now, with Electron's scrollbar spring. Back where the
+    /// list is, a glide toward an earlier place stops.
     pub fn scroll_to_drag(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
+        if delta == 0.0 {
+            self.cancel();
+            return;
+        }
         self.start(delta, Motion::Drag, false, window, cx);
     }
 

@@ -147,7 +147,9 @@ impl Proposals {
             }
             row
         })
-        .size_full();
+        .size_full()
+        // On the list itself: the wheel then turns it over the scrollbar and the marks too.
+        .px(px(space::S6));
 
         let rail = (!is_note && !change_row.is_empty()).then(|| {
             render_change_rail(
@@ -231,7 +233,6 @@ impl Proposals {
                     div()
                         .relative()
                         .size_full()
-                        .px(px(space::S6))
                         .child(body_list)
                         .child(crate::smooth_scroll::wheel_for_scroller(
                             "proposal-review-smooth",

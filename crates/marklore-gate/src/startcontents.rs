@@ -1498,7 +1498,6 @@ impl StartContents {
         let twisty = indexrow::render_twisty(
             SharedString::from(format!("{id_base}:twisty")),
             SharedString::from(format!("{id_base}:arrow")),
-            SharedString::from(format!("{id_base}:twg")),
             row.expandable,
             closed,
             &row.fold_key,
@@ -1840,8 +1839,6 @@ impl Render for StartContents {
                     s.set_closed(fold_key.to_string(), true, cx);
                 });
             },
-            window,
-            cx,
         );
 
         div()
@@ -3761,7 +3758,7 @@ mod tests {
                 point(line.center().x, bounds.rows.get(title).expect("the row is painted").center().y)
             })
         };
-        let lit = |vcx: &mut VisualTestContext| vcx.update(|_, cx| sc.read(cx).guides.lit_key());
+        let lit = |vcx: &mut VisualTestContext| vcx.update(|_, cx| sc.read(cx).guides.drawn_key());
         let lit_at = |vcx: &mut VisualTestContext, at: Point<Pixels>| {
             vcx.simulate_mouse_move(at, None, Modifiers::default());
             vcx.run_until_parked();

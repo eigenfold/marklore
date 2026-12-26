@@ -672,7 +672,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let twisty = indexrow::render_twisty(
         SharedString::from(format!("ix-twisty:{}", row.ix_id)),
         SharedString::from(format!("ix-arrow:{}", row.ix_id)),
-        SharedString::from(format!("ix-twg:{}", row.ix_id)),
         row.expandable,
         row.closed,
         &row.fold_key,

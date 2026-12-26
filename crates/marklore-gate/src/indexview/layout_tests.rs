@@ -718,7 +718,7 @@ mod suite {
     fn lit(ed: &Entity<Editor>, vcx: &mut VisualTestContext) -> Option<String> {
         vcx.update(|_, cx| {
             let e = ed.read(cx);
-            let key = e.index_view.as_ref().unwrap().guides.lit_key()?;
+            let key = e.index_view.as_ref().unwrap().guides.drawn_key()?;
             Some(entries(e).into_iter().find(|row| row.fold_key == key).expect("a row of the page").title.clone())
         })
     }
@@ -807,5 +807,70 @@ mod suite {
         vcx.run_until_parked();
         assert_eq!(titles(vcx), ["Outer", "After"]);
         assert_eq!(lit(&ed, vcx), None, "the line is gone");
+    }
+
+    /// While a fold moves the rows no line answers the pointer: none is drawn
+    /// lit, and a press where the line of `Outer` was folds nothing. Once the
+    /// rows are still, it is drawn lit again beside each of its rows.
+    #[test]
+    fn a_line_answers_nothing_while_a_fold_moves_the_rows() {
+        let mut cx = TestAppContext::single();
+        let (_dir, ed, vcx) = open_nested(&mut cx, "guide-moving", Mode::Read);
+        // Whether the line of `Outer` is drawn beside each of `rows`, and its triangle too.
+        let drawn_beside = |vcx: &mut VisualTestContext, at: Point<Pixels>, rows: &[&str]| {
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let ix = e.index_view.as_ref().unwrap();
+                let (drawn, bounds) = (ix.guides.drawn(), ix.shot_bounds.borrow());
+                let outer = &entry(e, "Outer").fold_key;
+                assert!(drawn.iter().any(|(key, _, triangle)| *triangle && key == outer), "the triangle of Outer");
+                for title in rows {
+                    let row = bounds.rows.get(&entry(e, title).ix_id).expect("the row is painted");
+                    let y = row.center().y;
+                    assert!(
+                        drawn.iter().any(|(key, line, triangle)| {
+                            !triangle && key == outer && line.top() <= y && line.bottom() >= y && line.left() <= at.x && line.right() >= at.x
+                        }),
+                        "the line of Outer beside {title}"
+                    );
+                }
+            })
+        };
+        let at = on_line(&ed, vcx, "Outer", "Leaf");
+        assert_eq!(lit_at(&ed, vcx, at).as_deref(), Some("Outer"));
+        drawn_beside(vcx, at, &["Leaf", "Inner", "Deep00"]);
+
+        vcx.update(|_, cx| cx.set_reduce_motion(false));
+        fold(&ed, vcx, "Inner", true);
+        let moving = |vcx: &mut VisualTestContext| vcx.update(|_, _| crate::motion::fold_has_active(ed.entity_id()));
+        assert!(moving(vcx), "the fold moves");
+        assert_eq!(lit(&ed, vcx), None);
+        vcx.update(|w, cx| {
+            w.simulate_next_frame(cx);
+            w.refresh();
+        });
+        vcx.run_until_parked();
+        assert!(moving(vcx), "the fold moves on");
+        assert_eq!(lit_at(&ed, vcx, at), None);
+        vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| entry(ed.read(cx), "Outer").closed), "a press where the line was");
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+
+        let mut frames = 0;
+        while moving(vcx) {
+            assert!(frames < 400, "the fold did not end");
+            frames += 1;
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        }
+        assert!(vcx.update(|_, cx| entry(ed.read(cx), "Inner").closed && !entry(ed.read(cx), "Outer").closed));
+        let at = on_line(&ed, vcx, "Outer", "Inner");
+        assert_eq!(lit_at(&ed, vcx, at).as_deref(), Some("Outer"));
+        drawn_beside(vcx, at, &["Leaf", "Inner"]);
     }
 }

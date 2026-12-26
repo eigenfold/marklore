@@ -132,6 +132,10 @@ pub(crate) struct RowGuides {
     slots: RefCell<HashMap<usize, SlotLines>>,
     lit: RefCell<Option<Lit>>,
     tweens: GuideTweens<Rc<str>>,
+    /// What the layer drew the last time it painted: the folder, where, and
+    /// whether it was the folder's triangle.
+    #[cfg(all(test, feature = "shot"))]
+    drawn: RefCell<Vec<(Rc<str>, Bounds<Pixels>, bool)>>,
 }
 
 impl RowGuides {
@@ -139,10 +143,20 @@ impl RowGuides {
         SlotGuide { guides: self.clone(), slot }
     }
 
-    /// The folder whose line is lit.
+    /// The lines and triangles the layer drew: the folder, where, and whether
+    /// it was the triangle.
     #[cfg(all(test, feature = "shot"))]
-    pub(crate) fn lit_key(&self) -> Option<String> {
-        self.lit.borrow().as_ref().map(|lit| lit.key.to_string())
+    pub(crate) fn drawn(&self) -> Vec<(String, Bounds<Pixels>, bool)> {
+        self.drawn.borrow().iter().map(|(key, bounds, triangle)| (key.to_string(), *bounds, *triangle)).collect()
+    }
+
+    /// The folder whose line and triangle the layer drew lit, if it drew any.
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn drawn_key(&self) -> Option<String> {
+        let drawn = self.drawn();
+        let key = drawn.first()?.0.clone();
+        assert!(drawn.iter().all(|(other, ..)| *other == key), "the layer drew more folders than {key}");
+        Some(key)
     }
 
     /// The pieces and triangles of the rows laid out, where they are now.
@@ -263,14 +277,16 @@ struct Painted {
 }
 
 impl Painted {
+    /// What takes the pointer at `pos`, for the light and for a press alike:
+    /// nothing while a fold moves the rows or under the toolbar.
     fn at(&self, pos: Point<Pixels>, view_unoccluded: bool) -> Option<&Place> {
+        if self.moving || motion::pointer_under_toolbar_cover(pos, self.viewport, self.toolbar_cover) {
+            return None;
+        }
         pointed(&self.places, view_unoccluded, |place| place.area.contains(&pos))
     }
 
     fn lit(&self, pos: Point<Pixels>, window: &Window) -> Option<Lit> {
-        if self.moving || motion::pointer_under_toolbar_cover(pos, self.viewport, self.toolbar_cover) {
-            return None;
-        }
         // Not `is_hovered`: a key press or the wheel would put the light out.
         self.at(pos, self.hitbox.should_handle_scroll(window))
             .map(|place| Lit { key: place.key.clone(), on_line: matches!(place.part, Part::Line(_)) })
@@ -317,20 +333,27 @@ impl Render for GuideLayer {
 
                 let p = crate::theme::palette();
                 let clip = motion::uncovered_viewport(viewport, painted.toolbar_cover);
+                #[cfg(all(test, feature = "shot"))]
+                guides.drawn.borrow_mut().clear();
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                     for place in &painted.places {
                         let Some(&amount) = amounts.get(&place.key) else { continue };
+                        #[cfg(all(test, feature = "shot"))]
+                        let drawn = |bounds: Bounds<Pixels>, triangle: bool| {
+                            guides.drawn.borrow_mut().push((place.key.clone(), bounds, triangle));
+                        };
                         match place.part {
                             Part::Line(line) => {
                                 let ink = motion::mix_color(guide_ink(p, false, false), guide_ink(p, false, true), amount);
                                 // Opaque: the row's own line lies under it.
                                 window.paint_quad(fill(line, paper.blend(ink)));
+                                #[cfg(all(test, feature = "shot"))]
+                                drawn(line, false);
                             }
-                            // The triangle under the pointer shows itself.
                             Part::Triangle { closed } => {
-                                if lit.as_ref().is_none_or(|lit| lit.on_line || lit.key != place.key) {
-                                    paint_triangle(place.area, closed, p.ink.opacity(amount), window, cx);
-                                }
+                                paint_triangle(place.area, closed, p.ink.opacity(amount), window, cx);
+                                #[cfg(all(test, feature = "shot"))]
+                                drawn(place.area, true);
                             }
                         }
                     }
@@ -394,10 +417,22 @@ fn paint_triangle(twisty: Bounds<Pixels>, closed: bool, ink: Hsla, window: &mut 
     );
 }
 
+#[derive(IntoElement)]
+struct RowGuideElement {
+    props: LayerProps,
+}
+
+impl RenderOnce for RowGuideElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = Rc::as_ptr(&self.props.guides) as usize;
+        motion::keyed_view(("row-guides", key).into(), window, cx, |props| GuideLayer { props }, self.props)
+            .cached(StyleRefinement::default().absolute().inset_0())
+    }
+}
+
 /// Lights the guide lines of the rows in `list` and folds a folder by a press
 /// on its line; laid over the list, and nothing of it while the rows are
 /// `moving`. `paper` is what the page is drawn on.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_row_guides(
     guides: Rc<RowGuides>,
     list: ListState,
@@ -405,19 +440,9 @@ pub(crate) fn render_row_guides(
     toolbar_cover: Pixels,
     paper: Hsla,
     on_fold: impl Fn(&str, &mut Window, &mut App) + 'static,
-    window: &mut Window,
-    cx: &mut App,
 ) -> AnyElement {
-    let key = Rc::as_ptr(&guides) as usize;
-    motion::keyed_view(
-        ("row-guides", key).into(),
-        window,
-        cx,
-        |props| GuideLayer { props },
-        LayerProps { guides, list, moving, toolbar_cover, paper, on_fold: Rc::new(on_fold) },
-    )
-    .cached(StyleRefinement::default().absolute().inset_0())
-    .into_any_element()
+    RowGuideElement { props: LayerProps { guides, list, moving, toolbar_cover, paper, on_fold: Rc::new(on_fold) } }
+        .into_any_element()
 }
 
 #[cfg(test)]

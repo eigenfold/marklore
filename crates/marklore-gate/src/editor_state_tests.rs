@@ -606,6 +606,37 @@ mod drag {
         }
     }
 
+    /// A thumb brought back to where the page is, before the page has moved
+    /// toward the press beside it, leaves the page there.
+    #[test]
+    fn a_thumb_brought_back_before_the_page_moves_leaves_it_there() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        for mode in [Mode::Edit, Mode::Source] {
+            in_note(&text, mode, |ed, vcx| {
+                vcx.update(|_, cx| cx.set_reduce_motion(false));
+                let (list, bar) = ed.read_with(vcx, |e, cx| match e.modes.source.as_ref().filter(|_| mode == Mode::Source) {
+                    Some(src) => (src.read(cx).list.clone(), src.read(cx).scrollbar.clone()),
+                    None => (e.list.clone(), e.scrollbar.clone()),
+                });
+                vcx.run_until_parked();
+                let (top, h, _, x) = bar.snapshot().expect("the note is long");
+                let pane = list.viewport_bounds();
+                let middle = point(x, pane.center().y);
+                vcx.simulate_mouse_down(middle, MouseButton::Left, Modifiers::default());
+                // The middle of the thumb back where it was: the page's place.
+                let back = point(x, top + h * 0.5);
+                vcx.simulate_mouse_move(back, MouseButton::Left, Modifiers::default());
+                vcx.simulate_mouse_up(back, MouseButton::Left, Modifiers::default());
+                for _ in 0..30 {
+                    vcx.update(|w, cx| w.simulate_next_frame(cx));
+                    vcx.run_until_parked();
+                }
+                let (offset, _, _) = crate::scrollbar::estimated_metrics(&list);
+                assert_eq!(offset, px(0.0), "{mode:?}: the page went on toward the press");
+            });
+        }
+    }
+
     /// Lines recorded at one width are not kept beside those of another.
     #[test]
     fn a_narrower_source_view_records_no_line_twice_over() {
