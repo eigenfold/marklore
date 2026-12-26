@@ -28,7 +28,6 @@ use marklore_core::i18n::{lookup_en, t, tf};
 use marklore_core::treeops;
 
 use crate::editor::{Editor, OpenDisposition, OpenTarget};
-use crate::history::NavEntry;
 use crate::icons::{self, Icon};
 use crate::session::MAX_TABS;
 use crate::shell::{AfterClose, Shell};
@@ -400,6 +399,10 @@ impl Shell {
                 self.remove_beside(ix, held.as_ref(), window, cx);
             }
         }
+        let kept: Vec<_> = self.tabs.iter().filter_map(|tab| tab.nav_target(cx)).collect();
+        self.nav_history.remove_where(|note| {
+            note.path().is_some_and(|path| treeops::is_under(&path.to_string_lossy(), &target_str)) && !kept.contains(note)
+        });
     }
 
     pub(crate) fn refresh_jump_list(&mut self) {
@@ -695,8 +698,7 @@ impl Shell {
                     ed.update(cx, |ed, cx| ed.scroll_to_heading(&anchor, window, cx));
                 } else {
                     ed.update(cx, |ed, cx| ed.scroll_to_heading_internal(&anchor, false, window, cx));
-                    let anchor = ed.read(cx).nav_anchor(Some(anchor));
-                    self.nav_history.update(Some(NavEntry { tab_id: ed.entity_id(), anchor }));
+                    self.nav_history.update(self.nav_entry(Some(anchor), cx));
                 }
             }
             return Ok(Some(id));
@@ -707,9 +709,8 @@ impl Shell {
             ed.update(cx, |ed, _| ed.set_pending_heading(anchor.clone()));
         }
         let id = self.place_tab(tab, disposition, opener, window, cx);
-        if let (Some(anchor), Some(ed)) = (anchor, self.active_tab().filter(|tab| tab.id == id).and_then(Tab::editor).cloned()) {
-            let entry = NavEntry { tab_id: ed.entity_id(), anchor: ed.read(cx).nav_anchor(Some(anchor)) };
-            self.nav_history.update(Some(entry));
+        if anchor.is_some() && self.active_tab().is_some_and(|tab| tab.id == id) {
+            self.nav_history.update(self.nav_entry(anchor, cx));
             window.refresh();
         }
         Ok(Some(id))
@@ -2339,6 +2340,16 @@ mod tests {
                 });
             }
 
+            /// A note moved in the tree, on the disk and in the window.
+            fn moved(&mut self, from: &str, to: &str) {
+                let (from, to) = (self.path(from), self.path(to));
+                std::fs::rename(&from, &to).unwrap();
+                let moves = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
+                self.act(|s, _, cx| {
+                    crate::treedialogs::remap_tabs_for_moves(s, &moves, &Default::default(), &Default::default(), cx);
+                });
+            }
+
             /// Puts the tab in front into the group `g`.
             fn group(&mut self) {
                 self.act(|s, _, _| {
@@ -2456,7 +2467,28 @@ mod tests {
             assert_eq!(desk.strip(), "a b *c");
             desk.act(|s, w, cx| s.close(2, w, cx));
             assert_eq!(desk.strip(), "a *b");
-            assert!(!desk.with(|s, _, _| s.can_navigate(1)));
+            assert!(!desk.with(|s, _, cx| s.can_navigate(1, cx)));
+        }
+
+        #[test]
+        fn the_history_follows_a_first_save_and_a_move_and_forgets_the_trashed() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("paths", &mut cx);
+            desk.tree("a.md", Press::Plain);
+            desk.act(|s, w, cx| s.new_note(w, cx));
+            desk.write("text\n");
+            let new = desk.path("new.md");
+            desk.act(|s, w, cx| s.enqueue_save_as_to(1, &new, None, None, w, cx));
+            desk.tree("b.md", Press::Plain);
+            assert_eq!(desk.strip(), "a new *b");
+            desk.moved("a.md", "sub/a2.md");
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            assert_eq!(desk.strip(), "a2 *new b");
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            assert_eq!(desk.strip(), "*a2 new b");
+            desk.act(|s, w, cx| s.close_trashed_tabs(&new, w, cx));
+            desk.act(|s, w, cx| s.travel_history(1, w, cx));
+            assert_eq!(desk.strip(), "a2 *b");
         }
 
         #[test]

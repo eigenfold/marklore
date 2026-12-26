@@ -458,8 +458,8 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     "active={name} block={block} cursor={} len={} back={} fwd={}",
                     s.nav_history.cursor_index(),
                     s.nav_history.len(),
-                    s.can_navigate(-1),
-                    s.can_navigate(1)
+                    s.can_navigate(-1, cx),
+                    s.can_navigate(1, cx)
                 )
             })
             .map_err(|e| e.to_string()),

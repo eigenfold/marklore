@@ -1,10 +1,14 @@
 //! Back/forward reading navigation history matching Electron's
 //! `src/navigation-history.js` and `src/app.js`.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui::{App, EntityId, KeyBinding, actions};
+use gpui::{App, KeyBinding, actions};
+use marklore_core::backlinks::same_path;
 use marklore_core::edit::TextPath;
+
+use crate::tabs::TabId;
 
 actions!(
     nav_history,
@@ -40,15 +44,43 @@ impl NavAnchor {
     }
 }
 
+/// What an entry shows: a note or a folder's page by its path, a new note not
+/// saved yet by its tab.
+#[derive(Debug, Clone)]
+pub enum NavTarget {
+    File(PathBuf),
+    Folder(PathBuf),
+    Untitled(TabId),
+}
+
+impl PartialEq for NavTarget {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) | (Self::Folder(a), Self::Folder(b)) => same_path(a, b),
+            (Self::Untitled(a), Self::Untitled(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl NavTarget {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File(path) | Self::Folder(path) => Some(path),
+            Self::Untitled(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NavEntry {
-    pub tab_id: EntityId,
+    pub target: NavTarget,
     pub anchor: NavAnchor,
 }
 
 impl NavEntry {
     pub fn same_place(&self, other: &Self) -> bool {
-        self.tab_id == other.tab_id && self.anchor.same_place(&other.anchor)
+        self.target == other.target && self.anchor.same_place(&other.anchor)
     }
 }
 
@@ -77,7 +109,7 @@ impl NavigationHistory {
         let Some(entry) = entry else { return };
         if self.cursor >= 0 {
             if let Some(cur) = self.entries.get_mut(self.cursor as usize) {
-                if cur.tab_id == entry.tab_id {
+                if cur.target == entry.target {
                     *cur = entry;
                 }
             }
@@ -104,16 +136,16 @@ impl NavigationHistory {
         self.cursor = self.entries.len() as isize - 1;
     }
 
-    fn target(&self, direction: i32, tab_id: Option<EntityId>, current_only: bool) -> Option<usize> {
+    fn target(&self, direction: i32, shown: Option<&NavTarget>, current_only: bool) -> Option<usize> {
         if direction == 0 || self.entries.is_empty() {
             return None;
         }
         // With no note shown (the Start tab) back goes to the note last shown.
-        let from_start = tab_id.is_none() && direction < 0;
+        let from_start = shown.is_none() && direction < 0;
         let mut i = if from_start { self.cursor } else { self.cursor + direction as isize };
         while i >= 0 && (i as usize) < self.entries.len() {
             let idx = i as usize;
-            if !current_only || Some(self.entries[idx].tab_id) == tab_id {
+            if !current_only || Some(&self.entries[idx].target) == shown {
                 return Some(idx);
             }
             i += direction as isize;
@@ -121,8 +153,8 @@ impl NavigationHistory {
         None
     }
 
-    pub fn can(&self, direction: i32, tab_id: Option<EntityId>, current_only: bool) -> bool {
-        self.target(direction, tab_id, current_only).is_some()
+    pub fn can(&self, direction: i32, shown: Option<&NavTarget>, current_only: bool) -> bool {
+        self.target(direction, shown, current_only).is_some()
     }
 
     pub fn go(
@@ -131,24 +163,53 @@ impl NavigationHistory {
         current: Option<NavEntry>,
         current_only: bool,
     ) -> Option<NavEntry> {
-        let current_id = current.as_ref().map(|e| e.tab_id);
-        let index = self.target(direction, current_id, current_only)?;
+        let index = self.target(direction, current.as_ref().map(|e| &e.target), current_only)?;
         self.update(current);
         self.cursor = index as isize;
         self.entries.get(index).cloned()
     }
 
-    pub fn remove(&mut self, tab_id: EntityId) {
+    /// Ends the step `go` made from `cursor`: what it led to was not shown.
+    pub fn stay_at(&mut self, cursor: isize) {
+        self.cursor = cursor.min(self.entries.len() as isize - 1);
+    }
+
+    pub fn remove(&mut self, target: &NavTarget) {
+        self.remove_where(|t| t == target);
+    }
+
+    pub fn remove_where(&mut self, gone: impl Fn(&NavTarget) -> bool) {
         let up_to = ((self.cursor + 1).max(0) as usize).min(self.entries.len());
         let before = self.entries[..up_to]
             .iter()
-            .filter(|e| e.tab_id != tab_id)
+            .filter(|e| !gone(&e.target))
             .count();
-        self.entries.retain(|e| e.tab_id != tab_id);
+        self.entries.retain(|e| !gone(&e.target));
         self.cursor = before as isize - 1;
     }
 
-    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    /// A new note was saved, or a folder's page became a file.
+    pub fn replace(&mut self, old: &NavTarget, new: &NavTarget) {
+        for entry in self.entries.iter_mut().filter(|e| e.target == *old) {
+            entry.target = new.clone();
+        }
+    }
+
+    /// Notes and folders were renamed or moved: `to` gives the new path.
+    pub fn follow_moves(&mut self, to: impl Fn(&Path) -> Option<PathBuf>) {
+        for entry in &mut self.entries {
+            if let NavTarget::File(path) | NavTarget::Folder(path) = &mut entry.target
+                && let Some(next) = to(path)
+            {
+                *path = next;
+            }
+        }
+    }
+
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.entries.iter().filter_map(|e| e.target.path()).map(Path::to_owned).collect()
+    }
+
     pub fn cursor_index(&self) -> isize {
         self.cursor
     }
@@ -186,13 +247,13 @@ impl HardwareNavDedup {
 mod tests {
     use super::*;
 
-    fn id(n: u64) -> EntityId {
-        EntityId::from(n)
+    fn id(n: u64) -> NavTarget {
+        NavTarget::File(PathBuf::from(format!("n{n}.md")))
     }
 
     fn entry(tab: u64, block: usize, target: Option<&str>) -> NavEntry {
         NavEntry {
-            tab_id: id(tab),
+            target: id(tab),
             anchor: NavAnchor {
                 block,
                 offset_y: 0.0,
@@ -206,12 +267,12 @@ mod tests {
     #[test]
     fn navigation_history_matches_electron_semantics() {
         let mut h = NavigationHistory::new(200);
-        assert!(!h.can(-1, Some(id(1)), false));
-        assert!(!h.can(1, Some(id(1)), false));
+        assert!(!h.can(-1, Some(&id(1)), false));
+        assert!(!h.can(1, Some(&id(1)), false));
 
         h.visit(entry(1, 0, None), None);
         assert_eq!(h.len(), 1);
-        assert!(!h.can(-1, Some(id(1)), false));
+        assert!(!h.can(-1, Some(&id(1)), false));
 
         // Duplicate consecutive visit is ignored
         h.visit(entry(1, 0, None), None);
@@ -220,7 +281,7 @@ mod tests {
         // Jump to heading in same note (origin scrolled to block 2)
         h.visit(entry(1, 5, Some("h5")), Some(entry(1, 2, None)));
         assert_eq!(h.len(), 2);
-        assert!(h.can(-1, Some(id(1)), false));
+        assert!(h.can(-1, Some(&id(1)), false));
 
         // Switch to tab 2
         h.visit(entry(2, 0, None), Some(entry(1, 5, Some("h5"))));
@@ -229,28 +290,28 @@ mod tests {
 
         // Back updates current and restores tab 1 at h5
         let dest = h.go(-1, Some(entry(2, 3, None)), false).unwrap();
-        assert_eq!(dest.tab_id, id(1));
+        assert_eq!(dest.target, id(1));
         assert_eq!(dest.anchor.target_id.as_deref(), Some("h5"));
-        assert!(h.can(-1, Some(id(1)), false));
-        assert!(h.can(1, Some(id(1)), false));
+        assert!(h.can(-1, Some(&id(1)), false));
+        assert!(h.can(1, Some(&id(1)), false));
 
         // Back again restores tab 1 at origin block 2
         let dest2 = h.go(-1, Some(dest), false).unwrap();
         assert_eq!(dest2.anchor.block, 2);
-        assert!(!h.can(-1, Some(id(1)), false));
+        assert!(!h.can(-1, Some(&id(1)), false));
 
         // Forward returns to h5, then new visit truncates future
         let fwd = h.go(1, Some(dest2), false).unwrap();
         assert_eq!(fwd.anchor.block, 5);
         h.visit(entry(3, 0, None), Some(fwd));
         assert_eq!(h.len(), 3);
-        assert!(!h.can(1, Some(id(3)), false));
+        assert!(!h.can(1, Some(&id(3)), false));
 
         // Removing tab 1 adjusts cursor
-        h.remove(id(1));
+        h.remove(&id(1));
         assert_eq!(h.len(), 1);
         assert_eq!(h.cursor_index(), 0);
-        assert!(!h.can(-1, Some(id(3)), false));
+        assert!(!h.can(-1, Some(&id(3)), false));
     }
 
     // Electron navigationScope "current": back/forward skip other notes.
@@ -260,12 +321,12 @@ mod tests {
         h.visit(entry(1, 0, None), None);
         h.visit(entry(2, 0, None), None);
         h.visit(entry(1, 4, Some("x")), None);
-        assert!(h.can(-1, Some(id(1)), true));
+        assert!(h.can(-1, Some(&id(1)), true));
         let dest = h.go(-1, Some(entry(1, 4, Some("x"))), true).unwrap();
-        assert_eq!((dest.tab_id, dest.anchor.block), (id(1), 0));
+        assert_eq!((dest.target, dest.anchor.block), (id(1), 0));
         assert_eq!(h.cursor_index(), 0);
-        assert!(!h.can(-1, Some(id(1)), true));
-        assert!(h.can(1, Some(id(1)), true));
+        assert!(!h.can(-1, Some(&id(1)), true));
+        assert!(h.can(1, Some(&id(1)), true));
 
         let mut small = NavigationHistory::new(3);
         for b in 0..5 {
@@ -281,14 +342,55 @@ mod tests {
         let mut h = NavigationHistory::new(200);
         h.visit(entry(1, 0, None), None);
         assert!(h.can(-1, None, false));
-        assert_eq!(h.go(-1, None, false).unwrap().tab_id, id(1));
-        assert!(!h.can(-1, Some(id(1)), false));
+        assert_eq!(h.go(-1, None, false).unwrap().target, id(1));
+        assert!(!h.can(-1, Some(&id(1)), false));
 
         h.visit(entry(2, 0, None), None);
         assert!(!h.can(1, None, false));
-        assert_eq!(h.go(-1, None, false).unwrap().tab_id, id(2));
-        assert_eq!(h.go(-1, Some(entry(2, 0, None)), false).unwrap().tab_id, id(1));
+        assert_eq!(h.go(-1, None, false).unwrap().target, id(2));
+        assert_eq!(h.go(-1, Some(entry(2, 0, None)), false).unwrap().target, id(1));
         assert!(!h.can(-1, None, true));
+    }
+
+    // Paths are compared as Windows does; an unsaved note is known by its tab.
+    #[test]
+    fn entries_follow_renames_and_a_first_save() {
+        let file = |path: &str| NavTarget::File(path.into());
+        let at = |target: NavTarget| NavEntry { target, ..entry(1, 0, None) };
+        let new_note = NavTarget::Untitled(TabId::next());
+        let mut h = NavigationHistory::new(200);
+        for target in [file("lib/a.md"), NavTarget::Folder("lib/sub".into()), new_note.clone(), file("lib/sub/b.md")] {
+            h.visit(at(target), None);
+        }
+        assert_eq!(file("LIB/A.md"), file("lib/a.md"));
+        assert_ne!(NavTarget::Untitled(TabId::next()), new_note);
+
+        h.replace(&new_note, &file("lib/new.md"));
+        h.follow_moves(|path| path.strip_prefix("lib/sub").ok().map(|rest| Path::new("lib/other").join(rest)));
+        let mut seen = vec![h.paths().pop().unwrap()];
+        let mut shown = at(file("lib/other/b.md"));
+        while let Some(entry) = h.go(-1, Some(shown.clone()), false) {
+            seen.push(entry.target.path().unwrap().to_owned());
+            shown = entry;
+        }
+        let expected = ["lib/other/b.md", "lib/new.md", "lib/other/", "lib/a.md"].map(PathBuf::from);
+        assert_eq!(seen, expected);
+    }
+
+    // What cannot be shown any more is passed over in either direction.
+    #[test]
+    fn a_step_not_made_leaves_the_place_and_the_missing_note_goes() {
+        let mut h = NavigationHistory::new(200);
+        for n in [1, 2, 3] {
+            h.visit(entry(n, 0, None), None);
+        }
+        let from = h.cursor_index();
+        assert_eq!(h.go(-1, Some(entry(3, 0, None)), false).unwrap().target, id(2));
+        h.stay_at(from);
+        h.remove(&id(2));
+        assert_eq!(h.cursor_index(), 1);
+        assert_eq!(h.go(-1, Some(entry(3, 0, None)), false).unwrap().target, id(1));
+        assert_eq!(h.go(1, Some(entry(1, 0, None)), false).unwrap().target, id(3));
     }
 
     // A side button reported both as a key and a mouse button counts once.

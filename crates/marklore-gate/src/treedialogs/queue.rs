@@ -211,6 +211,11 @@ pub(crate) fn remap_tabs_for_moves(
             ed.update(cx, |ed, _| ed.forget_saved_identity());
         }
     }
+    shell.nav_history.follow_moves(|path| {
+        let old = path.to_string_lossy();
+        let next = case_twins.moved_path(&old, moves_str);
+        (next != old).then(|| PathBuf::from(next))
+    });
     if moved { cx.notify(); }
 }
 
@@ -1526,6 +1531,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             if let Some(cur_ix) = shell.index_of(editor_id) && let Some(ed) = shell.tabs[cur_ix].editor().cloned() {
                                 let old_path = shell.tabs[cur_ix].path.clone();
                                 let was_untitled = shell.tabs[cur_ix].untitled;
+                                let was_shown = shell.tabs[cur_ix].nav_target(cx);
                                 if matches!(after, Some(crate::shell::AfterClose::Window)) {
                                     shell.clear_closing_draft(&old_path, was_untitled);
                                 }
@@ -1553,6 +1559,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     );
                                     switched
                                 });
+                                shell.follow_new_target(cur_ix, was_shown, cx);
                                 shell.tabs[cur_ix].sync_index_heading(cx);
                                 shell.attach_missing_library_index(&ed, cx);
                                 if switched_diff && after.is_none() {
@@ -2931,6 +2938,7 @@ pub(crate) fn upgrade_generated_editor_tab(
             .library_root_for(&index_path)
             .map(Path::to_owned)
             .or_else(|| this_shell.tree_root_for(&index_path).map(Path::to_owned));
+        let was_shown = this_shell.tabs[cur_ix].nav_target(cx);
         this_shell.tabs[cur_ix].path = index_path.clone();
         this_shell.tabs[cur_ix].dirty = false;
         this_shell.tabs[cur_ix].untitled = false;
@@ -2944,6 +2952,7 @@ pub(crate) fn upgrade_generated_editor_tab(
                 cx,
             );
         });
+        this_shell.follow_new_target(cur_ix, was_shown, cx);
         this_shell.tabs[cur_ix].sync_index_heading(cx);
         if let Some(lib) = this_shell.library_index.clone().filter(|_| lib_root.is_some()) {
             lib.update(cx, |l, cx| l.on_file_created(&index_path, &text, cx));

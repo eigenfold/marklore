@@ -339,6 +339,14 @@ pub fn plan(batch: &Batch, roots: &[PathBuf], tabs: &[PathBuf]) -> Plan {
     out
 }
 
+/// Where the renames of `batch` took those of `paths` whose way is certain.
+fn moved_outside(mut batch: Batch, paths: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let uncertain = crate::watch::filter_replace_save_renames(&mut batch, paths);
+    batch.changes.clear();
+    let moved = plan(&batch, &[], paths).moved.into_iter();
+    moved.filter(|(i, _)| !uncertain.contains(i)).map(|(i, to)| (paths[i].clone(), to)).collect()
+}
+
 /// Computes folder and note invalidations for open index views directly from
 /// watcher events, regardless of library roots or search exclusions.
 pub fn index_changes_for_batch(
@@ -1063,6 +1071,14 @@ impl Shell {
                 self.apply_disk(id, Disk::Missing, window, cx);
             }
         }
+        // Notes only the history still knows; those in a tab go with it.
+        let mut remembered = Vec::new();
+        if !batch.renames.is_empty() {
+            let open = self.open_note_paths();
+            let mut closed = self.nav_history.paths();
+            closed.retain(|path| !open.iter().any(|o| same_path(o, path)));
+            remembered = moved_outside(batch.clone(), &closed);
+        }
         let mut moved_pairs = Vec::new();
         let mut moved_lazy_index_ids = Vec::new();
         let mut root_changed = false;
@@ -1101,6 +1117,8 @@ impl Shell {
             }
         }
         self.reread_lazy_headings(&batch, &moved_lazy_index_ids, cx);
+        remembered.extend_from_slice(&moved_pairs);
+        self.nav_history.follow_moves(|path| remembered.iter().find(|(from, _)| same_path(from, path)).map(|(_, to)| to.clone()));
         // One at a time: a second rename may start where the first one ended.
         for (from, to) in &plan.followed {
             let step = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];

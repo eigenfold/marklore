@@ -8,7 +8,7 @@ use marklore_core::i18n::{t, tf};
 
 use crate::{appshell::Opener, dialog::{ButtonTone, DialogButton, DialogFocus, ModalDialog}, editor::{Editor, OpenDisposition, OpenTarget},
     find::{FindInput, SearchEvent},
-    history::{HardwareNavDedup, NavBack, NavBackHardware, NavEntry, NavForward, NavForwardHardware, NavigationHistory},
+    history::{HardwareNavDedup, NavBack, NavBackHardware, NavEntry, NavForward, NavForwardHardware, NavTarget, NavigationHistory},
     outline::{OutlineView, compute_spy_current, dock_container, outline_panel_section, toggle_button as outline_toggle_button},
     settings::{LibraryPlacement, OutlinePlacement, Settings},
     settings_ui::{OpenSelect, PageId, SettingsPanelState, apply_setting_kv, row_select_options, search_rows},
@@ -455,11 +455,11 @@ impl Shell {
                 }
             }
             crate::editor::EditorEvent::HeadingJump { origin, dest } => {
-                if !self.replaying_history {
-                    self.nav_history.visit(
-                        NavEntry { tab_id: ed_id, anchor: dest.clone() },
-                        Some(NavEntry { tab_id: ed_id, anchor: origin.clone() }),
-                    );
+                if !self.replaying_history
+                    && let Some(target) = self.index_of(ed_id).and_then(|ix| self.tabs[ix].nav_target(cx))
+                {
+                    let origin = NavEntry { target: target.clone(), anchor: origin.clone() };
+                    self.nav_history.visit(NavEntry { target, anchor: dest.clone() }, Some(origin));
                     cx.notify();
                 }
             }
@@ -688,17 +688,22 @@ impl Shell {
         }
     }
 
-    pub(crate) fn can_navigate(&self, direction: i32) -> bool {
-        let active_id = self.editor().map(|e| e.entity_id());
-        self.active.is_some() && self.nav_history.can(direction, active_id, crate::settings::current().navigation_current_only)
+    pub(crate) fn can_navigate(&self, direction: i32, cx: &App) -> bool {
+        let shown = self.active_tab().and_then(|tab| tab.nav_target(cx));
+        self.active.is_some() && self.nav_history.can(direction, shown.as_ref(), crate::settings::current().navigation_current_only)
     }
 
-    fn nav_snapshot(&self, cx: &App) -> Option<NavEntry> {
-        let ed = self.editor()?;
-        Some(NavEntry {
-            tab_id: ed.entity_id(),
-            anchor: ed.read(cx).nav_anchor(None),
-        })
+    /// The history entry of the tab in front as it is, at the heading `id` if one was asked for.
+    pub(crate) fn nav_entry(&self, id: Option<String>, cx: &App) -> Option<NavEntry> {
+        let tab = self.active_tab()?;
+        Some(NavEntry { target: tab.nav_target(cx)?, anchor: tab.editor()?.read(cx).nav_anchor(id) })
+    }
+
+    /// The tab at `ix`, once `old`, now shows another file: so does its history.
+    pub(crate) fn follow_new_target(&mut self, ix: usize, old: Option<NavTarget>, cx: &App) {
+        if let (Some(old), Some(new)) = (old, self.tabs[ix].nav_target(cx)) {
+            self.nav_history.replace(&old, &new);
+        }
     }
 
     pub(crate) fn travel_history(&mut self, direction: i32, window: &mut Window, cx: &mut Context<Self>) {
@@ -709,20 +714,51 @@ impl Shell {
         {
             return;
         }
-        let snapshot = self.nav_snapshot(cx);
-        let Some(destination) = self.nav_history.go(direction, snapshot, crate::settings::current().navigation_current_only) else {
-            return;
-        };
-        let Some(ix) = self.index_of(destination.tab_id) else {
-            return;
-        };
-        self.replaying_history = true;
-        self.activate(ix, window, cx);
-        if let Some(ed) = self.tabs[ix].editor().cloned() {
-            ed.update(cx, |ed, cx| ed.restore_nav_anchor(&destination.anchor, window, cx));
+        let current_only = crate::settings::current().navigation_current_only;
+        loop {
+            let (from, shown) = (self.nav_history.cursor_index(), self.nav_entry(None, cx));
+            let Some(destination) = self.nav_history.go(direction, shown, current_only) else { break };
+            self.replaying_history = true;
+            let opened = self.show_again(&destination.target, window, cx);
+            if let Ok(Some(ix)) = &opened
+                && let Some(ed) = self.tabs[*ix].editor().cloned()
+            {
+                ed.update(cx, |ed, cx| ed.restore_nav_anchor(&destination.anchor, window, cx));
+            }
+            self.replaying_history = false;
+            match opened {
+                Ok(Some(_)) => break,
+                // Deleted outside: on to the next one.
+                Err(_) if !destination.target.path().is_some_and(Path::exists) => {
+                    self.nav_history.stay_at(from);
+                    self.nav_history.remove(&destination.target);
+                }
+                stopped => {
+                    self.nav_history.stay_at(from);
+                    if let Err(e) = stopped {
+                        self.show_toast(e, false, cx);
+                    }
+                    break;
+                }
+            }
         }
-        self.replaying_history = false;
         cx.notify();
+    }
+
+    /// Brings a note of the history to the front, opening it when its tab now holds another one.
+    fn show_again(&mut self, note: &NavTarget, window: &mut Window, cx: &mut Context<Self>) -> Result<Option<usize>, String> {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.nav_target(cx).as_ref() == Some(note)) {
+            self.activate(ix, window, cx);
+            return Ok(self.active);
+        }
+        let target = match note {
+            NavTarget::File(path) => OpenTarget::note(path),
+            NavTarget::Folder(path) => OpenTarget::Folder(path.clone()),
+            // Leaves the history with its tab.
+            NavTarget::Untitled(_) => return Ok(None),
+        };
+        let tab = self.open_target(target, OpenDisposition::Default, self.front_opener(), window, cx)?;
+        Ok(tab.and_then(|id| self.index_of_tab(id)))
     }
 
     pub(crate) fn hardware_navigate(
@@ -940,7 +976,7 @@ impl Shell {
     pub(crate) fn activate_with_reveal(&mut self, ix: usize, reveal_group: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending.is_some() { return; }
         let Some(ix) = self.ensure_tab_hydrated_for_activate(ix, window, cx) else { return; };
-        let origin = if self.replaying_history { None } else { self.nav_snapshot(cx) };
+        let origin = if self.replaying_history { None } else { self.nav_entry(None, cx) };
         if self.active != Some(ix) {
             self.leave_proposal_review(window, cx);
             if let Some(old) = self.editor().cloned() {
@@ -963,12 +999,9 @@ impl Shell {
             self.tab_scroll.scroll_to_item(item_ix);
         }
         if !self.replaying_history {
-            if let Some(ed) = self.tabs[ix].editor() {
-                let dest_id = ed.entity_id();
-                let dest_anchor = ed.read(cx).nav_anchor(None);
-                self.nav_history.visit(NavEntry { tab_id: dest_id, anchor: dest_anchor }, origin);
-            } else {
-                self.nav_history.update(origin);
+            match self.nav_entry(None, cx) {
+                Some(shown) => self.nav_history.visit(shown, origin),
+                None => self.nav_history.update(origin),
             }
         }
         self.follow_active_tree(cx);
@@ -1040,6 +1073,7 @@ impl Shell {
             self.abort_save_close(true, true, window, cx);
         }
         let closing_ed = self.tabs[ix].editor_id();
+        let closing_note = self.tabs[ix].nav_target(cx);
         let closing_group = crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
         let menu_had_focus = self
             .tab_ext
@@ -1062,9 +1096,11 @@ impl Shell {
         self.schedule_session_save(cx);
         if let Some(ed_id) = closing_ed {
             self.drop_proposal_tab(ed_id, cx);
-            self.nav_history.remove(ed_id);
             #[cfg(feature = "shot")]
             crate::diagram_view::clear_editor_paint_state(ed_id);
+        }
+        if let Some(note) = closing_note {
+            self.nav_history.remove(&note);
         }
         self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != closing_id);
         let only_start = should_collapse_only_start(&self.tabs, Tab::is_start);
@@ -2875,7 +2911,7 @@ mod tests {
                 });
                 s.open_start_tab(w, cx);
                 assert!(s.editor().is_none());
-                assert!(s.can_navigate(-1));
+                assert!(s.can_navigate(-1, cx));
             })
             .unwrap();
         cx.run_until_parked();

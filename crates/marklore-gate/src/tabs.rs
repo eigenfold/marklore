@@ -13,7 +13,7 @@ use gpui::{AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, 
 
 use marklore_core::i18n::{t, t_plural, tf};
 
-use crate::{ctxmenu::OpenContextMenu, editor::Editor, icons::{self, Icon}, shell::Shell,
+use crate::{ctxmenu::OpenContextMenu, editor::Editor, history::NavTarget, icons::{self, Icon}, shell::Shell,
     shell_style::{radius, space, tabs as css, tabular_nums, ui_font},
     tabbar_ext::{
         DragSubject, MoveGroupLeft, MoveGroupRight, MoveTabLeft, MoveTabRight, TabActivate,
@@ -348,6 +348,19 @@ impl Tab {
 
     pub(crate) fn is_start(&self) -> bool {
         matches!(self.body, TabBody::Start)
+    }
+
+    /// What the history remembers of this tab.
+    pub(crate) fn nav_target(&self, cx: &App) -> Option<NavTarget> {
+        if self.is_start() {
+            None
+        } else if self.untitled {
+            Some(NavTarget::Untitled(self.id))
+        } else if self.is_generated_folder(cx) {
+            Some(NavTarget::Folder(self.path.clone()))
+        } else {
+            Some(NavTarget::File(self.path.clone()))
+        }
     }
 
     pub(crate) fn is_generated_folder(&self, cx: &App) -> bool {
@@ -1557,8 +1570,8 @@ fn topbar_kb_wrap(
 
 fn history_controls(shell: &mut Shell, window: &Window, cx: &mut Context<Shell>) -> AnyElement {
     let p = crate::theme::palette();
-    let can_back = shell.can_navigate(-1);
-    let can_fwd = shell.can_navigate(1);
+    let can_back = shell.can_navigate(-1, cx);
+    let can_fwd = shell.can_navigate(1, cx);
     let mut btn = |id: &'static str, ic: Icon, tip: SharedString, enabled: bool, dir: i32| {
         let mut b = icons::standard_icon_box(id, ic, p.ink)
             .tooltip(crate::tooltip::Tooltip::text(tip));
