@@ -104,8 +104,8 @@ pub(super) fn render_repair_dialog_card(
     let title = marklore_core::i18n::tf!("“{}”不存在", dlg.opts.name);
     let desc = marklore_core::i18n::tf!("这个链接指向 {}，那里没有文件。", dlg.opts.rel);
 
-    let sm = crate::shell_style::typography::CHROME_SM;
-    let md = crate::shell_style::typography::CHROME_MD;
+    let sm = crate::shell_style::ui_scale().sm;
+    let md = crate::shell_style::ui_scale().md;
     let mut body = div()
         .flex()
         .flex_col()

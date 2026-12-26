@@ -15,7 +15,7 @@ use marklore_core::i18n::{t, tf};
 
 use crate::editor::toolbar::markdown::TableShape;
 use crate::icons::{self, Icon};
-use crate::shell_style::{elevation, layout, radius, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{elevation, layout, radius, space, tabular_nums, ui_font};
 
 actions!(table_picker, [PickUp, PickDown, PickLeft, PickRight, PickHome, PickConfirm, PickTab, PickShiftTab, PickClose, PickHeader]);
 
@@ -216,7 +216,7 @@ impl Picker {
     pub(crate) fn panel_size(&self) -> Size<Pixels> {
         let (gc, gr) = self.grid();
         let span = |n: usize| n as f32 * CELL + (n.saturating_sub(1)) as f32 * GAP;
-        let label_h = typography::CHROME_SM.line_height;
+        let label_h = crate::shell_style::ui_scale().sm.line_height;
         let border = 2.0;
         size(
             px(span(gc) + 2.0 * PAD + border),
@@ -355,7 +355,7 @@ impl Render for TablePicker {
             }
             grid = grid.child(row);
         }
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let label = div()
             .text_size(px(sm.size))
             .line_height(px(sm.line_height))
@@ -381,7 +381,7 @@ impl Render for TablePicker {
             .when(ring(PickFocus::Custom), |d| d.bg(p.hover).child(crate::ctxmenu::menu_row_focus_ring()))
             .child(div().whitespace_nowrap().child(t("自定义尺寸…")))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Custom)));
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let panel = elevation::apply_depth(
             div()
                 .id("table-picker")

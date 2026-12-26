@@ -14,7 +14,7 @@ use marklore_core::treeops;
 
 use crate::icons::{self, Icon};
 use crate::shell::Shell;
-use crate::shell_style::{focus, radius, sidebar as css, space, tabular_nums, typography};
+use crate::shell_style::{focus, radius, sidebar as css, space, tabular_nums};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IndexBtnKeyAction {
@@ -114,7 +114,7 @@ pub(super) fn render_missing_pill(
     left_margin: bool,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let tip = marklore_core::i18n::tf!("{count} 项不存在，打开目录页修复", count => count);
     div()
         .id(id)
@@ -232,7 +232,7 @@ pub(super) fn render_focus_bar(
     #[cfg(feature = "shot")] focus_header_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let focus_missing = index_info.map_or(0, |(_, n)| n);
     let focus_idx_label =
         folder_index_button_label(index_info.map(|(n, _)| n), true, is_root, outside);

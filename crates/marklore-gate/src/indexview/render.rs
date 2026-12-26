@@ -18,7 +18,7 @@ use crate::indexrow;
 use crate::linkpreview::ContentsRow;
 use crate::motion;
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{elevation, focus, index_page as ix_css, radius, sidebar, space, typography, ui_font};
+use crate::shell_style::{elevation, focus, index_page as ix_css, radius, sidebar, space, ui_font};
 use crate::theme::{self, Palette};
 use super::*;
 
@@ -124,7 +124,7 @@ fn render_slot_inner(
     match slot {
         IndexSlot::Loading => {
             let p = theme::palette();
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
             let mut el = div()
                 .w_full()
@@ -148,7 +148,7 @@ fn render_slot_inner(
         }
         IndexSlot::Empty(msg) => {
             let p = theme::palette();
-            let md = typography::CHROME_MD;
+            let md = crate::shell_style::ui_scale().md;
             div()
                 .w_full()
                 .max_w(col_w)
@@ -279,7 +279,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         .flatten();
     let mut gen_cta = (slot_ix == 0 && ix.generated_folder.is_some()).then(|| {
         let p = theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let ed_cta = this.clone();
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut btn = div()
@@ -479,7 +479,7 @@ pub(super) fn render_run_header(
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let line_h = run_header_line_h();
     let label = marklore_core::i18n::tf!("目录 · {count} 项", count => count);
     let mut tools = div()
@@ -1585,7 +1585,7 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] shot_target: Option<(Rc<RefCell<IndexShotBounds>>, String)>,
 ) -> gpui::Stateful<gpui::Div> {
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let hover_bg = if danger { p.danger_soft } else { p.paper };
     let hover_fg = if danger { p.danger } else { p.accent };
     let btn = div()
@@ -1953,7 +1953,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
     let p = theme::palette();
     let current_theme = theme::current();
     let origin = place_relocate_popover(menu.bounds, this_ed.list.viewport_bounds());
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
 
     let mut list_col = div()
         .id("ix-relocate-list")

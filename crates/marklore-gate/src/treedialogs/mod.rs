@@ -939,7 +939,7 @@ pub(super) fn render_checkbox(
     p: &crate::theme::Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let box_el = div()
         .relative()
         .size(px(crate::shell_style::space::S4))
@@ -1560,7 +1560,7 @@ impl Shell {
                 crate::tree::TreeEditing::Rename(folder.join(old_name))
             }
         };
-        let size = crate::settings::current().navigation_size as f32;
+        let size = crate::settings::ui_size_px() as f32;
         self.tree_input.update(cx, |f, cx| {
             f.set_placeholder("", cx);
             f.set_text_style(Some(size), false, cx);

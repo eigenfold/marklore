@@ -522,7 +522,7 @@ impl Render for TreeListView {
         let row_ctx = Rc::new(TreeRowRenderCtx {
             palette: crate::theme::palette(),
             ui_font: crate::shell_style::ui_font(cx),
-            nav_size: settings.navigation_size as f32,
+            nav_size: crate::settings::ui_size_px() as f32,
             search_exclude: settings.search_exclude,
             active_row_path: state.active_path().map(|p| tree_row_path(p).to_path_buf()),
             tree_focused: focus_handle.is_focused(window),

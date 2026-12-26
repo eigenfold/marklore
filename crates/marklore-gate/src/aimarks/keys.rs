@@ -10,7 +10,7 @@ use gpui::{
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::icons::{self, Icon};
 use crate::shell::Shell;
-use crate::shell_style::{focus, layout, radius, space, typography, ui_font};
+use crate::shell_style::{focus, layout, radius, space, ui_font};
 use crate::theme::{self, Palette, ProposalPalette};
 use crate::tooltip::Tooltip;
 
@@ -52,7 +52,7 @@ pub(crate) fn bar_color_for(kind: ChangeKind, rejected: bool, pp: &ProposalPalet
 
 pub(crate) fn state_pill(state: ChangeState, cx: &App) -> Option<gpui::AnyElement> {
     let pp = theme::proposal_palette();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let (label, bg, ink) = match state {
         ChangeState::Pending => return None,
         ChangeState::Accepted => (marklore_core::i18n::t("已接受"), pp.add_bg, pp.add_ink),
@@ -76,7 +76,7 @@ pub(crate) fn state_pill(state: ChangeState, cx: &App) -> Option<gpui::AnyElemen
 
 pub(crate) fn note_pill(note: &str, cx: &App) -> gpui::AnyElement {
     let p = theme::palette();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .flex_none()
         .px(px(space::S2))
@@ -230,7 +230,7 @@ pub(crate) fn bar_btn_styled(
 ) -> Stateful<Div> {
     let p = theme::palette();
     let pp = theme::proposal_palette();
-    let md = typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let (bg, border, fg, hover_bg, active_bg) = match tone {
         BarBtnTone::Primary => (p.accent, p.accent, p.paper, p.accent_hover, p.accent_hover),
         BarBtnTone::Secondary => (p.paper, p.line, p.ink, p.hover, p.pressed),
@@ -291,7 +291,7 @@ pub(crate) fn seg_btn(
     focused: bool,
 ) -> Stateful<Div> {
     let p = theme::palette();
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let mut b = div()
         .id(id)
         .flex_none()

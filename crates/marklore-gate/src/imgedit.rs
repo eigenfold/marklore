@@ -43,7 +43,7 @@ use crate::editor::Editor;
 use crate::find::{FindInput, FindInputEvent};
 use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side, record_bounds};
 use crate::icons::{self, Icon};
-use crate::shell_style::{layout, radius, space, typography, ui_font};
+use crate::shell_style::{layout, radius, space, ui_font};
 use crate::tooltip::Tooltip;
 
 /// An image about to be taken out, for the caret after it.
@@ -318,6 +318,14 @@ impl Editor {
         if self.img_edit.drag_paused_idle != pause {
             self.img_edit.drag_paused_idle = pause;
             self.list.pause_idle_measure(pause);
+        }
+    }
+
+    pub(crate) fn notify_inputs(&self, cx: &mut App) {
+        if let Some(bi) = &self.box_inputs {
+            bi.src.update(cx, |_, cx| cx.notify());
+            bi.alt.update(cx, |_, cx| cx.notify());
+            bi.title.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -1952,10 +1960,10 @@ fn image_bar_element(
     let has_layout_row = alone || reset || beside || take_out;
     let p = crate::theme::palette();
     let bp = crate::theme::bubble_palette();
-    let md = typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
 
     let mut box_col = div().flex().flex_col().gap(px(space::S1));
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     if let Some((src, alt, title)) = box_inputs {
         // One labelled, full-width input per row; the label column is fixed.
         let field = |input: &Entity<FindInput>, id: &'static str, label: &'static str, tip: &'static str| {

@@ -22,7 +22,7 @@ use crate::ctxmenu::{ListEdge, ListStep, MenuRow, menu_panel, step_list_cursor};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
-    editing_toolbar as geom, elevation, radius, space, typography, ui_font,
+    editing_toolbar as geom, elevation, radius, space, ui_font,
 };
 use crate::tooltip::Tooltip;
 
@@ -1102,7 +1102,7 @@ impl Render for ToolbarBar {
         }
         #[cfg(feature = "shot")]
         self.bounds.hits.borrow_mut().clear();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let mut index = 0;
         let (fill, border) = crate::theme::chrome_surface(
             "toolbar-theme", |p| p.bg.opacity(0.94), window, cx,

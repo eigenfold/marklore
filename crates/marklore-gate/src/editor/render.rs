@@ -1117,7 +1117,7 @@ impl Render for Editor {
                 d
             })
             .when_some(banner, |d, (color, text)| {
-                let sm = crate::shell_style::typography::CHROME_SM;
+                let sm = crate::shell_style::ui_scale().sm;
                 d.child(
                     div()
                         .px(px(crate::shell_style::space::S6))

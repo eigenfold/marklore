@@ -38,7 +38,7 @@ use crate::icons::{self, Icon};
 use crate::linkpreview::{ContentsRow, ContentsSurface};
 use crate::settings_ui::TemplateInput;
 use crate::shell::Shell;
-use crate::shell_style::{elevation, layout, radius, space, typography, ui_font};
+use crate::shell_style::{elevation, layout, radius, space, ui_font};
 use crate::tooltip::Tooltip;
 use crate::watch::Watcher;
 
@@ -1180,7 +1180,7 @@ impl Shell {
                     .min_w(px(size)).h(px(size)).rounded(px(radius::PILL))
                     .flex().items_center().justify_center()
                     .bg(p.accent)
-                    .text_color(p.paper).text_size(px(typography::CHROME_XS.size))
+                    .text_color(p.paper).text_size(px(crate::shell_style::ui_scale().xs.size))
                     .font_features(crate::shell_style::tabular_nums())
                     .when(count > 0, |d| d.px(px(space::S1)).child(count.to_string())))
             });
@@ -1269,7 +1269,7 @@ impl Shell {
 
     fn marks_surface(&self, panel: bool, has_input: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let ctx = if panel {
             "AiMarksPanel"
         } else if !has_input {
@@ -1315,7 +1315,7 @@ impl Shell {
 
     fn ai_mark_card(&self, card: &Card, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let mut body = div().flex().flex_col().gap(px(space::S2));
         let mut actions = div().flex().items_center().gap(px(space::S2));
         let (anchor, mark, follow_up) = match &card.kind {
@@ -1513,6 +1513,13 @@ impl Shell {
                 self.enter_proposal_review(&prop.id, window, cx);
             }
         }
+    }
+
+    pub(crate) fn notify_open_inputs(&self, cx: &mut App) {
+        if let Some(input) = self.card.as_ref().and_then(|c| c.input.as_ref()) {
+            input.update(cx, |_, cx| cx.notify());
+        }
+        self.proposals.update(cx, |p, cx| p.notify_open_inputs(cx));
     }
 
     pub(crate) fn remeasure_review_if_active(&self, tab_id: gpui::EntityId, cx: &mut Context<Self>) {
@@ -2140,7 +2147,7 @@ impl Shell {
 
     fn ai_marks_run_row(&self, run: &marks::RunSummary, cx: &mut Context<Self>) -> Div {
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let id = run.id.clone();
         let line = run_line_text(run);
         let box_el = div()
@@ -2220,9 +2227,9 @@ impl Shell {
 
     fn ai_marks_panel_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = crate::theme::palette();
-        let xs = typography::CHROME_XS;
-        let sm = typography::CHROME_SM;
-        let md = typography::CHROME_MD;
+        let xs = crate::shell_style::ui_scale().xs;
+        let sm = crate::shell_style::ui_scale().sm;
+        let md = crate::shell_style::ui_scale().md;
         let mut items: Vec<AnyElement> = Vec::new();
         let mut child_ix: HashMap<PanelFocus, usize> = HashMap::new();
         let close = keys::apply_outer_focus(
@@ -2514,7 +2521,7 @@ fn status(state: State) -> &'static str {
 
 /// Says that a mark's passage is gone from the note; its quote stays above.
 fn lost_line(selector: &'static str) -> Div {
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     div().debug_selector(move || selector.into())
         .text_size(px(sm.size)).line_height(px(sm.line_height))
         .text_color(crate::theme::palette().danger)
@@ -2535,7 +2542,7 @@ fn turn_text_and_highlight(prefix: &str, text: &str) -> (String, Range<usize>) {
 
 fn turn(owner: bool, text: String) -> Div {
     let p = crate::theme::palette();
-    let md = typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let prefix = if owner { t("你：") } else { t("AI：") };
     let (content, hl) = turn_text_and_highlight(prefix, &text);
     div().px(px(space::S2)).rounded(px(radius::SM))

@@ -95,7 +95,7 @@ mod suite {
     #[test]
     fn an_open_index_remeasures_for_navigation_size_and_keeps_the_place() {
         let mut settings = crate::settings::current();
-        settings.navigation_size = 10;
+        settings.ui_size = 10;
         crate::settings::set(settings.clone());
         let mut cx = TestAppContext::single();
         // More rows than the list measures while idle: the far ones keep their estimates.
@@ -121,13 +121,13 @@ mod suite {
         vcx.simulate_resize(size(px(1920.0), px(400.0)));
         vcx.run_until_parked();
         let (wide, generation, top, far) = state(vcx);
-        assert!(wide.note_px > small.note_px);
+        assert_eq!(wide.note_px, small.note_px);
         assert_eq!((wide.nav_size, far), (small.nav_size, sidebar::ROW));
         assert_eq!(top.item_ix, 100);
         assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5);
 
         // A new name size can rewrap excerpts, but a plain row keeps the tree height.
-        settings.navigation_size = 14;
+        settings.ui_size = 14;
         crate::settings::set(settings);
         vcx.update(|window, cx| {
             window.refresh();
@@ -250,7 +250,7 @@ mod suite {
         let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
         let resize = |vcx: &mut VisualTestContext, width: f32, nav: u16| {
             let mut settings = crate::settings::current();
-            settings.navigation_size = nav;
+            settings.ui_size = nav;
             crate::settings::set(settings);
             vcx.simulate_resize(size(px(width), px(400.0)));
             vcx.run_until_parked();

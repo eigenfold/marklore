@@ -302,7 +302,7 @@ pub(super) fn column(keys: AnyElement, narrow: bool) -> gpui::Div {
 
 pub(super) fn row_control(row: &RowDef, narrow: bool) -> AnyElement {
     let p = crate::theme::palette();
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .flex()
         .min_w_0()

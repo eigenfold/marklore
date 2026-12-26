@@ -44,7 +44,7 @@ use crate::find::FindInputEvent;
 use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::htmlstyle::rgba8_to_hsla;
 use crate::shell_style::focus::{self, Kind};
-use crate::shell_style::{frame_2, layout, radius, space, typography, ui_font};
+use crate::shell_style::{frame_2, layout, radius, space, ui_font};
 use crate::tooltip::Tooltip;
 
 const PICKER_W: f32 = 216.0;
@@ -577,7 +577,7 @@ impl Editor {
         let avoid = self.popup_avoid(Popup::ColorPicker);
         let spec = color_picker_spec(open.anchor, est, viewport, &avoid);
         let keyboard = focus::visible(window);
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
 
         let mut swatches = div()
             .flex()

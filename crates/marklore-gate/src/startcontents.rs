@@ -30,7 +30,7 @@ use marklore_core::treeops;
 use crate::indexrow;
 use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
-use crate::shell_style::{radius, sidebar, space, start as css, typography, ui_font};
+use crate::shell_style::{radius, sidebar, space, start as css, ui_font};
 
 /// Read again when shown after this long (the library changes on disk).
 const FRESH_SECS: u64 = 2;
@@ -742,7 +742,7 @@ impl StartContents {
             pending_expand_key: None,
             fold_rev: 0,
             last_had_library: None,
-            nav_size: crate::settings::with_current(|s| s.navigation_size as f32),
+            nav_size: crate::settings::ui_size_px() as f32,
             cached_vp_h: crate::motion::FOLD_SHORT_PX,
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
@@ -1421,16 +1421,16 @@ impl StartContents {
                 };
                 let slot0_h = if library {
                     css::LIB_TOP
-                        + typography::CHROME_LG.line_height
+                        + crate::shell_style::ui_scale().lg.line_height
                         + css::SECTION_GAP
                         + css::LIB_ACTION_H
                         + recent_h
                         + css::SECTION_GAP
-                        + typography::CHROME_SM.line_height
+                        + crate::shell_style::ui_scale().sm.line_height
                         + css::CONTENTS_HEAD_GAP
                 } else {
                     css::TOP
-                        + typography::CHROME_LG.line_height
+                        + crate::shell_style::ui_scale().lg.line_height
                         + css::SECTION_GAP
                         + (css::ACTION_H * 4.0)
                         + (css::LIST_GAP * 3.0)
@@ -1824,7 +1824,7 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
-        let nav_size = crate::settings::with_current(|s| s.navigation_size as f32);
+        let nav_size = crate::settings::ui_size_px() as f32;
         let resized = self.nav_size != nav_size;
         if resized {
             self.nav_size = nav_size;
@@ -3390,7 +3390,7 @@ mod tests {
         use gpui::{ListOffset, size};
 
         let mut settings = crate::settings::current();
-        settings.navigation_size = 10;
+        settings.ui_size = 10;
         settings.body_size = 9;
         crate::settings::set(settings.clone());
         let dir = fixture("rescale");
@@ -3436,7 +3436,7 @@ mod tests {
         assert_eq!(top.item_ix, 100);
         assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5);
 
-        settings.navigation_size = 14;
+        settings.ui_size = 14;
         crate::settings::set(settings);
         vcx.update(|window, cx| {
             window.refresh();

@@ -942,6 +942,29 @@ impl Editor {
         self.find_input.update(cx, |_, cx| cx.notify());
         self.link_input.update(cx, |_, cx| cx.notify());
         self.color_input.update(cx, |_, cx| cx.notify());
+        self.prop_key_input.update(cx, |_, cx| cx.notify());
+        self.prop_value_input.update(cx, |_, cx| cx.notify());
+        if let Some(f) = &self.find {
+            f.replace_input.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(form) = &self.toolbar.form {
+            form.first.update(cx, |_, cx| cx.notify());
+            if let Some(second) = &form.second {
+                second.update(cx, |_, cx| cx.notify());
+            }
+        }
+        self.img_edit.notify_inputs(cx);
+        if let Some(m) = &self.ctx_menu {
+            m.view.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(ix) = &self.index_view {
+            if let Some(te) = &ix.title_edit {
+                te.input.update(cx, |_, cx| cx.notify());
+            }
+            if let Some(np) = &ix.new_page {
+                np.input.update(cx, |_, cx| cx.notify());
+            }
+        }
         if !self.can_format() {
             self.color_picker.open = None;
             self.link_box = None;

@@ -244,8 +244,8 @@ impl Editor {
             .flex()
             .flex_col();
 
-        let md = crate::shell_style::typography::CHROME_MD;
-        let xs = crate::shell_style::typography::CHROME_XS;
+        let md = crate::shell_style::ui_scale().md;
+        let xs = crate::shell_style::ui_scale().xs;
         let peek_entity = self.note_peek();
         let list_id = cx.entity_id();
         for (ix, item) in self.link_picker.items.iter().enumerate() {

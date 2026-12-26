@@ -1496,7 +1496,7 @@ impl Editor {
                 }
             }))
             .when_some(save_banner, |d, (color, text)| {
-                let sm = crate::shell_style::typography::CHROME_SM;
+                let sm = crate::shell_style::ui_scale().sm;
                 d.child(
                     div()
                         .px(px(crate::shell_style::space::S6))
@@ -1935,12 +1935,12 @@ pub(crate) fn visible_modes_for(is_diff: bool, is_gen: bool, show_source: bool) 
 /// The segments of the switch for this note, each with its width: the label
 /// between its paddings, and never less than `SEGMENT_MIN`.
 fn switch_segments(ed: &Editor, window: &Window, cx: &App) -> (Vec<Mode>, Vec<f32>) {
-    use crate::shell_style::{chrome_text_width, space, typography};
+    use crate::shell_style::{chrome_text_width, space};
     const SEGMENT_MIN: f32 = 48.0;
     let show_source = crate::settings::with_current(|s| s.show_source_button);
     visible_modes_for(ed.is_diff(), ed.is_generated_index(), show_source)
         .map(|m| {
-            let label = chrome_text_width(m.label(), typography::CHROME_SM, window, cx);
+            let label = chrome_text_width(m.label(), crate::shell_style::ui_scale().sm, window, cx);
             (m, (label + 2.0 * space::S2).max(SEGMENT_MIN))
         })
         .unzip()
@@ -1954,13 +1954,13 @@ pub(crate) fn mode_switch_width(editor: &Entity<Editor>, window: &Window, cx: &A
 }
 
 pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: &App) -> Option<AnyElement> {
-    use crate::shell_style::{radius, space, typography};
+    use crate::shell_style::{radius, space};
     let ed = editor?.clone();
     let ed_r = ed.read(cx);
     let current = ed_r.modes.mode;
     let (visible, widths) = switch_segments(ed_r, window, cx);
     let p = crate::theme::palette();
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let animate = crate::motion::enabled(cx);
     let indicator = visible.iter().position(|&m| m == current);
     let segment = |(m, width): (Mode, f32)| {

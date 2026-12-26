@@ -644,9 +644,10 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     None => "closed".to_string(),
                 };
                 format!(
-                    "{panel} | body_size={} preview_size={} theme={} language={} active_lang={} typeface={} weight={} reading_style={} column_width={} table_style={} table_width={} library_placement={} outline_placement={} show_breadcrumb={} navigation_size={} tab_size={} link_preview={} smooth_scroll={} type_markdown={} export_toc={} reading_format={} new_note_properties={} stamp_modified={} property_template={:?}",
+                    "{panel} | body_size={} preview_size={} ui_size={} theme={} language={} active_lang={} typeface={} weight={} reading_style={} column_width={} table_style={} table_width={} library_placement={} outline_placement={} show_breadcrumb={} link_preview={} smooth_scroll={} type_markdown={} export_toc={} reading_format={} new_note_properties={} stamp_modified={} property_template={:?}",
                     cfg.body_size,
                     cfg.preview_size,
+                    cfg.ui_size,
                     cfg.theme.as_str(),
                     cfg.language.as_str(),
                     marklore_core::i18n::lang().as_str(),
@@ -659,8 +660,6 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     cfg.library_placement.as_str(),
                     cfg.outline_placement.as_str(),
                     cfg.show_breadcrumb,
-                    cfg.navigation_size,
-                    cfg.tab_size,
                     cfg.link_preview.as_str(),
                     cfg.smooth_scroll.as_str(),
                     cfg.type_markdown,

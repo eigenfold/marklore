@@ -163,7 +163,7 @@ impl Editor {
         let empty_pop = pop_open && shown_tex.trim().is_empty();
         let inner = if empty_pop {
             let p = crate::theme::palette();
-            let xs = crate::shell_style::typography::CHROME_XS;
+            let xs = crate::shell_style::ui_scale().xs;
             div()
                 .relative()
                 .w_full()

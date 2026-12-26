@@ -158,7 +158,7 @@ pub(super) fn row_control(
 
 fn quiet(text: impl Into<gpui::SharedString>) -> AnyElement {
     let p = crate::theme::palette();
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .w_full()
         .text_size(px(xs.size))
@@ -177,7 +177,7 @@ fn libraries(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let roots = ai_settings::known_roots();
     if roots.is_empty() {
         return quiet(t("尚未添加笔记库"));
@@ -263,7 +263,7 @@ fn connections(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let snapshot = ai_settings::snapshot();
     if snapshot.connections.is_empty() {
         return quiet(t("找不到 AI 助手的设置位置"));

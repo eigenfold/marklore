@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU8, AtomicU32};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
@@ -22,11 +22,34 @@ pub const PREVIEW_SIZE_DEFAULT: u16 = 18;
 pub const SPLIT_MIN: u16 = 25;
 pub const SPLIT_MAX: u16 = 75;
 pub const SPLIT_DEFAULT: u16 = 50;
-pub const NAV_SIZE_MIN: u16 = 10;
-pub const NAV_SIZE_MAX: u16 = 14;
-pub const TAB_SIZE_MIN: u16 = 10;
-pub const TAB_SIZE_MAX: u16 = 13;
+pub const UI_SIZE_MIN: u16 = 10;
+pub const UI_SIZE_MAX: u16 = 14;
+pub const UI_SIZE_DEFAULT: u16 = 12;
 pub const PROPERTY_TEMPLATE_MAX_UTF16: usize = 2000;
+
+#[cfg(not(test))]
+static UI_SIZE_PX: AtomicU8 = AtomicU8::new(UI_SIZE_DEFAULT as u8);
+// In tests, of the thread's own window, like `CURRENT`.
+#[cfg(test)]
+thread_local! {
+    static UI_SIZE_PX: std::cell::Cell<u8> = const { std::cell::Cell::new(UI_SIZE_DEFAULT as u8) };
+}
+
+pub(crate) fn set_ui_size_px(size: u16) {
+    let clamped = size.clamp(UI_SIZE_MIN, UI_SIZE_MAX) as u8;
+    #[cfg(not(test))]
+    UI_SIZE_PX.store(clamped, Ordering::Relaxed);
+    #[cfg(test)]
+    UI_SIZE_PX.set(clamped);
+}
+
+pub(crate) fn ui_size_px() -> u16 {
+    #[cfg(not(test))]
+    let sz = UI_SIZE_PX.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let sz = UI_SIZE_PX.get();
+    (sz as u16).clamp(UI_SIZE_MIN, UI_SIZE_MAX)
+}
 
 #[cfg(not(test))]
 static WIDE_COLUMN_BITS: AtomicU32 = AtomicU32::new(0);
@@ -68,8 +91,10 @@ fn parse_legacy_preview_zoom(val: &str) -> u16 {
 struct LegacySizes {
     has_body_size: bool,
     has_preview_size: bool,
+    has_ui_size: bool,
     zoom: Option<u16>,
     preview_zoom: Option<u16>,
+    navigation_size: Option<u16>,
 }
 
 fn apply_legacy_sizes(s: &mut Settings, legacy: LegacySizes) {
@@ -85,6 +110,11 @@ fn apply_legacy_sizes(s: &mut Settings, legacy: LegacySizes) {
         s.preview_size = (base * zoom_factor * preview_factor)
             .round()
             .clamp(PREVIEW_SIZE_MIN as f64, PREVIEW_SIZE_MAX as f64) as u16;
+    }
+    if !legacy.has_ui_size
+        && let Some(nav) = legacy.navigation_size
+    {
+        s.ui_size = nav.clamp(UI_SIZE_MIN, UI_SIZE_MAX);
     }
 }
 
@@ -1126,13 +1156,12 @@ pub struct Settings {
     pub outline_placement: OutlinePlacement,
     pub outline_anchors: OutlineAnchorsMode,
     pub show_breadcrumb: bool,
-    pub navigation_size: u16,
+    pub ui_size: u16,
     // Electron navigationScope ("current": back/forward stay in the note)
     // and showHistoryButtons (the topbar's back/forward buttons).
     pub navigation_current_only: bool,
     pub show_history_buttons: bool,
     pub group_counts: bool,
-    pub tab_size: u16,
     pub link_preview: LinkPreviewMode,
     pub index_excerpt: IndexExcerptMode,
     pub smooth_scroll: SmoothScrollMode,
@@ -1339,11 +1368,10 @@ impl Default for Settings {
             outline_placement: OutlinePlacement::Right,
             outline_anchors: OutlineAnchorsMode::Referenced,
             show_breadcrumb: true,
-            navigation_size: 12,
+            ui_size: UI_SIZE_DEFAULT,
             navigation_current_only: false,
             show_history_buttons: false,
             group_counts: false,
-            tab_size: 11,
             link_preview: LinkPreviewMode::Hover,
             index_excerpt: IndexExcerptMode::Below,
             smooth_scroll: SmoothScrollMode::All,
@@ -1589,16 +1617,16 @@ impl Settings {
                 "group_counts" => {
                     s.group_counts = matches!(val, "true" | "1" | "on");
                 }
-                "navigation_size" => {
+                "ui_size" | "uiSize" => {
+                    legacy.has_ui_size = true;
                     if let Ok(n) = val.parse::<u16>() {
-                        s.navigation_size = n.clamp(NAV_SIZE_MIN, NAV_SIZE_MAX);
+                        s.ui_size = n.clamp(UI_SIZE_MIN, UI_SIZE_MAX);
                     }
                 }
-                "tab_size" => {
-                    if let Ok(n) = val.parse::<u16>() {
-                        s.tab_size = n.clamp(TAB_SIZE_MIN, TAB_SIZE_MAX);
-                    }
+                "navigation_size" | "navigationSize" => {
+                    legacy.navigation_size = val.parse::<u16>().ok();
                 }
+                "tab_size" | "tabSize" => {}
                 "link_preview" => s.link_preview = LinkPreviewMode::from_setting(val),
                 "index_excerpt" | "indexExcerpt" => {
                     s.index_excerpt = IndexExcerptMode::from_setting(val);
@@ -1755,11 +1783,10 @@ impl Settings {
              outline_placement={}\n\
              outline_anchors={}\n\
              show_breadcrumb={}\n\
-             navigation_size={}\n\
+             ui_size={}\n\
              navigation_scope={}\n\
              history_buttons={}\n\
              group_counts={}\n\
-             tab_size={}\n\
              link_preview={}\n\
              index_excerpt={}\n\
              smooth_scroll={}\n\
@@ -1814,11 +1841,10 @@ impl Settings {
             self.outline_placement.as_str(),
             self.outline_anchors.as_str(),
             self.show_breadcrumb,
-            self.navigation_size,
+            self.ui_size,
             if self.navigation_current_only { "current" } else { "all" },
             if self.show_history_buttons { "visible" } else { "hidden" },
             self.group_counts,
-            self.tab_size,
             self.link_preview.as_str(),
             self.index_excerpt.as_str(),
             self.smooth_scroll.as_str(),
@@ -2313,6 +2339,7 @@ pub fn with_current<R>(f: impl FnOnce(&Settings) -> R) -> R {
 }
 
 pub fn set(next: Settings) {
+    set_ui_size_px(next.ui_size);
     marklore_core::read::set_cjk_emphasis(next.cjk_emphasis);
     let changed = with_store(|store| {
         let mut current = store.write().unwrap();
@@ -2354,11 +2381,10 @@ mod tests {
         s.library_placement = LibraryPlacement::Right;
         s.outline_placement = OutlinePlacement::Left;
         s.show_breadcrumb = false;
-        s.navigation_size = 14;
+        s.ui_size = 14;
         s.navigation_current_only = true;
         s.show_history_buttons = true;
         s.group_counts = true;
-        s.tab_size = 13;
         s.link_preview = LinkPreviewMode::Ctrl;
         s.index_excerpt = IndexExcerptMode::Hover;
         s.smooth_scroll = SmoothScrollMode::Touchpad;
@@ -2491,8 +2517,7 @@ mod tests {
         assert_eq!(parsed.library_placement, LibraryPlacement::Left);
         assert_eq!(parsed.outline_placement, OutlinePlacement::Right);
         assert!(parsed.show_breadcrumb);
-        assert_eq!(parsed.navigation_size, 14);
-        assert_eq!(parsed.tab_size, 10);
+        assert_eq!(parsed.ui_size, 14);
         assert_eq!(parsed.link_preview, LinkPreviewMode::Hover);
         assert_eq!(parsed.index_excerpt, IndexExcerptMode::Below);
         assert_eq!(Settings::parse("index_excerpt=hover\n").index_excerpt, IndexExcerptMode::Hover);
@@ -3039,15 +3064,17 @@ mod tests {
         assert_eq!(Settings::parse("preview_size=99\n").preview_size, PREVIEW_SIZE_MAX);
         assert_eq!(Settings::parse("preview_size=nope\n").preview_size, PREVIEW_SIZE_DEFAULT);
 
-        // Owner's old file: zoom=50, preview_zoom=50, typeface=kai -> body=9, preview=5 (4.5 rounded up).
-        let owner = Settings::parse("zoom=50\npreview_zoom=50\ntypeface=kai\n");
+        // Owner's old file: zoom=50, preview_zoom=50, typeface=kai, navigation_size=10, tab_size=10 -> 9, 5, 10.
+        let owner = Settings::parse("zoom=50\npreview_zoom=50\ntypeface=kai\nnavigation_size=10\ntab_size=10\n");
         assert_eq!(owner.body_size, 9);
         assert_eq!(owner.preview_size, 5);
+        assert_eq!(owner.ui_size, 10);
         assert!(owner.unknown_keys.is_empty());
-        // Serif pairing uses legacy base 16 instead of 18, independent of key order.
-        let serif = Settings::parse("zoom=100\npreviewZoom=50\ntypeface=serif\n");
+        // Serif pairing uses legacy base 16 instead of 18; Electron camelCase keys convert alike.
+        let serif = Settings::parse("zoom=100\npreviewZoom=50\ntypeface=serif\nnavigationSize=13\ntabSize=11\n");
         assert_eq!(serif.body_size, 16);
         assert_eq!(serif.preview_size, 8);
+        assert_eq!(serif.ui_size, 13);
         assert!(serif.unknown_keys.is_empty());
         // Legacy preview_zoom clamps to 50..=200 before multiplying; 0 or invalid falls back to 100%.
         assert_eq!(Settings::parse("preview_zoom=20\n").preview_size, 9);
@@ -3056,21 +3083,26 @@ mod tests {
         assert_eq!(Settings::parse("preview_zoom=0\n").preview_size, 18);
         assert_eq!(Settings::parse("preview_zoom=nope\n").preview_size, 18);
         // New keys win over legacy keys when both are present.
-        let both = Settings::parse("body_size=15\npreview_size=11\nzoom=200\npreview_zoom=50\n");
+        let both = Settings::parse("body_size=15\npreview_size=11\nui_size=13\nzoom=200\npreview_zoom=50\nnavigation_size=10\ntab_size=10\n");
         assert_eq!(both.body_size, 15);
         assert_eq!(both.preview_size, 11);
+        assert_eq!(both.ui_size, 13);
         assert!(both.unknown_keys.is_empty());
-        // Partial legacy keys: only preview_zoom converts preview_size, body_size stays default.
+        // Partial legacy keys: only preview_zoom converts preview_size; others stay default.
         let partial = Settings::parse("preview_zoom=120\n");
         assert_eq!(partial.body_size, BODY_SIZE_DEFAULT);
         assert_eq!(partial.preview_size, 22);
+        assert_eq!(partial.ui_size, UI_SIZE_DEFAULT);
         // Serialized output writes only the new keys.
         let ser = owner.serialize();
         assert!(ser.contains("body_size=9\n"));
         assert!(ser.contains("preview_size=5\n"));
+        assert!(ser.contains("ui_size=10\n"));
         assert!(!ser.contains("\nzoom="));
         assert!(!ser.starts_with("zoom="));
         assert!(!ser.contains("preview_zoom="));
+        assert!(!ser.contains("navigation_size="));
+        assert!(!ser.contains("tab_size="));
 
         let dir = std::env::temp_dir().join(format!("marklore-settings-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

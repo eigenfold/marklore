@@ -570,7 +570,7 @@ fn render_font_state_line(
     cx: &Context<Shell>,
 ) -> Option<AnyElement> {
     let p = crate::theme::palette();
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let ids = preset_packs(key, choice_value);
     let state = choice_state(ids);
     let mut lines: Vec<AnyElement> = Vec::new();
@@ -771,8 +771,8 @@ fn render_font_select_control(
 
 fn render_font_packs(focus: &mut FocusCollector, cx: &Context<Shell>) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::typography::CHROME_MD;
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let md = crate::shell_style::ui_scale().md;
+    let xs = crate::shell_style::ui_scale().xs;
     let mut list = div()
         .w_full()
         .pt(px(crate::shell_style::space::S1))

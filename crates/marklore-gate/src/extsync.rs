@@ -1604,14 +1604,14 @@ impl Shell {
     /// as docked chrome: a `panel` strip with a `line` under it, the message
     /// and three buttons.
     pub(crate) fn conflict_bar(&self, insets: crate::shell_style::ChromeInsets, cx: &Context<Self>) -> Option<AnyElement> {
-        use crate::shell_style::{layout, radius, space, typography};
+        use crate::shell_style::{layout, radius, space};
         let (_, c) = self.active_conflict()?;
         if c.hidden {
             return None;
         }
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
-        let md = typography::CHROME_MD;
+        let sm = crate::shell_style::ui_scale().sm;
+        let md = crate::shell_style::ui_scale().md;
         let left_clear = insets.left_toggle_clear.max(space::S3);
         let right_clear = insets.right_toggle_clear.max(space::S3);
         let handles = self.disk.conflict_handles(cx);

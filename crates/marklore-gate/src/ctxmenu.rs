@@ -43,7 +43,7 @@ use marklore_core::edit::Caret;
 use crate::editor::{Cut, Editor, Paste, SelectAll};
 use crate::floating::{mount_in_window, record_bounds};
 use crate::icons::{self, Icon};
-use crate::shell_style::{elevation, layout, motion, radius, space, typography, ui_font};
+use crate::shell_style::{elevation, layout, motion, radius, space, ui_font};
 
 actions!(
     ctx_menu,
@@ -203,7 +203,7 @@ pub(crate) fn menu_separator() -> Div {
 pub(crate) fn menu_panel(id: &'static str, cx: &App) -> Stateful<Div> {
     let theme = crate::theme::current();
     let p = crate::theme::palette_for(theme);
-    let md = typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     elevation::apply_depth(
         div()
             .id(id)
@@ -305,7 +305,7 @@ impl<'a> MenuRow<'a> {
 
     pub(crate) fn render(self) -> Stateful<Div> {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let is_checked = matches!(self.trail, MenuTrail::Check);
         let is_sel = !self.disabled && self.selected;
         let row_h = if self.detail.is_some() { DETAIL_ROW_H } else { ROW_H };
@@ -341,7 +341,7 @@ impl<'a> MenuRow<'a> {
         }
 
         if let Some(sub) = self.detail {
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             row = row.child(
                 div()
                     .flex_1()
@@ -384,7 +384,7 @@ impl<'a> MenuRow<'a> {
                 row = row.child(icons::icon(Icon::ChevronRight, icons::COMPACT_GLYPH, p.muted));
             }
             MenuTrail::Shortcut(sc) => {
-                let xs = typography::CHROME_XS;
+                let xs = crate::shell_style::ui_scale().xs;
                 row = row.child(
                     div()
                         .flex_none()

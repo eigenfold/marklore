@@ -562,7 +562,7 @@ fn render_find_bar_in_editor(
     );
 
     let theme = crate::theme::current();
-    let sm = crate::shell_style::typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let mono = crate::shell_style::mono_font(cx);
 
     let toggle_btn = |id: &'static str,

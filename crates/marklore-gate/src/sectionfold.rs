@@ -2344,7 +2344,7 @@ pub(crate) fn render_preview_section_decor(
                         .id(("preview-sec-summary", s))
                         .flex_none()
                         .cursor_pointer()
-                        .text_size(px(crate::shell_style::typography::CHROME_XS.size))
+                        .text_size(px(crate::shell_style::ui_scale().xs.size))
                         .text_color(p.muted)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| sum_cb(s, cx))

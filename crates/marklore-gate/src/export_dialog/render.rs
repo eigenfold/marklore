@@ -16,7 +16,7 @@ use crate::floating::{FloatSpec, Side, place_floating};
 use crate::icons::{self, Icon};
 use crate::indexrow::RowRole;
 use crate::settings::ExportThemePref;
-use crate::shell_style::{elevation, focus, layout, radius, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{elevation, focus, layout, radius, space, tabular_nums, ui_font};
 
 use super::{
     AdvancedDropdown, ExportInfoTip, HTML_FOLDS_INFO_TEXT, INFO_TIP_MAX_W, MultiExportCancel,
@@ -43,7 +43,7 @@ pub(super) fn place_advanced_dropdown(anchor: Bounds<Pixels>, count: usize, view
 }
 
 pub(super) fn place_export_info_tip(anchor: Bounds<Pixels>, viewport: Size<Pixels>) -> Point<Pixels> {
-    let est_h = 4.0 * typography::CHROME_SM.line_height + 2.0 * space::S1;
+    let est_h = 4.0 * crate::shell_style::ui_scale().sm.line_height + 2.0 * space::S1;
     place_floating(FloatSpec {
         inset: layout::TOOLTIP_CLAMP_MARGIN,
         inside: false,
@@ -89,7 +89,7 @@ impl MultiExportDialog {
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let box_el = div()
             .relative()
             .flex_none()
@@ -202,7 +202,7 @@ impl MultiExportDialog {
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let active = self.open_dropdown == Some(kind);
         let focused = !busy && self.kb_focus == Some(focus_target);
         let border = if active || focused { p.accent } else { p.line };
@@ -276,7 +276,7 @@ impl MultiExportDialog {
             AdvancedDropdown::PaperSize => self.paper_select_bounds.get()?,
         };
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let count = match kind {
             AdvancedDropdown::Theme => ExportThemePref::ALL.len(),
             AdvancedDropdown::PaperSize => PAPER_SIZES.len(),
@@ -408,7 +408,7 @@ impl MultiExportDialog {
 
     fn render_format_choice_group(&self, busy: bool, cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let focused = !busy && self.kb_focus == Some(MultiExportFocus::Format);
         let choices = self.format_choices();
 
@@ -479,7 +479,7 @@ impl MultiExportDialog {
 
     fn render_advanced_section(&self, busy: bool, cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        let xs = typography::CHROME_XS;
+        let xs = crate::shell_style::ui_scale().xs;
         let chevron = if self.advanced_open {
             Icon::ChevronDown
         } else {
@@ -582,7 +582,7 @@ impl MultiExportDialog {
 
     fn render_multi_preview(&self, card: Dialog, busy: bool, cx: &Context<Self>) -> Dialog {
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let is_picker = self.is_picker();
         let list_max_h = if is_picker {
             PICKER_LIST_MAX_H
@@ -667,7 +667,7 @@ impl MultiExportDialog {
                 move |range, _window, cx| {
                     let dlg = view.read(cx);
                     let p = crate::theme::palette();
-                    let sm = typography::CHROME_SM;
+                    let sm = crate::shell_style::ui_scale().sm;
                     range
                         .map(|row_ix| {
                             let item_ix = dlg.visible_rows.get(row_ix).copied().unwrap_or(row_ix);
@@ -863,8 +863,8 @@ impl Render for MultiExportDialog {
             self.start_plan(cx);
         }
         let p = crate::theme::palette();
-        let lg = typography::CHROME_LG;
-        let sm = typography::CHROME_SM;
+        let lg = crate::shell_style::ui_scale().lg;
+        let sm = crate::shell_style::ui_scale().sm;
         let busy = self.running.is_some() || self.prompting || self.is_planning();
         let is_single = self.is_single();
         let is_picker = self.is_picker();

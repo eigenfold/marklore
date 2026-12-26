@@ -28,7 +28,7 @@ use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::editor::Editor;
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
-use crate::shell_style::{breadcrumb as bcss, layout, radius, space, typography, ui_font};
+use crate::shell_style::{breadcrumb as bcss, layout, radius, space, ui_font};
 
 actions!(
     breadcrumb,
@@ -1138,8 +1138,8 @@ impl Editor {
             .flex_nowrap()
             .overflow_hidden()
             .font(ui_font(cx))
-            .text_size(px(typography::CHROME_XS.size))
-            .line_height(px(typography::CHROME_XS.line_height))
+            .text_size(px(crate::shell_style::ui_scale().xs.size))
+            .line_height(px(crate::shell_style::ui_scale().xs.line_height))
             .text_color(nc.bc_ink)
             .when(cfg!(feature = "shot"), |d| {
                 #[cfg(feature = "shot")]
@@ -1501,8 +1501,8 @@ impl Editor {
                 .items_center()
                 .gap(px(space::S2))
                 .cursor_pointer()
-                .text_size(px(typography::CHROME_MD.size))
-                .line_height(px(typography::CHROME_MD.line_height))
+                .text_size(px(crate::shell_style::ui_scale().md.size))
+                .line_height(px(crate::shell_style::ui_scale().md.line_height))
                 .text_color(if sib.current { p.accent } else { p.ink })
                 .hover(move |s| s.bg(p.hover))
                 .when(!peek_lit, |d| d.tooltip(crate::tooltip::Tooltip::text(sib.name.clone())))

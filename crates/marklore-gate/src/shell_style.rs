@@ -149,35 +149,75 @@ pub(crate) mod typography {
         pub weight_strong: FontWeight,
     }
 
-    pub const CHROME_XS: TypeStep = TypeStep {
-        size: 11.0,
-        line_height: 16.0,
+    pub const EYEBROW_TRACKING_EM: f32 = 0.06;
+}
+
+/// All interface text sizes derived from the single `ui_size` setting (one relaxed atomic load).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct UiScale {
+    pub ui: u16,
+    pub xs: typography::TypeStep,
+    pub sm: typography::TypeStep,
+    pub md: typography::TypeStep,
+    pub lg: typography::TypeStep,
+    pub brand_title_size: f32,
+    pub brand_title_lh: f32,
+    pub header_tracking: f32,
+    pub tab_initial_size: f32,
+    pub tab_initial_lh: f32,
+}
+
+pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
+    use gpui::FontWeight;
+    let u = ui_size as f32;
+    let xs_size = u - 1.0;
+    let sm_size = u;
+    let md_size = u + 1.0;
+    let lg_size = u + 4.0;
+    let xs = typography::TypeStep {
+        size: xs_size,
+        line_height: (xs_size * 1.45).round(),
         weight: FontWeight::NORMAL,
         weight_strong: FontWeight::NORMAL,
     };
-
-    pub const CHROME_SM: TypeStep = TypeStep {
-        size: 12.0,
-        line_height: 16.0,
+    let sm = typography::TypeStep {
+        size: sm_size,
+        line_height: (sm_size * 1.35).round(),
         weight: FontWeight::NORMAL,
         weight_strong: FontWeight::NORMAL,
     };
-
-    pub const CHROME_MD: TypeStep = TypeStep {
-        size: 13.0,
-        line_height: 20.0,
+    let md = typography::TypeStep {
+        size: md_size,
+        line_height: ((md_size * 1.5) / 2.0).round() * 2.0,
         weight: FontWeight::NORMAL,
         weight_strong: FontWeight::SEMIBOLD,
     };
-
-    pub const CHROME_LG: TypeStep = TypeStep {
-        size: 16.0,
-        line_height: 24.0,
+    let lg = typography::TypeStep {
+        size: lg_size,
+        line_height: (lg_size * 1.5).round(),
         weight: FontWeight::SEMIBOLD,
         weight_strong: FontWeight::SEMIBOLD,
     };
+    let brand_title_size = u * 2.0;
+    let brand_title_lh = (brand_title_size * 4.0 / 3.0).round();
+    let tab_initial_size = u + 1.0;
+    let tab_initial_lh = (tab_initial_size * 1.3).round();
+    UiScale {
+        ui: ui_size,
+        xs,
+        sm,
+        md,
+        lg,
+        brand_title_size,
+        brand_title_lh,
+        header_tracking: xs_size * typography::EYEBROW_TRACKING_EM,
+        tab_initial_size,
+        tab_initial_lh,
+    }
+}
 
-    pub const EYEBROW_TRACKING_EM: f32 = 0.06;
+pub(crate) fn ui_scale() -> UiScale {
+    ui_scale_for(crate::settings::ui_size_px())
 }
 
 /// Chrome spacing grid (`DESIGN.md` §5): `4 px` multiples only (`2 px` strictly
@@ -603,7 +643,7 @@ pub(crate) mod motion {
 #[allow(dead_code)]
 pub(crate) fn toast_frame(theme: Theme, cx: &App) -> gpui::Div {
     let p = palette_for(theme);
-    let md = typography::CHROME_MD;
+    let md = ui_scale().md;
     elevation::apply_depth(
         gpui::div()
             .px(px(space::S4))
@@ -654,9 +694,7 @@ pub(super) mod sidebar {
     pub const HEADER_HEIGHT: f32 = 32.;
     pub const HEADER_LEFT: f32 = 30.;
     pub const HEADER_RIGHT: f32 = 5.;
-    pub const HEADER_FONT: f32 = 11.;
     pub const HEADER_WEIGHT: FontWeight = FontWeight::NORMAL;
-    pub const HEADER_TRACKING: f32 = HEADER_FONT * 0.06;
     // layout.css .panel-controls, style.css .icon and .ui-icon.
     #[allow(dead_code)]
     pub const TOGGLE_LEFT: f32 = 4.;
@@ -680,8 +718,6 @@ pub(super) mod sidebar {
     pub const ARROW_SIZE: f32 = crate::icons::COMPACT_GLYPH;
     pub const ARROW_GAP: f32 = 2.;
     pub const DROP_LINE: f32 = super::space::INSET_HAIR;
-    #[allow(dead_code)]
-    pub const FONT: f32 = 12.; // layout.css --navigation-size (settings default).
     pub const ROW_WEIGHT: FontWeight = FontWeight::NORMAL; // layout.css #tree summary / .file
 }
 
@@ -714,12 +750,8 @@ pub(super) mod tabs {
         if active && viewport > SMALL_BAR { ACTIVE_MIN } else { MIN }
     }
     pub const RADIUS: f32 = radius::MD;
-    #[allow(dead_code)]
-    pub const FONT: f32 = 11.;
     pub const LABEL_WEIGHT: FontWeight = FontWeight::NORMAL;
     pub const ACTIVE_WEIGHT: FontWeight = FontWeight::NORMAL;
-    #[allow(dead_code)]
-    pub const LINE: f32 = FONT * 1.5;
     pub const LABEL_Y: f32 = space::S1;
     pub const LABEL_LEFT: f32 = space::S3;
     pub const LABEL_RIGHT: f32 = space::S1;
@@ -728,10 +760,6 @@ pub(super) mod tabs {
     pub const NARROW_RIGHT: f32 = 3.;
     pub const FADE: f32 = 9.;
     pub const INITIAL_ONLY: f32 = 32.;
-    #[allow(dead_code)]
-    pub const INITIAL_FONT: f32 = FONT + 1.;
-    #[allow(dead_code)]
-    pub const INITIAL_LINE: f32 = INITIAL_FONT * 1.3;
     pub const CLOSE: f32 = icons::COMPACT_BOX;
     pub const CLOSE_MARGIN: f32 = space::S1;
     pub const CLOSE_ICON: f32 = icons::COMPACT_GLYPH;
@@ -793,8 +821,6 @@ pub(super) mod outline {
 
 pub(super) mod breadcrumb {
     // breadcrumb.css .note-breadcrumb, .bc-item, .bc-sep, .breadcrumb-menu.
-    #[allow(dead_code)]
-    pub const FONT: f32 = 11.;
     pub const LINE: f32 = 20.;
     pub const ITEM_MAX_W: f32 = 240.;
     pub const SEP_W: f32 = 16.;
@@ -884,8 +910,6 @@ pub(crate) mod start {
     pub const CONTENTS_HEAD_GAP: f32 = 6.0;
     pub const LOGO_SIZE: f32 = layout::CONTROL_H;
     pub const BRAND_GAP: f32 = space::S3;
-    pub const BRAND_TITLE_SIZE: f32 = space::S6;
-    pub const BRAND_TITLE_LH: f32 = layout::CONTROL_H;
     pub const BRAND_SUBTITLE_GAP: f32 = space::S3;
 }
 
@@ -903,7 +927,6 @@ pub(crate) mod tab_preview {
     pub const PAGE_PAD_X: f32 = space::S3;
     pub const PAGE_PAD_Y: f32 = space::S2;
     pub const FADE_H: f32 = 28.0;
-    pub const NOTE_PX: f32 = 11.0;
     pub const MAX_BLOCKS: usize = 12;
     pub const OPEN_MS: u64 = 450;
     pub const FOLLOW_MS: u64 = 40;
@@ -937,18 +960,28 @@ mod tests {
 
     #[test]
     fn typography_and_grid_tokens_match_design_spec() {
-        assert_eq!(typography::CHROME_XS.size, 11.0);
-        assert_eq!(typography::CHROME_XS.line_height, 16.0);
-        assert_eq!(typography::CHROME_XS.weight_strong, FontWeight::NORMAL);
-        assert_eq!(typography::CHROME_SM.size, 12.0);
-        assert_eq!(typography::CHROME_SM.line_height, 16.0);
-        assert_eq!(typography::CHROME_SM.weight_strong, FontWeight::NORMAL);
-        assert_eq!(typography::CHROME_MD.size, 13.0);
-        assert_eq!(typography::CHROME_MD.line_height, 20.0);
-        assert_eq!(typography::CHROME_MD.weight_strong, FontWeight::SEMIBOLD);
-        assert_eq!(typography::CHROME_LG.size, 16.0);
-        assert_eq!(typography::CHROME_LG.line_height, 24.0);
-        assert_eq!(typography::CHROME_LG.weight, FontWeight::SEMIBOLD);
+        let ui = ui_scale_for(12);
+        assert_eq!(ui.xs.size, 11.0);
+        assert_eq!(ui.xs.line_height, 16.0);
+        assert_eq!(ui.xs.weight_strong, FontWeight::NORMAL);
+        assert_eq!(ui.sm.size, 12.0);
+        assert_eq!(ui.sm.line_height, 16.0);
+        assert_eq!(ui.sm.weight_strong, FontWeight::NORMAL);
+        assert_eq!(ui.md.size, 13.0);
+        assert_eq!(ui.md.line_height, 20.0);
+        assert_eq!(ui.md.weight_strong, FontWeight::SEMIBOLD);
+        assert_eq!(ui.lg.size, 16.0);
+        assert_eq!(ui.lg.line_height, 24.0);
+        assert_eq!(ui.lg.weight, FontWeight::SEMIBOLD);
+        assert_eq!(ui.brand_title_size, 24.0);
+        assert_eq!(ui.brand_title_lh, 32.0);
+        assert!((ui.header_tracking - 0.66).abs() < 1e-4);
+        assert_eq!(ui.tab_initial_size, 13.0);
+        assert_eq!(ui.tab_initial_lh, 17.0);
+        let ui10 = ui_scale_for(10);
+        assert_eq!((ui10.xs.size, ui10.sm.size, ui10.md.size, ui10.lg.size), (9.0, 10.0, 11.0, 14.0));
+        let ui14 = ui_scale_for(14);
+        assert_eq!((ui14.xs.size, ui14.sm.size, ui14.md.size, ui14.lg.size), (13.0, 14.0, 15.0, 18.0));
         assert_eq!(sidebar::HEADER_WEIGHT, FontWeight::NORMAL);
         assert_eq!(tabs::ACTIVE_WEIGHT, FontWeight::NORMAL);
         let tnum = tabular_nums();

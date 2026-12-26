@@ -31,7 +31,7 @@ use crate::editor::Editor;
 use crate::icons::{self, Icon};
 use crate::shell::{AfterClose, Shell};
 use crate::textblock::TextStyle;
-use crate::shell_style::{radius, start as css, typography};
+use crate::shell_style::{radius, start as css};
 
 actions!(
     app_shell,
@@ -739,7 +739,30 @@ impl Shell {
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
             ed.update(cx, |ed, cx| ed.take_body_size(body_size, cx));
         }
+        broadcast_settings_to_other_windows(Some(self.window_id()), cx);
         cx.notify();
+    }
+
+    pub(crate) fn notify_chrome_inputs(&self, cx: &mut Context<Self>) {
+        self.outline_view.update(cx, |_, cx| cx.notify());
+        self.start_contents.update(cx, |_, cx| cx.notify());
+        if let Some(search) = &self.search {
+            search.input.update(cx, |_, cx| cx.notify());
+        }
+        self.settings_search.update(cx, |_, cx| cx.notify());
+        self.tree_input.update(cx, |_, cx| cx.notify());
+        if let Some(gi) = &self.tab_ext.group_input {
+            gi.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(ti) = self.settings_panel.as_ref().and_then(|p| p.template_input.as_ref()) {
+            ti.update(cx, |_, cx| cx.notify());
+        }
+        self.ai_marks.notify_open_inputs(cx);
+    }
+
+    pub(crate) fn sync_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = crate::settings::current();
+        self.apply_settings_in_memory(&next, false, false, false, window, cx);
     }
 
     fn library_membership_changed(&mut self, cx: &mut Context<Self>) {
@@ -944,10 +967,10 @@ impl Shell {
         use crate::startcontents::{StartAction, StartFocus};
         let p = crate::theme::palette();
         let (md, sm, xs, lg) = (
-            typography::CHROME_MD,
-            typography::CHROME_SM,
-            typography::CHROME_XS,
-            typography::CHROME_LG,
+            crate::shell_style::ui_scale().md,
+            crate::shell_style::ui_scale().sm,
+            crate::shell_style::ui_scale().xs,
+            crate::shell_style::ui_scale().lg,
         );
         let action = |id: &'static str,
                       target: StartAction,
@@ -1183,8 +1206,8 @@ impl Shell {
                             .child(icons::brand_logo(css::LOGO_SIZE))
                             .child(
                                 div()
-                                    .text_size(px(css::BRAND_TITLE_SIZE))
-                                    .line_height(px(css::BRAND_TITLE_LH))
+                                    .text_size(px(crate::shell_style::ui_scale().brand_title_size))
+                                    .line_height(px(crate::shell_style::ui_scale().brand_title_lh))
                                     .font_weight(lg.weight_strong)
                                     .text_color(p.ink)
                                     .child("Marklore"),
@@ -1892,6 +1915,26 @@ impl Shell {
                 .render(&self.dialog_focus),
         )
     }
+}
+
+pub(crate) fn text_style_layout_changed(prev: &TextStyle, next: &TextStyle) -> bool {
+    prev.size != next.size
+        || prev.font != next.font
+        || prev.mono != next.mono
+        || (prev.line_height - next.line_height).abs() > 1e-4
+        || prev.cjk != next.cjk
+}
+
+pub(crate) fn broadcast_settings_to_other_windows(origin: Option<gpui::WindowId>, cx: &mut App) {
+    cx.defer(move |cx| {
+        for handle in cx.windows() {
+            if origin != Some(handle.window_id())
+                && let Some(wh) = handle.downcast::<Shell>()
+            {
+                let _ = wh.update(cx, |shell, window, cx| shell.sync_from_settings(window, cx));
+            }
+        }
+    });
 }
 
 #[cfg(test)]

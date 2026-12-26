@@ -29,7 +29,7 @@ use crate::dialog::{
 use crate::find::{FindInput, FindInputEvent};
 use crate::shell::{AfterClose, Shell};
 use crate::shell_style::{
-    layout, radius, space, tab_preview as css, tabs as tab_css, typography, ui_font,
+    layout, radius, space, tab_preview as css, tabs as tab_css, ui_font,
 };
 use crate::tabgroups::{
     GroupColor, MAX_NAME_CHARS, StripItem, TabGroup, assign_tab_to_group, drop_target,
@@ -1732,7 +1732,7 @@ impl Shell {
         }
         let mut style = self.style.clone();
         style.font = ui_font(cx);
-        style.size = px(typography::CHROME_MD.size);
+        style.size = px(crate::shell_style::ui_scale().md.size);
         style.line_height = 1.4;
         crate::theme::apply_to_text_style(&mut style, crate::theme::palette());
         let weak = cx.weak_entity();
@@ -1920,7 +1920,7 @@ impl Shell {
         let dlg = self.tab_ext.group_dialog.as_ref()?;
         let input = self.tab_ext.group_input.clone()?;
         let p = crate::theme::palette();
-        let sm = typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let title = match dlg.mode {
             GroupDialogMode::CreateForTab(_) => t("新建分组"),
             GroupDialogMode::EditGroup(_) => t("编辑分组"),

@@ -34,15 +34,13 @@ use crate::linkpreview::{
 };
 use crate::sections::Place;
 use crate::shell::Shell;
-use crate::shell_style::{layout, mono_font, radius, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{layout, mono_font, radius, space, tabular_nums, ui_font};
 use crate::theme;
 
 const COMPARE_MAX_W: f32 = 920.0;
 const SOURCE_MAX_W: f32 = 920.0;
 const LINE_NO_W: f32 = 40.0;
 const SIGN_W: f32 = 16.0;
-const SOURCE_FONT_SIZE: f32 = typography::CHROME_SM.size;
-const SOURCE_LINE_H: f32 = typography::CHROME_MD.line_height;
 
 impl Proposals {
     pub(crate) fn render_review_pane(
@@ -310,7 +308,7 @@ fn render_before_after_sides(
 ) -> AnyElement {
     let p = theme::palette();
     let pp = theme::proposal_palette();
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let ui = ui_font(cx);
     let side_style = {
         let mut s = style.clone();
@@ -346,7 +344,7 @@ fn render_before_after_sides(
                     .child(label),
             );
         if doc.blocks.is_empty() {
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             col = col.child(
                 div()
                     .font(ui.clone())
@@ -570,7 +568,7 @@ fn render_revise_row(
             );
             let pill = badge.and_then(|(_, st)| state_pill(st, cx));
             let note_badge = note.as_deref().map(|n| note_pill(n, cx));
-            let sm = typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             let card = div()
                 .id(SharedString::from(format!("proposal-changed-block:{ix}")))
                 .w_full()
@@ -765,7 +763,7 @@ fn render_compare_row(
         return div().into_any_element();
     };
     let p = theme::palette();
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let ui = ui_font(cx);
     let is_cur = card.change_ix == shown_at;
     let stacked = vp_w <= layout::SIDEBAR_BREAK_OVERLAY;
@@ -893,8 +891,8 @@ fn render_source_row(
             .items_start()
             .when_some(bg, |d, c| d.bg(c))
             .font(mono.clone())
-            .text_size(px(SOURCE_FONT_SIZE))
-            .line_height(px(SOURCE_LINE_H))
+            .text_size(px(crate::shell_style::ui_scale().sm.size))
+            .line_height(px(crate::shell_style::ui_scale().md.line_height))
             .text_color(fg)
             .child(
                 div()
@@ -942,8 +940,8 @@ fn render_source_row(
             .pl(px(LINE_NO_W * 2.0 + SIGN_W))
             .bg(p.panel)
             .font(mono)
-            .text_size(px(SOURCE_FONT_SIZE))
-            .line_height(px(SOURCE_LINE_H))
+            .text_size(px(crate::shell_style::ui_scale().sm.size))
+            .line_height(px(crate::shell_style::ui_scale().md.line_height))
             .text_color(p.muted)
             .child("⋯")
             .into_any_element(),

@@ -1591,7 +1591,7 @@ mod suite {
         // The body still scales. Interface slots keep the space their controls use.
         let mut s = settings::current();
         for nav in [10, 12, 14] {
-            s.navigation_size = nav;
+            s.ui_size = nav;
             for (body_size, face) in [
                 (9, Typeface::Serif),
                 (14, Typeface::Balanced),
@@ -1605,7 +1605,7 @@ mod suite {
                 let layout = IndexLayout::read(body_size as f32);
                 let folder = row_look(RowKind::Folder, false, layout.nav_size, p);
                 let note = row_look(RowKind::Note, false, layout.nav_size, p);
-                let tree = s.navigation_size as f32;
+                let tree = s.ui_size as f32;
                 assert_eq!((folder.size, folder.line_height), (tree, sidebar::FOLDER_LINE));
                 assert_eq!((note.size, note.line_height), (tree, sidebar::NOTE_LINE));
                 assert_eq!(excerpt_size(layout.nav_size), tree - 1.0);
@@ -2673,7 +2673,7 @@ mod suite {
             // The line holds a compact icon button in both modes, at every size.
             let line = run_header_line_h();
             assert!(line >= crate::icons::COMPACT_BOX);
-            assert!(line >= crate::shell_style::typography::CHROME_XS.line_height);
+            assert!(line >= crate::shell_style::ui_scale().xs.line_height);
             let est = |slots: &[IndexSlot]| {
                 estimate_slot_heights(
                     slots,

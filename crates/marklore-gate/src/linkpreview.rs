@@ -29,7 +29,7 @@ use crate::icons;
 use crate::links::{HoveredLink, ResolvedLink, resolve_link, split_link};
 use crate::sections::{self, Place};
 use crate::settings::LinkPreviewMode;
-use crate::shell_style::{layout, motion, radius, space, typography};
+use crate::shell_style::{layout, motion, radius, space};
 use crate::textblock::{Formulas, TextStyle};
 use crate::textblock::linkhover::{HoverKey, LinkHover};
 use crate::tooltip::{CTRL_DELAY, DEFAULT_DELAY, REST_SLOP};
@@ -2078,6 +2078,7 @@ impl NotePeek {
             self.preview_size = next;
             if next != cur {
                 let _ = crate::settings::save_preview_size(&crate::settings_path(), next);
+                crate::appshell::broadcast_settings_to_other_windows(None, cx);
             }
             if let Some(loaded) = &mut self.loaded {
                 let sz = next as f32;

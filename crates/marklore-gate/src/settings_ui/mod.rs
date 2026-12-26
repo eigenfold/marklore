@@ -247,15 +247,6 @@ pub(super) fn dynamic_note(row: &RowDef, s: &Settings) -> &'static str {
                 "顶栏开启宽栏时会覆盖此设置" // i18n-key
             }
         }
-        "navigation-size" => {
-            if s.library_placement == crate::settings::LibraryPlacement::Hidden
-                && s.outline_placement == crate::settings::OutlinePlacement::Hidden
-            {
-                "文件夹与大纲当前均已隐藏，显示任一侧栏后生效" // i18n-key
-            } else {
-                row.note
-            }
-        }
         "literal-typing" if !s.rich_edit => {
             "需先开启“在渲染后的正文里编辑”；当前保留已存选项" // i18n-key
         }
@@ -688,6 +679,7 @@ fn row_control(
         return desktop::row_control(row, panel, s, assoc, focus, cx);
     }
     match row.key {
+        "ui-size" => appearance::row_control(row, panel, s, disabled, focus, cx),
         "body-size" | "preview-size" | "typeface" | "ui-font" | "code-font" | "font-packs" | "reset-typography" => {
             reading::row_control(row, panel, s, focus, cx)
         }
@@ -707,8 +699,8 @@ fn render_page(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::typography::CHROME_MD;
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let md = crate::shell_style::ui_scale().md;
+    let xs = crate::shell_style::ui_scale().xs;
     let mut body = div()
         .w_full()
         .flex()
@@ -869,8 +861,8 @@ fn render_search_results(
             .my(px(crate::shell_style::space::S6))
             .flex()
             .justify_center()
-            .text_size(px(crate::shell_style::typography::CHROME_MD.size))
-            .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
+            .text_size(px(crate::shell_style::ui_scale().md.size))
+            .line_height(px(crate::shell_style::ui_scale().md.line_height))
             .text_color(p.muted)
             .child(t("没有找到匹配的设置"))
             .into_any_element();
@@ -881,7 +873,7 @@ fn render_search_results(
         .flex()
         .flex_col()
         .gap(px(crate::shell_style::space::S4));
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     for g in groups {
         let mut group = div()
             .w_full()
@@ -1028,9 +1020,9 @@ pub fn render_modal(
         .gap(px(crate::shell_style::space::S3))
         .child(
             div()
-                .text_size(px(crate::shell_style::typography::CHROME_LG.size))
-                .line_height(px(crate::shell_style::typography::CHROME_LG.line_height))
-                .font_weight(crate::shell_style::typography::CHROME_LG.weight_strong)
+                .text_size(px(crate::shell_style::ui_scale().lg.size))
+                .line_height(px(crate::shell_style::ui_scale().lg.line_height))
+                .font_weight(crate::shell_style::ui_scale().lg.weight_strong)
                 .text_color(p.ink)
                 .child(t("设置")),
         )
@@ -1068,7 +1060,7 @@ pub fn render_modal(
     let search_box = div().w_full().flex_none().px(px(8.0)).pt(px(8.0)).pb(px(4.0)).child(search_inner);
 
     // Nav links: .settings-nav (DESIGN.md §11: 8 px pad, 28 px items, r-sm, 4 px gap).
-    let nav_md = crate::shell_style::typography::CHROME_MD;
+    let nav_md = crate::shell_style::ui_scale().md;
     let mut nav = div()
         .id("settings-nav")
         .flex_1()
@@ -1293,7 +1285,7 @@ mod tests {
         assert_eq!(PageId::from_name("shortcuts"), Some(PageId::Shortcuts));
         assert_eq!(PageId::from_name("ai"), Some(PageId::Ai));
         assert!(PageId::visible().contains(&PageId::Ai));
-        assert_eq!(ROWS.len(), 53 + shortcuts::ROWS.len());
+        assert_eq!(ROWS.len(), 52 + shortcuts::ROWS.len());
         assert!(ROWS.iter().all(|r| GROUPS.iter().any(|g| g.id == r.group && g.page == r.page)));
     }
 

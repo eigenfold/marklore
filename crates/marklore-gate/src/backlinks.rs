@@ -1144,7 +1144,7 @@ fn show_more_button(
     hidden: usize,
     p: &'static crate::theme::Palette,
 ) -> gpui::Stateful<gpui::Div> {
-    let sm = crate::shell_style::typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     div()
         .id(id)
         .flex_none()
@@ -1566,7 +1566,7 @@ impl Editor {
         let badge_bounds = Rc::new(Cell::new(None));
         let bb = badge_bounds.clone();
 
-        let xs = crate::shell_style::typography::CHROME_XS;
+        let xs = crate::shell_style::ui_scale().xs;
         let mut pill = div()
             .id(("backlink-badge", block_ix))
             .flex_none()
@@ -2095,8 +2095,8 @@ impl Editor {
             marklore_core::i18n::tf!("引用了这里（{}）", target.count)
         };
 
-        let sm = crate::shell_style::typography::CHROME_SM;
-        let xs = crate::shell_style::typography::CHROME_XS;
+        let sm = crate::shell_style::ui_scale().sm;
+        let xs = crate::shell_style::ui_scale().xs;
         let mut list = div()
             .id("backlinks-list")
             .flex_1()
@@ -2834,7 +2834,7 @@ fn render_snippet_element(
     if flat.text.is_empty() {
         return div().into_any_element();
     }
-    let sm = crate::shell_style::typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let mut st = style.clone();
     st.font = crate::shell_style::ui_font(cx);
     #[cfg(feature = "shot")]

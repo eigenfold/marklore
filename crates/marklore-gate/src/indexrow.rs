@@ -23,7 +23,7 @@ use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::icons::{self, Icon};
 use crate::motion::{self, FoldClip, FoldKey};
 use crate::scrollbar::{self, Scrollbar};
-use crate::shell_style::{index_page as ix_css, radius, sidebar, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{index_page as ix_css, radius, sidebar, space, tabular_nums, ui_font};
 use crate::theme::Palette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -807,7 +807,7 @@ pub(crate) fn row_look(kind: RowKind, unlisted: bool, nav_size: f32, p: &Palette
         RowKind::Note => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.ink),
         RowKind::Missing => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.danger),
         RowKind::UnlistedGroup => {
-            let xs = typography::CHROME_XS;
+            let xs = crate::shell_style::ui_scale().xs;
             (xs.size, xs.line_height, xs.weight, p.muted)
         }
     };
@@ -926,7 +926,7 @@ pub(crate) fn render_title(
 }
 
 pub(crate) fn render_missing_tag(p: &Palette, cx: &App) -> AnyElement {
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .flex_none()
         .px(px(space::S1))
@@ -947,7 +947,7 @@ pub(crate) fn render_count(
     p: &Palette,
     cx: &App,
 ) -> AnyElement {
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let label = marklore_core::i18n::t_plural(count, "{n} 页", "{n} page", "{n} pages");
     let cnt = div()
         .flex_none()

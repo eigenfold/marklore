@@ -7,7 +7,7 @@ use crate::icons::{self, Icon};
 use crate::settings::Settings;
 use crate::shell::Shell;
 use crate::shell_style::elevation::{self, Elevation, z};
-use crate::shell_style::{layout, radius, space, typography, ui_font};
+use crate::shell_style::{layout, radius, space, ui_font};
 
 use super::{OpenSelect, SettingsPanelState, info_note};
 
@@ -27,8 +27,8 @@ pub(super) fn render_select_popup(sel: &OpenSelect, viewport: Size<Pixels>, cx: 
     let p = crate::theme::palette();
     let (origin, width) = place_select_popup(sel.anchor, sel.options.len(), viewport);
 
-    let md = typography::CHROME_MD;
-    let xs = typography::CHROME_XS;
+    let md = crate::shell_style::ui_scale().md;
+    let xs = crate::shell_style::ui_scale().xs;
     let mut list = elevation::apply_depth(
         div()
             .id("settings-select-popup")
@@ -193,7 +193,7 @@ fn info_tooltip_layout(
     window: &mut Window,
     cx: &App,
 ) -> (Option<f32>, usize) {
-    let sm = crate::shell_style::typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let text = SharedString::from(note.to_owned());
     let run = [TextRun {
         len: note.len(),
@@ -227,7 +227,7 @@ fn place_info_tooltip(
     let v_chrome = 2.0 * (space::S1 + border_px);
     let box_w = balanced_inner.map_or(INFO_TIP_MAX_W, |w| (w + h_chrome).ceil().min(INFO_TIP_MAX_W));
     let shown = if pinned { line_count } else { line_count.min(INFO_TIP_MAX_LINES) };
-    let est_h = shown as f32 * typography::CHROME_SM.line_height + v_chrome;
+    let est_h = shown as f32 * crate::shell_style::ui_scale().sm.line_height + v_chrome;
     let origin = place_floating(FloatSpec {
         inset: layout::TOOLTIP_CLAMP_MARGIN,
         inside: false,
@@ -260,7 +260,7 @@ pub(super) fn render_info_tooltip(
     let more = !pinned && line_count > INFO_TIP_MAX_LINES;
     let (origin, box_w) = place_info_tooltip(anchor, balanced_inner, line_count, pinned, border_px, viewport);
 
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     // Hovered, a longer text keeps its first line (the status); clamping
     // applies to each hard line, so the rest is left out rather than cut.
     let text = if more { note.lines().next().unwrap_or_default().to_owned() } else { note.into_owned() };

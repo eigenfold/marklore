@@ -13,7 +13,7 @@ use crate::indexrow::{
     self, Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep,
 };
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{index_page as ix_css, sidebar, space, typography};
+use crate::shell_style::{index_page as ix_css, sidebar, space};
 use super::*;
 
 fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
@@ -2160,8 +2160,8 @@ pub(super) fn estimate_slot_heights(
     slots
         .iter()
         .map(|slot| match slot {
-            IndexSlot::Loading => px(typography::CHROME_SM.line_height + space::S5 * 2.0),
-            IndexSlot::Empty(_) => px(typography::CHROME_MD.line_height + space::S4 * 2.0),
+            IndexSlot::Loading => px(crate::shell_style::ui_scale().sm.line_height + space::S5 * 2.0),
+            IndexSlot::Empty(_) => px(crate::shell_style::ui_scale().md.line_height + space::S4 * 2.0),
             IndexSlot::Entry(row) => {
                 let top = if row.level == 1 && row.first_top_in_run {
                     space::S2

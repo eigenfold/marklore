@@ -413,7 +413,7 @@ impl Render for OutlineView {
                     window.defer(cx, move |window, cx| on_escape(window, cx));
                 }
             }
-            let sm = crate::shell_style::typography::CHROME_SM;
+            let sm = crate::shell_style::ui_scale().sm;
             return div()
                 .size_full()
                 .px(px(crate::shell_style::space::S2))
@@ -442,8 +442,9 @@ impl Render for OutlineView {
         let list_focused = list_focus.is_focused(window);
         let focused_row = list_focused.then_some(self.focused).flatten();
 
-        let nav_size = crate::settings::current().navigation_size as f32;
-        let row_h = (nav_size * 1.5 + (ocss::ROW_Y + ocss::ROW_BORDER) * 2.0).max(ocss::ROW_MIN_H);
+        let ui = crate::shell_style::ui_scale();
+        let nav_size = ui.sm.size;
+        let row_h = (ui.sm.line_height + (ocss::ROW_Y + ocss::ROW_BORDER) * 2.0).max(ocss::ROW_MIN_H);
         self.row_h.set(row_h);
         let nested = self.items.iter().any(|i| i.depth > 0);
         let active = self.active_index();
@@ -453,7 +454,7 @@ impl Render for OutlineView {
         label_style.font = ui_font(cx);
         label_style.font.weight = css::ROW_WEIGHT;
         label_style.size = px(nav_size);
-        label_style.line_height = 1.5;
+        label_style.line_height = ui.sm.line_height / ui.sm.size;
         label_style.code_bg = p.inline_code_bg;
         let formulas = self.formulas.clone();
 
@@ -553,8 +554,8 @@ impl Render for OutlineView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(crate::shell_style::space::S1))
-                                .text_size(px(nav_size))
-                                .line_height(px(nav_size * 1.5))
+                                .text_size(px(ui.sm.size))
+                                .line_height(px(ui.sm.line_height))
                                 .font_weight(weight)
                                 .text_color(text_color)
                                 .tooltip(crate::tooltip::Tooltip::text(item.label.clone()))
@@ -579,7 +580,7 @@ impl Render for OutlineView {
                                             d.child(
                                                 div()
                                                     .flex_none()
-                                                    .text_size(px(nav_size * 0.8))
+                                                    .text_size(px(ui.xs.size))
                                                     .opacity(0.75)
                                                     .child("◇"),
                                             )
@@ -610,8 +611,8 @@ impl Render for OutlineView {
                                             .rounded(px(crate::shell_style::radius::PILL))
                                             .bg(p.backlink_badge_bg)
                                             .text_color(p.backlink_badge_fg)
-                                            .text_size(px(nav_size * 0.85))
-                                            .line_height(px(nav_size * 1.2))
+                                            .text_size(px(ui.xs.size))
+                                            .line_height(px(ui.xs.line_height))
                                             .font_features(crate::shell_style::tabular_nums())
                                             .child(item.count.to_string()),
                                     )
@@ -649,6 +650,7 @@ pub(super) fn outline_panel_section(
     stacked_second: bool,
 ) -> AnyElement {
     let p = crate::theme::palette();
+    let ui = crate::shell_style::ui_scale();
     let outline_header = marklore_core::i18n::t("大纲");
     #[cfg(feature = "shot")]
     crate::script::i18n::record_chrome("outline:header", outline_header);
@@ -674,14 +676,14 @@ pub(super) fn outline_panel_section(
                 .items_center()
                 .pl(px(header_left))
                 .pr(px(header_right))
-                .gap(px(css::HEADER_TRACKING))
+                .gap(px(ui.header_tracking))
                 .justify_between()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(css::HEADER_TRACKING))
-                        .text_size(px(css::HEADER_FONT))
+                        .gap(px(ui.header_tracking))
+                        .text_size(px(ui.xs.size))
                         .font_weight(css::HEADER_WEIGHT)
                         .text_color(p.muted)
                         .when(marklore_core::i18n::is_en(), |d| d.child(outline_header))

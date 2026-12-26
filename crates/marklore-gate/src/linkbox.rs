@@ -507,7 +507,7 @@ impl Editor {
         let spec = link_box_spec(state.anchor_rect, est, viewport, &avoid);
         let danger = p.danger;
         let danger_soft = p.danger_soft;
-        let md = crate::shell_style::typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let active_ctrl = (state.focus.is_focused(window) && focus::visible(window))
             .then_some(state.focused_control)
             .flatten();

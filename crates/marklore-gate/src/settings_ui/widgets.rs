@@ -165,8 +165,8 @@ pub(super) fn select_widget(
         .items_center()
         .justify_between()
         .gap(px(crate::shell_style::space::S1))
-        .text_size(px(crate::shell_style::typography::CHROME_MD.size))
-        .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
+        .text_size(px(crate::shell_style::ui_scale().md.size))
+        .line_height(px(crate::shell_style::ui_scale().md.line_height))
         .text_color(p.ink)
         .when(disabled, |d| d.opacity(0.45))
         .when(!disabled, |d| {
@@ -284,8 +284,8 @@ pub(super) fn px_stepper_widget(
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(crate::shell_style::typography::CHROME_MD.size))
-                .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
+                .text_size(px(crate::shell_style::ui_scale().md.size))
+                .line_height(px(crate::shell_style::ui_scale().md.line_height))
                 .font_features(crate::shell_style::tabular_nums())
                 .text_color(p.ink)
                 .tooltip(crate::tooltip::Tooltip::text(reset_tip))
@@ -374,8 +374,8 @@ pub(super) fn action_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(crate::shell_style::typography::CHROME_MD.size))
-        .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
+        .text_size(px(crate::shell_style::ui_scale().md.size))
+        .line_height(px(crate::shell_style::ui_scale().md.line_height))
         .text_color(p.ink)
         .whitespace_nowrap()
         .when(disabled, |d| d.opacity(0.45))
@@ -472,7 +472,7 @@ pub(super) fn info_icon_button(
 
 pub(super) fn inline_warning(text: &'static str) -> AnyElement {
     let p = crate::theme::palette();
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     div()
         .w_full()
         .text_size(px(xs.size))
@@ -513,7 +513,7 @@ pub(super) fn render_label_with_info(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::typography::CHROME_MD;
+    let md = crate::shell_style::ui_scale().md;
     let note = super::dynamic_note(row, s);
     let key = row.key;
 
@@ -553,7 +553,7 @@ pub(super) fn render_label_with_info(
         });
 
     let subtitle = row_subtitle(key, assoc);
-    let xs = crate::shell_style::typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
 
     div()
         .flex_1()

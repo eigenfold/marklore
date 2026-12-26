@@ -14,7 +14,7 @@ use marklore_core::edit::TextPath;
 use crate::floating::{mount_fading_in_window, mount_in_window, mount_with_margin, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
-    elevation, layout, motion, radius, space, tabular_nums, typography, ui_font,
+    elevation, layout, motion, radius, space, tabular_nums, ui_font,
 };
 
 use super::float_win::ResizeEdge;
@@ -50,7 +50,7 @@ fn preview_zoom_btn(
     >,
     peek: &WeakEntity<NotePeek>,
 ) -> AnyElement {
-    let xs = typography::CHROME_XS;
+    let xs = crate::shell_style::ui_scale().xs;
     let color = if disabled { p.muted.opacity(0.45) } else { p.ink };
     let mut b = div()
         .id(id)
@@ -490,9 +490,9 @@ impl NotePeek {
         let outer_bounds_cell = self.outer_bounds.clone();
         let body_bounds_cell = self.body_bounds.clone();
         let font = ui_font(cx);
-        let md = typography::CHROME_MD;
-        let sm = typography::CHROME_SM;
-        let xs = typography::CHROME_XS;
+        let md = crate::shell_style::ui_scale().md;
+        let sm = crate::shell_style::ui_scale().sm;
+        let xs = crate::shell_style::ui_scale().xs;
         let pre_peek = peek.downgrade();
         let post_peek = peek.downgrade();
         let pinned = self.pinned;

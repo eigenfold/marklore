@@ -46,7 +46,7 @@ use crate::scrollbar::OVERDRAW;
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
-    ChromeInsets, elevation, layout, radius, space, tabular_nums, typography, ui_font,
+    ChromeInsets, elevation, layout, radius, space, tabular_nums, ui_font,
 };
 use crate::theme::{self, ProposalPalette};
 use crate::tooltip::Tooltip;
@@ -1249,7 +1249,7 @@ impl Proposals {
                     .justify_center()
                     .bg(p.accent)
                     .text_color(p.paper)
-                    .text_size(px(typography::CHROME_XS.size))
+                    .text_size(px(crate::shell_style::ui_scale().xs.size))
                     .font_features(tabular_nums())
                     .px(px(space::S1))
                     .child(count.to_string()),
@@ -1286,7 +1286,7 @@ impl Proposals {
     ) -> AnyElement {
         let (origin, width) = place_review_popup(anchor, max_w, window.viewport_size());
         let p = theme::palette();
-        let md = typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         let weak = self.shell.clone();
         let surface = elevation::apply_depth(
             div()
@@ -1436,7 +1436,7 @@ impl Proposals {
         let trigger = self.button_bounds.get()?;
         let max_h = (window.viewport_size().height * 0.7).min(px(MENU_MAX_H));
         let p = theme::palette();
-        let (xs, sm, md) = (typography::CHROME_XS, typography::CHROME_SM, typography::CHROME_MD);
+        let (xs, sm, md) = (crate::shell_style::ui_scale().xs, crate::shell_style::ui_scale().sm, crate::shell_style::ui_scale().md);
         let weak = self.shell.clone();
         let mut rows = Vec::with_capacity(self.list.len());
         for (ix, prop) in self.list.iter().enumerate() {
@@ -1552,8 +1552,8 @@ impl Proposals {
         let prop = self.chosen_for_tab(tab_id, note_path)?;
         let p = theme::palette();
         let pp = theme::proposal_palette();
-        let sm = typography::CHROME_SM;
-        let md = typography::CHROME_MD;
+        let sm = crate::shell_style::ui_scale().sm;
+        let md = crate::shell_style::ui_scale().md;
         let weak = self.shell.clone();
         let left_clear = insets.left_toggle_clear.max(insets.left_overlay_w + space::S3).max(space::S3);
         let right_clear = insets.right_toggle_clear.max(insets.right_overlay_w + space::S3).max(space::S3);
@@ -1956,6 +1956,16 @@ impl Proposals {
         }
 
         Some(bar.into_any_element())
+    }
+
+    pub(crate) fn notify_open_inputs(&mut self, cx: &mut Context<Self>) {
+        if let Some(popup) = &self.reason_popup {
+            popup.input.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(active) = &self.active {
+            active.list.remeasure();
+            cx.notify();
+        }
     }
 
     pub(crate) fn remeasure_active_list(&self) {

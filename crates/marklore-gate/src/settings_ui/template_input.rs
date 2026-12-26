@@ -52,6 +52,7 @@ pub struct TemplateInput {
     font: Font,
     size: Pixels,
     line_h: Pixels,
+    last_ui_size: Cell<u16>,
     painted: HitMap<Vec<PaintedLine>>,
     rev: u64,
     drag: Drag,
@@ -70,7 +71,8 @@ impl TemplateInput {
         let mut buf = Buffer::new(crate::settings::normalize_property_template(&text));
         let n = buf.text.len();
         buf.move_to(n, false);
-        let sm = crate::shell_style::typography::CHROME_SM;
+        let ui = crate::shell_style::ui_scale();
+        let sm = ui.sm;
         Self {
             shell,
             kind: InputKind::Template,
@@ -82,11 +84,30 @@ impl TemplateInput {
             font,
             size: px(sm.size),
             line_h: px(sm.line_height),
+            last_ui_size: Cell::new(ui.ui),
             painted: HitMap::default(),
             rev: 0,
             drag: Drag::default(),
             scroll_x: Cell::default(),
             scroll: gpui::ScrollHandle::new(),
+        }
+    }
+
+    fn current_step(&self, ui: crate::shell_style::UiScale) -> crate::shell_style::typography::TypeStep {
+        match self.kind {
+            InputKind::Template => ui.sm,
+            InputKind::Mark(_) | InputKind::ProposalReason(_) => ui.md,
+        }
+    }
+
+    fn sync_ui_scale(&mut self) {
+        let ui = crate::shell_style::ui_scale();
+        if self.last_ui_size.get() != ui.ui {
+            self.last_ui_size.set(ui.ui);
+            let step = self.current_step(ui);
+            self.size = px(step.size);
+            self.line_h = px(step.line_height);
+            self.invalidate_painted();
         }
     }
 
@@ -107,7 +128,7 @@ impl TemplateInput {
         input.buf = Buffer::new(text);
         input.buf.move_to(input.buf.text.len(), false);
         input.kind = InputKind::Mark(hint);
-        let md = crate::shell_style::typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         input.size = px(md.size);
         input.line_h = px(md.line_height);
         input
@@ -124,7 +145,7 @@ impl TemplateInput {
         input.buf = Buffer::new(single_line(&text, REASON_MAX_CHARS));
         input.buf.move_to(input.buf.text.len(), false);
         input.kind = InputKind::ProposalReason(hint);
-        let md = crate::shell_style::typography::CHROME_MD;
+        let md = crate::shell_style::ui_scale().md;
         input.size = px(md.size);
         input.line_h = px(md.line_height);
         input
@@ -868,6 +889,7 @@ impl DragInput for TemplateInput {
 
 impl Render for TemplateInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_ui_scale();
         let p = crate::theme::palette();
         let focused = self.focus.is_focused(window);
         let this = cx.entity();

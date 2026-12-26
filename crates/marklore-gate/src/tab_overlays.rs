@@ -32,7 +32,7 @@ use crate::linkpreview::{
 use crate::sections;
 use crate::shell::Shell;
 use crate::shell_style::{
-    elevation, radius, space, tab_preview as css, tabs as tab_css, typography, ui_font,
+    elevation, radius, space, tab_preview as css, tabs as tab_css, ui_font,
 };
 use crate::tabgroups::GroupColor;
 use crate::tabs::TabId;
@@ -395,8 +395,8 @@ impl Render for TabPreviewView {
 
         let p = crate::theme::palette();
         let theme = crate::theme::current();
-        let sm = typography::CHROME_SM;
-        let xs = typography::CHROME_XS;
+        let sm = crate::shell_style::ui_scale().sm;
+        let xs = crate::shell_style::ui_scale().xs;
 
         let name = tab_display_name(tab);
         let lib_root = shell.library_root_for(&tab.path);
@@ -522,8 +522,9 @@ impl Render for TabPreviewView {
             let end_ix = (start_ix + css::MAX_BLOCKS).min(doc.blocks.len());
             let blocks_ref: Vec<&marklore_core::Block> =
                 doc.blocks.iter().map(|e| &e.block).collect();
-            let places = sections::places(&blocks_ref, css::NOTE_PX);
-            p_style.size = px(css::NOTE_PX);
+            let note_px = crate::shell_style::ui_scale().xs.size;
+            let places = sections::places(&blocks_ref, note_px);
+            p_style.size = px(note_px);
             p_style.line_height = 1.6;
             let page_w = px(css::WIDTH - 2.0 * css::PAGE_PAD_X);
 
@@ -545,7 +546,7 @@ impl Render for TabPreviewView {
                     continue;
                 }
                 let place = places.get(b_ix).copied().unwrap_or_default();
-                let inner_w = (page_w - px(place.indent)).max(px(css::NOTE_PX * 8.0));
+                let inner_w = (page_w - px(place.indent)).max(px(note_px * 8.0));
                 let img_ctx = self.images.as_ref().map(|store| {
                     crate::images::ImageContext::for_note(
                         store.clone(),

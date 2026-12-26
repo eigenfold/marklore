@@ -146,8 +146,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                       left: String,
                       right: String,
                       truncate_right: bool| {
-        let md = crate::shell_style::typography::CHROME_MD;
-        let sm = crate::shell_style::typography::CHROME_SM;
+        let md = crate::shell_style::ui_scale().md;
+        let sm = crate::shell_style::ui_scale().sm;
         let cell = |text: String, size: f32, line_height: f32, color: gpui::Hsla, truncate: bool| {
             let d = div().text_size(px(size)).line_height(px(line_height)).text_color(color).child(text);
             if truncate {
@@ -285,8 +285,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                     div()
                         .px(px(crate::shell_style::space::S2))
                         .py(px(crate::shell_style::space::S1))
-                        .text_size(px(crate::shell_style::typography::CHROME_MD.size))
-                        .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
+                        .text_size(px(crate::shell_style::ui_scale().md.size))
+                        .line_height(px(crate::shell_style::ui_scale().md.line_height))
                         .text_color(p.muted)
                         .child(t("没有可移动到的文件夹"))
                         .into_any_element()
@@ -402,8 +402,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             if !shown_list.is_empty() {
                 d = d.child(
                     div()
-                        .text_size(px(crate::shell_style::typography::CHROME_MD.size))
-                        .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
+                        .text_size(px(crate::shell_style::ui_scale().md.size))
+                        .line_height(px(crate::shell_style::ui_scale().md.line_height))
                         .font_features(crate::shell_style::tabular_nums())
                         .text_color(p.muted)
                         .child(t_plural(shown_list.len(), "{n} 篇笔记中有链接会随之改变：", "Links in {n} note will change:", "Links in {n} notes will change:")),
@@ -427,8 +427,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                             .items_baseline()
                             .justify_between()
                             .gap(px(crate::shell_style::space::S2))
-                            .text_size(px(crate::shell_style::typography::CHROME_MD.size))
-                            .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
+                            .text_size(px(crate::shell_style::ui_scale().md.size))
+                            .line_height(px(crate::shell_style::ui_scale().md.line_height))
                             .child(
                                 div()
                                     .min_w_0()
@@ -440,8 +440,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(crate::shell_style::typography::CHROME_SM.size))
-                                    .line_height(px(crate::shell_style::typography::CHROME_SM.line_height))
+                                    .text_size(px(crate::shell_style::ui_scale().sm.size))
+                                    .line_height(px(crate::shell_style::ui_scale().sm.line_height))
                                     .font_features(crate::shell_style::tabular_nums())
                                     .text_color(p.muted)
                                     .child(tf!("{} 处", note.links)),
@@ -454,8 +454,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                 ))
                 .child(
                     div()
-                        .text_size(px(crate::shell_style::typography::CHROME_SM.size))
-                        .line_height(px(crate::shell_style::typography::CHROME_SM.line_height))
+                        .text_size(px(crate::shell_style::ui_scale().sm.size))
+                        .line_height(px(crate::shell_style::ui_scale().sm.line_height))
                         .text_color(p.muted)
                         .child(t("改写前每个文件都会备份，可用“撤销上次改名/移动”一并恢复。")),
                 );
@@ -567,8 +567,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             kb_focus,
             ..
         } => {
-            let md = crate::shell_style::typography::CHROME_MD;
-            let sm = crate::shell_style::typography::CHROME_SM;
+            let md = crate::shell_style::ui_scale().md;
+            let sm = crate::shell_style::ui_scale().sm;
             let title = match note_title {
                 Some(note) => tf!("统一“{note}”的名字", note => note),
                 None => tf!("统一“{folder_name}”中的名字", folder_name => folder_name),
@@ -789,8 +789,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             kb_focus,
             ..
         } => {
-            let md = crate::shell_style::typography::CHROME_MD;
-            let sm = crate::shell_style::typography::CHROME_SM;
+            let md = crate::shell_style::ui_scale().md;
+            let sm = crate::shell_style::ui_scale().sm;
             let mut d = Dialog::new("index-repair-dialog")
                 .title(tf!("“{}”不存在", entry.name))
                 .description(tf!("目录中的这一项指向 {rel}，那里没有文件。", rel => rel));
@@ -919,7 +919,7 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
 }
 
 pub(super) fn render_shell_toast(this_shell: &Shell, cx: &Context<Shell>) -> Option<AnyElement> {
-    use crate::shell_style::{elevation, layout, radius, space, toast_frame, typography};
+    use crate::shell_style::{elevation, layout, radius, space, toast_frame};
 
     if this_shell.has_l3_modal(cx) {
         return None;
@@ -927,7 +927,7 @@ pub(super) fn render_shell_toast(this_shell: &Shell, cx: &Context<Shell>) -> Opt
     let toast = this_shell.toast.as_ref()?;
     let p = crate::theme::palette();
     let undo = toast.move_id.filter(|&id| this_shell.last_move_token() == Some(id));
-    let sm = typography::CHROME_SM;
+    let sm = crate::shell_style::ui_scale().sm;
     let pill = toast_frame(this_shell.theme(), cx)
         .id("shell-toast")
         .relative()

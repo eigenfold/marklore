@@ -698,7 +698,7 @@ impl gpui::Render for ViewerView {
         let can_out = target_z.is_some_and(can_zoom_out);
         let can_in = target_z.is_some_and(can_zoom_in);
         let can_reset = target_z.is_some();
-        let sm = crate::shell_style::typography::CHROME_SM;
+        let sm = crate::shell_style::ui_scale().sm;
         let reset_label_el = div()
             .text_size(px(sm.size))
             .line_height(px(sm.line_height))
