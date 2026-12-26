@@ -22,7 +22,7 @@ use crate::export_css::{
 };
 use crate::i18n::{is_en, t, tf};
 use crate::images::{
-    DataMime, ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
+    ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
     image_density, resolve_image_source,
 };
 use crate::properties::split_frontmatter_block;
@@ -623,15 +623,6 @@ fn mime_for_ext(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn data_mime_str(m: DataMime) -> &'static str {
-    match m {
-        DataMime::Png => "image/png",
-        DataMime::Jpeg => "image/jpeg",
-        DataMime::Gif => "image/gif",
-        DataMime::Webp => "image/webp",
-    }
-}
-
 fn image_pixel_width(bytes: &[u8]) -> Option<u32> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) && bytes.len() >= 24 {
         return Some(u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]));
@@ -1050,7 +1041,7 @@ impl<'a> ExportContext<'a> {
                 if bytes.len() > MAX_IMAGE_BYTES {
                     return Err(ExportError::new(t("导出图片过大")));
                 }
-                let mime = data_mime_str(mime);
+                let mime = mime.as_str();
                 let b64 = base64_encode(&bytes);
                 let density = image_density(&bytes);
                 let css_w = if density > 1.0 {

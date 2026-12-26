@@ -193,7 +193,7 @@ pub(super) fn load_local(
     if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
         return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
     }
-    if opened_image_path(&file, &info.path).ok().as_ref() != Some(&info.path) {
+    if marklore_core::paths::opened_image_path(&file, &info.path).ok().as_ref() != Some(&info.path) {
         return Err(failure(marklore_core::i18n::t(GRANT_PATH_CHANGED).into(), false));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
@@ -285,45 +285,6 @@ pub(super) fn reread(
     };
     let bitmaps = sizes.into_iter().filter_map(|size| Some((size, draw(size)?))).collect();
     Some(Reread { image, meta, max_dim, bitmaps })
-}
-
-// Verify the opened handle before reading, in case an ancestor or the file
-// was swapped for a symlink after canonicalization.
-#[cfg(target_os = "linux")]
-fn opened_image_path(file: &std::fs::File, _: &std::path::Path) -> std::io::Result<PathBuf> {
-    use std::os::fd::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-}
-
-#[cfg(windows)]
-fn opened_image_path(file: &std::fs::File, _: &std::path::Path) -> std::io::Result<PathBuf> {
-    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFinalPathNameByHandleW(
-            file: std::os::windows::io::RawHandle, path: *mut u16, len: u32, flags: u32,
-        ) -> u32;
-    }
-    let mut path = vec![0; 512];
-    loop {
-        // The borrowed handle stays valid, and the buffer has the reported
-        // capacity in UTF-16 code units. Zero flags match std canonicalize.
-        let len = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0)
-        } as usize;
-        if len == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if len < path.len() {
-            return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
-        }
-        path.resize(len + 1, 0);
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn opened_image_path(_: &std::fs::File, path: &std::path::Path) -> std::io::Result<PathBuf> {
-    path.canonicalize()
 }
 
 pub(super) fn decode_local_raster(

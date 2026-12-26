@@ -1,0 +1,333 @@
+//! The pictures a note shows, found in its document model.
+
+use crate::columns;
+use crate::doc::Document;
+use crate::footnotes::{parse_footnote_def, parse_inline_footnote};
+use crate::images::{ImageSpec, parse_inline_image};
+use crate::model::{Block, Inline, RawKind};
+use crate::rawview::{self, RawView, html_images};
+use crate::read::{parse_blocks, with_ref_defs_arc};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteImage {
+    /// The line of the note the picture starts on, counted from 1.
+    pub line: usize,
+    pub src: String,
+    pub alt: String,
+}
+
+/// The pictures of the note `text` in the order they are written: Markdown,
+/// reference style and HTML ones, wherever they stand (tables, quotes,
+/// columns, folds, footnotes). One written inside code is text, no picture.
+pub fn note_images(text: &str) -> Vec<NoteImage> {
+    let doc = Document::open(text);
+    with_ref_defs_arc(doc.ref_defs_arc(), || {
+        let mut finder = Finder { text, at: 0, end: 0, line: 1, counted: 0, images: Vec::new() };
+        for slot in doc.slots() {
+            finder.at = finder.at.max(slot.span.start);
+            finder.end = slot.span.end;
+            finder.read(slot.node.clone());
+        }
+        finder.images
+    })
+}
+
+enum Part {
+    Block(Block),
+    Inline(Inline),
+}
+
+fn blocks(blocks: impl IntoIterator<Item = Block>) -> Vec<Part> {
+    blocks.into_iter().map(Part::Block).collect()
+}
+
+fn inlines(inlines: impl IntoIterator<Item = Inline>) -> Vec<Part> {
+    inlines.into_iter().map(Part::Inline).collect()
+}
+
+/// Reads the model front to back and keeps its place in the note's text. The
+/// model holds the source of a piece, not where it stood, so every piece kept
+/// as source (code and comments too, which may hold the text of a picture) is
+/// looked up from the end of the one before it.
+struct Finder<'t> {
+    text: &'t str,
+    at: usize,
+    end: usize,
+    /// The line of the byte `counted`.
+    line: usize,
+    counted: usize,
+    images: Vec<NoteImage>,
+}
+
+impl Finder<'_> {
+    fn read(&mut self, block: Block) {
+        let mut parts = vec![Part::Block(block)];
+        while let Some(part) = parts.pop() {
+            let inside = match part {
+                Part::Block(block) => self.block(block),
+                Part::Inline(inline) => self.inline(inline),
+            };
+            parts.extend(inside.into_iter().rev());
+        }
+    }
+
+    fn block(&mut self, block: Block) -> Vec<Part> {
+        match block {
+            Block::Paragraph(content) | Block::Heading { content, .. } => inlines(content),
+            Block::List { items, .. } => blocks(items.into_iter().flat_map(|item| item.blocks)),
+            Block::Quote(children) | Block::Details { children, .. } => blocks(children),
+            Block::Columns(columns) => blocks(columns.into_iter().flat_map(|column| column.blocks)),
+            Block::MathDisplay { tex } => {
+                self.place(&tex);
+                Vec::new()
+            }
+            Block::Raw { source, kind } => self.raw(&source, kind),
+        }
+    }
+
+    fn raw(&mut self, source: &str, kind: RawKind) -> Vec<Part> {
+        match kind {
+            RawKind::Html => {
+                if let Some(columns) = columns::parse(source) {
+                    return blocks(columns.iter().flat_map(columns::blocks));
+                }
+                let start = self.place(source);
+                self.html(source, start);
+                return Vec::new();
+            }
+            RawKind::Table | RawKind::Quote => match rawview::parse(kind, source) {
+                RawView::Table(table) => {
+                    return inlines(table.header.into_iter().chain(table.rows.into_iter().flatten()).flatten());
+                }
+                RawView::Quote(children) => return blocks(children),
+                _ => {}
+            },
+            RawKind::Other => {
+                if let Some((_, children)) = parse_footnote_def(source) {
+                    return blocks(children);
+                }
+            }
+            RawKind::FrontMatter | RawKind::Code | RawKind::Rule | RawKind::IndexRun => {}
+        }
+        self.place(source);
+        Vec::new()
+    }
+
+    fn inline(&mut self, inline: Inline) -> Vec<Part> {
+        match inline {
+            Inline::Link { children, .. } | Inline::Html { children, .. } => inlines(children),
+            Inline::Raw { source } => {
+                let start = self.place(&source);
+                if let Some(image) = parse_inline_image(&source) {
+                    let line = self.line_of(start);
+                    self.push(line, image);
+                } else if let Some(body) = parse_inline_footnote(&source) {
+                    self.at = start;
+                    return blocks(parse_blocks(body));
+                } else {
+                    self.html(&source, start);
+                }
+                Vec::new()
+            }
+            Inline::Code { text, .. } | Inline::Math { tex: text, .. } => {
+                self.place(&text);
+                Vec::new()
+            }
+            Inline::Text { .. } | Inline::SoftBreak | Inline::HardBreak => Vec::new(),
+        }
+    }
+
+    /// The pictures of HTML whose first tag stands at the byte `start`.
+    fn html(&mut self, source: &str, start: usize) {
+        let images = html_images(source);
+        if images.is_empty() {
+            return;
+        }
+        let first = self.line_of(start);
+        let lead = source.len() - source.trim_start().len();
+        for (offset, image) in images {
+            self.push(first + line_breaks(&source[lead..offset]), image);
+        }
+    }
+
+    fn push(&mut self, line: usize, image: ImageSpec) {
+        self.images.push(NoteImage { line, src: image.src, alt: image.alt });
+    }
+
+    fn line_of(&mut self, at: usize) -> usize {
+        self.line += line_breaks(&self.text[self.counted..at]);
+        self.counted = at;
+        self.line
+    }
+
+    /// Where `source` stands in the current block, moving the place behind
+    /// it. The place itself when the text does not hold it as the model does.
+    fn place(&mut self, source: &str) -> usize {
+        let source = source.trim().as_bytes();
+        let text = self.text.as_bytes();
+        let found = (self.at..self.end).filter(|_| !source.is_empty()).find_map(|from| {
+            let end = match_end(text, from, source)?;
+            let slashes = text[..from].iter().rev().take_while(|&&b| b == b'\\').count();
+            (slashes % 2 == 0).then_some((from, end))
+        });
+        match found {
+            Some((start, end)) => {
+                self.at = end;
+                start
+            }
+            None => self.at,
+        }
+    }
+}
+
+fn line_breaks(text: &str) -> usize {
+    text.bytes().filter(|&b| b == b'\n').count()
+}
+
+/// The end of `source` when it stands at `at`, allowing for what the model
+/// leaves out: the indent and `>` a list or quote puts before every line, and
+/// the backslash before a `|` in a table.
+fn match_end(text: &[u8], mut at: usize, source: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < source.len() {
+        if source[i].is_ascii_whitespace() {
+            if !text.get(at)?.is_ascii_whitespace() {
+                return None;
+            }
+            while source[i].is_ascii_whitespace() {
+                i += 1; // `source` does not end in whitespace
+            }
+            while text.get(at).is_some_and(|&b| b.is_ascii_whitespace() || (b == b'>' && source[i] != b'>')) {
+                at += 1;
+            }
+        } else if text.get(at) == Some(&source[i]) {
+            at += 1;
+            i += 1;
+        } else if source[i] == b'|' && text.get(at..at + 2) == Some(br"\|".as_slice()) {
+            at += 2;
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(text: &str) -> Vec<(usize, String, String)> {
+        note_images(text).into_iter().map(|i| (i.line, i.src, i.alt)).collect()
+    }
+
+    fn image(line: usize, src: &str, alt: &str) -> (usize, String, String) {
+        (line, src.into(), alt.into())
+    }
+
+    #[test]
+    fn finds_every_way_of_writing_a_picture_with_its_line() {
+        let text = "\
+# ![Head](head.png)
+
+One ![first *plot*](a%20b.png \"Title\") and [![linked](c.png)](https://example.com)
+then ![by name][plot], ![plot] and <img src='d.png' alt=\"HTML &amp; one\" width=300>.
+
+[plot]: e.png
+
+| Left | Right |
+|---|---|
+| x | ![cell](f.png) |
+| ![a\\|b](g.png) | <img src=\"h.png\"> |
+
+> quoted
+> > ![deep
+> > alt](i.png)
+
+- item
+  - ![nested](j.png)
+
+<details><summary>![sum](k.png)</summary>
+
+![folded](l.png)
+
+</details>
+
+<div class=\"columns\">
+<div class=\"column\">
+
+![left](m.png)
+
+</div>
+<div class=\"column\">
+
+right ![right](n.png)
+
+</div>
+</div>
+
+<div align=\"center\">
+  <a href=\"x\">
+  <img alt=\"block\"
+    src=\"o.png\"></a>
+</div>
+
+Note[^1] and more^[inline ![side](q.png)].
+
+[^1]: Text
+    ![foot](p.png)
+";
+        assert_eq!(found(text), [
+            image(1, "head.png", "Head"),
+            image(3, "a%20b.png", "first plot"),
+            image(3, "c.png", "linked"),
+            image(4, "e.png", "by name"),
+            image(4, "e.png", "plot"),
+            image(4, "d.png", "HTML & one"),
+            image(10, "f.png", "cell"),
+            image(11, "g.png", "a|b"),
+            image(11, "h.png", ""),
+            image(14, "i.png", "deep alt"),
+            image(18, "j.png", "nested"),
+            image(20, "k.png", "sum"),
+            image(22, "l.png", "folded"),
+            image(29, "m.png", "left"),
+            image(34, "n.png", "right"),
+            image(41, "o.png", "block"),
+            image(45, "q.png", "side"),
+            image(48, "p.png", "foot"),
+        ]);
+    }
+
+    #[test]
+    fn a_picture_inside_code_a_comment_or_a_formula_is_none() {
+        let text = "\
+---
+cover: ![x](a.png)
+---
+
+`![x](a.png)` and \\![x](a.png)
+
+```md
+![x](a.png)
+```
+
+    ![x](a.png)
+
+<!-- ![x](a.png) <img src=\"a.png\"> -->
+
+$![x](a.png)$
+
+![x][missing]
+";
+        assert!(found(text).is_empty());
+        // Nor does one shift the line of the real one behind it.
+        assert_eq!(found(&format!("{text}\n![x](a.png)\n")), [image(19, "a.png", "x")]);
+    }
+
+    #[test]
+    fn a_note_without_pictures_has_none() {
+        assert!(found("").is_empty());
+        assert!(found("# Plan\n\nText with [a link](a.png).\n").is_empty());
+    }
+}

@@ -48,7 +48,6 @@ mod htmlclip;
 mod htmlstyle;
 mod icons;
 mod images;
-#[cfg_attr(windows, allow(unsafe_code))]
 mod imgdecode;
 mod imgedit;
 mod imginsert;

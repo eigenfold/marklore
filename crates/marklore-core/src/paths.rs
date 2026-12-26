@@ -159,6 +159,48 @@ pub fn resolve_spelling(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The real path of the file `file` was opened as, asked of the handle: what a
+/// reader checks before it reads, in case an ancestor or the file was swapped
+/// for a symlink after `path` was resolved. Spelled as `canonicalize` spells it.
+#[cfg(target_os = "linux")]
+pub fn opened_image_path(file: &std::fs::File, _: &Path) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// See the Linux version.
+#[cfg(windows)]
+pub fn opened_image_path(file: &std::fs::File, _: &Path) -> std::io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(
+            file: std::os::windows::io::RawHandle, path: *mut u16, len: u32, flags: u32,
+        ) -> u32;
+    }
+    let mut path = vec![0; 512];
+    loop {
+        // The borrowed handle stays valid, and the buffer has the reported
+        // capacity in UTF-16 code units. Zero flags match std canonicalize.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0)
+        } as usize;
+        if len == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len < path.len() {
+            return Ok(std::ffi::OsString::from_wide(&path[..len]).into());
+        }
+        path.resize(len + 1, 0);
+    }
+}
+
+/// See the Linux version.
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn opened_image_path(_: &std::fs::File, path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
+}
+
 /// The system temp folder as the app holds a library root it opened:
 /// canonical, so long names rather than 8.3 short ones and, on Windows, the
 /// `\\?\` form. Tests make their libraries here, so the paths they pass in
@@ -251,6 +293,19 @@ mod tests {
             Some(real.join("Lib").join("New").join("a.md"))
         );
         assert_eq!(resolve_spelling(&dir.join("Missing").join("..").join("a.md")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opened_image_path_is_the_canonical_path_of_the_open_file() {
+        let dir = std::env::temp_dir().join(format!("marklore-paths-opened-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let path = dir.join("a.png");
+        std::fs::write(&path, b"x").unwrap();
+        let detour = dir.join("sub").join("..").join("a.png");
+        let file = std::fs::File::open(&detour).unwrap();
+        assert_eq!(opened_image_path(&file, &detour).unwrap(), path.canonicalize().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

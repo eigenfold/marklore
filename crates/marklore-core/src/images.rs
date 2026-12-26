@@ -1,6 +1,7 @@
 //! Pure image parsing, source resolution, pixel density reading, and Electron-matching
 //! display sizing for `marklore-core` (no GUI dependency).
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -97,6 +98,27 @@ pub enum DataMime {
     Webp,
 }
 
+impl DataMime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::Webp => "image/webp",
+        }
+    }
+}
+
+/// What the first bytes of a file say it is, whatever its name says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageHeader {
+    /// `size` is width and height in pixels, `None` when the header is cut short or damaged.
+    Raster { mime: DataMime, size: Option<(u32, u32)> },
+    /// A picture of another kind, by its name.
+    Other(&'static str),
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageSource {
     Local(PathBuf),
@@ -135,7 +157,7 @@ pub fn parse_img_tag(source: &str) -> Option<ImageSpec> {
         .strip_prefix("img")
         .or_else(|| inner.strip_prefix("IMG"))
         .or_else(|| {
-            (inner.len() >= 3 && inner[..3].eq_ignore_ascii_case("img")).then(|| &inner[3..])
+            has_prefix_ci(inner, "img").then(|| &inner[3..])
         })?;
     if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '/') {
         return None;
@@ -580,14 +602,14 @@ pub fn resolve_editor_image_source(note_path: &Path, raw_src: &str) -> ImageSour
 
 fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: bool) -> ImageSource {
     let inner = image_src_inner(raw_src);
+    if let Some(data) = parse_data_uri(inner) {
+        return data;
+    }
+
     if inner.is_empty() || inner.len() > 8192 {
         return ImageSource::Invalid {
             reason: t("无效图片路径"),
         };
-    }
-
-    if let Some(data) = parse_data_uri(inner) {
-        return data;
     }
 
     if has_prefix_ci(inner, "http:")
@@ -625,7 +647,8 @@ fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: 
         }
     }
 
-    if decoded.starts_with("\\\\") || decoded.starts_with("//") {
+    // Windows reads any two leading slashes, `/\server` too, as a share.
+    if decoded.starts_with(['\\', '/']) && decoded[1..].starts_with(['\\', '/']) {
         return ImageSource::Invalid {
             reason: t("暂不支持网络共享路径，请使用本机磁盘文件"),
         };
@@ -837,6 +860,121 @@ fn jpeg_density(b: &[u8]) -> f32 {
         Some((w, h)) => shown_density(factor, w, h),
         None => factor,
     }
+}
+
+fn bytes_at(file: &mut (impl Read + Seek), at: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(at))?;
+    let mut bytes = Vec::new();
+    file.take(len).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Kind and size of the picture in `file`, read from its header without decoding it.
+pub fn image_header(file: &mut (impl Read + Seek)) -> std::io::Result<ImageHeader> {
+    let head = bytes_at(file, 0, 30)?;
+    let (mime, size) = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let size = (head.len() >= 24 && &head[12..16] == b"IHDR")
+            .then(|| (u32_at(&head, 16, false), u32_at(&head, 20, false)));
+        (DataMime::Png, size)
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        (DataMime::Jpeg, jpeg_size(file)?)
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        let size = (head.len() >= 10)
+            .then(|| (u16_at(&head, 6, true) as u32, u16_at(&head, 8, true) as u32));
+        (DataMime::Gif, size)
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP".as_slice()) {
+        (DataMime::Webp, webp_size(&head))
+    } else {
+        return other_image_kind(file, &head);
+    };
+    Ok(ImageHeader::Raster { mime, size: size.filter(|&(width, height)| width > 0 && height > 0) })
+}
+
+/// Walks the segments to the frame header, however much metadata stands before it.
+fn jpeg_size(file: &mut (impl Read + Seek)) -> std::io::Result<Option<(u32, u32)>> {
+    let mut at = 2u64;
+    loop {
+        let segment = bytes_at(file, at, 9)?;
+        if segment.len() < 4 || segment[0] != 0xff || matches!(segment[1], 0xd9 | 0xda) {
+            return Ok(None);
+        }
+        if segment[1] == 0xff {
+            at += 1; // a fill byte
+            continue;
+        }
+        if (0xc0..=0xcf).contains(&segment[1]) && !matches!(segment[1], 0xc4 | 0xc8 | 0xcc) {
+            return Ok((segment.len() == 9)
+                .then(|| (u16_at(&segment, 7, false) as u32, u16_at(&segment, 5, false) as u32)));
+        }
+        let length = u16_at(&segment, 2, false);
+        if length < 2 {
+            return Ok(None);
+        }
+        at += 2 + u64::from(length);
+    }
+}
+
+fn webp_size(head: &[u8]) -> Option<(u32, u32)> {
+    match head.get(12..16)? {
+        b"VP8 " if head.len() >= 30 && head[23..26] == [0x9d, 0x01, 0x2a] => {
+            Some((u32::from(u16_at(head, 26, true) & 0x3fff), u32::from(u16_at(head, 28, true) & 0x3fff)))
+        }
+        b"VP8L" if head.len() >= 25 && head[20] == 0x2f => {
+            let bits = u32_at(head, 21, true);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8X" if head.len() >= 30 => {
+            let side = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], 0]) + 1;
+            Some((side(24), side(27)))
+        }
+        _ => None,
+    }
+}
+
+fn other_image_kind(file: &mut (impl Read + Seek), head: &[u8]) -> std::io::Result<ImageHeader> {
+    if head.starts_with(b"BM") {
+        return Ok(ImageHeader::Other("BMP"));
+    }
+    if head.starts_with(b"II*\0") || head.starts_with(b"MM\0*") {
+        return Ok(ImageHeader::Other("TIFF"));
+    }
+    if head.starts_with(&[0, 0, 1, 0]) {
+        return Ok(ImageHeader::Other("ICO"));
+    }
+    if head.get(4..8) == Some(b"ftyp".as_slice()) {
+        return Ok(match head.get(8..12) {
+            Some(b"avif" | b"avis") => ImageHeader::Other("AVIF"),
+            Some(b"heic" | b"heix" | b"heim" | b"heis" | b"mif1" | b"msf1") => ImageHeader::Other("HEIF"),
+            _ => ImageHeader::Unknown,
+        });
+    }
+    let head = bytes_at(file, 0, DENSITY_BYTES as u64)?;
+    Ok(if starts_with_svg_root(&String::from_utf8_lossy(&head)) {
+        ImageHeader::Other("SVG")
+    } else {
+        ImageHeader::Unknown
+    })
+}
+
+/// Whether the first element of the XML text `head` is `<svg>`, after its
+/// declaration, comments and document type.
+fn starts_with_svg_root(head: &str) -> bool {
+    let mut rest = head.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let end = if rest.starts_with("<!--") {
+            "-->"
+        } else if rest.starts_with("<?") {
+            "?>"
+        } else if rest.starts_with("<!") {
+            ">"
+        } else {
+            break;
+        };
+        let Some(at) = rest.find(end) else { return false };
+        // `]>` ends a document type that holds entities.
+        rest = rest[at + end.len()..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ']' | '>'));
+    }
+    rest.strip_prefix("<svg").is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '>' | '/')))
 }
 
 /// Reads the display density factor (`1.0`..=`4.0`) recorded in the leading bytes of a PNG or JPEG.
@@ -1166,6 +1304,83 @@ mod tests {
             resolve_image_source(note, data_url),
             ImageSource::DataUri { mime: DataMime::Png, .. }
         ));
+    }
+
+    #[test]
+    fn a_data_uri_may_be_longer_than_a_path_may_be() {
+        let note = Path::new("/vault/doc.md");
+        let payload = "AAAA".repeat(3000);
+        assert_eq!(
+            resolve_image_source(note, &format!("data:image/png;base64,{payload}")),
+            ImageSource::DataUri { mime: DataMime::Png, bytes: vec![0; 9000] }
+        );
+        assert!(matches!(
+            resolve_image_source(note, &format!("{payload}.png")),
+            ImageSource::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn every_spelling_of_a_network_share_is_refused() {
+        let note = Path::new("/vault/doc.md");
+        for src in [r"\\server\share\a.png", "//server/share/a.png", r"/\server/share/a.png",
+            r"\/server/share/a.png", "%5C%5Cserver/share/a.png", "file://server/share/a.png",
+            "file:////server/share/a.png"]
+        {
+            assert!(matches!(resolve_editor_image_source(note, src), ImageSource::Invalid { .. }), "{src}");
+        }
+    }
+
+    fn header(bytes: &[u8]) -> ImageHeader {
+        image_header(&mut std::io::Cursor::new(bytes)).unwrap()
+    }
+
+    #[test]
+    fn reads_kind_and_size_from_the_header_of_every_kind() {
+        let gif = b"GIF89a\x40\x01\xc8\x00\x00\x00\x00".to_vec();
+        let mut lossy = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a".to_vec();
+        lossy.extend_from_slice(&[0x40, 0x41, 0xc8, 0x00]); // the two top bits are a scale
+        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f".to_vec();
+        lossless.extend_from_slice(&(319u32 | (199 << 14)).to_le_bytes());
+        let mut extended = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
+        extended.extend_from_slice(&[0x3f, 0x01, 0, 0xc7, 0, 0]);
+        for (mime, needed, bytes) in [
+            (DataMime::Png, 24, make_png_with_phys(320, 200, 1, 1, 1)),
+            (DataMime::Jpeg, 29, make_jpeg_jfif(320, 200, 1, 96, 96)),
+            (DataMime::Gif, 10, gif),
+            (DataMime::Webp, 30, lossy),
+            (DataMime::Webp, 25, lossless),
+            (DataMime::Webp, 30, extended),
+        ] {
+            assert_eq!(header(&bytes), ImageHeader::Raster { mime, size: Some((320, 200)) });
+            assert_eq!(header(&bytes[..needed]), ImageHeader::Raster { mime, size: Some((320, 200)) });
+            assert_eq!(header(&bytes[..needed - 1]), ImageHeader::Raster { mime, size: None });
+        }
+        // The frame header may stand behind any amount of metadata.
+        let plain = make_jpeg_jfif(320, 200, 1, 96, 96);
+        let mut long = plain[..2].to_vec();
+        for _ in 0..5 {
+            long.extend_from_slice(&[0xff, 0xe2, 0xff, 0xff]);
+            long.extend(std::iter::repeat_n(0, 0xffff - 2));
+        }
+        long.extend_from_slice(&plain[2..]);
+        assert!(long.len() > DENSITY_BYTES);
+        assert_eq!(header(&long), ImageHeader::Raster { mime: DataMime::Jpeg, size: Some((320, 200)) });
+    }
+
+    #[test]
+    fn names_other_picture_kinds_and_leaves_the_rest_unknown() {
+        for (kind, bytes) in [
+            ("BMP", b"BM\0\0\0\0".as_slice()),
+            ("AVIF", b"\0\0\0\x20ftypavif".as_slice()),
+            ("SVG", b"<svg xmlns='http://www.w3.org/2000/svg'/>".as_slice()),
+            ("SVG", b"\xef\xbb\xbf<?xml version='1.0'?>\n<!-- a > b -->\n<!DOCTYPE svg [\n<!ENTITY a 'b'>\n]>\n<svg>".as_slice()),
+        ] {
+            assert_eq!(header(bytes), ImageHeader::Other(kind));
+        }
+        for bytes in ["", "plain text", "<html><svg></svg></html>", "<svgfoo>", "<!-- open"] {
+            assert_eq!(header(bytes.as_bytes()), ImageHeader::Unknown);
+        }
     }
 
     #[test]

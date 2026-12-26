@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use crate::images::{ImageWidth, parse_width};
+use crate::images::{ImageSpec, ImageWidth, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
 use crate::read;
 
@@ -857,6 +857,18 @@ fn tokenize_html_with(src: &str, clipboard: bool) -> Option<(Vec<Token>, Vec<Ran
         }
     }
     Some((tokens, spans))
+}
+
+/// The `<img>` tags of the HTML `source`, in order, with the byte offset each
+/// starts at. None from HTML that is shown as source because of its tags.
+pub(crate) fn html_images(source: &str) -> Vec<(usize, ImageSpec)> {
+    let (tokens, spans) = tokenize_html_with(source, false).unwrap_or_default();
+    tokens
+        .iter()
+        .zip(spans)
+        .filter(|(token, _)| matches!(token, Token::Open { name, .. } if name == "img"))
+        .filter_map(|(_, span)| Some((span.start, parse_img_tag(&source[span])?)))
+        .collect()
 }
 
 fn is_inline_tag(name: &str) -> bool {
