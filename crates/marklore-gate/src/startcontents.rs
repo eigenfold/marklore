@@ -27,6 +27,7 @@ use gpui::{
 use marklore_core::library;
 use marklore_core::treeops;
 
+use crate::editor::OpenDisposition;
 use crate::indexrow;
 use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
@@ -534,7 +535,7 @@ pub(crate) struct StartContents {
     /// The preview card, and the row it is open for: that row stays lit.
     peek: Option<(Entity<NotePeek>, Subscription)>,
     peek_open: Option<String>,
-    on_open: Option<Rc<dyn Fn(Open, bool, &mut Window, &mut App)>>,
+    on_open: Option<Rc<dyn Fn(Open, OpenDisposition, &mut Window, &mut App)>>,
     fold_clips: HashMap<crate::motion::FoldKey, Vec<FlatRow>>,
     pending_expand_key: Option<String>,
     fold_rev: u64,
@@ -755,8 +756,8 @@ impl StartContents {
         cx.new(|cx| {
             let mut s = Self::new(cx);
             s.shell_weak = Some(shell.clone());
-            s.on_open = Some(Rc::new(move |open, keep_start, window, cx| {
-                let _ = shell.update(cx, |sh, cx| sh.open_start_entry(open, keep_start, window, cx));
+            s.on_open = Some(Rc::new(move |open, disposition, window, cx| {
+                let _ = shell.update(cx, |sh, cx| sh.open_start_entry(open, disposition, window, cx));
             }));
             s
         })
@@ -885,8 +886,7 @@ impl StartContents {
             let Some(target) = self.kb_focus.clone() else {
                 return false;
             };
-            let keep = mods.control || mods.platform;
-            self.activate_kb_focus(&target, keep, window, cx);
+            self.activate_kb_focus(&target, OpenDisposition::of(mods), window, cx);
             return true;
         }
         if mods.control || mods.platform {
@@ -956,7 +956,7 @@ impl StartContents {
     fn activate_kb_focus(
         &mut self,
         target: &StartFocus,
-        keep: bool,
+        disposition: OpenDisposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -966,9 +966,9 @@ impl StartContents {
                 let act = *act;
                 window.defer(cx, move |w, cx| {
                     let _ = sh.update(cx, |s, cx| match act {
-                        StartAction::OpenFile => s.open_files_dialog(w, cx),
+                        StartAction::OpenFile => s.open_files_dialog_with(disposition, w, cx),
                         StartAction::OpenFolder => s.open_folder_dialog(w, cx),
-                        StartAction::NewNote => s.new_note_with(keep, w, cx),
+                        StartAction::NewNote => s.new_note_with(disposition, w, cx),
                         StartAction::OpenShowcase => s.open_showcase(w, cx),
                     });
                 });
@@ -985,7 +985,7 @@ impl StartContents {
                 let Some(sh) = self.shell_weak.clone() else { return };
                 let ix = *i;
                 window.defer(cx, move |w, cx| {
-                    let _ = sh.update(cx, |s, cx| s.open_recent_with(ix, keep, w, cx));
+                    let _ = sh.update(cx, |s, cx| s.open_recent_with(ix, disposition, w, cx));
                 });
             }
             StartFocus::Row(fk) => {
@@ -995,12 +995,12 @@ impl StartContents {
                 match row.kind {
                     Kind::Note(p) | Kind::LinkedNote(p) => {
                         if let Some(f) = self.on_open.clone() {
-                            window.defer(cx, move |w, cx| f(Open::Note(p), keep, w, cx));
+                            window.defer(cx, move |w, cx| f(Open::Note(p), disposition, w, cx));
                         }
                     }
                     Kind::Folder(p) => {
                         if let Some(f) = self.on_open.clone() {
-                            window.defer(cx, move |w, cx| f(Open::Folder(p), keep, w, cx));
+                            window.defer(cx, move |w, cx| f(Open::Folder(p), disposition, w, cx));
                         }
                     }
                     Kind::Group if row.expandable => {
@@ -1596,16 +1596,16 @@ impl StartContents {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |ev: &gpui::ClickEvent, window, cx| {
             let _ = click_this.update(cx, |s, cx| s.clear_kb_focus(cx));
-            let keep = ev.modifiers().control || ev.modifiers().platform;
+            let disposition = OpenDisposition::of_click(ev);
             match &open_kind {
                 Some(Open::Note(p)) => {
                     if let Some(f) = &on_open {
-                        f(Open::Note(p.clone()), keep, window, cx);
+                        f(Open::Note(p.clone()), disposition, window, cx);
                     }
                 }
                 Some(Open::Folder(p)) => {
                     if let Some(f) = &on_open {
-                        f(Open::Folder(p.clone()), keep, window, cx);
+                        f(Open::Folder(p.clone()), disposition, window, cx);
                     }
                 }
                 // A group has no page of its own: its title/row folds it.
@@ -1621,7 +1621,7 @@ impl StartContents {
                 && let Some(f) = &on_open_mid
             {
                 cx.stop_propagation();
-                f(kind.clone(), true, window, cx);
+                f(kind.clone(), OpenDisposition::NewTab, window, cx);
             }
         })
         .child(twisty)
@@ -2685,7 +2685,7 @@ mod tests {
                 ix.shot_bounds.borrow().rows[id].center()
             })
         };
-        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open(&index, w, cx)));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open(&index, OpenDisposition::Default, w, cx)));
         let ed = vcx.update(|_, cx| shell.read(cx).editor().unwrap().clone());
         for mode in [Mode::Read, Mode::Edit] {
             vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
@@ -2742,7 +2742,7 @@ mod tests {
             assert_eq!(ed.read(cx).file_text(), draft);
         }));
 
-        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_folder_page(folder.clone(), false, w, cx)));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_folder_page(folder.clone(), OpenDisposition::Default, w, cx)));
         draw(vcx);
         for (href, path) in [("Series.md", folder.join("Series.md")), ("Sub/", folder.join("Sub"))] {
             let at = row(href, vcx);
@@ -2811,7 +2811,7 @@ mod tests {
         let (shell, vcx) = menu_window(&root, &mut cx);
         vcx.update(|w, cx| {
             w.set_scroll_layers(true);
-            shell.update(cx, |s, cx| s.open(&index, w, cx));
+            shell.update(cx, |s, cx| s.open(&index, OpenDisposition::Default, w, cx));
         });
         let ed = vcx.update(|_, cx| shell.read(cx).editor().unwrap().clone());
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));

@@ -1870,7 +1870,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 lib.update(cx, |l, cx| l.on_folders_changed(Some(vec![folder]), cx));
                             }
                             if !is_folder {
-                                shell.open(&created_path, window, cx);
+                                shell.open(&created_path, crate::editor::OpenDisposition::Default, window, cx);
                             }
                         }
                         Err(msg) => shell.show_toast(msg, false, cx),
@@ -1908,7 +1908,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             }
                             match after {
                                 CreateIndexAfter::Open => {
-                                    shell.open_paths_inner(vec![index_path], false, window, cx);
+                                    shell.open_paths(vec![index_path], window, cx);
                                 }
                                 CreateIndexAfter::ChildPage(under_name) => {
                                     // A generated page has no hierarchy of its own. Let the
@@ -2962,7 +2962,7 @@ pub(crate) fn upgrade_generated_editor_tab(
         cx.notify();
         return;
     }
-    this_shell.open_paths_inner(vec![index_path.clone()], false, window, cx);
+    this_shell.open_paths(vec![index_path.clone()], window, cx);
     if let Some(ed) = this_shell.editor().cloned()
         && ed.read(cx).file == index_path
     {

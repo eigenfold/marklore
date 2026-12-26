@@ -24,7 +24,7 @@ pub(super) fn try_step(
                 return Err("expected link href".into());
             }
             handle.update(cx, |e, w, cx| {
-                e.open_link(&href, w, cx);
+                e.open_link(&href, crate::editor::OpenDisposition::Default, w, cx);
                 href
             })
         },

@@ -10,7 +10,7 @@ use gpui::{
 use marklore_core::index_list::{self, Place as IndexPlace};
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
-use crate::editor::Editor;
+use crate::editor::{Editor, OpenDisposition};
 use crate::find::{HitSpan, current_match_bg, match_bg};
 use crate::floating::{FloatSpec, Side, place_floating, record_bounds};
 use crate::icons::{self, Icon};
@@ -855,9 +855,10 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             false,
             false,
             p,
-            move |_, window, cx| {
+            move |ev, window, cx| {
+                let disposition = OpenDisposition::of_click(ev);
                 ed_of.update(cx, |e, cx| {
-                    actions::open_index_target(e, cp.clone(), Some(owner_f.clone()), &href, true, &t, window, cx);
+                    actions::open_index_target(e, cp.clone(), Some(owner_f.clone()), &href, true, &t, disposition, window, cx);
                 });
             },
             #[cfg(feature = "shot")]
@@ -1377,6 +1378,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                             &row_href,
                             row_folder,
                             &row_title,
+                            OpenDisposition::NewTab,
                             window,
                             cx,
                         );
@@ -1402,6 +1404,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                         &row_href,
                         row_folder,
                         &row_title,
+                        OpenDisposition::of_click(ev),
                         window,
                         cx,
                     );
@@ -1884,11 +1887,12 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
                 });
             }
         })
-        .on_click(move |_, window, cx| {
+        .on_click(move |ev, window, cx| {
             if ed_o.read(cx).is_moving_index_row() {
                 return;
             }
             cx.stop_propagation();
+            let disposition = OpenDisposition::of_click(ev);
             ed_o.update(cx, |e, cx| {
                 actions::open_index_target(e, 
                     Some(cp.clone()),
@@ -1896,6 +1900,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
                     &href,
                     is_dir,
                     &cname,
+                    disposition,
                     window,
                     cx,
                 );

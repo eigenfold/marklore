@@ -452,7 +452,7 @@ fn handle_tree_row_left_click(
             if plan == TreeRowClick::ToggleTop {
                 shell.toggle_tree_folder(&path, cx);
             } else if plan == TreeRowClick::OpenNote {
-                shell.open(&path, window, cx);
+                shell.open(&path, crate::editor::OpenDisposition::Default, window, cx);
             }
             if let Some(tree) = &shell.tree {
                 window.focus(&tree.focus, cx);

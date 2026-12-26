@@ -36,7 +36,7 @@ const AUTOSAVE_MS: u64 = 5000;
 /// Electron's session persistence cap (`desktop/main.mjs:588`: 64 MB).
 pub const MAX_SESSION_BYTES: usize = 64 * 1024 * 1024;
 /// Electron restores at most 100 tabs.
-const MAX_TABS: usize = 100;
+pub(crate) const MAX_TABS: usize = 100;
 const MAX_DIAGRAM_SIZES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

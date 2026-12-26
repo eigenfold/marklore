@@ -1726,7 +1726,7 @@ impl Editor {
             | CtxAction::CopyAnchorLink => {}
             CtxAction::OpenLink => {
                 if let Some(target) = link_target {
-                    self.open_link(&target.href, window, cx);
+                    self.open_link(&target.href, crate::editor::OpenDisposition::Default, window, cx);
                 }
             }
             CtxAction::RemoveLink => {

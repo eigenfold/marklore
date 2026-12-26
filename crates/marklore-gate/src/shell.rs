@@ -3,10 +3,10 @@
 //! s1dashu. MIT, see THIRD_PARTY.md.
 use std::path::{Path, PathBuf};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, EntityId, FocusHandle, KeyBinding, KeyDownEvent, MouseButton, NavigationDirection, ScrollHandle, Window, actions, div, px};
+use gpui::{AnyElement, App, Context, Entity, FocusHandle, KeyBinding, KeyDownEvent, MouseButton, NavigationDirection, ScrollHandle, Window, actions, div, px};
 use marklore_core::i18n::{t, tf};
 
-use crate::{dialog::{ButtonTone, DialogButton, DialogFocus, ModalDialog}, editor::Editor,
+use crate::{appshell::Opener, dialog::{ButtonTone, DialogButton, DialogFocus, ModalDialog}, editor::{Editor, OpenDisposition, OpenTarget},
     find::{FindInput, SearchEvent},
     history::{HardwareNavDedup, NavBack, NavBackHardware, NavEntry, NavForward, NavForwardHardware, NavigationHistory},
     outline::{OutlineView, compute_spy_current, dock_container, outline_panel_section, toggle_button as outline_toggle_button},
@@ -448,9 +448,10 @@ impl Shell {
                     self.enqueue_save_editor(ed_id, rename_heading, crate::treedialogs::SaveAfter::None, window, cx);
                 }
             }
-            crate::editor::EditorEvent::OpenNote { path, anchor } => {
+            crate::editor::EditorEvent::Open { target, disposition } => {
                 if let Some(window) = window {
-                    self.open_note_link_from(path.clone(), anchor.clone(), Some(ed_id), window, cx);
+                    let opener = self.index_of(ed_id).map_or(Opener::Elsewhere, |ix| Opener::Tab(self.tabs[ix].id));
+                    self.follow_link(target.clone(), *disposition, opener, window, cx);
                 }
             }
             crate::editor::EditorEvent::HeadingJump { origin, dest } => {
@@ -460,11 +461,6 @@ impl Shell {
                         Some(NavEntry { tab_id: ed_id, anchor: origin.clone() }),
                     );
                     cx.notify();
-                }
-            }
-            crate::editor::EditorEvent::RevealFolder(path) => {
-                if let Some(window) = window {
-                    self.reveal_folder(path, window, cx);
                 }
             }
             crate::editor::EditorEvent::OutlineItems(items) => {
@@ -505,16 +501,6 @@ impl Shell {
             ed.mark_shell_wired();
             ed.ai_marks.shell = Some(weak.clone());
             ed.ai_marks.share_popup(&self.ai_marks);
-            let ed_open = ed_weak.clone();
-            ed.on_open_note = Some(std::rc::Rc::new(move |path, anchor, _window, cx| {
-                let ed_open = ed_open.clone();
-                cx.defer(move |cx| { let _ = ed_open.update(cx, |e, cx| e.emit_event(crate::editor::EditorEvent::OpenNote { path, anchor }, cx)); });
-            }));
-            let ed_reveal = ed_weak.clone();
-            ed.on_reveal_folder = Some(std::rc::Rc::new(move |path, _window, cx| {
-                let ed_reveal = ed_reveal.clone();
-                cx.defer(move |cx| { let _ = ed_reveal.update(cx, |e, cx| e.emit_event(crate::editor::EditorEvent::RevealFolder(path), cx)); });
-            }));
             let ed_jump = ed_weak.clone();
             ed.on_heading_jump = Some(std::rc::Rc::new(move |origin, dest, _window, cx| {
                 let ed_jump = ed_jump.clone();
@@ -759,92 +745,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_note_link_from(path, anchor, None, window, cx);
-    }
-
-    pub(crate) fn open_note_link_from(
-        &mut self,
-        path: PathBuf,
-        anchor: Option<String>,
-        opener: Option<EntityId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Err(e) = self.try_open_note_link_from(path, anchor, opener, window, cx) {
-            self.show_toast(e, false, cx);
-            self.restore_focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn try_open_note_link_from(
-        &mut self,
-        path: PathBuf,
-        anchor: Option<String>,
-        opener: Option<EntityId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        if self.pending.is_some() {
-            return Ok(());
-        }
-        let origin_id = self.editor().map(|e| e.entity_id());
-        let target = path.canonicalize().unwrap_or(path);
-        crate::diffview::check_open(&target)?;
-        if let Some(ix) = self.tabs.iter().position(|tab| {
-            tab.is_note_tab() && !tab.is_generated_folder(cx) && (tab.path == target || tab.path.canonicalize().is_ok_and(|c| c == target))
-        }) {
-            let tid = self.tabs[ix].id;
-            self.activate(ix, window, cx);
-            let Some(dest_ed) = self.index_of_tab(tid).and_then(|i| self.tabs[i].editor().cloned()) else { return Ok(()); };
-            let dest_id = dest_ed.entity_id();
-            if let Some(a) = anchor {
-                if Some(dest_id) != origin_id {
-                    dest_ed.update(cx, |ed, cx| ed.scroll_to_heading_internal(&a, false, window, cx));
-                    let anchor_snap = dest_ed.read(cx).nav_anchor(Some(a));
-                    self.nav_history.update(Some(NavEntry {
-                        tab_id: dest_id,
-                        anchor: anchor_snap,
-                    }));
-                } else {
-                    dest_ed.update(cx, |ed, cx| ed.scroll_to_heading(&a, window, cx));
-                }
-            }
-            return Ok(());
-        }
-        if self.note_tab_count() >= 100 {
-            return Err(t("最多同时打开 100 个标签页，请先关闭一些笔记。").into());
-        }
-        let opener_tab = opener.and_then(|eid| self.index_of(eid)).map(|i| self.tabs[i].id);
-        if self.library_root_for(&target).is_some() {
-            let ix = self.add_library_tab_from(&target, opener_tab, cx)?;
-            self.activate(ix, window, cx);
-            if self.active_path() == Some(target.as_path())
-                && let (Some(a), Some(ed)) = (anchor, self.editor().cloned())
-            {
-                let ed_id = ed.entity_id();
-                let snap = ed.read(cx).nav_anchor(Some(a.clone()));
-                self.nav_history.update(Some(NavEntry { tab_id: ed_id, anchor: snap }));
-                ed.update(cx, |e, _| e.set_pending_heading(a));
-                window.refresh();
-            }
-            return Ok(());
-        }
-        let text = crate::diffview::read_standalone_file(&target)?;
-        let editor = self.make_editor(target.clone(), text, None, cx);
-        if let Some(a) = &anchor {
-            editor.update(cx, |e, _| e.set_pending_heading(a.clone()));
-        }
-        let ix = self.insert_tab_from(target, editor.clone(), false, opener_tab, cx);
-        self.activate(ix, window, cx);
-        if let Some(a) = anchor {
-            let snap = editor.read(cx).nav_anchor(Some(a));
-            self.nav_history.update(Some(NavEntry {
-                tab_id: editor.entity_id(),
-                anchor: snap,
-            }));
-        }
-        Ok(())
+        self.follow_link(OpenTarget::Note { path, anchor }, OpenDisposition::Default, Opener::Elsewhere, window, cx);
     }
 
     pub(super) fn active_tab(&self) -> Option<&Tab> {
@@ -984,19 +885,8 @@ impl Shell {
     }
 
     pub(crate) fn insert_tab(&mut self, path: PathBuf, editor: Entity<Editor>, untitled: bool, cx: &mut Context<Self>) -> usize {
-        self.insert_tab_from(path, editor, untitled, None, cx)
-    }
-
-    pub(crate) fn insert_tab_from(
-        &mut self,
-        path: PathBuf,
-        editor: Entity<Editor>,
-        untitled: bool,
-        opener: Option<TabId>,
-        cx: &mut Context<Self>,
-    ) -> usize {
         let tab = self.make_editor_tab(path, editor, untitled, cx);
-        let ix = crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, opener, &mut self.active);
+        let ix = crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, None, &mut self.active);
         self.follow_disk(cx);
         ix
     }
@@ -1109,46 +999,11 @@ impl Shell {
         }
     }
 
-    pub(super) fn open(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepting_input() || self.tree.is_none() { return; }
-        if let Err(e) = crate::diffview::check_open(path) {
-            self.show_toast(e, false, cx);
-            return cx.notify();
+    /// A note of the tree or of the search.
+    pub(super) fn open(&mut self, path: &Path, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accepting_input() && self.tree.is_some() {
+            self.open_or_tell(OpenTarget::note(path), disposition, Opener::Elsewhere, window, cx);
         }
-        if let Some(ix) = self.tabs.iter().position(|tab| {
-            tab.is_note_tab() && !tab.is_generated_folder(cx) && marklore_core::backlinks::same_path(&tab.path, path)
-        }) {
-            return self.activate(ix, window, cx);
-        }
-        if self.note_tab_count() >= 100 {
-            self.show_toast(t("最多同时打开 100 个标签页，请先关闭一些笔记。"), false, cx);
-            return cx.notify();
-        }
-        match self.add_library_tab(path, cx) {
-            Ok(ix) => self.activate(ix, window, cx),
-            Err(e) => {
-                self.show_toast(e, false, cx);
-                self.restore_focus(window, cx);
-                cx.notify();
-            }
-        }
-    }
-
-    /// A library note in a new tab, not activated (`open`; the session's notes).
-    pub(crate) fn add_library_tab(&mut self, path: &Path, cx: &mut Context<Self>) -> Result<usize, String> {
-        self.add_library_tab_from(path, None, cx)
-    }
-
-    pub(crate) fn add_library_tab_from(
-        &mut self,
-        path: &Path,
-        opener: Option<TabId>,
-        cx: &mut Context<Self>,
-    ) -> Result<usize, String> {
-        let root = self.tree_root_for(path).ok_or("no library")?.to_owned();
-        let text = crate::diffview::read_library_file(&root, path)?;
-        let editor = self.make_editor(path.to_owned(), text, self.library_root_for(path).map(Path::to_owned), cx);
-        Ok(self.insert_tab_from(path.to_owned(), editor, false, opener, cx))
     }
 
     pub(super) fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1701,14 +1556,6 @@ impl Shell {
         self.apply_settings(s, window, cx);
     }
 
-    pub(crate) fn reveal_folder(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tree) = self.tree.as_mut() {
-            tree.reveal(folder, cx);
-        }
-        self.show_sidebar(window, cx);
-        cx.notify();
-    }
-
     pub(crate) fn open_settings(&mut self, page: Option<PageId>, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending.is_some() || self.tab_ext.group_dialog.is_some() || self.showcase.has_prompt() {
             return;
@@ -2161,12 +2008,8 @@ impl Shell {
                 match plan_non_image_drop(&files, crate::settings::current().other_formats) {
                     Err(msg) => self.show_toast(msg, false, cx),
                     Ok(mut plan) => {
-                        for p in plan.to_open {
-                            match self.try_open_note_link_from(p.clone(), None, None, window, cx) {
-                                Ok(()) => self.recent_add(&p.canonicalize().unwrap_or(p)),
-                                Err(e) => plan.errors.push(e),
-                            }
-                        }
+                        let failed = self.open_each(std::mem::take(&mut plan.to_open), OpenDisposition::Default, Opener::Elsewhere, window, cx);
+                        plan.errors.extend(failed);
                         if let Some(msg) = format_drop_errors(&plan.errors) {
                             self.show_toast(msg, false, cx);
                         }

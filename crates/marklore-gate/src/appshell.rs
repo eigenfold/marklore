@@ -27,11 +27,25 @@ use marklore_core::backlinks::same_path;
 use marklore_core::i18n::{lookup_en, t, tf};
 use marklore_core::treeops;
 
-use crate::editor::Editor;
+use crate::editor::{Editor, OpenDisposition, OpenTarget};
+use crate::history::NavEntry;
 use crate::icons::{self, Icon};
+use crate::session::MAX_TABS;
 use crate::shell::{AfterClose, Shell};
+use crate::tabs::{Tab, TabId};
 use crate::textblock::TextStyle;
 use crate::shell_style::{radius, start as css, typography};
+
+/// Where the wish to open something comes from: it decides the place of a new tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Opener {
+    /// The tree, the search, the AI marks, a drop, the system: at the end.
+    Elsewhere,
+    /// Something in this tab: after it, in its group.
+    Tab(TabId),
+    /// The request that has just opened this tab: after it.
+    After(TabId),
+}
 
 actions!(
     app_shell,
@@ -545,17 +559,17 @@ impl Shell {
 
     /// `Ctrl+O`: notes picked in the system's dialog, each in its tab.
     pub(crate) fn open_files_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_files_dialog_with(false, window, cx);
+        self.open_files_dialog_with(OpenDisposition::Default, window, cx);
     }
 
-    pub(crate) fn open_files_dialog_with(&mut self, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_files_dialog_with(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell_busy(cx) {
             return;
         }
         let req = crate::pickers::open_files_request(crate::settings::current().other_formats);
         self.ask_open(req, window, cx, move |s, picked, w, cx| {
             if let Some(paths) = picked {
-                s.open_paths_inner(paths, keep_start, w, cx);
+                s.open_paths_inner(paths, disposition, w, cx);
             }
             s.restore_focus(w, cx);
         });
@@ -564,10 +578,10 @@ impl Shell {
     /// Opens each note (an open one is shown again, its unsaved edits kept);
     /// files of other kinds are named in one message.
     pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_paths_inner(paths, false, window, cx);
+        self.open_paths_inner(paths, OpenDisposition::Default, window, cx);
     }
 
-    fn build_file_tab(&mut self, target: &Path, cx: &mut Context<Self>) -> Result<crate::tabs::Tab, String> {
+    fn build_file_tab(&mut self, target: &Path, cx: &mut Context<Self>) -> Result<Tab, String> {
         let editor = if self.library_root_for(target).is_some() {
             let root = self.tree_root_for(target).ok_or("no library")?.to_owned();
             let text = crate::diffview::read_library_file(&root, target)?;
@@ -579,94 +593,226 @@ impl Shell {
         Ok(self.make_editor_tab(target.to_owned(), editor, false, cx))
     }
 
-    pub(crate) fn open_paths_inner(&mut self, paths: Vec<PathBuf>, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut errors = Vec::new();
-        let mut insert_after: Option<usize> = None;
-        let mut bg_after: Option<usize> = None;
-        for p in paths.into_iter().take(100) {
-            if let Err(err) = validate_open_path(&p) {
-                errors.push(err);
-                continue;
-            }
-            let start_ix = self.active.filter(|&ix| self.tabs.get(ix).is_some_and(crate::tabs::Tab::is_start));
-            if start_ix.is_some() || insert_after.is_some() {
-                let target = p.canonicalize().unwrap_or_else(|_| p.clone());
-                if let Err(e) = crate::diffview::check_open(&target) {
-                    errors.push(e);
-                    continue;
-                }
-                if let Some(existing_ix) = self.tabs.iter().position(|tab| {
-                    tab.is_note_tab()
-                        && !tab.is_generated_folder(cx)
-                        && (tab.path == target || tab.path.canonicalize().is_ok_and(|c| c == target))
-                }) {
-                    self.recent_add(&target);
-                    if let Some(six) = start_ix {
-                        if !keep_start {
-                            self.drop_start_tab(six);
-                            let dest = if six < existing_ix { existing_ix - 1 } else { existing_ix };
-                            self.activate(dest, window, cx);
-                            insert_after = Some(dest);
-                        }
-                    } else {
-                        self.activate(existing_ix, window, cx);
-                        insert_after = Some(existing_ix);
-                    }
-                    continue;
-                }
-                if self.note_tab_count() >= 100 {
-                    errors.push(t("最多同时打开 100 个标签页，请先关闭一些笔记。").into());
-                    continue;
-                }
-                let tab = match self.build_file_tab(&target, cx) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        errors.push(e);
-                        continue;
-                    }
-                };
-                if let Some(six) = start_ix {
-                    if !keep_start {
-                        let old_id = self.tabs[six].id;
-                        self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old_id);
-                        self.tabs[six] = tab;
-                        self.follow_disk(cx);
-                        self.recent_add(&target);
-                        self.activate(six, window, cx);
-                        insert_after = Some(six);
-                    } else {
-                        let pos = bg_after.map_or(six + 1, |i| i + 1).min(self.tabs.len());
-                        self.tabs.insert(pos, tab);
-                        bg_after = Some(pos);
-                        self.follow_disk(cx);
-                        self.recent_add(&target);
-                        self.schedule_session_save(cx);
-                    }
-                } else if let Some(prev_ix) = insert_after {
-                    let pos = match self.tabs.get(prev_ix).and_then(|t| t.group_id.as_deref()) {
-                        Some(gid) => self.tabs.iter().rposition(|t| t.group_id.as_deref() == Some(gid)).map_or(prev_ix + 1, |i| i + 1),
-                        None => (prev_ix + 1).min(self.tabs.len()),
-                    };
-                    self.tabs.insert(pos, tab);
-                    if let Some(act) = self.active.as_mut() && pos <= *act {
-                        *act += 1;
-                    }
-                    self.follow_disk(cx);
-                    self.recent_add(&target);
-                    self.activate(pos, window, cx);
-                    insert_after = Some(pos);
-                }
-                continue;
-            }
-            match self.try_open_note_link_from(p.clone(), None, None, window, cx) {
-                Ok(()) => self.recent_add(&p.canonicalize().unwrap_or(p)),
-                Err(e) => errors.push(e),
-            }
-        }
-        if !errors.is_empty() {
-            self.show_toast(errors.join(t("；")), false, cx);
+    pub(crate) fn open_paths_inner(&mut self, paths: Vec<PathBuf>, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
+        let opener = match self.active_tab() {
+            Some(tab) if tab.is_start() => Opener::Tab(tab.id),
+            _ => Opener::Elsewhere,
+        };
+        let failed = self.open_each(paths.into_iter().take(MAX_TABS).collect(), disposition, opener, window, cx);
+        if !failed.is_empty() {
+            self.show_toast(failed.join(t("；")), false, cx);
         }
         cx.notify();
+    }
+
+    /// The first of `paths` as asked, each other one in its own tab. Returns
+    /// what stood in the way.
+    pub(crate) fn open_each(
+        &mut self,
+        paths: Vec<PathBuf>,
+        mut disposition: OpenDisposition,
+        mut opener: Opener,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        let mut failed = Vec::new();
+        for path in paths {
+            let opened = validate_open_path(&path).and_then(|()| {
+                let path = path.canonicalize().unwrap_or(path);
+                self.open_target(OpenTarget::note(&path), disposition, opener, window, cx).map(|tab| (path, tab))
+            });
+            match opened {
+                Ok((path, tab)) => {
+                    self.recent_add(&path);
+                    if let Some(tab) = tab {
+                        disposition = OpenDisposition::NewTab;
+                        if opener != Opener::Elsewhere {
+                            opener = Opener::After(tab);
+                        }
+                    }
+                }
+                Err(e) => failed.push(e),
+            }
+        }
+        failed
+    }
+
+    /// The one way to open a note or a folder's page. An open one is shown
+    /// again, its unsaved edits kept. The tab it is in now; None when nothing
+    /// came to the front or into the strip.
+    pub(crate) fn open_target(
+        &mut self,
+        target: OpenTarget,
+        disposition: OpenDisposition,
+        opener: Opener,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<TabId>, String> {
+        if self.pending.is_some() {
+            return Ok(None);
+        }
+        let start = self.start_giving_way(opener);
+        let folder = matches!(target, OpenTarget::Folder(_));
+        let (path, anchor) = match target {
+            OpenTarget::Note { path, anchor } => {
+                crate::diffview::check_open(&path)?;
+                (path, anchor)
+            }
+            OpenTarget::Folder(path) => {
+                let path = path.canonicalize().unwrap_or(path);
+                if let Some(index) = treeops::find_index_file(&path) {
+                    let index = index.canonicalize().unwrap_or(index);
+                    let opener = if start.is_some() { opener } else { Opener::Elsewhere };
+                    let tab = self.open_target(OpenTarget::note(&index), disposition, opener, window, cx)?;
+                    self.recent_add(&index);
+                    return Ok(tab);
+                }
+                if !path.is_dir() {
+                    return Err(t("该文件夹已不存在").into());
+                }
+                (path, None)
+            }
+        };
+        let open = self.tabs.iter().find(|tab| {
+            tab.is_note_tab()
+                && tab.is_generated_folder(cx) == folder
+                && (same_path(&tab.path, &path) || tab.path.canonicalize().is_ok_and(|p| p == path))
+        });
+        if let Some(id) = open.map(|tab| tab.id) {
+            if start.is_some() && disposition == OpenDisposition::NewTab {
+                return Ok(None);
+            }
+            let left = self.editor().map(|ed| ed.entity_id());
+            if let Some(start) = start {
+                self.drop_start_tab(start);
+            }
+            if let Some(ix) = self.index_of_tab(id) {
+                self.activate(ix, window, cx);
+            }
+            let shown = self.index_of_tab(id).and_then(|ix| self.tabs[ix].editor().cloned());
+            if let (Some(anchor), Some(ed)) = (anchor, shown) {
+                if left == Some(ed.entity_id()) {
+                    ed.update(cx, |ed, cx| ed.scroll_to_heading(&anchor, window, cx));
+                } else {
+                    ed.update(cx, |ed, cx| ed.scroll_to_heading_internal(&anchor, false, window, cx));
+                    let anchor = ed.read(cx).nav_anchor(Some(anchor));
+                    self.nav_history.update(Some(NavEntry { tab_id: ed.entity_id(), anchor }));
+                }
+            }
+            return Ok(Some(id));
+        }
+        self.check_tab_limit()?;
+        let tab = if folder { self.make_generated_folder_tab(path, cx).0 } else { self.build_file_tab(&path, cx)? };
+        if let (Some(anchor), Some(ed)) = (&anchor, tab.editor()) {
+            ed.update(cx, |ed, _| ed.set_pending_heading(anchor.clone()));
+        }
+        let id = self.place_tab(tab, disposition, opener, window, cx);
+        if let (Some(anchor), Some(ed)) = (anchor, self.active_tab().filter(|tab| tab.id == id).and_then(Tab::editor).cloned()) {
+            let entry = NavEntry { tab_id: ed.entity_id(), anchor: ed.read(cx).nav_anchor(Some(anchor)) };
+            self.nav_history.update(Some(entry));
+            window.refresh();
+        }
+        Ok(Some(id))
+    }
+
+    /// `open_target`; what stands in the way is told, the keys in the note in front.
+    pub(crate) fn open_or_tell(
+        &mut self,
+        target: OpenTarget,
+        disposition: OpenDisposition,
+        opener: Opener,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.open_target(target, disposition, opener, window, cx) {
+            self.show_toast(e, false, cx);
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// A link followed: its note as the disk spells it.
+    pub(crate) fn follow_link(
+        &mut self,
+        target: OpenTarget,
+        disposition: OpenDisposition,
+        opener: Opener,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match target {
+            OpenTarget::Note { path, anchor } => OpenTarget::Note { path: path.canonicalize().unwrap_or(path), anchor },
+            folder => folder,
+        };
+        self.open_or_tell(target, disposition, opener, window, cx);
+    }
+
+    /// What is asked for in the tab in front.
+    pub(crate) fn front_opener(&self) -> Opener {
+        self.active_tab().map_or(Opener::Elsewhere, |tab| Opener::Tab(tab.id))
+    }
+
+    fn check_tab_limit(&self) -> Result<(), String> {
+        if self.note_tab_count() < MAX_TABS {
+            return Ok(());
+        }
+        Err(t("最多同时打开 100 个标签页，请先关闭一些笔记。").into())
+    }
+
+    /// The start page in front, when what is opened from it takes its place
+    /// (or goes behind it).
+    fn start_giving_way(&self, opener: Opener) -> Option<usize> {
+        let ix = self.active.filter(|&ix| self.tabs.get(ix).is_some_and(Tab::is_start))?;
+        let from_start = match opener {
+            Opener::Elsewhere => false,
+            Opener::Tab(id) => self.tabs[ix].id == id,
+            Opener::After(_) => true,
+        };
+        from_start.then_some(ix)
+    }
+
+    /// Puts a new tab into the strip and to the front; behind the start page
+    /// that keeps its tab.
+    fn place_tab(&mut self, tab: Tab, disposition: OpenDisposition, opener: Opener, window: &mut Window, cx: &mut Context<Self>) -> TabId {
+        let id = tab.id;
+        let start = self.start_giving_way(opener);
+        let behind = start.is_some() && disposition == OpenDisposition::NewTab;
+        let ix = match (start, opener) {
+            (Some(ix), _) if !behind => {
+                let old = std::mem::replace(&mut self.tabs[ix], tab).id;
+                self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old);
+                ix
+            }
+            (_, Opener::After(prev)) | (Some(_), Opener::Tab(prev)) => self.insert_tab_after(prev, tab),
+            (None, Opener::Tab(prev)) => {
+                crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, Some(prev), &mut self.active)
+            }
+            (_, Opener::Elsewhere) => {
+                crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, None, &mut self.active)
+            }
+        };
+        self.follow_disk(cx);
+        if behind {
+            self.schedule_session_save(cx);
+            cx.notify();
+        } else {
+            self.activate(ix, window, cx);
+        }
+        id
+    }
+
+    /// `tab` right after `prev`, or after the end of its group.
+    fn insert_tab_after(&mut self, prev: TabId, tab: Tab) -> usize {
+        let after = self.index_of_tab(prev).map(|ix| match self.tabs[ix].group_id.as_deref() {
+            Some(group) => self.tabs.iter().rposition(|t| t.group_id.as_deref() == Some(group)).unwrap_or(ix),
+            None => ix,
+        });
+        let at = after.map_or(self.tabs.len(), |ix| ix + 1);
+        self.tabs.insert(at, tab);
+        if let Some(active) = self.active.as_mut().filter(|active| at <= **active) {
+            *active += 1;
+        }
+        at
     }
 
     /// `Ctrl+Shift+O`: add the picked folder to the library.
@@ -785,15 +931,15 @@ impl Shell {
     /// (Electron's `commands.new` and `editNewNote`). Empty, it is no
     /// unsaved change; saving it asks where (Save As).
     pub(crate) fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_note_with(false, window, cx);
+        self.new_note_with(OpenDisposition::Default, window, cx);
     }
 
-    pub(crate) fn new_note_with(&mut self, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn new_note_with(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell_busy(cx) {
             return;
         }
-        if self.note_tab_count() >= 100 {
-            self.show_toast(t("最多同时打开 100 个标签页，请先关闭一些笔记。"), false, cx);
+        if let Err(e) = self.check_tab_limit() {
+            self.show_toast(e, false, cx);
             return;
         }
         self.untitled_seq += 1;
@@ -809,27 +955,9 @@ impl Shell {
             String::new()
         };
         let editor = self.make_editor(path.clone(), initial_text, None, cx);
-        if let Some(six) = self.active.filter(|&ix| self.tabs.get(ix).is_some_and(crate::tabs::Tab::is_start)) {
-            let tab = self.make_editor_tab(path, editor.clone(), true, cx);
-            if !keep_start {
-                let old_id = self.tabs[six].id;
-                self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old_id);
-                self.tabs[six] = tab;
-                self.follow_disk(cx);
-                editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, window, cx));
-                self.activate(six, window, cx);
-            } else {
-                self.tabs.insert(six + 1, tab);
-                self.follow_disk(cx);
-                editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, window, cx));
-                cx.notify();
-            }
-            return;
-        }
-        let opener = self.active_tab().map(|t| t.id);
-        let ix = self.insert_tab_from(path, editor.clone(), true, opener, cx);
+        let tab = self.make_editor_tab(path, editor.clone(), true, cx);
         editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, window, cx));
-        self.activate(ix, window, cx);
+        self.place_tab(tab, disposition, self.front_opener(), window, cx);
     }
 
     /// `Ctrl+S` (every frame of the note: Edit, Read, Source): the note
@@ -955,7 +1083,7 @@ impl Shell {
                       icon: Icon,
                       label: &'static str,
                       keys: &'static str,
-                      run: fn(&mut Shell, bool, &mut Window, &mut Context<Shell>)| {
+                      run: fn(&mut Shell, OpenDisposition, &mut Window, &mut Context<Shell>)| {
             let sh_click = shell.clone();
             let sh_aux = shell.clone();
             let is_focused = focused == Some(&StartFocus::Action(target));
@@ -974,10 +1102,10 @@ impl Shell {
                 .active(move |s| s.bg(p.pressed))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |ev: &gpui::ClickEvent, w, cx| {
-                    let keep = ev.modifiers().control || ev.modifiers().platform;
+                    let disposition = OpenDisposition::of_click(ev);
                     let _ = sh_click.update(cx, |s, cx| {
                         s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
-                        run(s, keep, w, cx);
+                        run(s, disposition, w, cx);
                     });
                 })
                 .on_aux_click(move |ev: &gpui::ClickEvent, w, cx| {
@@ -985,7 +1113,7 @@ impl Shell {
                         cx.stop_propagation();
                         let _ = sh_aux.update(cx, |s, cx| {
                             s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
-                            run(s, true, w, cx);
+                            run(s, OpenDisposition::NewTab, w, cx);
                         });
                     }
                 })
@@ -1098,10 +1226,10 @@ impl Shell {
                     .when_some(peek, |d, row| row.follow(d))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev: &gpui::ClickEvent, w, cx| {
-                        let keep = ev.modifiers().control || ev.modifiers().platform;
+                        let disposition = OpenDisposition::of_click(ev);
                         let _ = sh_click.update(cx, |s, cx| {
                             s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
-                            s.open_recent_with(i, keep, w, cx);
+                            s.open_recent_with(i, disposition, w, cx);
                         });
                     })
                     .on_aux_click(move |ev: &gpui::ClickEvent, w, cx| {
@@ -1109,7 +1237,7 @@ impl Shell {
                             cx.stop_propagation();
                             let _ = sh_aux.update(cx, |s, cx| {
                                 s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
-                                s.open_recent_with(i, true, w, cx);
+                                s.open_recent_with(i, OpenDisposition::NewTab, w, cx);
                             });
                         }
                     })
@@ -1243,7 +1371,7 @@ impl Shell {
         self.start_contents.clone().into_any_element()
     }
 
-    pub(crate) fn open_recent_with(&mut self, i: usize, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_recent_with(&mut self, i: usize, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.recent.entries.get(i).cloned() else { return };
         if !p.is_file() {
             self.recent.retain_present(Path::is_file);
@@ -1251,7 +1379,7 @@ impl Shell {
             self.show_toast(t("该文件已不存在"), false, cx);
             return cx.notify();
         }
-        self.open_paths_inner(vec![p], keep_start, window, cx);
+        self.open_paths_inner(vec![p], disposition, window, cx);
     }
 
     pub(crate) fn make_generated_folder_tab(
@@ -1271,66 +1399,18 @@ impl Shell {
         (tab, ed)
     }
 
-    pub(crate) fn open_folder_page(&mut self, folder: PathBuf, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_some() {
-            return;
-        }
-        let target = folder.canonicalize().unwrap_or(folder);
-        if let Some(index) = marklore_core::treeops::find_index_file(&target) {
-            self.open_paths_inner(vec![index], keep_start, window, cx);
-            return;
-        }
-        if !target.is_dir() {
-            self.show_toast(t("该文件夹已不存在"), false, cx);
-            cx.notify();
-            return;
-        }
-        let start_ix = self.active.filter(|&ix| self.tabs.get(ix).is_some_and(crate::tabs::Tab::is_start));
-        if let Some(existing_ix) = self.tabs.iter().position(|tab| tab.is_generated_folder(cx) && same_path(&tab.path, &target)) {
-            if let Some(six) = start_ix {
-                if !keep_start {
-                    self.drop_start_tab(six);
-                    let dest = if six < existing_ix { existing_ix - 1 } else { existing_ix };
-                    self.activate(dest, window, cx);
-                }
-            } else {
-                self.activate(existing_ix, window, cx);
-            }
-            return;
-        }
-        if self.note_tab_count() >= 100 {
-            self.show_toast(t("最多同时打开 100 个标签页，请先关闭一些笔记。"), false, cx);
-            return;
-        }
-        let (tab, _) = self.make_generated_folder_tab(target, cx);
-        if let Some(six) = start_ix {
-            if !keep_start {
-                let old_id = self.tabs[six].id;
-                self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old_id);
-                self.tabs[six] = tab;
-                self.follow_disk(cx);
-                self.activate(six, window, cx);
-            } else {
-                self.tabs.insert(six + 1, tab);
-                self.follow_disk(cx);
-                cx.notify();
-            }
-            return;
-        }
-        let opener = self.active_tab().map(|t| t.id);
-        let ix = crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, opener, &mut self.active);
-        self.follow_disk(cx);
-        self.activate(ix, window, cx);
+    pub(crate) fn open_folder_page(&mut self, folder: PathBuf, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_or_tell(OpenTarget::Folder(folder), disposition, self.front_opener(), window, cx);
     }
 
     /// A page of the start page's contents: a note opens; a folder opens its
     /// index page, else opens the read-only generated index view.
-    pub(crate) fn open_start_entry(&mut self, open: crate::startcontents::Open, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_start_entry(&mut self, open: crate::startcontents::Open, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         use crate::startcontents::Open;
         let note = match open {
             Open::Note(p) => p,
             Open::Folder(folder) => {
-                self.open_folder_page(folder, keep_start, window, cx);
+                self.open_folder_page(folder, disposition, window, cx);
                 return;
             }
         };
@@ -1338,7 +1418,7 @@ impl Shell {
             self.show_toast(t("该文件已不存在"), false, cx);
             return cx.notify();
         }
-        self.open_paths_inner(vec![note], keep_start, window, cx);
+        self.open_paths_inner(vec![note], disposition, window, cx);
     }
 
     pub(crate) fn clear_recent(&mut self, cx: &mut Context<Self>) {
@@ -1492,7 +1572,7 @@ fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut
         "recent-open" => shell
             .update(cx, |s, w, cx| {
                 let n: usize = arg.trim().parse().map_err(|_| "expected a number".to_string())?;
-                s.open_recent_with(n.saturating_sub(1), false, w, cx);
+                s.open_recent_with(n.saturating_sub(1), OpenDisposition::Default, w, cx);
                 Ok(app_state(s, cx))
             })
             .map_err(|e| e.to_string())?,
@@ -1510,14 +1590,14 @@ fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut
             .map_err(|e| e.to_string()),
         "start-open-folder" | "start-open-folder-keep" => shell
             .update(cx, |s, w, cx| {
-                let keep = cmd == "start-open-folder-keep";
-                s.open_start_entry(crate::startcontents::Open::Folder(PathBuf::from(arg.trim())), keep, w, cx);
+                let disposition = if cmd == "start-open-folder-keep" { OpenDisposition::NewTab } else { OpenDisposition::Default };
+                s.open_start_entry(crate::startcontents::Open::Folder(PathBuf::from(arg.trim())), disposition, w, cx);
                 app_state(s, cx)
             })
             .map_err(|e| e.to_string()),
         "open-folder" => shell
             .update(cx, |s, w, cx| {
-                s.open_folder_page(PathBuf::from(arg.trim()), false, w, cx);
+                s.open_folder_page(PathBuf::from(arg.trim()), OpenDisposition::Default, w, cx);
                 app_state(s, cx)
             })
             .map_err(|e| e.to_string()),
@@ -1615,23 +1695,27 @@ impl Shell {
                     on_open_tab_doc: std::rc::Rc::new(move |path, need_source, cx| {
                         w_tab.upgrade()?.read(cx).open_tab_live_doc(path, need_source, cx)
                     }),
-                    on_open_note: std::rc::Rc::new(move |path, anchor, window, cx| {
+                    on_open_note: std::rc::Rc::new(move |path, anchor, disposition, window, cx| {
                         let _ = w_note.update(cx, |shell, cx| {
-                            let opener = shell.editor().map(|e| e.entity_id());
-                            shell.open_note_link_from(path, anchor, opener, window, cx);
+                            let opener = shell.editor().map_or(Opener::Elsewhere, |_| shell.front_opener());
+                            shell.follow_link(OpenTarget::Note { path, anchor }, disposition, opener, window, cx);
                         });
                     }),
-                    on_open_link: std::rc::Rc::new(move |base_path, dest, window, cx| {
+                    on_open_link: std::rc::Rc::new(move |base_path, dest, disposition, window, cx| {
                         let _ = w_link.update(cx, |shell, cx| {
                             if let Some(ed) = shell.editor().cloned() {
                                 ed.update(cx, |e, cx| {
-                                    e.open_resolved_link(crate::links::resolve_link(&base_path, &dest), window, cx);
+                                    e.open_resolved_link(crate::links::resolve_link(&base_path, &dest), disposition, window, cx);
                                 });
                             } else {
                                 match crate::links::resolve_link(&base_path, &dest) {
-                                    crate::links::ResolvedLink::Note { path, anchor, .. } => shell.open_note_link_from(path, anchor, None, window, cx),
-                                    crate::links::ResolvedLink::Heading { anchor } => shell.open_note_link_from(base_path, Some(anchor), None, window, cx),
-                                    crate::links::ResolvedLink::Folder { path, .. } => shell.open_folder_page(path, false, window, cx),
+                                    crate::links::ResolvedLink::Note { path, anchor, .. } => {
+                                        shell.follow_link(OpenTarget::Note { path, anchor }, disposition, Opener::Elsewhere, window, cx);
+                                    }
+                                    crate::links::ResolvedLink::Heading { anchor } => {
+                                        shell.follow_link(OpenTarget::Note { path: base_path, anchor: Some(anchor) }, disposition, Opener::Elsewhere, window, cx);
+                                    }
+                                    crate::links::ResolvedLink::Folder { path, .. } => shell.open_folder_page(path, disposition, window, cx),
                                     crate::links::ResolvedLink::Web(url) => {
                                         let pk = shell.note_peek().clone();
                                         pk.update(cx, |pk, cx| pk.confirm_external_link(url, window, cx));
@@ -1883,7 +1967,7 @@ impl Shell {
             self.show_toast(e, false, cx);
             return;
         }
-        self.open_folder_page(folder, false, window, cx);
+        self.open_folder_page(folder, OpenDisposition::Default, window, cx);
     }
 
     pub(crate) fn render_showcase_dialog(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -2118,5 +2202,278 @@ mod tests {
         assert_eq!(shown("Chapter1/_目录.md", Some("第一章")), pair("第一章", "Library"));
         assert_eq!(shown("Chapter2/SUMMARY.md", None), pair("Chapter2", "Library"));
         assert_eq!(shown("Chapter1/intro.md", None), pair("intro.md", "Chapter1"));
+    }
+
+    /// Opening through the rows, links and keys of a drawn window.
+    #[cfg(feature = "shot")]
+    mod opening {
+        use super::*;
+        use crate::modes::Mode;
+        use gpui::{Modifiers, Point, TestAppContext, VisualTestContext};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Press {
+            Plain,
+            Ctrl,
+        }
+
+        struct Desk<'a> {
+            dir: PathBuf,
+            shell: Entity<Shell>,
+            vcx: &'a mut VisualTestContext,
+        }
+
+        impl Drop for Desk<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        impl<'a> Desk<'a> {
+            /// The notes a to e (a links to b, a part of b, c and the folder
+            /// sub, which has no index page) and one in sub, none open.
+            fn new(name: &str, cx: &'a mut TestAppContext) -> Self {
+                let dir = marklore_core::paths::canonical_temp_dir()
+                    .join(format!("marklore-opening-{name}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let lib = dir.join("lib");
+                std::fs::create_dir_all(lib.join("sub")).unwrap();
+                let long = "text\n\n".repeat(80);
+                let notes = [
+                    ("a.md", "# A\n\n[B](b.md) and [part](b.md#two) and [C](c.md) and [Sub](sub/)\n".to_string()),
+                    ("b.md", format!("# B\n\n{long}## Two\n\n{long}")),
+                    ("c.md", "# C\n\ntext\n".into()),
+                    ("d.md", "# D\n\ntext\n".into()),
+                    ("e.md", "# E\n\ntext\n".into()),
+                    ("sub/f.md", "# F\n\ntext\n".into()),
+                ];
+                for (note, text) in &notes {
+                    std::fs::write(lib.join(note), text).unwrap();
+                }
+                let settings = dir.join("settings.cfg");
+                cx.update(|cx| {
+                    cx.set_reduce_motion(true);
+                    crate::editor::bind_keys(cx);
+                    crate::shell::bind_keys(cx);
+                    crate::find::bind_keys(cx);
+                    crate::treedialogs::bind_keys(cx);
+                    crate::tree::bind_keys(cx);
+                });
+                let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+                let (shell, vcx) = cx.add_window_view(move |w, cx| {
+                    w.set_scroll_layers(false);
+                    let mut s = Shell::new(None, Default::default(), style, "test-opening", 100, settings, w, cx);
+                    s.sidebar_visible = true;
+                    let mut roots = crate::settings::LibraryRoots::default();
+                    roots.add(lib);
+                    let mut tree = crate::tree::Tree::new(roots, cx);
+                    tree.refresh_all(&[], cx);
+                    s.tree = Some(tree);
+                    s
+                });
+                vcx.simulate_resize(gpui::size(px(1280.0), px(900.0)));
+                let mut desk = Self { dir, shell, vcx };
+                desk.draw();
+                desk
+            }
+
+            fn path(&self, note: &str) -> PathBuf {
+                self.dir.join("lib").join(note)
+            }
+
+            fn draw(&mut self) {
+                self.vcx.run_until_parked();
+                self.vcx.update(|w, cx| w.draw(cx).clear(cx));
+                self.vcx.run_until_parked();
+            }
+
+            fn with<R>(&mut self, f: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> R) -> R {
+                let shell = self.shell.clone();
+                self.vcx.update(|w, cx| shell.update(cx, |s, cx| f(s, w, cx)))
+            }
+
+            fn act(&mut self, f: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)) {
+                self.with(f);
+                self.draw();
+            }
+
+            fn press(&mut self, at: Point<Pixels>, press: Press) {
+                let modifiers = Modifiers { control: press == Press::Ctrl, ..Default::default() };
+                let button = MouseButton::Left;
+                self.vcx.simulate_mouse_move(at, None, modifiers);
+                self.vcx.simulate_mouse_down(at, button, modifiers);
+                self.vcx.simulate_mouse_up(at, button, modifiers);
+                self.draw();
+            }
+
+            /// Presses the row of `note` in the tree.
+            fn tree(&mut self, note: &str, press: Press) {
+                let path = self.path(note);
+                let at = self.with(|s, _, _| s.tree.as_ref().unwrap().row_bounds.borrow()[&path].center());
+                self.press(at, press);
+            }
+
+            /// Presses the `n`th link of the note in front.
+            fn link(&mut self, n: usize, press: Press) {
+                let at = self.with(|s, _, cx| {
+                    let ed = s.editor().unwrap().read(cx);
+                    let (bounds, layout) = &ed.painted[&marklore_core::edit::TextPath::top(1)];
+                    bounds.origin + layout.rects(layout.links[n].0.clone())[0].center()
+                });
+                self.press(at, press);
+            }
+
+            fn mode(&mut self, mode: Mode) {
+                self.act(|s, w, cx| {
+                    let ed = s.editor().unwrap().clone();
+                    ed.update(cx, |e, cx| e.set_mode(mode, w, cx));
+                });
+            }
+
+            /// Unsaved text in the note in front.
+            fn write(&mut self, text: &str) {
+                self.act(|s, _, cx| {
+                    let ed = s.editor().unwrap().clone();
+                    ed.update(cx, |e, cx| e.replace_text_in_memory(text.into(), cx));
+                    assert!(ed.read(cx).has_changes());
+                });
+            }
+
+            /// Puts the tab in front into the group `g`.
+            fn group(&mut self) {
+                self.act(|s, _, _| {
+                    s.tab_groups.push(crate::tabgroups::TabGroup {
+                        id: "g".into(),
+                        name: "G".into(),
+                        color: crate::tabgroups::GroupColor::Green,
+                        collapsed: false,
+                    });
+                    let ix = s.active.unwrap();
+                    s.tabs[ix].group_id = Some("g".into());
+                });
+            }
+
+            /// The tabs in order: `*` before the one in front, `+` after one
+            /// with unsaved changes, the group after a slash.
+            fn strip(&mut self) -> String {
+                self.with(|s, _, cx| {
+                    let name = |(ix, tab): (usize, &Tab)| {
+                        let front = if s.active == Some(ix) { "*" } else { "" };
+                        let name = match tab.path.file_stem() {
+                            Some(stem) => stem.to_string_lossy().into_owned(),
+                            None => "start".into(),
+                        };
+                        let changed = if tab.has_changes(cx) { "+" } else { "" };
+                        let group = tab.group_id.as_ref().map(|g| format!("/{g}")).unwrap_or_default();
+                        format!("{front}{name}{changed}{group}")
+                    };
+                    s.tabs.iter().enumerate().map(name).collect::<Vec<_>>().join(" ")
+                })
+            }
+        }
+
+        #[test]
+        fn each_note_gets_its_tab_and_an_open_one_is_shown_again() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("tabs", &mut cx);
+            for note in ["a.md", "b.md", "c.md"] {
+                desk.tree(note, Press::Plain);
+            }
+            assert_eq!(desk.strip(), "a b *c");
+            desk.write("# C\n\nunsaved\n");
+            desk.tree("a.md", Press::Plain);
+            assert_eq!(desk.strip(), "*a b c+");
+
+            // Read: a click on a link. Edit: with Ctrl.
+            desk.mode(Mode::Read);
+            desk.link(0, Press::Plain);
+            assert_eq!(desk.strip(), "a *b c+");
+            desk.tree("a.md", Press::Plain);
+            desk.mode(Mode::Edit);
+            desk.link(2, Press::Plain);
+            assert_eq!(desk.strip(), "*a b c+");
+            desk.link(2, Press::Ctrl);
+            assert_eq!(desk.strip(), "a b *c+");
+
+            // A folder without an index page: its contents, once.
+            for _ in 0..2 {
+                desk.tree("a.md", Press::Plain);
+                desk.mode(Mode::Read);
+                desk.link(3, Press::Plain);
+                assert_eq!(desk.strip(), "a b c+ *sub");
+            }
+            assert!(desk.with(|s, _, cx| s.tabs[3].is_generated_folder(cx)));
+        }
+
+        #[test]
+        fn a_link_opens_in_the_group_of_its_note_and_the_tree_at_the_end() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("groups", &mut cx);
+            desk.tree("a.md", Press::Plain);
+            desk.tree("d.md", Press::Plain);
+            desk.tree("a.md", Press::Plain);
+            desk.group();
+            desk.mode(Mode::Read);
+            desk.link(2, Press::Plain);
+            assert_eq!(desk.strip(), "a/g *c/g d");
+            desk.tree("e.md", Press::Plain);
+            assert_eq!(desk.strip(), "a/g c/g d *e");
+        }
+
+        #[test]
+        fn the_start_page_gives_its_place_or_stays_in_front() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("start", &mut cx);
+            let [c, d, e] = ["c.md", "d.md", "e.md"].map(|note| desk.path(note));
+            desk.tree("a.md", Press::Plain);
+            desk.act(|s, w, cx| s.open_start_tab(w, cx));
+            assert_eq!(desk.strip(), "a *start");
+            desk.act(|s, w, cx| s.open_paths_inner(vec![d.clone(), e.clone()], OpenDisposition::NewTab, w, cx));
+            assert_eq!(desk.strip(), "a *start d e");
+            // An open note takes nothing away; the others follow it.
+            desk.act(|s, w, cx| s.open_paths(vec![d.clone(), c.clone()], w, cx));
+            assert_eq!(desk.strip(), "a d *c e");
+            desk.act(|s, w, cx| s.open_start_tab(w, cx));
+            let f = desk.path("sub/f.md");
+            desk.act(|s, w, cx| s.open_paths(vec![f.clone(), e.clone()], w, cx));
+            assert_eq!(desk.strip(), "a d c *e f");
+            // From the tree it stays where it is.
+            desk.act(|s, w, cx| s.open_start_tab(w, cx));
+            desk.tree("b.md", Press::Plain);
+            assert_eq!(desk.strip(), "a d c e f start *b");
+        }
+
+        #[test]
+        fn a_tab_closed_by_hand_leaves_the_history() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("closed", &mut cx);
+            for note in ["a.md", "b.md", "c.md"] {
+                desk.tree(note, Press::Plain);
+            }
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            assert_eq!(desk.strip(), "a *b c");
+            desk.act(|s, w, cx| s.travel_history(1, w, cx));
+            assert_eq!(desk.strip(), "a b *c");
+            desk.act(|s, w, cx| s.close(2, w, cx));
+            assert_eq!(desk.strip(), "a *b");
+            assert!(!desk.with(|s, _, _| s.can_navigate(1)));
+        }
+
+        #[test]
+        fn no_more_than_a_hundred_notes_are_open() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("limit", &mut cx);
+            let notes: Vec<_> = (0..MAX_TABS).map(|n| desk.path(&format!("sub/n{n:03}.md"))).collect();
+            for note in &notes {
+                std::fs::write(note, "text\n").unwrap();
+            }
+            desk.act(|s, w, cx| s.open_paths(notes.clone(), w, cx));
+            assert_eq!(desk.with(|s, _, _| (s.tabs.len(), s.active, s.toast.is_none())), (MAX_TABS, Some(MAX_TABS - 1), true));
+            let (more, open) = (desk.path("d.md"), notes[3].clone());
+            desk.act(|s, w, cx| s.open(&more, OpenDisposition::Default, w, cx));
+            assert_eq!(desk.with(|s, _, _| (s.tabs.len(), s.toast.is_some())), (MAX_TABS, true));
+            desk.act(|s, w, cx| s.open(&open, OpenDisposition::Default, w, cx));
+            assert_eq!(desk.with(|s, _, _| s.active), Some(3));
+        }
     }
 }

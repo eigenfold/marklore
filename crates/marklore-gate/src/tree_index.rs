@@ -165,7 +165,7 @@ fn open_index_icon_button(
         cx.stop_propagation();
         shell.update(cx, |s, cx| {
             s.dismiss_list_peek(cx);
-            s.open_folder_page(folder.clone(), false, window, cx);
+            s.open_folder_page(folder.clone(), crate::editor::OpenDisposition::Default, window, cx);
         });
     })
 }

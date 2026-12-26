@@ -8,7 +8,7 @@ use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window
 use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
 use marklore_core::treeops;
 
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
 use crate::find::{FindInput, FindInputEvent};
 use crate::indexrow::RowKind;
 use crate::shell_style::{space, ui_font};
@@ -404,6 +404,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
     href: &str,
     is_folder: bool,
     name_for_msg: &str,
+    disposition: OpenDisposition,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
@@ -427,6 +428,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
                     display,
                     anchor,
                 },
+                disposition,
                 window,
                 cx,
             );
@@ -450,24 +452,15 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
                         display,
                         anchor,
                     },
+                    disposition,
                     window,
                     cx,
                 );
                 return;
             }
             if fp.is_dir() {
-                if let Some(shell) = this_ed.ai_marks.shell.clone() {
-                    window.defer(cx, move |w, cx| {
-                        let _ = shell.update(cx, |s, cx| s.open_folder_page(fp, false, w, cx));
-                    });
-                    return;
-                }
-                if this_ed.library_root.as_ref().is_some_and(|r| fp.starts_with(r))
-                    && let Some(cb) = this_ed.on_reveal_folder.clone()
-                {
-                    window.defer(cx, move |w, cx| cb(fp, w, cx));
-                    return;
-                }
+                this_ed.emit_event(EditorEvent::Open { target: OpenTarget::Folder(fp), disposition }, cx);
+                return;
             }
         }
         this_ed.show_toast(marklore_core::i18n::tf!("文件夹“{name_for_msg}”里没有目录文件", name_for_msg => name_for_msg), cx);
@@ -485,6 +478,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
                 display,
                 anchor,
             },
+            disposition,
             window,
             cx,
         );
@@ -510,12 +504,13 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
                 display,
                 anchor,
             },
+            disposition,
             window,
             cx,
         );
         return;
     }
-    this_ed.open_link(&target, window, cx);
+    this_ed.open_link(&target, disposition, window, cx);
 }
 
 

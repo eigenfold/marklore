@@ -23,7 +23,7 @@ use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::{Block, Document};
 
 use crate::dialog::{DialogFocus, ModalDialog};
-use crate::editor::Editor;
+use crate::editor::{Editor, OpenDisposition};
 use crate::floating::{Align, FloatSpec, Side, place_floating};
 use crate::icons;
 use crate::links::{HoveredLink, ResolvedLink, resolve_link, split_link};
@@ -296,8 +296,8 @@ pub(crate) struct PeekRequest {
 #[derive(Clone)]
 pub(crate) struct NotePeekHost {
     pub on_open_tab_doc: Rc<dyn Fn(&Path, bool, &App) -> Option<LivePreviewDoc>>,
-    pub on_open_note: Rc<dyn Fn(PathBuf, Option<String>, &mut Window, &mut App)>,
-    pub on_open_link: Rc<dyn Fn(PathBuf, String, &mut Window, &mut App)>,
+    pub on_open_note: Rc<dyn Fn(PathBuf, Option<String>, OpenDisposition, &mut Window, &mut App)>,
+    pub on_open_link: Rc<dyn Fn(PathBuf, String, OpenDisposition, &mut Window, &mut App)>,
     pub on_open_diagram: Rc<dyn Fn(Rc<crate::diagram_view::Compiled>, &mut Window, &mut App)>,
     pub on_toast: Rc<dyn Fn(String, &mut App)>,
     pub active_note_info: Rc<dyn Fn(&App) -> (Option<PathBuf>, bool, bool)>,
@@ -2152,32 +2152,33 @@ impl NotePeek {
         &mut self,
         note_path: PathBuf,
         dest: &str,
-        ctrl: bool,
+        disposition: OpenDisposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.pinned {
             self.dismiss(false, None, cx);
         }
+        let in_card = self.pinned && disposition == OpenDisposition::Default;
         match resolve_link(&note_path, dest) {
-            ResolvedLink::Heading { anchor } if self.pinned && !ctrl => {
+            ResolvedLink::Heading { anchor } if in_card => {
                 self.navigate_pinned_in_place(note_path, PeekLocation::Anchor(anchor), cx);
             }
-            ResolvedLink::Note { path, anchor, .. } if self.pinned && !ctrl => {
+            ResolvedLink::Note { path, anchor, .. } if in_card => {
                 self.navigate_pinned_in_place(path, PeekLocation::Anchor(anchor.unwrap_or_default()), cx);
             }
             ResolvedLink::Heading { anchor } => {
                 let cb = self.host.on_open_note.clone();
-                window.defer(cx, move |w, cx| cb(note_path, Some(anchor), w, cx));
+                window.defer(cx, move |w, cx| cb(note_path, Some(anchor), disposition, w, cx));
             }
             ResolvedLink::Note { path, anchor, .. } => {
                 let cb = self.host.on_open_note.clone();
-                window.defer(cx, move |w, cx| cb(path, anchor, w, cx));
+                window.defer(cx, move |w, cx| cb(path, anchor, disposition, w, cx));
             }
             _ => {
                 let cb = self.host.on_open_link.clone();
                 let dest = dest.to_string();
-                window.defer(cx, move |w, cx| cb(note_path, dest, w, cx));
+                window.defer(cx, move |w, cx| cb(note_path, dest, disposition, w, cx));
             }
         }
     }
@@ -2220,12 +2221,12 @@ impl NotePeek {
         }
         if let Some((base, href)) = href.filter(|(_, href)| !href.is_empty()) {
             let cb = self.host.on_open_link.clone();
-            window.defer(cx, move |w, cx| cb(base, href, w, cx));
+            window.defer(cx, move |w, cx| cb(base, href, OpenDisposition::Default, w, cx));
             return;
         }
         if let Some(path) = active_path {
             let cb = self.host.on_open_note.clone();
-            window.defer(cx, move |w, cx| cb(path, anchor, w, cx));
+            window.defer(cx, move |w, cx| cb(path, anchor, OpenDisposition::Default, w, cx));
         }
     }
 
@@ -2860,7 +2861,7 @@ impl Editor {
             return false;
         };
         self.dismiss_link_preview(true, cx);
-        self.open_link(&link.dest, window, cx);
+        self.open_link(&link.dest, OpenDisposition::Default, window, cx);
         true
     }
 

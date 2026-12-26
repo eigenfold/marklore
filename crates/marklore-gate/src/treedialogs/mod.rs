@@ -29,6 +29,7 @@ use marklore_core::treeops::{
 };
 
 use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cursor};
+use crate::editor::OpenDisposition;
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
@@ -1325,14 +1326,14 @@ impl Shell {
         match action {
             TreeMenuAction::Open => {
                 if !target.is_dir {
-                    self.open(&target.path, window, cx);
+                    self.open(&target.path, OpenDisposition::Default, window, cx);
                 }
             }
             TreeMenuAction::OpenIndex => {
                 if let Some(index_path) = target.index_path {
-                    self.open(&index_path, window, cx);
+                    self.open(&index_path, OpenDisposition::Default, window, cx);
                 } else {
-                    self.open_folder_page(target.path, false, window, cx);
+                    self.open_folder_page(target.path, OpenDisposition::Default, window, cx);
                 }
             }
             TreeMenuAction::CreateIndex => {

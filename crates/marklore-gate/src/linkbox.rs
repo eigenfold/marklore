@@ -424,7 +424,7 @@ impl Editor {
             Some(LinkBoxFocus::Open) => {
                 if let Some(href) = self.link_box.as_ref().map(|b| b.target.href.clone()) {
                     self.close_link_box(true, window, cx);
-                    self.open_link(&href, window, cx);
+                    self.open_link(&href, crate::editor::OpenDisposition::Default, window, cx);
                 }
             }
             Some(LinkBoxFocus::Remove) => {
@@ -578,7 +578,7 @@ impl Editor {
             let href = state.target.href.clone();
             let open_btn = btn("linkbox-open", marklore_core::i18n::t("打开"), LinkBoxFocus::Open).on_click(cx.listener(move |e, _, window, cx| {
                 e.close_link_box(true, window, cx);
-                e.open_link(&href, window, cx);
+                e.open_link(&href, crate::editor::OpenDisposition::Default, window, cx);
             }));
             panel = panel.child(open_btn);
         }

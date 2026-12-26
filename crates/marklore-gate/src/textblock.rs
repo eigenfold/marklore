@@ -3006,7 +3006,7 @@ impl Element for TextBlock {
                         let dest = meta.dest.clone();
                         editor.update(cx, |e, cx| {
                             if !e.preview_hit_is_stale(paint_rev) {
-                                e.open_link(&dest, window, cx);
+                                e.open_link(&dest, crate::editor::OpenDisposition::of(&ev.modifiers), window, cx);
                             }
                         });
                         return;

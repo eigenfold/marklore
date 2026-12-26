@@ -1195,7 +1195,7 @@ impl Shell {
         if let Some(s) = self.search.as_mut() {
             s.selected = Some(row);
         }
-        self.open(&path, window, cx);
+        self.open(&path, crate::editor::OpenDisposition::Default, window, cx);
         if self.active_path() != Some(path.as_path()) {
             return;
         }

@@ -3,15 +3,52 @@
 //! asserts no `Shell` event handler runs inline inside an `Editor` lease.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use gpui::{ClickEvent, Modifiers};
 use marklore_core::backlinks::RepairAction;
 use marklore_core::outline::OutlineItem;
 
 use crate::history::NavAnchor;
+
+/// What `Shell::open_target` opens.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum OpenTarget {
+    Note {
+        path: PathBuf,
+        anchor: Option<String>,
+    },
+    /// The folder's index page, or its generated contents when it has none.
+    Folder(PathBuf),
+}
+
+impl OpenTarget {
+    pub(crate) fn note(path: &Path) -> Self {
+        Self::Note { path: path.to_owned(), anchor: None }
+    }
+}
+
+/// Where the user asked for it: as notes open here, or in a tab of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenDisposition {
+    Default,
+    NewTab,
+}
+
+impl OpenDisposition {
+    /// Ctrl (⌘) asks for a new tab.
+    pub(crate) fn of(modifiers: &Modifiers) -> Self {
+        if modifiers.control || modifiers.platform { Self::NewTab } else { Self::Default }
+    }
+
+    /// So does the middle button.
+    pub(crate) fn of_click(ev: &ClickEvent) -> Self {
+        if ev.is_middle_click() { Self::NewTab } else { Self::of(&ev.modifiers()) }
+    }
+}
 
 /// Events `Editor` emits to its owning `Shell` via `gpui::EventEmitter`.
 /// GPUI delivers these from `flush_effects` after the emitting `Editor` lease
@@ -26,15 +63,14 @@ pub(crate) enum EditorEvent {
         message: String,
     },
     SaveRequest,
-    OpenNote {
-        path: PathBuf,
-        anchor: Option<String>,
+    Open {
+        target: OpenTarget,
+        disposition: OpenDisposition,
     },
     HeadingJump {
         origin: NavAnchor,
         dest: NavAnchor,
     },
-    RevealFolder(PathBuf),
     OutlineItems(Rc<Vec<OutlineItem>>),
     OutlineSpy(Option<usize>),
     ManualScroll,
@@ -48,8 +84,7 @@ impl EditorEvent {
             self,
             Self::RepairRequest { .. }
                 | Self::SaveRequest
-                | Self::OpenNote { .. }
-                | Self::RevealFolder(_)
+                | Self::Open { .. }
         )
     }
 
@@ -58,9 +93,8 @@ impl EditorEvent {
             Self::LibraryCreated(_) => "LibraryCreated",
             Self::RepairRequest { .. } => "RepairRequest",
             Self::SaveRequest => "SaveRequest",
-            Self::OpenNote { .. } => "OpenNote",
+            Self::Open { .. } => "Open",
             Self::HeadingJump { .. } => "HeadingJump",
-            Self::RevealFolder(_) => "RevealFolder",
             Self::OutlineItems(_) => "OutlineItems",
             Self::OutlineSpy(_) => "OutlineSpy",
             Self::ManualScroll => "ManualScroll",
@@ -151,18 +185,20 @@ mod tests {
         assert!(EditorEvent::SaveRequest.needs_window());
         assert_eq!(EditorEvent::SaveRequest.kind_name(), "SaveRequest");
 
-        let open = EditorEvent::OpenNote { path: PathBuf::from("b.md"), anchor: Some("sec".into()) };
-        assert!(open.needs_window());
-        assert_eq!(open.kind_name(), "OpenNote");
+        let targets = [
+            OpenTarget::Note { path: PathBuf::from("b.md"), anchor: Some("sec".into()) },
+            OpenTarget::Folder(PathBuf::from("dir")),
+        ];
+        for target in targets {
+            let open = EditorEvent::Open { target, disposition: OpenDisposition::Default };
+            assert!(open.needs_window());
+            assert_eq!(open.kind_name(), "Open");
+        }
 
         let nav = NavAnchor { block: 0, offset_y: 0.0, caret_path: None, caret_at: 0, target_id: None };
         let jump = EditorEvent::HeadingJump { origin: nav.clone(), dest: nav };
         assert!(!jump.needs_window());
         assert_eq!(jump.kind_name(), "HeadingJump");
-
-        let reveal = EditorEvent::RevealFolder(PathBuf::from("dir"));
-        assert!(reveal.needs_window());
-        assert_eq!(reveal.kind_name(), "RevealFolder");
 
         let outline = EditorEvent::OutlineItems(Rc::new(Vec::new()));
         assert!(!outline.needs_window());

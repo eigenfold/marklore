@@ -17,7 +17,7 @@ use marklore_core::edit::{Flat, Step, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::{Block, Document, ListItem};
 
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
 use crate::links::{ResolvedLink, resolve_link};
 use crate::rawdraw;
 use crate::shell_style::{radius, space};
@@ -702,7 +702,7 @@ fn render_preview_block_node(
                     Some(Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
                         if let Some(pk) = pk3.as_ref().and_then(WeakEntity::upgrade) {
                             let path = pk.read(cx).active_path().map(Path::to_path_buf).unwrap_or_default();
-                            pk.update(cx, |p, cx| p.open_link_dest(path, &url, false, window, cx));
+                            pk.update(cx, |p, cx| p.open_link_dest(path, &url, OpenDisposition::Default, window, cx));
                         } else if let Some(ed) = ed3.upgrade() {
                             ed.update(cx, |e, cx| {
                                 e.dismiss_link_preview(true, cx);
@@ -1322,28 +1322,28 @@ impl Element for PreviewFlatElement {
                 if let Some((_, meta, _)) = lay.link_at(ev.position - bounds.origin) {
                     let dest = meta.dest.clone();
                     let note_path = note_path.clone();
+                    let disposition = OpenDisposition::of(&ev.modifiers);
                     if let Some(ed) = ed_weak.upgrade() {
                         ed.update(cx, |e, cx| {
                             if !e.is_preview_visible(cx) {
                                 if !card_shown {
-                                    e.open_link(&dest, window, cx);
+                                    e.open_link(&dest, disposition, window, cx);
                                 }
                                 return;
                             }
                             e.dismiss_link_preview(true, cx);
                             match resolve_link(&note_path, &dest) {
                                 ResolvedLink::Web(url) => e.confirm_external_link(url, window, cx),
-                                ResolvedLink::Note { path, anchor, .. } => {
-                                    e.emit_event(crate::editor::EditorEvent::OpenNote { path, anchor }, cx);
-                                }
                                 ResolvedLink::Heading { anchor } => {
-                                    e.emit_event(crate::editor::EditorEvent::OpenNote { path: note_path.clone(), anchor: Some(anchor) }, cx);
+                                    let target = OpenTarget::Note { path: note_path.clone(), anchor: Some(anchor) };
+                                    e.emit_event(EditorEvent::Open { target, disposition }, cx);
                                 }
-                                resolved @ (ResolvedLink::Folder { .. }
+                                resolved @ (ResolvedLink::Note { .. }
+                                | ResolvedLink::Folder { .. }
                                 | ResolvedLink::LocalFile { .. }
                                 | ResolvedLink::MissingLocalFile { .. }
                                 | ResolvedLink::BlockedExecutable { .. }) => {
-                                    e.open_resolved_link(resolved, window, cx);
+                                    e.open_resolved_link(resolved, disposition, window, cx);
                                 }
                                 _ => {}
                             }

@@ -3019,7 +3019,7 @@ mod suite {
 
         shell
             .update(&mut cx, |s, w, cx| {
-                s.open(&u1, w, cx);
+                s.open(&u1, crate::editor::OpenDisposition::Default, w, cx);
                 assert!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
                 s.tree.as_mut().unwrap().toggle_unlisted(&lib, cx);
                 assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
@@ -3031,7 +3031,7 @@ mod suite {
         shell
             .update(&mut cx, |s, w, cx| {
                 assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
-                s.open(&u2, w, cx);
+                s.open(&u2, crate::editor::OpenDisposition::Default, w, cx);
                 assert!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
                 s.tree.as_mut().unwrap().toggle_unlisted(&lib, cx);
                 assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));

@@ -2653,7 +2653,7 @@ mod tests {
         let lib_canon = lib.canonicalize().unwrap_or(lib.clone());
         let mut cx = gpui::TestAppContext::single();
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![lib_canon.clone()]), true);
-        // Open a library note and a Start tab so `open_paths_inner(..., true, ...)`
+        // Open a library note and a Start tab so `open_paths_inner(..., NewTab, ...)`
         // adds `outside/other.md` in the background without resetting the tree.
         shell
             .update(&mut cx, |s, w, cx| {
@@ -2683,7 +2683,7 @@ mod tests {
         std::fs::write(outside.join("target.md"), "# Target\n").unwrap();
         shell
             .update(&mut cx, |s, w, cx| {
-                s.open_paths_inner(vec![other.clone()], true, w, cx);
+                s.open_paths_inner(vec![other.clone()], crate::editor::OpenDisposition::NewTab, w, cx);
             })
             .unwrap();
         cx.run_until_parked();

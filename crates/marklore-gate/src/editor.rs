@@ -235,8 +235,6 @@ pub struct Editor {
     /// The tables shown sorted (`tablesort.rs`).
     pub(crate) table_sorts: crate::tablesort::TableSorts,
     pub(crate) link_hover: crate::links::LinkHoverState,
-    /// Legacy shim for `script/tabs.rs` (another branch); delegates via `cx.defer` to `EditorEvent::OpenNote`.
-    pub(crate) on_open_note: Option<Rc<dyn Fn(PathBuf, Option<String>, &mut Window, &mut App)>>,
     /// Legacy shim for `indexview/actions.rs` (another branch); delegates via `cx.defer` to `EditorEvent::HeadingJump`.
     pub(crate) on_heading_jump: Option<Rc<dyn Fn(crate::history::NavAnchor, crate::history::NavAnchor, &mut Window, &mut App)>>,
     pub(crate) on_read_open_note: Option<Rc<dyn Fn(&std::path::Path, &App) -> Option<(String, bool)>>>,
@@ -285,8 +283,6 @@ pub struct Editor {
     /// which `doc_rev`: an edit elsewhere leaves the outline as it was.
     outline_touch: Option<crate::sections::EditTouch>,
     last_spy_sent: Option<(u64, Option<usize>)>,
-    /// Legacy shim for `indexview/actions.rs` (another branch); delegates via `cx.defer` to `EditorEvent::RevealFolder`.
-    pub(crate) on_reveal_folder: Option<Rc<dyn Fn(PathBuf, &mut Window, &mut App)>>,
     pub(crate) breadcrumb: crate::breadcrumb::BreadcrumbState,
     pub(crate) outline_target: Option<OutlineJump>,
     last_show_breadcrumb: bool,
@@ -533,7 +529,6 @@ impl Editor {
             img_edit: Default::default(),
             table_sorts: Default::default(),
             link_hover: crate::links::LinkHoverState::new(cx),
-            on_open_note: None,
             on_heading_jump: None,
             on_read_open_note: None,
             on_cached_folder: None,
@@ -569,7 +564,6 @@ impl Editor {
             outline_flags,
             outline_touch: None,
             last_spy_sent: None,
-            on_reveal_folder: None,
             breadcrumb: crate::breadcrumb::BreadcrumbState {
                 data: bc_data,
                 last_title_cache: bc_title,

@@ -790,8 +790,8 @@ mod suite {
             let doc = crate::editor::state_tests::test_editor("a.md".into(), "# First\n\n# Next\n", cx);
             let host = NotePeekHost {
                 on_open_tab_doc: Rc::new(move |_, source, cx| Some(LivePreviewDoc::of(doc.read(cx), source))),
-                on_open_note: Rc::new(move |path, anchor, _, _| *record.borrow_mut() = Some((path, anchor))),
-                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_note: Rc::new(move |path, anchor, _, _, _| *record.borrow_mut() = Some((path, anchor))),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
                 on_open_diagram: Rc::new(|_, _, _| {}),
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, false, false)),
@@ -839,8 +839,8 @@ mod suite {
         let peek = vcx.update(|_, cx| {
             let host = NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),
-                on_open_note: Rc::new(move |path, anchor, _, _| note_log.borrow_mut().push((path, anchor))),
-                on_open_link: Rc::new(move |base, dest, _, _| link_log.borrow_mut().push((base, dest))),
+                on_open_note: Rc::new(move |path, anchor, _, _, _| note_log.borrow_mut().push((path, anchor))),
+                on_open_link: Rc::new(move |base, dest, _, _, _| link_log.borrow_mut().push((base, dest))),
                 on_open_diagram: Rc::new(|_, _, _| {}),
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, false, false)),

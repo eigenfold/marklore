@@ -42,7 +42,7 @@ pub(crate) use status::BrokenMarks;
 #[cfg(test)]
 pub(crate) use status::store_link_status;
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
 use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::linkpreview::{
@@ -1782,7 +1782,7 @@ impl Editor {
         let on_open: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
             let ent = open_entry.clone();
             let _ = weak_open.update(cx, |ed, cx| {
-                ed.follow_backlink_entry(&ent, window, cx);
+                ed.follow_backlink_entry(&ent, OpenDisposition::Default, window, cx);
             });
         });
         // An explicit preview can run inside this editor's update. Supply
@@ -2028,6 +2028,7 @@ impl Editor {
     pub(crate) fn follow_backlink_entry(
         &mut self,
         entry: &BacklinkEntry,
+        disposition: OpenDisposition,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2037,7 +2038,7 @@ impl Editor {
         if crate::links::is_script_mode() {
             crate::log(&format!("followed backlink {}#{anchor}", entry.name));
         }
-        self.emit_event(crate::editor::EditorEvent::OpenNote { path, anchor: Some(anchor) }, cx);
+        self.emit_event(EditorEvent::Open { target: OpenTarget::Note { path, anchor: Some(anchor) }, disposition }, cx);
     }
 
     /// Puts the caret on the `ordinal`-th link of top-level block `block_ix`
@@ -2185,8 +2186,8 @@ impl Editor {
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |e, _, window, cx| {
-                    e.follow_backlink_entry(&ent, window, cx);
+                .on_click(cx.listener(move |e, ev, window, cx| {
+                    e.follow_backlink_entry(&ent, OpenDisposition::of_click(ev), window, cx);
                 }))
                 .flex()
                 .flex_col()
@@ -2329,7 +2330,7 @@ impl Editor {
                         && let Some(target) = e.backlinks.target_for_block(open.block_ix)
                         && let Some(entry) = flat_backlink_entry(target, ix).cloned()
                     {
-                        e.follow_backlink_entry(&entry, w, cx);
+                        e.follow_backlink_entry(&entry, OpenDisposition::Default, w, cx);
                     }
                 }))
                 .on_action(cx.listener(|e, _: &BacklinkPeek, w, cx| {

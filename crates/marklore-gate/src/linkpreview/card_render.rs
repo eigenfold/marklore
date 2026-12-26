@@ -11,6 +11,7 @@ use gpui::{
 };
 use marklore_core::edit::TextPath;
 
+use crate::editor::OpenDisposition;
 use crate::floating::{mount_fading_in_window, mount_in_window, mount_with_margin, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
@@ -902,8 +903,8 @@ impl NotePeek {
                                 (click, pk.card_view_id())
                             };
                             if let Some((note_path, dest)) = click {
-                                let ctrl = ev.modifiers.control || ev.modifiers.platform;
-                                let _ = ent.update(cx, |pk, cx| pk.open_link_dest(note_path, &dest, ctrl, w, cx));
+                                let disposition = OpenDisposition::of(&ev.modifiers);
+                                let _ = ent.update(cx, |pk, cx| pk.open_link_dest(note_path, &dest, disposition, w, cx));
                             } else {
                                 cx.notify(card_id);
                             }
@@ -1364,8 +1365,8 @@ mod tests {
             };
             let host = super::super::NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),
-                on_open_note: Rc::new(|_, _, _, _| {}),
-                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_note: Rc::new(|_, _, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
                 on_open_diagram: Rc::new(|_, _, _| {}),
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (Some(PathBuf::from("Active.md")), true, false)),
@@ -1462,8 +1463,8 @@ mod tests {
             };
             let host = NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),
-                on_open_note: Rc::new(|_, _, _, _| {}),
-                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_note: Rc::new(|_, _, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
                 on_open_diagram: Rc::new(|_, _, _| {}),
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (None, true, false)),
@@ -1680,8 +1681,8 @@ mod tests {
             };
             let host = NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),
-                on_open_note: Rc::new(|_, _, _, _| {}),
-                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_note: Rc::new(|_, _, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
                 on_open_diagram: Rc::new(|_, _, _| {}),
                 on_toast: Rc::new(|_, _| {}),
                 active_note_info: Rc::new(|_| (Some(PathBuf::from("Active.md")), true, false)),

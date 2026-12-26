@@ -1326,8 +1326,8 @@ mod render_io {
                         }
                         Some(crate::linkpreview::LivePreviewDoc::of(tab.upgrade()?.read(cx), need_source))
                     }),
-                    on_open_note: Rc::new(|_, _, _, _| {}),
-                    on_open_link: Rc::new(|_, _, _, _| {}),
+                    on_open_note: Rc::new(|_, _, _, _, _| {}),
+                    on_open_link: Rc::new(|_, _, _, _, _| {}),
                     on_open_diagram: Rc::new(|_, _, _| {}),
                     on_toast: Rc::new(|_, _| {}),
                     active_note_info: Rc::new(|_| (None, false, false)),
@@ -1340,7 +1340,7 @@ mod render_io {
                     e.set_note_peek(peek.clone());
                 });
                 cx.subscribe(&ed, move |_, _, ev, _| {
-                    if let EditorEvent::OpenNote { path, anchor } = ev {
+                    if let EditorEvent::Open { target: crate::editor::OpenTarget::Note { path, anchor }, .. } = ev {
                         opened_sub.borrow_mut().push((path.clone(), anchor.clone()));
                     }
                 })

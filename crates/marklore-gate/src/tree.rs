@@ -1809,7 +1809,7 @@ impl Shell {
                 tree.focus_index_btn = false;
                 tree.kb_tip = false;
                 let path = tree.rows[ix].entry.path.clone();
-                self.open(&path, window, cx);
+                self.open(&path, crate::editor::OpenDisposition::Default, window, cx);
             }
         }
         true
@@ -2744,7 +2744,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
                     IndexBtnKeyAction::Open => {
                         tree.focus_index_btn = false;
                         if let Some(folder) = target_folder {
-                            s.open_folder_page(folder, false, w, cx);
+                            s.open_folder_page(folder, crate::editor::OpenDisposition::Default, w, cx);
                         }
                         cx.stop_propagation();
                         return;

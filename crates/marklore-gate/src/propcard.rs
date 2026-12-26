@@ -1241,7 +1241,7 @@ impl Editor {
                     .filter(|f| f.kind == PropKind::Url)
                     .map(|f| f.text)
                 {
-                    self.open_link(&url, window, cx);
+                    self.open_link(&url, crate::editor::OpenDisposition::Default, window, cx);
                 }
             }
             PropFocusTarget::Delete(key) => {

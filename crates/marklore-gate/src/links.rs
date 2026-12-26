@@ -19,7 +19,7 @@ use marklore_core::model::plain;
 use marklore_core::slug::{Slugger, for_each_heading, heading_text, legacy_heading_slug, walk_blocks};
 use marklore_core::{Block, Document, Inline, RawKind};
 
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
 use crate::tooltip::{self, CTRL_DELAY, DEFAULT_DELAY, REST_SLOP};
 
 #[cfg(feature = "shot")]
@@ -1329,14 +1329,14 @@ impl Editor {
         Some(tooltip::render_floating(origin, content, cx))
     }
 
-    pub(crate) fn open_link(&mut self, dest: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_link(&mut self, dest: &str, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(true, cx);
         self.stop_link_preview_wait(cx);
         let resolved = resolve_link(&self.file, dest);
-        self.open_resolved_link(resolved, window, cx);
+        self.open_resolved_link(resolved, disposition, window, cx);
     }
 
-    pub(crate) fn open_resolved_link(&mut self, resolved: ResolvedLink, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_resolved_link(&mut self, resolved: ResolvedLink, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         match resolved {
             ResolvedLink::Web(url) => self.confirm_external_link(url, window, cx),
             ResolvedLink::Heading { anchor } => self.scroll_to_heading(&anchor, window, cx),
@@ -1348,7 +1348,7 @@ impl Editor {
                 if is_script_mode() {
                     crate::log(&format!("opened note {display}"));
                 }
-                self.emit_event(crate::editor::EditorEvent::OpenNote { path, anchor }, cx);
+                self.emit_event(EditorEvent::Open { target: OpenTarget::Note { path, anchor }, disposition }, cx);
             }
             ResolvedLink::MissingNote { display, .. } => {
                 if is_script_mode() {
@@ -1363,11 +1363,7 @@ impl Editor {
                 if is_script_mode() {
                     crate::log(&format!("opened folder {display}"));
                 }
-                if let Some(shell) = self.ai_marks.shell.clone() {
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |s, cx| s.open_folder_page(path, false, window, cx));
-                    });
-                }
+                self.emit_event(EditorEvent::Open { target: OpenTarget::Folder(path), disposition }, cx);
             }
             ResolvedLink::LocalFile { path, display } => {
                 if let Err(err) = open_local_file(&path) {

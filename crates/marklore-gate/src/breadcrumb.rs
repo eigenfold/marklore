@@ -25,7 +25,7 @@ use marklore_core::breadcrumb::{
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{breadcrumb as bcss, layout, radius, space, typography, ui_font};
@@ -958,7 +958,7 @@ impl Editor {
         else {
             return;
         };
-        self.activate_breadcrumb_sibling(seg_ix, sib_ix, window, cx);
+        self.activate_breadcrumb_sibling(seg_ix, sib_ix, OpenDisposition::Default, window, cx);
     }
 
     pub(crate) fn focus_breadcrumb_segment(
@@ -995,7 +995,7 @@ impl Editor {
     pub(crate) fn activate_breadcrumb_segment(
         &mut self,
         seg_ix: usize,
-        window: &mut Window,
+        disposition: OpenDisposition,
         cx: &mut Context<Self>,
     ) {
         self.close_breadcrumb_menu(cx);
@@ -1012,27 +1012,19 @@ impl Editor {
             return;
         }
         let Some(path) = seg.path else { return };
-        match seg.kind {
-            SegmentKind::Root | SegmentKind::Folder => {
-                if let Some(shell) = self.ai_marks.shell.clone() {
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |s, cx| s.open_folder_page(path, false, window, cx));
-                    });
-                } else {
-                    self.emit_event(crate::editor::EditorEvent::RevealFolder(path), cx);
-                }
-            }
-            SegmentKind::Note => {
-                self.emit_event(crate::editor::EditorEvent::OpenNote { path, anchor: None }, cx);
-            }
-            SegmentKind::Page => {}
-        }
+        let target = match seg.kind {
+            SegmentKind::Root | SegmentKind::Folder => OpenTarget::Folder(path),
+            SegmentKind::Note => OpenTarget::Note { path, anchor: None },
+            SegmentKind::Page => return,
+        };
+        self.emit_event(EditorEvent::Open { target, disposition }, cx);
     }
 
     pub(crate) fn activate_breadcrumb_sibling(
         &mut self,
         seg_ix: usize,
         sib_ix: usize,
+        disposition: OpenDisposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1059,25 +1051,17 @@ impl Editor {
             }
             return;
         };
-        match sib.kind {
-            SegmentKind::Root | SegmentKind::Folder => {
-                if let Some(shell) = self.ai_marks.shell.clone() {
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |s, cx| s.open_folder_page(path, false, window, cx));
-                    });
-                } else {
-                    self.emit_event(crate::editor::EditorEvent::RevealFolder(path), cx);
-                }
-            }
-            SegmentKind::Note => {
-                self.emit_event(crate::editor::EditorEvent::OpenNote { path, anchor: None }, cx);
-            }
+        let target = match sib.kind {
+            SegmentKind::Root | SegmentKind::Folder => OpenTarget::Folder(path),
+            SegmentKind::Note => OpenTarget::Note { path, anchor: None },
             SegmentKind::Page => {
                 if was_menu_focused {
                     self.restore_opener_or_origin(opener, window, cx);
                 }
+                return;
             }
-        }
+        };
+        self.emit_event(EditorEvent::Open { target, disposition }, cx);
     }
 
     pub(crate) fn has_breadcrumb_bar(&self) -> bool {
@@ -1199,8 +1183,8 @@ impl Editor {
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.hover).text_color(p.ink))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            ed.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, window, cx));
+                        .on_click(move |ev, _, cx| {
+                            ed.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, OpenDisposition::of_click(ev), cx));
                         })
                 })
                 .when(!seg.clickable, |d| {
@@ -1209,8 +1193,8 @@ impl Editor {
                         .text_color(nc.bc_current)
                 })
                 .when(seg_focused, |d| d.bg(p.hover).text_color(p.ink))
-                .on_action(move |_: &BreadcrumbSegActivate, window, cx| {
-                    ed_activate.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, window, cx));
+                .on_action(move |_: &BreadcrumbSegActivate, _, cx| {
+                    ed_activate.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, OpenDisposition::Default, cx));
                     cx.stop_propagation();
                 })
                 .on_action(move |_: &BreadcrumbBarPrev, window, cx| {
@@ -1514,8 +1498,8 @@ impl Editor {
                     })
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    ed.update(cx, |e, cx| e.activate_breadcrumb_sibling(seg_ix, sib_ix, window, cx));
+                .on_click(move |ev, window, cx| {
+                    ed.update(cx, |e, cx| e.activate_breadcrumb_sibling(seg_ix, sib_ix, OpenDisposition::of_click(ev), window, cx));
                 });
 
             #[cfg(feature = "shot")]

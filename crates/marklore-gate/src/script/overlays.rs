@@ -356,7 +356,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             let open = ed.backlinks.card.as_ref().ok_or_else(|| "backlinks card is closed".to_string())?;
             let target = ed.backlinks.target_for_block(open.block_ix).ok_or_else(|| "target missing".to_string())?;
             let entry = target.groups.iter().flat_map(|(_, v)| v.iter()).nth(ix).cloned().ok_or_else(|| format!("entry {ix} not found"))?;
-            ed.follow_backlink_entry(&entry, window, cx);
+            ed.follow_backlink_entry(&entry, crate::editor::OpenDisposition::Default, window, cx);
             Ok(format!("{}#L{}C{}", entry.name, entry.line, entry.column))
         }).map_err(|e| e.to_string())?,
         "repair-state" => handle.read(cx).map(|ed| match &ed.backlinks.repair_dialog {

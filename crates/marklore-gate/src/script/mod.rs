@@ -1356,7 +1356,7 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
         "start-open-keep" => handle
             .0
             .update(cx, |s, w, cx| {
-                s.open_files_dialog_with(true, w, cx);
+                s.open_files_dialog_with(crate::editor::OpenDisposition::NewTab, w, cx);
                 format!(
                     "tabs={} active={:?}",
                     s.tabs.len(),

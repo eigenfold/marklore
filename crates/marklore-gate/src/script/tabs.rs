@@ -5,6 +5,7 @@ use gpui::{
     AnyWindowHandle, App, AsyncApp, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px,
 };
+use crate::editor::{EditorEvent, OpenDisposition, OpenTarget};
 use crate::shell::Choice;
 use super::{ActiveWindow, draw, send};
 use super::mouse::MOUSE;
@@ -362,7 +363,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     let Some(ix) = ix else {
                         return Err(format!("clickable breadcrumb segment {arg:?} not found"));
                     };
-                    ed.activate_breadcrumb_segment(ix, w, cx);
+                    ed.activate_breadcrumb_segment(ix, OpenDisposition::Default, cx);
                     Ok(format!("seg={ix}"))
                 })
                 .map_err(|e| e.to_string())?
@@ -396,7 +397,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     let Some(sib_ix) = sib_ix else {
                         return Err(format!("breadcrumb sibling {arg:?} not found"));
                     };
-                    ed.activate_breadcrumb_sibling(seg_ix, sib_ix, w, cx);
+                    ed.activate_breadcrumb_sibling(seg_ix, sib_ix, OpenDisposition::Default, w, cx);
                     Ok(format!("picked={seg_ix}:{sib_ix}"))
                 })
                 .map_err(|e| e.to_string())?
@@ -408,9 +409,9 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                         let tree = s.tree.as_ref().ok_or("expected a library window")?;
                         let path = marklore_core::library::resolve(&tree.root, std::path::Path::new(arg)).map_err(|e| e.to_string())?;
                         if path.is_dir() {
-                            s.open_folder_page(path, false, w, cx);
+                            s.open_folder_page(path, OpenDisposition::Default, w, cx);
                         } else {
-                            s.open(&path, w, cx);
+                            s.open(&path, OpenDisposition::Default, w, cx);
                         }
                     }
                     "tab-next" | "tab-prev" => s.cycle(cmd == "tab-prev",w,cx),
@@ -778,24 +779,17 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                 Ok(String::new())
             })
             .map_err(|e| e.to_string())?,
-        "follow-link" => {
-            let (path, cb) = handle
-                .0
-                .read(cx)
-                .map(|s| -> Result<_, String> {
-                    let tree = s.tree.as_ref().ok_or("expected a library window")?;
-                    let path = marklore_core::library::resolve(&tree.root, std::path::Path::new(arg)).map_err(|e| e.to_string())?;
-                    let ed = s.editor().cloned().ok_or("no active editor")?;
-                    let cb = ed.read(cx).on_open_note.clone().ok_or("no on_open_note callback")?;
-                    Ok((path, cb))
-                })
-                .map_err(|e| e.to_string())??;
-            cx.update_window(any, |_, w, cx| {
-                cb(path, None, w, cx);
+        "follow-link" => handle
+            .0
+            .update(cx, |s, _, cx| -> Result<String, String> {
+                let tree = s.tree.as_ref().ok_or("expected a library window")?;
+                let path = marklore_core::library::resolve(&tree.root, std::path::Path::new(arg)).map_err(|e| e.to_string())?;
+                let ed = s.editor().cloned().ok_or("no active editor")?;
+                let open = EditorEvent::Open { target: OpenTarget::note(&path), disposition: OpenDisposition::Default };
+                ed.update(cx, |ed, cx| ed.emit_event(open, cx));
+                Ok(String::new())
             })
-            .map_err(|e| e.to_string())?;
-            Ok(String::new())
-        },
+            .map_err(|e| e.to_string())?,
         "click-new-tab" => {
             let pos = {
                 let s = handle.0.read(cx).map_err(|e| e.to_string())?;
