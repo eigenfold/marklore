@@ -2746,7 +2746,7 @@ pub(crate) fn build_toc_with_title(headings: &[HeadingEntry], label: &str) -> Op
 }
 
 fn build_toc(headings: &[HeadingEntry]) -> Option<String> {
-    build_toc_with_title(headings, t("本文目录"))
+    build_toc_with_title(headings, t("大纲"))
 }
 
 pub(crate) fn collect_used_text(article_html: &str, nav_html: &str) -> (BTreeSet<char>, BTreeSet<char>) {

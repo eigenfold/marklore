@@ -1652,7 +1652,7 @@ pub fn export_multi_html_document_with_assets(
     }
 
     let nav_html = if opts.export.toc && !opts.export.pdf {
-        build_toc_with_title(&all_headings, t("目录")).unwrap_or_default()
+        build_toc_with_title(&all_headings, t("大纲")).unwrap_or_default()
     } else {
         String::new()
     };

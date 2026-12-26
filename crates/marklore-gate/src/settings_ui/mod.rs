@@ -251,7 +251,7 @@ pub(super) fn dynamic_note(row: &RowDef, s: &Settings) -> &'static str {
             if s.library_placement == crate::settings::LibraryPlacement::Hidden
                 && s.outline_placement == crate::settings::OutlinePlacement::Hidden
             {
-                "文件夹与本文目录当前均已隐藏，显示任一侧栏后生效" // i18n-key
+                "文件夹与大纲当前均已隐藏，显示任一侧栏后生效" // i18n-key
             } else {
                 row.note
             }
@@ -268,7 +268,7 @@ pub(super) fn dynamic_note(row: &RowDef, s: &Settings) -> &'static str {
         "outline-anchors"
             if s.outline_placement == crate::settings::OutlinePlacement::Hidden =>
         {
-            "当前“本文目录”已隐藏，在“外观与布局”中显示后生效；当前保留已存选项" // i18n-key
+            "当前“大纲”已隐藏，在“外观与布局”中显示后生效；当前保留已存选项" // i18n-key
         }
         "ai-connect" if s.ai_libraries.is_empty() => {
             "连接后，AI 助手新开的会话就能读取上方开启的笔记库、提出修改并收到你的标记；当前尚未开启任何笔记库" // i18n-key

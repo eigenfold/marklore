@@ -242,14 +242,14 @@ pub(super) fn render_layout_sample(s: &Settings) -> AnyElement {
         row = row.child(panel_box(t("文件夹")));
     }
     if s.outline_placement == OutlinePlacement::Left {
-        row = row.child(panel_box(t("目录")));
+        row = row.child(panel_box(t("大纲")));
     }
     row = row.child(page_box);
     if s.library_placement == LibraryPlacement::Right {
         row = row.child(panel_box(t("文件夹")));
     }
     if s.outline_placement == OutlinePlacement::Right {
-        row = row.child(panel_box(t("目录")));
+        row = row.child(panel_box(t("大纲")));
     }
     row.into_any_element()
 }
