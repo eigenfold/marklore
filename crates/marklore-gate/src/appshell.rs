@@ -3336,8 +3336,15 @@ mod tests {
             assert!(session.active.as_ref().is_some_and(|path| same_path(path, &d)));
             let path = desk.dir.join("settings.session");
             assert!(!path.exists());
-            desk.vcx.executor().advance_clock(std::time::Duration::from_millis(crate::session::DEBOUNCE_MS));
-            desk.draw();
+            // A change of the opened note starts the wait again; one that never
+            // ended would still be waiting after three.
+            for _ in 0..3 {
+                if desk.with(|s, _, _| s.disk.session_debounce.is_none()) {
+                    break;
+                }
+                desk.vcx.executor().advance_clock(std::time::Duration::from_millis(crate::session::DEBOUNCE_MS));
+                desk.draw();
+            }
             desk.with(|s, _, _| {
                 s.disk.session_on = false;
                 assert!(s.disk.session_debounce.is_none());
