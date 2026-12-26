@@ -3,11 +3,13 @@
 # installer\marklore.nsi lays down (files, Start menu shortcut, HKCU uninstall
 # entry); starts the installed app and the unzipped portable app on a fixture note
 # with a fresh MARKLORE_DATA_DIR until the first frame is presented, then quits
-# each through the single-instance pipe (--quit) and expects a clean exit; finally
+# each through the single-instance pipe (--quit) and expects a clean exit; then
 # runs the registered quiet uninstall and checks the folder, shortcut and entry are
-# gone. It changes the current user's Start menu and HKCU uninstall key, so it is
-# meant for a throwaway machine (the release workflow's runner) and refuses to run
-# where Marklore Preview is already installed.
+# gone. Last, it installs over stand-ins for the older versions and checks that
+# they go and what a person keeps in their folders stays. It changes the current
+# user's Start menu, HKCU and %LOCALAPPDATA%\Programs, so it is meant for a
+# throwaway machine (the release workflow's runner) and refuses to run where any
+# version of Marklore is already installed.
 # Usage:
 #   pwsh -File scripts\smoke-install.ps1 [-OutDir <dir>] [-WorkDir <dir>] [-LaunchTimeoutSec <n>] [-QuitTimeoutSec <n>]
 param(
@@ -36,11 +38,23 @@ foreach ($p in @($setupPath, $zipPath)) {
 }
 
 # Names written by installer\marklore.nsi.
-$uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MarklorePreview'
+$uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Marklore'
 $uninstName = 'Uninstall Marklore.exe'
-$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Marklore Preview.lnk'
-if (Test-Path -LiteralPath $uninstKey) {
-    throw "Marklore Preview is already installed for this user ($uninstKey); run this only on a throwaway machine."
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Marklore.lnk'
+$defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\Marklore'
+# Names written by the older versions: installer\older-versions.nsh.
+$previewKey = "${uninstKey}Preview"
+$previewShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Marklore Preview.lnk'
+$previewDefaultDir = "$defaultDir Preview"
+$electronGuid = '141e9914-4e3c-5a33-98bc-ed8108bef26b'
+$electronKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$electronGuid"
+$electronAppKey = "HKCU:\Software\$electronGuid"
+$markdownKey = 'HKCU:\Software\Classes\Marklore.Markdown'
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+foreach ($path in $uninstKey, $previewKey, $electronKey, $electronAppKey, $markdownKey, $shortcut, $previewShortcut, $defaultDir, $previewDefaultDir) {
+    if (Test-Path -LiteralPath $path) {
+        throw "Marklore is already installed for this user ($path); run this only on a throwaway machine."
+    }
 }
 
 $workBase = if ($WorkDir) {
@@ -54,8 +68,8 @@ $workBase = [IO.Path]::GetFullPath($workBase)
 $runDir = Join-Path $workBase ("marklore-smoke-" + [Guid]::NewGuid().ToString("N"))
 if (Test-Path -LiteralPath $runDir) { throw "Smoke test run folder already exists: $runDir" }
 [void][IO.Directory]::CreateDirectory($runDir)
-# A space in the folder name, as in the default "Marklore Preview" install folder.
-$instDir = Join-Path $runDir "Marklore Preview"
+# A space in the folder name: /D= is not quoted.
+$instDir = Join-Path $runDir "Marklore app"
 
 $failed = 0
 function Check([string]$name, [bool]$ok, [string]$detail = "") {
@@ -229,6 +243,126 @@ function Get-FileId([string]$path) {
     return $id.Value
 }
 
+# The uninstallers of the older versions, as small NSIS programs. Electron's
+# takes the folder from its key, whatever _?= says, and deletes all of it.
+function New-OldUninstaller([string]$name, [string]$oldVersion, [string]$body) {
+    $makensis = if ($env:MAKENSIS) { $env:MAKENSIS } else { (Get-Command makensis.exe).Source }
+    $base = Join-Path $runDir $name
+    $script = @'
+Unicode true
+RequestExecutionLevel user
+SilentInstall silent
+Name "Old version"
+OutFile "@BASE@-build.exe"
+VIProductVersion "@VERSION@.0"
+VIAddVersionKey "FileVersion" "@VERSION@"
+Section
+  WriteUninstaller "@BASE@.exe"
+SectionEnd
+Section "Uninstall"
+  SetOutPath "$TEMP"
+@BODY@
+SectionEnd
+'@
+    [IO.File]::WriteAllText("$base.nsi", $script.Replace('@BASE@', $base).Replace('@VERSION@', $oldVersion).Replace('@BODY@', $body))
+    & $makensis /V2 "$base.nsi" | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "makensis failed for $name" }
+    Start-Process -FilePath "$base-build.exe" -Wait
+    if (-not (Test-Path -LiteralPath "$base.exe")) { throw "no uninstaller for $name" }
+    return "$base.exe"
+}
+
+# What a person keeps in the folder of a program.
+$ownFiles = 'data', 'data\note.md', 'my file.txt'
+function Set-OldFiles([string]$dir, [string[]]$names, [string]$uninstaller) {
+    foreach ($name in $names + 'data\note.md' + 'my file.txt') {
+        $path = Join-Path $dir $name
+        [void][IO.Directory]::CreateDirectory((Split-Path $path -Parent))
+        [IO.File]::WriteAllText($path, "old $name")
+    }
+    # It waits on its input, so it can also stand for an old copy that runs.
+    Copy-Item -LiteralPath $portMcp -Destination (Join-Path $dir 'Marklore.exe')
+    Copy-Item -LiteralPath $uninstaller -Destination (Join-Path $dir $uninstName)
+}
+
+function Set-Link([string]$path, [string]$target) {
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+    $link.TargetPath = $target
+    $link.Save()
+}
+
+function New-Preview([string]$dir) {
+    Set-OldFiles $dir @('marklore-mcp.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt') $previewUninstaller
+    [void](New-Item -Path $previewKey -Force)
+    Set-ItemProperty -LiteralPath $previewKey -Name DisplayName -Value 'Marklore Preview'
+    Set-ItemProperty -LiteralPath $previewKey -Name InstallLocation -Value $dir
+    Set-Link $previewShortcut (Join-Path $dir 'Marklore.exe')
+}
+
+function New-Electron([string]$dir) {
+    Set-OldFiles $dir @('LICENSE', 'THIRD-PARTY-NOTICES.txt', 'README.md', 'resources.pak', 'ffmpeg.dll', 'locales\en-US.pak',
+        'resources\app.asar', 'resources\app.asar.unpacked\native\index\marklore-index.win32-x64.node') $electronUninstaller
+    foreach ($key in $electronKey, $electronAppKey) { [void](New-Item -Path $key -Force) }
+    Set-ItemProperty -LiteralPath $electronKey -Name UninstallString -Value "`"$(Join-Path $dir $uninstName)`" /currentuser"
+    Set-ItemProperty -LiteralPath $electronAppKey -Name InstallLocation -Value $dir
+    Set-Link $shortcut (Join-Path $dir 'Marklore.exe')
+}
+
+# "Open with" for Markdown and the start at sign-in, as the settings write them.
+function Set-Registrations([string]$dir) {
+    if (-not (Test-Path -LiteralPath $runKey)) { [void](New-Item -Path $runKey -Force) }
+    foreach ($key in 'DefaultIcon', 'shell\open\command') { [void](New-Item -Path "$markdownKey\$key" -Force) }
+    Set-ItemProperty -LiteralPath "$markdownKey\DefaultIcon" -Name '(default)' -Value "`"$dir\Marklore.exe`",0"
+    Set-ItemProperty -LiteralPath "$markdownKey\shell\open\command" -Name '(default)' -Value "`"$dir\Marklore.exe`" `"%1`""
+    Set-ItemProperty -LiteralPath $runKey -Name Marklore -Value "`"$dir\Marklore.exe`" --background"
+}
+
+function Get-Registrations {
+    foreach ($key in 'DefaultIcon', 'shell\open\command') {
+        (Get-ItemProperty -LiteralPath "$markdownKey\$key" -ErrorAction SilentlyContinue).'(default)'
+    }
+    (Get-ItemProperty -LiteralPath $runKey -Name Marklore -ErrorAction SilentlyContinue).Marklore
+}
+
+function Clear-Versions {
+    foreach ($path in $uninstKey, $previewKey, $electronKey, $electronAppKey, $markdownKey, $shortcut, $previewShortcut, $defaultDir, $previewDefaultDir) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+    Remove-ItemProperty -LiteralPath $runKey -Name Marklore -ErrorAction SilentlyContinue
+}
+
+function Invoke-Setup([string[]]$options) {
+    $setup = Start-Process -FilePath $setupPath -ArgumentList $options -PassThru
+    $null = $setup.Handle
+    if (-not $setup.WaitForExit(180000)) {
+        $setup.Kill()
+        throw "$case`: setup $options did not end"
+    }
+    return $setup.ExitCode
+}
+
+function Get-Tree([string]$dir) {
+    return @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring($dir.Length + 1) } | Sort-Object) -join '|'
+}
+
+function Test-Hash([string]$path, [string]$hash) {
+    return (Get-FileHash -LiteralPath $path -ErrorAction SilentlyContinue).Hash -eq $hash
+}
+
+# One version is left: the new one in $dir, beside the files in $kept.
+function Test-OnlyNewVersion([string]$case, [string]$dir, [string[]]$kept) {
+    Check "$case`: programs are the new ones" ((Test-Hash (Join-Path $dir 'Marklore.exe') $appHash) -and (Test-Hash (Join-Path $dir 'marklore-mcp.exe') $mcpHash))
+    $want = @($expectedFiles + $kept | Sort-Object) -join '|'
+    $got = Get-Tree $dir
+    Check "$case`: folder holds the new version and what a person kept there" ($got -eq $want) "got $got, want $want"
+    $entry = Get-ItemProperty -LiteralPath $uninstKey -ErrorAction SilentlyContinue
+    Check "$case`: entry is for the new version" ($entry.InstallLocation -ieq $dir -and $entry.DisplayVersion -eq $version) "$($entry.InstallLocation)"
+    $left = @($previewKey, $electronKey, $electronAppKey, $previewShortcut | Where-Object { Test-Path -LiteralPath $_ })
+    Check "$case`: no entry and shortcut of an older version" ($left.Count -eq 0) ($left -join ', ')
+    $target = if (Test-Path -LiteralPath $shortcut) { (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath } else { 'none' }
+    Check "$case`: shortcut starts the new version" ($target -ieq (Join-Path $dir 'Marklore.exe')) $target
+}
+
 try {
     $portDir = Join-Path $runDir "portable"
     Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
@@ -270,7 +404,7 @@ try {
     $uninstExe = Join-Path $instDir $uninstName
     if ($reg) {
         $want = [ordered]@{
-            DisplayName          = 'Marklore Preview'
+            DisplayName          = 'Marklore'
             DisplayVersion       = $version
             Publisher            = 'eigenfold'
             DisplayIcon          = "`"$installedExe`",0"
@@ -562,6 +696,179 @@ try {
     } else {
         Check "registered quiet uninstaller found" $false "$($reg.QuietUninstallString)"
     }
+
+    # 6. The older versions. Each case starts without any version.
+    $previewUninstaller = New-OldUninstaller 'old-preview' '0.7.0' @'
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Marklore"
+  StrCmp $1 '"$INSTDIR\Marklore.exe" --background' 0 +2
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Marklore"
+  Delete "$SMPROGRAMS\Marklore Preview.lnk"
+  Delete "$INSTDIR\Marklore.exe"
+  Delete "$INSTDIR\marklore-mcp.exe"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
+  Delete "$INSTDIR\Uninstall Marklore.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\MarklorePreview"
+'@
+    $electronUninstaller = New-OldUninstaller 'old-electron' '0.6.8' (@'
+  ReadRegStr $1 HKCU "Software\@GUID@" "InstallLocation"
+  StrCmp $1 "" +2
+    StrCpy $INSTDIR $1
+  RMDir /r "$INSTDIR"
+  Delete "$SMPROGRAMS\Marklore.lnk"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\@GUID@"
+  DeleteRegKey HKCU "Software\@GUID@"
+'@).Replace('@GUID@', $electronGuid)
+    $newRegistrations = { param($dir) "`"$dir\Marklore.exe`",0|`"$dir\Marklore.exe`" `"%1`"|`"$dir\Marklore.exe`" --background" }
+
+    $case = 'preview in the old default folder'
+    Clear-Versions
+    New-Preview $previewDefaultDir
+    Set-Registrations $previewDefaultDir
+    $settings = 'marklore.data', 'marklore-gate.settings', 'fonts'
+    foreach ($name in $settings) { [IO.File]::WriteAllText((Join-Path $previewDefaultDir $name), "own $name") }
+    $code = Invoke-Setup '/S'
+    Check "$case`: exit code 0" ($code -eq 0) "code $code"
+    Test-OnlyNewVersion $case $defaultDir $settings
+    Check "$case`: settings beside the program are unchanged" (@($settings | Where-Object { (Get-Content -LiteralPath (Join-Path $defaultDir $_) -ErrorAction SilentlyContinue) -ne "own $_" }).Count -eq 0)
+    Check "$case`: old folder keeps only what a person kept there" ((Get-Tree $previewDefaultDir) -eq ($ownFiles -join '|')) (Get-Tree $previewDefaultDir)
+    $got = @(Get-Registrations) -join '|'
+    Check "$case`: Open with and the start at sign-in name the new program" ($got -eq (& $newRegistrations $defaultDir)) $got
+
+    $case = 'preview in a chosen folder'
+    Clear-Versions
+    $dir = Join-Path $runDir 'chosen preview'
+    New-Preview $dir
+    [IO.File]::WriteAllText((Join-Path $dir 'marklore-gate.settings'), 'own settings')
+    $code = Invoke-Setup '/S'
+    Check "$case`: exit code 0" ($code -eq 0) "code $code"
+    Test-OnlyNewVersion $case $dir ($ownFiles + 'marklore-gate.settings')
+    Check "$case`: default folder is not used" (-not (Test-Path -LiteralPath $defaultDir))
+    $got = @(Get-Registrations | Where-Object { $_ }) -join '|'
+    Check "$case`: Open with and the start at sign-in stay off" ($got -eq '') $got
+
+    $case = 'update by Electron itself'
+    Clear-Versions
+    $dir = Join-Path $runDir 'chosen electron'
+    New-Electron $dir
+    Set-Registrations $dir
+    $code = Invoke-Setup '/S', '/currentuser', '--updated', "/D=$dir"
+    Check "$case`: exit code 0" ($code -eq 0) "code $code"
+    Test-OnlyNewVersion $case $dir $ownFiles
+    $got = @(Get-Registrations) -join '|'
+    Check "$case`: Open with and the start at sign-in stay on" ($got -eq (& $newRegistrations $dir)) $got
+
+    $case = 'Electron in its default folder'
+    Clear-Versions
+    New-Electron $defaultDir
+    $code = Invoke-Setup '/S'
+    Check "$case`: exit code 0" ($code -eq 0) "code $code"
+    Test-OnlyNewVersion $case $defaultDir $ownFiles
+
+    $case = 'Electron in a chosen folder and a preview'
+    Clear-Versions
+    $dir = Join-Path $runDir 'both electron'
+    New-Electron $dir
+    New-Preview $previewDefaultDir
+    $code = Invoke-Setup '/S'
+    Check "$case`: exit code 0" ($code -eq 0) "code $code"
+    Test-OnlyNewVersion $case $dir $ownFiles
+    Check "$case`: old folder of the preview keeps only what a person kept there" ((Get-Tree $previewDefaultDir) -eq ($ownFiles -join '|')) (Get-Tree $previewDefaultDir)
+
+    # A silent setup stops no program of an older version: it waits, then gives up.
+    foreach ($old in 'Electron', 'preview') {
+        $case = "running $old in another folder"
+        Clear-Versions
+        $dir = Join-Path $runDir "running $old"
+        $newDir = Join-Path $runDir "beside $old"
+        & "New-$old" $dir
+        Set-Registrations $dir
+        $before = Get-Tree $dir
+        $running = Start-McpProcess (Join-Path $dir 'Marklore.exe') (Join-Path $runDir "running-data-$old")
+        try {
+            $code = Invoke-Setup '/S', "/D=$newDir"
+            Check "$case`: exit code 2" ($code -eq 2) "code $code"
+            Check "$case`: it still runs" (-not $running.HasExited)
+        }
+        finally {
+            if (-not $running.HasExited) { $running.Kill() }
+            [void]$running.WaitForExit(5000)
+            $running.Dispose()
+        }
+        $oldKey = if ($old -eq 'Electron') { $electronKey } else { $previewKey }
+        Check "$case`: nothing changed" ((Get-Tree $dir) -eq $before -and (Test-Path -LiteralPath $oldKey) -and
+            -not (Test-Path -LiteralPath $uninstKey) -and -not (Test-Path -LiteralPath $newDir)) (Get-Tree $dir)
+        $code = Invoke-Setup '/S', "/D=$newDir"
+        Check "$case`: exit code 0 once it is closed" ($code -eq 0) "code $code"
+        Test-OnlyNewVersion $case $newDir @()
+        Check "$case`: old folder keeps only what a person kept there" ((Get-Tree $dir) -eq ($ownFiles -join '|')) (Get-Tree $dir)
+        $got = @(Get-Registrations) -join '|'
+        Check "$case`: Open with and the start at sign-in name the new program" ($got -eq (& $newRegistrations $newDir)) $got
+    }
+
+    $case = 'second run after a file of Electron was in use'
+    Clear-Versions
+    $dir = Join-Path $runDir 'locked electron'
+    New-Electron $dir
+    $locked = [IO.File]::Open((Join-Path $dir 'resources\app.asar'), 'Open', 'Read', 'None')
+    try { $code = Invoke-Setup '/S', "/D=$dir" } finally { $locked.Dispose() }
+    Check "$case`: first run says that an older version is left" ($code -eq 3) "code $code"
+    Check "$case`: first run leaves the new program" ((Test-Hash (Join-Path $dir 'Marklore.exe') $appHash) -and (Test-Path -LiteralPath $uninstKey))
+    Check "$case`: first run deletes nothing of a person" ((Get-Content -LiteralPath (Join-Path $dir 'data\note.md') -ErrorAction SilentlyContinue) -eq 'old data\note.md')
+    $code = Invoke-Setup '/S'
+    Check "$case`: exit code 0" ($code -eq 0) "code $code"
+    Test-OnlyNewVersion $case $dir $ownFiles
+
+    # What a setup killed among the files of Electron leaves, finished by a
+    # setup into the same folder and by one into another.
+    foreach ($where in 'same', 'another') {
+        $case = "second run into $where folder after a killed setup"
+        Clear-Versions
+        $dir = Join-Path $runDir "killed electron $where"
+        New-Electron $dir
+        $setupFile = Join-Path $dir 'marklore-setup-old-electron'
+        Move-Item -LiteralPath (Join-Path $dir $uninstName) -Destination "$setupFile.tmp"
+        Copy-Item -LiteralPath $uninstallCopy -Destination (Join-Path $dir $uninstName)
+        Copy-Item -LiteralPath $portExe -Destination (Join-Path $dir 'Marklore.exe') -Force
+        Copy-Item -LiteralPath $portMcp -Destination (Join-Path $dir 'marklore-mcp.exe')
+        [void][IO.Directory]::CreateDirectory("$setupFile\resources")
+        [IO.File]::Move((Join-Path $dir 'resources.pak'), "$setupFile\resources.pak")
+        [IO.File]::Move((Join-Path $dir 'resources\app.asar'), "$setupFile\resources\app.asar")
+        $newDir = if ($where -eq 'same') { $dir } else { Join-Path $runDir 'after killed' }
+        $code = Invoke-Setup '/S', "/D=$newDir"
+        Check "$case`: exit code 0" ($code -eq 0) "code $code"
+        if ($where -eq 'same') {
+            Test-OnlyNewVersion $case $dir $ownFiles
+        } else {
+            Test-OnlyNewVersion $case $newDir @()
+            Check "$case`: old folder keeps only what a person kept there" ((Get-Tree $dir) -eq ($ownFiles -join '|')) (Get-Tree $dir)
+        }
+    }
+
+    $case = 'preview installed over Electron'
+    Clear-Versions
+    $dir = Join-Path $runDir 'mixed'
+    New-Electron $dir
+    New-Preview $dir
+    $code = Invoke-Setup '/S', "/D=$dir"
+    Check "$case`: setup says that an older version is left" ($code -eq 3) "code $code"
+    Check "$case`: new program is installed" (Test-Hash (Join-Path $dir 'Marklore.exe') $appHash)
+    Check "$case`: no file is deleted by an uninstaller that is not Electron's" ((Test-Path -LiteralPath (Join-Path $dir 'resources\app.asar')) -and (Test-Path -LiteralPath (Join-Path $dir 'my file.txt')))
+
+    $case = 'uninstall of a copy that another one replaced'
+    Clear-Versions
+    $first = Join-Path $runDir 'first copy'
+    $second = Join-Path $runDir 'second copy'
+    foreach ($dir in $first, $second) {
+        $code = Invoke-Setup '/S', "/D=$dir"
+        Check "$case`: setup exit code 0" ($code -eq 0) "code $code"
+    }
+    $un = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$first" -PassThru -Wait
+    Check "$case`: exit code 0" ($un.ExitCode -eq 0) "code $($un.ExitCode)"
+    Check "$case`: its folder is gone" (-not (Test-Path -LiteralPath $first)) (Get-Tree $first)
+    Test-OnlyNewVersion $case $second @()
+    Clear-Versions
 }
 finally {
     Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue

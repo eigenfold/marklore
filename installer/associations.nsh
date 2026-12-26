@@ -1,5 +1,5 @@
 ; HKCU file association, startup cleanup, and running-instance guard for
-; Marklore Preview. Modeled on Electron's build/installer.nsh and matching
+; Marklore. Modeled on Electron's build/installer.nsh and matching
 ; crates/marklore-gate/src/desktop.rs and desktop_login.rs.
 
 !macro markloreForgetIfOurs VALUE
@@ -74,7 +74,7 @@ Var UpdatePath
   !insertmacro markloreRestoreAttrs "$INSTDIR\LICENSE" $LicenseAttrs
   !insertmacro markloreRestoreAttrs "$INSTDIR\THIRD-PARTY-NOTICES.txt" $NoticesAttrs
   !insertmacro markloreRestoreAttrs "$INSTDIR\${UNINST_EXE}" $UninstAttrs
-  !insertmacro markloreRestoreAttrs "$SMPROGRAMS\Marklore Preview.lnk" $ShortcutAttrs
+  !insertmacro markloreRestoreAttrs "$SMPROGRAMS\Marklore.lnk" $ShortcutAttrs
 !macroend
 
 !macro markloreProbeLocked FILE ATTR
@@ -311,7 +311,7 @@ FunctionEnd
   !insertmacro markloreProbeLocked "$INSTDIR\THIRD-PARTY-NOTICES.txt" $NoticesAttrs
   !insertmacro markloreProbeLocked "$INSTDIR\${UNINST_EXE}" $UninstAttrs
   !if "${TAG}" == "un"
-    !insertmacro markloreProbeLocked "$SMPROGRAMS\Marklore Preview.lnk" $ShortcutAttrs
+    !insertmacro markloreProbeLocked "$SMPROGRAMS\Marklore.lnk" $ShortcutAttrs
     StrCpy $R1 "probe"
     Call un.UpdateFiles
   !endif
@@ -321,9 +321,23 @@ FunctionEnd
   StrCmp $R0 "denied" denied_${TAG}
 !macroend
 
+; Electron takes --quit for a start: that one only gets asked to close.
 !macro markloreEnsureNotRunning TAG
   probe_${TAG}:
   !insertmacro markloreProbePrograms "${TAG}"
+
+  !if "${TAG}" == "old"
+    ; An older version in use gets $R4 half seconds to close by itself.
+    ${If} ${Silent}
+      ${If} $R4 > 0
+        IntOp $R4 $R4 - 1
+        Sleep 500
+        Goto probe_${TAG}
+      ${EndIf}
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  !endif
 
   ${Unless} ${Silent}
     MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(MSG_RUNNING_CLOSE)" IDYES try_close_${TAG}
@@ -334,7 +348,7 @@ FunctionEnd
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_EXE", w "$INSTDIR\Marklore.exe")'
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_MCP_EXE", w "$INSTDIR\marklore-mcp.exe")'
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_UPDATE_DIR", w "${UPDATE_DIR}")'
-  nsExec::ExecToStack "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command $\"$$t=$$env:MARKLORE_INSTALL_EXE;$$u=$$env:MARKLORE_INSTALL_MCP_EXE;$$b='^'+[regex]::Escape($$env:MARKLORE_UPDATE_DIR+'\')+'previous-(mcp-)?\d+(-\d+)?\.exe$$';$$q={Get-CimInstance Win32_Process|?{$$_.ExecutablePath -in $$t,$$u -or $$_.ExecutablePath -match $$b}};$$s={param($$p)$$p.ExecutablePath -eq $$u -or $$p.ExecutablePath -match '\\previous-mcp-[\d-]+\.exe$$' -or $$p.CommandLine -match '(^|\s)\x22?--mcp\x22?(\s|$$)'};if(&$$q|?{!(&$$s $$_)}){try{Start-Process $$t '--quit' -WindowStyle Hidden -Wait}catch{};for($$i=0;$$i -lt 6 -and (&$$q|?{!(&$$s $$_)});$$i++){Start-Sleep -m 250}};foreach($$p in &$$q){$$a=@('/PID',$$p.ProcessId,'/T');if(&$$s $$p){$$a+='/F'};Start-Process taskkill.exe $$a -WindowStyle Hidden -Wait};for($$i=0;$$i -lt 10 -and (&$$q);$$i++){Start-Sleep -m 500}$\""
+  nsExec::ExecToStack "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command $\"$$t=$$env:MARKLORE_INSTALL_EXE;$$u=$$env:MARKLORE_INSTALL_MCP_EXE;$$b='^'+[regex]::Escape($$env:MARKLORE_UPDATE_DIR+'\')+'previous-(mcp-)?\d+(-\d+)?\.exe$$';$$q={Get-CimInstance Win32_Process|?{$$_.ExecutablePath -in $$t,$$u -or $$_.ExecutablePath -match $$b}};$$s={param($$p)$$p.ExecutablePath -eq $$u -or $$p.ExecutablePath -match '\\previous-mcp-[\d-]+\.exe$$' -or $$p.CommandLine -match '(^|\s)\x22?--mcp\x22?(\s|$$)|mcp\.mjs'};if(![IO.File]::Exists($$t+'\..\resources\app.asar') -and (&$$q|?{!(&$$s $$_)})){try{Start-Process $$t '--quit' -WindowStyle Hidden -Wait}catch{};for($$i=0;$$i -lt 6 -and (&$$q|?{!(&$$s $$_)});$$i++){Start-Sleep -m 250}};foreach($$p in &$$q){$$a=@('/PID',$$p.ProcessId,'/T');if(&$$s $$p){$$a+='/F'};Start-Process taskkill.exe $$a -WindowStyle Hidden -Wait};for($$i=0;$$i -lt 10 -and (&$$q);$$i++){Start-Sleep -m 500}$\""
   Pop $2
   Pop $3
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_EXE", p 0)'
