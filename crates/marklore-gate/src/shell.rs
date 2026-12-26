@@ -1087,6 +1087,7 @@ impl Shell {
         self.follow_disk(cx);
         self.schedule_session_save(cx);
         if let Some(ed_id) = closed.editor_id() {
+            self.disk.forget(ed_id);
             self.drop_proposal_tab(ed_id, cx);
             #[cfg(feature = "shot")]
             crate::diagram_view::clear_editor_paint_state(ed_id);

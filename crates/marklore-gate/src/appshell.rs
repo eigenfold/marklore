@@ -777,21 +777,29 @@ impl Shell {
 
     /// The tab in front, when what is opened takes its place: the start page
     /// for what is opened from it and, where notes open in the current tab, any
-    /// that closing would ask nothing about. Text still in a field is taken
-    /// over first, as closing does.
+    /// that closing would ask nothing about and no file work still needs. Text
+    /// still in a field is taken over first, as closing does.
     fn giving_way(&mut self, disposition: OpenDisposition, opener: Opener, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
         if disposition == OpenDisposition::NewTab {
             return None;
         }
         let start = self.start_giving_way(opener);
-        if start.is_some() || !crate::settings::with_current(|s| s.open_in_current_tab) || self.has_pending_save_close() {
+        if start.is_some() || !crate::settings::with_current(|s| s.open_in_current_tab) {
             return start;
         }
         let front = self.active_tab()?.id;
         if let Some(ed) = self.editor().cloned() {
             ed.update(cx, |ed, cx| ed.commit_before_leaving(window, cx));
         }
-        self.index_of_tab(front).filter(|&ix| !self.tabs[ix].has_changes(cx))
+        self.index_of_tab(front).filter(|&ix| !self.tabs[ix].has_changes(cx) && !self.file_work_needs(ix, cx))
+    }
+
+    /// Whether the tab at `ix` holds what a file does not: a write or an import
+    /// under way comes back to it, or its note is gone or changed on the disk.
+    fn file_work_needs(&self, ix: usize, cx: &App) -> bool {
+        self.tree_queue.is_busy()
+            || self.has_pending_save_close()
+            || self.tabs[ix].editor().is_some_and(|ed| ed.read(cx).img_insert.busy || self.disk.differs(ed.entity_id()))
     }
 
     /// Puts a new tab to the front, in the place of the one giving way or into
@@ -2782,6 +2790,59 @@ mod tests {
             });
             assert_eq!((desk.strip().as_str(), desk.text().as_str()), ("c *d", "# D\n\ntext\n"));
             assert_eq!(std::fs::read_to_string(desk.path("c.md")).unwrap(), "# C\n\nsaved\n");
+
+            // Its old text is back before the write is done: unsaved once it is.
+            desk.tree("c.md", Press::Plain);
+            desk.write("# C\n\nmore\n");
+            desk.act(|s, w, cx| {
+                s.save_active(w, cx);
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, cx| e.replace_text_in_memory("# C\n\nsaved\n".into(), cx));
+                s.open(&d, OpenDisposition::Default, w, cx);
+            });
+            assert_eq!(desk.strip(), "c+ *d");
+            assert_eq!(std::fs::read_to_string(desk.path("c.md")).unwrap(), "# C\n\nmore\n");
+        }
+
+        #[test]
+        fn a_note_gone_or_changed_on_the_disk_keeps_its_tab() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("differs", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("c.md", Press::Plain);
+            let old = desk.text();
+            desk.write("# C\n\nunsaved\n");
+            let batch = desk.changed("c.md", "# C\n\nfrom outside\n");
+            desk.act(|s, w, cx| s.on_disk_batch(batch, w, cx));
+            desk.act(|s, _, cx| {
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, cx| e.replace_text_in_memory(old, cx));
+                assert!(!ed.read(cx).has_changes());
+            });
+            desk.tree("d.md", Press::Plain);
+            assert_eq!(desk.strip(), "c *d");
+
+            let path = desk.path("d.md");
+            std::fs::remove_file(&path).unwrap();
+            let change = crate::watch::Change { path, action: crate::watch::Action::Removed };
+            let batch = crate::watch::Batch { changes: vec![change], ..Default::default() };
+            desk.act(|s, w, cx| s.on_disk_batch(batch, w, cx));
+            desk.tree("e.md", Press::Plain);
+            assert_eq!(desk.strip(), "c d *e");
+        }
+
+        #[test]
+        fn back_works_with_no_note_open() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("back-empty", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("a.md", Press::Plain);
+            desk.tree("c.md", Press::Plain);
+            assert_eq!(desk.strip(), "*c");
+            desk.act(|s, w, cx| s.close(0, w, cx));
+            assert!(desk.with(|s, _, cx| s.can_navigate(-1, cx)));
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            assert_eq!(desk.strip(), "*a");
         }
 
         #[test]

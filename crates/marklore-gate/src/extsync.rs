@@ -148,6 +148,18 @@ impl DiskState {
         self.reread_tasks.remove(&id);
     }
 
+    /// Whether the note is gone from the disk or has another text there.
+    pub(crate) fn differs(&self, id: EntityId) -> bool {
+        self.missing.contains(&id) || self.conflicts.contains_key(&id)
+    }
+
+    /// The note of the editor `id` is closed.
+    pub(crate) fn forget(&mut self, id: EntityId) {
+        self.clear_conflict_and_reread(id);
+        self.missing.remove(&id);
+        self.manual_refresh_tasks.remove(&id);
+    }
+
     pub(crate) fn start_reread(&mut self, id: EntityId, build: impl FnOnce(u64) -> Task<()>) -> u64 {
         self.reread_seq = self.reread_seq.wrapping_add(1);
         let seq = self.reread_seq;
