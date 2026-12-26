@@ -2674,7 +2674,7 @@ mod tests {
 
     #[test]
     fn cancelling_ai_edits_end_accepted_and_unsaved() {
-        let dir = std::env::temp_dir().join(format!("marklore-aimarks-cancel-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("Notes");
         std::fs::create_dir_all(&lib).unwrap();
@@ -2727,7 +2727,7 @@ mod tests {
 
     #[test]
     fn proposal_access_failure_never_writes_note_even_after_toctou() {
-        let dir = std::env::temp_dir().join(format!("marklore-aimarks-toctou-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-toctou-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("Notes");
         std::fs::create_dir_all(&lib).unwrap();

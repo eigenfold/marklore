@@ -193,7 +193,7 @@ pub(super) fn load_local(
     if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
         return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
     }
-    if marklore_core::paths::opened_image_path(&file, &info.path).ok().as_ref() != Some(&info.path) {
+    if marklore_core::paths::opened_path(&file).ok().as_ref() != Some(&info.path) {
         return Err(failure(marklore_core::i18n::t(GRANT_PATH_CHANGED).into(), false));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);

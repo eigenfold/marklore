@@ -623,31 +623,15 @@ fn mime_for_ext(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// The width of a PNG or JPEG, the kinds whose density is read.
 fn image_pixel_width(bytes: &[u8]) -> Option<u32> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) && bytes.len() >= 24 {
-        return Some(u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]));
+    match crate::images::image_header(&mut std::io::Cursor::new(bytes)).ok()? {
+        crate::images::ImageHeader::Raster {
+            mime: crate::images::DataMime::Png | crate::images::DataMime::Jpeg,
+            size: Some((width, _)),
+        } => Some(width),
+        _ => None,
     }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut at = 2usize;
-        while at + 9 <= bytes.len() {
-            if bytes[at] != 0xff {
-                break;
-            }
-            let marker = bytes[at + 1];
-            if marker == 0xda || marker == 0xd9 {
-                break;
-            }
-            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-                return Some(u16::from_be_bytes([bytes[at + 7], bytes[at + 8]]) as u32);
-            }
-            let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
-            if len < 2 {
-                break;
-            }
-            at += 2 + len;
-        }
-    }
-    None
 }
 
 pub(crate) struct CachedExportImage {

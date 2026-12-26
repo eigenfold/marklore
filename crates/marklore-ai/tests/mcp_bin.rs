@@ -126,7 +126,9 @@ fn marklore_mcp_binary_uses_legacy_folio_data_dir_when_primary_unset() {
 #[test]
 fn marklore_mcp_binary_shows_the_pictures_of_a_note() {
     let dir = tempfile::tempdir().unwrap();
-    let (data, notes) = (dir.path().join("data"), dir.path().join("Notes"));
+    // Canonical, as Marklore opens a library root.
+    let base = marklore_core::paths::strip_verbatim_path(&dir.path().canonicalize().unwrap()).into_owned();
+    let (data, notes) = (base.join("data"), base.join("Notes"));
     std::fs::create_dir(&data).unwrap();
     std::fs::create_dir(&notes).unwrap();
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();

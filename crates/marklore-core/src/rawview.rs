@@ -860,15 +860,28 @@ fn tokenize_html_with(src: &str, clipboard: bool) -> Option<(Vec<Token>, Vec<Ran
 }
 
 /// The `<img>` tags of the HTML `source`, in order, with the byte offset each
-/// starts at. None from HTML that is shown as source because of its tags.
+/// starts at. None from HTML that is shown as source because of its tags, and
+/// none inside what the conversion shows as code text: `pre` (`Conv::pre`) and
+/// `code`, `samp`, `tt` in a line (`Conv::inlines`).
 pub(crate) fn html_images(source: &str) -> Vec<(usize, ImageSpec)> {
     let (tokens, spans) = tokenize_html_with(source, false).unwrap_or_default();
-    tokens
-        .iter()
-        .zip(spans)
-        .filter(|(token, _)| matches!(token, Token::Open { name, .. } if name == "img"))
-        .filter_map(|(_, span)| Some((span.start, parse_img_tag(&source[span])?)))
-        .collect()
+    let code = |name: &str| matches!(name, "pre" | "code" | "samp" | "tt");
+    let mut inside_code = 0usize;
+    let mut images = Vec::new();
+    for (token, span) in tokens.iter().zip(spans) {
+        match token {
+            Token::Open { name, self_close: false, .. } if code(name.as_str()) => inside_code += 1,
+            // A stray end tag closes nothing, as a browser reads it.
+            Token::Close { name } if code(name.as_str()) => inside_code = inside_code.saturating_sub(1),
+            Token::Open { name, .. } if name == "img" && inside_code == 0 => {
+                if let Some(image) = parse_img_tag(&source[span.clone()]) {
+                    images.push((span.start, image));
+                }
+            }
+            _ => {}
+        }
+    }
+    images
 }
 
 fn is_inline_tag(name: &str) -> bool {

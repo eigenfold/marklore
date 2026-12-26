@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::{
     anchors::locate_anchor,
     edits::{self, Edit, EditError, Reason},
-    library::{Access, Content},
+    library::Access,
     store::{Result, Store, now, persist, string},
 };
 
@@ -28,8 +28,9 @@ pub fn propose_edit(
     if edits.is_empty() || edits.len() > edits::MAX_EDITS {
         return Err(format!("edits must hold 1 to {} edits.", edits::MAX_EDITS).into());
     }
-    let found = Access::load(store)?.locate(note, true)?;
-    let content = Content::read(&found.file)?;
+    let access = Access::load(store)?;
+    let found = access.locate(note, true)?;
+    let content = access.content(&found)?;
     let changes = edits::locate(&content.text, edits)?;
     let mut touched = vec![Vec::new(); edits.len()];
     if !marks.is_empty() {
@@ -124,7 +125,8 @@ mod tests {
 
     fn fixture() -> Result<(tempfile::TempDir, Store, std::path::PathBuf)> {
         let dir = tempfile::tempdir()?;
-        let notes = dir.path().join("Notes");
+        // Canonical, as Marklore opens a library root.
+        let notes = crate::library::real(dir.path())?.join("Notes");
         fs::create_dir(&notes)?;
         let file = notes.join("Plan.md");
         fs::write(&file, PLAN)?;
@@ -675,7 +677,8 @@ pub fn decide(
         if !apply.is_empty() && matches!(decision, Decision::Created) {
             p["saved"] = json!(true);
         } else if !apply.is_empty() {
-            let found = match Access::load(store)?.locate(string(&p["file"]), is_edit) {
+            let access = Access::load(store)?;
+            let found = match access.locate(string(&p["file"]), is_edit) {
                 Ok(found) => found,
                 Err(error) => {
                     failure(p, &error.to_string());
@@ -684,7 +687,7 @@ pub fn decide(
             };
             if is_edit {
                 let content = if draft.is_none() {
-                    Some(Content::read(&found.file)?)
+                    Some(access.content(&found)?)
                 } else {
                     None
                 };

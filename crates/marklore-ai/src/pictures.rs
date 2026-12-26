@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    library::{Access, open_file},
+    library::{Access, Refused},
     store::{Result, Store},
     tools::{open_note, text_block},
 };
@@ -84,10 +84,16 @@ impl Picture {
         Ok(Self { content, mime, width, height, bytes })
     }
 
+    /// The bytes that were checked when it was opened: a file cut short or
+    /// rewritten since then sends nothing.
     fn read(&mut self) -> std::result::Result<Vec<u8>, String> {
-        let mut data = Vec::new();
+        let mut data = vec![0; self.bytes as usize];
         self.content.seek(SeekFrom::Start(0)).map_err(unreadable)?;
-        self.content.by_ref().take(self.bytes).read_to_end(&mut data).map_err(unreadable)?;
+        self.content.read_exact(&mut data).map_err(unreadable)?;
+        let header = image_header(&mut Cursor::new(&data)).map_err(unreadable)?;
+        if header != (ImageHeader::Raster { mime: self.mime, size: Some((self.width, self.height)) }) {
+            return Err("It changed while it was read.".into());
+        }
         Ok(data)
     }
 
@@ -103,17 +109,15 @@ fn unreadable(error: io::Error) -> String {
 /// Opens an image file by the rule for notes. Where it is comes before
 /// whether it is there, so an answer tells nothing about other folders.
 fn open_image_file(access: &Access, path: &Path) -> std::result::Result<File, String> {
-    let (file, real) = open_file(path);
-    let Some(real) = real.filter(|real| access.permits_anywhere(real)) else {
-        return Err("It is outside the libraries opened to AI, or in a hidden or excluded folder.".into());
-    };
-    if real.is_dir() {
-        return Err("It is a folder.".into());
+    match access.open_checked(path) {
+        Ok((file, _, _)) => Ok(file),
+        Err(Refused::Closed) => {
+            Err("It is outside the libraries opened to AI, or in a hidden or excluded folder.".into())
+        }
+        Err(Refused::Missing) => Err("There is no such file.".into()),
+        Err(Refused::Folder) => Err("It is a folder.".into()),
+        Err(Refused::Unreadable(error)) => Err(unreadable(error)),
     }
-    file.map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => "There is no such file.".into(),
-        _ => unreadable(error),
-    })
 }
 
 /// The media type of a data URI.
@@ -241,4 +245,32 @@ pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
     }
     blocks.insert(0, text_block(serde_json::to_string_pretty(&answer)?));
     Ok(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_changed_after_its_check_is_not_sent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Canonical, as Marklore opens a library root.
+        let notes = crate::library::real(dir.path())?.join("Notes");
+        std::fs::create_dir(&notes)?;
+        let png = |width: u8| [b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0".as_slice(), &[width, 0, 0, 0, 1], &[0; 5]].concat();
+        let file = notes.join("a.png");
+        std::fs::write(&file, png(2))?;
+        let store = Store::new(notes.with_file_name("data"));
+        store.write_access(&json!({"libraries": [{"path": notes}]}))?;
+        let access = Access::load(&store)?;
+        let note = notes.join("Note.md");
+        let mut picture = Picture::open(&access, &note, "a.png")?;
+        assert_eq!(picture.read()?, png(2));
+        std::fs::write(&file, png(3))?;
+        assert_eq!(picture.read().err().as_deref(), Some("It changed while it was read."));
+        let mut picture = Picture::open(&access, &note, "a.png")?;
+        std::fs::write(&file, &png(3)[..20])?;
+        assert_eq!(picture.read().err().as_deref(), Some("It cannot be read: unexpected end of file."));
+        Ok(())
+    }
 }

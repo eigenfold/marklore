@@ -159,18 +159,127 @@ pub fn resolve_spelling(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// What [`local_entry`] found at a path.
+#[derive(Debug)]
+pub enum LocalEntry {
+    /// It is there: its path as the file system spells it (as `canonicalize`
+    /// does, without a verbatim prefix) and what it is.
+    Found(PathBuf, std::fs::Metadata),
+    /// Every folder on the way is there and the last part is not: its path,
+    /// the folder spelled as for `Found`.
+    Missing(PathBuf),
+}
+
+impl LocalEntry {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Found(path, _) | Self::Missing(path) => path,
+        }
+    }
+}
+
+/// Walks the absolute `path` one part at a time on a local disk and looks at
+/// each part without following it, so that nothing on the network is touched
+/// before a path is refused. A share, a device path and a mapped network drive
+/// are refused before any part is looked at; a link or junction anywhere on
+/// the way is refused like a library root replaced by one
+/// ([`crate::library::resolve`]), since it can lead anywhere, a share
+/// included. `\\?\C:\` stands for `C:\`. None when the path is refused, a part
+/// on the way is not a folder, or a part cannot be looked at: one answer for
+/// all of them, which tells nothing about what lies behind.
+pub fn local_entry(path: &Path) -> Option<LocalEntry> {
+    use std::path::Component;
+    let path = strip_verbatim_path(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut at = PathBuf::new();
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::Prefix(prefix) if !local_prefix(prefix.kind()) => return None,
+            Component::Prefix(_) | Component::RootDir => at.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                at.push(name);
+                let last = parts.peek().is_none();
+                match std::fs::symlink_metadata(&at) {
+                    Ok(meta) if crate::library::link(&meta) => return None,
+                    Ok(meta) if last || meta.is_dir() => {}
+                    Err(error) if last && error.kind() == std::io::ErrorKind::NotFound => {
+                        let folder = at.parent()?.canonicalize().ok()?;
+                        return Some(LocalEntry::Missing(strip_verbatim_path(&folder).join(name)));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(&at).ok()?;
+    let real = at.canonicalize().ok()?;
+    Some(LocalEntry::Found(strip_verbatim_path(&real).into_owned(), meta))
+}
+
+/// Whether a drive is on this computer, asked without touching the network.
+#[cfg(windows)]
+fn local_prefix(prefix: std::path::Prefix<'_>) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_REMOTE: u32 = 4;
+    let std::path::Prefix::Disk(letter) = prefix else {
+        return false;
+    };
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // The root is a NUL-terminated UTF-16 string that outlives the call.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    !matches!(kind, 0 | DRIVE_NO_ROOT_DIR | DRIVE_REMOTE)
+}
+
+/// Paths have no prefix outside Windows.
+#[cfg(not(windows))]
+fn local_prefix(_: std::path::Prefix<'_>) -> bool {
+    false
+}
+
 /// The real path of the file `file` was opened as, asked of the handle: what a
 /// reader checks before it reads, in case an ancestor or the file was swapped
-/// for a symlink after `path` was resolved. Spelled as `canonicalize` spells it.
+/// for a symlink after its path was checked. Spelled as `canonicalize` spells
+/// it.
 #[cfg(target_os = "linux")]
-pub fn opened_image_path(file: &std::fs::File, _: &Path) -> std::io::Result<PathBuf> {
+pub fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 /// See the Linux version.
+#[cfg(target_os = "macos")]
+pub fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // <sys/fcntl.h> and <sys/param.h>.
+    const F_GETPATH: i32 = 50;
+    const MAXPATHLEN: usize = 1024;
+    let mut path = [0u8; MAXPATHLEN];
+    // The borrowed descriptor stays open, and F_GETPATH writes at most
+    // MAXPATHLEN bytes, the closing NUL included.
+    if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = path.iter().position(|&b| b == 0).ok_or_else(|| std::io::Error::other("unterminated path"))?;
+    Ok(std::ffi::OsStr::from_bytes(&path[..len]).into())
+}
+
+/// See the Linux version.
 #[cfg(windows)]
-pub fn opened_image_path(file: &std::fs::File, _: &Path) -> std::io::Result<PathBuf> {
+pub fn opened_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -195,10 +304,10 @@ pub fn opened_image_path(file: &std::fs::File, _: &Path) -> std::io::Result<Path
     }
 }
 
-/// See the Linux version.
-#[cfg(not(any(target_os = "linux", windows)))]
-pub fn opened_image_path(_: &std::fs::File, path: &Path) -> std::io::Result<PathBuf> {
-    path.canonicalize()
+/// Where the handle cannot be asked, there is no answer: a reader refuses.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn opened_path(_: &std::fs::File) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "the path of an open file cannot be asked here"))
 }
 
 /// The system temp folder as the app holds a library root it opened:
@@ -297,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn opened_image_path_is_the_canonical_path_of_the_open_file() {
+    fn opened_path_is_where_the_open_file_is_now() {
         let dir = std::env::temp_dir().join(format!("marklore-paths-opened-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -305,7 +414,48 @@ mod tests {
         std::fs::write(&path, b"x").unwrap();
         let detour = dir.join("sub").join("..").join("a.png");
         let file = std::fs::File::open(&detour).unwrap();
-        assert_eq!(opened_image_path(&file, &detour).unwrap(), path.canonicalize().unwrap());
+        assert_eq!(opened_path(&file).unwrap(), path.canonicalize().unwrap());
+        // Asked of the handle, not of a path: the file moved, the answer follows it.
+        let moved = dir.join("sub").join("b.png");
+        std::fs::rename(&path, &moved).unwrap();
+        assert_eq!(opened_path(&file).unwrap(), moved.canonicalize().unwrap());
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_entry_walks_local_folders_and_refuses_the_rest() {
+        let dir = canonical_temp_dir().join(format!("marklore-paths-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Lib")).unwrap();
+        std::fs::write(dir.join("Lib").join("a.png"), b"x").unwrap();
+        let real = strip_verbatim_path(&dir).into_owned();
+        let found = local_entry(&dir.join("Lib").join("..").join("Lib").join("a.png"));
+        assert!(
+            matches!(&found, Some(LocalEntry::Found(at, meta)) if *at == real.join("Lib").join("a.png") && meta.is_file()),
+            "{found:?}"
+        );
+        let missing = local_entry(&dir.join("Lib").join("b.png"));
+        assert!(matches!(&missing, Some(LocalEntry::Missing(at)) if *at == real.join("Lib").join("b.png")));
+        // Missing only when the folder it would be in is there.
+        assert!(local_entry(&dir.join("Gone").join("b.png")).is_none());
+        assert!(local_entry(&dir.join("Lib").join("a.png").join("b.png")).is_none());
+        assert!(local_entry(Path::new("Lib/a.png")).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("Lib"), dir.join("Link")).unwrap();
+            assert!(local_entry(&dir.join("Link").join("a.png")).is_none());
+            assert!(local_entry(&dir.join("Link").join("b.png")).is_none());
+            assert!(local_entry(&dir.join("Link")).is_none());
+        }
+        #[cfg(windows)]
+        {
+            for share in [r"\\server\share\a.png", r"\\?\UNC\server\share\a.png", r"\\.\pipe\a", r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\a.png"] {
+                assert!(local_entry(Path::new(share)).is_none(), "{share}");
+            }
+            let verbatim = PathBuf::from(format!(r"\\?\{}", real.join("Lib").join("a.png").display()));
+            assert!(matches!(local_entry(&verbatim), Some(LocalEntry::Found(at, _)) if at == real.join("Lib").join("a.png")));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

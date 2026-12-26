@@ -326,6 +326,15 @@ $![x](a.png)$
     }
 
     #[test]
+    fn a_picture_in_html_code_is_text_and_takes_no_number() {
+        assert!(found("<pre><code><img src='a.png'></code></pre>\n").is_empty());
+        assert_eq!(
+            found("<div><code><img src='a.png'></code> <tt><img src='a.png'></tt> <img src='b.png'></div>\n\n![c](c.png)\n"),
+            [image(1, "b.png", ""), image(3, "c.png", "c")]
+        );
+    }
+
+    #[test]
     fn a_note_without_pictures_has_none() {
         assert!(found("").is_empty());
         assert!(found("# Plan\n\nText with [a link](a.png).\n").is_empty());

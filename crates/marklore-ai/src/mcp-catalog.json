@@ -88,7 +88,7 @@
     {
       "name": "read_images",
       "title": "Look at a note's pictures",
-      "description": "The pictures of a note, to look at: all of them, or those named in `images` by their index in read_note. Call it when the task depends on what a picture shows or the owner's mark stands on one, not for every note. `shown` lists the pictures in this answer, `skipped` those that cannot be shown and why, `remaining` those that did not fit: call again with them if you need them. PNG, JPEG, GIF and WebP files in the open libraries can be shown.",
+      "description": "The pictures of a note, to look at: all of them, or those named in `images` by their index in read_note. Call it when the task depends on what a picture shows or the owner's mark stands on one, not for every note. `shown` lists the pictures in this answer, `skipped` those that cannot be shown and why, `remaining` the pictures from the first that did not fit in this answer on, in the order asked (they may include repeats and ones that cannot be shown): call again with them if you need them. PNG, JPEG, GIF and WebP files in the open libraries can be shown.",
       "inputSchema": {
         "type": "object",
         "properties": {

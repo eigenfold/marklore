@@ -772,10 +772,26 @@ mod tests {
         fs::write(fixture.notes.join("Pics.md"), &text)?;
         let mut ai = Server::new(fixture.store, "1", None);
 
-        let plain = call(&mut ai, "read_note", json!({"note":"Notes/Plan.md"}));
+        // A note without pictures gets the answer it got before pictures, byte for byte.
+        let plan = fs::read(fixture.notes.join("Plan.md"))?;
+        let modified = chrono::DateTime::<chrono::Utc>::from(fs::metadata(fixture.notes.join("Plan.md"))?.modified()?);
+        let old = json!({
+            "note": "Notes/Plan.md",
+            "version": &format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&plan))[..16],
+            "modified": crate::store::timestamp(modified.timestamp_millis()),
+            "text": PLAN_CRLF.replace("\r\n", "\n"),
+        });
+        let tool = |ai: &mut Server, name: &str, args: Value| {
+            request(ai, "tools/call", json!({"name": name, "arguments": args}))["result"]["content"].clone()
+        };
         assert_eq!(
-            plain.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["note", "version", "modified", "text"]
+            tool(&mut ai, "read_note", json!({"note":"Notes/Plan.md"})),
+            json!([{"type": "text", "text": serde_json::to_string_pretty(&old)?}])
+        );
+        let notes = json!({"notes": ["Notes/Pics.md", "Notes/Plan.md", "Notes/Projects/Alpha.md"]});
+        assert_eq!(
+            tool(&mut ai, "list_notes", json!({})),
+            json!([{"type": "text", "text": serde_json::to_string_pretty(&notes)?}])
         );
 
         let note = call(&mut ai, "read_note", json!({"note":"Notes/Pics.md"}));
@@ -862,10 +878,20 @@ mod tests {
         const CLOSED: &str = "outside the libraries opened to AI, or in a hidden or excluded folder";
         let fixture = setup()?;
         let picture = png(1, 1, b"");
+        // Listing skips these folders; reading skips them alike.
+        for folder in ["venv", "conda/conda-meta", "node_modules", "__pycache__", "site-packages"] {
+            fs::create_dir_all(fixture.notes.join(folder))?;
+        }
+        fs::write(fixture.notes.join("venv/pyvenv.cfg"), "")?;
         for file in [
             fixture.other.join("secret.png"),
             fixture.notes.join(".hidden/a.png"),
             fixture.notes.join("Data/a.png"),
+            fixture.notes.join("venv/a.png"),
+            fixture.notes.join("conda/a.png"),
+            fixture.notes.join("node_modules/a.png"),
+            fixture.notes.join("__pycache__/a.png"),
+            fixture.notes.join("site-packages/a.png"),
         ] {
             fs::write(file, &picture)?;
         }
@@ -886,8 +912,7 @@ mod tests {
         fs::write(fixture.notes.join("drawing.png"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")?;
         let absolute = fixture.other.join("secret.png").to_str().unwrap().replace('\\', "/");
         let network = t("暂不支持网络共享路径，请使用本机磁盘文件");
-        #[allow(unused_mut)]
-        let mut refused = vec![
+        let refused = vec![
             ("../Private/secret.png".to_owned(), CLOSED),
             ("../Private/missing.png".into(), CLOSED),
             ("../Private".into(), CLOSED),
@@ -895,6 +920,11 @@ mod tests {
             (format!("file:///{}", absolute.trim_start_matches('/')), CLOSED),
             (".hidden/a.png".into(), CLOSED),
             ("Data/a.png".into(), CLOSED),
+            ("venv/a.png".into(), CLOSED),
+            ("conda/a.png".into(), CLOSED),
+            ("node_modules/a.png".into(), CLOSED),
+            ("__pycache__/a.png".into(), CLOSED),
+            ("site-packages/a.png".into(), CLOSED),
             (r"\\server\share\a.png".into(), network),
             ("file://server/share/a.png".into(), network),
             ("https://example.com/a.png".into(), "web address"),
@@ -908,13 +938,20 @@ mod tests {
             ("wide.png".into(), "8001 x 1 pixels, 24 bytes"),
         ];
         #[cfg(unix)]
-        {
+        let refused = {
             std::os::unix::fs::symlink(fixture.other.join("secret.png"), fixture.notes.join("link.png"))?;
             std::os::unix::fs::symlink(&fixture.other, fixture.notes.join("Link"))?;
-            refused.push(("link.png".into(), CLOSED));
-            refused.push(("Link/secret.png".into(), CLOSED));
-            refused.push(("Link/missing.png".into(), CLOSED));
-        }
+            // A named pipe would hold a reader that waits for a writer.
+            assert!(std::process::Command::new("mkfifo").arg(fixture.notes.join("pipe.png")).status()?.success());
+            let mut links = refused;
+            links.extend([
+                ("link.png".into(), CLOSED),
+                ("Link/secret.png".into(), CLOSED),
+                ("Link/missing.png".into(), CLOSED),
+                ("pipe.png".into(), CLOSED),
+            ]);
+            links
+        };
         let mut text = String::new();
         for (src, _) in &refused {
             text.push_str(&format!("<img src=\"{src}\">\n\n"));
@@ -939,6 +976,92 @@ mod tests {
         }
         let largest = content(&mut ai, json!({"note":"Notes/Shown.md"}));
         assert_eq!(largest[2], image("image/png", &of_size(3_750_000)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_tells_nothing_of_what_is_there() -> Result<()> {
+        let fixture = setup()?;
+        fs::write(fixture.notes.join(".hidden/a.png"), png(1, 1, b""))?;
+        fs::create_dir(fixture.notes.join("venv"))?;
+        fs::write(fixture.notes.join("venv/pyvenv.cfg"), "")?;
+        fs::write(fixture.notes.join("venv/Inside.md"), "inside\n")?;
+        #[cfg(unix)]
+        let outside = {
+            let outside = fixture.other.join("secret.png");
+            fs::write(&outside, png(1, 1, b""))?;
+            std::os::unix::fs::symlink(&outside, fixture.notes.join("out.png"))?;
+            std::os::unix::fs::symlink(&fixture.other, fixture.notes.join("Link"))?;
+            fs::write(fixture.notes.join("Out.md"), "![](out.png)\n\n![](Link/secret.png)\n")?;
+            outside
+        };
+        let mut ai = Server::new(fixture.store, "1", None);
+        // The same answer whether the hidden note or picture is there or not.
+        for (there, missing) in [
+            ("Notes/.hidden/Secret.md", "Notes/.hidden/None.md"),
+            ("Notes/.hidden/a.png", "Notes/.hidden/none.png"),
+            ("Notes/venv/Inside.md", "Notes/venv/None.md"),
+        ] {
+            for tool in ["read_note", "read_images"] {
+                let found = call(&mut ai, tool, json!({"note": there}))["error"].clone();
+                let absent = call(&mut ai, tool, json!({"note": missing}))["error"].clone();
+                assert!(found.is_string(), "{tool} {there}: {found}");
+                assert_eq!(found.as_str().unwrap().replace(there, "X"), absent.as_str().unwrap().replace(missing, "X"));
+            }
+        }
+        // And whether what a link leads to outside is there or not.
+        #[cfg(unix)]
+        {
+            let images = |ai: &mut Server| call(ai, "read_note", json!({"note": "Notes/Out.md"}))["images"].clone();
+            let note = |ai: &mut Server| call(ai, "read_note", json!({"note": "Notes/Link/Diary.md"}))["error"].clone();
+            let (pictures, diary) = (images(&mut ai), note(&mut ai));
+            assert!(pictures[0]["unavailable"].is_string() && pictures[1]["unavailable"].is_string(), "{pictures}");
+            assert!(diary.is_string());
+            fs::remove_file(&outside)?;
+            fs::remove_file(fixture.other.join("Diary.md"))?;
+            assert_eq!(images(&mut ai), pictures);
+            assert_eq!(note(&mut ai), diary);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_root_replaced_by_a_link_is_closed() -> Result<()> {
+        let fixture = setup()?;
+        let second = fixture.notes.with_file_name("Second");
+        fs::create_dir(&second)?;
+        fs::write(second.join("Open.md"), "open\n")?;
+        fs::write(fixture.other.join("secret.png"), png(1, 1, b""))?;
+        fs::write(fixture.notes.join("Look.md"), "![](../Second/secret.png)\n")?;
+        fixture.store.write_access(&json!({
+            "libraries": [{"path": fixture.notes}, {"path": second}],
+            "excluded": [fixture.notes.join("Data")],
+        }))?;
+        fs::rename(&second, second.with_file_name("Gone"))?;
+        std::os::unix::fs::symlink(&fixture.other, &second)?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        let note = call(&mut ai, "read_note", json!({"note": "Notes/Look.md"}));
+        assert!(note["images"][0]["unavailable"].is_string(), "{note}");
+        assert_eq!(content(&mut ai, json!({"note": "Notes/Look.md"})).len(), 1);
+        assert!(call(&mut ai, "read_note", json!({"note": "Second/Diary.md"}))["error"].is_string());
+        assert_eq!(
+            call(&mut ai, "list_notes", json!({}))["notes"],
+            json!(["Notes/Look.md", "Notes/Plan.md", "Notes/Projects/Alpha.md"])
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_swapped_for_a_link_after_it_was_found_is_not_read() -> Result<()> {
+        let fixture = setup()?;
+        let access = crate::library::Access::load(&fixture.store)?;
+        let note = access.locate("Notes/Plan.md", true)?;
+        assert!(access.content(&note).is_ok());
+        fs::remove_file(&note.file)?;
+        std::os::unix::fs::symlink(fixture.other.join("Diary.md"), &note.file)?;
+        assert!(access.content(&note).is_err());
         Ok(())
     }
 

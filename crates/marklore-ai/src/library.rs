@@ -9,7 +9,8 @@ use std::{
 
 use marklore_core::excluded::{excluded_keys, is_excluded_by_keys};
 use marklore_core::i18n::t;
-use marklore_core::paths::{opened_image_path, resolve_spelling, strip_verbatim_path};
+use marklore_core::library::link;
+use marklore_core::paths::{LocalEntry, local_entry, opened_path, resolve_spelling, strip_verbatim_path};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -48,23 +49,51 @@ fn plain(resolved: PathBuf) -> PathBuf {
     }
 }
 
-/// Opens `path` and says where the open file really is, for the check that
-/// comes before reading. For one that does not open, where it would be: its
-/// longest existing part resolved.
-pub(crate) fn open_file(path: &Path) -> (io::Result<File>, Option<PathBuf>) {
-    let opened = File::open(path).and_then(|file| Ok((opened_image_path(&file, path)?, file)));
-    match opened {
-        Ok((at, file)) => (Ok(file), Some(plain(at))),
-        Err(error) => {
-            let at = path.ancestors().find_map(|known| {
-                let mut at = real(known).ok()?;
-                at.extend(path.strip_prefix(known).ok()?);
-                Some(at)
-            });
-            (Err(error), at)
-        }
-    }
+/// Why a note or a picture does not open. Only a path inside an open library
+/// says more than `Closed`, so no answer tells what lies outside.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    Closed,
+    Missing,
+    Folder,
+    Unreadable(io::Error),
 }
+
+/// `O_NONBLOCK` of `<fcntl.h>`: a named pipe swapped in after the check opens
+/// without waiting for a writer.
+#[cfg(unix)]
+const O_NONBLOCK: i32 = if cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    0x4
+} else if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+    0x80
+} else if cfg!(target_arch = "sparc64") {
+    0x4000
+} else {
+    0o4000
+};
+
+/// Opens `path` for reading without waiting and, on Windows, without following
+/// a reparse point it has become (the check of the handle then refuses it).
+fn open_local(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    // FILE_FLAG_OPEN_REPARSE_POINT
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+    options.open(path)
+}
+
+/// The folder names of a Python environment, which listing skips below a
+/// library root and direct reads refuse alike.
+const MARKERS: [&str; 2] = ["conda-meta", "pyvenv.cfg"];
 
 pub(crate) fn skipped(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "node_modules" | "__pycache__" | "site-packages")
@@ -150,13 +179,15 @@ pub(crate) fn libraries_from_paths<'a>(
     let mut libraries = Vec::new();
     let mut used = HashSet::new();
     for raw in paths {
-        let path = match real(raw) {
-            Ok(p) => p,
-            Err(_) if allow_missing => {
+        // A root stays the folder it was: one reached through a link now, or
+        // not on a local disk, is closed (`marklore_core::paths::local_entry`).
+        let path = match local_entry(raw) {
+            Some(LocalEntry::Found(path, meta)) if meta.is_dir() => path,
+            _ if allow_missing => {
                 let abs = absolute(raw).unwrap_or_else(|_| raw.to_path_buf());
                 strip_verbatim_path(&abs).into_owned()
             }
-            Err(_) => continue,
+            _ => continue,
         };
         let name = path
             .file_name()
@@ -190,9 +221,9 @@ impl Access {
             .into_iter()
             .flatten()
             .filter_map(|entry| entry.as_str())
-            .map(|entry| {
-                real(Path::new(entry))
-                    .map_or_else(|_| entry.into(), |p| p.to_string_lossy().into_owned())
+            .map(|entry| match local_entry(Path::new(entry)) {
+                Some(LocalEntry::Found(path, _)) => path.to_string_lossy().into_owned(),
+                _ => entry.into(),
             })
             .collect::<Vec<_>>();
         Ok(Self {
@@ -226,16 +257,25 @@ impl Access {
         format!("{value} is not in a library opened to AI. Open libraries: {names}.")
     }
 
-    /// The rule for a file or folder of `library`, a note or a picture: its
-    /// real path lies in there, and nothing on the way is hidden, skipped or
-    /// excluded.
-    pub fn holds(&self, library: &Library, real: &Path) -> bool {
-        real.starts_with(&library.path) && self.permits(library, real)
+    /// The one answer for a note or a picture that is not open, whatever is
+    /// there and whatever it leads to.
+    pub fn closed(&self, value: &str) -> String {
+        format!(
+            "{value} is not open to AI: it is outside the open libraries, or in a hidden, linked or left-out folder."
+        )
     }
 
-    /// Whether an open library [holds](Self::holds) `real`.
-    pub fn permits_anywhere(&self, real: &Path) -> bool {
-        self.libraries.iter().any(|library| self.holds(library, real))
+    /// The rule for a file or folder of `library`, a note or a picture: its
+    /// real path lies in there, and nothing on the way is hidden, skipped,
+    /// excluded or a Python environment.
+    pub fn holds(&self, library: &Library, real: &Path) -> bool {
+        real.starts_with(&library.path)
+            && self.permits(library, real)
+            && !real
+                .ancestors()
+                .skip(1)
+                .take_while(|folder| folder.starts_with(&library.path))
+                .any(|folder| self.marked(library, folder))
     }
 
     pub fn permits(&self, library: &Library, path: &Path) -> bool {
@@ -244,25 +284,70 @@ impl Access {
             && !is_excluded_by_keys(&self.excluded, path)
     }
 
+    /// Whether `folder` of `library` holds a Python environment, which is left
+    /// out with all it holds. The library root itself never is.
+    pub fn marked(&self, library: &Library, folder: &Path) -> bool {
+        folder != library.path
+            && MARKERS
+                .iter()
+                .any(|name| fs::symlink_metadata(folder.join(name)).is_ok())
+    }
+
+    /// Where `path` leads for a note or a picture: [`local_entry`], then held
+    /// by `library`, or by the innermost open library that holds it when None.
+    /// None for every path that is not open.
+    pub fn find(&self, path: &Path, library: Option<&Library>) -> Option<(&Library, LocalEntry)> {
+        let entry = local_entry(path)?;
+        let library = self
+            .libraries
+            .iter()
+            .filter(|lib| library.is_none_or(|only| only.path == lib.path))
+            .filter(|lib| self.holds(lib, entry.path()))
+            .max_by_key(|lib| lib.path.as_os_str().len())?;
+        Some((library, entry))
+    }
+
+    /// Opens the regular file `path` leads to by [`Self::find`], checked on
+    /// the handle to be the file the walk found: the file, what it is, where.
+    pub fn open_checked(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<(File, fs::Metadata, PathBuf), Refused> {
+        let (at, meta) = match self.find(path, None).ok_or(Refused::Closed)?.1 {
+            LocalEntry::Missing(_) => return Err(Refused::Missing),
+            LocalEntry::Found(at, meta) => (at, meta),
+        };
+        if meta.is_dir() {
+            return Err(Refused::Folder);
+        }
+        if !meta.is_file() {
+            return Err(Refused::Closed);
+        }
+        let file = open_local(&at).map_err(Refused::Unreadable)?;
+        let meta = file.metadata().map_err(Refused::Unreadable)?;
+        if !meta.is_file() || link(&meta) || opened_path(&file).map(plain).ok().as_ref() != Some(&at) {
+            return Err(Refused::Closed);
+        }
+        Ok((file, meta, at))
+    }
+
+    /// The text of `note`, read from the handle [`Self::open_checked`] checked.
+    pub fn content(&self, note: &Note) -> Result<Content> {
+        match self.open_checked(&note.file) {
+            Ok((file, meta, at)) if at == note.file => Content::from_file(file, &meta),
+            Ok(_) | Err(Refused::Closed) => Err(self.closed(&note.name).into()),
+            Err(Refused::Missing) => Err(format!("There is no note {}.", note.name).into()),
+            Err(Refused::Folder) => Err("Expected a Markdown file.".into()),
+            Err(Refused::Unreadable(error)) => Err(error.into()),
+        }
+    }
+
     pub fn locate(&self, value: &str, exists: bool) -> Result<Note> {
         self.open()?;
         let value = value.trim();
         let path = Path::new(value);
         let (library, file) = if path.is_absolute() {
-            let file = absolute(path)?;
-            let mut holding: Vec<_> = self
-                .libraries
-                .iter()
-                .filter(|lib| relative(&lib.path, &file).is_some())
-                .collect();
-            holding.sort_by_key(|lib| std::cmp::Reverse(lib.path.as_os_str().len()));
-            let library = holding
-                .iter()
-                .copied()
-                .find(|lib| self.permits(lib, &file) && markdown(&file))
-                .or_else(|| holding.first().copied())
-                .ok_or_else(|| self.not_open(value))?;
-            (library, file)
+            (None, absolute(path)?)
         } else {
             let parts: Vec<_> = parts(value).collect();
             let library = self
@@ -270,38 +355,38 @@ impl Access {
                 .ok_or_else(|| self.not_open(value))?;
             let file = in_folder(&library.path, &parts[1..])
                 .ok_or_else(|| format!("{value}: use a path without \".\" or \"..\"."))?;
-            (library, file)
+            (Some(library), file)
         };
-        let file = if exists {
-            real(&file).map_err(|_| format!("There is no note {value}."))?
-        } else {
-            let folder = file.parent().and_then(|p| real(p).ok()).ok_or_else(|| {
-                format!(
-                    "The folder of {value} does not exist; propose the note in an existing folder."
-                )
-            })?;
-            let file = folder.join(file.file_name().ok_or_else(|| self.not_open(value))?);
-            if self.holds(library, &file) && fs::symlink_metadata(&file).is_ok() {
-                return Err(
-                    format!("{value} exists already; use propose_edit to change it.").into(),
-                );
-            }
-            file
-        };
+        // Told by the name alone, before the disk is asked.
         if !markdown(&file) {
             return Err(format!("{value} is not a Markdown note (.md, .markdown).").into());
         }
-        if !self.holds(library, &file) {
-            return Err(format!(
-                "{value} is in a folder that is not open to AI (hidden, or left out of search)."
-            )
-            .into());
+        let note = |library: &Library, file: PathBuf| -> Result<Note> {
+            let name = library.note_name(&file).expect("note passed scope check");
+            Ok(Note { file, name })
+        };
+        match (self.find(&file, library), exists) {
+            (Some((library, LocalEntry::Found(file, meta))), true) if meta.is_file() => {
+                note(library, file)
+            }
+            (Some(_), true) => Err(format!("There is no note {value}.").into()),
+            (Some((library, LocalEntry::Missing(file))), false) => note(library, file),
+            (Some(_), false) => {
+                Err(format!("{value} exists already; use propose_edit to change it.").into())
+            }
+            (None, false)
+                if matches!(
+                    file.parent().and_then(|folder| self.find(folder, library)),
+                    Some((_, LocalEntry::Missing(_)))
+                ) =>
+            {
+                Err(format!(
+                    "The folder of {value} does not exist; propose the note in an existing folder."
+                )
+                .into())
+            }
+            (None, _) => Err(self.closed(value).into()),
         }
-        if exists && !file.is_file() {
-            return Err(format!("There is no note {value}.").into());
-        }
-        let name = library.note_name(&file).expect("note passed scope check");
-        Ok(Note { file, name })
     }
 }
 
@@ -314,18 +399,14 @@ pub(crate) struct Content {
 }
 
 impl Content {
-    pub fn read(path: &Path) -> Result<Self> {
-        let stat = fs::metadata(path)?;
-        if !stat.is_file() {
-            return Err("Expected a Markdown file.".into());
-        }
+    /// The note in the open `file`, whose metadata is `stat`.
+    fn from_file(file: File, stat: &fs::Metadata) -> Result<Self> {
         const TOO_LARGE: &str = "The note is larger than 4 MB.";
         if stat.len() > MAX_READ as u64 {
             return Err(TOO_LARGE.into());
         }
         let mut bytes = Vec::with_capacity(stat.len() as usize);
-        File::open(path)?
-            .take(MAX_READ as u64 + 1)
+        file.take(MAX_READ as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_READ {
             return Err(TOO_LARGE.into());

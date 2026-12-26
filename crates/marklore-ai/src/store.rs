@@ -1555,15 +1555,17 @@ mod tests {
     #[test]
     fn move_notes_disambiguates_library_names_in_access_order() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let unopened = tmp.path().join("A").join("Notes");
-        let opened = tmp.path().join("B").join("Notes");
-        let other = tmp.path().join("Other");
+        // Canonical, as Marklore opens a library root.
+        let base = crate::library::real(tmp.path())?;
+        let unopened = base.join("A").join("Notes");
+        let opened = base.join("B").join("Notes");
+        let other = base.join("Other");
         fs::create_dir_all(&unopened)?;
         fs::create_dir_all(&opened)?;
         fs::create_dir_all(&other)?;
         let from = other.join("a.md");
         let to = opened.join("a.md");
-        let store = Store::new(tmp.path().join("ai"));
+        let store = Store::new(base.join("ai"));
         store.write_access(&json!({"libraries": [{"path": opened}]}))?;
         let p = store.create_proposal(
             json!({"kind": "edit", "file": from, "note": "Other/a.md"}),

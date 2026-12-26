@@ -7,14 +7,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use marklore_core::{collate::locale_compare, library::link};
+use marklore_core::{collate::locale_compare, library::link, paths::LocalEntry};
 use marklore_index::{js::trim, query::parse_query, search};
 use serde_json::{Value, json};
 
 use crate::{
     anchors::{line_at, locate_anchor},
     edits::{Edit, MAX_EDITS, unix},
-    library::{Access, Content, Library, Note, in_folder, markdown, parts, real, skipped},
+    library::{Access, Content, Library, Note, in_folder, markdown, parts, skipped},
     pictures,
     review::{self, Author},
     store::{Result, Store, is_lapsed, now, string, timestamp},
@@ -108,12 +108,14 @@ fn shown(p: &Value, client: &str) -> Value {
 fn walk(access: &Access, roots: &[Library], start: Option<&Path>, limit: usize) -> Vec<Note> {
     let mut notes = Vec::new();
     for library in roots {
-        let Some(root) = real(start.unwrap_or(&library.path))
-            .ok()
-            .filter(|path| access.holds(library, path))
+        let Some((_, LocalEntry::Found(root, meta))) =
+            access.find(start.unwrap_or(&library.path), Some(library))
         else {
             continue;
         };
+        if !meta.is_dir() {
+            continue;
+        }
         let mut queue = VecDeque::from([root]);
         for _ in 0..MAX_WALK {
             let Some(folder) = queue.pop_front() else {
@@ -122,14 +124,10 @@ fn walk(access: &Access, roots: &[Library], start: Option<&Path>, limit: usize) 
             let Ok(entries) = fs::read_dir(&folder) else {
                 continue;
             };
-            let mut entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
-            if folder != library.path
-                && entries
-                    .iter()
-                    .any(|e| matches!(e.file_name().to_str(), Some("conda-meta" | "pyvenv.cfg")))
-            {
+            if access.marked(library, &folder) {
                 continue;
             }
+            let mut entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let file = entry.path();
@@ -218,7 +216,7 @@ fn search_notes(store: &Store, args: &Value) -> Result<Value> {
     let mut ranked: Vec<Ranked> = Vec::new();
     let mut total = 0;
     for note in walk(&access, &access.libraries, None, MAX_SEARCH) {
-        let Ok(content) = Content::read(&note.file) else {
+        let Ok(content) = access.content(&note) else {
             continue;
         };
         let name = note
@@ -297,6 +295,7 @@ fn workable(store: &Store, run: Option<&str>) -> Result<Vec<(PathBuf, Value)>> {
 }
 
 fn mark_view(
+    access: &Access,
     mark: &Value,
     found: Option<&Note>,
     cache: &mut HashMap<PathBuf, Option<String>>,
@@ -306,7 +305,7 @@ fn mark_view(
     if let Some(found) = found {
         let text = cache
             .entry(found.file.clone())
-            .or_insert_with(|| Content::read(&found.file).ok().map(|c| c.text));
+            .or_insert_with(|| access.content(found).ok().map(|c| c.text));
         value["note"] = json!(found.name);
         value["quote"] = json!(cap(&unix(string(&mark["quote"])), 500));
         if let Some((text, at)) = text
@@ -377,7 +376,7 @@ fn marks_view(
             .entry(file.clone())
             .or_insert_with(|| access.locate(&file.to_string_lossy(), true).ok());
         if only.is_none_or(|only| found.as_ref().is_some_and(|found| found.file == only.file)) {
-            shown.push(mark_view(&mark, found.as_ref(), cache, &pending));
+            shown.push(mark_view(access, &mark, found.as_ref(), cache, &pending));
         }
     }
     Ok(shown)
@@ -397,7 +396,7 @@ fn context(store: &Store, run: Option<&str>) -> Result<Value> {
             json!({"open_note": null, "note": "The note open in Marklore is not in a library open to AI."}),
         );
     };
-    let content = Content::read(&found.file).ok().map(|c| c.text);
+    let content = access.content(&found).ok().map(|c| c.text);
     let mut selection = Value::Null;
     let chosen = unix(string(&context["selection"]["text"]));
     let chosen = &*chosen;
@@ -512,7 +511,7 @@ pub(crate) fn open_note(store: &Store, args: &Value) -> Result<(Access, Note, Co
     let access = Access::load(store)?;
     access.open()?;
     let note = access.locate(text(&args["note"], "note", 1024, true, false)?, true)?;
-    let content = Content::read(&note.file)?;
+    let content = access.content(&note)?;
     Ok((access, note, content))
 }
 

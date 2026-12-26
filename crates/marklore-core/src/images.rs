@@ -420,49 +420,40 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// The digits of the base64 `input` (white space left out) and the `=` that
+/// end them; `None` when they cannot be base64.
+fn base64_digits(input: &str) -> Option<(usize, usize)> {
+    let digits = input.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    let pad = input.bytes().rev().filter(|b| !b.is_ascii_whitespace()).take_while(|&b| b == b'=').count();
+    (digits > 0 && digits % 4 == 0 && pad <= 2).then_some((digits, pad))
+}
+
+/// How many bytes the base64 `input` decodes to, read before decoding it.
+fn decoded_len(input: &str) -> Option<usize> {
+    base64_digits(input).map(|(digits, pad)| digits / 4 * 3 - pad)
+}
+
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    let mut pad = 0usize;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if b == b'=' {
-            pad += 1;
-            vals.push(0);
-            continue;
-        }
-        if pad > 0 {
-            return None;
-        }
+    let (digits, pad) = base64_digits(input)?;
+    let mut out = Vec::with_capacity(digits / 4 * 3);
+    let mut group = 0u32;
+    for (at, b) in input.bytes().filter(|b| !b.is_ascii_whitespace()).enumerate() {
         let v = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
+            b'=' if at >= digits - pad => 0,
             _ => return None,
         };
-        vals.push(v);
-    }
-    if vals.len() % 4 != 0 || pad > 2 || vals.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
-        let last = idx + 1 == vals.len() / 4;
-        let n = ((chunk[0] as u32) << 18)
-            | ((chunk[1] as u32) << 12)
-            | ((chunk[2] as u32) << 6)
-            | (chunk[3] as u32);
-        out.push(((n >> 16) & 0xff) as u8);
-        if !last || pad < 2 {
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        if !last || pad == 0 {
-            out.push((n & 0xff) as u8);
+        group = group << 6 | u32::from(v);
+        if at % 4 == 3 {
+            out.extend_from_slice(&group.to_be_bytes()[1..]);
+            group = 0;
         }
     }
+    out.truncate(digits / 4 * 3 - pad);
     Some(out)
 }
 
@@ -485,6 +476,10 @@ fn parse_data_uri(src: &str) -> Option<ImageSource> {
             });
         }
     };
+    // Held to the size of a local picture before anything is allocated for it.
+    if decoded_len(payload).is_some_and(|len| len as u64 > MAX_LOCAL_IMAGE_BYTES) {
+        return Some(ImageSource::Invalid { reason: t("图片不是普通文件或超过 64 MB") });
+    }
     match decode_base64(payload) {
         Some(bytes) => Some(ImageSource::DataUri { mime, bytes }),
         None => Some(ImageSource::Invalid {
@@ -813,28 +808,11 @@ fn exif_density(b: &[u8]) -> Option<f32> {
 fn jpeg_density(b: &[u8]) -> f32 {
     let mut jfif: Option<f32> = None;
     let mut exif: Option<f32> = None;
-    let mut dims: Option<(u32, u32)> = None;
-    let mut at = 2usize;
-    while at + 4 <= b.len() {
-        if b[at] != 0xff {
-            break;
-        }
-        let marker = b[at + 1];
-        if marker == 0xda || marker == 0xd9 {
-            break;
-        }
-        if (0xc0..=0xcf).contains(&marker)
-            && !matches!(marker, 0xc4 | 0xc8 | 0xcc)
-            && at + 9 <= b.len()
-        {
-            dims = Some((u16_at(b, at + 7, false) as u32, u16_at(b, at + 5, false) as u32));
-        }
-        let length = u16_at(b, at + 2, false) as usize;
-        if length < 2 {
-            break;
-        }
-        let data = at + 4;
-        let end = (at + 2 + length).min(b.len());
+    let mut file = std::io::Cursor::new(b);
+    let mut at = 2;
+    while let Ok(Some(JpegSegment { marker, data, length })) = jpeg_segment(&mut file, at) {
+        at = data + length;
+        let (data, end) = (data as usize, (at as usize).min(b.len()));
         if marker == 0xe0 && data + 12 <= end && &b[data..data + 5] == b"JFIF\0" {
             let unit = b[data + 7];
             let scale = match unit {
@@ -853,12 +831,44 @@ fn jpeg_density(b: &[u8]) -> f32 {
                 exif = exif_density(&b[data + 6..end]);
             }
         }
-        at = at + 2 + length;
     }
     let factor = exif.or(jfif).unwrap_or(1.0);
-    match dims {
-        Some((w, h)) => shown_density(factor, w, h),
-        None => factor,
+    match jpeg_size(&mut file) {
+        Ok(Some((w, h))) => shown_density(factor, w, h),
+        _ => factor,
+    }
+}
+
+/// A segment of a JPEG: its marker, where its data starts and how many bytes
+/// of data its length declares.
+struct JpegSegment {
+    marker: u8,
+    data: u64,
+    length: u64,
+}
+
+/// The segment at `at` in a JPEG, past fill bytes and markers that have no
+/// length. `None` at the scan or the end of the picture, and where no segment
+/// or a length too short for one stands.
+fn jpeg_segment(file: &mut (impl Read + Seek), mut at: u64) -> std::io::Result<Option<JpegSegment>> {
+    loop {
+        let head = bytes_at(file, at, 4)?;
+        if head.len() < 2 || head[0] != 0xff {
+            return Ok(None);
+        }
+        match head[1] {
+            0xd9 | 0xda => return Ok(None),
+            0xff => at += 1,
+            // TEM, the restart markers and the start of the picture stand alone.
+            0x01 | 0xd0..=0xd8 => at += 2,
+            marker => {
+                let length = if head.len() == 4 { u16_at(&head, 2, false) } else { 0 };
+                if length < 2 {
+                    return Ok(None);
+                }
+                return Ok(Some(JpegSegment { marker, data: at + 4, length: u64::from(length) - 2 }));
+            }
+        }
     }
 }
 
@@ -873,7 +883,7 @@ fn bytes_at(file: &mut (impl Read + Seek), at: u64, len: u64) -> std::io::Result
 pub fn image_header(file: &mut (impl Read + Seek)) -> std::io::Result<ImageHeader> {
     let head = bytes_at(file, 0, 30)?;
     let (mime, size) = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let size = (head.len() >= 24 && &head[12..16] == b"IHDR")
+        let size = (head.len() >= 24 && u32_at(&head, 8, false) == 13 && &head[12..16] == b"IHDR")
             .then(|| (u32_at(&head, 16, false), u32_at(&head, 20, false)));
         (DataMime::Png, size)
     } else if head.starts_with(b"\xff\xd8\xff") {
@@ -892,38 +902,31 @@ pub fn image_header(file: &mut (impl Read + Seek)) -> std::io::Result<ImageHeade
 
 /// Walks the segments to the frame header, however much metadata stands before it.
 fn jpeg_size(file: &mut (impl Read + Seek)) -> std::io::Result<Option<(u32, u32)>> {
-    let mut at = 2u64;
-    loop {
-        let segment = bytes_at(file, at, 9)?;
-        if segment.len() < 4 || segment[0] != 0xff || matches!(segment[1], 0xd9 | 0xda) {
-            return Ok(None);
+    let mut at = 2;
+    while let Some(JpegSegment { marker, data, length }) = jpeg_segment(file, at)? {
+        // Every start of frame but DHT, JPG and DAC; precision, height and width lead it.
+        if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let frame = bytes_at(file, data, 5)?;
+            return Ok((length >= 9 && frame.len() == 5)
+                .then(|| (u32::from(u16_at(&frame, 3, false)), u32::from(u16_at(&frame, 1, false)))));
         }
-        if segment[1] == 0xff {
-            at += 1; // a fill byte
-            continue;
-        }
-        if (0xc0..=0xcf).contains(&segment[1]) && !matches!(segment[1], 0xc4 | 0xc8 | 0xcc) {
-            return Ok((segment.len() == 9)
-                .then(|| (u16_at(&segment, 7, false) as u32, u16_at(&segment, 5, false) as u32)));
-        }
-        let length = u16_at(&segment, 2, false);
-        if length < 2 {
-            return Ok(None);
-        }
-        at += 2 + u64::from(length);
+        at = data + length;
     }
+    Ok(None)
 }
 
 fn webp_size(head: &[u8]) -> Option<(u32, u32)> {
+    // The chunk's declared length must hold the fields read from it.
+    let holds = |needed: u32| head.len() >= 20 && u32_at(head, 16, true) >= needed;
     match head.get(12..16)? {
-        b"VP8 " if head.len() >= 30 && head[23..26] == [0x9d, 0x01, 0x2a] => {
+        b"VP8 " if head.len() >= 30 && holds(10) && head[23..26] == [0x9d, 0x01, 0x2a] => {
             Some((u32::from(u16_at(head, 26, true) & 0x3fff), u32::from(u16_at(head, 28, true) & 0x3fff)))
         }
-        b"VP8L" if head.len() >= 25 && head[20] == 0x2f => {
+        b"VP8L" if head.len() >= 25 && holds(5) && head[20] == 0x2f => {
             let bits = u32_at(head, 21, true);
             Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
         }
-        b"VP8X" if head.len() >= 30 => {
+        b"VP8X" if head.len() >= 30 && holds(10) => {
             let side = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], 0]) + 1;
             Some((side(24), side(27)))
         }
@@ -948,33 +951,73 @@ fn other_image_kind(file: &mut (impl Read + Seek), head: &[u8]) -> std::io::Resu
             _ => ImageHeader::Unknown,
         });
     }
-    let head = bytes_at(file, 0, DENSITY_BYTES as u64)?;
-    Ok(if starts_with_svg_root(&String::from_utf8_lossy(&head)) {
+    file.seek(SeekFrom::Start(0))?;
+    Ok(if starts_with_svg_root(file)? {
         ImageHeader::Other("SVG")
     } else {
         ImageHeader::Unknown
     })
 }
 
-/// Whether the first element of the XML text `head` is `<svg>`, after its
-/// declaration, comments and document type.
-fn starts_with_svg_root(head: &str) -> bool {
-    let mut rest = head.trim_start_matches('\u{feff}').trim_start();
+/// Whether the first element of the XML in `file` is `<svg>`, after its
+/// declaration, comments and document type, however long they are: it reads
+/// them piece by piece and keeps none.
+fn starts_with_svg_root(file: impl Read) -> std::io::Result<bool> {
+    let mut bytes = std::io::BufReader::new(file).bytes();
+    let mut next = move || bytes.next().transpose();
+    let mut first = true;
     loop {
-        let end = if rest.starts_with("<!--") {
-            "-->"
-        } else if rest.starts_with("<?") {
-            "?>"
-        } else if rest.starts_with("<!") {
-            ">"
-        } else {
-            break;
+        // A byte-order mark may lead, white space stand between the pieces,
+        // and `]>` end a document type that holds entities.
+        let mut mark = 0;
+        loop {
+            match next()? {
+                None => return Ok(false),
+                Some(b'<') if mark % 3 == 0 => break,
+                Some(byte) if first && mark < 3 && byte == b"\xef\xbb\xbf"[mark] => mark += 1,
+                Some(byte) if mark % 3 == 0 && (byte.is_ascii_whitespace() || !first && matches!(byte, b']' | b'>')) => {
+                    mark = 3;
+                }
+                Some(_) => return Ok(false),
+            }
+        }
+        first = false;
+        // What ends the piece, and the bytes of it already read.
+        let (end, mut tail): (&[u8], Vec<u8>) = match next()? {
+            Some(b'?') => (&b"?>"[..], vec![b'?']),
+            Some(b'!') => match next()? {
+                Some(b'-') => match next()? {
+                    Some(b'-') => (&b"-->"[..], b"--".to_vec()),
+                    Some(byte) => (&b">"[..], vec![byte]),
+                    None => return Ok(false),
+                },
+                Some(byte) => (&b">"[..], vec![byte]),
+                None => return Ok(false),
+            },
+            Some(b's') => {
+                let mut rest = [0; 3];
+                for byte in &mut rest {
+                    *byte = match next()? {
+                        Some(read) => read,
+                        None => return Ok(false),
+                    };
+                }
+                return Ok(rest.starts_with(b"vg") && (rest[2].is_ascii_whitespace() || matches!(rest[2], b'>' | b'/')));
+            }
+            _ => return Ok(false),
         };
-        let Some(at) = rest.find(end) else { return false };
-        // `]>` ends a document type that holds entities.
-        rest = rest[at + end.len()..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ']' | '>'));
+        while !tail.ends_with(end) {
+            match next()? {
+                Some(byte) => {
+                    if tail.len() == end.len() {
+                        tail.remove(0);
+                    }
+                    tail.push(byte);
+                }
+                None => return Ok(false),
+            }
+        }
     }
-    rest.strip_prefix("<svg").is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '>' | '/')))
 }
 
 /// Reads the display density factor (`1.0`..=`4.0`) recorded in the leading bytes of a PNG or JPEG.
@@ -1321,6 +1364,22 @@ mod tests {
     }
 
     #[test]
+    fn a_data_uri_larger_than_a_local_picture_may_be_is_refused_before_decoding() {
+        let note = Path::new("/vault/doc.md");
+        let digits = (MAX_LOCAL_IMAGE_BYTES as usize).div_ceil(3) * 4;
+        // One byte more than the limit: four digits for three bytes, one `=` for one fewer.
+        let over = format!("data:image/png;base64,{}A=", "A".repeat(digits - 2));
+        assert_eq!(decoded_len(&over[22..]), Some(MAX_LOCAL_IMAGE_BYTES as usize + 1));
+        assert!(matches!(resolve_image_source(note, &over), ImageSource::Invalid { .. }));
+        for (payload, bytes) in [("QQ==", b"A".as_slice()), ("QUI=", b"AB"), ("QUJD", b"ABC"), ("QU\nJD QQ =\t=", b"ABCA")] {
+            assert_eq!(decode_base64(payload).as_deref(), Some(bytes), "{payload}");
+        }
+        for payload in ["", "QQ", "Q===", "QQ==QQ==", "Q=Q=", "QQ*="] {
+            assert_eq!(decode_base64(payload), None, "{payload}");
+        }
+    }
+
+    #[test]
     fn every_spelling_of_a_network_share_is_refused() {
         let note = Path::new("/vault/doc.md");
         for src in [r"\\server\share\a.png", "//server/share/a.png", r"/\server/share/a.png",
@@ -1338,9 +1397,9 @@ mod tests {
     #[test]
     fn reads_kind_and_size_from_the_header_of_every_kind() {
         let gif = b"GIF89a\x40\x01\xc8\x00\x00\x00\x00".to_vec();
-        let mut lossy = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a".to_vec();
+        let mut lossy = b"RIFF\0\0\0\0WEBPVP8 \x0a\0\0\0\0\0\0\x9d\x01\x2a".to_vec();
         lossy.extend_from_slice(&[0x40, 0x41, 0xc8, 0x00]); // the two top bits are a scale
-        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f".to_vec();
+        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\x05\0\0\0\x2f".to_vec();
         lossless.extend_from_slice(&(319u32 | (199 << 14)).to_le_bytes());
         let mut extended = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0".to_vec();
         extended.extend_from_slice(&[0x3f, 0x01, 0, 0xc7, 0, 0]);
@@ -1369,6 +1428,70 @@ mod tests {
     }
 
     #[test]
+    fn a_header_counts_only_where_its_declared_length_holds_it() {
+        let png = make_png_with_phys(320, 200, 1, 1, 1);
+        let jpeg = make_jpeg_jfif(320, 200, 1, 96, 96);
+        let mut lossy = b"RIFF\0\0\0\0WEBPVP8 \x09\0\0\0\0\0\0\x9d\x01\x2a".to_vec();
+        lossy.extend_from_slice(&[0x40, 0x01, 0xc8, 0x00]);
+        let mut lossless = b"RIFF\0\0\0\0WEBPVP8L\x04\0\0\0\x2f".to_vec();
+        lossless.extend_from_slice(&(319u32 | (199 << 14)).to_le_bytes());
+        let mut extended = b"RIFF\0\0\0\0WEBPVP8X\x09\0\0\0\0\0\0\0".to_vec();
+        extended.extend_from_slice(&[0x3f, 0x01, 0, 0xc7, 0, 0]);
+        let mut short_ihdr = png.clone();
+        short_ihdr[11] = 12;
+        // The frame header says 10 bytes: one too few for one component.
+        let mut short_frame = jpeg.clone();
+        short_frame[23] = 10;
+        let mut no_length = jpeg[..20].to_vec();
+        no_length.extend_from_slice(&[0xff, 0xc0, 0, 0]);
+        no_length.extend_from_slice(&jpeg[24..]);
+        for (mime, bytes) in [
+            (DataMime::Png, short_ihdr),
+            (DataMime::Jpeg, short_frame),
+            (DataMime::Jpeg, no_length),
+            (DataMime::Webp, lossy),
+            (DataMime::Webp, lossless),
+            (DataMime::Webp, extended),
+        ] {
+            assert_eq!(header(&bytes), ImageHeader::Raster { mime, size: None }, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn every_jpeg_frame_kind_gives_its_size_past_fill_bytes_and_lone_markers() {
+        let plain = make_jpeg_jfif(320, 200, 1, 96, 96);
+        let jpeg = |marker: u8, before: &[u8]| {
+            let mut bytes = plain[..20].to_vec();
+            bytes.extend_from_slice(before);
+            bytes.extend_from_slice(&plain[20..]);
+            bytes[20 + before.len() + 1] = marker;
+            bytes
+        };
+        let size = ImageHeader::Raster { mime: DataMime::Jpeg, size: Some((320, 200)) };
+        for marker in [0xc0, 0xc1, 0xc2, 0xc3, 0xc9] {
+            assert_eq!(header(&jpeg(marker, &[])), size, "{marker:x}");
+        }
+        // Fill bytes, TEM and a restart marker have no length.
+        assert_eq!(header(&jpeg(0xc0, &[0xff, 0xff, 0xff, 0x01, 0xff, 0xd3])), size);
+        // DHT, JPG and DAC are no frame headers; what follows them is.
+        for marker in [0xc4, 0xc8, 0xcc] {
+            let mut bytes = plain[..20].to_vec();
+            bytes.extend_from_slice(&[0xff, marker, 0, 6, 0, 0, 0, 0]);
+            bytes.extend_from_slice(&plain[20..]);
+            assert_eq!(header(&bytes), size, "{marker:x}");
+        }
+        // The scan ends the walk.
+        let mut scan = plain[..20].to_vec();
+        scan.extend_from_slice(&[0xff, 0xda, 0, 2]);
+        scan.extend_from_slice(&plain[20..]);
+        assert_eq!(header(&scan), ImageHeader::Raster { mime: DataMime::Jpeg, size: None });
+        // Density is read past them alike.
+        let mut dense = make_jpeg_jfif(1000, 500, 1, 144, 144);
+        dense.splice(2..2, [0xff, 0xff, 0xff, 0x01]);
+        assert_eq!(image_density(&dense), 2.0);
+    }
+
+    #[test]
     fn names_other_picture_kinds_and_leaves_the_rest_unknown() {
         for (kind, bytes) in [
             ("BMP", b"BM\0\0\0\0".as_slice()),
@@ -1378,8 +1501,11 @@ mod tests {
         ] {
             assert_eq!(header(bytes), ImageHeader::Other(kind));
         }
-        for bytes in ["", "plain text", "<html><svg></svg></html>", "<svgfoo>", "<!-- open"] {
-            assert_eq!(header(bytes.as_bytes()), ImageHeader::Unknown);
+        // However long what stands before the root.
+        let long = format!("<?xml version='1.0'?><!-- {} --><svg/>", "x".repeat(DENSITY_BYTES));
+        assert_eq!(header(long.as_bytes()), ImageHeader::Other("SVG"));
+        for bytes in ["", "plain text", "<html><svg></svg></html>", "<svgfoo>", "<!-- open", "<svg", "]><svg>", "\u{feff}x<svg>"] {
+            assert_eq!(header(bytes.as_bytes()), ImageHeader::Unknown, "{bytes}");
         }
     }
 
