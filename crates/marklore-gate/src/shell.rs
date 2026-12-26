@@ -2537,7 +2537,7 @@ impl Render for Shell {
         };
         // A review takes the whole width, also over a split note.
         let is_split = self.editor().is_some_and(|e| {
-            e.read(cx).is_split_shown() && !self.ai_marks.proposals.read(cx).is_reviewing(e.entity_id())
+            e.read(cx).is_split_shown() && !self.is_reviewing(e.entity_id(), cx)
         });
         let preview_w = if is_split {
             crate::winresize::split_preview_width(

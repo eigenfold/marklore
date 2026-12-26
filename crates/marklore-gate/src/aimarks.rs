@@ -583,7 +583,7 @@ impl Shell {
         let file_changed = self.ai_marks.context.as_ref().and_then(|old| old.file.as_deref()) != file.as_deref();
         let info = editor.as_ref().map(|editor| {
             let ed = editor.read(cx);
-            let reviewing = self.ai_marks.proposals.read(cx).is_reviewing(editor.entity_id());
+            let reviewing = self.is_reviewing(editor.entity_id(), cx);
             (editor.entity_id(), ed.doc_rev(), ed.is_diff() || ed.modes.is_source() || reviewing)
         });
         let placed = info.map(|(id, rev, hidden)| (id, rev, self.ai_marks.generation, hidden));
@@ -1525,6 +1525,11 @@ impl Shell {
         }
     }
 
+    /// Whether the note open in this editor shows a proposal's review in place of its text.
+    pub(crate) fn is_reviewing(&self, editor: gpui::EntityId, cx: &App) -> bool {
+        self.ai_marks.proposals.read(cx).is_reviewing(editor)
+    }
+
     /// The rows of an open review take a changed text size.
     pub(crate) fn remeasure_open_review(&self, cx: &App) {
         self.ai_marks.proposals.read(cx).remeasure_active_list();
@@ -1547,7 +1552,7 @@ impl Shell {
     ) {
         let Some(tab_id) = self.marked_tab().and_then(crate::tabs::Tab::editor_id) else { return };
         // The switch ends the review of the proposal shown so far.
-        let reviewing = self.ai_marks.proposals.read(cx).is_reviewing(tab_id);
+        let reviewing = self.is_reviewing(tab_id, cx);
         self.switch_proposal(delta, cx);
         if !reviewing {
             return;

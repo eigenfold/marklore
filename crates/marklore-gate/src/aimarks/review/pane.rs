@@ -12,9 +12,10 @@ use gpui::{
     WeakEntity, Window, canvas, div, list, px,
 };
 use marklore_ai::review::Verdict;
+use marklore_core::Document;
 use marklore_core::edit::TextPath;
 use marklore_core::i18n::{t, tf};
-use marklore_core::model::{Block, Document, Inline, Marks};
+use marklore_core::model::{Block, Inline, Marks};
 
 use super::{CachedBody, Proposals, RowLook};
 use super::super::keys::{
