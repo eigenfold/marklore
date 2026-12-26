@@ -1,4 +1,4 @@
-//! Document outline panel (`本文目录`) matching Electron's `src/outline.js` and
+//! Document outline panel (`大纲`) matching Electron's `src/outline.js` and
 //! `src/layout.css` (`#outline`), using `uniform_list` virtualization (as `tree.rs`)
 //! and zero per-frame animations in rows so scrolling stays composited.
 
@@ -641,7 +641,7 @@ impl Render for OutlineView {
     }
 }
 
-/// Renders the `本文目录` panel section inside a left or right dock.
+/// Renders the `大纲` panel section inside a left or right dock.
 pub(super) fn outline_panel_section(
     view: Entity<OutlineView>,
     header_left: f32,
@@ -649,7 +649,7 @@ pub(super) fn outline_panel_section(
     stacked_second: bool,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let outline_header = marklore_core::i18n::t("本文目录");
+    let outline_header = marklore_core::i18n::t("大纲");
     #[cfg(feature = "shot")]
     crate::script::i18n::record_chrome("outline:header", outline_header);
     div()
@@ -878,7 +878,7 @@ pub(super) fn toggle_button(visible: bool, cx: &Context<Shell>) -> AnyElement {
     let icon_color = if visible { p.accent } else { p.muted };
     let button = crate::icons::standard_icon_box("outline-toggle", crate::icons::Icon::Outline, icon_color)
         .cursor_pointer()
-        .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("切换本文目录")))
+        .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("切换大纲")))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|s, _, window, cx| s.toggle_outline(window, cx)));
     crate::motion::button_tint(button, "outline-toggle", p.hover, p.pressed).into_any_element()

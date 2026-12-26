@@ -1182,7 +1182,7 @@ pub(crate) fn stage_html_folder_with_assets(
         };
 
         let nav_html = if opts.export.toc {
-            build_toc_with_title(&page_headings, t("本文目录")).unwrap_or_default()
+            build_toc_with_title(&page_headings, t("大纲")).unwrap_or_default()
         } else {
             String::new()
         };
@@ -1376,7 +1376,7 @@ pub(crate) fn stage_html_folder_with_assets(
                 format!("<h1 id=\"{SYNTHESIZED_TITLE_ID}\" class=\"note-title\">{esc}</h1>\n")
             };
             if opts.export.toc {
-                nav_html = build_toc_with_title(&idx_headings, t("本文目录")).unwrap_or_default();
+                nav_html = build_toc_with_title(&idx_headings, t("大纲")).unwrap_or_default();
             }
             let unlisted: Vec<_> = fm
                 .direct_notes

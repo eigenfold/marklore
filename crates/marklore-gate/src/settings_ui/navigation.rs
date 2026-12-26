@@ -31,7 +31,7 @@ pub(super) const ROWS: &[RowDef] = &[
         page: PageId::Navigation,
         group: "navigation-history",
         parent: None,
-        name: "目录中的引用点", // i18n-key
+        name: "大纲中的引用点", // i18n-key
         note: "定义、定理等用锚点标出的位置，以及被引用的次数", // i18n-key
         synonyms: "",
         implemented: true,

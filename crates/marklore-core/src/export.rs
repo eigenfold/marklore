@@ -2746,7 +2746,7 @@ pub(crate) fn build_toc_with_title(headings: &[HeadingEntry], label: &str) -> Op
 }
 
 fn build_toc(headings: &[HeadingEntry]) -> Option<String> {
-    build_toc_with_title(headings, t("本文目录"))
+    build_toc_with_title(headings, t("大纲"))
 }
 
 pub(crate) fn collect_used_text(article_html: &str, nav_html: &str) -> (BTreeSet<char>, BTreeSet<char>) {
@@ -3012,7 +3012,7 @@ mod tests {
         for c in ['题', '正', '粗', '乙', '尾', '头', '格', '二'] {
             assert!(r.0.contains(&c), "{c} used");
         }
-        for c in ['题', '粗', '乙', '头', '二', '目'] {
+        for c in ['题', '粗', '乙', '头', '二', '纲'] {
             assert!(r.1.contains(&c), "{c} heavy");
         }
         for c in ['正', '尾', '格'] {

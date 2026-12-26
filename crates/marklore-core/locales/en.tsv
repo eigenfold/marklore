@@ -319,7 +319,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 切换便携模式失败：{error}	Failed to switch portable mode: {error}
 切换同级条目	Switch sibling entry
 切换文件夹浏览	Toggle folder browser
-切换本文目录	Toggle outline
+切换大纲	Toggle outline
 切换深浅主题	Toggle light/dark theme
 划选文字即可高亮、标色和加粗；Alt+双击跳到源码	Select text to highlight, color or bold it; Alt+double-click opens the source
 列对齐	Column alignment
@@ -653,7 +653,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 引用链接已变化，请重新确认	Referencing links changed; please confirm again
 弹框编辑保持正文排版不变并实时预览；就地编辑直接在正文里展开公式源码	Popover keeps prose layout intact with live preview; inline expands formula source directly in the text
 弹框编辑（默认）	Popover (default)
-当前“本文目录”已隐藏，在“外观与布局”中显示后生效；当前保留已存选项	Outline is hidden; show it in Appearance & layout to apply. Your saved choice is kept
+当前“大纲”已隐藏，在“外观与布局”中显示后生效；当前保留已存选项	Outline is hidden; show it in Appearance & layout to apply. Your saved choice is kept
 当前分组没有可导出的笔记	No notes to export in this group
 当前平台不支持安全覆盖，未保存	Safe overwrite is not supported on this platform; not saved
 当前平台不支持移到回收站	Moving to the Recycle Bin is not supported on this platform
@@ -789,8 +789,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 文件在写入前变化	The file changed before writing
 文件夹	Folders
 文件夹“{name_for_msg}”里没有目录文件	The folder “{name_for_msg}” has no index file
-文件夹与本文目录当前均已隐藏，显示任一侧栏后生效	Folders and outline are both hidden; applies once a sidebar is shown
-文件夹与目录字号	Folder and outline text size
+文件夹与大纲当前均已隐藏，显示任一侧栏后生效	Folders and outline are both hidden; applies once a sidebar is shown
+文件夹与大纲字号	Folder and outline text size
 文件夹在检查后有变化，请重新统一名字	The folder changed after it was checked; unify its names again
 文件夹浏览	Folder browser
 文件夹目录页摘要	Folder index excerpts
@@ -977,7 +977,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 未读取到用户默认项	user default not found
 未连接\n连接后，{name} 新开的会话即可使用 Marklore\n设置文件：{file}	Not connected\nOnce connected, new {name} sessions can use Marklore\nSettings file: {file}
 未连接，本机未检测到 {name}\n仍可写入配置，安装后新开的会话即可使用\n设置文件：{file}	Not connected; {name} wasn't found on this computer\nYou can still write the config so new sessions use it after installation\nSettings file: {file}
-本文目录	Outline
+大纲	Outline
 本笔记	This note
 来源	Source
 来源：{}	Source: {}
@@ -1108,9 +1108,9 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 界面语言	Language
 界面颜色	Interface color
 登录 Windows 后在托盘启动 Marklore	Start Marklore in the tray when signing in to Windows
-目录	Outline
+目录	Contents
 目录 · {count} 项	Contents · {count}
-目录中的引用点	Anchors in the outline
+大纲中的引用点	Anchors in the outline
 目录中的条目都存在	Every entry in the index exists
 目录中的这一项指向 {rel}，那里没有文件。	This index entry points to {rel}, where there is no file.
 目录条目“{}”	index entry “{}”

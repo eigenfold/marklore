@@ -56,7 +56,7 @@ pub(super) const ROWS: &[RowDef] = &[
         page: PageId::Appearance,
         group: "appearance-sidebar",
         parent: None,
-        name: "本文目录", // i18n-key
+        name: "大纲", // i18n-key
         note: "",
         synonyms: "布局与侧栏 侧栏 大纲 layout sidebar outline", // i18n-ignore
         implemented: true,
@@ -66,7 +66,7 @@ pub(super) const ROWS: &[RowDef] = &[
         page: PageId::Appearance,
         group: "appearance-sidebar",
         parent: None,
-        name: "文件夹与目录字号", // i18n-key
+        name: "文件夹与大纲字号", // i18n-key
         note: "",
         synonyms: "",
         implemented: true,
