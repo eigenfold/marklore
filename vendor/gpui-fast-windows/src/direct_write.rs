@@ -726,6 +726,7 @@ impl DirectWriteState {
             let text_wide = &mut fast_scratch.text;
             text_wide.clear();
             text_wide.extend(text.encode_utf16());
+            order_keycap_marks(text_wide);
 
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
@@ -1548,6 +1549,19 @@ fn force_emoji_presentation(
         }
     }
     Ok(())
+}
+
+/// Marklore: some programs write a keycap as `1`, U+20E3, U+FE0F. The emoji font
+/// joins only the standard order (`1`, U+FE0F, U+20E3) into one glyph; else its
+/// frame, which has no width, lies over the digit and the next character. Both
+/// marks are one UTF-16 unit and three UTF-8 bytes, so every index stays.
+fn order_keycap_marks(text: &mut [u16]) {
+    for at in 1..text.len().saturating_sub(1) {
+        let key = matches!(u8::try_from(text[at - 1]), Ok(b'0'..=b'9' | b'#' | b'*'));
+        if key && text[at] == 0x20E3 && text[at + 1] == 0xFE0F {
+            text.swap(at, at + 1);
+        }
+    }
 }
 
 /// The UTF-16 ranges of the clusters that ask for emoji presentation: a

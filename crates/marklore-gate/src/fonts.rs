@@ -836,9 +836,10 @@ mod tests {
     fn emoji_clusters_shape_as_colour_glyphs_under_each_fallback_stack() {
         let (pts, wts) = test_text_systems();
         // (name, text, must be colour); the others are only reported.
-        let samples: [(&str, &str, bool); 18] = [
+        let samples: [(&str, &str, bool); 19] = [
             ("keycap1", "1\u{FE0F}\u{20E3}", true),
             ("keycap#", "#\u{FE0F}\u{20E3}", true),
+            ("keycap-marks-swapped", "1\u{20E3}\u{FE0F}", true),
             ("keycap-bare", "2\u{20E3}", false), // text presentation without U+FE0F; both glyphs come from Segoe UI Emoji
             ("smile", "\u{1F600}", true),
             ("person-zwj", "\u{1F468}\u{200D}\u{1F4BB}", true),
