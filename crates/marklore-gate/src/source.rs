@@ -2234,10 +2234,10 @@ impl Render for SourceView {
                 canvas(
                     |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
                     move |bounds, hit, window, cx| {
-                        // Painted last, so asked before the list, which would scroll.
+                        // Asked while capturing, as the editor does, before the list scrolls.
                         let zoomer = post.read(cx).editor.clone();
                         window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
-                            if phase != gpui::DispatchPhase::Bubble
+                            if !crate::smooth_scroll::is_capture(phase)
                                 || !crate::keys::primary_or_ctrl(&ev.modifiers)
                                 || !hit.should_handle_scroll(window)
                             {
