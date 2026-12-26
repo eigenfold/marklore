@@ -14,8 +14,9 @@ use gpui::{
 use marklore_ai::review::Verdict;
 use marklore_core::edit::TextPath;
 use marklore_core::i18n::{t, tf};
+use marklore_core::model::{Block, Document, Inline, Marks};
 
-use super::{CachedBody, Proposals};
+use super::{CachedBody, Proposals, RowLook};
 use super::super::keys::{
     ReviewScrollDir, action_shell, bar_color_for, click_shell, note_pill, state_pill,
 };
@@ -26,19 +27,18 @@ use super::super::{
 };
 use super::super::proposals::{ChangeState, ProposalKind};
 use super::super::review_doc::{
-    ChangeKind, CompareDoc, ReviseDoc, ReviseRow, SourceDoc, SourceItem, SourceRow,
+    ChangeKind, CompareDoc, ReviseDoc, ReviseRow, SourceDoc, SourceItem, SourceRow, Unfolded,
 };
 use crate::editor::Editor;
 use crate::linkpreview::{
     PreviewRenderCtx, render_preview_block_with, render_preview_footnotes_section_standalone,
+    render_preview_list_item_with,
 };
-use crate::sections::Place;
+use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{layout, mono_font, radius, space, tabular_nums, typography, ui_font};
 use crate::theme;
 
-const COMPARE_MAX_W: f32 = 920.0;
-const SOURCE_MAX_W: f32 = 920.0;
 const LINE_NO_W: f32 = 40.0;
 const SIGN_W: f32 = 16.0;
 const SOURCE_FONT_SIZE: f32 = typography::CHROME_SM.size;
@@ -49,13 +49,11 @@ impl Proposals {
         &self,
         proposals_entity: &Entity<Proposals>,
         ed_entity: &Entity<Editor>,
-        window: &mut Window,
         cx: &App,
     ) -> Option<AnyElement> {
         let ed = ed_entity.read(cx);
         let active = self.active.as_ref().filter(|a| a.tab_id == ed_entity.entity_id())?;
-        let font_size = f32::from(ed.style.size);
-        active.sync_cache(&self.state, font_size);
+        active.sync_cache(&self.state, RowLook::of(ed));
         let compiles = crate::diagram_view::stats().compiles;
         if compiles != active.last_diagram_compiles.get() {
             active.last_diagram_compiles.set(compiles);
@@ -80,7 +78,6 @@ impl Proposals {
         let states = self.state.states_for(&active.proposal_id, active.items());
         let shown_at = active.at;
         let is_note = active.kind == ProposalKind::Note;
-        let vp_w = f32::from(window.viewport_size().width);
 
         let list_state_smooth = list_state.clone();
         let smooth = active.smooth.clone();
@@ -96,7 +93,6 @@ impl Proposals {
             };
             let ed = ed_ent.read(cx);
             let style = &ed.style;
-            let col_w = px(crate::settings::current().column_width_px(f32::from(style.size)));
             let is_first = ix == 0;
             let is_last = ix + 1 == cache.row_count;
             let mut row = match &cache.body {
@@ -106,8 +102,7 @@ impl Proposals {
                     places,
                     *last_visible,
                     active.at,
-                    vp_w,
-                    col_w,
+                    cache.look,
                     &active.note_path,
                     style,
                     ed,
@@ -120,7 +115,7 @@ impl Proposals {
                     ix,
                     cmp,
                     active.at,
-                    vp_w,
+                    cache.look,
                     &active.note_path,
                     style,
                     ed,
@@ -135,6 +130,7 @@ impl Proposals {
                     is_first,
                     is_last,
                     active.at,
+                    cache.look,
                     &weak_list,
                     cx,
                 ),
@@ -248,64 +244,110 @@ impl Proposals {
     }
 }
 
-fn collect_details_in(block: &marklore_core::Block, path: &TextPath, out: &mut HashMap<TextPath, bool>) {
-    use marklore_core::Block;
-    use marklore_core::edit::Step;
-    match block {
-        Block::Details { children, .. } => {
-            out.insert(path.clone(), false);
-            for (ci, child) in children.iter().enumerate() {
-                let mut cp = path.clone();
-                cp.steps.push(Step::Details(ci));
-                collect_details_in(child, &cp, out);
-            }
+impl RowLook {
+    /// Whether a pane this wide sets the two sides under each other.
+    pub(super) fn stacked(&self) -> bool {
+        self.inner_w + space::S6 * 2.0 <= layout::SIDEBAR_BREAK_OVERLAY
+    }
+
+    /// The width of a side's text.
+    pub(super) fn side_w(&self, stacked: bool) -> f32 {
+        if stacked {
+            self.col_w - space::S4 * 2.0
+        } else {
+            (self.col_w - space::S4 * 4.0) * 0.5
         }
-        Block::Quote(children) => {
-            for (ci, child) in children.iter().enumerate() {
-                let mut cp = path.clone();
-                cp.steps.push(Step::Quote(ci));
-                collect_details_in(child, &cp, out);
-            }
-        }
-        Block::List { items, .. } => {
-            for (ii, item) in items.iter().enumerate() {
-                for (ci, child) in item.blocks.iter().enumerate() {
-                    let mut cp = path.clone();
-                    cp.steps.push(Step::List(ii, ci));
-                    collect_details_in(child, &cp, out);
-                }
-            }
-        }
-        Block::Columns(cols) => {
-            for (col_ix, col) in cols.iter().enumerate() {
-                for (ci, child) in col.blocks.iter().enumerate() {
-                    let mut cp = path.clone();
-                    cp.steps.push(Step::Column(col_ix, ci));
-                    collect_details_in(child, &cp, out);
-                }
-            }
-        }
-        _ => {}
+    }
+
+    fn deleted_w(&self) -> f32 {
+        self.col_w - space::S4
     }
 }
 
-fn unfold_details_map(doc: &marklore_core::Document) -> HashMap<TextPath, bool> {
-    let mut map = HashMap::new();
-    for (b, entry) in doc.blocks.iter().enumerate() {
-        collect_details_in(&entry.block, &TextPath::top(b), &mut map);
+/// The heights the rows have until they are measured.
+pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
+    let text = |block: &Block, w: f32| sections::block_height_hint(block, look.font_px, look.line_height, w);
+    // Each block with the gap before it.
+    let blocks =
+        |doc: &Document, w: f32| doc.blocks.iter().map(|e| space::S2 + text(&e.block, w)).sum::<f32>();
+    let sides = |before: &Document, after: &Document, stacked: bool| {
+        let w = look.side_w(stacked);
+        let [before, after] =
+            [before, after].map(|doc| space::S3 * 2.0 + typography::CHROME_XS.line_height + blocks(doc, w));
+        if stacked { before + after } else { before.max(after) }
+    };
+    let head = space::S2 * 2.0 + typography::CHROME_SM.line_height;
+    let line = |row: &SourceRow| {
+        let content = Inline::Text { text: row.line.clone(), marks: Marks::default() };
+        sections::block_height_hint(
+            &Block::Paragraph(vec![content]),
+            SOURCE_FONT_SIZE,
+            SOURCE_LINE_H / SOURCE_FONT_SIZE,
+            look.col_w - LINE_NO_W * 2.0 - SIGN_W - space::S2,
+        )
+    };
+    let mut heights: Vec<f32> = match body {
+        CachedBody::Revise { revise, places, .. } => revise
+            .rows
+            .iter()
+            .map(|row| match row {
+                ReviseRow::Block { block_ix, item, kind, .. } => {
+                    let place = places[*block_ix];
+                    if place.anchor && kind.is_none() {
+                        return 0.0;
+                    }
+                    let w = look.col_w - place.indent;
+                    let above = if item.is_none_or(|i| i == 0) { place.space_above } else { 0.0 };
+                    above
+                        + match (item, &revise.doc.blocks[*block_ix].block) {
+                            (Some(i), Block::List { items, .. }) => {
+                                sections::list_item_height_hint(items, *i, look.font_px, look.line_height, w)
+                            }
+                            (_, block) => text(block, w),
+                        }
+                }
+                ReviseRow::DeletedBlock { doc, .. } => {
+                    space::S1 * 2.0 + space::S2 + blocks(doc, look.deleted_w())
+                }
+                ReviseRow::ChangedBlock { before_doc, after_doc, prefer_stack, badge, note, .. } => {
+                    let head = if badge.is_some() || note.is_some() { head } else { 0.0 };
+                    space::S2 * 2.0 + head + sides(before_doc, after_doc, *prefer_stack || look.stacked())
+                }
+            })
+            .collect(),
+        CachedBody::Compare(cmp) => cmp
+            .cards
+            .iter()
+            .map(|c| space::S3 + head + sides(&c.before_doc, &c.after_doc, look.stacked()))
+            .collect(),
+        CachedBody::Source(src) => src
+            .items
+            .iter()
+            .map(|item| match item {
+                SourceItem::Context(row) => line(row),
+                SourceItem::Gap => space::S1 * 2.0 + SOURCE_LINE_H,
+                SourceItem::Hunk { rows, .. } => rows.iter().map(&line).sum(),
+            })
+            .collect(),
+    };
+    if let Some(first) = heights.first_mut() {
+        *first += space::S5;
     }
-    map
+    if let Some(last) = heights.last_mut() {
+        *last += space::S6;
+    }
+    heights.into_iter().map(px).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_before_after_sides(
     id_tag: &'static str,
     ix: usize,
-    before_doc: &marklore_core::Document,
-    after_doc: &marklore_core::Document,
-    unfold_details: bool,
+    before_doc: &Document,
+    after_doc: &Document,
+    unfolded: Option<&Unfolded>,
     stacked: bool,
-    side_w: Pixels,
+    look: RowLook,
     note_path: &Path,
     style: &crate::textblock::TextStyle,
     ed: &Editor,
@@ -318,22 +360,15 @@ fn render_before_after_sides(
     let pp = theme::proposal_palette();
     let xs = typography::CHROME_XS;
     let ui = ui_font(cx);
-    let side_style = {
-        let mut s = style.clone();
-        s.size = style.size * 0.94;
-        s
-    };
+    let side_w = px(look.side_w(stacked));
+    let folded = HashMap::new();
 
     let render_side = |side_name: &'static str,
                        label: &'static str,
                        title_color: gpui::Hsla,
-                       doc: &marklore_core::Document,
+                       doc: &Document,
+                       details_folds: &HashMap<TextPath, bool>,
                        window: &mut Window| {
-        let folds = if unfold_details {
-            unfold_details_map(doc)
-        } else {
-            HashMap::new()
-        };
         let mut col = div()
             .id(SharedString::from(format!("{id_tag}:{ix}:{side_name}")))
             .flex_1()
@@ -378,7 +413,7 @@ fn render_before_after_sides(
                 ed_weak,
                 images: Some(&img_ctx),
                 footnotes: None,
-                details_folds: &folds,
+                details_folds,
                 prop_unfolded: false,
                 prop_more_open: false,
                 interactive: false,
@@ -392,7 +427,7 @@ fn render_before_after_sides(
                     &entry.block,
                     &TextPath::top(b_ix),
                     side_w,
-                    &side_style,
+                    style,
                     &ctx,
                     window,
                 ));
@@ -401,8 +436,10 @@ fn render_before_after_sides(
         col
     };
 
-    let before_col = render_side("before", t("原文"), pp.del_bar, before_doc, window);
-    let after_col = render_side("after", t("修改后"), pp.add_bar, after_doc, window)
+    let before_folds = unfolded.map_or(&folded, |u| &u.before);
+    let before_col = render_side("before", t("原文"), pp.del_bar, before_doc, before_folds, window);
+    let after_folds = unfolded.map_or(&folded, |u| &u.after);
+    let after_col = render_side("after", t("修改后"), pp.add_bar, after_doc, after_folds, window)
         .when(!stacked, |d| d.border_l_1().border_color(p.line))
         .when(stacked, |d| d.border_t_1().border_color(p.line));
 
@@ -426,8 +463,7 @@ fn render_revise_row(
     places: &[Place],
     last_visible: Option<usize>,
     shown_at: usize,
-    vp_w: f32,
-    col_w: Pixels,
+    look: RowLook,
     note_path: &Path,
     style: &crate::textblock::TextStyle,
     ed: &Editor,
@@ -438,6 +474,7 @@ fn render_revise_row(
 ) -> AnyElement {
     let p = theme::palette();
     let pp = theme::proposal_palette();
+    let col_w = px(look.col_w);
     let empty_folds = HashMap::new();
     let Some(row) = revise.rows.get(ix) else {
         return div().into_any_element();
@@ -454,7 +491,7 @@ fn render_revise_row(
             let bar_col = bar_color_for(ChangeKind::Del, *rejected, pp, p);
             let ch = *change_ix;
             let pill = badge.and_then(|(_, st)| state_pill(st, cx));
-            let inner_w = (col_w - px(space::S4)).max(px(120.0));
+            let inner_w = px(look.deleted_w());
             let img_ctx = crate::images::ImageContext {
                 store: ed.images.clone(),
                 note_path: note_path.to_path_buf(),
@@ -538,7 +575,7 @@ fn render_revise_row(
         ReviseRow::ChangedBlock {
             before_doc,
             after_doc,
-            unfold_details,
+            unfolded,
             prefer_stack,
             kind,
             changes,
@@ -551,21 +588,14 @@ fn render_revise_row(
             let rejected = *state == Some(ChangeState::Rejected);
             let bar_col = bar_color_for(*kind, rejected, pp, p);
             let target = changes.first().copied().unwrap_or(0);
-            let stacked = *prefer_stack || vp_w <= layout::SIDEBAR_BREAK_OVERLAY;
-            let avail_w = (px(vp_w) - px(space::S6 * 2.0)).min(col_w);
-            let side_w = if stacked {
-                (avail_w - px(space::S4 * 2.0)).max(px(120.0))
-            } else {
-                ((avail_w - px(space::S4 * 4.0)) * 0.5).max(px(120.0))
-            };
             let sides = render_before_after_sides(
                 "revise-side",
                 ix,
                 before_doc,
                 after_doc,
-                *unfold_details,
-                stacked,
-                side_w,
+                unfolded.as_ref(),
+                *prefer_stack || look.stacked(),
+                look,
                 note_path,
                 style,
                 ed,
@@ -632,6 +662,7 @@ fn render_revise_row(
         }
         ReviseRow::Block {
             block_ix,
+            item,
             kind,
             changes,
             state,
@@ -670,14 +701,21 @@ fn render_revise_row(
                 target_bounds: None,
                 align_pending: None,
             };
-            let block_el = render_preview_block_with(
-                &entry.block,
-                &TextPath::top(*block_ix),
-                col_w,
-                style,
-                &render_ctx,
-                window,
-            );
+            let path = TextPath::top(*block_ix);
+            let (block_el, is_first_row, is_last_row) = match (item, &entry.block) {
+                (Some(i), Block::List { items, start, .. }) => (
+                    render_preview_list_item_with(items, *i, *start, &path, col_w, style, &render_ctx, window),
+                    *i == 0,
+                    i + 1 == items.len(),
+                ),
+                (_, block) => {
+                    (render_preview_block_with(block, &path, col_w, style, &render_ctx, window), true, true)
+                }
+            };
+            // The rows of a list join: the space above it, and the ends of its bar, are at its ends.
+            let space_above = if is_first_row { place.space_above } else { 0.0 };
+            let bar_top = if is_first_row { space_above + space::INSET_HAIR } else { 0.0 };
+            let bar_bottom = if is_last_row { space::INSET_HAIR } else { 0.0 };
             let pill = badge.and_then(|(_, st)| state_pill(st, cx));
             let note_badge = note.as_deref().map(|n| note_pill(n, cx));
             let content = if pill.is_some() || note_badge.is_some() {
@@ -698,7 +736,7 @@ fn render_revise_row(
                 .id(SharedString::from(format!("proposal-revise-block:{ix}")))
                 .w_full()
                 .relative()
-                .pt(px(place.space_above))
+                .pt(px(space_above))
                 .pl(px(place.indent))
                 .child(content);
 
@@ -716,20 +754,21 @@ fn render_revise_row(
                         div()
                             .absolute()
                             .left(px(-space::S3))
-                            .top(px(place.space_above + space::INSET_HAIR))
-                            .bottom(px(space::INSET_HAIR))
+                            .top(px(bar_top))
+                            .bottom(px(bar_bottom))
                             .w(px(bar_w))
                             .bg(bar_col),
                     );
             }
 
-            let show_fn = last_visible == Some(*block_ix) && !revise.footnotes.is_empty();
+            let show_fn = is_last_row && last_visible == Some(*block_ix) && !revise.footnotes.is_empty();
             div()
                 .w_full()
                 .flex()
                 .justify_center()
                 .child(
                     div()
+                        .debug_selector(|| format!("proposal-row:{ix}"))
                         .w_full()
                         .max_w(col_w)
                         .flex()
@@ -758,7 +797,7 @@ fn render_compare_row(
     ix: usize,
     cmp: &CompareDoc,
     shown_at: usize,
-    vp_w: f32,
+    look: RowLook,
     note_path: &Path,
     style: &crate::textblock::TextStyle,
     ed: &Editor,
@@ -774,22 +813,14 @@ fn render_compare_row(
     let sm = typography::CHROME_SM;
     let ui = ui_font(cx);
     let is_cur = card.change_ix == shown_at;
-    let stacked = vp_w <= layout::SIDEBAR_BREAK_OVERLAY;
-    let col_w = px(crate::settings::current().column_width_px(f32::from(style.size)));
-    let avail_w = (px(vp_w) - px(space::S6 * 2.0)).min(px(COMPARE_MAX_W));
-    let side_w = if stacked {
-        (avail_w - px(space::S4 * 2.0)).min(col_w).max(px(120.0))
-    } else {
-        ((avail_w - px(space::S4 * 4.0)) * 0.5).min(col_w).max(px(120.0))
-    };
     let sides = render_before_after_sides(
         "compare-side",
         ix,
         &card.before_doc,
         &card.after_doc,
-        card.unfold_details,
-        stacked,
-        side_w,
+        card.unfolded.as_ref(),
+        look.stacked(),
+        look,
         note_path,
         style,
         ed,
@@ -803,8 +834,9 @@ fn render_compare_row(
     let ch = card.change_ix;
     let card_el = div()
         .id(SharedString::from(format!("proposal-compare-card:{ch}")))
+        .debug_selector(|| format!("proposal-row:{ix}"))
         .w_full()
-        .max_w(px(COMPARE_MAX_W))
+        .max_w(px(look.col_w))
         .mb(px(space::S3))
         .rounded(px(radius::MD))
         .border_1()
@@ -844,12 +876,14 @@ fn render_compare_row(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_source_row(
     ix: usize,
     src: &SourceDoc,
     is_first: bool,
     is_last: bool,
     shown_at: usize,
+    look: RowLook,
     weak: &WeakEntity<Shell>,
     cx: &App,
 ) -> AnyElement {
@@ -996,8 +1030,9 @@ fn render_source_row(
     };
 
     let card_frame = div()
+        .debug_selector(|| format!("proposal-row:{ix}"))
         .w_full()
-        .max_w(px(SOURCE_MAX_W))
+        .max_w(px(look.col_w))
         .bg(p.paper)
         .border_l_1()
         .border_r_1()

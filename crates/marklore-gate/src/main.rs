@@ -323,7 +323,7 @@ pub(crate) mod trace {
     }
 
     pub fn count_miss(kind: &str) {
-        if !enabled() {
+        if !enabled() && !cfg!(test) {
             return;
         }
         TRACE.with(|c| {

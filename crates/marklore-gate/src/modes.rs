@@ -165,6 +165,16 @@ pub(crate) struct SourceMapCache {
     pub(crate) ranges: Rc<Vec<std::ops::Range<usize>>>,
 }
 
+/// The revisions a note's text comes from (`Editor::text_key`).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TextKey {
+    doc_rev: u64,
+    saved_rev: u64,
+    dirty: bool,
+    typing: bool,
+    source: Option<(gpui::EntityId, u64)>,
+}
+
 /// A note's mode and what goes with it.
 pub struct ModeState {
     pub mode: Mode,
@@ -565,6 +575,18 @@ impl Editor {
             return t;
         }
         self.doc.save()
+    }
+
+    /// Equal keys mean `note_text` and `has_changes` are what they were. A property, formula or
+    /// title still being typed counts once the note takes it.
+    pub(crate) fn text_key(&self, cx: &App) -> TextKey {
+        TextKey {
+            doc_rev: self.doc_rev(),
+            saved_rev: self.saved_rev(),
+            dirty: self.is_dirty(),
+            typing: self.has_uncommitted_inline_edit(),
+            source: self.modes.source.as_ref().map(|s| (s.entity_id(), s.read(cx).edit_revision())),
+        }
     }
 
     /// Whether the note can be saved (the editor's tree, or a text kept as it is).

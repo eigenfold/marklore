@@ -7,7 +7,7 @@
 
 use gpui::{Pixels, px};
 use marklore_core::edit::{Step, TextPath};
-use marklore_core::model::{Block, Inline, RawKind};
+use marklore_core::model::{Block, Inline, ListItem, RawKind};
 
 /// Heading sizes, `--h1-scale` … `--h6-scale`.
 pub const HEAD_SCALE: [f32; 6] = [1.85, 1.5, 1.25, 1.1, 1.0, 0.95];
@@ -743,6 +743,50 @@ pub(crate) fn block_height_hint_for(
     estimate_block_body(block, Some(&mut path), font_px, line_height, eff_w, &scales, code_cap)
 }
 
+/// The height of the item `i` of `items` in a row of its own, `eff_w` wide with its marker.
+pub(crate) fn list_item_height_hint(
+    items: &[ListItem],
+    i: usize,
+    font_px: f32,
+    line_height: f32,
+    eff_w: f32,
+) -> f32 {
+    let inner_w = (eff_w - 1.6 * font_px).max(120.0);
+    estimate_list_item(items, i, None, font_px, line_height, inner_w, &head_scale(), &|_, _| None)
+}
+
+/// One item with the gap to the item before it; `inner_w` is the width beside the marker.
+#[allow(clippy::too_many_arguments)]
+fn estimate_list_item(
+    items: &[ListItem],
+    i: usize,
+    mut path: Option<&mut TextPath>,
+    font_px: f32,
+    line_height: f32,
+    inner_w: f32,
+    scales: &[f32; 6],
+    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+) -> f32 {
+    let mut total = if i > 0 { 0.25 * font_px } else { 0.0 };
+    let item = &items[i];
+    if item.blocks.is_empty() {
+        total += font_px * line_height;
+    }
+    for (j, b) in item.blocks.iter().enumerate() {
+        if j > 0 {
+            total += 0.35 * font_px;
+        }
+        if let Some(p) = path.as_deref_mut() {
+            p.steps.push(Step::List(i, j));
+        }
+        total += estimate_block_body(b, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
+        if let Some(p) = path.as_deref_mut() {
+            p.steps.pop();
+        }
+    }
+    total
+}
+
 fn estimate_block_body(
     block: &Block,
     mut path: Option<&mut TextPath>,
@@ -767,26 +811,8 @@ fn estimate_block_body(
         Block::List { items, .. } => {
             let inner_w = (eff_w - 1.6 * font_px).max(120.0);
             let mut total = 0.0;
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    total += 0.25 * font_px;
-                }
-                if item.blocks.is_empty() {
-                    total += font_px * line_height;
-                } else {
-                    for (j, b) in item.blocks.iter().enumerate() {
-                        if j > 0 {
-                            total += 0.35 * font_px;
-                        }
-                        if let Some(p) = path.as_deref_mut() {
-                            p.steps.push(Step::List(i, j));
-                        }
-                        total += estimate_block_body(b, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
-                        if let Some(p) = path.as_deref_mut() {
-                            p.steps.pop();
-                        }
-                    }
-                }
+            for i in 0..items.len() {
+                total += estimate_list_item(items, i, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
             }
             total.max(font_px * line_height)
         }

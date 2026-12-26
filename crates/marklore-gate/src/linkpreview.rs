@@ -62,7 +62,7 @@ pub(crate) use self::prep::PreviewTiming;
 pub(crate) use self::render::{
     PreviewRenderCtx, render_editor_footnotes_section, render_preview_block,
     render_preview_block_with, render_preview_footnotes_section,
-    render_preview_footnotes_section_standalone,
+    render_preview_footnotes_section_standalone, render_preview_list_item_with,
 };
 
 const SELECTION_QUIET: Duration = Duration::from_millis(motion::LINK_PREVIEW_SELECTION_QUIET_MS);

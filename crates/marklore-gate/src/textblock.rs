@@ -27,7 +27,10 @@ use crate::backlinks::BrokenMarks;
 use crate::editor::{Editor, OpenDisposition};
 use crate::formula::paint_formula;
 mod highlights;
+mod layout_cache;
 pub(crate) mod linkhover;
+
+use layout_cache::{CachedBlockLayout, ImageLayoutScope, LAYOUT_CACHE, block_layout_bytes, layout_cache_key};
 
 pub(crate) fn ai_mark_ink() -> Hsla {
     gpui::rgb(if crate::theme::current().is_dark() { 0xe0b25c } else { 0x8f6119 }).into()
@@ -773,9 +776,12 @@ pub(crate) fn layout_unwrapped_with_footnotes(
     )
 }
 
-/// Lays out a read-only block (`linkpreview.rs`, image-holding inline text in
-/// `rawdraw.rs`) with optional images, code highlighting, footnotes (looked
-/// up at `path`, with the occurrence offsets, and whether they read as
+/// The width of a block that does not wrap (`no_wrap`, code without line wrapping).
+pub(crate) const UNWRAPPED_W: Pixels = px(1_000_000.0);
+
+/// Lays out a read-only block (`preview_render.rs`, image-holding inline text in
+/// `rawdraw.rs`, a diff's bands) with optional images, code highlighting, footnotes
+/// (looked up at `path`, with the occurrence offsets, and whether they read as
 /// links), and text alignment.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_read_only_at(
@@ -784,55 +790,17 @@ pub(crate) fn layout_read_only_at(
     style: &TextStyle,
     width: Pixels,
     formulas: &Formulas,
-    img_ctx: Option<(&crate::images::ImageContext, &App)>,
-    code_highlights: Option<&[CodeSpan]>,
+    images: Option<&crate::images::ImageContext>,
+    code_highlights: Option<&Rc<Vec<CodeSpan>>>,
     footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
     fn_occ_offsets: &[(String, usize)],
     align: TextAlign,
     window: &mut Window,
-) -> BlockLayout {
-    let mut lay = layout_full(
-        flat,
-        style,
-        width,
-        true,
-        true,
-        formulas,
-        None,
-        img_ctx,
-        code_highlights,
-        None,
-        footnotes.filter(|(idx, _)| !idx.is_empty()),
-        path,
-        fn_occ_offsets,
-        window,
-    );
-    lay.align_lines(width, align);
-    lay
-}
-
-pub(crate) fn layout_read_only_code_unwrapped(
-    flat: &Flat,
-    style: &TextStyle,
-    formulas: &Formulas,
-    code_highlights: Option<&[CodeSpan]>,
-    window: &mut Window,
-) -> BlockLayout {
-    layout_full(
-        flat,
-        style,
-        px(1_000_000.0),
-        false,
-        true,
-        formulas,
-        None,
-        None,
-        code_highlights,
-        None,
-        None,
-        None,
-        &[],
-        window,
+    cx: &App,
+) -> Rc<BlockLayout> {
+    cached_layout(
+        flat, path, style, width, true, formulas, None, images, code_highlights,
+        BrokenMarks::default(), footnotes, fn_occ_offsets, align, None, window, cx,
     )
 }
 
@@ -2172,188 +2140,6 @@ impl TextBlock {
     }
 }
 
-const LAYOUT_CACHE_MAX_ENTRIES: usize = 256;
-const LAYOUT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
-
-struct CachedBlockLayout {
-    marked: Option<Range<usize>>,
-    width: Pixels,
-    size_bits: u32,
-    lh_bits: u32,
-    dpr_bits: u32,
-    font: Font,
-    strong: FontWeight,
-    mono: Font,
-    color: Hsla,
-    dark: bool,
-    img_rev: u64,
-    img_scope: Option<ImageLayoutScope>,
-    vh_px: u32,
-    broken: BrokenMarks,
-    fn_key: u64,
-    align: u8,
-    code_highlights: Option<Rc<Vec<CodeSpan>>>,
-    lay: Rc<BlockLayout>,
-    approx_bytes: usize,
-    last_used: u64,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct ImageLayoutScope {
-    store: gpui::EntityId,
-    note: std::path::PathBuf,
-    library: Option<std::path::PathBuf>,
-    row: usize,
-    preview: Option<(usize, [u32; 2])>,
-}
-
-fn block_layout_bytes(lay: &BlockLayout) -> usize {
-    let mut bytes = std::mem::size_of::<CachedBlockLayout>()
-        + std::mem::size_of::<BlockLayout>()
-        + lay.flat.text.len()
-        + lay.flat.marks.len() * 24
-        + lay.flat.links.len() * 32
-        + lay.flat.atoms.len() * 32
-        + lay.links.len() * 48
-        + lay.broken_ranges.len() * 16
-        + lay.footnote_offsets.len() * 16;
-    for line in &lay.lines {
-        bytes += std::mem::size_of::<Line>() + std::mem::size_of_val(line.highlights.as_slice());
-        for piece in &line.pieces {
-            bytes += std::mem::size_of::<Piece>();
-            if let Draw::Text(shaped) = &piece.draw {
-                bytes += shaped.text.len() + shaped.runs.len() * 32;
-                for run in &shaped.runs {
-                    bytes += run.glyphs.len() * 32;
-                }
-            } else if let Draw::Image(im) = &piece.draw
-                && let Some(cap) = &im.caption
-            {
-                bytes += cap.approx_bytes();
-            }
-        }
-    }
-    bytes
-}
-
-struct LayoutCache {
-    map: HashMap<u64, CachedBlockLayout>,
-    clock: u64,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl LayoutCache {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            clock: 0,
-            bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    #[cfg(test)]
-    fn clear(&mut self) {
-        self.map.clear();
-        self.bytes = 0;
-    }
-
-    fn get_matching(
-        &mut self,
-        key: u64,
-        pred: impl FnOnce(&CachedBlockLayout) -> bool,
-    ) -> Option<Rc<BlockLayout>> {
-        let entry = self.map.get_mut(&key)?;
-        if !pred(entry) {
-            return None;
-        }
-        self.clock = self.clock.wrapping_add(1);
-        entry.last_used = self.clock;
-        Some(Rc::clone(&entry.lay))
-    }
-
-    fn insert(&mut self, key: u64, mut entry: CachedBlockLayout) {
-        if let Some(old) = self.map.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-        while !self.map.is_empty()
-            && (self.map.len() >= self.max_entries
-                || self.bytes.saturating_add(entry.approx_bytes) > self.max_bytes)
-        {
-            let Some(&victim_key) = self
-                .map
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k)
-            else {
-                break;
-            };
-            if let Some(victim) = self.map.remove(&victim_key) {
-                self.bytes = self.bytes.saturating_sub(victim.approx_bytes);
-            }
-        }
-        self.clock = self.clock.wrapping_add(1);
-        entry.last_used = self.clock;
-        self.bytes = self.bytes.saturating_add(entry.approx_bytes);
-        self.map.insert(key, entry);
-    }
-}
-
-thread_local! {
-    static LAYOUT_CACHE: RefCell<LayoutCache> = RefCell::new(LayoutCache::new(
-        LAYOUT_CACHE_MAX_ENTRIES,
-        LAYOUT_CACHE_MAX_BYTES,
-    ));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn layout_cache_key(
-    flat: &Flat,
-    style: &TextStyle,
-    width: Pixels,
-    marked: &Option<Range<usize>>,
-    dark: bool,
-    img_rev: u64,
-    img_scope: Option<&ImageLayoutScope>,
-    vh_px: u32,
-    broken_key: u64,
-    fn_key: u64,
-    code_highlights: Option<&[CodeSpan]>,
-    strong: FontWeight,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    flat.text.hash(&mut h);
-    flat.marks.hash(&mut h);
-    flat.links.hash(&mut h);
-    flat.html_marks.hash(&mut h);
-    flat.objects().for_each(|(at, _)| at.hash(&mut h));
-    marked.hash(&mut h);
-    dark.hash(&mut h);
-    f32::from(width).to_bits().hash(&mut h);
-    f32::from(style.size).to_bits().hash(&mut h);
-    style.line_height.to_bits().hash(&mut h);
-    style.dpr.to_bits().hash(&mut h);
-    style.font.hash(&mut h);
-    strong.hash(&mut h);
-    style.mono.hash(&mut h);
-    img_rev.hash(&mut h);
-    if let Some(scope) = img_scope {
-        scope.hash(&mut h);
-    }
-    vh_px.hash(&mut h);
-    broken_key.hash(&mut h);
-    fn_key.hash(&mut h);
-    code_highlights.is_some().hash(&mut h);
-    if let Some(spans) = code_highlights {
-        spans.hash(&mut h);
-    }
-    h.finish()
-}
-
 #[cfg(test)]
 #[cfg(feature = "shot")]
 /// Tests: block layouts built through the cache every tab shares, as a text
@@ -2426,6 +2212,7 @@ fn align_image_lines(lines: &mut [Line], width: Pixels, align: marklore_core::im
     }
 }
 
+/// The layout of the text block at `path` of `editor`.
 fn build(
     editor: &Entity<Editor>,
     path: &TextPath,
@@ -2438,68 +2225,118 @@ fn build(
     window: &mut Window,
     cx: &mut App,
 ) -> Rc<BlockLayout> {
-    let t = crate::trace::begin();
-    let (flat, marked, formulas, img_ctx, img_rev, vh_px, broken, footnotes, is_read, ref_defs) = {
+    let (flat, marked, formulas, images, broken, footnotes, is_read, ref_defs) = {
         let ed = editor.read(cx);
         let flat = ed.preview_flat(
             path,
             preset.cloned().or_else(|| ed.doc.flat(path)).unwrap_or_else(|| Flat::from_inlines(&[])),
         );
-        let ref_defs = std::sync::Arc::clone(ed.doc.ref_defs_arc());
-        let has_img = flat.atoms.iter().any(|a| matches!(a, Inline::Raw { source } if marklore_core::images::is_image_raw(source)));
-        let (img_ctx, img_rev, vh_px) = if has_img {
+        let images = has_image_atom(&flat).then(|| {
             let mut ctx = ed.image_context(path.block);
             if ctx.hits.is_some() && path.cell.is_none() {
                 ctx.layout = Some(marklore_core::imglayout::ImagePlace { line: path.clone(), index: 0 });
             }
-            let rev = ctx.store.read(cx).rev();
-            let vh = ctx.viewport_h.round().max(0.0) as u32;
-            (Some(ctx), rev, vh)
-        } else {
-            (None, 0, 0)
-        };
+            ctx
+        });
         let has_links = flat.links.iter().any(|(_, l)| l.is_some());
         let broken = if has_links { ed.broken_link_dests() } else { BrokenMarks::default() };
         (
             flat,
             (ed.caret.path == *path).then(|| ed.marked.clone()).flatten(),
             ed.formulas.clone(),
-            img_ctx,
-            img_rev,
-            vh_px,
+            images,
             broken,
             ed.footnotes.clone(),
             ed.modes.is_read(),
-            ref_defs,
+            std::sync::Arc::clone(ed.doc.ref_defs_arc()),
         )
     };
-    let img_rev = if img_ctx.is_some() { img_rev ^ ref_defs.hash() } else { img_rev };
-    let has_fn_ref = !footnotes.is_empty()
-        && flat.atoms.iter().any(|a| {
-            matches!(a, Inline::Raw { source } if marklore_core::footnotes::is_any_footnote_ref(source))
-        });
-    let has_inline_fn = has_fn_ref
-        && flat.atoms.iter().any(|a| {
-            matches!(a, Inline::Raw { source } if marklore_core::footnotes::parse_inline_footnote(source).is_some())
-        });
-    let fn_key = if has_fn_ref {
-        use std::hash::{Hash, Hasher};
-        let mut base = (footnotes.index_hash() << 1) | u64::from(is_read);
-        if has_inline_fn {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            base.hash(&mut h);
-            path.hash(&mut h);
-            base = h.finish();
-        }
-        base
+    let image_align = image_align.or_else(|| {
+        (path.cell.is_some() && images.is_some()).then_some(match align {
+            TextAlign::Left => marklore_core::images::ImageAlign::Left,
+            TextAlign::Center => marklore_core::images::ImageAlign::Center,
+            TextAlign::Right => marklore_core::images::ImageAlign::Right,
+        })
+    });
+    marklore_core::read::with_ref_defs_arc(&ref_defs, || {
+        cached_layout(
+            &flat,
+            Some(path),
+            style,
+            width,
+            is_read,
+            &formulas,
+            marked,
+            images.as_ref(),
+            code_highlights,
+            broken,
+            Some((&*footnotes, is_read)),
+            &[],
+            align,
+            image_align,
+            window,
+            cx,
+        )
+    })
+}
+
+fn has_image_atom(flat: &Flat) -> bool {
+    flat.atoms.iter().any(|a| matches!(a, Inline::Raw { source } if marklore_core::images::is_image_raw(source)))
+}
+
+/// A block's layout out of `LAYOUT_CACHE`, laid out when it is not there. The editors and every
+/// read-only drawing go through here, so the entry holds all that `layout_full` reads; reference
+/// definitions are the ones active around the call (`with_ref_defs_arc`).
+#[allow(clippy::too_many_arguments)]
+fn cached_layout(
+    flat: &Flat,
+    path: Option<&TextPath>,
+    style: &TextStyle,
+    width: Pixels,
+    read: bool,
+    formulas: &Formulas,
+    marked: Option<Range<usize>>,
+    images: Option<&crate::images::ImageContext>,
+    code_highlights: Option<&Rc<Vec<CodeSpan>>>,
+    broken: BrokenMarks,
+    footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
+    fn_occ_offsets: &[(String, usize)],
+    align: TextAlign,
+    image_align: Option<marklore_core::images::ImageAlign>,
+    window: &mut Window,
+    cx: &App,
+) -> Rc<BlockLayout> {
+    let t = crate::trace::begin();
+    let has_img = has_image_atom(flat);
+    let images = images.filter(|_| has_img);
+    let img_rev = if has_img {
+        images.map_or(0, |ctx| ctx.store.read(cx).rev()) ^ marklore_core::read::active_ref_defs_hash()
     } else {
         0
+    };
+    let vh_px = images.map_or(0, |ctx| ctx.viewport_h.round().max(0.0) as u32);
+    let footnotes = footnotes.filter(|(idx, _)| !idx.is_empty());
+    let raw_atom = |is: fn(&str) -> bool| flat.atoms.iter().any(|a| matches!(a, Inline::Raw { source } if is(source)));
+    let fn_key = match footnotes {
+        Some((idx, links)) if raw_atom(marklore_core::footnotes::is_any_footnote_ref) => {
+            use std::hash::{Hash, Hasher};
+            let mut base = (idx.index_hash() << 1) | u64::from(links);
+            if raw_atom(|source| marklore_core::footnotes::parse_inline_footnote(source).is_some()) {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                base.hash(&mut h);
+                path.hash(&mut h);
+                fn_occ_offsets.hash(&mut h);
+                base = h.finish();
+            }
+            base
+        }
+        _ => 0,
     };
     let align_tag = (align as u8) | (image_align.map_or(0, |a| a as u8 + 1) << 4);
     let dark = crate::theme::current().is_dark();
     // The layout contains editor-bound image actions and paths resolved from
     // this particular note and library, even when two tabs have identical text.
-    let img_scope = img_ctx.as_ref().map(|ctx| ImageLayoutScope {
+    let img_scope = images.map(|ctx| ImageLayoutScope {
         store: ctx.store.entity_id(),
         note: ctx.note_path.clone(),
         library: ctx.library_root.clone(),
@@ -2510,8 +2347,9 @@ fn build(
     // Bold runs take their weight from the settings (`font_for`), not `style`.
     let strong = crate::settings::with_current(|s| s.emphasis_font_weight(style.dpr));
     // Read draws raw inline HTML rendered, Edit as source: keep both layouts apart.
-    let read_salt = if is_read && flat.atoms.iter().any(|a| matches!(a, Inline::Raw { .. })) { 0x9e37_79b9_7f4a_7c15 } else { 0 };
-    let key = layout_cache_key(&flat, style, width, &marked, dark, img_rev, img_scope.as_ref(), vh_px, broken.key(), fn_key, code_highlights.map(|c| c.as_slice()), strong) ^ u64::from(align_tag) ^ read_salt;
+    let read = read && raw_atom(|_| true);
+    let read_salt = if read { 0x9e37_79b9_7f4a_7c15 } else { 0 };
+    let key = layout_cache_key(flat, style, width, &marked, dark, img_rev, img_scope.as_ref(), vh_px, broken.key(), fn_key, code_highlights.map(|c| c.as_slice()), strong) ^ u64::from(align_tag) ^ read_salt;
     #[cfg(all(test, feature = "shot"))] let key = shared_cache::FORCED_KEY.with(|k| k.get()).unwrap_or(key);
     let size_bits = f32::from(style.size).to_bits();
     let lh_bits = style.line_height.to_bits();
@@ -2532,6 +2370,7 @@ fn build(
                 && e.mono == style.mono
                 && e.color == style.color
                 && e.dark == dark
+                && e.read == read
                 && e.img_rev == img_rev
                 && e.img_scope == img_scope
                 && e.vh_px == vh_px
@@ -2539,7 +2378,7 @@ fn build(
                 && e.fn_key == fn_key
                 && e.align == align_tag
                 && e.marked == marked
-                && e.lay.flat == flat
+                && e.lay.flat == *flat
                 && hl_eq
         })
     }) {
@@ -2548,32 +2387,27 @@ fn build(
     }
 
     crate::trace::count_miss("text");
-    let mut lay = marklore_core::read::with_ref_defs_arc(&ref_defs, || {
-        layout_full(
-            &flat,
-            style,
-            width,
-            true,
-            is_read,
-            &formulas,
-            marked.clone(),
-            img_ctx.as_ref().map(|c| (c, &*cx)),
-            code_highlights.map(|c| c.as_slice()),
-            broken.dests().map(|d| &**d),
-            if footnotes.is_empty() { None } else { Some((&footnotes, is_read)) },
-            Some(path),
-            &[],
-            window,
-        )
-    });
+    let mut lay = layout_full(
+        flat,
+        style,
+        width,
+        true,
+        read,
+        formulas,
+        marked.clone(),
+        images.map(|ctx| (ctx, cx)),
+        code_highlights.map(|c| c.as_slice()),
+        broken.dests().map(|d| &**d),
+        footnotes,
+        path,
+        fn_occ_offsets,
+        window,
+    );
     lay.align_lines(width, align);
     if let Some(ia) = image_align {
         align_image_lines(&mut lay.lines, width, ia);
-    } else if path.cell.is_some() && lay.lines.iter().any(|l| l.pieces.iter().any(|p| matches!(&p.draw, Draw::Image(_)))) {
-        let ia = match align { TextAlign::Left => marklore_core::images::ImageAlign::Left, TextAlign::Center => marklore_core::images::ImageAlign::Center, TextAlign::Right => marklore_core::images::ImageAlign::Right };
-        align_image_lines(&mut lay.lines, width, ia);
     }
-    lay.flat = flat;
+    lay.flat = flat.clone();
     let lay = Rc::new(lay);
     let approx_bytes = block_layout_bytes(&lay);
     LAYOUT_CACHE.with(|c| {
@@ -2590,6 +2424,7 @@ fn build(
                 mono: style.mono.clone(),
                 color: style.color,
                 dark,
+                read,
                 img_rev,
                 img_scope,
                 vh_px,
@@ -2646,7 +2481,7 @@ impl Element for TextBlock {
         );
         let id = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = if no_wrap {
-                px(1_000_000.0)
+                UNWRAPPED_W
             } else if let Some(w) = known.width.or(match available.width {
                 AvailableSpace::Definite(w) => Some(w),
                 _ => None,
@@ -2682,7 +2517,7 @@ impl Element for TextBlock {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let target_w = if self.no_wrap { px(1_000_000.0) } else { bounds.size.width };
+        let target_w = if self.no_wrap { UNWRAPPED_W } else { bounds.size.width };
         let current = self.cell.borrow().clone();
         let lay = match current {
             Some(l) if l.width == target_w => l,
@@ -3291,6 +3126,7 @@ mod tests {
                 mono: font("Consolas"),
                 color: gpui::black(),
                 dark: false,
+                read: true,
                 img_rev: 0,
                 img_scope: None,
                 vh_px: 0,
@@ -3305,7 +3141,7 @@ mod tests {
         };
 
         // Entry limit: touching key 1 keeps it hot when key 3 forces eviction of key 2.
-        let mut cache = super::LayoutCache::new(2, 1024 * 1024);
+        let mut cache = super::layout_cache::LayoutCache::new(2, 1024 * 1024);
         cache.insert(1, mk_entry(100));
         cache.insert(2, mk_entry(100));
         assert!(cache.get_matching(1, |_| true).is_some());
@@ -3315,7 +3151,7 @@ mod tests {
         assert!(cache.map.contains_key(&3));
 
         // Byte limit: inserting a 600B item into an 800B budget evicts oldest entries until <= 800B.
-        let mut by_bytes = super::LayoutCache::new(16, 800);
+        let mut by_bytes = super::layout_cache::LayoutCache::new(16, 800);
         by_bytes.insert(10, mk_entry(300));
         by_bytes.insert(20, mk_entry(300));
         assert!(by_bytes.get_matching(10, |_| true).is_some());
@@ -3425,5 +3261,48 @@ mod tests {
         assert_eq!(run.closest_index_for_x(px(15.0)), 1);
         assert_eq!(run.closest_index_for_x(px(17.0)), 4);
         assert_eq!(run.closest_index_for_x(px(25.0)), 4);
+    }
+
+    /// Read-only drawings take a layout from the cache only when it is the one they would make,
+    /// also when their keys collide.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn read_only_layouts_share_only_what_is_the_same() {
+        use super::{CodeSpan, Formulas, layout_read_only_at, shared_cache};
+        use gpui::TextAlign;
+        use std::rc::Rc;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let style = crate::editor::state_tests::test_style();
+            let mut lay = |text: &str, style: &TextStyle, width: f32, code: Option<&Rc<Vec<CodeSpan>>>, align| {
+                let flat = Flat::from_inlines(&[Inline::Text { text: text.into(), marks: Default::default() }]);
+                layout_read_only_at(
+                    &flat, None, style, px(width), &Formulas::default(), None, code, None, &[], align, window, cx,
+                )
+            };
+            shared_cache::clear();
+            for key in [None, Some(7)] {
+                shared_cache::force_key(key);
+                let mut other = style.clone();
+                other.color = hsla(0.5, 1.0, 0.5, 1.0);
+                let red = Rc::new(vec![CodeSpan { range: 0..3, color: 0xff0000, bold: false, italic: false }]);
+                let blue = Rc::new(vec![CodeSpan { range: 0..3, color: 0x0000ff, bold: false, italic: false }]);
+                let plain = lay("One two", &style, 300.0, None, TextAlign::Left);
+                assert!(Rc::ptr_eq(&plain, &lay("One two", &style, 300.0, None, TextAlign::Left)));
+                let seen = [
+                    plain,
+                    lay("One six", &style, 300.0, None, TextAlign::Left),
+                    lay("One two", &style, 200.0, None, TextAlign::Left),
+                    lay("One two", &other, 300.0, None, TextAlign::Left),
+                    lay("One two", &style, 300.0, None, TextAlign::Right),
+                    lay("One two", &style, 300.0, Some(&red), TextAlign::Left),
+                    lay("One two", &style, 300.0, Some(&blue), TextAlign::Left),
+                ];
+                for (i, a) in seen.iter().enumerate() {
+                    assert!(seen[..i].iter().all(|b| !Rc::ptr_eq(a, b)), "layout {i} with the key {key:?}");
+                }
+            }
+            shared_cache::force_key(None);
+        });
     }
 }

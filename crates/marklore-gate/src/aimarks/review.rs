@@ -37,12 +37,14 @@ use super::review_doc::{
 #[cfg(feature = "shot")]
 use super::review_doc::ReviseRow;
 use crate::ctxmenu::{ListEdge, ListStep, MenuRow, step_list_cursor};
+use crate::editor::Editor;
 use crate::floating::{
     Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds, record_scroll_bounds,
 };
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
-use crate::scrollbar::{OVERDRAW, Scrollbar};
+use crate::modes::TextKey;
+use crate::scrollbar::{OVERDRAW, Scrollbar, set_item_height_hints};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
@@ -86,7 +88,31 @@ struct CacheKey {
     render: RenderKind,
     scope: ScopeKind,
     state_rev: u64,
-    font_bits: u32,
+}
+
+/// What the rows are laid out with.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct RowLook {
+    font_px: f32,
+    line_height: f32,
+    /// The width the pane has for its rows, and the note's column in it.
+    inner_w: f32,
+    col_w: f32,
+    settings_rev: u64,
+}
+
+impl RowLook {
+    pub(crate) fn of(ed: &Editor) -> Self {
+        let font_px = f32::from(ed.style.size);
+        let inner_w = crate::settings::wide_column_px();
+        Self {
+            font_px,
+            line_height: ed.style.line_height,
+            inner_w,
+            col_w: crate::settings::current().column_width_px(font_px).min(inner_w),
+            settings_rev: crate::settings::revision(),
+        }
+    }
 }
 
 enum CachedBody {
@@ -101,6 +127,7 @@ enum CachedBody {
 
 struct CachedView {
     key: CacheKey,
+    look: RowLook,
     body: CachedBody,
     row_count: usize,
     change_row: Vec<usize>,
@@ -130,6 +157,11 @@ pub(crate) struct ActiveReview {
     cache: RefCell<Option<CachedView>>,
 }
 
+fn revise_places(revise: &ReviseDoc, look: RowLook) -> Vec<Place> {
+    let blocks: Vec<_> = revise.doc.blocks.iter().map(|e| &e.block).collect();
+    sections::places(&blocks, look.font_px)
+}
+
 impl ActiveReview {
     pub fn items(&self) -> &[usize] {
         if self.kind == ProposalKind::Note {
@@ -139,7 +171,7 @@ impl ActiveReview {
         }
     }
 
-    fn sync_cache(&self, state: &ReviewState, font_size: f32) {
+    fn sync_cache(&self, state: &ReviewState, look: RowLook) {
         let pp = theme::proposal_palette();
         let key = CacheKey {
             theme_dark: theme::current().is_dark(),
@@ -147,9 +179,18 @@ impl ActiveReview {
             render: self.render,
             scope: self.scope,
             state_rev: state.revision,
-            font_bits: font_size.to_bits(),
         };
         let mut guard = self.cache.borrow_mut();
+        if let Some(cache) = guard.as_mut()
+            && cache.look != look
+        {
+            cache.look = look;
+            if let CachedBody::Revise { revise, places, .. } = &mut cache.body {
+                *places = revise_places(revise, look);
+            }
+            self.stop_scrolling();
+            self.list.remeasure();
+        }
         if guard.as_ref().is_some_and(|c| c.key == key) {
             return;
         }
@@ -165,8 +206,7 @@ impl ActiveReview {
                     &states,
                     &colors,
                 );
-                let block_refs: Vec<_> = revise.doc.blocks.iter().map(|e| &e.block).collect();
-                let places = sections::places(&block_refs, font_size);
+                let places = revise_places(&revise, look);
                 let last_visible = (0..revise.doc.blocks.len())
                     .rev()
                     .find(|&b| !revise.footnotes.is_def_block(b));
@@ -216,14 +256,14 @@ impl ActiveReview {
         let old = guard.as_ref();
         let reset_list = old
             .is_none_or(|old| old.row_count != row_count || old.key.render != key.render || old.key.scope != key.scope);
-        if reset_list || old.is_some_and(|old| old.key.font_bits != key.font_bits) {
-            self.stop_scrolling();
-        }
         if reset_list {
+            self.stop_scrolling();
             self.list.reset(row_count);
+            set_item_height_hints(&self.list, pane::estimate_rows(&body, look));
         }
         *guard = Some(CachedView {
             key,
+            look,
             body,
             row_count,
             change_row,
@@ -291,6 +331,16 @@ fn step_reject_menu(current: usize, delta: isize) -> usize {
     step_list_cursor(Some(current), ListStep::By(delta), 2, |_| true, ListEdge::Wrap).unwrap_or(0)
 }
 
+/// What the bar says about the note a proposal changes, kept while the note's text stays.
+struct BarNote {
+    tab_id: EntityId,
+    proposal_id: String,
+    text: TextKey,
+    /// The first edit whose old text the note no longer holds.
+    stale: Option<(EditError, usize)>,
+    changed: bool,
+}
+
 pub(crate) struct Proposals {
     store: Store,
     list: Vec<Proposal>,
@@ -321,6 +371,7 @@ pub(crate) struct Proposals {
     reject_menu_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     reason_popup: Option<ReasonPopup>,
     busy: bool,
+    bar_note: RefCell<Option<BarNote>>,
 }
 
 impl Proposals {
@@ -352,6 +403,7 @@ impl Proposals {
             reject_menu_bounds: Rc::default(),
             reason_popup: None,
             busy: false,
+            bar_note: RefCell::new(None),
         }
     }
 
@@ -644,6 +696,8 @@ impl Proposals {
                 let rows: Vec<serde_json::Value> = revise
                     .rows
                     .iter()
+                    // A list is told once, with the row of its first item.
+                    .filter(|r| !matches!(r, ReviseRow::Block { item: Some(1..), .. }))
                     .map(|r| match r {
                         ReviseRow::Block { block_ix, kind, note, .. } => {
                             let bk = revise.doc.blocks.get(*block_ix).map(|e| block_kind(&e.block));
@@ -661,13 +715,13 @@ impl Proposals {
                                 "texts": texts,
                             })
                         }
-                        ReviseRow::ChangedBlock { before_doc, after_doc, unfold_details, note, .. } => {
+                        ReviseRow::ChangedBlock { before_doc, after_doc, unfolded, note, .. } => {
                             let (bk, bt) = doc_dump(before_doc);
                             let (ak, at) = doc_dump(after_doc);
                             serde_json::json!({
                                 "kind": "changed_block",
                                 "note": note,
-                                "unfold_details": unfold_details,
+                                "unfold_details": unfolded.is_some(),
                                 "before_kinds": bk,
                                 "after_kinds": ak,
                                 "before_texts": bt,
@@ -701,7 +755,7 @@ impl Proposals {
                         serde_json::json!({
                             "change_ix": c.change_ix,
                             "note": c.note,
-                            "unfold_details": c.unfold_details,
+                            "unfold_details": c.unfolded.is_some(),
                             "before_kinds": bk,
                             "after_kinds": ak,
                             "before_texts": bt,
@@ -915,7 +969,7 @@ impl Proposals {
         note_path: Option<&Path>,
         note_text: &str,
         saved_anchor: Option<NavAnchor>,
-        font_size: f32,
+        look: RowLook,
         proposal_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<FocusHandle> {
@@ -950,7 +1004,7 @@ impl Proposals {
         };
         let at = prev.map_or(0, |a| a.at.min(max_at));
         let focus = prev.map_or_else(|| cx.focus_handle(), |a| a.focus.clone());
-        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW));
+        let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW)).measure_in_idle_frames();
         // The window's view draws the pane, so it is the one a glide draws again.
         let smooth = Rc::new(SmoothScroller::for_view(list.clone(), self.shell.entity_id()));
         let active = ActiveReview {
@@ -975,7 +1029,7 @@ impl Proposals {
             last_diagram_compiles: Cell::new(crate::diagram_view::stats().compiles),
             cache: RefCell::new(None),
         };
-        active.sync_cache(&self.state, font_size);
+        active.sync_cache(&self.state, look);
         active.reveal_current();
         self.chosen.insert(tab_id, prop.id);
         self.active = Some(active);
@@ -997,7 +1051,7 @@ impl Proposals {
         &mut self,
         render: Option<RenderKind>,
         scope: Option<ScopeKind>,
-        font_size: f32,
+        look: RowLook,
         cx: &mut Context<Self>,
     ) {
         let Some(active) = &mut self.active else {
@@ -1011,7 +1065,7 @@ impl Proposals {
         active.render = next_render;
         active.scope = next_scope;
         self.state.last_look = (next_render, next_scope);
-        active.sync_cache(&self.state, font_size);
+        active.sync_cache(&self.state, look);
         active.reveal_current();
         cx.notify();
     }
@@ -1195,6 +1249,7 @@ impl Proposals {
         }
         if list != self.list {
             self.list = list;
+            *self.bar_note.get_mut() = None;
             if self.list.is_empty() {
                 self.menu_index = 0;
             } else {
@@ -1569,12 +1624,27 @@ impl Proposals {
         ))
     }
 
+    /// Whether `prop` still fits the note in `ed`, and whether the note has unsaved changes:
+    /// looked up again only when the note's text or the proposals changed (`take`).
+    fn bar_note(&self, tab_id: EntityId, prop: &Proposal, ed: &Editor, cx: &App) -> (Option<(EditError, usize)>, bool) {
+        let text = ed.text_key(cx);
+        let mut kept = self.bar_note.borrow_mut();
+        if let Some(note) = kept.as_ref().filter(|n| n.tab_id == tab_id && n.proposal_id == prop.id && n.text == text) {
+            return (note.stale.clone(), note.changed);
+        }
+        let stale = (prop.kind == ProposalKind::Edit)
+            .then(|| proposals::locate_proposal(&ed.file_text(), prop).err())
+            .flatten();
+        let changed = ed.has_changes();
+        *kept = Some(BarNote { tab_id, proposal_id: prop.id.clone(), text, stale: stale.clone(), changed });
+        (stale, changed)
+    }
+
     pub(crate) fn render_bar(
         &self,
         tab_id: EntityId,
         note_path: Option<&Path>,
-        note_text: &str,
-        dirty: bool,
+        ed: &Editor,
         insets: ChromeInsets,
         cx: &App,
     ) -> Option<AnyElement> {
@@ -1588,12 +1658,7 @@ impl Proposals {
         let left_clear = insets.left_toggle_clear.max(insets.left_overlay_w + space::S3).max(space::S3);
         let right_clear = insets.right_toggle_clear.max(insets.right_overlay_w + space::S3).max(space::S3);
 
-        let located = if prop.kind == ProposalKind::Edit {
-            Some(proposals::locate_proposal(note_text, prop))
-        } else {
-            None
-        };
-        let stale_err = located.as_ref().and_then(|r| r.as_ref().err().cloned());
+        let (stale_err, dirty) = self.bar_note(tab_id, prop, ed, cx);
         let shown = self.active.as_ref().filter(|a| a.tab_id == tab_id && a.proposal_id == prop.id);
 
         let verb = if prop.kind == ProposalKind::Note {
@@ -2632,6 +2697,242 @@ mod tests {
         vcx.simulate_mouse_up(middle, MouseButton::Left, Modifiers::default());
         assert_eq!(list.logical_scroll_top(), keyed);
         assert_eq!(note.logical_scroll_top(), note_top, "the note behind stays where it is");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Puts the proposal `at` of the list under review.
+    #[cfg(feature = "shot")]
+    fn enter_review(shell: &Entity<Shell>, vcx: &mut gpui::VisualTestContext, at: usize) -> ListState {
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.ai_marks.proposals.read(cx).list()[at].id.clone();
+                s.enter_proposal_review(&id, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            shell.read(cx).ai_marks.proposals.read(cx).active.as_ref().expect("a review").list.clone()
+        })
+    }
+
+    #[cfg(feature = "shot")]
+    fn draw_again(vcx: &mut gpui::VisualTestContext) {
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+    }
+
+    /// Text on screen is laid out once: neither another frame nor a small scroll lays it out again.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_review_lays_out_no_text_it_has_shown() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-layouts-{}", std::process::id()));
+        let filler: String = (0..40).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("Alpha line.\n\n{filler}"),
+            &[&[("Alpha line.", "Alpha revised.")]],
+        );
+        crate::textblock::shared_cache::clear();
+        crate::trace::reset();
+        let list = enter_review(&shell, vcx, 0);
+        assert!(crate::trace::miss_counts()[2] > 10, "the rows' text comes from the cache");
+        // Every row shown once.
+        for keys in ["pagedown", "pagedown", "end", "home"] {
+            vcx.simulate_keystrokes(keys);
+            vcx.run_until_parked();
+        }
+        crate::trace::reset();
+        draw_again(vcx);
+        assert_eq!(crate::trace::miss_counts()[2], 0, "another frame");
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert!(crate::scrollbar::estimated_metrics(&list).0 > px(0.0), "the page has room to move");
+        assert_eq!(crate::trace::miss_counts()[2], 0, "a small scroll");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bar looks the proposal up in the note again only when the note's text changed.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_bar_looks_the_proposal_up_only_in_a_changed_note() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-bar-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "Alpha line.\n\nBeta line.\n",
+            &[&[("Alpha line.", "Alpha revised.")]],
+        );
+        // Whether the proposal is stale and the note changed, as the bar has it.
+        let shown = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let p = shell.read(cx).ai_marks.proposals.read(cx);
+                let note = p.bar_note.borrow();
+                let note = note.as_ref().expect("the bar is drawn");
+                (note.stale.is_some(), note.changed)
+            })
+        };
+        let set_text = |vcx: &mut gpui::VisualTestContext, text: &str| {
+            vcx.update(|_, cx| {
+                let editor = shell.read(cx).editor().unwrap().clone();
+                editor.update(cx, |ed, cx| ed.apply_proposal_text(text.into(), cx));
+            });
+            draw_again(vcx);
+        };
+        draw_again(vcx);
+        assert_eq!(shown(vcx), (false, false));
+        // A lookup would put this right.
+        vcx.update(|_, cx| {
+            shell.read(cx).ai_marks.proposals.read(cx).bar_note.borrow_mut().as_mut().unwrap().changed = true;
+        });
+        draw_again(vcx);
+        assert_eq!(shown(vcx), (false, true), "nothing changed, nothing is looked up");
+
+        set_text(vcx, "Gamma line.\n\nBeta line.\n");
+        assert_eq!(shown(vcx), (true, true));
+        set_text(vcx, "Alpha line.\n\nDelta line.\n");
+        assert_eq!(shown(vcx), (false, true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The three views are as wide as the note's column, full width or not, beside a side panel too.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn every_view_of_a_review_has_the_width_of_the_note() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-width-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "Alpha line.\n\nBeta line.\n",
+            &[&[("Alpha line.", "Alpha revised.")]],
+        );
+        vcx.simulate_resize(size(px(1600.0), px(800.0)));
+        enter_review(&shell, vcx, 0);
+        let mut panes = Vec::new();
+        for (wide, panel) in [(false, false), (false, true), (true, false), (true, true)] {
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    let mut next = crate::settings::current();
+                    next.wide = wide;
+                    s.apply_settings(next, w, cx);
+                    s.outline_visible = panel;
+                    cx.notify();
+                });
+            });
+            for (render, scope) in [
+                (RenderKind::Rendered, ScopeKind::Full),
+                (RenderKind::Rendered, ScopeKind::Changes),
+                (RenderKind::Source, ScopeKind::Full),
+            ] {
+                vcx.update(|_, cx| shell.update(cx, |s, cx| s.set_proposal_look(Some(render), Some(scope), cx)));
+                draw_again(vcx);
+                let pane = vcx.debug_bounds("proposal-review-pane").expect("the pane is painted").size.width;
+                let room = pane - px(space::S6 * 2.0);
+                let column = vcx.update(|_, cx| {
+                    let size = f32::from(shell.read(cx).editor().unwrap().read(cx).style.size);
+                    px(crate::settings::current().narrow_column_width_px(size))
+                });
+                assert!(column < room, "the pane of {pane:?} is wider than the column");
+                let row = vcx.debug_bounds("proposal-row:0").expect("the first row is painted").size.width;
+                let wanted = if wide { room } else { column };
+                assert!(
+                    (row - wanted).abs() < px(2.0),
+                    "{row:?} for {wanted:?}: full width {wide}, side panel {panel}, {render:?} {scope:?}"
+                );
+                panes.push(pane);
+            }
+        }
+        assert!(panes[3] < panes[0], "the side panel takes its width from the pane");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Before and after stand side by side in the note's column where the pane is wide enough,
+    /// and under each other elsewhere.
+    #[test]
+    fn the_two_sides_share_the_column() {
+        let look = |inner_w: f32| RowLook {
+            font_px: 16.0,
+            line_height: 1.7,
+            inner_w,
+            col_w: inner_w.min(672.0),
+            settings_rev: 0,
+        };
+        let break_w = crate::shell_style::layout::SIDEBAR_BREAK_OVERLAY - space::S6 * 2.0;
+        assert!(look(break_w).stacked() && !look(break_w + 1.0).stacked());
+        let wide = look(1200.0);
+        assert_eq!(wide.side_w(true) + space::S4 * 2.0, wide.col_w);
+        assert_eq!(wide.side_w(false) * 2.0 + space::S4 * 4.0, wide.col_w);
+    }
+
+    /// A long review knows about how tall its rows are from the start, so that a place far down
+    /// is reached and left without a jump.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_long_review_has_heights_for_rows_not_yet_shown() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-heights-{}", std::process::id()));
+        let filler: String = (0..400).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("Alpha line.\n\n{filler}"),
+            &[&[("Alpha line.", "Alpha revised.")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        let rows = list.item_count();
+        assert!(list.item_span(rows - 1).is_some(), "every row has a height");
+        // The heights are those of the page: a row in the window is as tall as it was taken to be.
+        let (hint, line) = vcx.update(|_, cx| {
+            let p = shell.read(cx).ai_marks.proposals.read(cx);
+            let cache = p.active.as_ref().unwrap().cache.borrow();
+            let cache = cache.as_ref().unwrap();
+            (pane::estimate_rows(&cache.body, cache.look)[5], px(cache.look.font_px * cache.look.line_height))
+        });
+        let shown = list.bounds_for_item(5).expect("the row is laid out").size.height;
+        assert!((shown - hint).abs() < line * 0.5, "{shown:?} for {hint:?}");
+
+        let draw_list = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.update(cx, |_, cx| cx.notify()));
+            draw_again(vcx);
+        };
+        let (_, content, view) = crate::scrollbar::estimated_metrics(&list);
+        crate::scrollbar::scroll_to_estimated(&list, (content - view) * 0.5);
+        draw_list(vcx);
+        let middle = list.logical_scroll_top().item_ix;
+        assert!(middle.abs_diff(rows / 2) < rows / 10, "row {middle} of {rows} is in the middle");
+        list.scroll_by(-line);
+        draw_list(vcx);
+        let up = list.logical_scroll_top().item_ix;
+        assert!(up <= middle && middle - up <= 2, "a line up from row {middle} is row {up}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of a long list only the part near the window is laid out, and the review opens at the item
+    /// that changes.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_long_list_under_review_is_laid_out_near_the_window() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-list-{}", std::process::id()));
+        let items: String = (0..600).map(|i| format!("- Item {i}\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) =
+            note_with_proposals(&mut cx, &dir, &items, &[&[("Item 300", "Item changed")]]);
+        crate::textblock::shared_cache::clear();
+        crate::trace::reset();
+        let list = enter_review(&shell, vcx, 0);
+        assert_eq!(list.item_count(), 600);
+        let laid_out = list.laid_out_item_range();
+        assert!(laid_out.contains(&300) && laid_out.len() < 200, "{laid_out:?}");
+        let texts = crate::trace::miss_counts()[2];
+        assert!(texts > 0 && texts < 400, "{texts} texts laid out");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

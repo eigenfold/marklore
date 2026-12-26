@@ -1749,19 +1749,20 @@ fn layout_math_inline(
 ) -> Rc<BlockLayout> {
     // The image path names the image controls only; footnotes keep theirs.
     if let Some((ctx, _)) = images {
-        return Rc::new(crate::textblock::layout_read_only_at(
+        return crate::textblock::layout_read_only_at(
             flat,
             fn_path,
             style,
             width,
             formulas,
-            Some((ctx, cx)),
+            Some(ctx),
             None,
             footnotes,
             fn_occ_offsets,
             align,
             window,
-        ));
+            cx,
+        );
     }
     build_inline_cached(flat, style, width, formulas, footnotes, fn_path, fn_occ_offsets, window)
 }

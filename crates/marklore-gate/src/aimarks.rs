@@ -1457,10 +1457,7 @@ impl Shell {
         if !props.has_bar_for_tab(tab_id, path) {
             return None;
         }
-        let ed = ed_ent.read(cx);
-        let text = ed.file_text();
-        let dirty = ed.has_changes();
-        props.render_bar(tab_id, path, &text, dirty, insets, cx)
+        props.render_bar(tab_id, path, ed_ent.read(cx), insets, cx)
     }
 
     pub(crate) fn open_proposal_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1574,12 +1571,12 @@ impl Shell {
         if editor.read(cx).modes.is_source() && !editor.read(cx).is_diff() {
             editor.update(cx, |ed, cx| ed.set_mode(crate::modes::Mode::Read, window, cx));
         }
-        let (text, anchor, font_size) = {
+        let (text, anchor, look) = {
             let ed = editor.read(cx);
-            (ed.file_text(), ed.nav_anchor(None), f32::from(ed.style.size))
+            (ed.file_text(), ed.nav_anchor(None), review::RowLook::of(ed))
         };
         let focus = self.ai_marks.proposals.update(cx, |p, cx| {
-            p.enter_review(tab_id, path, &text, Some(anchor), font_size, id, cx)
+            p.enter_review(tab_id, path, &text, Some(anchor), look, id, cx)
         });
         if let Some(focus) = focus {
             window.focus(&focus, cx);
@@ -1631,13 +1628,12 @@ impl Shell {
     pub(crate) fn proposal_review_pane(
         &self,
         ed: &gpui::Entity<Editor>,
-        window: &mut Window,
         cx: &App,
     ) -> Option<AnyElement> {
         self.ai_marks
             .proposals
             .read(cx)
-            .render_review_pane(&self.ai_marks.proposals, ed, window, cx)
+            .render_review_pane(&self.ai_marks.proposals, ed, cx)
     }
 
     pub(crate) fn set_proposal_look(
@@ -1646,12 +1642,12 @@ impl Shell {
         scope: Option<proposals::ScopeKind>,
         cx: &mut Context<Self>,
     ) {
-        let font_size = self
-            .editor()
-            .map_or(16.0, |e| f32::from(e.read(cx).style.size));
+        let Some(look) = self.editor().map(|e| review::RowLook::of(e.read(cx))) else {
+            return;
+        };
         self.ai_marks
             .proposals
-            .update(cx, |p, cx| p.set_look(render, scope, font_size, cx));
+            .update(cx, |p, cx| p.set_look(render, scope, look, cx));
     }
 
     pub(crate) fn go_proposal_change(&mut self, delta: isize, cx: &mut Context<Self>) {
