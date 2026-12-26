@@ -258,7 +258,7 @@ pub(super) fn mouse(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -
         let table_path = ensure_table_path(handle, any, n, cx)?;
         let position = ensure_click_visible(handle, any, cx, |ed| {
             let b = table_boxes_for(ed, &table_path, n)?;
-            let r = b.rows.get(row).ok_or_else(|| format!("no cell {row},{col}"))?;
+            let r = b.row_bounds(row).ok_or_else(|| format!("no cell {row},{col}"))?;
             let pos = crate::rawdraw::table_cell_center(&b, row, col).ok_or_else(|| format!("no cell {row},{col}"))?;
             Ok((pos, r.top(), r.bottom()))
         })?;
@@ -275,7 +275,7 @@ pub(super) fn mouse(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -
         let table_path = ensure_table_path(handle, any, n, cx)?;
         let position = ensure_click_visible(handle, any, cx, |ed| {
             let b = table_boxes_for(ed, &table_path, n)?;
-            let head = b.rows.first().ok_or("no header row")?;
+            let head = b.first_row().ok_or("no header row")?;
             let right: Pixels = b.cols.iter().take(col + 1).copied().fold(head.left(), |a, w| a + w);
             Ok((point(right - px(10.0), head.center().y), head.top(), head.bottom()))
         })?;
@@ -294,7 +294,7 @@ pub(super) fn mouse(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -
         let locate_cell = |ed: &Editor, table_path: &TextPath| -> Result<(Point<Pixels>, Pixels, Pixels), String> {
             let b = table_boxes_for(ed, table_path, n)?;
             let shown = b.shown_row(row);
-            let row_bounds = b.rows.get(shown).ok_or_else(|| format!("no cell {row},{col}"))?;
+            let row_bounds = b.row_bounds(shown).ok_or_else(|| format!("no cell {row},{col}"))?;
             let center = crate::rawdraw::table_cell_center(&b, shown, col).ok_or_else(|| format!("no cell {row},{col}"))?;
             let path = TextPath { cell: Some((row, col)), ..table_path.clone() };
             match needle {

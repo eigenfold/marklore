@@ -2749,7 +2749,7 @@ impl Editor {
         if self.caret.path.block == ix {
             self.active = None;
         }
-        self.table_hits.inner().borrow_mut().retain(|p, _| p.block != ix);
+        self.table_hits.clear_block(ix);
         self.math_edit.hits.borrow_mut().retain(|(p, _)| p.block != ix);
         self.math_edit.atom_hits.borrow_mut().retain(|(p, _)| p.block != ix);
         self.task_hits.borrow_mut().retain(|(p, _, _)| p.block != ix);
@@ -2839,22 +2839,7 @@ impl Editor {
                     b.origin.y += dy;
                 }
             }
-            {
-                let mut tables = self.table_hits.inner().borrow_mut();
-                if after_paint {
-                    tables.retain(|p, _| keep.contains(&p.block));
-                }
-                for (p, boxes) in tables.iter_mut() {
-                    if let Some(&dy) = deltas.get(&p.block) {
-                        for r in &mut boxes.rows {
-                            r.origin.y += dy;
-                        }
-                        if let Some(v) = &mut boxes.view {
-                            v.origin.y += dy;
-                        }
-                    }
-                }
-            }
+            self.table_hits.sync_after_scroll(after_paint.then_some(&keep), &deltas);
             let sync_path_vec = |cell: &std::rc::Rc<std::cell::RefCell<Vec<(TextPath, Bounds<Pixels>)>>>| {
                 let mut hits = cell.borrow_mut();
                 if after_paint {

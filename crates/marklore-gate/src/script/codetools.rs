@@ -199,7 +199,7 @@ pub(super) fn try_step(
             let tables = ed.visible_tables();
             let (path, boxes) = tables.get(n).ok_or_else(|| format!("table {n} not on screen"))?;
             let key = format!("table:{}:{path:?}", ed.table_hits.scope_id());
-            let cell_x = boxes.rows.first().map_or(0.0, |b| f32::from(b.left()));
+            let cell_x = boxes.first_row().map_or(0.0, |b| f32::from(b.left()));
             match hscroll::snapshot(&key) {
                 Some(h) if h.shown => {
                     let t = h.thumb.map_or("none".to_string(), |b| {
@@ -226,7 +226,7 @@ pub(super) fn try_step(
             drag_horizontal(any, thumb.center(), dx, cx)?;
             let after = hscroll::snapshot(&key).ok_or("no table hscroll snapshot after")?;
             let cell_x = handle.read(cx)?.visible_tables().get(n)
-                .and_then(|(_, b)| b.rows.first())
+                .and_then(|(_, b)| b.first_row())
                 .map_or(0.0, |b| f32::from(b.left()));
             Ok(format!("offset={:.1} max={:.1} cell_x={cell_x:.1}", after.offset_x, after.max_x))
         },

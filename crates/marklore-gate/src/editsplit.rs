@@ -1337,8 +1337,8 @@ fn preview_dblclick_excluded(ed: &Editor, pos: Point<Pixels>, cx: &App) -> bool 
     // Sort buttons and links only where shown (a table scrolled sideways).
     let on_head = ed.table_hits.cell_at(pos).filter(|(_, row, _)| *row == 0).map(|(table, ..)| table);
     for (table, boxes) in ed.table_hits.tables() {
-        if boxes.rows.len() > 1
-            && let Some(head) = boxes.rows.first()
+        if boxes.row_count() > 1
+            && let Some(head) = boxes.first_row()
             && on_head.as_ref() == Some(&table)
         {
             let mut right = head.left();
@@ -1548,8 +1548,7 @@ fn location_rects(ed: &Editor, loc: &PreviewLocation) -> Vec<(Bounds<Pixels>, bo
                     .into_iter()
                     .find(|(p, _)| p.block == path.block && p.steps == path.steps)
                     .and_then(|(_, boxes)| {
-                        let shown_row = boxes.shown_row(row);
-                        let rb = boxes.rows.get(shown_row)?;
+                        let rb = boxes.row_bounds_written(row)?;
                         let &w = boxes.cols.get(col)?;
                         let left: Pixels = boxes.cols.iter().take(col).copied().fold(rb.left(), |a, cw| a + cw);
                         Some(Bounds::new(point(left, rb.top()), size(w, rb.size.height)))

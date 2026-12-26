@@ -2732,7 +2732,22 @@ impl Editor {
             }
             return;
         }
-        if !unfolded || self.list.bounds_for_item(block).is_none() {
+        let mut jumped_to_table_row = false;
+        if let Some((r, _)) = path.cell {
+            let table_path = TextPath { cell: None, ..path.clone() };
+            let view = self.list.viewport_bounds();
+            if view.size.height > px(0.0)
+                && let Some(rb) = self.table_hits.row_bounds(&table_path, r)
+            {
+                let cover = if self.modes.is_read() { px(0.0) } else { px(self.toolbar_note_top(window)) };
+                let clearance = (cover + px(crate::shell_style::space::S4)).max(px(56.0));
+                let min_y = (view.top() + clearance).min(view.bottom());
+                let target_y = (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y);
+                self.list.scroll_by(rb.top() - target_y);
+                jumped_to_table_row = true;
+            }
+        }
+        if !jumped_to_table_row && (!unfolded || self.list.bounds_for_item(block).is_none()) {
             self.list.scroll_to(ListOffset {
                 item_ix: block.saturating_sub(2),
                 offset_in_item: px(0.0),

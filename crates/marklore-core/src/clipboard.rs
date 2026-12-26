@@ -3442,8 +3442,10 @@ mod tests {
         let plain = "Name\tQty\r\nNut\t\r\n";
         let cells = |doc: &Document| -> Vec<Vec<String>> {
             let reopened = Document::open(&doc.save());
-            let rows = reopened.table_cell_flats(&TextPath::top(0)).expect("a table");
-            rows.iter().map(|row| row.iter().map(|cell| cell.text.clone()).collect()).collect()
+            let table = TextPath::top(0);
+            let (rows, cols) = reopened.table_cells(&table).expect("a table");
+            let texts = reopened.cell_texts(&table).expect("a table");
+            (0..rows).map(|r| (0..cols).map(|c| texts.flat(r, c).unwrap().text).collect()).collect()
         };
 
         let mut doc = Document::open("\n");

@@ -1508,7 +1508,7 @@ impl Editor {
                     TextPath::top(ix)
                 };
                 unfolded = self.reveal_path_for_navigation(&path);
-                if !path.steps.is_empty() {
+                if !path.steps.is_empty() || path.cell.is_some() {
                     target_path = Some(path);
                 }
             }
@@ -1517,7 +1517,7 @@ impl Editor {
             if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
                 let block_ix = path.block;
                 unfolded = self.reveal_path_for_navigation(&path);
-                if !path.steps.is_empty() {
+                if !path.steps.is_empty() || path.cell.is_some() {
                     target_path = Some(path);
                 }
                 self.block_to_list_item(block_ix)
@@ -1527,7 +1527,7 @@ impl Editor {
         } else if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
             let ix = path.block;
             unfolded = self.reveal_path_for_navigation(&path);
-            if !path.steps.is_empty() {
+            if !path.steps.is_empty() || path.cell.is_some() {
                 target_path = Some(path);
             }
             Some(ix)
@@ -1634,7 +1634,7 @@ impl Editor {
             if self.smooth_scroll.is_animating() {
                 return;
             }
-            let painted_y = (!tp.steps.is_empty())
+            let painted_y = (!tp.steps.is_empty() || tp.cell.is_some())
                 .then(|| self.painted.get(&tp).map(|(b, _)| b.top()))
                 .flatten();
             if let Some(y) = painted_y {
@@ -1643,7 +1643,7 @@ impl Editor {
                 if delta.abs() > 4.0 {
                     self.smooth_scroll.clone().scroll_by(delta, window, cx);
                 }
-            } else if (tp.steps.is_empty() || self.doc.flat(&tp).is_none() || tries <= 1)
+            } else if ((tp.steps.is_empty() && tp.cell.is_none()) || self.doc.flat(&tp).is_none() || tries <= 1)
                 && let Some(b) = self.list.bounds_for_item(tp.block)
             {
                 let item_inset = if tp.block == 0 && tp.steps.is_empty() {

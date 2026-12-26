@@ -207,6 +207,7 @@ impl Editor {
                     pressed: self.ai_marks.pressed_raw.clone(),
                     has_dialog: self.shell_modal_open || self.modal_dialog.is_some(),
                 });
+                let table_pins = (*kind == RawKind::Table).then(|| self.table_pins_for(path));
                 let el = crate::rawdraw::render_with_marks(
                     max_width,
                     path,
@@ -222,6 +223,7 @@ impl Editor {
                     self.sorted_order(path).as_deref(),
                     self.code_renderer(this, path).as_deref(),
                     self.html_select_ctx(this, path),
+                    table_pins,
                     window,
                 )
                 .unwrap_or_else(|| {
@@ -458,6 +460,84 @@ impl Editor {
         } else {
             f32::from(self.list.viewport_bounds().size.width)
         }
+    }
+
+    fn table_pins_for(&self, table: &TextPath) -> crate::rawdraw::TablePins {
+        let mut pins = crate::rawdraw::TablePins::default();
+        let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
+        let mut push_path = |p: &TextPath| {
+            if same_table(p)
+                && let Some((r, _)) = p.cell
+                && !pins.rows.contains(&r)
+            {
+                pins.rows.push(r);
+            }
+        };
+        push_path(&self.caret.path);
+        if same_table(&self.caret.path)
+            && let Some((r, _)) = self.caret.path.cell
+            && (self.marked.is_some() || self.open_block == Some(self.caret.path.block))
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.marked.hash(&mut h);
+            self.doc.flat(&self.caret.path).map(|f| f.text).hash(&mut h);
+            pins.preview_row = Some((r, h.finish()));
+        }
+        if let Some(f) = &self.find
+            && let Some(m) = f.current.and_then(|i| f.matches.get(i))
+        {
+            push_path(m.path());
+        }
+        if let Some(target) = &self.outline_target {
+            push_path(&target.path);
+        }
+        if let Some((path, _)) = &self.heading_refine {
+            push_path(path);
+        }
+        if let Some(locate) = &self.locate {
+            match &locate.loc {
+                crate::editsplit::PreviewLocation::Text { path, .. } => push_path(path),
+                crate::editsplit::PreviewLocation::Block {
+                    path,
+                    kind: crate::editsplit::LocatedBlockKind::TableCell(r, _),
+                } if same_table(path) && !pins.rows.contains(r) => pins.rows.push(*r),
+                _ => {}
+            }
+        }
+        if let Some(pop) = &self.math_pop {
+            let p = pop.target.path();
+            push_path(p);
+            if same_table(p)
+                && let Some((r, _)) = p.cell
+            {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                pins.preview_row.hash(&mut h);
+                pop.preview.hash(&mut h);
+                pins.preview_row = Some((r, h.finish()));
+            }
+        }
+        pins
+    }
+
+    pub(crate) fn prepare_table_viewport(
+        &self,
+        bounds: Bounds<Pixels>,
+        scale_factor: f32,
+    ) -> Vec<gpui::Entity<u64>> {
+        let dpr = if scale_factor > 0.0 { scale_factor } else { 1.0 };
+        let overdraw = if self.list.is_scrollbar_dragging() {
+            px(0.0)
+        } else {
+            px(crate::scrollbar::OVERDRAW)
+        };
+        self.table_hits.prepare_viewport(bounds.top(), bounds.bottom(), overdraw, |block| {
+            let &old_y = self.drag.row_ys.get(&block)?;
+            let item_ix = self.block_to_list_item(block)?;
+            let (cur_y, _) = self.list.item_span_snapped_untracked(item_ix, dpr)?;
+            Some(cur_y - old_y)
+        })
     }
 
     fn needs_post_paint_core(&self, window: &Window) -> bool {
@@ -1171,9 +1251,15 @@ impl Render for Editor {
                                                 e.begin_hit_frame(width);
                                             });
                                         }
-                                        let ed = pre.read(cx);
-                                        ed.note_list_layout_bounds(bounds);
-                                        ed.begin_media_paint_frame(window, cx);
+                                        let bands_to_bump = {
+                                            let ed = pre.read(cx);
+                                            ed.note_list_layout_bounds(bounds);
+                                            ed.begin_media_paint_frame(window, cx);
+                                            ed.prepare_table_viewport(bounds, window.scale_factor())
+                                        };
+                                        for band in bands_to_bump {
+                                            band.update(cx, |g, _| *g = g.wrapping_add(1));
+                                        }
                                     },
                                     |_, _, _, _| {},
                                 )

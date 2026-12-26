@@ -404,6 +404,28 @@ impl CellRect {
 /// One pasted cell: its inline content, alignment and kind.
 pub type PastedCell = (Vec<Inline>, Align, bool);
 
+/// The cells of one table as the note holds them now (`Document::cell_texts`).
+pub struct CellTexts {
+    cells: LiveCells,
+    ref_defs: Arc<crate::refdefs::RefDefs>,
+}
+
+enum LiveCells {
+    Grid(Rc<Grid>),
+    Tree(Vec<Vec<Vec<Inline>>>),
+}
+
+impl CellTexts {
+    /// The cell at `row`, `col` as flat text.
+    pub fn flat(&self, row: usize, col: usize) -> Option<Flat> {
+        let cells = match &self.cells {
+            LiveCells::Grid(grid) => &grid.cells,
+            LiveCells::Tree(tree) => tree,
+        };
+        Some(Flat::from_inlines_with_refs(cells.get(row)?.get(col)?, &self.ref_defs))
+    }
+}
+
 impl Document {
     fn table_source(&self, p: &TextPath) -> Option<&str> {
         match self.node(p) {
@@ -447,19 +469,17 @@ impl Document {
         Tree::new(&self.table_at(table)?, &self.cells_now(table)?)
     }
 
-    /// Every cell's flat text in the table at `table`, parsed once.
-    pub fn table_cell_flats(&self, table: &TextPath) -> Option<Vec<Vec<Flat>>> {
-        let cells = self.cells_now(table)?;
-        Some(
-            cells
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| Flat::from_inlines_with_refs(cell, self.ref_defs()))
-                        .collect()
-                })
-                .collect(),
-        )
+    /// The texts of the table at `table`, to be read cell by cell: the table
+    /// is looked up once, not once per cell.
+    pub fn cell_texts(&self, table: &TextPath) -> Option<CellTexts> {
+        let source = self.table_source(table)?;
+        let cells = match self.cell_trees.get(source) {
+            Some(tree) => LiveCells::Tree(tree.clone()),
+            None => LiveCells::Grid(
+                crate::read::with_ref_defs_arc(self.ref_defs_arc(), || grid(source)).filter(|g| g.editable)?,
+            ),
+        };
+        Some(CellTexts { cells, ref_defs: Arc::clone(self.ref_defs_arc()) })
     }
 
     /// The text of the cell at `p` as flat text.
@@ -1203,9 +1223,9 @@ mod tests {
         let mut doc = Document::open("| a | b |\n| - | - |\n| $p|q$ x | y |\n");
         let p = TextPath { block: 0, steps: Vec::new(), cell: Some((1, 0)) };
         assert_eq!(doc.table_cells(&TextPath::top(0)), Some((2, 2)));
-        let flats = doc.table_cell_flats(&TextPath::top(0)).unwrap();
-        assert_eq!(flats.len(), 2);
-        assert_eq!(flats[1][0].atoms, vec![Inline::math("p|q")]);
+        let texts = doc.cell_texts(&TextPath::top(0)).unwrap();
+        assert_eq!(texts.flat(1, 0).unwrap().atoms, vec![Inline::math("p|q")]);
+        assert!(texts.flat(2, 0).is_none());
         assert_eq!(doc.flat(&p).unwrap().atoms, vec![Inline::math("p|q")]);
         let end = doc.flat(&p).unwrap().text.len();
         doc.insert_text(&Caret { path: p.clone(), at: end }, "z");

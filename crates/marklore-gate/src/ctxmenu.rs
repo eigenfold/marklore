@@ -1453,11 +1453,7 @@ impl Editor {
             }
         });
         let cell_bounds = table_cell.as_ref().and_then(|(tp, r, _)| {
-            self.table_hits
-                .tables()
-                .into_iter()
-                .find(|(p, _)| p == tp)
-                .and_then(|(_, b)| b.rows.get(b.shown_row(*r)).copied())
+            self.table_hits.row_bounds(tp, *r)
         });
         let pos = caret_menu_anchor_in_viewport(
             caret_bounds,

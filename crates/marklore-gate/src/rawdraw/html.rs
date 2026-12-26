@@ -828,7 +828,7 @@ fn render_html_code_slot(ctx: &HtmlSelectCtx, sel_slot: usize, style: &TextStyle
 #[allow(clippy::too_many_arguments)]
 fn render_html_table(
     max_width: Pixels,
-    table: &PreparedTable,
+    table: &Rc<PreparedTable>,
     path: &TextPath,
     style: &TextStyle,
     formulas: &Formulas,
@@ -854,16 +854,17 @@ fn render_html_table(
             *sel_slot += 1;
         }
     }
-    let cell_fn = |row: usize, col: usize, cstyle: &TextStyle, align: TextAlign, _pad: (Pixels, Pixels, Pixels)| -> AnyElement {
+    let ctx = ctx.clone();
+    let cell_fn: crate::tablecell::CellBox = Box::new(move |row: usize, col: usize, cstyle: &TextStyle, align: TextAlign, _pad: (Pixels, Pixels, Pixels)| -> AnyElement {
         if let Some(&ix) = cell_map.get(&(row, col)) {
-            if let Some(el) = slot_text_block(ctx, ix, cstyle, align, false) {
+            if let Some(el) = slot_text_block(&ctx, ix, cstyle, align, false) {
                 return el;
             }
         }
         div().into_any_element()
-    };
+    });
     render_table(
-        max_width, table, path, style, formulas, hits, marks, slot, fn_occ, None, Some(&cell_fn), None, None, cell_images, window,
+        max_width, table, path, style, formulas, hits, marks, slot, fn_occ, None, Some(cell_fn), None, cell_images, None, window,
     )
 }
 
