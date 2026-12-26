@@ -839,6 +839,10 @@ impl Render for Editor {
                                 ctx_mouse.update(cx, |e, cx| {
                                     e.cancel_index_drag(cx);
                                 });
+                                // The middle button ends the move and opens nothing.
+                                if ev.button == MouseButton::Middle {
+                                    cx.stop_propagation();
+                                }
                             }
                             let (ctx_hit, bar_bounds, link_bounds, picker_nav_bounds, bl_card_bounds, preview_card_bounds, bubble_bounds, picker_bounds, prop_bounds, bc_menu_bounds, math_pop_bounds, math_pop_formula_hit, view_bounds, has_menu, has_link_box, has_bl_card, has_preview, has_color_picker, has_prop_edit, has_bc_menu, bc_anchor_hit, has_math_pop, has_dialog) = {
                                 let e = ctx_mouse.read(cx);

@@ -35,7 +35,7 @@ use marklore_index::query::{self, MAX_HITS, MAX_NOTES, MAX_QUERY, NoteResult, Re
 use marklore_index::store::Store;
 
 use crate::ctxmenu::{ListEdge, ListStep};
-use crate::editor::Editor;
+use crate::editor::{Editor, OpenDisposition, on_open_click};
 use crate::find::{FindInput, SearchEvent, SearchField, search_field};
 use crate::icons::{self, Icon};
 use crate::indexrow::{Disclosure, HierarchyList, HierarchyRow, RowRole, StepEdge};
@@ -45,7 +45,7 @@ use crate::linkpreview::{
 use crate::shell::Shell;
 use crate::shell_style::{motion, radius, search as css, space, typography, ui_font};
 
-actions!(library_search, [SearchLibrary, ResultUp, ResultDown, ResultOpen, ResultPeek, InputPeek, ResultLeave, ResultSwallow]);
+actions!(library_search, [SearchLibrary, ResultUp, ResultDown, ResultOpen, ResultOpenNewTab, ResultPeek, InputPeek, ResultLeave, ResultSwallow]);
 
 const INPUT_CTX: &str = "LibrarySearchInput";
 const LIST_CTX: &str = "LibrarySearchResults";
@@ -61,6 +61,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", f::Up, c),
         KeyBinding::new("down", f::Down, c),
         KeyBinding::new("ctrl-p", InputPeek, c),
+        KeyBinding::new("ctrl-enter", ResultOpenNewTab, c),
     ]);
     f::bind_swallow(cx, c, &["f2", "tab"]);
     let l = Some(LIST_CTX);
@@ -68,6 +69,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", ResultUp, l),
         KeyBinding::new("down", ResultDown, l),
         KeyBinding::new("enter", ResultOpen, l),
+        KeyBinding::new("ctrl-enter", ResultOpenNewTab, l),
         KeyBinding::new("space", ResultPeek, l),
         KeyBinding::new("ctrl-p", ResultPeek, l),
         KeyBinding::new("escape", ResultLeave, l),
@@ -629,7 +631,7 @@ pub(crate) struct LibrarySearch {
     epoch: u64,
     /// `Enter` pressed before the results of `query` were there: they open their
     /// first row in this window. Leaving the box or the list drops it.
-    enter_waits: Option<(gpui::AnyWindowHandle, gpui::Subscription)>,
+    enter_waits: Option<(gpui::AnyWindowHandle, OpenDisposition, gpui::Subscription)>,
     /// The results shown; they stay until the next ones arrive.
     shown: Option<Shown>,
     expanded: HashSet<String>,
@@ -913,7 +915,7 @@ impl Shell {
     fn on_library_search_input(&mut self, ev: SearchEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             SearchEvent::Query(_) | SearchEvent::Cleared => self.library_search_typed(cx),
-            SearchEvent::Submit(_) => self.enter_library_result(0, window, cx),
+            SearchEvent::Submit(_) => self.enter_library_result(0, OpenDisposition::Default, window, cx),
             SearchEvent::StepList(true) => self.select_library_result(Some(0), window, cx),
             SearchEvent::Cancel => {
                 if self.search.as_mut().is_some_and(collapse_expanded) {
@@ -1110,11 +1112,11 @@ impl Shell {
         rebuild_shown_rows(&mut shown, &s.expanded);
         s.shown = Some(shown);
         s.sync_hierarchy();
-        if let Some((handle, _)) = s.enter_waits.take() {
+        if let Some((handle, disposition, _)) = s.enter_waits.take() {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    let _ = weak.update(cx, |shell, cx| shell.open_awaited_result(window, cx));
+                    let _ = weak.update(cx, |shell, cx| shell.open_awaited_result(disposition, window, cx));
                 });
             });
         }
@@ -1189,13 +1191,14 @@ impl Shell {
         path: PathBuf,
         target: Option<(u32, u32, String)>,
         row: usize,
+        disposition: OpenDisposition,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(s) = self.search.as_mut() {
             s.selected = Some(row);
         }
-        self.open(&path, crate::editor::OpenDisposition::Default, window, cx);
+        self.open(&path, disposition, window, cx);
         if self.active_path() != Some(path.as_path()) {
             return;
         }
@@ -1275,11 +1278,11 @@ impl Shell {
         });
         let weak_open = cx.weak_entity();
         let open_path = path.clone();
-        let on_open: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
+        let on_open: Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)> = Rc::new(move |disposition, window, cx| {
             let open_path = open_path.clone();
             let target = target.clone();
             let _ = weak_open.update(cx, |shell, cx| {
-                shell.open_search_target(open_path, target, row_ix, window, cx);
+                shell.open_search_target(open_path, target, row_ix, disposition, window, cx);
             });
         });
         Some(PeekRequest {
@@ -1372,11 +1375,11 @@ impl Shell {
     /// `Enter`: opens row `row` of the results of the query in the box. While
     /// the list still shows another query's, the first new one opens instead,
     /// once they are there.
-    fn enter_library_result(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn enter_library_result(&mut self, row: usize, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         let list = focus_state(self, window, cx).list;
         let Some(s) = self.search.as_mut() else { return };
         if s.query.is_empty() || s.shown.as_ref().is_some_and(|sh| sh.query == s.query) {
-            self.open_library_result(row, window, cx);
+            self.open_library_result(row, disposition, window, cx);
             return;
         }
         let focus = if list { s.list_focus.clone() } else { s.input.read(cx).focus_handle(cx) };
@@ -1385,25 +1388,25 @@ impl Shell {
                 s.enter_waits = None;
             }
         });
-        s.enter_waits = Some((window.window_handle(), left));
+        s.enter_waits = Some((window.window_handle(), disposition, left));
     }
 
     /// The results `Enter` waited for are there: opens the first one, unless
     /// the search was left or its box holds other text by now.
-    fn open_awaited_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_awaited_result(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         let focus = focus_state(self, window, cx);
         let current = self
             .search
             .as_ref()
             .is_some_and(|s| js::trim(&s.input.read(cx).text) == s.query);
         if current && self.sidebar_visible && (focus.input || focus.list) {
-            self.open_library_result(0, window, cx);
+            self.open_library_result(0, disposition, window, cx);
         }
     }
 
     /// Opens row `row`: expands `+N 更多`, collapses an expanded note on name
     /// click, or opens the note (and find bar on hit).
-    pub(crate) fn open_library_result(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_library_result(&mut self, row: usize, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.search.as_mut() else { return };
         s.enter_waits = None;
         let is_open_note = s.hierarchy.row(row).is_some_and(|r| r.disclosure == Disclosure::Open);
@@ -1420,7 +1423,7 @@ impl Shell {
                 cx.notify();
                 return;
             }
-            RowKind::Name if is_open_note => {
+            RowKind::Name if is_open_note && disposition == OpenDisposition::Default => {
                 s.expanded.remove(&key);
                 rebuild_shown_rows(shown, &s.expanded);
                 s.sync_hierarchy();
@@ -1431,7 +1434,7 @@ impl Shell {
             _ => {}
         }
         if let Some((path, _, target)) = search_row_location(shown, row) {
-            self.open_search_target(path, target, row, window, cx);
+            self.open_search_target(path, target, row, disposition, window, cx);
         }
     }
 
@@ -1500,6 +1503,9 @@ fn search_box(s: &LibrarySearch, focus: SearchFocus, cx: &Context<Shell>) -> Any
             let row = shell.search.as_ref().and_then(|s| s.selected).unwrap_or(0);
             shell.peek_library_result(row, false, true, w, cx);
         }))
+        .on_action(cx.listener(|shell, _: &ResultOpenNewTab, w, cx| {
+            shell.enter_library_result(0, OpenDisposition::NewTab, w, cx);
+        }))
         .into_any_element()
 }
 
@@ -1554,7 +1560,12 @@ fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, 
         .on_action(cx.listener(|shell, _: &ResultUp, w, cx| shell.step_library_result(false, w, cx)))
         .on_action(cx.listener(|shell, _: &ResultOpen, w, cx| {
             if let Some(row) = shell.search.as_ref().and_then(|s| s.selected) {
-                shell.enter_library_result(row, w, cx);
+                shell.enter_library_result(row, OpenDisposition::Default, w, cx);
+            }
+        }))
+        .on_action(cx.listener(|shell, _: &ResultOpenNewTab, w, cx| {
+            if let Some(row) = shell.search.as_ref().and_then(|s| s.selected) {
+                shell.enter_library_result(row, OpenDisposition::NewTab, w, cx);
             }
         }))
         .on_action(cx.listener(|shell, _: &ResultPeek, w, cx| {
@@ -1640,7 +1651,11 @@ fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, 
                 .when(!is_more, |d| d.group(row_group.clone()).hover(move |st| st.bg(p.hover)))
                 .active(move |st| st.bg(p.pressed))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |shell, _, w, cx| shell.open_library_result(ix, w, cx)));
+                .map(|d| {
+                    on_open_click(d, cx.listener(move |shell, ev, w, cx| {
+                        shell.open_library_result(ix, OpenDisposition::of_click(ev), w, cx);
+                    }))
+                });
             let el = match row.kind {
                 RowKind::Name => {
                     let current = active.is_some_and(|a| marklore_core::backlinks::same_path(a, Path::new(&result.path)));
@@ -1819,7 +1834,7 @@ fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut
                 "search-results" => Ok(script_results(s)),
                 "search-open" => {
                     let row: usize = arg.trim().parse().map_err(|_| format!("bad row {arg:?}"))?;
-                    shell.open_library_result(row.saturating_sub(1), window, cx);
+                    shell.open_library_result(row.saturating_sub(1), OpenDisposition::Default, window, cx);
                     let name = shell.active_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
                     let find = shell.editor().map(|e| {
                         let ed = e.read(cx);
@@ -2826,6 +2841,50 @@ mod tests {
         results_in(vcx);
         assert_eq!(open_note(vcx).as_deref(), Some("Home.md"));
 
+        // `Enter` follows the setting; `Ctrl+Enter` and the middle button open a new tab.
+        let opens_in_current_tab = |on: bool| {
+            let mut settings = crate::settings::current();
+            settings.open_in_current_tab = on;
+            crate::settings::set(settings);
+        };
+        let tabs = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let name = |tab: &crate::tabs::Tab| tab.path.file_stem().unwrap().to_string_lossy().into_owned();
+                shell.read(cx).tabs.iter().map(name).collect::<Vec<_>>().join(" ")
+            })
+        };
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                for ix in (0..s.tabs.len()).rev() {
+                    if !s.tabs[ix].path.ends_with("Home.md") {
+                        s.close(ix, w, cx);
+                    }
+                }
+            })
+        });
+        vcx.run_until_parked();
+        opens_in_current_tab(true);
+        type_query(vcx, "alpha");
+        results_in(vcx);
+        vcx.simulate_keystrokes("ctrl-enter");
+        vcx.run_until_parked();
+        assert_eq!(tabs(vcx), "Home Alpha");
+        type_query(vcx, "beta");
+        vcx.simulate_keystrokes("enter");
+        results_in(vcx);
+        assert_eq!(tabs(vcx), "Home Beta");
+        type_query(vcx, "alpha");
+        results_in(vcx);
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let row = vcx.update(|_, cx| shell.read(cx).search.as_ref().unwrap().row_bounds.borrow()[&0].center());
+        vcx.simulate_mouse_move(row, None, gpui::Modifiers::default());
+        vcx.simulate_mouse_down(row, MouseButton::Middle, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(row, MouseButton::Middle, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        opens_in_current_tab(false);
+        assert_eq!(tabs(vcx), "Home Beta Alpha");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3222,7 +3281,7 @@ mod tests {
         vcx.simulate_keystrokes("down");
         vcx.run_until_parked();
         assert_eq!(vcx.update(|_, cx| shell.read(cx).search.as_ref().unwrap().selected), Some(12));
-        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_library_result(7, w, cx)));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_library_result(7, OpenDisposition::Default, w, cx)));
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             let sh = shell.read(cx);
@@ -3258,7 +3317,7 @@ mod tests {
         // Expand Note A again (row 4), keep selection in-range (row 5 < 13), then step through all 4 Esc presses.
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                s.open_library_result(4, w, cx);
+                s.open_library_result(4, OpenDisposition::Default, w, cx);
                 s.select_library_result(Some(5), w, cx);
             });
         });
@@ -3288,7 +3347,7 @@ mod tests {
         // Also pin Esc in INPUT_CTX while a note is expanded: 1st Esc collapses, 2nd Esc clears/closes, 3rd Esc restores editor.
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                s.open_library_result(4, w, cx);
+                s.open_library_result(4, OpenDisposition::Default, w, cx);
                 s.select_library_result(None, w, cx);
             });
         });
@@ -3338,7 +3397,7 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                s.open_library_result(4, w, cx);
+                s.open_library_result(4, OpenDisposition::Default, w, cx);
                 s.select_library_result(Some(14), w, cx);
             });
         });
@@ -3385,7 +3444,7 @@ mod tests {
         });
 
         // Activating collapsed Note A's Name row (row 0) opens 01_Alpha.md at its first listed hit.
-        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_library_result(0, w, cx)));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_library_result(0, OpenDisposition::Default, w, cx)));
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             let sh = shell.read(cx);

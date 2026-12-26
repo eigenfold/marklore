@@ -1315,14 +1315,14 @@ impl Element for PreviewFlatElement {
         let card_shown = ed_weak.upgrade().is_some_and(|ed| ed.read(cx).is_preview_visible(cx));
         window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Bubble
-                && ev.button == MouseButton::Left
+                && matches!(ev.button, MouseButton::Left | MouseButton::Middle)
                 && shown.contains(&ev.position)
                 && links.iter().any(|link| link.is_hovered_at(ev.position, window))
             {
                 if let Some((_, meta, _)) = lay.link_at(ev.position - bounds.origin) {
                     let dest = meta.dest.clone();
                     let note_path = note_path.clone();
-                    let disposition = OpenDisposition::of(&ev.modifiers);
+                    let disposition = OpenDisposition::of_press(ev);
                     if let Some(ed) = ed_weak.upgrade() {
                         ed.update(cx, |e, cx| {
                             if !e.is_preview_visible(cx) {

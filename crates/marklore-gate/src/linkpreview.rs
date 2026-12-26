@@ -87,6 +87,7 @@ actions!(
         PreviewSelectAll,
         PreviewTogglePin,
         PreviewOpenNote,
+        PreviewOpenNewTab,
         PreviewBack,
         PreviewForward,
         PreviewInsertLink,
@@ -128,6 +129,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-a", PreviewSelectAll, c),
         KeyBinding::new("alt-p", PreviewTogglePin, c),
         KeyBinding::new("enter", PreviewOpenNote, c),
+        KeyBinding::new("ctrl-enter", PreviewOpenNewTab, c),
         KeyBinding::new("alt-left", PreviewBack, c),
         KeyBinding::new("alt-right", PreviewForward, c),
         KeyBinding::new("ctrl-shift-l", PreviewInsertLink, c),
@@ -288,7 +290,7 @@ pub(crate) struct PeekRequest {
     pub source: PeekSourceKind,
     pub return_focus: Option<FocusHandle>,
     pub step: Option<PeekStepControl>,
-    pub on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    pub on_open: Option<Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)>>,
     pub above_modal: bool,
     pub live_doc: Option<Option<LivePreviewDoc>>,
 }
@@ -441,7 +443,7 @@ pub struct NotePeek {
     prose_owner: Option<gpui::EntityId>,
     return_focus: Option<FocusHandle>,
     step: Option<PeekStepControl>,
-    on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_open: Option<Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)>>,
     host: NotePeekHost,
     generation: u64,
     /// Counts the times the card closed: each opening fades in afresh.
@@ -2206,7 +2208,7 @@ impl NotePeek {
         }
     }
 
-    pub(crate) fn open_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_current(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         if self.source_deleted {
             return;
         }
@@ -2216,17 +2218,17 @@ impl NotePeek {
         let anchor = self.current_anchor_str().map(str::to_owned);
         self.dismiss(true, None, cx);
         if let Some(cb) = on_open {
-            window.defer(cx, move |w, cx| cb(w, cx));
+            window.defer(cx, move |w, cx| cb(disposition, w, cx));
             return;
         }
         if let Some((base, href)) = href.filter(|(_, href)| !href.is_empty()) {
             let cb = self.host.on_open_link.clone();
-            window.defer(cx, move |w, cx| cb(base, href, OpenDisposition::Default, w, cx));
+            window.defer(cx, move |w, cx| cb(base, href, disposition, w, cx));
             return;
         }
         if let Some(path) = active_path {
             let cb = self.host.on_open_note.clone();
-            window.defer(cx, move |w, cx| cb(path, anchor, OpenDisposition::Default, w, cx));
+            window.defer(cx, move |w, cx| cb(path, anchor, disposition, w, cx));
         }
     }
 
@@ -2856,12 +2858,12 @@ impl Editor {
         true
     }
 
-    pub(crate) fn open_focused_link(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn open_focused_link(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(link) = self.prose_peek.focused_link.clone() else {
             return false;
         };
         self.dismiss_link_preview(true, cx);
-        self.open_link(&link.dest, OpenDisposition::Default, window, cx);
+        self.open_link(&link.dest, disposition, window, cx);
         true
     }
 

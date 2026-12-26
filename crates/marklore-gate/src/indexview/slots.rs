@@ -1762,6 +1762,7 @@ pub(super) fn handle_index_tab(this_ed: &mut Editor, back: bool, cx: &mut Contex
 pub(super) fn handle_index_activate(
     this_ed: &mut Editor,
     alt_enter: bool,
+    disposition: OpenDisposition,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
@@ -1913,7 +1914,7 @@ pub(super) fn handle_index_activate(
             is_folder,
             title,
         } => {
-            actions::open_index_target(this_ed, path, Some(owner), &href, is_folder, &title, OpenDisposition::Default, window, cx);
+            actions::open_index_target(this_ed, path, Some(owner), &href, is_folder, &title, disposition, window, cx);
         }
         Activate::MissingCreate(target, title) => {
             actions::create_missing_entry(this_ed, target, &title, window, cx);
@@ -1935,7 +1936,7 @@ pub(super) fn handle_index_activate(
             name,
         } => {
             let parent = path.parent().map(Path::to_path_buf);
-            actions::open_index_target(this_ed, Some(path), parent, &href, is_dir, &name, OpenDisposition::Default, window, cx);
+            actions::open_index_target(this_ed, Some(path), parent, &href, is_dir, &name, disposition, window, cx);
         }
         Activate::UnifyUnlisted(path) => {
             if let Some(sh) = this_ed.ai_marks.shell.clone() {

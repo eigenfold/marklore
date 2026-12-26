@@ -40,7 +40,7 @@ use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
 use marklore_core::{Block, Document, RawKind, treeops};
 
 use crate::backlinks::LibraryChange;
-use crate::editor::Editor;
+use crate::editor::{Editor, OpenDisposition};
 use crate::editor::hitmap::HitMap;
 use marklore_core::edit::Caret;
 use crate::find::FindInput;
@@ -2032,9 +2032,9 @@ impl Editor {
         false
     }
 
-    pub(crate) fn try_index_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn try_index_enter(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.index_row_focused() {
-            slots::handle_index_activate(self, false, window, cx);
+            slots::handle_index_activate(self, false, disposition, window, cx);
             return true;
         }
         false
@@ -2120,10 +2120,10 @@ impl Editor {
             let key = ev.keystroke.key.as_str();
             let mods = &ev.keystroke.modifiers;
             if key == "enter" && mods.alt && !mods.control && !mods.platform && !mods.shift {
-                slots::handle_index_activate(e, true, w, cx);
+                slots::handle_index_activate(e, true, OpenDisposition::Default, w, cx);
                 cx.stop_propagation();
             } else if key == "space" && !mods.alt && !mods.control && !mods.platform && !mods.shift {
-                slots::handle_index_activate(e, false, w, cx);
+                slots::handle_index_activate(e, false, OpenDisposition::Default, w, cx);
                 cx.stop_propagation();
             }
         }))

@@ -1095,6 +1095,8 @@ pub struct Settings {
     pub outline_anchors: OutlineAnchorsMode,
     pub show_breadcrumb: bool,
     pub navigation_size: u16,
+    /// Notes open in the tab in front instead of a new one.
+    pub open_in_current_tab: bool,
     // Electron navigationScope ("current": back/forward stay in the note)
     // and showHistoryButtons (the topbar's back/forward buttons).
     pub navigation_current_only: bool,
@@ -1308,6 +1310,7 @@ impl Default for Settings {
             outline_anchors: OutlineAnchorsMode::Referenced,
             show_breadcrumb: true,
             navigation_size: 12,
+            open_in_current_tab: false,
             navigation_current_only: false,
             show_history_buttons: false,
             group_counts: false,
@@ -1539,6 +1542,7 @@ impl Settings {
                         _ => true,
                     };
                 }
+                "open_notes" => s.open_in_current_tab = val == "current-tab",
                 "navigation_scope" => s.navigation_current_only = val == "current",
                 "history_buttons" => s.show_history_buttons = val == "visible",
                 "group_counts" => {
@@ -1710,6 +1714,7 @@ impl Settings {
              outline_anchors={}\n\
              show_breadcrumb={}\n\
              navigation_size={}\n\
+             open_notes={}\n\
              navigation_scope={}\n\
              history_buttons={}\n\
              group_counts={}\n\
@@ -1769,6 +1774,7 @@ impl Settings {
             self.outline_anchors.as_str(),
             self.show_breadcrumb,
             self.navigation_size,
+            if self.open_in_current_tab { "current-tab" } else { "new-tab" },
             if self.navigation_current_only { "current" } else { "all" },
             if self.show_history_buttons { "visible" } else { "hidden" },
             self.group_counts,
@@ -2326,6 +2332,7 @@ mod tests {
         s.outline_placement = OutlinePlacement::Left;
         s.show_breadcrumb = false;
         s.navigation_size = 14;
+        s.open_in_current_tab = true;
         s.navigation_current_only = true;
         s.show_history_buttons = true;
         s.group_counts = true;

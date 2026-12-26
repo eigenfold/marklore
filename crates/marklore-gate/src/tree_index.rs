@@ -12,6 +12,7 @@ use gpui::{AnyElement, Bounds, ElementId, Entity, Keystroke, MouseButton, MouseD
 use marklore_core::library::Entry;
 use marklore_core::treeops;
 
+use crate::editor::{OpenDisposition, on_open_click};
 use crate::icons::{self, Icon};
 use crate::shell::Shell;
 use crate::shell_style::{focus, radius, sidebar as css, space, tabular_nums, typography};
@@ -161,12 +162,14 @@ fn open_index_icon_button(
     .active(move |s| s.bg(p.pressed))
     .tooltip(crate::tooltip::Tooltip::text(label))
     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    .on_click(move |_, window, cx| {
-        cx.stop_propagation();
-        shell.update(cx, |s, cx| {
-            s.dismiss_list_peek(cx);
-            s.open_folder_page(folder.clone(), crate::editor::OpenDisposition::Default, window, cx);
-        });
+    .map(|b| {
+        on_open_click(b, move |ev, window, cx| {
+            cx.stop_propagation();
+            shell.update(cx, |s, cx| {
+                s.dismiss_list_peek(cx);
+                s.open_folder_page(folder.clone(), OpenDisposition::of_click(ev), window, cx);
+            });
+        })
     })
 }
 

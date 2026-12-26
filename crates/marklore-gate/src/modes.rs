@@ -1901,8 +1901,13 @@ pub(crate) fn editor_actions(d: Div, cx: &mut Context<Editor>) -> Div {
             if card_focused(e, w, cx)
                 || (can_tab_links(e, w)
                     && e.prose_peek.has_focused_link()
-                    && e.open_focused_link(w, cx))
+                    && e.open_focused_link(crate::editor::OpenDisposition::Default, w, cx))
             {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|e, _: &crate::editor::ModEnter, w, cx| {
+            if can_tab_links(e, w) && e.open_focused_link(crate::editor::OpenDisposition::NewTab, w, cx) {
                 cx.stop_propagation();
             }
         }))

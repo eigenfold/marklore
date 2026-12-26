@@ -810,7 +810,7 @@ mod suite {
                         assert!(pk.toggle_pin(Some(w), cx));
                         pk.navigate_pinned_in_place("b.md".into(), PeekLocation::Anchor("next".into()), cx);
                     }
-                    pk.open_current(w, cx);
+                    pk.open_current(crate::editor::OpenDisposition::Default, w, cx);
                 });
             });
             vcx.run_until_parked();
@@ -866,7 +866,7 @@ mod suite {
                     if pinned {
                         assert!(pk.toggle_pin(Some(w), cx));
                     }
-                    pk.open_current(w, cx);
+                    pk.open_current(crate::editor::OpenDisposition::Default, w, cx);
                 });
             });
             vcx.run_until_parked();

@@ -12,6 +12,7 @@ use marklore_core::i18n::{is_en, t, tf};
 use marklore_core::library::{self, Entry};
 use marklore_core::treeops::{self, DropPlace, IndexEdit};
 
+use crate::editor::OpenDisposition;
 use crate::icons::{self, Icon};
 use crate::indexrow::{Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep};
 use crate::linkpreview::{
@@ -248,11 +249,14 @@ enum NavKey {
     Right,
     Left,
     Enter,
+    /// `Ctrl+Enter`: the note in a new tab.
+    OpenNewTab,
 }
 
 impl NavKey {
     fn from_keystroke(stroke: &Keystroke) -> Option<Self> {
         let m = stroke.modifiers;
+        if crate::keys::primary_modifier(&m) && !m.alt && !m.shift && stroke.key == "enter" { return Some(Self::OpenNewTab); }
         if m.control || m.alt || m.shift || m.platform { return None; }
         match stroke.key.as_str() {
             "up" => Some(Self::Up),
@@ -284,9 +288,10 @@ fn nav_step(list: &HierarchyList, rows: &[Row], cur: Option<usize>, key: NavKey)
     }
     let Some(ix) = cur else { return NavOutcome::None };
     let row = &rows[ix];
-    if key == NavKey::Enter {
-        return if row.input { NavOutcome::None }
-            else if row.separator || row.entry.directory { NavOutcome::Toggle(ix) }
+    if matches!(key, NavKey::Enter | NavKey::OpenNewTab) {
+        let folds = row.separator || row.entry.directory;
+        return if row.input || (folds && key == NavKey::OpenNewTab) { NavOutcome::None }
+            else if folds { NavOutcome::Toggle(ix) }
             else { NavOutcome::OpenNote(ix) };
     }
     // Right enters the adjacent row only. Unlisted items align with their
@@ -1768,8 +1773,7 @@ impl Shell {
         let active = self.active_path().map(Path::to_owned);
         let Some(tree) = self.tree.as_mut().filter(|t| t.drag.is_none() && t.editing.is_none()) else { return false };
         let cur = tree.focused_index(active.as_deref());
-        let outcome = nav_step(&tree.hierarchy, &tree.rows, cur, key);
-        match outcome {
+        match nav_step(&tree.hierarchy, &tree.rows, cur, key) {
             NavOutcome::None => {
                 if tree.focus_index_btn {
                     tree.focus_index_btn = false;
@@ -1809,7 +1813,8 @@ impl Shell {
                 tree.focus_index_btn = false;
                 tree.kb_tip = false;
                 let path = tree.rows[ix].entry.path.clone();
-                self.open(&path, crate::editor::OpenDisposition::Default, window, cx);
+                let disposition = if key == NavKey::OpenNewTab { OpenDisposition::NewTab } else { OpenDisposition::Default };
+                self.open(&path, disposition, window, cx);
             }
         }
         true
@@ -2744,7 +2749,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
                     IndexBtnKeyAction::Open => {
                         tree.focus_index_btn = false;
                         if let Some(folder) = target_folder {
-                            s.open_folder_page(folder, crate::editor::OpenDisposition::Default, w, cx);
+                            s.open_folder_page(folder, OpenDisposition::Default, w, cx);
                         }
                         cx.stop_propagation();
                         return;

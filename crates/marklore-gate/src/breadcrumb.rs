@@ -25,7 +25,7 @@ use marklore_core::breadcrumb::{
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
-use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
+use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget, on_open_click};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{breadcrumb as bcss, layout, radius, space, typography, ui_font};
@@ -39,8 +39,10 @@ actions!(
         BreadcrumbMenuHome,
         BreadcrumbMenuEnd,
         BreadcrumbMenuConfirm,
+        BreadcrumbMenuOpenNewTab,
         BreadcrumbMenuClose,
         BreadcrumbSegActivate,
+        BreadcrumbSegOpenNewTab,
         BreadcrumbBarPrev,
         BreadcrumbBarNext,
         BreadcrumbBarEscape,
@@ -54,6 +56,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", BreadcrumbSegActivate, seg),
         KeyBinding::new("space", BreadcrumbSegActivate, seg),
+        KeyBinding::new("ctrl-enter", BreadcrumbSegOpenNewTab, seg),
         KeyBinding::new("left", BreadcrumbBarPrev, seg),
         KeyBinding::new("right", BreadcrumbBarNext, seg),
         KeyBinding::new("escape", BreadcrumbBarEscape, seg),
@@ -79,6 +82,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", BreadcrumbMenuEnd, menu),
         KeyBinding::new("enter", BreadcrumbMenuConfirm, menu),
         KeyBinding::new("space", BreadcrumbMenuConfirm, menu),
+        KeyBinding::new("ctrl-enter", BreadcrumbMenuOpenNewTab, menu),
         KeyBinding::new("escape", BreadcrumbMenuClose, menu),
         KeyBinding::new("tab", BreadcrumbBarTab, menu),
         KeyBinding::new("shift-tab", BreadcrumbBarShiftTab, menu),
@@ -953,12 +957,12 @@ impl Editor {
         cx.notify();
     }
 
-    fn confirm_breadcrumb_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_breadcrumb_selection(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(seg_ix), Some(sib_ix)) = (self.breadcrumb.open_menu, self.breadcrumb.selected)
         else {
             return;
         };
-        self.activate_breadcrumb_sibling(seg_ix, sib_ix, OpenDisposition::Default, window, cx);
+        self.activate_breadcrumb_sibling(seg_ix, sib_ix, disposition, window, cx);
     }
 
     pub(crate) fn focus_breadcrumb_segment(
@@ -1159,6 +1163,7 @@ impl Editor {
                 .tab_index(0);
             let seg_focused = seg_focus.is_focused(window);
             let ed_activate = this.clone();
+            let ed_new_tab = this.clone();
             let ed_prev = this.clone();
             let ed_next = this.clone();
             let ed_esc = this.clone();
@@ -1183,8 +1188,10 @@ impl Editor {
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.hover).text_color(p.ink))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |ev, _, cx| {
-                            ed.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, OpenDisposition::of_click(ev), cx));
+                        .map(|d| {
+                            on_open_click(d, move |ev, _, cx| {
+                                ed.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, OpenDisposition::of_click(ev), cx));
+                            })
                         })
                 })
                 .when(!seg.clickable, |d| {
@@ -1195,6 +1202,10 @@ impl Editor {
                 .when(seg_focused, |d| d.bg(p.hover).text_color(p.ink))
                 .on_action(move |_: &BreadcrumbSegActivate, _, cx| {
                     ed_activate.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, OpenDisposition::Default, cx));
+                    cx.stop_propagation();
+                })
+                .on_action(move |_: &BreadcrumbSegOpenNewTab, _, cx| {
+                    ed_new_tab.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, OpenDisposition::NewTab, cx));
                     cx.stop_propagation();
                 })
                 .on_action(move |_: &BreadcrumbBarPrev, window, cx| {
@@ -1498,8 +1509,10 @@ impl Editor {
                     })
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |ev, window, cx| {
-                    ed.update(cx, |e, cx| e.activate_breadcrumb_sibling(seg_ix, sib_ix, OpenDisposition::of_click(ev), window, cx));
+                .map(|d| {
+                    on_open_click(d, move |ev, window, cx| {
+                        ed.update(cx, |e, cx| e.activate_breadcrumb_sibling(seg_ix, sib_ix, OpenDisposition::of_click(ev), window, cx));
+                    })
                 });
 
             #[cfg(feature = "shot")]
@@ -1583,6 +1596,7 @@ impl Editor {
         let ed_close = this.clone();
         let ed_tab = this.clone();
         let ed_shift_tab = this.clone();
+        let ed_new_tab = this.clone();
 
         Some(
             div()
@@ -1604,7 +1618,10 @@ impl Editor {
                     ed_end.update(cx, |e, cx| e.select_breadcrumb_edge(true, cx));
                 })
                 .on_action(move |_: &BreadcrumbMenuConfirm, window, cx| {
-                    ed_confirm.update(cx, |e, cx| e.confirm_breadcrumb_selection(window, cx));
+                    ed_confirm.update(cx, |e, cx| e.confirm_breadcrumb_selection(OpenDisposition::Default, window, cx));
+                })
+                .on_action(move |_: &BreadcrumbMenuOpenNewTab, window, cx| {
+                    ed_new_tab.update(cx, |e, cx| e.confirm_breadcrumb_selection(OpenDisposition::NewTab, window, cx));
                 })
                 .on_action(move |_: &BreadcrumbMenuClose, window, cx| {
                     ed_close.update(cx, |e, cx| e.close_breadcrumb_menu_restore_focus(window, cx));

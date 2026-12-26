@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui::{ClickEvent, Modifiers};
+use gpui::{App, ClickEvent, Modifiers, MouseButton, MouseDownEvent, StatefulInteractiveElement, Window};
 use marklore_core::backlinks::RepairAction;
 use marklore_core::outline::OutlineItem;
 
@@ -48,6 +48,25 @@ impl OpenDisposition {
     pub(crate) fn of_click(ev: &ClickEvent) -> Self {
         if ev.is_middle_click() { Self::NewTab } else { Self::of(&ev.modifiers()) }
     }
+
+    pub(crate) fn of_press(ev: &MouseDownEvent) -> Self {
+        if ev.button == MouseButton::Middle { Self::NewTab } else { Self::of(&ev.modifiers) }
+    }
+}
+
+/// `el` opens a note: `open` runs for a click and for the middle button.
+pub(crate) fn on_open_click<E: StatefulInteractiveElement>(
+    el: E,
+    open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> E {
+    let open = Rc::new(open);
+    let middle = open.clone();
+    el.on_click(move |ev, window, cx| open(ev, window, cx)).on_aux_click(move |ev, window, cx| {
+        if ev.is_middle_click() {
+            cx.stop_propagation();
+            middle(ev, window, cx);
+        }
+    })
 }
 
 /// Events `Editor` emits to its owning `Shell` via `gpui::EventEmitter`.

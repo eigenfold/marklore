@@ -314,6 +314,60 @@ mod suite {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// The rows are not drawn here, so the test asks for the image as a row does.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_image_of_a_replaced_note_does_not_reach_the_note_in_its_tab() {
+        let base = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-replaced-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><rect width="40" height="20" fill="red"/></svg>"#;
+        std::fs::write(lib.join("a.svg"), svg).unwrap();
+        let (note, other) = (lib.join("note.md"), lib.join("other.md"));
+        std::fs::write(&note, "![](a.svg)\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let mut settings = crate::settings::current();
+        settings.open_in_current_tab = true;
+        crate::settings::set(settings);
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![note.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+        let old = shell.update(&mut cx, |s, _, cx| s.editor().unwrap().read(cx).images.clone()).unwrap();
+        let local = resolve_local_for_note(&note, Some(&lib), "a.svg");
+        let source = Arc::new(local.unwrap_or_else(|_| panic!("a local image")));
+        old.update(&mut cx, |s, cx| {
+            let target = DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM);
+            s.request_load(ImageKey::Local(source.clone()), LoadSource::Local(source.clone()), 0, target, cx);
+            assert!(s.has_pending_loads());
+        });
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![other.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+        old.update(&mut cx, |s, _| assert!(!s.has_pending_loads()));
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert_eq!(s.tabs.len(), 1);
+                let ed = s.editor().unwrap().read(cx);
+                assert_eq!(ed.file_text(), "other\n");
+                assert_ne!(ed.images.entity_id(), old.entity_id());
+                assert_eq!(ed.images.read(cx).stats(), (0, 0, 0, 0, 0));
+            })
+            .unwrap();
+
+        let mut settings = crate::settings::current();
+        settings.open_in_current_tab = false;
+        crate::settings::set(settings);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn an_image_read_again_is_replaced_only_by_another_picture() {
         let renderer = SvgRenderer::new(Arc::new(()));

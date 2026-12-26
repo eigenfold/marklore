@@ -11,7 +11,7 @@ use gpui::{
 };
 use marklore_core::edit::TextPath;
 
-use crate::editor::OpenDisposition;
+use crate::editor::{OpenDisposition, on_open_click};
 use crate::floating::{mount_fading_in_window, mount_in_window, mount_with_margin, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
@@ -26,7 +26,7 @@ use super::render::{
 };
 use super::{
     NotePeek, PreviewBack, PreviewClose, PreviewCopy, PreviewForward, PreviewInsertLink,
-    PreviewMoveDown, PreviewMoveLeft, PreviewMoveRight, PreviewMoveUp, PreviewOpenNote,
+    PreviewMoveDown, PreviewMoveLeft, PreviewMoveRight, PreviewMoveUp, PreviewOpenNewTab, PreviewOpenNote,
     PreviewPageDown, PreviewPageUp, PreviewResetWindow, PreviewScrollDir, PreviewScrollDown,
     PreviewScrollEnd, PreviewScrollHome, PreviewScrollUp, PreviewSelectAll, PreviewTogglePin,
     PreviewZoomIn, PreviewZoomOut, PreviewZoomReset, ZOOM_IN_LABEL, ZOOM_IN_TIP, ZOOM_OUT_LABEL,
@@ -71,6 +71,13 @@ impl super::PreviewLoaded {
     fn text_at(&self, pos: Point<Pixels>) -> Option<(TextPath, usize, Option<String>)> {
         self.sync_flats();
         interact::hit_painted_flat(&self.painted_flats.borrow().rows, pos)
+    }
+
+    /// The link pressed, when it is let go at `pos`, where it was: its note and target.
+    fn released_link(&self, pos: Point<Pixels>) -> Option<(std::path::PathBuf, String)> {
+        let (dest, at) = self.pending_link_click.borrow_mut().take()?;
+        let moved = f32::from(pos.x - at.x).hypot(f32::from(pos.y - at.y));
+        (moved <= motion::LINK_PREVIEW_REST_SLOP_PX).then(|| (self.note_path.clone(), dest))
     }
 
     pub(super) fn drag_selection_to(&self, pos: Point<Pixels>) -> bool {
@@ -647,9 +654,11 @@ impl NotePeek {
                         b.cursor_pointer()
                             .hover(move |s| s.bg(p.hover).text_color(p.ink))
                             .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("打开 ↗")))
-                            .on_click(peek_listener(&peek_weak, |pk, _, window, cx| {
-                                pk.open_current(window, cx);
-                            }))
+                            .map(|b| {
+                                on_open_click(b, peek_listener(&peek_weak, |pk, ev, window, cx| {
+                                    pk.open_current(OpenDisposition::of_click(ev), window, cx);
+                                }))
+                            })
                     });
                     #[cfg(feature = "shot")]
                     let open_btn = wrap_header_btn(open_btn.into_any_element(), "preview-open", self.header_buttons.clone());
@@ -728,7 +737,10 @@ impl NotePeek {
                         pk.toggle_pin(Some(w), cx);
                     }))
                     .on_action(peek_listener(&peek_weak, |pk, _: &PreviewOpenNote, w, cx| {
-                        pk.open_current(w, cx);
+                        pk.open_current(OpenDisposition::Default, w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewOpenNewTab, w, cx| {
+                        pk.open_current(OpenDisposition::NewTab, w, cx);
                     }))
                     .on_action(peek_listener(&peek_weak, |pk, _: &PreviewBack, _, cx| {
                         pk.go_history_back(cx);
@@ -896,11 +908,7 @@ impl NotePeek {
                                     s.dragging = false;
                                 }
                                 let is_empty = loaded.selection.borrow().as_ref().is_none_or(interact::PreviewSelection::is_empty);
-                                let pending = loaded.pending_link_click.borrow_mut().take();
-                                let click = pending.filter(|(_, p)| {
-                                    is_empty && f32::from(ev.position.x - p.x).hypot(f32::from(ev.position.y - p.y)) <= motion::LINK_PREVIEW_REST_SLOP_PX
-                                }).map(|(dest, _)| (loaded.note_path.clone(), dest));
-                                (click, pk.card_view_id())
+                                (loaded.released_link(ev.position).filter(|_| is_empty), pk.card_view_id())
                             };
                             if let Some((note_path, dest)) = click {
                                 let disposition = OpenDisposition::of(&ev.modifiers);
@@ -910,6 +918,17 @@ impl NotePeek {
                             }
                         }
                     })
+                    .on_mouse_down(MouseButton::Middle, peek_entity_listener(&peek_weak, |ent, ev: &gpui::MouseDownEvent, _, cx| {
+                        if let Some(loaded) = &ent.read(cx).loaded {
+                            let link = loaded.text_at(ev.position).and_then(|(_, _, link)| link);
+                            *loaded.pending_link_click.borrow_mut() = link.map(|dest| (dest, ev.position));
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Middle, peek_listener(&peek_weak, |pk, ev: &gpui::MouseUpEvent, w, cx| {
+                        if let Some((note_path, dest)) = pk.loaded.as_ref().and_then(|loaded| loaded.released_link(ev.position)) {
+                            pk.open_link_dest(note_path, &dest, OpenDisposition::NewTab, w, cx);
+                        }
+                    }))
                     // Let go outside the card: the drag ends where the pointer left it.
                     .on_mouse_up_out(MouseButton::Left, peek_entity_listener(&peek_weak, |ent, _: &gpui::MouseUpEvent, _, cx| {
                         let pk = ent.read(cx);

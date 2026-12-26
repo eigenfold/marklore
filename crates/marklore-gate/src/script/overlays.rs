@@ -462,7 +462,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
         "preview-open" => {
             let pk = handle.0.read(cx).map_err(|e| e.to_string())?.note_peek().clone();
             handle.0.update(cx, |_, window, cx| {
-                pk.update(cx, |p, cx| p.open_current(window, cx));
+                pk.update(cx, |p, cx| p.open_current(crate::editor::OpenDisposition::Default, window, cx));
                 String::new()
             }).map_err(|e| e.to_string())
         },

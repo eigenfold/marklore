@@ -1064,22 +1064,8 @@ impl Shell {
         }
     }
 
-    pub(crate) fn remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(previous) = self.active else { return };
-        let closing_id = self.tabs[ix].id;
-        if self.pending.as_ref().is_some_and(|p| p.id == closing_id) {
-            self.pending = None;
-            self.message = None;
-            self.abort_save_close(true, true, window, cx);
-        }
-        let closing_ed = self.tabs[ix].editor_id();
-        let closing_note = self.tabs[ix].nav_target(cx);
-        let closing_group = crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
-        let menu_had_focus = self
-            .tab_ext
-            .menu
-            .as_ref()
-            .is_some_and(|m| m.focus.is_focused(window));
+    /// What the tab at `ix` has on the screen, before it closes or another one takes its place.
+    pub(crate) fn clear_closing_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab_menu(false, window, cx);
         self.hide_tab_preview(None, cx);
         if let Some(ed) = self.tabs[ix].editor().cloned() {
@@ -1090,19 +1076,42 @@ impl Shell {
                 e.images.update(cx, |store, cx| store.release_bitmaps(cx));
             });
         }
-        let closing_focus = self.tabs[ix].focus.contains_focused(window, cx) || menu_had_focus;
-        self.tabs.remove(ix);
+    }
+
+    /// `closed` is out of the strip.
+    pub(crate) fn forget_closed_tab(&mut self, closed: Tab, cx: &mut Context<Self>) {
         self.follow_disk(cx);
         self.schedule_session_save(cx);
-        if let Some(ed_id) = closing_ed {
+        if let Some(ed_id) = closed.editor_id() {
             self.drop_proposal_tab(ed_id, cx);
             #[cfg(feature = "shot")]
             crate::diagram_view::clear_editor_paint_state(ed_id);
         }
+        self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != closed.id);
+    }
+
+    pub(crate) fn remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(previous) = self.active else { return };
+        let closing_id = self.tabs[ix].id;
+        if self.pending.as_ref().is_some_and(|p| p.id == closing_id) {
+            self.pending = None;
+            self.message = None;
+            self.abort_save_close(true, true, window, cx);
+        }
+        let closing_note = self.tabs[ix].nav_target(cx);
+        let closing_group = crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
+        let menu_had_focus = self
+            .tab_ext
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.focus.is_focused(window));
+        self.clear_closing_tab(ix, window, cx);
+        let closing_focus = self.tabs[ix].focus.contains_focused(window, cx) || menu_had_focus;
+        let closed = self.tabs.remove(ix);
+        self.forget_closed_tab(closed, cx);
         if let Some(note) = closing_note {
             self.nav_history.remove(&note);
         }
-        self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != closing_id);
         let only_start = should_collapse_only_start(&self.tabs, Tab::is_start);
         if only_start {
             for tab in self.tabs.drain(..) {

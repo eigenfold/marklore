@@ -42,7 +42,7 @@ pub(crate) use status::BrokenMarks;
 #[cfg(test)]
 pub(crate) use status::store_link_status;
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
-use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
+use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget, on_open_click};
 use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::linkpreview::{
@@ -53,7 +53,7 @@ use crate::links::AnchorLookup;
 use crate::shell_style::{elevation, layout, motion, space};
 use crate::textblock::{Formulas, TextStyle};
 
-actions!(backlinks_card, [BacklinkUp, BacklinkDown, BacklinkOpen, BacklinkPeek, BacklinkClose]);
+actions!(backlinks_card, [BacklinkUp, BacklinkDown, BacklinkOpen, BacklinkOpenNewTab, BacklinkPeek, BacklinkClose]);
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("BacklinksCard");
@@ -61,6 +61,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", BacklinkUp, ctx),
         KeyBinding::new("down", BacklinkDown, ctx),
         KeyBinding::new("enter", BacklinkOpen, ctx),
+        KeyBinding::new("ctrl-enter", BacklinkOpenNewTab, ctx),
         KeyBinding::new("space", BacklinkPeek, ctx),
         KeyBinding::new("escape", BacklinkClose, ctx),
     ]);
@@ -1779,10 +1780,10 @@ impl Editor {
         });
         let weak_open = cx.weak_entity();
         let open_entry = entry.clone();
-        let on_open: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
+        let on_open: Rc<dyn Fn(OpenDisposition, &mut Window, &mut App)> = Rc::new(move |disposition, window, cx| {
             let ent = open_entry.clone();
             let _ = weak_open.update(cx, |ed, cx| {
-                ed.follow_backlink_entry(&ent, OpenDisposition::Default, window, cx);
+                ed.follow_backlink_entry(&ent, disposition, window, cx);
             });
         });
         // An explicit preview can run inside this editor's update. Supply
@@ -2025,6 +2026,16 @@ impl Editor {
         }
     }
 
+    fn open_selected_backlink(&mut self, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.backlinks.card.as_ref()
+            && let Some(ix) = open.selected
+            && let Some(target) = self.backlinks.target_for_block(open.block_ix)
+            && let Some(entry) = flat_backlink_entry(target, ix).cloned()
+        {
+            self.follow_backlink_entry(&entry, disposition, window, cx);
+        }
+    }
+
     pub(crate) fn follow_backlink_entry(
         &mut self,
         entry: &BacklinkEntry,
@@ -2186,9 +2197,11 @@ impl Editor {
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |e, ev, window, cx| {
-                    e.follow_backlink_entry(&ent, OpenDisposition::of_click(ev), window, cx);
-                }))
+                .map(|d| {
+                    on_open_click(d, cx.listener(move |e, ev, window, cx| {
+                        e.follow_backlink_entry(&ent, OpenDisposition::of_click(ev), window, cx);
+                    }))
+                })
                 .flex()
                 .flex_col()
                 .gap(px(space::INSET_HAIR))
@@ -2325,13 +2338,10 @@ impl Editor {
                     e.step_backlink_selection(false, w, cx);
                 }))
                 .on_action(cx.listener(|e, _: &BacklinkOpen, w, cx| {
-                    if let Some(open) = e.backlinks.card.as_ref()
-                        && let Some(ix) = open.selected
-                        && let Some(target) = e.backlinks.target_for_block(open.block_ix)
-                        && let Some(entry) = flat_backlink_entry(target, ix).cloned()
-                    {
-                        e.follow_backlink_entry(&entry, OpenDisposition::Default, w, cx);
-                    }
+                    e.open_selected_backlink(OpenDisposition::Default, w, cx);
+                }))
+                .on_action(cx.listener(|e, _: &BacklinkOpenNewTab, w, cx| {
+                    e.open_selected_backlink(OpenDisposition::NewTab, w, cx);
                 }))
                 .on_action(cx.listener(|e, _: &BacklinkPeek, w, cx| {
                     if let Some(ix) = e.backlinks.card.as_ref().and_then(|c| c.selected) {

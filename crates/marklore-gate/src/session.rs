@@ -1781,10 +1781,10 @@ impl Shell {
             }
         }
         if !files.is_empty() {
-            let tabs_before = self.tabs.len();
+            let tabs_before: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
             self.open_paths(files, window, cx);
             if let Some(s) = s
-                && self.tabs.len() > tabs_before
+                && self.tabs.iter().any(|tab| !tabs_before.contains(&tab.id))
                 && !self.active_tab().is_some_and(|t| t.dirty)
             {
                 let _ = self.restore_open_note(s, window, cx);

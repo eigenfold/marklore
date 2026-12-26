@@ -24,7 +24,7 @@ use marklore_core::{Inline, Marks};
 use marklore_math::Formula;
 
 use crate::backlinks::BrokenMarks;
-use crate::editor::Editor;
+use crate::editor::{Editor, OpenDisposition};
 use crate::formula::paint_formula;
 mod highlights;
 pub(crate) mod linkhover;
@@ -2979,7 +2979,7 @@ impl Element for TextBlock {
         {
             let (editor, path, lay) = (editor.clone(), path.clone(), lay.clone());
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !editor.read(cx).takes_press_at(ev.position, window) {
+                if phase != DispatchPhase::Bubble || !matches!(ev.button, MouseButton::Left | MouseButton::Middle) || !editor.read(cx).takes_press_at(ev.position, window) {
                     return;
                 }
                 editor.update(cx, |e, _| e.sync_cached_hit_positions());
@@ -2998,19 +2998,19 @@ impl Element for TextBlock {
                     && !editor.read(cx).code_hides(&path, ev.position)
                 {
                     let local = ev.position - live_bounds.origin;
-                    let ctrl = ev.modifiers.control || ev.modifiers.platform;
+                    let disposition = OpenDisposition::of_press(ev);
                     let click_count = editor.read(cx).modes.preview_click_count(ev.button, ev.click_count);
-                    if (is_read || ctrl) && click_count == 1
+                    if (is_read || disposition == OpenDisposition::NewTab) && click_count == 1
                         && let Some((_, meta, _)) = lay.link_at(local)
                     {
-                        let dest = meta.dest.clone();
                         editor.update(cx, |e, cx| {
                             if !e.preview_hit_is_stale(paint_rev) {
-                                e.open_link(&dest, crate::editor::OpenDisposition::of(&ev.modifiers), window, cx);
+                                e.open_link(&meta.dest, disposition, window, cx);
                             }
                         });
                         return;
                     }
+                    if ev.button != MouseButton::Left { return; }
                     let (at, upstream) = lay.hit_for(local);
                     let formula = lay.formula_at(local).or_else(|| lay.footnote_ref_at(local));
                     editor.update(cx, |e, cx| {

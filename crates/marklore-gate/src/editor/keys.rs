@@ -315,7 +315,7 @@ impl Editor {
     }
 
     pub(super) fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.try_index_enter(window, cx) { return; }
+        if self.try_index_enter(OpenDisposition::Default, window, cx) { return; }
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
             return;
@@ -402,6 +402,7 @@ impl Editor {
     }
 
     pub(super) fn mod_enter(&mut self, _: &ModEnter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.try_index_enter(OpenDisposition::NewTab, window, cx) { return; }
         self.modified_enter(false, window, cx);
     }
 

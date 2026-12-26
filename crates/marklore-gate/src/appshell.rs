@@ -703,12 +703,13 @@ impl Shell {
             }
             return Ok(Some(id));
         }
-        self.check_tab_limit()?;
+        let gives_way = self.giving_way(disposition, opener, window, cx);
+        self.check_tab_limit(gives_way)?;
         let tab = if folder { self.make_generated_folder_tab(path, cx).0 } else { self.build_file_tab(&path, cx)? };
         if let (Some(anchor), Some(ed)) = (&anchor, tab.editor()) {
             ed.update(cx, |ed, _| ed.set_pending_heading(anchor.clone()));
         }
-        let id = self.place_tab(tab, disposition, opener, window, cx);
+        let id = self.place_tab(tab, gives_way, opener, window, cx);
         if anchor.is_some() && self.active_tab().is_some_and(|tab| tab.id == id) {
             self.nav_history.update(self.nav_entry(anchor, cx));
             window.refresh();
@@ -753,8 +754,10 @@ impl Shell {
         self.active_tab().map_or(Opener::Elsewhere, |tab| Opener::Tab(tab.id))
     }
 
-    fn check_tab_limit(&self) -> Result<(), String> {
-        if self.note_tab_count() < MAX_TABS {
+    /// Room for one more note, once the tab giving way is gone.
+    fn check_tab_limit(&self, gives_way: Option<usize>) -> Result<(), String> {
+        let freed = gives_way.is_some_and(|ix| self.tabs[ix].is_countable());
+        if self.note_tab_count() - usize::from(freed) < MAX_TABS {
             return Ok(());
         }
         Err(t("最多同时打开 100 个标签页，请先关闭一些笔记。").into())
@@ -772,27 +775,47 @@ impl Shell {
         from_start.then_some(ix)
     }
 
-    /// Puts a new tab into the strip and to the front; behind the start page
-    /// that keeps its tab.
-    fn place_tab(&mut self, tab: Tab, disposition: OpenDisposition, opener: Opener, window: &mut Window, cx: &mut Context<Self>) -> TabId {
-        let id = tab.id;
+    /// The tab in front, when what is opened takes its place: the start page
+    /// for what is opened from it and, where notes open in the current tab, any
+    /// that closing would ask nothing about. Text still in a field is taken
+    /// over first, as closing does.
+    fn giving_way(&mut self, disposition: OpenDisposition, opener: Opener, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        if disposition == OpenDisposition::NewTab {
+            return None;
+        }
         let start = self.start_giving_way(opener);
-        let behind = start.is_some() && disposition == OpenDisposition::NewTab;
-        let ix = match (start, opener) {
-            (Some(ix), _) if !behind => {
-                let old = std::mem::replace(&mut self.tabs[ix], tab).id;
-                self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old);
+        if start.is_some() || !crate::settings::with_current(|s| s.open_in_current_tab) || self.has_pending_save_close() {
+            return start;
+        }
+        let front = self.active_tab()?.id;
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |ed, cx| ed.commit_before_leaving(window, cx));
+        }
+        self.index_of_tab(front).filter(|&ix| !self.tabs[ix].has_changes(cx))
+    }
+
+    /// Puts a new tab to the front, in the place of the one giving way or into
+    /// the strip; behind the start page that keeps its tab.
+    fn place_tab(&mut self, tab: Tab, gives_way: Option<usize>, opener: Opener, window: &mut Window, cx: &mut Context<Self>) -> TabId {
+        let id = tab.id;
+        let behind = gives_way.is_none() && self.start_giving_way(opener).is_some();
+        let ix = match (gives_way, opener) {
+            (Some(ix), _) => {
+                self.replace_tab(ix, tab, window, cx);
                 ix
             }
-            (_, Opener::After(prev)) | (Some(_), Opener::Tab(prev)) => self.insert_tab_after(prev, tab),
+            (None, Opener::After(prev)) => self.insert_tab_after(prev, tab),
+            (None, Opener::Tab(prev)) if behind => self.insert_tab_after(prev, tab),
             (None, Opener::Tab(prev)) => {
                 crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, Some(prev), &mut self.active)
             }
-            (_, Opener::Elsewhere) => {
+            (None, Opener::Elsewhere) => {
                 crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, None, &mut self.active)
             }
         };
-        self.follow_disk(cx);
+        if gives_way.is_none() {
+            self.follow_disk(cx);
+        }
         if behind {
             self.schedule_session_save(cx);
             cx.notify();
@@ -800,6 +823,27 @@ impl Shell {
             self.activate(ix, window, cx);
         }
         id
+    }
+
+    /// Closes the tab at `ix`, the one in front, and puts `tab` into its place
+    /// and group. The history keeps the note and where it was read.
+    fn replace_tab(&mut self, ix: usize, mut tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_proposal_review(window, cx);
+        if let (Some(entry), Some(ed)) = (self.nav_entry(None, cx), self.editor().cloned()) {
+            let note = entry.target.clone();
+            self.nav_history.update(Some(entry));
+            if matches!(note, crate::history::NavTarget::Untitled(_)) {
+                self.nav_history.remove(&note);
+            }
+            let app: &App = cx;
+            let ed = ed.read(app);
+            self.nav_history.reanchor(&note, |anchor| ed.anchor_out_of_source(anchor, app));
+        }
+        self.clear_closing_tab(ix, window, cx);
+        tab.group_id = self.tabs[ix].group_id.clone();
+        let closed = std::mem::replace(&mut self.tabs[ix], tab);
+        self.active = None;
+        self.forget_closed_tab(closed, cx);
     }
 
     /// `tab` right after `prev`, or after the end of its group.
@@ -939,7 +983,9 @@ impl Shell {
         if self.shell_busy(cx) {
             return;
         }
-        if let Err(e) = self.check_tab_limit() {
+        let opener = self.front_opener();
+        let gives_way = self.start_giving_way(opener).filter(|_| disposition == OpenDisposition::Default);
+        if let Err(e) = self.check_tab_limit(gives_way) {
             self.show_toast(e, false, cx);
             return;
         }
@@ -958,7 +1004,7 @@ impl Shell {
         let editor = self.make_editor(path.clone(), initial_text, None, cx);
         let tab = self.make_editor_tab(path, editor.clone(), true, cx);
         editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, window, cx));
-        self.place_tab(tab, disposition, self.front_opener(), window, cx);
+        self.place_tab(tab, gives_way, opener, window, cx);
     }
 
     /// `Ctrl+S` (every frame of the note: Edit, Read, Source): the note
@@ -2216,6 +2262,13 @@ mod tests {
         enum Press {
             Plain,
             Ctrl,
+            Middle,
+        }
+
+        fn opens_in_current_tab(on: bool) {
+            let mut settings = crate::settings::current();
+            settings.open_in_current_tab = on;
+            crate::settings::set(settings);
         }
 
         struct Desk<'a> {
@@ -2226,6 +2279,7 @@ mod tests {
 
         impl Drop for Desk<'_> {
             fn drop(&mut self) {
+                opens_in_current_tab(false);
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
         }
@@ -2300,7 +2354,7 @@ mod tests {
 
             fn press(&mut self, at: Point<Pixels>, press: Press) {
                 let modifiers = Modifiers { control: press == Press::Ctrl, ..Default::default() };
-                let button = MouseButton::Left;
+                let button = if press == Press::Middle { MouseButton::Middle } else { MouseButton::Left };
                 self.vcx.simulate_mouse_move(at, None, modifiers);
                 self.vcx.simulate_mouse_down(at, button, modifiers);
                 self.vcx.simulate_mouse_up(at, button, modifiers);
@@ -2329,6 +2383,42 @@ mod tests {
                     let ed = s.editor().unwrap().clone();
                     ed.update(cx, |e, cx| e.set_mode(mode, w, cx));
                 });
+            }
+
+            /// Puts the focus into the note in front.
+            fn focus(&mut self) {
+                self.act(|s, w, cx| {
+                    let focus = s.editor().unwrap().read(cx).focus.clone();
+                    w.focus(&focus, cx);
+                });
+            }
+
+            fn keys(&mut self, keys: &str) {
+                self.vcx.simulate_keystrokes(keys);
+                self.draw();
+            }
+
+            /// The only row of the folder page in front.
+            fn index_row(&mut self) -> (String, Point<Pixels>) {
+                self.with(|s, _, cx| {
+                    let ed = s.editor().unwrap().read(cx);
+                    let bounds = ed.index_view.as_ref().unwrap().shot_bounds.borrow();
+                    assert_eq!(bounds.rows.len(), 1);
+                    let (id, row) = bounds.rows.iter().next().unwrap();
+                    (id.clone(), row.center())
+                })
+            }
+
+            fn text(&mut self) -> String {
+                self.with(|s, _, cx| s.editor().unwrap().read(cx).file_text())
+            }
+
+            /// What the watcher tells after `note` got `text` from outside.
+            fn changed(&self, note: &str, text: &str) -> crate::watch::Batch {
+                let path = self.path(note);
+                std::fs::write(&path, text).unwrap();
+                let change = crate::watch::Change { path, action: crate::watch::Action::Modified };
+                crate::watch::Batch { changes: vec![change], ..Default::default() }
             }
 
             /// Unsaved text in the note in front.
@@ -2506,6 +2596,218 @@ mod tests {
             assert_eq!(desk.with(|s, _, _| (s.tabs.len(), s.toast.is_some())), (MAX_TABS, true));
             desk.act(|s, w, cx| s.open(&open, OpenDisposition::Default, w, cx));
             assert_eq!(desk.with(|s, _, _| s.active), Some(3));
+        }
+
+        #[test]
+        fn in_the_current_tab_a_note_takes_the_place_of_the_one_in_front() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("in-place", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("a.md", Press::Plain);
+            desk.tree("d.md", Press::Ctrl);
+            assert_eq!(desk.strip(), "a *d");
+            // Open in another tab: that one comes to the front.
+            desk.tree("a.md", Press::Plain);
+            assert_eq!(desk.strip(), "*a d");
+            desk.group();
+            desk.mode(Mode::Read);
+            desk.link(2, Press::Plain);
+            assert_eq!(desk.strip(), "*c/g d");
+            desk.tree("e.md", Press::Plain);
+            assert_eq!(desk.strip(), "*e/g d");
+
+            // With unsaved text it stays.
+            desk.write("# E\n\nunsaved\n");
+            desk.tree("a.md", Press::Plain);
+            assert_eq!(desk.strip(), "e+/g d *a");
+            desk.mode(Mode::Read);
+            desk.link(3, Press::Plain);
+            assert_eq!(desk.strip(), "e+/g d *sub");
+            // The start page and a folder page as well as a note.
+            desk.act(|s, w, cx| s.open_start_tab(w, cx));
+            desk.tree("b.md", Press::Plain);
+            assert_eq!(desk.strip(), "e+/g d sub *b");
+            desk.tree("d.md", Press::Plain);
+            desk.act(|s, w, cx| s.close(2, w, cx));
+            assert_eq!(desk.strip(), "e+/g *d b");
+
+            // Of several files the first; the others get tabs.
+            let files = ["a.md", "c.md"].map(|note| desk.path(note)).to_vec();
+            desk.act(|s, w, cx| s.open_paths(files, w, cx));
+            assert_eq!(desk.with(|s, _, _| s.tabs.len()), 4);
+            assert!(!desk.strip().contains('d'));
+        }
+
+        #[test]
+        fn ctrl_and_the_middle_button_open_a_new_tab() {
+            for current in [false, true] {
+                let mut cx = TestAppContext::single();
+                let mut desk = Desk::new(&format!("new-tab-{current}"), &mut cx);
+                opens_in_current_tab(current);
+                desk.tree("a.md", Press::Plain);
+                desk.tree("d.md", Press::Ctrl);
+                assert_eq!(desk.strip(), "a *d");
+                desk.tree("a.md", Press::Plain);
+                desk.tree("c.md", Press::Middle);
+                assert_eq!(desk.strip(), "a d *c");
+                desk.tree("sub", Press::Middle);
+                assert_eq!(desk.strip(), "a d *c");
+                desk.tree("a.md", Press::Plain);
+                desk.mode(Mode::Read);
+                desk.link(0, Press::Middle);
+                assert_eq!(desk.strip(), "a d c *b");
+                desk.tree("a.md", Press::Plain);
+                desk.mode(Mode::Edit);
+                desk.link(3, Press::Middle);
+                assert_eq!(desk.strip(), "a d c b *sub");
+                let (_, row) = desk.index_row();
+                desk.press(row, Press::Middle);
+                assert_eq!(desk.strip(), "a d c b sub *f");
+            }
+        }
+
+        #[test]
+        fn ctrl_enter_opens_a_new_tab() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("ctrl-enter", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("a.md", Press::Plain);
+            desk.act(|s, w, cx| {
+                let focus = s.tree.as_ref().unwrap().focus.clone();
+                w.focus(&focus, cx);
+            });
+            desk.keys("down ctrl-enter");
+            assert_eq!(desk.strip(), "a *b");
+            // The third link of a note being read.
+            desk.tree("a.md", Press::Plain);
+            desk.mode(Mode::Read);
+            desk.focus();
+            desk.keys("tab tab tab ctrl-enter");
+            assert_eq!(desk.strip(), "a b *c");
+            // A row of a folder page.
+            desk.tree("a.md", Press::Plain);
+            desk.link(3, Press::Plain);
+            assert_eq!(desk.strip(), "*sub b c");
+            let (id, _) = desk.index_row();
+            desk.focus();
+            desk.act(|s, _, cx| {
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, _| e.index_view.as_mut().unwrap().focused_ix_id = Some(id));
+            });
+            desk.keys("ctrl-enter");
+            assert_eq!(desk.strip(), "sub b c *f");
+        }
+
+        #[test]
+        fn back_brings_a_replaced_note_to_its_place() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("back", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("a.md", Press::Plain);
+            desk.mode(Mode::Read);
+            desk.link(1, Press::Plain);
+            desk.draw();
+            assert_eq!(desk.strip(), "*b");
+            let place = |desk: &mut Desk| desk.with(|s, _, cx| s.nav_entry(None, cx).unwrap().anchor.block);
+            let two = place(&mut desk);
+            assert!(two > 0);
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            assert_eq!(desk.strip(), "*a");
+            desk.act(|s, w, cx| s.travel_history(1, w, cx));
+            desk.draw();
+            assert_eq!(desk.strip(), "*b");
+            assert_eq!(place(&mut desk), two);
+
+            // Unsaved text in front: the note of the step gets a tab.
+            desk.write("# B\n\nunsaved\n");
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            assert_eq!(desk.strip(), "b+ *a");
+            desk.act(|s, w, cx| s.travel_history(1, w, cx));
+            assert_eq!(desk.strip(), "*b+ a");
+        }
+
+        #[test]
+        fn back_follows_a_replaced_note_moved_or_trashed() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("back-moved", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("a.md", Press::Plain);
+            desk.tree("b.md", Press::Plain);
+            assert_eq!(desk.strip(), "*b");
+            desk.moved("a.md", "sub/a2.md");
+            desk.act(|s, w, cx| s.travel_history(-1, w, cx));
+            assert_eq!(desk.strip(), "*a2");
+            desk.tree("c.md", Press::Plain);
+            assert_eq!(desk.strip(), "*c");
+            let gone = desk.path("sub/a2.md");
+            desk.act(|s, w, cx| s.close_trashed_tabs(&gone, w, cx));
+            assert!(!desk.with(|s, _, cx| s.can_navigate(-1, cx)));
+        }
+
+        #[test]
+        fn a_note_opened_again_follows_the_disk_and_the_tree() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("again", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("a.md", Press::Plain);
+            desk.tree("c.md", Press::Plain);
+            desk.tree("a.md", Press::Plain);
+            assert_eq!(desk.strip(), "*a");
+            let batch = desk.changed("a.md", "# A\n\nfrom outside\n");
+            desk.act(|s, w, cx| s.on_disk_batch(batch, w, cx));
+            assert_eq!(desk.text(), "# A\n\nfrom outside\n");
+            desk.moved("a.md", "sub/a2.md");
+            assert_eq!(desk.strip(), "*a2");
+
+            // The note is replaced while its new text is still being read.
+            let batch = desk.changed("sub/a2.md", "# A\n\nlater\n");
+            let c = desk.path("c.md");
+            desk.act(|s, w, cx| {
+                s.on_disk_batch(batch, w, cx);
+                s.open(&c, OpenDisposition::Default, w, cx);
+            });
+            assert_eq!((desk.strip().as_str(), desk.text().as_str()), ("*c", "# C\n\ntext\n"));
+        }
+
+        #[test]
+        fn a_note_being_saved_keeps_its_tab() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("saving", &mut cx);
+            opens_in_current_tab(true);
+            desk.tree("c.md", Press::Plain);
+            desk.write("# C\n\nsaved\n");
+            let d = desk.path("d.md");
+            desk.act(|s, w, cx| {
+                s.save_active(w, cx);
+                s.open(&d, OpenDisposition::Default, w, cx);
+            });
+            assert_eq!((desk.strip().as_str(), desk.text().as_str()), ("c *d", "# D\n\ntext\n"));
+            assert_eq!(std::fs::read_to_string(desk.path("c.md")).unwrap(), "# C\n\nsaved\n");
+        }
+
+        #[test]
+        fn a_replacement_is_kept_in_the_session_and_within_the_limit() {
+            let mut cx = TestAppContext::single();
+            let mut desk = Desk::new("session", &mut cx);
+            let notes: Vec<_> = (0..MAX_TABS).map(|n| desk.path(&format!("sub/n{n:03}.md"))).collect();
+            for note in &notes {
+                std::fs::write(note, "text\n").unwrap();
+            }
+            desk.act(|s, w, cx| s.open_paths(notes.clone(), w, cx));
+            opens_in_current_tab(true);
+            let d = desk.path("d.md");
+            desk.act(|s, w, cx| {
+                s.disk.session_on = true;
+                s.disk.session_debounce = None;
+                s.open(&d, OpenDisposition::Default, w, cx);
+                assert!(s.disk.session_debounce.take().is_some());
+                s.disk.session_on = false;
+            });
+            assert_eq!(desk.with(|s, _, _| (s.tabs.len(), s.active, s.toast.is_none())), (MAX_TABS, Some(MAX_TABS - 1), true));
+            let session = desk.with(|s, _, cx| s.capture_session(cx)).unwrap();
+            assert_eq!(session.tabs.len(), MAX_TABS);
+            assert!(session.tabs.last().is_some_and(|tab| same_path(&tab.path, &d)));
+            assert!(session.active.is_some_and(|path| same_path(&path, &d)));
         }
     }
 }

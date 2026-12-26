@@ -195,6 +195,15 @@ impl NavigationHistory {
         }
     }
 
+    /// `note` will open anew: `to` gives the places that show it there.
+    pub fn reanchor(&mut self, note: &NavTarget, to: impl Fn(&NavAnchor) -> Option<NavAnchor>) {
+        for entry in self.entries.iter_mut().filter(|e| e.target == *note) {
+            if let Some(anchor) = to(&entry.anchor) {
+                entry.anchor = anchor;
+            }
+        }
+    }
+
     /// Notes and folders were renamed or moved: `to` gives the new path.
     pub fn follow_moves(&mut self, to: impl Fn(&Path) -> Option<PathBuf>) {
         for entry in &mut self.entries {

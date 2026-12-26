@@ -356,6 +356,8 @@ mod suite {
         assert_eq!(plan_nav_key(&rows, Some(0), NavKey::Enter, is_exp), NavOutcome::Toggle(0));
         assert_eq!(plan_nav_key(&rows, Some(4), NavKey::Enter, is_exp), NavOutcome::Toggle(4));
         assert_eq!(plan_nav_key(&rows, Some(2), NavKey::Enter, is_exp), NavOutcome::OpenNote(2));
+        assert_eq!(plan_nav_key(&rows, Some(2), NavKey::OpenNewTab, is_exp), NavOutcome::OpenNote(2));
+        assert_eq!(plan_nav_key(&rows, Some(0), NavKey::OpenNewTab, is_exp), NavOutcome::None);
     }
 
     #[test]
@@ -1265,6 +1267,8 @@ mod suite {
         assert_eq!(NavKey::from_keystroke(&ks("left")), Some(NavKey::Left));
         assert_eq!(NavKey::from_keystroke(&ks("right")), Some(NavKey::Right));
         assert_eq!(NavKey::from_keystroke(&ks("enter")), Some(NavKey::Enter));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(NavKey::from_keystroke(&ks("ctrl-enter")), Some(NavKey::OpenNewTab));
         for unhandled in ["home", "end", "pageup", "pagedown", "ctrl-up", "alt-left"] {
             assert_eq!(NavKey::from_keystroke(&ks(unhandled)), None, "{unhandled} must not map to NavKey");
         }

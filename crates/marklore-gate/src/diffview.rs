@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use gpui::prelude::*;
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 use marklore_core::edit::{Step, TextPath};
 use marklore_core::{Document, diffview, library};
 
@@ -366,6 +366,15 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// A place kept while Source was shown counts lines; a note opens as
+    /// blocks. The same place in blocks.
+    pub(crate) fn anchor_out_of_source(&self, anchor: &crate::history::NavAnchor, cx: &App) -> Option<crate::history::NavAnchor> {
+        let source = self.modes.source.as_ref().filter(|_| self.modes.is_source() && anchor.caret_path.is_none())?.read(cx);
+        let at = source.buf.starts.get(anchor.block).copied()?;
+        let block = self.block_for_source_offset(at, source.text().len());
+        Some(crate::history::NavAnchor { block, offset_y: 0.0, ..anchor.clone() })
     }
 
     fn jump_source_to_offset(

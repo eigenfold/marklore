@@ -10,7 +10,7 @@ use gpui::{
 use marklore_core::index_list::{self, Place as IndexPlace};
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
-use crate::editor::{Editor, OpenDisposition};
+use crate::editor::{Editor, OpenDisposition, on_open_click};
 use crate::find::{HitSpan, current_match_bg, match_bg};
 use crate::floating::{FloatSpec, Side, place_floating, record_bounds};
 use crate::icons::{self, Icon};
@@ -1354,7 +1354,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 });
             }
         })
-        .on_click(move |ev: &ClickEvent, window, cx| {
+        .map(|d| on_open_click(d, move |ev: &ClickEvent, window, cx| {
             // A moved row let go over its old place: the page ends the move.
             if ed_row_click.read(cx).is_moving_index_row() {
                 return;
@@ -1369,9 +1369,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 let edit_now =
                     e.modes.mode == crate::modes::Mode::Edit && !e.is_diff() && row_own;
                 if edit_now {
-                    if !row_missing
-                        && (ev.modifiers().control || ev.modifiers().platform)
-                    {
+                    if !row_missing && OpenDisposition::of_click(ev) == OpenDisposition::NewTab {
                         actions::open_index_target(e, 
                             row_path.clone(),
                             Some(row_owner_folder.clone()),
@@ -1412,7 +1410,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     cx.notify();
                 }
             });
-        })
+        }))
         .child(twisty)
         .children(folder_icon_el)
         .child(center_slot)
@@ -1887,7 +1885,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
                 });
             }
         })
-        .on_click(move |ev, window, cx| {
+        .map(|d| on_open_click(d, move |ev, window, cx| {
             if ed_o.read(cx).is_moving_index_row() {
                 return;
             }
@@ -1905,7 +1903,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
                     cx,
                 );
             });
-        })
+        }))
         .children(folder_icon_el)
         .child(title_el)
         .children(edit_actions);

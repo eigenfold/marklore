@@ -12,6 +12,7 @@ use super::{
     LibraryRoots, Tree, TreeDrop, TreeEditing, css, folder_index_button_label, icons,
     render_tree_row, space, tree_row_path,
 };
+use crate::editor::OpenDisposition;
 use crate::motion;
 use crate::shell::Shell;
 use crate::theme::Palette;
@@ -406,9 +407,19 @@ fn tree_row_press_target(
     Some(TreePressTarget::Row(row.entry.path.clone()))
 }
 
-fn handle_tree_row_left_click(
+/// The row of a note at `pos`.
+fn note_row_at(state: &Shell, list_bounds: Bounds<Pixels>, scroll_y: Pixels, pos: Point<Pixels>) -> Option<TreePressTarget> {
+    let tree = state.tree.as_ref()?;
+    let ix = row_ix_at(list_bounds, scroll_y, pos, tree.rows.len())?;
+    let target = tree_row_press_target(state, ix, pos, list_bounds)?;
+    let row = &tree.rows[ix];
+    (!row.separator && !row.entry.directory).then_some(target)
+}
+
+fn handle_tree_row_click(
     shell: &Entity<Shell>,
     target: TreePressTarget,
+    disposition: OpenDisposition,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -452,7 +463,7 @@ fn handle_tree_row_left_click(
             if plan == TreeRowClick::ToggleTop {
                 shell.toggle_tree_folder(&path, cx);
             } else if plan == TreeRowClick::OpenNote {
-                shell.open(&path, crate::editor::OpenDisposition::Default, window, cx);
+                shell.open(&path, disposition, window, cx);
             }
             if let Some(tree) = &shell.tree {
                 window.focus(&tree.focus, cx);
@@ -585,6 +596,10 @@ impl Render for TreeListView {
             wheel_handle.clone(),
             wheel_handle.clone(),
         );
+        let (bounds_mid_dn, bounds_mid_up) = (self.list_bounds.clone(), self.list_bounds.clone());
+        let (scroll_mid_dn, scroll_mid_up) = (wheel_handle.clone(), wheel_handle.clone());
+        let (press_mid_dn, press_mid_up) = (self.press_target.clone(), self.press_target.clone());
+        let (shell_mid_dn, shell_mid_up) = (shell.clone(), shell.clone());
         let (shell_dn, shell_up, shell_rt, shell_mv) =
             (shell.clone(), shell.clone(), shell.clone(), shell);
         let (press_dn, press_up, press_mv) = (
@@ -707,7 +722,26 @@ impl Render for TreeListView {
                     cx.notify(view_id);
                 }
                 if matched {
-                    handle_tree_row_left_click(&shell_up, target, window, cx);
+                    handle_tree_row_click(&shell_up, target, OpenDisposition::of(&ev.modifiers), window, cx);
+                }
+            })
+            // The middle button opens a note in a new tab.
+            .on_mouse_down(MouseButton::Middle, move |ev, _, cx| {
+                let target = bounds_mid_dn
+                    .get()
+                    .filter(|_| !cx.has_active_drag())
+                    .and_then(|bounds| note_row_at(shell_mid_dn.read(cx), bounds, scroll_mid_dn.offset().y, ev.position));
+                *press_mid_dn.borrow_mut() = target.map(|target| (target, ev.position));
+            })
+            .on_mouse_up(MouseButton::Middle, move |ev, window, cx| {
+                let Some((target, _)) = press_mid_up.borrow_mut().take() else {
+                    return;
+                };
+                let released = bounds_mid_up
+                    .get()
+                    .and_then(|bounds| note_row_at(shell_mid_up.read(cx), bounds, scroll_mid_up.offset().y, ev.position));
+                if released.as_ref() == Some(&target) {
+                    handle_tree_row_click(&shell_mid_up, target, OpenDisposition::NewTab, window, cx);
                 }
             })
             .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
