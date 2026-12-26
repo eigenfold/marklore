@@ -302,6 +302,7 @@ pub(crate) struct NotePeekHost {
     pub active_note_info: Rc<dyn Fn(&App) -> (Option<PathBuf>, bool, bool)>,
     pub on_insert_link: Rc<dyn Fn(String, String, &mut Window, &mut App) -> bool>,
     pub snap_guides: Rc<dyn Fn(f32, &App) -> float_win::SnapGuides>,
+    pub settings_path: PathBuf,
 }
 
 pub(super) fn place_peek_spec(mut spec: FloatSpec<'_>) -> (f32, f32, f32, f32) {
@@ -924,6 +925,18 @@ impl NotePeek {
             let sz = self.preview_size as f32;
             let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
             loaded.places = Arc::new(sections::places(&blocks, sz));
+            let hints = preview_height_hints(
+                &loaded.doc,
+                &loaded.places,
+                &loaded.footnotes,
+                sz,
+                self.style.line_height,
+                PREVIEW_HINT_COL_W,
+                loaded.is_footnote_preview,
+            );
+            crate::scrollbar::set_item_height_hints(&loaded.list, hints);
+            loaded.user_scrolled.set(true);
+            loaded.align_pending.set(false);
             loaded.list.remeasure();
         }
         cx.notify();
@@ -1610,8 +1623,7 @@ impl NotePeek {
             Some(live) => live,
             None => (self.host.on_open_tab_doc)(&resolved_path, is_line_col, cx),
         };
-        if let Some(mut live) = live {
-            live.same_scale = (f32::from(self.style.size) - self.preview_size as f32).abs() < 0.01;
+        if let Some(live) = live {
             let sync_cache_hit = cached_for_note.as_ref().is_some_and(|c| {
                 !c.is_partial
                     && c.key
@@ -2073,21 +2085,13 @@ impl NotePeek {
             (cur as i16 + delta)
                 .clamp(crate::settings::PREVIEW_SIZE_MIN as i16, crate::settings::PREVIEW_SIZE_MAX as i16) as u16
         };
-        if next != self.preview_size || next != cur {
-            self.preview_size = next;
-            if next != cur {
-                let _ = crate::settings::save_preview_size(&crate::settings_path(), next);
-            }
-            if let Some(loaded) = &mut self.loaded {
-                let sz = next as f32;
-                let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
-                loaded.places = Arc::new(sections::places(&blocks, sz));
-                loaded.user_scrolled.set(true);
-                loaded.align_pending.set(false);
-                loaded.list.remeasure();
-            }
-            cx.notify();
+        if next == cur {
+            return;
         }
+        if let Err(e) = crate::settings::save_preview_size(&self.host.settings_path, next) {
+            (self.host.on_toast)(marklore_core::i18n::tf!("保存设置失败：{e}", e => e), cx);
+        }
+        self.apply_settings(self.style.clone(), next, cx);
     }
 
     pub(crate) fn copy_selection(peek: &Entity<Self>, cx: &mut App) -> Option<String> {

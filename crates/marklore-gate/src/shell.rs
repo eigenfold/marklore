@@ -164,7 +164,7 @@ impl Shell {
                 cx,
             )
         });
-        let note_peek = Self::build_note_peek(style.clone(), cx);
+        let note_peek = Self::build_note_peek(style.clone(), settings.clone(), cx);
         let mut shell = Self {
             tree: None, library_index: None, search: None, tabs: Vec::new(), tab_groups: Vec::new(), group_seq: 0, active: None, tab_scroll: ScrollHandle::new(),
             tab_ext: crate::tabbar_ext::TabExtraState::new(cx.weak_entity(), cx), sidebar_visible, last_library_side, outline_view, outline_visible,

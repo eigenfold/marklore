@@ -246,7 +246,8 @@ impl NotePeek {
             self.zoom_buttons.borrow_mut().clear();
             self.header_buttons.borrow_mut().clear();
         }
-        let body_h = (card_h - (crate::shell_style::ui_scale().card_header_h + crate::shell_style::ui_scale().peek_footer_h)).max(120.0);
+        let ui = crate::shell_style::ui_scale();
+        let body_h = (card_h - ui.card_header_h - ui.peek_footer_h).max(0.0);
         self.card_viewport_h.set(body_h);
 
         let card_focused = self.card_focus.is_focused(window);
@@ -1454,6 +1455,7 @@ mod tests {
                     true
                 }),
                 snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path: PathBuf::new(),
             };
             let peek = cx.new(|cx| {
                 let mut pk = NotePeek::new(style, host, cx);
@@ -1479,14 +1481,14 @@ mod tests {
             painted.size,
             size(
                 px(220.0),
-                px(crate::ctxmenu::PAD * 2.0 + 3.0 * crate::ctxmenu::ROW_H),
+                px(crate::ctxmenu::PAD * 2.0 + 3.0 * crate::ctxmenu::row_h()),
             )
         );
 
         // With no selection in peek body, rows 0 and 1 are disabled and row 2 is enabled.
         let row0 = point(
             painted.center().x,
-            painted.top() + px(crate::ctxmenu::PAD + crate::ctxmenu::ROW_H * 0.5),
+            painted.top() + px(crate::ctxmenu::PAD + crate::ctxmenu::row_h() * 0.5),
         );
         vcx.simulate_mouse_move(row0, None, gpui::Modifiers::default());
         assert_eq!(
@@ -1496,7 +1498,7 @@ mod tests {
 
         let row2 = point(
             painted.center().x,
-            painted.top() + px(crate::ctxmenu::PAD + crate::ctxmenu::ROW_H * 2.5),
+            painted.top() + px(crate::ctxmenu::PAD + crate::ctxmenu::row_h() * 2.5),
         );
         vcx.simulate_mouse_move(row2, None, gpui::Modifiers::default());
         assert_eq!(
@@ -1549,6 +1551,7 @@ mod tests {
                 active_note_info: Rc::new(|_| (None, true, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path: PathBuf::new(),
             };
             let peek = cx.new(|cx| {
                 let mut pk = NotePeek::new(style, host, cx);
@@ -1767,6 +1770,7 @@ mod tests {
                 active_note_info: Rc::new(|_| (Some(PathBuf::from("Active.md")), true, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path: PathBuf::new(),
             };
             let peek = cx.new(|cx| {
                 let mut pk = NotePeek::new(style, host, cx);

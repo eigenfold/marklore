@@ -1596,7 +1596,11 @@ impl Shell {
         (!tab_ed.is_diff()).then(|| crate::linkpreview::LivePreviewDoc::of(tab_ed, need_source))
     }
 
-    pub(super) fn build_note_peek(style: TextStyle, cx: &mut Context<Self>) -> Entity<crate::linkpreview::NotePeek> {
+    pub(super) fn build_note_peek(
+        style: TextStyle,
+        settings_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::linkpreview::NotePeek> {
         let weak_peek = cx.weak_entity();
         let peek = cx.new(|cx| {
             let w_tab = weak_peek.clone();
@@ -1688,6 +1692,7 @@ impl Shell {
                             .map(|s| s.read(cx).peek_snap_guides(viewport))
                             .unwrap_or_default()
                     }),
+                    settings_path,
                 },
                 cx,
             )

@@ -39,11 +39,11 @@ pub(crate) fn footnotes_now(ed: &Editor) -> Arc<FootnoteIndex> {
 
 pub(crate) struct LivePreviewDoc {
     pub doc: Document,
-    pub places: Vec<Place>,
+    /// The editor's own, and the text size they are for, while they are up to date.
+    pub places: Option<(f32, Vec<Place>)>,
     pub footnotes: Arc<FootnoteIndex>,
     pub doc_rev: u64,
     pub draft: bool,
-    pub same_scale: bool,
     pub source: Option<String>,
 }
 
@@ -52,11 +52,10 @@ impl LivePreviewDoc {
     pub(crate) fn of(ed: &Editor, need_source: bool) -> Self {
         Self {
             doc: ed.doc.clone(),
-            places: ed.places.clone(),
+            places: ed.places_now(),
             footnotes: footnotes_now(ed),
             doc_rev: ed.doc_rev(),
             draft: ed.is_dirty(),
-            same_scale: true,
             source: need_source.then(|| ed.doc.save()),
         }
     }
@@ -936,12 +935,11 @@ pub(super) fn prepare_live_preview_payload(
         Some(b) => (b, true, 0.0),
         None => {
             let doc = Arc::new(live.doc);
-            let places = if live.same_scale {
-                Arc::new(live.places)
-            } else {
-                let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
-                Arc::new(sections::places(&blocks, preview_px))
+            let places = match live.places {
+                Some((at_px, places)) if at_px == preview_px => places,
+                _ => sections::places(&doc.blocks.iter().map(|e| &e.block).collect::<Vec<_>>(), preview_px),
             };
+            let places = Arc::new(places);
             let footnotes = live.footnotes;
             let (b, hms) = build_bundle_from_doc(
                 key,

@@ -1,6 +1,15 @@
 use super::*;
 
 impl Editor {
+    /// The places of the blocks and the text size they are for, unless the text
+    /// or a setting changed since they were laid out.
+    pub(crate) fn places_now(&self) -> Option<(f32, Vec<crate::sections::Place>)> {
+        let font_px = f32::from(self.style.size);
+        (self.places_rev == self.doc_rev
+            && self.places_cache.matches(font_px, crate::settings::revision(), self.doc.blocks.len()))
+        .then(|| (font_px, self.places.clone()))
+    }
+
     fn text_block(&self, this: &Entity<Editor>, path: TextPath, style: TextStyle) -> AnyElement {
         let el = TextBlock::new(this.clone(), path.clone(), style)
             .aligned(crate::rawdraw::html::wrap_text_align())
