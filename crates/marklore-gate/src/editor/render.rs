@@ -1220,7 +1220,7 @@ impl Render for Editor {
                             .children(self.render_link_box(window, cx))
                             .children(self.render_link_picker(window, cx))
                             .children(self.render_ctx_menu(window, cx))
-                            .children(self.render_index_overlays(&this, window, cx))
+                            .children(self.render_index_overlays(&this, cx))
                             .children(self.render_breadcrumb_menu(&this, window, cx))
                             .children(self.render_link_tooltip(window, cx))
                             .children(self.render_backlinks_card(window, cx))

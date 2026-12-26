@@ -1019,11 +1019,14 @@ impl StartContents {
         self.focus.clone()
     }
 
-    /// The start page left the window: what is shown next time is read again.
+    /// The start page left the window: it stops scrolling, and what is shown next time is read again.
     pub(crate) fn hidden(&mut self, cx: &mut Context<Self>) {
-        if !self.stale
-            && let Some((peek, _)) = &self.peek
-        {
+        if self.stale {
+            return;
+        }
+        self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
+        if let Some((peek, _)) = &self.peek {
             // Called while the window is drawn: the card goes with the next frame.
             let (peek, list) = (peek.clone(), cx.entity_id());
             cx.defer(move |cx| peek.update(cx, |p, cx| p.close_contents(Some(list), cx)));
@@ -3378,6 +3381,33 @@ mod tests {
         let unlisted = |title: &str| rows.iter().find(|r| r.title == title).unwrap().unlisted;
         assert!(!unlisted("One"));
         assert!(unlisted("Two"));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_the_start_page_stops_its_glide() {
+        let dir = fixture("glide");
+        let index: String = (0..300).map(|n| format!("- [Note{n:03}](n{n:03}.md)\n")).collect();
+        std::fs::write(dir.path().join("_目录.md"), index).unwrap();
+        let root = dir.path().to_path_buf();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (sc, vcx) = cx.add_window_view(move |_, cx| {
+            let mut s = StartContents::new(cx);
+            s.folds.clear();
+            s.roots = vec![root];
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            sc.update(cx, |s, cx| {
+                s.page_scroll(true, w, cx);
+                assert!(s.smooth.is_animating());
+                s.hidden(cx);
+                assert!(!s.smooth.is_animating());
+            });
+        });
     }
 
     #[cfg(feature = "shot")]

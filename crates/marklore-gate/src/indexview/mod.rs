@@ -1916,7 +1916,6 @@ impl Editor {
     pub(crate) fn render_index_overlays(
         &mut self,
         this: &Entity<Editor>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.is_index_view() {
