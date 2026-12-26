@@ -2301,7 +2301,7 @@ mod tests {
         let settings = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |w, cx| {
             w.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(path), Default::default(), style, "test-web-tip", 100, settings, w, cx)
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-web-tip", 18, settings, w, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

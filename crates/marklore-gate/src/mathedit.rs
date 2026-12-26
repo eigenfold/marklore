@@ -656,7 +656,7 @@ mod tests {
             let mut cx = gpui::TestAppContext::single();
             let (ed, vcx) = cx.add_window_view(|_, cx| {
                 let style = crate::editor::state_tests::test_style();
-                Editor::from_text("blank-lines.md".into(), source.to_string(), None, style, "test", 100, Default::default(), cx)
+                Editor::from_text("blank-lines.md".into(), source.to_string(), None, style, "test", 18, Default::default(), cx)
             });
             vcx.update(|w, cx| ed.update(cx, |e, cx| {
                 e.set_mode(crate::modes::Mode::Edit, w, cx);
@@ -705,7 +705,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("wide-formula.md".into(), text, None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("wide-formula.md".into(), text, None, style, "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(900.0)));
         let (wide, fits) = (TextPath::top(1), TextPath::top(3));

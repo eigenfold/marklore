@@ -2998,7 +2998,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test-hover-cover",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

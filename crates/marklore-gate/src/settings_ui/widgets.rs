@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, Context, ElementId, MouseButton, Pixels, Window, canvas, div, px};
-use marklore_core::i18n::t;
-use crate::settings::{Settings, ZOOM_MAX, ZOOM_MIN};
+use marklore_core::i18n::{t, tf};
+use crate::settings::Settings;
 use crate::desktop::AssociationStatus;
 use crate::shell::Shell;
 use crate::icons::{self, Icon};
@@ -204,29 +204,38 @@ pub(super) fn select_widget(
     select_box.into_any_element()
 }
 
-/// ZoomControl adapted from Ely-GPUI-Components (`ZoomControl`) and Electron `.zoom-control`.
-pub(super) fn zoom_widget(s: &Settings, focus: &mut FocusCollector, cx: &Context<Shell>) -> AnyElement {
+/// Unified px stepper control (`[ - | N px | + ]`, click middle value to reset).
+pub(super) fn px_stepper_widget(
+    key: &'static str,
+    value: u16,
+    min: u16,
+    max: u16,
+    default: u16,
+    focus: &mut FocusCollector,
+    cx: &Context<Shell>,
+) -> AnyElement {
     let p = crate::theme::palette();
-    let can_out = s.zoom > ZOOM_MIN;
-    let can_in = s.zoom < ZOOM_MAX;
-    let act_out: ActivateFn = Rc::new(|shell, window, cx| {
+    let can_out = value > min;
+    let can_in = value < max;
+    let act_out: ActivateFn = Rc::new(move |shell, window, cx| {
         let mut next = crate::settings::current();
-        let _ = apply_setting_kv(&mut next, "zoom", "out");
+        let _ = apply_setting_kv(&mut next, key, "out");
         shell.apply_settings(next, window, cx);
     });
-    let act_reset: ActivateFn = Rc::new(|shell, window, cx| {
+    let act_reset: ActivateFn = Rc::new(move |shell, window, cx| {
         let mut next = crate::settings::current();
-        let _ = apply_setting_kv(&mut next, "zoom", "reset");
+        let _ = apply_setting_kv(&mut next, key, "reset");
         shell.apply_settings(next, window, cx);
     });
-    let act_in: ActivateFn = Rc::new(|shell, window, cx| {
+    let act_in: ActivateFn = Rc::new(move |shell, window, cx| {
         let mut next = crate::settings::current();
-        let _ = apply_setting_kv(&mut next, "zoom", "in");
+        let _ = apply_setting_kv(&mut next, key, "in");
         shell.apply_settings(next, window, cx);
     });
-    let focused_out = can_out && focus.register(FocusTarget::ZoomOut, Some("zoom"), Some(act_out.clone()));
-    let focused_reset = focus.register(FocusTarget::ZoomReset, Some("zoom"), Some(act_reset.clone()));
-    let focused_in = can_in && focus.register(FocusTarget::ZoomIn, Some("zoom"), Some(act_in.clone()));
+    let focused_out = can_out && focus.register(FocusTarget::StepperOut(key), Some(key), Some(act_out.clone()));
+    let focused_reset = focus.register(FocusTarget::StepperReset(key), Some(key), Some(act_reset.clone()));
+    let focused_in = can_in && focus.register(FocusTarget::StepperIn(key), Some(key), Some(act_in.clone()));
+    let reset_tip = tf!("恢复默认（{default} px）", default => default);
     div()
         .w(px(crate::shell_style::layout::SETTINGS_CONTROL_W))
         .max_w_full()
@@ -241,7 +250,7 @@ pub(super) fn zoom_widget(s: &Settings, focus: &mut FocusCollector, cx: &Context
         .px(px(crate::shell_style::space::S1))
         .child(
             div()
-                .id("settings-zoom-out")
+                .id((ElementId::from("settings-stepper-out"), key))
                 .relative()
                 .w(px(32.0))
                 .h(px(28.0))
@@ -266,7 +275,7 @@ pub(super) fn zoom_widget(s: &Settings, focus: &mut FocusCollector, cx: &Context
         )
         .child(
             div()
-                .id("settings-zoom-reset")
+                .id((ElementId::from("settings-stepper-reset"), key))
                 .relative()
                 .flex_1()
                 .h(px(28.0))
@@ -279,6 +288,7 @@ pub(super) fn zoom_widget(s: &Settings, focus: &mut FocusCollector, cx: &Context
                 .line_height(px(crate::shell_style::typography::CHROME_MD.line_height))
                 .font_features(crate::shell_style::tabular_nums())
                 .text_color(p.ink)
+                .tooltip(crate::tooltip::Tooltip::text(reset_tip))
                 .hover(|st| st.bg(p.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |shell, _, window, cx| {
@@ -288,11 +298,11 @@ pub(super) fn zoom_widget(s: &Settings, focus: &mut FocusCollector, cx: &Context
                 .when(focused_reset, |d| {
                     d.child(crate::shell_style::focus::ring(crate::shell_style::radius::SM, crate::shell_style::focus::Kind::Button))
                 })
-                .child(format!("{}%", s.zoom)),
+                .child(format!("{value} px")),
         )
         .child(
             div()
-                .id("settings-zoom-in")
+                .id((ElementId::from("settings-stepper-in"), key))
                 .relative()
                 .w(px(32.0))
                 .h(px(28.0))

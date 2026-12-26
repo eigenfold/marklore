@@ -206,7 +206,7 @@ pub struct Editor {
     pub(crate) undo: crate::undo::UndoLog,
     pub(crate) status: String,
     backend: &'static str,
-    pub zoom_pct: u16,
+    pub body_size: u16,
     settings_path: PathBuf,
     pub zoom_pin: Option<Pixels>,
     zoom_pin_tries: u8,
@@ -325,17 +325,17 @@ impl Editor {
         file: PathBuf,
         style: TextStyle,
         backend: &'static str,
-        zoom_pct: u16,
+        body_size: u16,
         settings_path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Editor {
         let src = std::fs::read_to_string(&file).unwrap_or_default();
-        Self::from_text(file, src, None, style, backend, zoom_pct, settings_path, cx)
+        Self::from_text(file, src, None, style, backend, body_size, settings_path, cx)
     }
 
     pub(crate) fn from_text(
         file: PathBuf, src: String, library_root: Option<PathBuf>, style: TextStyle, backend: &'static str,
-        zoom_pct: u16, settings_path: PathBuf, cx: &mut Context<Self>,
+        body_size: u16, settings_path: PathBuf, cx: &mut Context<Self>,
     ) -> Editor {
         let (doc, diff_offsets, round_trip_ok) = Self::open_checked_doc(&file, &src);
         let modes = crate::diffview::opening_checked(round_trip_ok, &src, diff_offsets.is_some());
@@ -509,7 +509,7 @@ impl Editor {
             undo,
             status,
             backend,
-            zoom_pct,
+            body_size,
             settings_path,
             zoom_pin: None,
             zoom_pin_tries: 0,
@@ -873,9 +873,9 @@ impl Editor {
         }
     }
 
-    pub fn set_zoom(&mut self, next: u16, window: &mut Window, cx: &mut Context<Self>) {
-        let clamped = next.clamp(crate::ZOOM_MIN, crate::ZOOM_MAX);
-        if clamped == self.zoom_pct {
+    pub fn set_body_size(&mut self, next: u16, _window: &mut Window, cx: &mut Context<Self>) {
+        let clamped = next.clamp(crate::settings::BODY_SIZE_MIN, crate::settings::BODY_SIZE_MAX);
+        if clamped == self.body_size {
             return;
         }
         let view = self.list.viewport_bounds();
@@ -884,8 +884,8 @@ impl Editor {
             let rel = y - view.origin.y;
             (view.size.height > px(0.0) && rel >= px(0.0) && rel <= view.size.height).then_some(rel)
         });
-        self.take_zoom(clamped, f32::from(window.viewport_size().width), cx);
-        if let Err(e) = crate::save_zoom(&self.settings_path, clamped) {
+        self.take_body_size(clamped, cx);
+        if let Err(e) = crate::save_body_size(&self.settings_path, clamped) {
             self.show_toast(marklore_core::i18n::tf!("保存设置失败：{e}", e => e), cx);
         }
         self.zoom_pin = pin;
@@ -893,19 +893,14 @@ impl Editor {
         self.emit_event(EditorEvent::Zoomed, cx);
     }
 
-    /// Shows the note at a zoom that is already saved or about to be: the
+    /// Shows the note at a body size that is already saved or about to be: the
     /// text and the source view follow, the settings file is not written.
-    pub(crate) fn take_zoom(&mut self, zoom_pct: u16, vp_w: f32, cx: &mut Context<Self>) {
-        if zoom_pct == self.zoom_pct {
+    pub(crate) fn take_body_size(&mut self, body_size: u16, cx: &mut Context<Self>) {
+        if body_size == self.body_size {
             return;
         }
-        self.zoom_pct = zoom_pct;
-        self.last_vp_w = vp_w;
-        self.style.size = px(crate::settings::note_size_px(
-            crate::settings::current().typeface,
-            zoom_pct,
-            vp_w,
-        ));
+        self.body_size = body_size;
+        self.style.size = px(body_size as f32);
         self.active = None;
         self.places.clear();
         self.places_cache.invalidate();
@@ -938,11 +933,11 @@ impl Editor {
         viewport_w: f32,
         cx: &mut Context<Self>,
     ) {
-        self.zoom_pct = s.zoom;
+        self.body_size = s.body_size;
         self.last_vp_w = viewport_w;
         let p = crate::theme::palette();
         crate::theme::apply_to_text_style(&mut self.style, p);
-        crate::settings::apply_to_text_style(&mut self.style, s, dpr, viewport_w, cx);
+        crate::settings::apply_to_text_style(&mut self.style, s, dpr, cx);
         self.active = None;
         self.find_input.update(cx, |_, cx| cx.notify());
         self.link_input.update(cx, |_, cx| cx.notify());
@@ -973,25 +968,26 @@ impl Editor {
         cx.notify();
     }
 
-    fn zoom_by(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_body_size(&mut self, delta: i16, window: &mut Window, cx: &mut Context<Self>) {
         let next = if delta == 0 {
-            100
+            crate::settings::BODY_SIZE_DEFAULT
         } else {
-            (self.zoom_pct as i16 + delta).clamp(crate::ZOOM_MIN as i16, crate::ZOOM_MAX as i16) as u16
+            (self.body_size as i16 + delta)
+                .clamp(crate::settings::BODY_SIZE_MIN as i16, crate::settings::BODY_SIZE_MAX as i16) as u16
         };
-        self.set_zoom(next, window, cx);
+        self.set_body_size(next, window, cx);
     }
 
     fn zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_by(10, window, cx);
+        self.step_body_size(1, window, cx);
     }
 
     fn zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_by(-10, window, cx);
+        self.step_body_size(-1, window, cx);
     }
 
     fn zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_by(0, window, cx);
+        self.step_body_size(0, window, cx);
     }
 
     fn flat(&self) -> Flat {
@@ -3096,7 +3092,7 @@ mod outline_jump_tests {
                 None,
                 outline_test_style(),
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )

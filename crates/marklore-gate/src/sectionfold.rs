@@ -3471,7 +3471,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(false));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -3528,7 +3528,7 @@ mod tests {
         let src = NESTED_BREAK.replace("q\n\n---", "q[^a]\n\n[^a]: note\n\n---");
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let path = std::path::Path::new("Folder").join("index.md");
-            let mut ed = Editor::from_text(path, src, None, text_style(), "test", 100, Default::default(), cx);
+            let mut ed = Editor::from_text(path, src, None, text_style(), "test", 18, Default::default(), cx);
             ed.index_view = Some(crate::indexview::IndexViewState::new());
             ed
         });
@@ -3587,7 +3587,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -3651,7 +3651,7 @@ mod tests {
                 None,
                 text_style(),
                 "test",
-                100,
+                18,
                 Default::default(),
                 cx,
             );
@@ -3779,7 +3779,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(false));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), src.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), src.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -3865,7 +3865,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(false));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(900.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
@@ -4106,7 +4106,7 @@ mod tests {
                     None,
                     style,
                     "test",
-                    100,
+                    18,
                     std::path::PathBuf::new(),
                     cx,
                 )

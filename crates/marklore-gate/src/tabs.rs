@@ -2363,7 +2363,7 @@ mod tests {
         };
         let path = std::env::temp_dir().join(format!("marklore-topbar-width-test-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            crate::shell::Shell::new(None, Default::default(), style, "test", 100, path, window, cx)
+            crate::shell::Shell::new(None, Default::default(), style, "test", 18, path, window, cx)
         });
         vcx.update(|w, cx| shell.update(cx, |s, cx| s.new_note(w, cx)));
         let mut shown_at = |width: f32| {

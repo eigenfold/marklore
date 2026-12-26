@@ -1015,7 +1015,7 @@ mod suite {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
@@ -1077,7 +1077,7 @@ mod suite {
         let far = text.find("line 150 ").unwrap();
         let note = |cx: &mut gpui::Context<Editor>| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 18, Default::default(), cx)
         };
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| note(cx));
@@ -1123,7 +1123,7 @@ mod suite {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("find.md".into(), text.into(), None, style, "test", 100, Default::default(), cx)
+            Editor::from_text("find.md".into(), text.into(), None, style, "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         let mode = |want: Mode, vcx: &mut VisualTestContext| {

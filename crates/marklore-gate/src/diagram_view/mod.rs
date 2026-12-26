@@ -2522,7 +2522,7 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Diagram.md".into(), text.into(), None, style, "test", 100, std::path::PathBuf::new(), cx)
+            Editor::from_text("Diagram.md".into(), text.into(), None, style, "test", crate::settings::BODY_SIZE_DEFAULT, std::path::PathBuf::new(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
@@ -2542,7 +2542,7 @@ mod tests {
                 }), cx);
             });
             vcx.run_until_parked();
-            ed.read_with(vcx, |e, _| e.zoom_pct)
+            ed.read_with(vcx, |e, _| e.body_size)
         };
 
         let drawn = body(vcx).expect("the diagram is drawn");
@@ -2555,11 +2555,11 @@ mod tests {
         let moved = body(vcx).expect("the diagram is still drawn");
         assert!((moved.top() - drawn.top() + px(30.0)).abs() < px(1.5), "{drawn:?} to {moved:?}");
         let spot = moved.center();
-        assert_eq!(wheel(spot, vcx), 100, "over the diagram");
+        assert_eq!(wheel(spot, vcx), 18, "over the diagram");
 
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_diagram_source(&TextPath::top(0), w, cx)));
         vcx.run_until_parked();
-        assert_eq!(wheel(spot, vcx), 110, "over the diagram's source");
+        assert_eq!(wheel(spot, vcx), 19, "over the diagram's source");
 
         vcx.update(|w, cx| ed.update(cx, |e, cx| assert!(e.close_diagram_escape(w, cx))));
         vcx.run_until_parked();
@@ -2570,7 +2570,7 @@ mod tests {
             cx.notify();
         });
         vcx.run_until_parked();
-        assert_eq!(wheel(spot, vcx), 120, "over the text the page was scrolled to");
+        assert_eq!(wheel(spot, vcx), 20, "over the text the page was scrolled to");
     }
 
     #[test]

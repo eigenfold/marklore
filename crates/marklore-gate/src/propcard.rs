@@ -2480,7 +2480,7 @@ mod tests {
         let text = text.to_string();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("a.md".into(), text, None, style, "test", 100, std::path::PathBuf::new(), cx)
+            Editor::from_text("a.md".into(), text, None, style, "test", 18, std::path::PathBuf::new(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));

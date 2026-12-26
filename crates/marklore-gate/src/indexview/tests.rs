@@ -1592,17 +1592,17 @@ mod suite {
         let mut s = settings::current();
         for nav in [10, 12, 14] {
             s.navigation_size = nav;
-            for (zoom, width, face) in [
-                (50, 900.0, Typeface::Serif),
-                (80, 1280.0, Typeface::Balanced),
-                (100, 1280.0, Typeface::Balanced),
-                (150, 1280.0, Typeface::Balanced),
-                (200, 1920.0, Typeface::Serif),
+            for (body_size, face) in [
+                (9, Typeface::Serif),
+                (14, Typeface::Balanced),
+                (18, Typeface::Balanced),
+                (27, Typeface::Balanced),
+                (36, Typeface::Serif),
             ] {
-                s.zoom = zoom;
+                s.body_size = body_size;
                 s.typeface = face;
                 settings::set(s.clone());
-                let layout = IndexLayout::read(settings::note_size_px(face, zoom, width));
+                let layout = IndexLayout::read(body_size as f32);
                 let folder = row_look(RowKind::Folder, false, layout.nav_size, p);
                 let note = row_look(RowKind::Note, false, layout.nav_size, p);
                 let tree = s.navigation_size as f32;

@@ -2197,7 +2197,7 @@ mod tests {
         }
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {
@@ -2285,7 +2285,7 @@ mod tests {
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let names = |vcx: &mut gpui::VisualTestContext| -> Vec<String> {
             vcx.update(|_, cx| shell.read(cx).tabs.iter().take(3).map(crate::tabbar_ext::tab_display_name).collect())
@@ -2345,7 +2345,7 @@ mod tests {
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let ix = vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
@@ -2399,7 +2399,7 @@ mod tests {
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let first = vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
@@ -2470,7 +2470,7 @@ mod tests {
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         let base_tab = |p: &PathBuf| TabState {
             path: p.clone(),

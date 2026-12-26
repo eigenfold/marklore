@@ -459,7 +459,7 @@ pub struct NotePeek {
     active_path: Option<PathBuf>,
     library_root: Option<PathBuf>,
     loaded: Option<PreviewLoaded>,
-    zoom_pct: u16,
+    preview_size: u16,
     placement: PeekPlacement,
     session_rect: Option<float_win::PinnedSessionRect>,
     last_custom_rect: Option<float_win::FloatRect>,
@@ -554,7 +554,7 @@ impl NotePeek {
             active_path: None,
             library_root: None,
             loaded: None,
-            zoom_pct: crate::settings::current().preview_zoom,
+            preview_size: crate::settings::current().preview_size,
             placement: PeekPlacement::InlineRect(Bounds::default()),
             session_rect: None,
             last_custom_rect: None,
@@ -701,8 +701,8 @@ impl NotePeek {
         self.visible.then(|| self.body_bounds.get()).flatten()
     }
 
-    pub(crate) fn zoom_pct(&self) -> u16 {
-        self.zoom_pct
+    pub(crate) fn preview_size(&self) -> u16 {
+        self.preview_size
     }
 
     pub(crate) fn title(&self) -> &str {
@@ -910,11 +910,19 @@ impl NotePeek {
         (self.cache.len(), self.loaded.is_some(), self.formulas.borrow().len(), img)
     }
 
-    pub(crate) fn apply_settings(&mut self, style: TextStyle, zoom_pct: u16, cx: &mut Context<Self>) {
+    pub(crate) fn apply_settings(&mut self, style: TextStyle, preview_size: u16, cx: &mut Context<Self>) {
+        let non_size_changed = self.style.font != style.font
+            || self.style.mono != style.mono
+            || (self.style.line_height - style.line_height).abs() > 1e-4
+            || (self.style.dpr - style.dpr).abs() > 1e-3
+            || self.style.cjk != style.cjk;
+        let preview_changed = self.preview_size != preview_size;
         self.style = style;
-        self.zoom_pct = zoom_pct;
-        if let Some(loaded) = &mut self.loaded {
-            let sz = f32::from(self.style.size) * (self.zoom_pct as f32 / 100.0);
+        self.preview_size = preview_size;
+        if (preview_changed || non_size_changed)
+            && let Some(loaded) = &mut self.loaded
+        {
+            let sz = self.preview_size as f32;
             let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
             loaded.places = Arc::new(sections::places(&blocks, sz));
             loaded.list.remeasure();
@@ -1001,7 +1009,7 @@ impl NotePeek {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         use std::hash::{Hash, Hasher};
         self.visible.hash(&mut h);
-        self.zoom_pct.hash(&mut h);
+        self.preview_size.hash(&mut h);
         window.scale_factor().to_bits().hash(&mut h);
         if let Some(loaded) = &self.loaded {
             loaded.bundle_key.hash(&mut h);
@@ -1333,7 +1341,7 @@ impl NotePeek {
             self.placement = req.placement;
         }
         self.loaded = None;
-        self.zoom_pct = crate::settings::current().preview_zoom;
+        self.preview_size = crate::settings::current().preview_size;
         #[cfg(feature = "shot")]
         {
             self.load_count += 1;
@@ -1393,7 +1401,7 @@ impl NotePeek {
         self.on_open = None;
         self.above_modal = false;
         self.library_root = library_root.clone();
-        self.zoom_pct = crate::settings::current().preview_zoom;
+        self.preview_size = crate::settings::current().preview_size;
         #[cfg(feature = "shot")]
         {
             self.load_count += 1;
@@ -1443,7 +1451,7 @@ impl NotePeek {
             && let Some((fn_idx, ref_defs)) = footnotes_self
             && let Some(entry) = anchor_opt.as_deref().and_then(|a| fn_idx.entry_by_anchor(a)).cloned()
         {
-            let preview_px = f32::from(self.style.size) * (self.zoom_pct as f32 / 100.0);
+            let preview_px = self.preview_size as f32;
             let doc = Arc::new(Document::from_blocks_with_refs(
                 entry.blocks.clone(),
                 Arc::clone(ref_defs),
@@ -1535,7 +1543,7 @@ impl NotePeek {
         anchor_opt: Option<String>,
         cx: &mut Context<Self>,
     ) -> Option<Task<()>> {
-        let preview_px = f32::from(self.style.size) * (crate::settings::current().preview_zoom as f32 / 100.0);
+        let preview_px = crate::settings::current().preview_size as f32;
         let line_height = self.style.line_height;
         let cjk_on = marklore_core::read::cjk_emphasis();
         let reading_style = crate::settings::current().reading_style;
@@ -1589,7 +1597,7 @@ impl NotePeek {
         cx: &mut Context<Self>,
     ) {
         let _ = DISK_UPGRADE_BLOCKS_GUARD;
-        let preview_px = f32::from(self.style.size) * (self.zoom_pct as f32 / 100.0);
+        let preview_px = self.preview_size as f32;
         let line_height = self.style.line_height;
         let cjk_on = marklore_core::read::cjk_emphasis();
         let reading_style = crate::settings::current().reading_style;
@@ -1604,7 +1612,7 @@ impl NotePeek {
             None => (self.host.on_open_tab_doc)(&resolved_path, is_line_col, cx),
         };
         if let Some(mut live) = live {
-            live.same_scale = self.zoom_pct == 100;
+            live.same_scale = (f32::from(self.style.size) - self.preview_size as f32).abs() < 0.01;
             let sync_cache_hit = cached_for_note.as_ref().is_some_and(|c| {
                 !c.is_partial
                     && c.key
@@ -1813,7 +1821,7 @@ impl NotePeek {
         gen_id: u64,
         cx: &mut Context<Self>,
     ) {
-        let preview_px = f32::from(self.style.size) * (self.zoom_pct as f32 / 100.0);
+        let preview_px = self.preview_size as f32;
         let line_height = self.style.line_height;
         let cjk_on = marklore_core::read::cjk_emphasis();
         let reading_style = crate::settings::current().reading_style;
@@ -2058,20 +2066,21 @@ impl NotePeek {
         self.focus_card(window, cx)
     }
 
-    pub(crate) fn zoom(&mut self, delta: i16, cx: &mut Context<Self>) {
-        let cur = crate::settings::current().preview_zoom;
+    pub(crate) fn step_preview_size(&mut self, delta: i16, cx: &mut Context<Self>) {
+        let cur = crate::settings::current().preview_size;
         let next = if delta == 0 {
-            100
+            crate::settings::PREVIEW_SIZE_DEFAULT
         } else {
-            (cur as i16 + delta).clamp(crate::ZOOM_MIN as i16, crate::ZOOM_MAX as i16) as u16
+            (cur as i16 + delta)
+                .clamp(crate::settings::PREVIEW_SIZE_MIN as i16, crate::settings::PREVIEW_SIZE_MAX as i16) as u16
         };
-        if next != self.zoom_pct || next != cur {
-            self.zoom_pct = next;
+        if next != self.preview_size || next != cur {
+            self.preview_size = next;
             if next != cur {
-                let _ = crate::settings::save_preview_zoom(&crate::settings_path(), next);
+                let _ = crate::settings::save_preview_size(&crate::settings_path(), next);
             }
             if let Some(loaded) = &mut self.loaded {
-                let sz = f32::from(self.style.size) * (next as f32 / 100.0);
+                let sz = next as f32;
                 let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
                 loaded.places = Arc::new(sections::places(&blocks, sz));
                 loaded.user_scrolled.set(true);
@@ -2892,11 +2901,9 @@ fn hover_key(hit: &HoveredLink) -> HoverKey {
     (hit.path.clone(), hit.range.clone())
 }
 
-pub(super) const ZOOM_OUT_LABEL: &str = "A\u{2212}";
-pub(super) const ZOOM_IN_LABEL: &str = "A+";
-pub(super) const ZOOM_OUT_TIP: &str = "缩小预览字号"; // i18n-key
-pub(super) const ZOOM_RESET_TIP: &str = "重置预览字号"; // i18n-key
-pub(super) const ZOOM_IN_TIP: &str = "放大预览字号"; // i18n-key
+pub(super) const ZOOM_OUT_TIP: &str = "减小预览字号（-1 px）"; // i18n-key
+pub(super) const ZOOM_RESET_TIP: &str = "重置预览字号（18 px）"; // i18n-key
+pub(super) const ZOOM_IN_TIP: &str = "增大预览字号（+1 px）"; // i18n-key
 
 fn render_peek_card_body(
     peek: &Entity<NotePeek>,
@@ -2904,13 +2911,13 @@ fn render_peek_card_body(
     cx: &mut App,
 ) -> Option<AnyElement> {
     let body = peek.read(cx).render_card_body_part(peek, window, cx)?;
-    let (left, top, card_w, card_h, zoom_pct, hover_list, raw_body) = body;
+    let (left, top, card_w, card_h, preview_size, hover_list, raw_body) = body;
     let body_el = if let Some(preview_list) = hover_list {
         crate::motion::preview_hover_host(peek, preview_list, raw_body, window, cx)
     } else {
         raw_body
     };
-    Some(peek.read(cx).render_card_panel(peek, left, top, card_w, card_h, zoom_pct, body_el, window, cx))
+    Some(peek.read(cx).render_card_panel(peek, left, top, card_w, card_h, preview_size, body_el, window, cx))
 }
 
 pub(crate) fn render_peek_card(
@@ -2925,73 +2932,6 @@ pub(crate) fn render_peek_card(
             .cached(gpui::StyleRefinement::default().absolute().size_0())
             .into_any_element()
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn preview_zoom_btn(
-    id: &'static str,
-    label: &str,
-    delta: i16,
-    disabled: bool,
-    tabular: bool,
-    tip: &'static str,
-    p: &crate::theme::Palette,
-    #[cfg(feature = "shot")] zoom_btns: Rc<
-        RefCell<Vec<(&'static str, String, &'static str, bool, Option<Bounds<Pixels>>)>>,
-    >,
-    peek: &WeakEntity<NotePeek>,
-) -> AnyElement {
-    let label = label.to_string();
-    let xs = typography::CHROME_XS;
-    let color = if disabled { p.muted.opacity(0.45) } else { p.ink };
-    let mut b = div()
-        .id(id)
-        .relative()
-        .h(px(icons::COMPACT_BOX))
-        .min_w(px(icons::COMPACT_BOX))
-        .px(px(space::S1))
-        .rounded(px(radius::SM))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(xs.size))
-        .line_height(px(xs.line_height))
-        .when(tabular, |d| d.font_features(crate::shell_style::tabular_nums()))
-        .text_color(color)
-        .tooltip(crate::tooltip::Tooltip::text(tip));
-    if !disabled {
-        let pk = peek.clone();
-        b = b
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.hover))
-            .active(move |s| s.bg(p.pressed))
-            .on_click(move |_, _, cx| {
-                let _ = pk.update(cx, |pk, cx| pk.zoom(delta, cx));
-            });
-    }
-    let b = b.child(label.clone());
-    #[cfg(feature = "shot")]
-    let b = {
-        let idx = {
-            let mut v = zoom_btns.borrow_mut();
-            let idx = v.len();
-            v.push((id, label, tip, disabled, None));
-            idx
-        };
-        b.child(
-            gpui::canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    if let Some(slot) = zoom_btns.borrow_mut().get_mut(idx) {
-                        slot.4 = Some(bounds);
-                    }
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
-    };
-    b.into_any_element()
 }
 
 #[cfg(test)]

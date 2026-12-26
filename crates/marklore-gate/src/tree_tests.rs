@@ -1309,7 +1309,7 @@ mod suite {
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-peek", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-peek", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib);
@@ -1493,7 +1493,7 @@ mod suite {
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-pin", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-pin", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
@@ -1923,7 +1923,7 @@ mod suite {
             let (settings_path, lib) = (self.0.join("settings.cfg"), self.path());
             let (shell, vcx) = cx.add_window_view(move |window, cx| {
                 window.set_scroll_layers(false);
-                let mut s = Shell::new(None, Default::default(), style, "test-tree-rows", 100, settings_path, window, cx);
+                let mut s = Shell::new(None, Default::default(), style, "test-tree-rows", 18, settings_path, window, cx);
                 s.sidebar_visible = true;
                 let mut roots = LibraryRoots::default();
                 roots.add(lib);
@@ -2150,7 +2150,7 @@ mod suite {
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-edit", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-edit", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
@@ -2363,7 +2363,7 @@ mod suite {
 
             tree.editing = Some(TreeEditing::Rename(root.join("c.md")));
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), None);
-            Shell::new(None, Default::default(), style, "test-tree-hovered-row", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test-tree-hovered-row", 18, settings_path, window, cx)
         });
     }
 
@@ -2404,7 +2404,7 @@ mod suite {
         let lib_for_shell = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-hover", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-hover", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_shell);
@@ -2633,7 +2633,7 @@ mod suite {
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-chain", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-chain", 18, settings_path, window, cx);
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
@@ -2751,7 +2751,7 @@ mod suite {
         let lib_for_view = lib.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-tree-timeout", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-timeout", 18, settings_path, window, cx);
             s.stop_disk_watch();
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
@@ -2988,7 +2988,7 @@ mod suite {
             tree.rebuild();
             assert!(tree.editing_target_present());
             assert!(tree.folded_pages.is_empty());
-            Shell::new(None, Default::default(), style, "test-tree-name-folded", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test-tree-name-folded", 18, settings_path, window, cx)
         });
     }
 

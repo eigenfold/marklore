@@ -2938,7 +2938,7 @@ mod tests {
         };
         let cfg_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(|window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -3110,7 +3110,7 @@ mod tests {
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
             let text = "Take it\n\n\\[x + y\\]\n\nLast\n".to_owned();
-            crate::editor::Editor::from_text("a.md".into(), text, None, style, "test", 100, std::path::PathBuf::new(), cx)
+            crate::editor::Editor::from_text("a.md".into(), text, None, style, "test", 18, std::path::PathBuf::new(), cx)
         });
         vcx.run_until_parked();
         let marked = |e: &crate::editor::Editor| {
@@ -3173,7 +3173,7 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let cfg_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(|window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
         });
         vcx.run_until_parked();
         vcx.update(|w, cx| shell.update(cx, |s, cx| {
@@ -3262,7 +3262,7 @@ mod tests {
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            Shell::new(Some(index), Default::default(), style, "test-aimarks-peek", 100, settings_path, window, cx)
+            Shell::new(Some(index), Default::default(), style, "test-aimarks-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

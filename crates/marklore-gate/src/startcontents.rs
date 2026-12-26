@@ -2552,7 +2552,7 @@ mod tests {
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let (shell, vcx) = cx.add_window_view(move |w, cx| {
             w.set_scroll_layers(false);
-            let mut s = Shell::new(None, Default::default(), style, "test-contents", 100, settings, w, cx);
+            let mut s = Shell::new(None, Default::default(), style, "test-contents", 18, settings, w, cx);
             s.sidebar_visible = true;
             let mut tree = crate::tree::Tree::new(roots, cx);
             tree.refresh_all(&[], cx);
@@ -2989,7 +2989,7 @@ mod tests {
         let settings_path = dir.path().join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            let mut s = Shell::new(None, recent, style, "test-start-peek", 100, settings_path, window, cx);
+            let mut s = Shell::new(None, recent, style, "test-start-peek", 18, settings_path, window, cx);
             s.sidebar_visible = false;
             let mut roots = LibraryRoots::default();
             roots.add(lib);
@@ -3391,7 +3391,7 @@ mod tests {
 
         let mut settings = crate::settings::current();
         settings.navigation_size = 10;
-        settings.zoom = 50;
+        settings.body_size = 9;
         crate::settings::set(settings.clone());
         let dir = fixture("rescale");
         // More rows than the list measures while idle: the far ones keep their estimates.
@@ -3427,7 +3427,7 @@ mod tests {
         assert_eq!(far, sidebar::ROW);
 
         // Reading size and width leave both the row and the offset in it alone.
-        settings.zoom = 200;
+        settings.body_size = 36;
         crate::settings::set(settings.clone());
         vcx.simulate_resize(size(px(1920.0), px(400.0)));
         vcx.run_until_parked();

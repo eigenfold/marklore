@@ -1463,3 +1463,15 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 帮助	Help
 有新版本时打开 GitHub 发布页，由你下载安装	Opens the GitHub release page when a new version is out; you download and install it
 {n} 个标签页无法打开，未列入导出：{e}	{n} tab(s) could not be opened and are left out of the export: {e}
+正文字号	Body text size
+预览字号	Preview text size
+恢复默认（{default} px）	Reset to default ({default} px)
+增大正文字号	Increase body text size
+减小正文字号	Decrease body text size
+重置正文字号（18 px）	Reset body text size (18 px)
+增大 / 减小正文字号（1 px）	Increase / decrease body text size (1 px)
+增大 / 减小预览字号（1 px）	Increase / decrease preview text size (1 px)
+重置预览字号（18 px）	Reset preview text size (18 px)
+减小预览字号（-1 px）	Decrease preview text size (-1 px)
+增大预览字号（+1 px）	Increase preview text size (+1 px)
+界面字号	Interface text size

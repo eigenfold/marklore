@@ -7,7 +7,7 @@ mod suite {
     };
     use super::super::{
         CTRL_DELAY, DEFAULT_DELAY, FOCUS_DELAY, LEAVE_GRACE, PeekLocation, PeekPlacement,
-        SELECTION_QUIET, ZOOM_IN_LABEL, ZOOM_IN_TIP, ZOOM_OUT_LABEL, ZOOM_OUT_TIP, ZOOM_RESET_TIP,
+        SELECTION_QUIET, ZOOM_IN_TIP, ZOOM_OUT_TIP, ZOOM_RESET_TIP,
         place_beside_pane, place_peek_card, preview_grant_dialog_active, preview_path_label,
     };
     use gpui::{Bounds, point, px, size};
@@ -572,12 +572,10 @@ mod suite {
     }
 
     #[test]
-    fn preview_zoom_labels_and_tooltips_match_electron() {
-        assert_eq!(ZOOM_OUT_LABEL, "A\u{2212}");
-        assert_eq!(ZOOM_IN_LABEL, "A+");
-        assert_eq!(ZOOM_OUT_TIP, "缩小预览字号");
-        assert_eq!(ZOOM_RESET_TIP, "重置预览字号");
-        assert_eq!(ZOOM_IN_TIP, "放大预览字号");
+    fn preview_zoom_labels_and_tooltips_show_px_steps() {
+        assert_eq!(ZOOM_OUT_TIP, "减小预览字号（-1 px）");
+        assert_eq!(ZOOM_RESET_TIP, "重置预览字号（18 px）");
+        assert_eq!(ZOOM_IN_TIP, "增大预览字号（+1 px）");
     }
 
     #[test]
@@ -736,7 +734,7 @@ mod suite {
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let (shell, vcx) = cx.add_window_view(|w, cx| {
             w.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-preview-web", 100, dir.join("settings.cfg"), w, cx)
+            crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-preview-web", 18, dir.join("settings.cfg"), w, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();
@@ -915,7 +913,7 @@ mod suite {
         let settings = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |w, cx| {
             w.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(path), Default::default(), style, "test-hover", 100, settings, w, cx)
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-hover", 18, settings, w, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

@@ -628,6 +628,31 @@ const SETTING_UPDATES: &[SettingUpdate] = &[
     desktop::apply_setting_kv,
 ];
 
+/// Shared parser for px stepper settings (`in`, `out`, `reset`, or `<N>` / `<N>px`).
+pub(super) fn parse_px_stepper(
+    current: u16,
+    v: &str,
+    raw: &str,
+    key: &str,
+    min: u16,
+    max: u16,
+    default: u16,
+) -> Result<u16, String> {
+    Ok(match v {
+        "in" => current.saturating_add(1).min(max),
+        "out" => current.saturating_sub(1).max(min),
+        "reset" => default,
+        _ => {
+            let n: u16 = v
+                .trim_end_matches("px")
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid {key} {raw:?}"))?;
+            n.clamp(min, max)
+        }
+    })
+}
+
 /// Applies a `(key, value)` update to `Settings`, shared by UI controls and script steps.
 pub fn apply_setting_kv(s: &mut Settings, key: &str, value: &str) -> Result<(), String> {
     let k = key.trim().to_ascii_lowercase();
@@ -663,7 +688,7 @@ fn row_control(
         return desktop::row_control(row, panel, s, assoc, focus, cx);
     }
     match row.key {
-        "zoom" | "typeface" | "ui-font" | "code-font" | "font-packs" | "reset-typography" => {
+        "body-size" | "preview-size" | "typeface" | "ui-font" | "code-font" | "font-packs" | "reset-typography" => {
             reading::row_control(row, panel, s, focus, cx)
         }
         "excluded-folders" => layout::row_control(row, panel, s, focus, cx),
@@ -1241,7 +1266,7 @@ pub fn render_modal(
 mod tests {
     use super::*;
     use crate::desktop::{DataDirInfo, DataSource, FOREIGN_APPDATA_NOTICE, LoginStatus, PortableStatus};
-    use crate::settings::{ColumnWidth, LibraryPlacement, ReadingStyle, TableStyle, TableWidth, TextRendering, TextWeight, Typeface, ZOOM_MAX};
+    use crate::settings::{BODY_SIZE_DEFAULT, BODY_SIZE_MAX, BODY_SIZE_MIN, ColumnWidth, LibraryPlacement, PREVIEW_SIZE_DEFAULT, PREVIEW_SIZE_MAX, ReadingStyle, TableStyle, TableWidth, TextRendering, TextWeight, Typeface};
     use crate::theme::Theme;
 
     #[test]
@@ -1268,7 +1293,7 @@ mod tests {
         assert_eq!(PageId::from_name("shortcuts"), Some(PageId::Shortcuts));
         assert_eq!(PageId::from_name("ai"), Some(PageId::Ai));
         assert!(PageId::visible().contains(&PageId::Ai));
-        assert_eq!(ROWS.len(), 52 + shortcuts::ROWS.len());
+        assert_eq!(ROWS.len(), 53 + shortcuts::ROWS.len());
         assert!(ROWS.iter().all(|r| GROUPS.iter().any(|g| g.id == r.group && g.page == r.page)));
     }
 
@@ -1456,8 +1481,8 @@ mod tests {
         let mut s = Settings::default();
         apply_setting_kv(&mut s, "typeface", "serif").unwrap();
         assert_eq!(s.typeface, Typeface::Serif);
-        apply_setting_kv(&mut s, "zoom", "125").unwrap();
-        assert_eq!(s.zoom, 125);
+        apply_setting_kv(&mut s, "body-size", "22").unwrap();
+        assert_eq!(s.body_size, 22);
         apply_setting_kv(&mut s, "color-theme", "dark").unwrap();
         assert_eq!(s.theme, Theme::Dark);
         apply_setting_kv(&mut s, "interface-language", "en").unwrap();
@@ -1501,7 +1526,7 @@ mod tests {
         assert_eq!(s.formula_edit, crate::settings::FormulaEditMode::Inline);
         assert!(apply_setting_kv(&mut s, "formula-edit", "unknown").is_err());
         apply_setting_kv(&mut s, "reset-typography", "").unwrap();
-        assert_eq!(s.zoom, 100);
+        assert_eq!(s.body_size, BODY_SIZE_DEFAULT);
         assert_eq!(s.typeface, Typeface::Yahei);
         assert_eq!(s.weight, TextWeight::Auto);
         assert_eq!(s.reading_style, ReadingStyle::Standard);
@@ -1512,14 +1537,25 @@ mod tests {
         assert_eq!(s.table_width, TableWidth::Full);
         assert_eq!(s.library_placement, LibraryPlacement::Right);
 
-        apply_setting_kv(&mut s, "zoom", "in").unwrap();
-        assert_eq!(s.zoom, 110);
-        apply_setting_kv(&mut s, "zoom", "out").unwrap();
-        assert_eq!(s.zoom, 100);
-        apply_setting_kv(&mut s, "zoom", "250").unwrap();
-        assert_eq!(s.zoom, ZOOM_MAX);
-        apply_setting_kv(&mut s, "zoom", "reset").unwrap();
-        assert_eq!(s.zoom, 100);
+        apply_setting_kv(&mut s, "body-size", "in").unwrap();
+        assert_eq!(s.body_size, 19);
+        apply_setting_kv(&mut s, "body-size", "out").unwrap();
+        assert_eq!(s.body_size, 18);
+        apply_setting_kv(&mut s, "body-size", "100").unwrap();
+        assert_eq!(s.body_size, BODY_SIZE_MAX);
+        apply_setting_kv(&mut s, "body-size", "1").unwrap();
+        assert_eq!(s.body_size, BODY_SIZE_MIN);
+        apply_setting_kv(&mut s, "body-size", "reset").unwrap();
+        assert_eq!(s.body_size, BODY_SIZE_DEFAULT);
+
+        apply_setting_kv(&mut s, "preview-size", "in").unwrap();
+        assert_eq!(s.preview_size, 19);
+        apply_setting_kv(&mut s, "preview-size", "out").unwrap();
+        assert_eq!(s.preview_size, 18);
+        apply_setting_kv(&mut s, "preview-size", "99").unwrap();
+        assert_eq!(s.preview_size, PREVIEW_SIZE_MAX);
+        apply_setting_kv(&mut s, "preview-size", "reset").unwrap();
+        assert_eq!(s.preview_size, PREVIEW_SIZE_DEFAULT);
 
         apply_setting_kv(&mut s, "export-toc", "false").unwrap();
         assert!(!s.export_toc);
@@ -1646,7 +1682,7 @@ mod tests {
     #[test]
     fn settings_round_trip_preserves_all_keys_byte_for_byte() {
         let mut s = Settings::default();
-        s.zoom = 125;
+        s.body_size = 22;
         s.theme = Theme::Dark;
         s.typeface = Typeface::Serif;
         s.wide = true;
@@ -1822,7 +1858,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -2079,7 +2115,7 @@ mod tests {
         };
         let settings = std::env::temp_dir().join(format!("marklore-settings-keys-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings, window, cx)
+            crate::shell::Shell::new(None, Default::default(), style, "test", 18, settings, window, cx)
         });
         vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
         vcx.update(|w, cx| {
@@ -2127,7 +2163,7 @@ mod tests {
         let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
         let settings = std::env::temp_dir().join(format!("marklore-settings-list-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings, window, cx)
+            crate::shell::Shell::new(None, Default::default(), style, "test", 18, settings, window, cx)
         });
         vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
         vcx.update(|w, cx| {
@@ -2258,7 +2294,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

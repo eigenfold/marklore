@@ -726,20 +726,19 @@ impl Shell {
         }
     }
 
-    /// The text size was changed in `from`: the other notes, their source
-    /// views and an open preview take it over, as after a change in Settings.
-    pub(crate) fn follow_zoom(&mut self, from: &Entity<Editor>, cx: &mut Context<Self>) {
-        let (zoom, vp_w, size) = {
+    /// The body text size was changed in `from`: the other notes and their
+    /// source views take it over, as after a change in Settings. The preview
+    /// card is independent of the body size.
+    pub(crate) fn follow_body_size(&mut self, from: &Entity<Editor>, cx: &mut Context<Self>) {
+        let (body_size, size) = {
             let ed = from.read(cx);
-            (ed.zoom_pct, ed.last_vp_w, ed.style.size)
+            (ed.body_size, ed.style.size)
         };
+        self.body_size = body_size;
         self.style.size = size;
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
-            ed.update(cx, |ed, cx| ed.take_zoom(zoom, vp_w, cx));
+            ed.update(cx, |ed, cx| ed.take_body_size(body_size, cx));
         }
-        let style = self.style.clone();
-        let preview_zoom = crate::settings::with_current(|s| s.preview_zoom);
-        self.note_peek().clone().update(cx, |pk, cx| pk.apply_settings(style, preview_zoom, cx));
         cx.notify();
     }
 
@@ -2053,25 +2052,25 @@ mod tests {
                 (a, b)
             })
             .unwrap();
-        shell.update(&mut cx, |_, w, cx| a.update(cx, |e, cx| e.set_zoom(130, w, cx))).unwrap();
+        shell.update(&mut cx, |_, w, cx| a.update(cx, |e, cx| e.set_body_size(20, w, cx))).unwrap();
         cx.run_until_parked();
         shell
             .update(&mut cx, |s, w, cx| {
                 let size = a.read(cx).style.size;
-                assert_eq!((b.read(cx).zoom_pct, b.read(cx).style.size), (130, size));
+                assert_eq!((b.read(cx).body_size, b.read(cx).style.size), (20, size));
                 assert_eq!(s.style.size, size);
                 let new = s.make_editor(dir.join("c.md"), "text\n".into(), None, cx);
-                assert_eq!(new.read(cx).zoom_pct, 130);
+                assert_eq!(new.read(cx).body_size, 20);
                 // The next step starts from the size in force, whichever note it is made in.
-                b.update(cx, |e, cx| e.set_zoom(e.zoom_pct + 10, w, cx));
+                b.update(cx, |e, cx| e.set_body_size(e.body_size + 1, w, cx));
             })
             .unwrap();
         cx.run_until_parked();
         shell
             .update(&mut cx, |s, _, cx| {
-                assert_eq!(a.read(cx).zoom_pct, 140);
+                assert_eq!(a.read(cx).body_size, 21);
                 assert_eq!(a.read(cx).style.size, b.read(cx).style.size);
-                assert_eq!(crate::settings::Settings::load(s.settings_path()).zoom, 140);
+                assert_eq!(crate::settings::Settings::load(s.settings_path()).body_size, 21);
             })
             .unwrap();
         drop(cx);

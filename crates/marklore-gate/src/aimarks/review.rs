@@ -2081,7 +2081,7 @@ mod tests {
         };
         let cfg_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(|window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -2334,7 +2334,7 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let settings_path = dir.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(800.0)));
         vcx.run_until_parked();
@@ -2540,7 +2540,7 @@ mod tests {
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            Shell::new(Some(open), Default::default(), style, "test-proposals-peek", 100, settings_path, window, cx)
+            Shell::new(Some(open), Default::default(), style, "test-proposals-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

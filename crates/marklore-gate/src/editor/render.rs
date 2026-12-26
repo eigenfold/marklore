@@ -654,7 +654,7 @@ impl Render for Editor {
         let this = cx.entity();
         crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());
         let name = self.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let zoom_badge = if self.zoom_pct != 100 { format!("{}% · ", self.zoom_pct) } else { String::new() };
+        let zoom_badge = if self.body_size != crate::settings::BODY_SIZE_DEFAULT { format!("{} px · ", self.body_size) } else { String::new() };
         let header = format!(
             "{}{} · {}{} · {} · Ctrl+S saves",
             if self.dirty { "● " } else { "" },
@@ -1078,7 +1078,7 @@ impl Render for Editor {
                             if crate::keys::primary_or_ctrl(&ev.modifiers) {
                                 cx.stop_propagation();
                                 if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
-                                    zoomer.update(cx, |e, cx| e.zoom_by(step, window, cx));
+                                    zoomer.update(cx, |e, cx| e.step_body_size(step, window, cx));
                                 }
                             } else {
                                 let view = zoomer.read(cx).list.viewport_bounds();

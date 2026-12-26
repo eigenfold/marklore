@@ -207,7 +207,6 @@ pub struct ModeState {
     pub(crate) window_live_resize: Cell<bool>,
     /// The next preview frame completes a width change and must not request another.
     pub(crate) width_follow_up: bool,
-    pub(crate) pending_fluid_vp_w: Cell<Option<f32>>,
     pub(crate) source_focus: Option<gpui::FocusHandle>,
     pub(crate) source_list: Option<gpui::ListState>,
     pub(crate) source_toolbar: Cell<(usize, bool)>,
@@ -267,7 +266,6 @@ impl Default for ModeState {
             page_hit: RefCell::new(None),
             window_live_resize: Cell::new(false),
             width_follow_up: false,
-            pending_fluid_vp_w: Cell::new(None),
             source_focus: None,
             source_list: None,
             source_toolbar: Cell::new((0, false)),
@@ -1475,9 +1473,9 @@ impl Editor {
             .on_action(cx.listener(|e, _: &crate::editor::Save, w, cx| {
                 e.request_save(w, cx);
             }))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomIn, w, cx| e.set_zoom(e.zoom_pct.saturating_add(10), w, cx)))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomOut, w, cx| e.set_zoom(e.zoom_pct.saturating_sub(10), w, cx)))
-            .on_action(cx.listener(|e, _: &crate::editor::ZoomReset, w, cx| e.set_zoom(100, w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomIn, w, cx| e.step_body_size(1, w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomOut, w, cx| e.step_body_size(-1, w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomReset, w, cx| e.step_body_size(0, w, cx)))
             // Find over the text, with the editor's bar (`find.rs`, `source.rs`).
             .on_action(cx.listener(|e, _: &crate::editor::OpenFind, w, cx| e.open_find(w, cx)))
             .on_action(cx.listener(|e, _: &crate::editor::FindNext, w, cx| {
@@ -1523,33 +1521,21 @@ impl Editor {
         Some(el)
     }
 
-    pub(crate) fn apply_viewport_font_size(&mut self, vp_w: f32, dpr: f32) -> bool {
-        let cfg = crate::settings::current();
-        let next_size = px(crate::settings::note_size_px(cfg.typeface, self.zoom_pct, vp_w));
-        let next_weight = cfg.body_font_weight_px(dpr);
-        if next_size != self.style.size || next_weight != self.style.font.weight {
-            self.style.size = next_size;
-            self.style.font.weight = next_weight;
-            self.active = None;
-            self.places.clear();
-            self.places_rev = 0;
-            self.list.remeasure();
-            true
-        } else {
-            false
-        }
-    }
-
     pub(crate) fn sync_viewport_style(&mut self, dpr: f32, vp_w: f32) {
         let dpr_changed = (dpr - self.style.dpr).abs() > 0.001;
         if dpr_changed || (vp_w - self.last_vp_w).abs() > 0.5 {
             self.last_vp_w = vp_w;
+        }
+        if dpr_changed {
             self.style.dpr = dpr;
-            if dpr_changed || !self.modes.window_live_resize.get() {
-                self.modes.pending_fluid_vp_w.set(None);
-                self.apply_viewport_font_size(vp_w, dpr);
-            } else {
-                self.modes.pending_fluid_vp_w.set(Some(vp_w));
+            let cfg = crate::settings::current();
+            let next_weight = cfg.body_font_weight_px(dpr);
+            if next_weight != self.style.font.weight {
+                self.style.font.weight = next_weight;
+                self.active = None;
+                self.places.clear();
+                self.places_rev = 0;
+                self.list.remeasure();
             }
         }
     }
@@ -1573,9 +1559,6 @@ impl Editor {
             if let Some(src) = &self.modes.source {
                 src.read(cx).list.set_live_resize(false);
             }
-        }
-        if let Some(vp_w) = self.modes.pending_fluid_vp_w.take() {
-            self.apply_viewport_font_size(vp_w, self.style.dpr);
         }
         cx.notify();
     }
@@ -2824,7 +2807,7 @@ mod tests {
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
             let (ed, vcx) = cx.add_window_view(|_, cx| {
-                Editor::from_text("Note.md".into(), text.clone(), None, modepin_style(), "test", 100, Default::default(), cx)
+                Editor::from_text("Note.md".into(), text.clone(), None, modepin_style(), "test", 18, Default::default(), cx)
             });
             vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
             vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
@@ -2886,7 +2869,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), text.clone(), None, modepin_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), text.clone(), None, modepin_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
@@ -2946,7 +2929,7 @@ mod tests {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Note.md".into(), "- a\n- \n".into(), None, modepin_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("Note.md".into(), "- a\n- \n".into(), None, modepin_style(), "test", 18, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
@@ -2976,7 +2959,7 @@ mod tests {
                 None,
                 modepin_style(),
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )
@@ -3231,7 +3214,7 @@ mod tests {
                     None,
                     modepin_style(),
                     "test",
-                    100,
+                    18,
                     PathBuf::new(),
                     cx,
                 )
@@ -3347,7 +3330,7 @@ mod tests {
                 None,
                 modepin_style(),
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )
@@ -3447,7 +3430,7 @@ mod tests {
                 None,
                 modepin_style(),
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )
@@ -3491,7 +3474,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let text: String = (0..60).map(|i| format!("Paragraph {i} here\n\n")).collect();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text(PathBuf::from("Note.md"), text, None, modepin_style(), "test", 100, PathBuf::new(), cx)
+            Editor::from_text(PathBuf::from("Note.md"), text, None, modepin_style(), "test", 18, PathBuf::new(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| {
@@ -3565,7 +3548,7 @@ mod tests {
                 None,
                 modepin_style(),
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )
@@ -3662,7 +3645,7 @@ mod tests {
                     None,
                     modepin_style(),
                     "test",
-                    100,
+                    18,
                     PathBuf::new(),
                     cx,
                 )

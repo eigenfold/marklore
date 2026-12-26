@@ -697,7 +697,7 @@ mod suite {
                 Default::default(),
                 style,
                 "test-split-resize",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

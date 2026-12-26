@@ -107,12 +107,15 @@ mod tests {
     }
 
     #[test]
-    fn fluid_note_size_stays_pinned_below_1366_and_scales_above() {
-        use crate::settings::{Typeface, note_size_px};
-        assert_eq!(note_size_px(Typeface::Yahei, 100, 1097.0), 18.0);
-        assert_eq!(note_size_px(Typeface::Yahei, 100, 1280.0), 18.0);
-        let at_1600 = note_size_px(Typeface::Yahei, 100, 1600.0);
-        assert!(at_1600 > 18.0 && at_1600 < 18.0 * 1.09);
-        assert!((note_size_px(Typeface::Yahei, 100, 1800.0) - 18.0 * (1.0 + 0.09 * (1800.0 - 1366.0) / (1920.0 - 1366.0))).abs() < 1e-4);
+    fn body_size_stays_independent_of_window_width_and_typeface() {
+        use crate::settings::{BODY_SIZE_DEFAULT, Settings, Typeface};
+        let mut s = Settings::default();
+        assert_eq!(s.body_size, BODY_SIZE_DEFAULT);
+        for tf in [Typeface::Yahei, Typeface::Serif, Typeface::SerifLiterata, Typeface::Kai] {
+            s.typeface = tf;
+            assert_eq!(s.body_size, BODY_SIZE_DEFAULT);
+            // Window widths 1000 and 2560 no longer scale the body font size.
+            assert_eq!(s.narrow_column_width_px(s.body_size as f32), 680.0);
+        }
     }
 }

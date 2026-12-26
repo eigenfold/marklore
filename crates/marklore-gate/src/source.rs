@@ -3112,7 +3112,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let text = text.to_string();
         let (ed, vcx) = cx.add_window_view(move |_, cx| {
-            Editor::from_text("a.md".into(), text, None, crate::editor::state_tests::test_style(), "test", 100, Default::default(), cx)
+            Editor::from_text("a.md".into(), text, None, crate::editor::state_tests::test_style(), "test", crate::settings::BODY_SIZE_DEFAULT, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
@@ -3137,7 +3137,7 @@ mod tests {
         let (src, vcx) = source_window(&mut cx, "one\n\ntwo\n");
         let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
         let before = src.read_with(vcx, |s, _| s.style.size);
-        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_zoom(150, w, cx)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_body_size(24, w, cx)));
         vcx.run_until_parked();
         let wanted = ed.read_with(vcx, |e, _| e.style.size);
         assert!(wanted > before);

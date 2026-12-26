@@ -1022,13 +1022,12 @@ pub(crate) fn wheel_dy(delta: gpui::ScrollDelta, page: Size<Pixels>) -> Option<(
     (dy != 0.0 && dy.abs() >= dx.abs()).then_some((-dy, motion))
 }
 
-/// The note zoom step for a wheel event with Ctrl held: 10 % a mouse-wheel
-/// notch, as Electron's `zoom-changed`. A touchpad (`Pixels`: a pinch, or two
-/// fingers moving while Ctrl is held) zooms nothing, as Electron's page, whose
-/// pinch zoom is off.
+/// The body text size step for a wheel event with Ctrl held: 1 px a mouse-wheel
+/// notch. A touchpad (`Pixels`: a pinch, or two fingers moving while Ctrl is
+/// held) changes nothing, as Electron's page, whose pinch zoom is off.
 pub(crate) fn ctrl_wheel_zoom(delta: gpui::ScrollDelta) -> Option<i16> {
     let dy = f32::from(delta.pixel_delta(px(1.0)).y);
-    (!delta.precise() && dy != 0.0).then_some(if dy > 0.0 { 10 } else { -10 })
+    (!delta.precise() && dy != 0.0).then_some(if dy > 0.0 { 1 } else { -1 })
 }
 
 /// Phase-aware handler helper so `DispatchPhase::Capture` filters cleanly.
@@ -1433,8 +1432,8 @@ mod tests {
 
     #[test]
     fn ctrl_wheel_zooms_on_notches_only() {
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, 1.0))), Some(10));
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, -1.0))), Some(-10));
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, 1.0))), Some(1));
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, -1.0))), Some(-1));
         assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(1.0, 0.0))), None);
         // A touchpad with Ctrl held: pinch or a two-finger move.
         assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(3.0)))), None);
@@ -1883,7 +1882,7 @@ mod tests {
         assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0))), page), Some((6.0, Motion::Touchpad)));
         let notch = ScrollDelta::Pages(point(0.0, -1.0));
         assert_eq!(wheel_dy(notch, page), Some((600.0, Motion::Wheel)), "a screen a notch");
-        assert_eq!(ctrl_wheel_zoom(notch), Some(-10));
+        assert_eq!(ctrl_wheel_zoom(notch), Some(-1));
     }
 
     #[test]

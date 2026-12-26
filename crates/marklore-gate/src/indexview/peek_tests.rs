@@ -41,7 +41,7 @@ mod suite {
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            Shell::new(Some(index), Default::default(), style, "test-index-peek", 100, settings_path, window, cx)
+            Shell::new(Some(index), Default::default(), style, "test-index-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(1000.0)));
         vcx.run_until_parked();

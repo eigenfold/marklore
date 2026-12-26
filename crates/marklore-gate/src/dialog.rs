@@ -1381,7 +1381,7 @@ mod tests {
             });
             let (editor, vcx) = cx.add_window_view(|_, cx| {
                 Editor::from_text("Note.md".into(), "Text".into(), None, test_style(),
-                    "test", 100, PathBuf::new(), cx)
+                    "test", 18, PathBuf::new(), cx)
             });
             vcx.update(|w, cx| editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
             let focus = |vcx: &mut VisualTestContext| {
@@ -1460,7 +1460,7 @@ mod tests {
                 crate::bind_all(cx);
             });
             let (shell, vcx) = cx.add_window_view(|w, cx| {
-                crate::shell::Shell::new(None, Default::default(), test_style(), "test", 100,
+                crate::shell::Shell::new(None, Default::default(), test_style(), "test", 18,
                     PathBuf::new(), w, cx)
             });
             resize(vcx, 280.0);
@@ -1586,7 +1586,7 @@ mod tests {
                         Default::default(),
                         style,
                         "test",
-                        100,
+                        18,
                         settings_path,
                         window,
                         cx,

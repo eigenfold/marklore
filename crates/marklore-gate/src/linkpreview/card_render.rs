@@ -28,9 +28,89 @@ use super::{
     PreviewMoveDown, PreviewMoveLeft, PreviewMoveRight, PreviewMoveUp, PreviewOpenNote,
     PreviewPageDown, PreviewPageUp, PreviewResetWindow, PreviewScrollDir, PreviewScrollDown,
     PreviewScrollEnd, PreviewScrollHome, PreviewScrollUp, PreviewSelectAll, PreviewTogglePin,
-    PreviewZoomIn, PreviewZoomOut, PreviewZoomReset, ZOOM_IN_LABEL, ZOOM_IN_TIP, ZOOM_OUT_LABEL,
-    ZOOM_OUT_TIP, ZOOM_RESET_TIP, preview_zoom_btn,
+    PreviewZoomIn, PreviewZoomOut, PreviewZoomReset, ZOOM_IN_TIP, ZOOM_OUT_TIP, ZOOM_RESET_TIP,
 };
+
+enum PreviewSizeBtnFace {
+    Icon(Icon),
+    Text(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_zoom_btn(
+    id: &'static str,
+    face: PreviewSizeBtnFace,
+    delta: i16,
+    disabled: bool,
+    tabular: bool,
+    tip: &'static str,
+    p: &crate::theme::Palette,
+    #[cfg(feature = "shot")] zoom_btns: Rc<
+        RefCell<Vec<(&'static str, String, &'static str, bool, Option<Bounds<Pixels>>)>>,
+    >,
+    peek: &WeakEntity<NotePeek>,
+) -> AnyElement {
+    let xs = typography::CHROME_XS;
+    let color = if disabled { p.muted.opacity(0.45) } else { p.ink };
+    let mut b = div()
+        .id(id)
+        .relative()
+        .h(px(icons::COMPACT_BOX))
+        .min_w(px(icons::COMPACT_BOX))
+        .px(px(space::S1))
+        .rounded(px(radius::SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(xs.size))
+        .line_height(px(xs.line_height))
+        .when(tabular, |d| d.font_features(tabular_nums()))
+        .text_color(color)
+        .tooltip(crate::tooltip::Tooltip::text(tip));
+    if !disabled {
+        let pk = peek.clone();
+        b = b
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .active(move |s| s.bg(p.pressed))
+            .on_click(move |_, _, cx| {
+                let _ = pk.update(cx, |pk, cx| pk.step_preview_size(delta, cx));
+            });
+    }
+    #[cfg(feature = "shot")]
+    let shot_label = match &face {
+        PreviewSizeBtnFace::Icon(Icon::Minus) => "-".to_string(),
+        PreviewSizeBtnFace::Icon(Icon::Plus) => "+".to_string(),
+        PreviewSizeBtnFace::Icon(_) => String::new(),
+        PreviewSizeBtnFace::Text(s) => s.clone(),
+    };
+    let b = match face {
+        PreviewSizeBtnFace::Icon(ic) => b.child(icons::icon(ic, icons::COMPACT_GLYPH, color)),
+        PreviewSizeBtnFace::Text(label) => b.child(label),
+    };
+    #[cfg(feature = "shot")]
+    let b = {
+        let idx = {
+            let mut v = zoom_btns.borrow_mut();
+            let idx = v.len();
+            v.push((id, shot_label, tip, disabled, None));
+            idx
+        };
+        b.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    if let Some(slot) = zoom_btns.borrow_mut().get_mut(idx) {
+                        slot.4 = Some(bounds);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    };
+    b.into_any_element()
+}
 
 #[derive(Clone)]
 pub(super) struct PeekCtxMenu {
@@ -160,7 +240,7 @@ impl NotePeek {
         let rect = self.resolved_rect(vp, cx);
         let (left, top, card_w, card_h) = (rect.left, rect.top, rect.width, rect.height);
 
-        let zoom_pct = crate::settings::current().preview_zoom;
+        let preview_size = crate::settings::current().preview_size;
         #[cfg(feature = "shot")]
         {
             self.zoom_buttons.borrow_mut().clear();
@@ -177,7 +257,7 @@ impl NotePeek {
         if !card_focused {
             base_style.selection = base_style.selection.opacity(0.6);
         }
-        base_style.size = self.style.size * (zoom_pct as f32 / 100.0);
+        base_style.size = px(preview_size as f32);
         let peek_weak = peek.downgrade();
 
         let (hover_list, raw_body) = if let Some(loaded) = &self.loaded {
@@ -383,7 +463,7 @@ impl NotePeek {
             crate::motion::clear_preview_hover_overlay(peek.entity_id());
             (None, div().flex_1().into_any_element())
         };
-        Some((left, top, card_w, card_h, zoom_pct, hover_list, raw_body))
+        Some((left, top, card_w, card_h, preview_size, hover_list, raw_body))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -394,7 +474,7 @@ impl NotePeek {
         top: f32,
         card_w: f32,
         card_h: f32,
-        zoom_pct: u16,
+        preview_size: u16,
         body_el: AnyElement,
         window: &mut Window,
         cx: &App,
@@ -450,8 +530,8 @@ impl NotePeek {
             if ev.modifiers.control || ev.modifiers.platform {
                 let dy = f32::from(ev.delta.pixel_delta(px(1.0)).y);
                 if dy.abs() > 0.01 {
-                    let delta = if dy > 0.0 { 10 } else { -10 };
-                    ent.update(cx, |pk, cx| pk.zoom(delta, cx));
+                    let delta = if dy > 0.0 { 1 } else { -1 };
+                    ent.update(cx, |pk, cx| pk.step_preview_size(delta, cx));
                 }
                 cx.stop_propagation();
                 return;
@@ -739,13 +819,13 @@ impl NotePeek {
                         pk.insert_link_to_active(w, cx);
                     }))
                     .on_action(peek_listener(&peek_weak, |pk, _: &PreviewZoomIn, _, cx| {
-                        pk.zoom(10, cx);
+                        pk.step_preview_size(1, cx);
                     }))
                     .on_action(peek_listener(&peek_weak, |pk, _: &PreviewZoomOut, _, cx| {
-                        pk.zoom(-10, cx);
+                        pk.step_preview_size(-1, cx);
                     }))
                     .on_action(peek_listener(&peek_weak, |pk, _: &PreviewZoomReset, _, cx| {
-                        pk.zoom(0, cx);
+                        pk.step_preview_size(0, cx);
                     }))
                     .on_action(peek_listener(&peek_weak, |pk, _: &PreviewResetWindow, w, cx| {
                         pk.reset_pinned_rect(w, cx);
@@ -999,9 +1079,9 @@ impl NotePeek {
                             .gap(px(space::INSET_HAIR))
                             .child(preview_zoom_btn(
                                 "preview-zoom-out",
-                                ZOOM_OUT_LABEL,
-                                -10,
-                                zoom_pct <= 50,
+                                PreviewSizeBtnFace::Icon(Icon::Minus),
+                                -1,
+                                preview_size <= crate::settings::PREVIEW_SIZE_MIN,
                                 false,
                                 marklore_core::i18n::t(ZOOM_OUT_TIP),
                                 p,
@@ -1011,7 +1091,7 @@ impl NotePeek {
                             ))
                             .child(preview_zoom_btn(
                                 "preview-zoom-reset",
-                                &format!("{zoom_pct}%"),
+                                PreviewSizeBtnFace::Text(format!("{preview_size} px")),
                                 0,
                                 false,
                                 true,
@@ -1023,9 +1103,9 @@ impl NotePeek {
                             ))
                             .child(preview_zoom_btn(
                                 "preview-zoom-in",
-                                ZOOM_IN_LABEL,
-                                10,
-                                zoom_pct >= 200,
+                                PreviewSizeBtnFace::Icon(Icon::Plus),
+                                1,
+                                preview_size >= crate::settings::PREVIEW_SIZE_MAX,
                                 false,
                                 marklore_core::i18n::t(ZOOM_IN_TIP),
                                 p,

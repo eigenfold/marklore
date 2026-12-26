@@ -143,9 +143,6 @@ use gpui::{App, Bounds, FontStyle, FontWeight, TitlebarOptions, WindowBounds, Wi
 use crate::shell::Shell;
 use crate::textblock::TextStyle;
 
-pub(crate) const ZOOM_MIN: u16 = 50;
-pub(crate) const ZOOM_MAX: u16 = 200;
-
 fn log_path() -> PathBuf {
     desktop::data_path("marklore-gate.log")
 }
@@ -486,42 +483,26 @@ pub(crate) fn last_move_path() -> PathBuf {
 #[cfg(test)]
 pub(crate) use tests::last_move_path;
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn parse_zoom_setting(contents: &str) -> u16 {
-    for line in contents.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("zoom=") {
-            if let Ok(pct) = val.trim().parse::<u16>() {
-                if (ZOOM_MIN..=ZOOM_MAX).contains(&pct) {
-                    return pct;
-                }
-            }
-            return 100;
-        }
-    }
-    100
-}
-
 pub(crate) fn load_settings(path: &Path) -> (u16, theme::Theme) {
     let s = settings::Settings::load(path);
-    (s.zoom, s.theme)
+    (s.body_size, s.theme)
 }
 
-pub(crate) fn save_settings(path: &Path, zoom_pct: u16, theme: theme::Theme) -> std::io::Result<()> {
+pub(crate) fn save_settings(path: &Path, body_size: u16, theme: theme::Theme) -> std::io::Result<()> {
     let mut s = settings::current();
-    s.zoom = zoom_pct.clamp(ZOOM_MIN, ZOOM_MAX);
+    s.body_size = body_size.clamp(settings::BODY_SIZE_MIN, settings::BODY_SIZE_MAX);
     s.theme = theme;
     settings::set(s.clone());
     s.save(path).inspect_err(|e| log(&format!("save settings failed: {e}")))
 }
 
 #[allow(dead_code)]
-pub(crate) fn load_zoom(path: &Path) -> u16 {
+pub(crate) fn load_body_size(path: &Path) -> u16 {
     load_settings(path).0
 }
 
-pub(crate) fn save_zoom(path: &Path, zoom_pct: u16) -> std::io::Result<()> {
-    save_settings(path, zoom_pct, theme::current())
+pub(crate) fn save_body_size(path: &Path, body_size: u16) -> std::io::Result<()> {
+    save_settings(path, body_size, theme::current())
 }
 
 /// GPUI reports renderer and platform errors through `log`: into the file too.
@@ -1027,13 +1008,13 @@ fn main() {
         }
     }
     settings::set(initial_settings.clone());
-    let zoom_pct = initial_settings.zoom;
+    let body_size = initial_settings.body_size;
     let initial_theme = initial_settings.theme;
     theme::set(initial_theme);
     let initial_lang = initial_settings.language.resolve_startup();
     marklore_core::i18n::set_lang(initial_lang);
     let shown_target = args.paths.first().map(|p| p.display().to_string()).unwrap_or_else(|| "(start page)".into());
-    log(&format!("note: {} (zoom={}%, theme={}, lang={}, settings={})", shown_target, zoom_pct, initial_theme.as_str(), initial_lang.as_str(), settings.display()));
+    log(&format!("note: {} (body={}px, theme={}, lang={}, settings={})", shown_target, body_size, initial_theme.as_str(), initial_lang.as_str(), settings.display()));
     let scripted = script.is_some();
     let app = gpui_platform::application();
     // An in-app restart (update, portable mode) brings every tab back.
@@ -1164,7 +1145,7 @@ fn main() {
         #[cfg(not(feature = "shot"))]
         let visible_noactivate = false;
         let (window_bounds, display_id, w) = resolve_open_placement(explicit_size, scripted, &initial_settings, cx);
-        let mut style = initial_text_style(&initial_settings, w);
+        let mut style = initial_text_style(&initial_settings);
         let initial_name = initial_window_name(&cli_paths);
         let title = winchrome::window_title(initial_name.as_deref(), false);
         let ed_settings = settings.clone();
@@ -1219,10 +1200,9 @@ fn main() {
                     Err(err) => log(&format!("serif fonts ERROR: {err}")),
                 }
                 let actual_dpr = window.scale_factor();
-                let style_w = resolve_startup_style_width(f32::from(window.viewport_size().width), w);
-                settings::apply_to_text_style(&mut style, &initial_settings, actual_dpr, style_w, cx);
+                settings::apply_to_text_style(&mut style, &initial_settings, actual_dpr, cx);
                 cx.new(|cx| {
-                    let mut shell = Shell::new(file, recent, style, backend, zoom_pct, ed_settings, window, cx);
+                    let mut shell = Shell::new(file, recent, style, backend, body_size, ed_settings, window, cx);
                     if restore_at_start {
                         shell.restore_startup_tabs(session.as_ref(), kept_session, start_incoming, window, cx);
                     }
@@ -1383,7 +1363,7 @@ fn resolve_open_placement(
     }
 }
 
-fn initial_text_style(cfg: &settings::Settings, layout_w: f32) -> TextStyle {
+fn initial_text_style(cfg: &settings::Settings) -> TextStyle {
     let mut body = gpui::font("Microsoft YaHei");
     body.weight = FontWeight::NORMAL;
     body.style = FontStyle::Normal;
@@ -1393,7 +1373,7 @@ fn initial_text_style(cfg: &settings::Settings, layout_w: f32) -> TextStyle {
     TextStyle {
         font: body,
         mono,
-        size: px(settings::note_size_px(cfg.typeface, cfg.zoom, layout_w)),
+        size: px(cfg.body_size as f32),
         color: p.reading_ink,
         muted: p.muted,
         link: p.accent,
@@ -1499,11 +1479,11 @@ pub(crate) fn open_or_activate_shell_window(
     let (session, kept_session) =
         startup_tabs::startup_sessions(session, cfg.startup_tabs, &incoming, false);
     let recent = appshell::Recent::load(&appshell::recent_path());
-    let (window_bounds, display_id, w) = resolve_open_placement(None, false, &cfg, cx);
-    let mut style = initial_text_style(&cfg, w);
+    let (window_bounds, display_id, _w) = resolve_open_placement(None, false, &cfg, cx);
+    let mut style = initial_text_style(&cfg);
     let initial_name = initial_window_name(&paths);
     let title = winchrome::window_title(initial_name.as_deref(), false);
-    let zoom_pct = cfg.zoom;
+    let body_size = cfg.body_size;
     let ed_settings = settings_path;
 
     let open_task = cx.open_window(
@@ -1525,10 +1505,9 @@ pub(crate) fn open_or_activate_shell_window(
         },
         move |window, cx| {
             let actual_dpr = window.scale_factor();
-            let style_w = resolve_startup_style_width(f32::from(window.viewport_size().width), w);
-            settings::apply_to_text_style(&mut style, &cfg, actual_dpr, style_w, cx);
+            settings::apply_to_text_style(&mut style, &cfg, actual_dpr, cx);
             cx.new(|cx| {
-                let mut shell = Shell::new(file, recent, style, backend, zoom_pct, ed_settings, window, cx);
+                let mut shell = Shell::new(file, recent, style, backend, body_size, ed_settings, window, cx);
                 shell.restore_startup_tabs(session.as_ref(), kept_session, incoming, window, cx);
                 shell
             })
@@ -1589,7 +1568,7 @@ fn initial_window_name(paths: &[PathBuf]) -> Option<String> {
 mod tests {
     use super::{
         Args, RestoredPlacement, has_startup_note, initial_window_bounds, initial_window_name,
-        load_settings, parse_args, parse_zoom_setting, resolve_startup_style_width,
+        load_settings, parse_args, resolve_startup_style_width,
         resolve_window_size, restore_window_bounds, restore_window_on_display, save_settings,
         should_defer_startup_show, split_startup_paths, window_min_size,
     };
@@ -1821,26 +1800,17 @@ mod tests {
     }
 
     #[test]
-    fn zoom_setting_parses_valid_and_falls_back_to_100() {
-        assert_eq!(parse_zoom_setting("zoom=90\n"), 90);
-        assert_eq!(parse_zoom_setting("# comment\nzoom=200\n"), 200);
-        assert_eq!(parse_zoom_setting("zoom=50"), 50);
-        assert_eq!(parse_zoom_setting(""), 100);
-        assert_eq!(parse_zoom_setting("zoom=abc"), 100);
-        assert_eq!(parse_zoom_setting("zoom=10"), 100);
-        assert_eq!(parse_zoom_setting("zoom=250"), 100);
-    }
-
-    #[test]
-    fn settings_round_trip_preserves_zoom_and_theme() {
+    fn settings_round_trip_preserves_body_size_and_theme() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("marklore-gate-settings-test-{}.settings", std::process::id()));
-        save_settings(&path, 120, Theme::Dark).unwrap();
-        assert_eq!(load_settings(&path), (120, Theme::Dark));
-        save_settings(&path, 90, Theme::Light).unwrap();
-        assert_eq!(load_settings(&path), (90, Theme::Light));
+        save_settings(&path, 22, Theme::Dark).unwrap();
+        assert_eq!(load_settings(&path), (22, Theme::Dark));
+        save_settings(&path, 14, Theme::Light).unwrap();
+        assert_eq!(load_settings(&path), (14, Theme::Light));
+        let _ = std::fs::write(&path, "body_size=20\ntheme=unknown\n");
+        assert_eq!(load_settings(&path), (20, Theme::Light));
         let _ = std::fs::write(&path, "zoom=110\ntheme=unknown\n");
-        assert_eq!(load_settings(&path), (110, Theme::Light));
+        assert_eq!(load_settings(&path), (20, Theme::Light));
         let _ = std::fs::remove_file(&path);
     }
 

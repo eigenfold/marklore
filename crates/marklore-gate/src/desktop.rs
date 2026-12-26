@@ -2834,7 +2834,7 @@ mod tests {
         let settings_path =
             std::env::temp_dir().join(format!("marklore-tray-close-test-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            crate::shell::Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {
@@ -3104,7 +3104,7 @@ mod tests {
             std::env::temp_dir().join(format!("marklore-update-restart-test-{}.cfg", std::process::id()));
         let saved_settings = settings_path.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            crate::shell::Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {
@@ -3297,7 +3297,7 @@ mod tests {
         let settings_path =
             std::env::temp_dir().join(format!("marklore-quit-after-close-test-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
-            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+            crate::shell::Shell::new(None, Default::default(), style, "test", 18, settings_path, window, cx)
         });
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {

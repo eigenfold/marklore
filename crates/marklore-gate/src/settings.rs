@@ -13,8 +13,12 @@ use gpui::{App, FontFallbacks, FontStyle, FontWeight, SharedString, font, px};
 use crate::textblock::TextStyle;
 use crate::theme::Theme;
 
-pub const ZOOM_MIN: u16 = 50;
-pub const ZOOM_MAX: u16 = 200;
+pub const BODY_SIZE_MIN: u16 = 4;
+pub const BODY_SIZE_MAX: u16 = 36;
+pub const BODY_SIZE_DEFAULT: u16 = 18;
+pub const PREVIEW_SIZE_MIN: u16 = 4;
+pub const PREVIEW_SIZE_MAX: u16 = 36;
+pub const PREVIEW_SIZE_DEFAULT: u16 = 18;
 pub const SPLIT_MIN: u16 = 25;
 pub const SPLIT_MAX: u16 = 75;
 pub const SPLIT_DEFAULT: u16 = 50;
@@ -48,11 +52,39 @@ pub(crate) fn wide_column_px() -> f32 {
     px
 }
 
-pub fn clamp_preview_zoom(val: f64) -> u16 {
-    if !val.is_finite() || val == 0.0 {
-        100
-    } else {
-        val.clamp(ZOOM_MIN as f64, ZOOM_MAX as f64).round() as u16
+const LEGACY_ZOOM_MIN: u16 = 50;
+const LEGACY_ZOOM_MAX: u16 = 200;
+
+fn parse_legacy_preview_zoom(val: &str) -> u16 {
+    match val.parse::<f64>() {
+        Ok(v) if v.is_finite() && v != 0.0 => {
+            v.clamp(LEGACY_ZOOM_MIN as f64, LEGACY_ZOOM_MAX as f64).round() as u16
+        }
+        _ => 100,
+    }
+}
+
+#[derive(Default)]
+struct LegacySizes {
+    has_body_size: bool,
+    has_preview_size: bool,
+    zoom: Option<u16>,
+    preview_zoom: Option<u16>,
+}
+
+fn apply_legacy_sizes(s: &mut Settings, legacy: LegacySizes) {
+    let base: f64 = if s.typeface.is_serif_pairing() { 16.0 } else { 18.0 };
+    let zoom_factor = legacy.zoom.unwrap_or(100) as f64 / 100.0;
+    if !legacy.has_body_size && legacy.zoom.is_some() {
+        s.body_size = (base * zoom_factor)
+            .round()
+            .clamp(BODY_SIZE_MIN as f64, BODY_SIZE_MAX as f64) as u16;
+    }
+    if !legacy.has_preview_size && (legacy.zoom.is_some() || legacy.preview_zoom.is_some()) {
+        let preview_factor = legacy.preview_zoom.unwrap_or(100) as f64 / 100.0;
+        s.preview_size = (base * zoom_factor * preview_factor)
+            .round()
+            .clamp(PREVIEW_SIZE_MIN as f64, PREVIEW_SIZE_MAX as f64) as u16;
     }
 }
 
@@ -175,9 +207,9 @@ pub fn save_table_insert_headers(path: &Path, header: bool, row_header: bool) ->
     }
 }
 
-pub fn save_preview_zoom(path: &Path, preview_zoom: u16) -> std::io::Result<()> {
+pub fn save_preview_size(path: &Path, preview_size: u16) -> std::io::Result<()> {
     let mut s = current();
-    s.preview_zoom = preview_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+    s.preview_size = preview_size.clamp(PREVIEW_SIZE_MIN, PREVIEW_SIZE_MAX);
     set(s.clone());
     if path.as_os_str().is_empty() {
         Ok(())
@@ -1068,8 +1100,8 @@ impl Language {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    pub zoom: u16,
-    pub preview_zoom: u16,
+    pub body_size: u16,
+    pub preview_size: u16,
     pub theme: Theme,
     pub language: Language,
     pub typeface: Typeface,
@@ -1284,8 +1316,8 @@ fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)]) -> b
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            zoom: 100,
-            preview_zoom: 100,
+            body_size: BODY_SIZE_DEFAULT,
+            preview_size: PREVIEW_SIZE_DEFAULT,
             theme: Theme::Light,
             language: Language::Auto,
             typeface: Typeface::Yahei,
@@ -1386,7 +1418,7 @@ impl Settings {
         self.typeface = Typeface::Yahei;
         self.reading_cjk.clear();
         self.reading_latin.clear();
-        self.zoom = 100;
+        self.body_size = BODY_SIZE_DEFAULT;
         self.weight = TextWeight::Auto;
         self.reading_style = ReadingStyle::Standard;
         self.column_width = ColumnWidth::Fixed;
@@ -1489,6 +1521,7 @@ impl Settings {
 
     pub fn parse(contents: &str) -> Self {
         let mut s = Self::default();
+        let mut legacy = LegacySizes::default();
         let mut raw_excluded: Vec<String> = Vec::new();
         let mut raw_ai: Vec<String> = Vec::new();
         for raw_line in contents.trim_start_matches('\u{feff}').lines() {
@@ -1502,14 +1535,26 @@ impl Settings {
             let key = key.trim();
             let val = val.trim();
             match key {
+                "body_size" | "bodySize" => {
+                    legacy.has_body_size = true;
+                    if let Ok(n) = val.parse::<u16>() {
+                        s.body_size = n.clamp(BODY_SIZE_MIN, BODY_SIZE_MAX);
+                    }
+                }
+                "preview_size" | "previewSize" => {
+                    legacy.has_preview_size = true;
+                    if let Ok(n) = val.parse::<u16>() {
+                        s.preview_size = n.clamp(PREVIEW_SIZE_MIN, PREVIEW_SIZE_MAX);
+                    }
+                }
                 "zoom" => {
-                    s.zoom = match val.parse::<u16>() {
-                        Ok(pct) if (ZOOM_MIN..=ZOOM_MAX).contains(&pct) => pct,
+                    legacy.zoom = Some(match val.parse::<u16>() {
+                        Ok(pct) if (LEGACY_ZOOM_MIN..=LEGACY_ZOOM_MAX).contains(&pct) => pct,
                         _ => 100,
-                    };
+                    });
                 }
                 "preview_zoom" | "previewZoom" => {
-                    s.preview_zoom = val.parse::<f64>().map(clamp_preview_zoom).unwrap_or(100);
+                    legacy.preview_zoom = Some(parse_legacy_preview_zoom(val));
                 }
                 "theme" => s.theme = Theme::from_setting(val),
                 "language" => s.language = Language::from_setting(val),
@@ -1679,6 +1724,7 @@ impl Settings {
         if s.code_font == CodeFont::System && s.code_family.is_empty() {
             s.code_font = CodeFont::JetBrains;
         }
+        apply_legacy_sizes(&mut s, legacy);
         s.search_exclude = marklore_core::excluded::normalize_excluded(&raw_excluded);
         s.ai_libraries = marklore_core::excluded::normalize_excluded(&raw_ai);
         s
@@ -1686,8 +1732,8 @@ impl Settings {
 
     pub fn serialize(&self) -> String {
         let mut out = format!(
-            "zoom={}\n\
-             preview_zoom={}\n\
+            "body_size={}\n\
+             preview_size={}\n\
              theme={}\n\
              language={}\n\
              typeface={}\n\
@@ -1745,8 +1791,8 @@ impl Settings {
              close_to_tray={}\n\
              startup_tabs={}\n\
              check_updates={}\n",
-            self.zoom,
-            self.preview_zoom,
+            self.body_size,
+            self.preview_size,
             self.theme.as_str(),
             self.language.as_str(),
             self.typeface.as_str(),
@@ -2029,24 +2075,6 @@ pub const fn emphasis_weight(body_weight: u16) -> u16 {
     }
 }
 
-/// Base note font size in px before fluid factor and zoom (`DESIGN.md` §15.3):
-/// 16 px for `serif` pairings, 18 px for all other typefaces.
-pub const fn base_note_px(typeface: Typeface) -> f32 {
-    if typeface.is_serif_pairing() { 16.0 } else { 18.0 }
-}
-
-/// Fluid viewport multiplier matching Electron `src/typography.js::fluidFactor`:
-/// 1.0 up to 1366 CSS px, rising linearly to 1.09 at 1920 CSS px and above.
-pub fn fluid_factor(viewport_width: f32) -> f32 {
-    let t = ((viewport_width - 1366.0) / (1920.0 - 1366.0)).clamp(0.0, 1.0);
-    1.0 + 0.09 * t
-}
-
-/// Effective note body size in px matching Electron `src/typography.js::noteSize`.
-pub fn note_size_px(typeface: Typeface, zoom: u16, viewport_width: f32) -> f32 {
-    base_note_px(typeface) * fluid_factor(viewport_width) * (zoom as f32 / 100.0)
-}
-
 #[derive(Clone, Copy, Default)]
 struct FontPackReady {
     noto_serif: bool,
@@ -2219,7 +2247,7 @@ fn resolve_reading_and_code_fonts<F: Fn(&str) -> bool>(
     }
 }
 
-pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewport_w: f32, cx: &App) {
+pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, cx: &App) {
     let installed = cx.text_system().all_font_names();
     let has = |name: &str| installed.iter().any(|f| f.eq_ignore_ascii_case(name));
     let resolved = resolve_reading_and_code_fonts(s, has, FontPackReady::current());
@@ -2236,7 +2264,7 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
         (!resolved.mono_fallbacks.is_empty()).then(|| FontFallbacks::from_fonts(resolved.mono_fallbacks));
 
     style.font = body;
-    style.size = px(note_size_px(s.typeface, s.zoom, viewport_w));
+    style.size = px(s.body_size as f32);
     style.dpr = dpr;
     style.line_height = s.prose_line_height();
     style.cjk = SharedString::from(resolved.cjk);
@@ -2312,7 +2340,8 @@ mod tests {
     #[test]
     fn settings_round_trip_and_legacy_compatibility() {
         let mut s = Settings::default();
-        s.zoom = 120;
+        s.body_size = 22;
+        s.preview_size = 16;
         s.theme = Theme::Dark;
         s.typeface = Typeface::Serif;
         s.weight = TextWeight::Step(500);
@@ -2358,9 +2387,10 @@ mod tests {
         let text = s.serialize();
         assert_eq!(Settings::parse(&text), s);
 
-        // Legacy file with only zoom & theme keeps all other gate defaults.
+        // Legacy file with only zoom & theme converts to body_size and preview_size and keeps other defaults.
         let legacy = Settings::parse("zoom=110\ntheme=dark\n");
-        assert_eq!(legacy.zoom, 110);
+        assert_eq!(legacy.body_size, 20);
+        assert_eq!(legacy.preview_size, 20);
         assert_eq!(legacy.theme, Theme::Dark);
         assert_eq!(legacy.typeface, Typeface::Yahei);
         assert_eq!(Settings::parse("typeface=serif\n").typeface, Typeface::Serif);
@@ -2449,7 +2479,8 @@ mod tests {
              type_markdown=false\n\
              future_key=kept_ignored\n",
         );
-        assert_eq!(parsed.zoom, 100);
+        assert_eq!(parsed.body_size, BODY_SIZE_DEFAULT);
+        assert_eq!(parsed.preview_size, PREVIEW_SIZE_DEFAULT);
         assert_eq!(parsed.theme, Theme::Light);
         assert_eq!(parsed.typeface, Typeface::Yahei);
         assert_eq!(parsed.weight, TextWeight::Step(550));
@@ -2539,25 +2570,13 @@ mod tests {
     }
 
     #[test]
-    fn note_size_fluid_factor_and_dpr_weights_match_spec() {
-        assert_eq!(base_note_px(Typeface::Serif), 16.0);
-        for tf in [Typeface::Yahei, Typeface::Balanced, Typeface::Classic, Typeface::Book] {
-            assert_eq!(base_note_px(tf), 18.0);
-        }
-
-        assert_eq!(fluid_factor(0.0), 1.0);
-        assert_eq!(fluid_factor(1280.0), 1.0);
-        assert_eq!(fluid_factor(1366.0), 1.0);
-        assert!((fluid_factor(1643.0) - 1.045).abs() < 1e-5);
-        assert!((fluid_factor(1920.0) - 1.09).abs() < 1e-6);
-        assert!((fluid_factor(2560.0) - 1.09).abs() < 1e-6);
-
-        assert!((note_size_px(Typeface::Serif, 100, 1280.0) - 16.0).abs() < 1e-5);
-        assert!((note_size_px(Typeface::Serif, 100, 1920.0) - 16.0 * 1.09).abs() < 1e-5);
-        assert!((note_size_px(Typeface::Yahei, 100, 1280.0) - 18.0).abs() < 1e-5);
-        assert!((note_size_px(Typeface::Balanced, 150, 1920.0) - 18.0 * 1.09 * 1.5).abs() < 1e-4);
-
+    fn body_size_style_and_dpr_weights_match_spec() {
         let mut s = Settings::default();
+        assert_eq!(s.body_size, BODY_SIZE_DEFAULT);
+        assert_eq!(s.preview_size, PREVIEW_SIZE_DEFAULT);
+        s.body_size = 21;
+        assert_eq!(s.body_size, 21);
+
         s.typeface = Typeface::Balanced;
         assert_eq!(s.body_font_weight_px(1.0), FontWeight(450.0));
         assert_eq!(s.body_font_weight_px(1.25), FontWeight(450.0));
@@ -2820,17 +2839,17 @@ mod tests {
         let path = dir.join("marklore-gate.settings");
 
         let mut s1 = Settings::default();
-        s1.zoom = 115;
+        s1.body_size = 21;
         s1.split = 62;
         s1.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).zoom, 115);
+        assert_eq!(Settings::load(&path).body_size, 21);
         assert_eq!(Settings::load(&path).split, 62);
 
         let mut s2 = Settings::default();
-        s2.zoom = 130;
+        s2.body_size = 23;
         s2.split = 40;
         s2.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).zoom, 130);
+        assert_eq!(Settings::load(&path).body_size, 23);
         assert_eq!(Settings::load(&path).split, 40);
 
         let entries: Vec<_> = std::fs::read_dir(&dir)
@@ -2864,7 +2883,7 @@ mod tests {
         std::fs::write(&stale, "keep-me").unwrap();
 
         let mut s = Settings::default();
-        s.zoom = 125;
+        s.body_size = 22;
         let mut seq = 0u64;
         s.save_with_seq(&path, || {
             let v = seq;
@@ -2874,7 +2893,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(seq, 2);
-        assert_eq!(Settings::load(&path).zoom, 125);
+        assert_eq!(Settings::load(&path).body_size, 22);
         assert_eq!(std::fs::read_to_string(&stale).unwrap(), "keep-me");
         assert!(!dir.join(format!("marklore-gate.settings.tmp.{pid}.1")).exists());
 
@@ -2954,13 +2973,11 @@ mod tests {
 
         s.typeface = Typeface::SerifLiterata;
         assert!(s.typeface.is_serif_pairing());
-        assert_eq!(base_note_px(s.typeface), 16.0);
         let parsed = Settings::parse(&s.serialize());
         assert_eq!(parsed.typeface, Typeface::SerifLiterata);
 
         s.typeface = Typeface::Kai;
         assert!(!s.typeface.is_serif_pairing());
-        assert_eq!(base_note_px(s.typeface), 18.0);
         assert_eq!(Settings::parse(&s.serialize()).typeface, Typeface::Kai);
 
         let sys = Settings::parse(
@@ -2995,7 +3012,7 @@ mod tests {
         assert_eq!(fallback.ui_font, UiFont::Default);
 
         let mut reset_s = round;
-        reset_s.zoom = 130;
+        reset_s.body_size = 24;
         reset_s.cjk_emphasis = false;
         reset_s.reset_typography();
         assert_eq!(reset_s.typeface, Typeface::Yahei);
@@ -3005,20 +3022,55 @@ mod tests {
         assert!(reset_s.reading_latin.is_empty());
         assert_eq!(reset_s.ui_family, "Microsoft YaHei");
         assert!(reset_s.code_family.is_empty());
-        assert_eq!(reset_s.zoom, 100);
+        assert_eq!(reset_s.body_size, BODY_SIZE_DEFAULT);
         assert!(!reset_s.cjk_emphasis);
     }
 
     #[test]
-    fn preview_zoom_clamps_and_settings_file_round_trip_keeps_unknown_keys() {
-        assert_eq!(Settings::default().preview_zoom, 100);
-        assert_eq!(Settings::parse("preview_zoom=120\n").preview_zoom, 120);
-        assert_eq!(Settings::parse("previewZoom=135\n").preview_zoom, 135);
-        assert_eq!(Settings::parse("preview_zoom=20\n").preview_zoom, 50);
-        assert_eq!(Settings::parse("preview_zoom=-10\n").preview_zoom, 50);
-        assert_eq!(Settings::parse("preview_zoom=300\n").preview_zoom, 200);
-        assert_eq!(Settings::parse("preview_zoom=0\n").preview_zoom, 100);
-        assert_eq!(Settings::parse("preview_zoom=nope\n").preview_zoom, 100);
+    fn preview_size_clamps_legacy_converts_and_round_trip_keeps_unknown_keys() {
+        assert_eq!(Settings::default().preview_size, PREVIEW_SIZE_DEFAULT);
+        assert_eq!(Settings::parse("body_size=20\n").body_size, 20);
+        assert_eq!(Settings::parse("bodySize=22\n").body_size, 22);
+        assert_eq!(Settings::parse("body_size=1\n").body_size, BODY_SIZE_MIN);
+        assert_eq!(Settings::parse("body_size=99\n").body_size, BODY_SIZE_MAX);
+        assert_eq!(Settings::parse("preview_size=12\n").preview_size, 12);
+        assert_eq!(Settings::parse("previewSize=24\n").preview_size, 24);
+        assert_eq!(Settings::parse("preview_size=1\n").preview_size, PREVIEW_SIZE_MIN);
+        assert_eq!(Settings::parse("preview_size=99\n").preview_size, PREVIEW_SIZE_MAX);
+        assert_eq!(Settings::parse("preview_size=nope\n").preview_size, PREVIEW_SIZE_DEFAULT);
+
+        // Owner's old file: zoom=50, preview_zoom=50, typeface=kai -> body=9, preview=5 (4.5 rounded up).
+        let owner = Settings::parse("zoom=50\npreview_zoom=50\ntypeface=kai\n");
+        assert_eq!(owner.body_size, 9);
+        assert_eq!(owner.preview_size, 5);
+        assert!(owner.unknown_keys.is_empty());
+        // Serif pairing uses legacy base 16 instead of 18, independent of key order.
+        let serif = Settings::parse("zoom=100\npreviewZoom=50\ntypeface=serif\n");
+        assert_eq!(serif.body_size, 16);
+        assert_eq!(serif.preview_size, 8);
+        assert!(serif.unknown_keys.is_empty());
+        // Legacy preview_zoom clamps to 50..=200 before multiplying; 0 or invalid falls back to 100%.
+        assert_eq!(Settings::parse("preview_zoom=20\n").preview_size, 9);
+        assert_eq!(Settings::parse("preview_zoom=-10\n").preview_size, 9);
+        assert_eq!(Settings::parse("preview_zoom=300\n").preview_size, 36);
+        assert_eq!(Settings::parse("preview_zoom=0\n").preview_size, 18);
+        assert_eq!(Settings::parse("preview_zoom=nope\n").preview_size, 18);
+        // New keys win over legacy keys when both are present.
+        let both = Settings::parse("body_size=15\npreview_size=11\nzoom=200\npreview_zoom=50\n");
+        assert_eq!(both.body_size, 15);
+        assert_eq!(both.preview_size, 11);
+        assert!(both.unknown_keys.is_empty());
+        // Partial legacy keys: only preview_zoom converts preview_size, body_size stays default.
+        let partial = Settings::parse("preview_zoom=120\n");
+        assert_eq!(partial.body_size, BODY_SIZE_DEFAULT);
+        assert_eq!(partial.preview_size, 22);
+        // Serialized output writes only the new keys.
+        let ser = owner.serialize();
+        assert!(ser.contains("body_size=9\n"));
+        assert!(ser.contains("preview_size=5\n"));
+        assert!(!ser.contains("\nzoom="));
+        assert!(!ser.starts_with("zoom="));
+        assert!(!ser.contains("preview_zoom="));
 
         let dir = std::env::temp_dir().join(format!("marklore-settings-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3027,16 +3079,18 @@ mod tests {
         std::fs::write(&file, "zoom=110\nfuture_flag=enabled\nanother_unknown=42\n").unwrap();
 
         let mut loaded = Settings::load(&file);
-        assert_eq!(loaded.zoom, 110);
-        loaded.preview_zoom = 140;
+        assert_eq!(loaded.body_size, 20);
+        assert_eq!(loaded.preview_size, 20);
+        loaded.preview_size = 25;
         loaded.save(&file).unwrap();
 
         let reloaded = Settings::load(&file);
-        assert_eq!(reloaded.zoom, 110);
-        assert_eq!(reloaded.preview_zoom, 140);
+        assert_eq!(reloaded.body_size, 20);
+        assert_eq!(reloaded.preview_size, 25);
         let raw = std::fs::read_to_string(&file).unwrap();
         assert!(raw.contains("future_flag=enabled\n"));
         assert!(raw.contains("another_unknown=42\n"));
+        assert!(!raw.contains("zoom=110\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3068,7 +3122,7 @@ mod tests {
 
         // Legacy settings files without color keys load unchanged and fall back to palette defaults.
         let legacy = Settings::parse("zoom=110\ntheme=dark\n");
-        assert_eq!(legacy.zoom, 110);
+        assert_eq!(legacy.body_size, 20);
         assert_eq!(legacy.highlight_color, None);
         assert_eq!(legacy.text_color, None);
 

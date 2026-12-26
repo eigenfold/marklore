@@ -54,13 +54,13 @@ pub(super) fn try_step(
                 }).unwrap_or_else(|| "none".into());
                 let sel_len = pk.preview_selection_text().len();
                 format!(
-                    "focused_link={:?} visible={} card_focused={} editor_focused={} zoom={} settings_zoom={} scroll_top={} sel_len={}",
+                    "focused_link={:?} visible={} card_focused={} editor_focused={} preview_size={} settings_preview_size={} scroll_top={} sel_len={}",
                     ed.prose_peek.focused_link_dest().unwrap_or("none"),
                     pk.is_visible(),
                     pk.is_card_focused(w),
                     ed.focus.is_focused(w),
-                    pk.zoom_pct(),
-                    crate::settings::current().preview_zoom,
+                    pk.preview_size(),
+                    crate::settings::current().preview_size,
                     scroll,
                     sel_len,
                 )
@@ -125,7 +125,7 @@ pub(super) fn try_step(
             let loaded = crate::settings::Settings::load(&path);
             let raw = std::fs::read_to_string(&path).unwrap_or_default();
             let has_key = !key.is_empty() && raw.lines().any(|l| l.trim() == key);
-            Ok(format!("preview_zoom={} has_key={has_key}", loaded.preview_zoom))
+            Ok(format!("preview_size={} has_key={has_key}", loaded.preview_size))
         },
         "topbar-state" => {
             let b = crate::tabs::shot_topbar_bounds();

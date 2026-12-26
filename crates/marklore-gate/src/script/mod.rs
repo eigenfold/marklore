@@ -1083,8 +1083,8 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
                 cx,
             )?;
             draw(any, cx);
-            let zoom = handle.0.read(cx).map_err(|e| e.to_string())?.note_peek().read(cx).zoom_pct();
-            Ok(format!("{zoom}%"))
+            let size_px = handle.0.read(cx).map_err(|e| e.to_string())?.note_peek().read(cx).preview_size();
+            Ok(format!("{size_px} px"))
         },
         "breadcrumb-layout" => handle
             .read(cx)

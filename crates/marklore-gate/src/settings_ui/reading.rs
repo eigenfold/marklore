@@ -9,13 +9,14 @@ use marklore_core::i18n::{is_en, t, tf};
 use marklore_core::system_fonts::{FontClass, SystemFontFamily};
 
 use crate::settings::{
-    CodeFont, ColumnWidth, ReadingStyle, Settings, TextWeight, Typeface, UiFont, ZOOM_MAX,
-    ZOOM_MIN, normalize_family_name,
+    BODY_SIZE_DEFAULT, BODY_SIZE_MAX, BODY_SIZE_MIN, CodeFont, ColumnWidth, PREVIEW_SIZE_DEFAULT,
+    PREVIEW_SIZE_MAX, PREVIEW_SIZE_MIN, ReadingStyle, Settings, TextWeight, Typeface, UiFont,
+    normalize_family_name,
 };
 use crate::shell::Shell;
 
 use super::focus::FocusCollector;
-use super::widgets::{ButtonWidth, action_button, select_widget, zoom_widget};
+use super::widgets::{ButtonWidth, action_button, px_stepper_widget, select_widget};
 use super::{PageId, RowDef, SelectOption, SettingsPanelState};
 
 pub(super) const ROWS: &[RowDef] = &[
@@ -31,13 +32,13 @@ pub(super) const ROWS: &[RowDef] = &[
         implemented: true,
     },
     RowDef {
-        key: "zoom",
+        key: "body-size",
         page: PageId::Reading,
         group: "reading-prose",
         parent: None,
-        name: "字号", // i18n-key
+        name: "正文字号", // i18n-key
         note: "",
-        synonyms: "",
+        synonyms: "字号 缩放 zoom font size", // i18n-ignore
         implemented: true,
     },
     RowDef {
@@ -130,6 +131,16 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "链接预览", // i18n-key
         note: "指针停留片刻才打开；按着鼠标或刚选过文字时不打开", // i18n-key
         synonyms: "",
+        implemented: true,
+    },
+    RowDef {
+        key: "preview-size",
+        page: PageId::Reading,
+        group: "reading-experience",
+        parent: None,
+        name: "预览字号", // i18n-key
+        note: "",
+        synonyms: "预览缩放 preview zoom size", // i18n-ignore
         implemented: true,
     },
     RowDef {
@@ -507,18 +518,16 @@ pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str
                 s.code_family = norm;
             }
         }
-        "zoom" => match v {
-            "in" => s.zoom = (s.zoom + 10).min(ZOOM_MAX),
-            "out" => s.zoom = s.zoom.saturating_sub(10).max(ZOOM_MIN),
-            "reset" => s.zoom = 100,
-            _ => {
-                let pct: u16 = v
-                    .trim_end_matches('%')
-                    .parse()
-                    .map_err(|_| format!("invalid zoom {value:?}"))?;
-                s.zoom = pct.clamp(ZOOM_MIN, ZOOM_MAX);
-            }
-        },
+        "body-size" | "body_size" => {
+            s.body_size = super::parse_px_stepper(
+                s.body_size, v, value, key, BODY_SIZE_MIN, BODY_SIZE_MAX, BODY_SIZE_DEFAULT,
+            )?;
+        }
+        "preview-size" | "preview_size" => {
+            s.preview_size = super::parse_px_stepper(
+                s.preview_size, v, value, key, PREVIEW_SIZE_MIN, PREVIEW_SIZE_MAX, PREVIEW_SIZE_DEFAULT,
+            )?;
+        }
         "text-weight" | "weight" => {
             if v != "auto" && !TextWeight::STEPS.iter().any(|n| n.to_string() == v) && v != "600" {
                 return Err(format!("invalid weight {value:?}"));
@@ -854,7 +863,12 @@ pub(super) fn row_control(
     cx: &Context<Shell>,
 ) -> AnyElement {
     match row.key {
-        "zoom" => zoom_widget(s, focus, cx),
+        "body-size" => px_stepper_widget(
+            "body-size", s.body_size, BODY_SIZE_MIN, BODY_SIZE_MAX, BODY_SIZE_DEFAULT, focus, cx,
+        ),
+        "preview-size" => px_stepper_widget(
+            "preview-size", s.preview_size, PREVIEW_SIZE_MIN, PREVIEW_SIZE_MAX, PREVIEW_SIZE_DEFAULT, focus, cx,
+        ),
         "typeface" => render_font_select_control("typeface", s.typeface.as_str(), &s.reading_latin, panel, s, focus, cx),
         "ui-font" => render_font_select_control("ui-font", s.ui_font.as_str(), "", panel, s, focus, cx),
         "code-font" => render_font_select_control("code-font", s.code_font.as_str(), "", panel, s, focus, cx),

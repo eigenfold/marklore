@@ -918,7 +918,7 @@ mod tests {
             let mut cx = gpui::TestAppContext::single();
             let (ed, vcx) = cx.add_window_view(|_, cx| {
                 let style = crate::editor::state_tests::test_style();
-                Editor::from_text("/lib/hub.md".into(), "Body word.\n".into(), None, style, "test", 100, Default::default(), cx)
+                Editor::from_text("/lib/hub.md".into(), "Body word.\n".into(), None, style, "test", 18, Default::default(), cx)
             });
             vcx.simulate_resize(size(px(1000.0), px(800.0)));
             vcx.run_until_parked();
@@ -1112,7 +1112,7 @@ mod tests {
         let settings_path = dir.0.join("settings.cfg");
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(hub), Default::default(), style, "test-linkpicker-peek", 100, settings_path, window, cx)
+            crate::shell::Shell::new(Some(hub), Default::default(), style, "test-linkpicker-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

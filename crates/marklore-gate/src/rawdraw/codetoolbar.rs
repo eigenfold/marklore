@@ -2411,7 +2411,7 @@ mod tests {
                 None,
                 style,
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )
@@ -2571,7 +2571,7 @@ mod tests {
                 None,
                 style,
                 "test",
-                100,
+                18,
                 PathBuf::new(),
                 cx,
             )

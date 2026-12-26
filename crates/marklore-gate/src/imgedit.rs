@@ -2740,7 +2740,7 @@ mod tests {
         let (pane, vcx) = cx.add_window_view(|_, cx| Pane {
             editor: cx.new(|cx| {
                 let style = crate::editor::state_tests::test_style();
-                Editor::from_text("image.md".into(), "![A](a.png)\n".into(), None, style, "test", 100, "".into(), cx)
+                Editor::from_text("image.md".into(), "![A](a.png)\n".into(), None, style, "test", 18, "".into(), cx)
             }),
             covered: true,
         });
@@ -3676,7 +3676,7 @@ mod tests {
         let settings = dir.join("settings.cfg");
         let win = cx.add_window(move |window, cx| {
             window.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(note), Default::default(), style, "test", 100, settings, window, cx)
+            crate::shell::Shell::new(Some(note), Default::default(), style, "test", 18, settings, window, cx)
         });
         let editor = win.update(cx, |shell, window, cx| {
             let editor = shell.editor().cloned().expect("the note is open");

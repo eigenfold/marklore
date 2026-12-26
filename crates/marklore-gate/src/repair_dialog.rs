@@ -430,7 +430,7 @@ mod tests {
         let hub_open = hub.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
-            crate::shell::Shell::new(Some(hub_open), Default::default(), style, "test-repair-peek", 100, settings_path, window, cx)
+            crate::shell::Shell::new(Some(hub_open), Default::default(), style, "test-repair-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

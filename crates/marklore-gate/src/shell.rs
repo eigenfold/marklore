@@ -99,7 +99,7 @@ pub struct Shell {
     pub(crate) style: TextStyle,
     pub(crate) last_vp_w: f32,
     backend: &'static str,
-    zoom: u16,
+    body_size: u16,
     settings: PathBuf,
     window_handle: gpui::AnyWindowHandle,
 }
@@ -107,7 +107,7 @@ pub struct Shell {
 impl Shell {
     /// `file`: a note, or a folder to open as the library; None: the start page.
     pub fn new(file: Option<PathBuf>, recent: crate::appshell::Recent, style: TextStyle, backend: &'static str,
-               zoom: u16, settings: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+               body_size: u16, settings: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::settings_ui::bind_keys(cx);
         let start = crate::trace::begin();
         let initial_cfg = crate::settings::current();
@@ -205,7 +205,7 @@ impl Shell {
             file_drop_over: false,
             #[cfg(feature = "shot")]
             icon_sheet: false,
-            focus: cx.focus_handle(), focus_origin: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, zoom, settings, window_handle: window.window_handle(),
+            focus: cx.focus_handle(), focus_origin: None, style, last_vp_w: f32::from(window.viewport_size().width), backend, body_size, settings, window_handle: window.window_handle(),
         };
         let folder = file.as_ref().filter(|p| p.is_dir());
         // A scripted single-note fixture with no library setting keeps its
@@ -296,7 +296,7 @@ impl Shell {
                     let editor = if lib_root.is_some() {
                         shell.make_editor(canon.clone(), text, lib_root, cx)
                     } else {
-                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, zoom, shell.settings.clone(), cx));
+                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, body_size, shell.settings.clone(), cx));
                         shell.wire_editor(&ed, cx);
                         ed
                     };
@@ -480,7 +480,7 @@ impl Shell {
             crate::editor::EditorEvent::ManualScroll => {
                 self.outline_view.update(cx, |ov, cx| ov.release_pin(cx));
             }
-            crate::editor::EditorEvent::Zoomed => self.follow_zoom(editor, cx),
+            crate::editor::EditorEvent::Zoomed => self.follow_body_size(editor, cx),
         }
     }
 
@@ -904,7 +904,7 @@ impl Shell {
     ) -> Entity<Editor> {
         let cfg = crate::settings::current();
         let mut style = self.style.clone();
-        crate::settings::apply_to_text_style(&mut style, &cfg, self.style.dpr, self.last_vp_w, cx);
+        crate::settings::apply_to_text_style(&mut style, &cfg, self.style.dpr, cx);
         crate::theme::apply_to_text_style(&mut style, crate::theme::palette());
         let editor = cx.new(|cx| {
             Editor::from_text(
@@ -913,7 +913,7 @@ impl Shell {
                 library_root,
                 style,
                 self.backend,
-                cfg.zoom,
+                cfg.body_size,
                 self.settings.clone(),
                 cx,
             )
@@ -1489,7 +1489,7 @@ impl Shell {
 
     pub(crate) fn apply_settings(&mut self, next: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let prev = crate::settings::current();
-        let layout_changed = prev.zoom != next.zoom
+        let layout_changed = prev.body_size != next.body_size
             || prev.typeface != next.typeface
             || prev.reading_cjk != next.reading_cjk
             || prev.reading_latin != next.reading_latin
@@ -1527,8 +1527,8 @@ impl Shell {
             self.show_toast(tf!("保存设置失败：{e}", e => e), false, cx);
         }
         if only_split_changed {
-            self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_zoom, cx));
-        self.settings_search.update(cx, |_, cx| cx.notify());
+            self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_size, cx));
+            self.settings_search.update(cx, |_, cx| cx.notify());
             cx.notify();
             return;
         }
@@ -1579,7 +1579,7 @@ impl Shell {
             self.library_search_refresh(cx);
         }
         cx.set_text_rendering_mode(next.text_rendering.to_gpui_mode());
-        self.zoom = next.zoom;
+        self.body_size = next.body_size;
         self.sidebar_visible = next.library_placement != LibraryPlacement::Hidden;
         if next.library_placement != LibraryPlacement::Hidden {
             self.last_library_side = next.library_placement;
@@ -1606,7 +1606,7 @@ impl Shell {
         self.last_vp_w = vp_w;
         let p = crate::theme::palette();
         crate::theme::apply_to_text_style(&mut self.style, p);
-        crate::settings::apply_to_text_style(&mut self.style, &next, dpr, vp_w, cx);
+        crate::settings::apply_to_text_style(&mut self.style, &next, dpr, cx);
 
         for tab in &self.tabs {
             if let Some(ed) = tab.editor() {
@@ -1621,7 +1621,7 @@ impl Shell {
                 });
             }
         }
-        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_zoom, cx));
+        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_size, cx));
         self.settings_search.update(cx, |_, cx| cx.notify());
         cx.notify();
         window.refresh();
@@ -1646,7 +1646,7 @@ impl Shell {
         self.last_vp_w = vp_w;
         let p = crate::theme::palette();
         crate::theme::apply_to_text_style(&mut self.style, p);
-        crate::settings::apply_to_text_style(&mut self.style, &s, dpr, vp_w, cx);
+        crate::settings::apply_to_text_style(&mut self.style, &s, dpr, cx);
         for tab in &self.tabs {
             if let Some(ed) = tab.editor() {
                 ed.update(cx, |ed, cx| {
@@ -1654,7 +1654,7 @@ impl Shell {
                 });
             }
         }
-        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), s.preview_zoom, cx));
+        self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), s.preview_size, cx));
         self.outline_view.update(cx, |_, cx| cx.notify());
         self.settings_search.update(cx, |_, cx| cx.notify());
         cx.notify();

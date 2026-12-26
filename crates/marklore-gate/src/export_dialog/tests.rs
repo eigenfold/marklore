@@ -871,7 +871,7 @@ fn characterize_export_dialog_frame_scrim_popups_focus_and_keys() {
             Default::default(),
             style,
             "test",
-            100,
+            18,
             settings_path,
             window,
             cx,

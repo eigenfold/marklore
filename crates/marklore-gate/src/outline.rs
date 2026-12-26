@@ -969,7 +969,6 @@ pub(crate) fn compute_spy_current_with_headings(
         let Some(ix) = ed.index_view.as_ref() else {
             return None;
         };
-        let zoom = (ed.zoom_pct as f32 / 100.0).max(0.5);
         let passed = items.partition_point(|item| {
             if at_end {
                 return true;
@@ -980,7 +979,7 @@ pub(crate) fn compute_spy_current_with_headings(
                 let top_pad = match ix.slots.get(slot_ix) {
                     Some(IndexSlot::Prose { space_above, .. }) => px(*space_above),
                     Some(IndexSlot::Entry(r)) if r.level == 1 && r.first_top_in_run => {
-                        px(crate::shell_style::space::S2 * zoom)
+                        px(crate::shell_style::space::S2)
                     }
                     _ => px(0.0),
                 };
@@ -1462,7 +1461,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test-outline-pin",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,
@@ -1709,13 +1708,13 @@ mod tests {
     fn open_for_spy<'a>(
         cx: &'a mut gpui::TestAppContext,
         text: String,
-        zoom: u16,
+        body_size: u16,
         mode: crate::modes::Mode,
     ) -> (Entity<Editor>, &'a mut gpui::VisualTestContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             let style = crate::editor::state_tests::test_style();
-            Editor::from_text("Note.md".into(), text, None, style, "test", zoom, Default::default(), cx)
+            Editor::from_text("Note.md".into(), text, None, style, "test", body_size, Default::default(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(500.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
@@ -1882,7 +1881,7 @@ mod tests {
                 Default::default(),
                 style,
                 "test-outline-ix-fold",
-                100,
+                18,
                 settings_path,
                 window,
                 cx,

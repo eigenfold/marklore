@@ -2046,7 +2046,7 @@ mod tests {
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
             window.set_script_active(true);
-            crate::shell::Shell::new(Some(beta_open), Default::default(), style, "test-breadcrumb-peek", 100, settings_path, window, cx)
+            crate::shell::Shell::new(Some(beta_open), Default::default(), style, "test-breadcrumb-peek", 18, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
         vcx.run_until_parked();

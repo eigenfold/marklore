@@ -1981,7 +1981,7 @@ fn script_image_outcome(message: &str) {
 
 fn screen_signature(
     doc_rev: u64,
-    zoom_pct: u16,
+    body_size: u16,
     scroll: gpui::ListOffset,
     visible: std::ops::Range<usize>,
     viewport: Size<Pixels>,
@@ -1989,7 +1989,7 @@ fn screen_signature(
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     doc_rev.hash(&mut h);
-    zoom_pct.hash(&mut h);
+    body_size.hash(&mut h);
     scroll.item_ix.hash(&mut h);
     f32::from(scroll.offset_in_item).to_bits().hash(&mut h);
     visible.start.hash(&mut h);
@@ -2025,7 +2025,7 @@ impl Editor {
     pub(crate) fn begin_media_paint_frame(&self, window: &Window, cx: &App) {
         let main_sig = screen_signature(
             self.doc_rev(),
-            self.zoom_pct,
+            self.body_size,
             self.list.logical_scroll_top(),
             self.list.laid_out_item_range(),
             window.viewport_size(),

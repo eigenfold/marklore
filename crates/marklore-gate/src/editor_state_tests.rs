@@ -14,7 +14,7 @@ use super::Editor;
 /// A file-backed editor on `text`, as a tab opens it (no window).
 pub(crate) fn test_editor(path: PathBuf, text: &str, cx: &mut App) -> Entity<Editor> {
     let style = test_style();
-    cx.new(|cx| Editor::from_text(path, text.into(), None, style, "test", 100, PathBuf::new(), cx))
+    cx.new(|cx| Editor::from_text(path, text.into(), None, style, "test", 18, PathBuf::new(), cx))
 }
 
 /// `test_editor` as the root of a window, which draws it whenever it is notified
@@ -28,7 +28,7 @@ pub(crate) fn test_editor_in_window(
     let style = test_style();
     let text = text.to_string();
     let window = cx.add_window(|_, cx| {
-        let mut ed = Editor::from_text(path, text.into(), None, style, "test", 100, PathBuf::new(), cx);
+        let mut ed = Editor::from_text(path, text.into(), None, style, "test", 18, PathBuf::new(), cx);
         init(&mut ed, cx);
         ed
     });
@@ -266,7 +266,7 @@ mod outside_presses {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (pane, vcx) = cx.add_window_view(|_, cx| {
             let editor = cx.new(|cx| {
-                Editor::from_text("Bar.md".into(), text, None, test_style(), "test", 100, PathBuf::new(), cx)
+                Editor::from_text("Bar.md".into(), text, None, test_style(), "test", 18, PathBuf::new(), cx)
             });
             cx.observe(&editor, |_, _, cx| cx.notify()).detach();
             Pane { editor }
@@ -340,7 +340,7 @@ mod drag {
     fn in_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext)) {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 100, PathBuf::new(), cx)
+            Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 18, PathBuf::new(), cx)
         });
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));

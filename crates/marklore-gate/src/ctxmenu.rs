@@ -2730,7 +2730,7 @@ mod tests {
         let (host, vcx) = cx.add_window_view(|_, cx| {
             let ed = cx.new(|cx| {
                 Editor::from_text(
-                    std::path::PathBuf::from("Note.md"), text, None, shot_style(), "test", 100, std::path::PathBuf::new(), cx,
+                    std::path::PathBuf::from("Note.md"), text, None, shot_style(), "test", 18, std::path::PathBuf::new(), cx,
                 )
             });
             cx.observe(&ed, |_, _, cx| cx.notify()).detach();
