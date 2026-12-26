@@ -795,7 +795,7 @@ mod suite {
                 active_note_info: Rc::new(|_| (None, false, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
-                settings_path: PathBuf::new(),
+                settings_path: std::path::PathBuf::new(),
             };
             let style = crate::initial_text_style(&crate::settings::current());
             cx.new(|cx| NotePeek::new(style, host, cx))
@@ -845,7 +845,7 @@ mod suite {
                 active_note_info: Rc::new(|_| (None, false, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
-                settings_path: PathBuf::new(),
+                settings_path: std::path::PathBuf::new(),
             };
             let style = crate::initial_text_style(&crate::settings::current());
             cx.new(|cx| NotePeek::new(style, host, cx))

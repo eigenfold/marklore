@@ -1455,7 +1455,7 @@ mod tests {
                     true
                 }),
                 snap_guides: Rc::new(|_, _| Default::default()),
-                settings_path: PathBuf::new(),
+                settings_path: std::path::PathBuf::new(),
             };
             let peek = cx.new(|cx| {
                 let mut pk = NotePeek::new(style, host, cx);
@@ -1551,7 +1551,7 @@ mod tests {
                 active_note_info: Rc::new(|_| (None, true, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
-                settings_path: PathBuf::new(),
+                settings_path: std::path::PathBuf::new(),
             };
             let peek = cx.new(|cx| {
                 let mut pk = NotePeek::new(style, host, cx);
@@ -1770,7 +1770,7 @@ mod tests {
                 active_note_info: Rc::new(|_| (Some(PathBuf::from("Active.md")), true, false)),
                 on_insert_link: Rc::new(|_, _, _, _| false),
                 snap_guides: Rc::new(|_, _| Default::default()),
-                settings_path: PathBuf::new(),
+                settings_path: std::path::PathBuf::new(),
             };
             let peek = cx.new(|cx| {
                 let mut pk = NotePeek::new(style, host, cx);
