@@ -218,6 +218,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 从不恢复	Never
 从开始菜单或任务栏启动时，恢复上次的标签；直接打开文件启动的窗口，关闭后不保留标签；未保存的草稿始终保留	Starting from the Start menu or taskbar restores your last tabs; a window started by opening a file does not keep its tabs when it closes; unsaved drafts always come back
 从目录中移除	Remove from index
+从链接、笔记库、搜索或目录页打开笔记时的去向；有未保存改动、Ctrl+点击或中键始终新开标签页	Where a note opens from links, the library, search, or folder pages; unsaved changes, Ctrl+click, and middle-click always open a new tab
 代码	Code
 代码与表格	Code & tables
 代码块	Code block
@@ -449,6 +450,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 在你的 AI 对话里说：	Tell your AI in its chat:
 在固定的预览中后退 / 前进	Back / forward in a pinned preview
 在文件夹中显示	Show in folder
+在新标签页中打开选中的笔记或链接	Open the selected note or link in a new tab
 在正文旁同时显示 Markdown 源码，两边同步	Show the Markdown source beside the note, kept in step both ways
 在渲染后的正文里编辑	Edit the note as it reads
 在源码中查找（正则、区分大小写、替换）	Find in source (regex, match case, replace)
@@ -610,11 +612,13 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已移除指向“{target_name}”的链接	Removed the links to “{target_name}”
 已移除指向“{}”的链接	Removed the links to “{}”
 常用	General
+当前标签页	Current tab
 快捷键	Keyboard shortcuts
 恢复固定预览的位置与大小	Reset a pinned preview's place and size
 打开右键菜单	Open the context menu
 打开文件夹的目录页	Open the folder's index page
 打开笔记并保留起始页	Open a note and keep the Start tab
+打开笔记方式	Opening notes
 打开预览的笔记	Open the previewed note
 折叠 / 展开一层章节（阅读模式）	Fold / unfold one section level (Read mode)
 接受 / 拒绝这处修改	Accept / reject this change
@@ -622,6 +626,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 搜索全部笔记	Search all notes
 放大 / 缩小	Zoom in / out
 放大 / 缩小预览	Zoom the preview in / out
+新标签页	New tab
 未能统一名字	Could not unify names
 已重命名 {moved} 个文件，更新了 {total} 个文件的内容	Renamed {moved} file(s) and updated the contents of {total} file(s)
 已统一 {changed} 篇笔记的名字，更新了 {total} 个文件	Names of {changed} notes unified; {total} files updated

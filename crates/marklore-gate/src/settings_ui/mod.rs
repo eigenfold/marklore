@@ -1268,7 +1268,7 @@ mod tests {
         assert_eq!(PageId::from_name("shortcuts"), Some(PageId::Shortcuts));
         assert_eq!(PageId::from_name("ai"), Some(PageId::Ai));
         assert!(PageId::visible().contains(&PageId::Ai));
-        assert_eq!(ROWS.len(), 52 + shortcuts::ROWS.len());
+        assert_eq!(ROWS.len(), 53 + shortcuts::ROWS.len());
         assert!(ROWS.iter().all(|r| GROUPS.iter().any(|g| g.id == r.group && g.page == r.page)));
     }
 
@@ -1641,6 +1641,25 @@ mod tests {
         apply_setting_kv(&mut s, "history-buttons", "false").unwrap();
         assert!(!s.show_history_buttons);
         assert!(s.serialize().contains("history_buttons=hidden\n"));
+    }
+
+    #[test]
+    fn open_notes_chooses_between_a_new_and_the_current_tab() {
+        let mut s = Settings::default();
+        assert!(!s.open_in_current_tab);
+        for (ix, value) in ["new-tab", "current-tab"].into_iter().enumerate() {
+            apply_setting_kv(&mut s, "open-notes", value).unwrap();
+            assert_eq!(s.open_in_current_tab, value == "current-tab");
+            let (opts, chosen) = row_select_options("open-notes", &s).unwrap();
+            assert_eq!((opts.len(), chosen, opts[ix].value.as_ref()), (2, ix, value));
+            assert!(s.serialize().contains(&format!("open_notes={value}\n")));
+            assert_eq!(Settings::parse(&s.serialize()).open_in_current_tab, s.open_in_current_tab);
+        }
+        assert!(apply_setting_kv(&mut s, "open-notes", "window").is_err());
+        for query in ["标签页", "opening notes", "current tab"] {
+            let hits = search_rows(query, &s, &AssociationStatus::default());
+            assert!(hits.iter().any(|g| g.page == PageId::Navigation && g.rows.iter().any(|r| r.key == "open-notes")), "{query}");
+        }
     }
 
     #[test]

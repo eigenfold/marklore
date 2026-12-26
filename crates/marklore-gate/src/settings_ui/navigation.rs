@@ -47,6 +47,16 @@ pub(super) const ROWS: &[RowDef] = &[
         implemented: true,
     },
     RowDef {
+        key: "open-notes",
+        page: PageId::Navigation,
+        group: "navigation-history",
+        parent: None,
+        name: "打开笔记方式", // i18n-key
+        note: "从链接、笔记库、搜索或目录页打开笔记时的去向；有未保存改动、Ctrl+点击或中键始终新开标签页", // i18n-key
+        synonyms: "标签页 原地打开 替换 tabs replace in place", // i18n-ignore
+        implemented: true,
+    },
+    RowDef {
         key: "navigation-scope",
         page: PageId::Navigation,
         group: "navigation-history",
@@ -70,6 +80,10 @@ pub(super) const ROWS: &[RowDef] = &[
 
 pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOption>, usize)> {
     let opts = match key {
+        "open-notes" => vec![
+            SelectOption::new("new-tab", t("新标签页")),
+            SelectOption::new("current-tab", t("当前标签页")),
+        ],
         "navigation-scope" => vec![
             SelectOption::new("all", t("全部笔记")),
             SelectOption::new("current", t("仅当前笔记")),
@@ -91,6 +105,7 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
         _ => return None,
     };
     let cur_val = match key {
+        "open-notes" => (if s.open_in_current_tab { "current-tab" } else { "new-tab" }).to_string(),
         "navigation-scope" => (if s.navigation_current_only { "current" } else { "all" }).to_string(),
         "link-preview-mode" => s.link_preview.as_str().to_string(),
         "smooth-scroll" => s.smooth_scroll.as_str().to_string(),
@@ -111,6 +126,10 @@ pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str
                 _ => return Err(format!("invalid bool {value:?}")),
             };
         }
+        "open-notes" | "open_notes" => match v {
+            "new-tab" | "current-tab" => s.open_in_current_tab = v == "current-tab",
+            _ => return Err(format!("invalid open-notes {value:?}")),
+        },
         "navigation-scope" | "navigation_scope" => match v {
             "all" | "current" => s.navigation_current_only = v == "current",
             _ => return Err(format!("invalid navigation-scope {value:?}")),

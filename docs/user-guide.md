@@ -61,7 +61,7 @@ User data is stored in `~/Library/Application Support/Marklore` unless overridde
 
 ### Opening Files and Library Folders
 
-Use **Open file** (`Ctrl+O`) to open individual Markdown files, **Open folder** (`Ctrl+Shift+O`) to add a folder to your library, or drag `.md` files straight into the window. Opening an already-open note switches to its existing tab without overwriting unsaved edits. `Ctrl+N` creates a new note; `+` or `Ctrl+T` opens the **Start** tab (keyboard-navigable recent files and folded library overview).
+Use **Open file** (`Ctrl+O`) to open individual Markdown files, **Open folder** (`Ctrl+Shift+O`) to add a folder to your library, or drag `.md` files straight into the window. Opening an already-open note switches to its existing tab without overwriting unsaved edits. Other notes open in a new tab, or in the current one if you choose so (see [Tabs](#tabs-section-folding-and-smooth-scrolling)). `Ctrl+N` creates a new note; `+` or `Ctrl+T` opens the **Start** tab (keyboard-navigable recent files and folded library overview).
 
 ### Library Search (`Ctrl+Shift+F`)
 
@@ -192,8 +192,9 @@ As shown in [equation (1)](#eq-ft), the transform is linear.
 ### Tabs, Section Folding, and Smooth Scrolling
 
 - **Tabs and tab groups**: tabs narrow automatically so twenty-plus open notes remain readable in a standard window; resting the pointer on an inactive tab for half a second previews its full title, path, dirty state, and last reading position without switching tabs. Right-click tabs to create collapsible colored **tab groups** (new notes opened from links inside a group inherit that group).
+- **Where a note opens**: in a new tab by default. With `Settings → Navigation & files → Opening notes` set to **Current tab**, it takes the place of the note in front and keeps its tab position and group; `Alt+←` brings the earlier note back where you left it. A note with unsaved changes keeps its tab. `Ctrl+click`, middle-click, and `Ctrl+Enter` (on a selected note or link) open a new tab with either setting.
 - **Curtain-style `#` section folding**: in Read mode, click the triangle or vertical rail beside a heading (or press `Alt+Shift+[` / `Alt+Shift+]`) to fold or unfold sections level by level. A single leading `#` title acts as the page header while `##` and deeper headings form the foldable outline; left-margin guide rails bend smoothly into horizontal rules (`---`).
-- **History and smooth scrolling**: `Alt+←` / `Alt+→` (and mouse side buttons) navigate jump history across tabs, links, and outline clicks (`Settings → Navigation & files` controls breadcrumb visibility and single-tab vs all-tabs history). `Settings → Reading & typography → Smooth scrolling` synchronizes trackpad, wheel, and scrollbar motion to the display refresh rate (or can be switched to trackpad-only or off for zero-smoothing input).
+- **History and smooth scrolling**: `Alt+←` / `Alt+→` (and mouse side buttons) navigate jump history across tabs, links, and outline clicks, and reopen a note that another one replaced; a tab you close yourself leaves the history (`Settings → Navigation & files` controls breadcrumb visibility and single-tab vs all-tabs history). `Settings → Reading & typography → Smooth scrolling` synchronizes trackpad, wheel, and scrollbar motion to the display refresh rate (or can be switched to trackpad-only or off for zero-smoothing input).
 
 ### Hover Preview, Pinned Floating Windows, and Backlinks
 
@@ -212,7 +213,7 @@ Click the sliders icon in the toolbar to open **Settings**, with instant keyword
 | **Appearance & layout** | Light / dark theme, interface language (system default / 中文 / English), interface font, left / right / hidden placement for Folder tree and Outline, folded tab group counts, high-DPI text rendering mode |
 | **Reading & typography** | Paired reading fonts, font weight, reading density and column width, table style & width, Read-mode selection format bar, link preview trigger, smooth scrolling, CJK-adjacent bold/italic |
 | **Edit** | WYSIWYG in-place editing toggle, literal typing, formula editing (popover vs inline), synchronized Source split pane, default YAML properties and update-modified-time-on-save |
-| **Navigation & files** | Folders excluded from search, folder index excerpt display, anchors in the outline, breadcrumb bar, back/forward history scope |
+| **Navigation & files** | Folders excluded from search, folder index excerpt display, anchors in the outline, breadcrumb bar, opening notes in a new or the current tab, back/forward history scope |
 | **AI assistant** | Per-library AI read permissions, one-click Claude Code / Codex MCP connection, JSON config copy for other MCP clients |
 | **System & updates** | Version & SHA-256 self-update, close-to-tray & start-in-tray, Windows "Open with" registration, `.diff` / `.patch` viewer, Portable Mode, active data folder, sample library |
 | **Keyboard shortcuts** | All keyboard shortcuts, grouped by where they work |
@@ -274,6 +275,7 @@ The full page is `Settings → Keyboard shortcuts`, with the keys of your system
 | Move focused tab or tab group | `Ctrl+Shift+←` / `Ctrl+Shift+→` | Indent / Outdent lines in Source | `Ctrl+]` / `Ctrl+[` |
 | Zoom text / Reset / Full screen | `Ctrl++` / `Ctrl+-` / `Ctrl+0` (or `Ctrl+wheel`) / `F11` | Tree row context menu / Floating bar | `Shift+F10` / `Alt+F10` |
 | Next / Previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Settings | `Ctrl+,` |
+| Open the selected note or link in a new tab | `Ctrl+Enter` (or `Ctrl+click` / middle-click) | | |
 | Next / Previous change in an AI review | `N` / `P` | Accept / Reject the change / Leave the review | `A` / `R` / `Esc` |
 
 ### Troubleshooting

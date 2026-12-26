@@ -62,6 +62,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
         ("ctrl-shift-left", "tab_bar::MoveTabLeft"),
         ("ctrl-shift-right", "tab_bar::MoveTabRight"),
     ]),
+    sc("keys-open-new-tab", VIEW, "在新标签页中打开选中的笔记或链接", &[("ctrl-enter", "")]), // i18n-key
     sc("keys-keep-start", VIEW, "打开笔记并保留起始页", &[("ctrl-enter", "")]), // i18n-key
     sc("keys-history", VIEW, "后退 / 前进", &[ // i18n-key
         ("alt-left", "nav_history::NavBack"),
