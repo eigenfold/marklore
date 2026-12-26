@@ -69,6 +69,8 @@ pub(crate) struct IndexHoverState {
     pub(crate) overlay_origin: Cell<Point<Pixels>>,
     geometry_sig: Option<(u64, u64, usize)>,
     slot_origins: HashMap<usize, Point<Pixels>>,
+    /// The row of each slot, or its focused control, where it was painted.
+    rows: HashMap<usize, Bounds<Pixels>>,
     twisties: HashMap<String, TwistyPaint>,
     rails: HashMap<String, HashMap<(String, usize), RailPaint>>,
     excerpts: HashMap<String, ExcerptPaint>,
@@ -92,6 +94,7 @@ impl IndexHoverState {
             Some((id.clone(), ex, origin))
         });
         self.slot_origins.clear();
+        self.rows.clear();
         self.twisties.clear();
         self.rails.clear();
         self.excerpts.clear();
@@ -107,10 +110,15 @@ impl IndexHoverState {
         Some((slot_ix, self.slot_origins.get(&slot_ix).copied(), self.slot_origins.len()))
     }
 
-    /// Where `painted`, a box of the row in slot `slot_ix`, is now that the slot is at `live`.
-    pub(super) fn moved_with_slot(&self, slot_ix: usize, painted: Bounds<Pixels>, live: Point<Pixels>) -> Option<Bounds<Pixels>> {
-        let origin = self.slot_origins.get(&slot_ix).copied()?;
-        Some(shift_bounds(painted, origin, live))
+    /// Where the row painted in slot `slot_ix` is now that the slot is at
+    /// `live`; `None` when the slots were not painted as `sig` has them.
+    pub(super) fn row_at(&self, sig: (u64, u64, usize), slot_ix: usize, live: Point<Pixels>) -> Option<Bounds<Pixels>> {
+        let origin = self.slot_origins.get(&slot_ix).filter(|_| self.geometry_sig == Some(sig))?;
+        Some(shift_bounds(*self.rows.get(&slot_ix)?, *origin, live))
+    }
+
+    pub(super) fn record_row(&mut self, slot_ix: usize, bounds: Bounds<Pixels>) {
+        self.rows.insert(slot_ix, bounds);
     }
 
     pub(crate) fn record_slot_origin(&mut self, slot_ix: usize, origin: Point<Pixels>) {

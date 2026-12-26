@@ -1808,7 +1808,7 @@ pub(super) fn handle_index_activate(
     }
     let act = {
         let Some(ix) = &this_ed.index_view else { return };
-        let Some((_, slot)) = focused_slot_and_index(this_ed) else { return };
+        let Some((slot_ix, slot)) = focused_slot_and_index(this_ed) else { return };
         let acts = row_actions_for_slot(slot, ix.mode_is_edit);
         if let Some(ai) = ix.focused_action
             && let Some(&chosen) = acts.get(ai)
@@ -1830,7 +1830,7 @@ pub(super) fn handle_index_activate(
                 }
                 (IndexSlot::Entry(row), IxRowAction::RelocateMissing) => {
                     let (Some(ei), Some(ln)) = (row.entry_index, row.line) else { return };
-                    let bounds = this_ed.index_row_bounds(&row.ix_id);
+                    let bounds = this_ed.index_row_bounds(slot_ix);
                     Activate::MissingRelocate(
                         ClickedRowTarget {
                             ix_id: row.ix_id.clone(),

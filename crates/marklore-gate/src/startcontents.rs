@@ -899,9 +899,11 @@ impl StartContents {
             && let Some((path, is_dir)) = row.kind.menu_target()
             && let Some(shell) = self.shell_weak.clone()
         {
-            let bounds = self.list.bounds_for_item(i).unwrap_or_else(|| {
+            let viewport = self.list.viewport_bounds();
+            let in_view = || self.list.bounds_for_item(i).filter(|b| b.intersects(&viewport));
+            let bounds = in_view().unwrap_or_else(|| {
                 self.hierarchy.reveal_index(i);
-                self.list.viewport_bounds()
+                in_view().unwrap_or(viewport)
             });
             let pos = crate::ctxmenu::anchor_point_for_bounds(bounds);
             crate::treedialogs::defer_library_menu(shell, path, is_dir, pos, true, window, cx);
@@ -2847,15 +2849,17 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         draw(vcx);
 
-        // After a turn of the wheel.
+        // After turns of the wheel, enough of them for the list to become a layer.
         let before = center("N25.md", vcx);
         vcx.simulate_mouse_move(before, None, Default::default());
-        vcx.simulate_event(gpui::ScrollEvent {
-            position: before,
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-100.0))),
-            ..Default::default()
-        });
-        draw(vcx);
+        for _ in 0..4 {
+            vcx.simulate_event(gpui::ScrollEvent {
+                position: before,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-40.0))),
+                ..Default::default()
+            });
+            draw(vcx);
+        }
         let after = center("N25.md", vcx);
         assert!(after.y < before.y, "the wheel moved the rows");
         right_press(vcx, after);
@@ -2863,18 +2867,23 @@ mod tests {
         vcx.simulate_keystrokes("escape");
         draw(vcx);
 
-        // By keyboard, a row that was scrolled away comes back for its menu.
-        vcx.simulate_click(after, Default::default());
+        // By keyboard, a row that was scrolled away comes back for its menu, here to the lower edge.
+        let reveal = |name: &'static str, vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                e.list.scroll_to_reveal_item(live(e, &row(name)).0);
+                cx.notify();
+            }));
+            draw(vcx);
+        };
+        reveal("N59.md", vcx);
+        let last = center("N59.md", vcx);
+        vcx.simulate_click(last, Default::default());
         draw(vcx);
-        vcx.update(|_, cx| ed.update(cx, |e, cx| {
-            e.list.scroll_to_reveal_item(live(e, &row("N59.md")).0);
-            cx.notify();
-        }));
-        draw(vcx);
+        reveal("N05.md", vcx);
         vcx.simulate_keystrokes("shift-f10");
-        check_menu(&shell, &root.join("N25.md"), vcx);
+        check_menu(&shell, &root.join("N59.md"), vcx);
         let menu_at = vcx.update(|_, cx| shell.read(cx).tree_menu.as_ref().unwrap().pos);
-        let row_at = center("N25.md", vcx);
+        let row_at = center("N59.md", vcx);
         assert!((menu_at.y - row_at.y).abs() < px(40.0), "{menu_at:?} is not at the row {row_at:?}");
         vcx.simulate_keystrokes("escape");
 
@@ -2903,6 +2912,58 @@ mod tests {
         vcx.run_until_parked();
         check_menu(&shell, &root.join("N75.md"), vcx);
         assert_eq!(vcx.update(|_, cx| shell.read(cx).tree_menu.as_ref().unwrap().pos), at);
+    }
+
+    /// The rows of a folder linked twice have the same ids in both places.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_folder_listed_twice_has_a_menu_on_the_rows_of_both() {
+        use crate::indexview::IndexSlot;
+
+        let dir = fixture("index-menu-twice");
+        let root = dir.path().canonicalize().unwrap();
+        let index = root.join("_目录.md");
+        let note = root.join("Part2").join("Series.md");
+        std::fs::write(&index, "# Course\n\n- [One](Part2/)\n- [Two](Part2/)\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = menu_window(&root, &mut cx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open(&index, w, cx)));
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().unwrap().clone());
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        draw(vcx);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            let ix = e.index_view.as_mut().unwrap();
+            for slot in &ix.slots {
+                if let IndexSlot::Entry(r) = slot {
+                    e.modes.folds.folded.insert(format!("+{}", r.fold_key));
+                }
+            }
+            ix.mark_dirty();
+            cx.notify();
+        }));
+        draw(vcx);
+        draw(vcx);
+        let rows: Vec<_> = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let slots = &e.index_view.as_ref().unwrap().slots;
+            slots.iter().enumerate().filter_map(|(i, slot)| match slot {
+                IndexSlot::Entry(r) if r.child_path.as_deref() == Some(note.as_path()) => {
+                    Some((r.ix_id.clone(), e.list.bounds_for_item(i).expect("a row on screen").center()))
+                }
+                _ => None,
+            }).collect()
+        });
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, rows[1].0);
+        for (_, at) in rows {
+            right_press(vcx, at);
+            check_menu(&shell, &note, vcx);
+            vcx.simulate_keystrokes("escape");
+            draw(vcx);
+        }
     }
 
     #[cfg(feature = "shot")]
@@ -2979,14 +3040,15 @@ mod tests {
         rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
         assert_eq!(shown(vcx), None);
 
-        // A right press keeps the pointer on the row. The wheel cancels
-        // the next wait even though no card has been painted yet.
+        // After the row's menu the next move finds the row again. The wheel
+        // cancels the wait even though no card has been painted yet.
         vcx.simulate_mouse_move(listed, None, Modifiers::default());
         vcx.simulate_mouse_down(listed, gpui::MouseButton::Right, Modifiers::default());
         vcx.simulate_mouse_up(listed, gpui::MouseButton::Right, Modifiers::default());
         assert!(vcx.update(|_, cx| shell.read(cx).tree_menu.is_some()));
         vcx.simulate_keystrokes("escape");
         assert!(vcx.update(|_, cx| shell.read(cx).tree_menu.is_none()));
+        vcx.simulate_mouse_move(listed + point(px(1.0), px(0.0)), None, Modifiers::default());
         vcx.simulate_modifiers_change(ctrl);
         let waiting = |vcx: &mut VisualTestContext| {
             vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_waiting_for_contents())

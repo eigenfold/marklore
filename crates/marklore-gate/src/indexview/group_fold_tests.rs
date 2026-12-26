@@ -53,21 +53,17 @@ fn a_painted_row_is_found_until_the_index_changes() {
     cx.update(|cx| {
         ed.update(cx, |ed, _| {
             let ix = ed.index_view.as_ref().unwrap();
-            let id = ix
+            let slot = ix
                 .slots
                 .iter()
-                .find_map(|s| match s {
-                    IndexSlot::Entry(r) if r.href == "a.md" => Some(r.ix_id.clone()),
-                    _ => None,
-                })
+                .position(|s| matches!(s, IndexSlot::Entry(r) if r.href == "a.md"))
                 .expect("a row for a.md");
-            let row = ix.painted_row(&id, ed.doc_rev()).expect("the row was painted");
+            let row = ed.index_row_bounds(slot).expect("the row was painted");
             assert_eq!(ed.index_entry_source_range_at(row.center(), INDEX), Some(0.."- [A](a.md)".len()));
 
             // The index changes and is not painted again yet: the old place finds nothing.
             ed.bump_rev();
-            let ix = ed.index_view.as_ref().unwrap();
-            assert_eq!(ix.painted_row(&id, ed.doc_rev()), None);
+            assert_eq!(ed.index_row_bounds(slot), None);
             assert_eq!(ed.index_entry_source_range_at(row.center(), INDEX), None);
         });
     });

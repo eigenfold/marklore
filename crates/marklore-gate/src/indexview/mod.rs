@@ -632,8 +632,6 @@ pub(crate) struct IndexViewState {
     pub(crate) drag: Option<IxDragState>,
     /// The index's own rows that can be edited, by row id.
     pub(crate) row_bounds: HitMap<HashMap<String, PaintedRowBound>>,
-    /// Live rows and the focused header control, without moving fold copies.
-    pub(crate) menu_row_bounds: HitMap<HashMap<String, Bounds<Pixels>>>,
     pub(crate) folder_task: Option<Task<()>>,
     pub(crate) prep_gen: u64,
     /// Entries created, deleted or renamed elsewhere while a cold snapshot
@@ -719,7 +717,6 @@ impl IndexViewState {
             just_undid_rename: None,
             drag: None,
             row_bounds: HitMap::default(),
-            menu_row_bounds: HitMap::default(),
             folder_task: None,
             prep_gen: 0,
             prep_changes: Some(Vec::new()),
@@ -747,10 +744,10 @@ impl IndexViewState {
         self.slots_rev = self.slots_rev.wrapping_add(1);
     }
 
-    /// Where row `id` was painted, if that paint shows revision `rev`.
-    pub(crate) fn painted_row(&self, id: &str, rev: u64) -> Option<Bounds<Pixels>> {
-        self.menu_row_bounds.get(rev).and_then(|rows| rows.get(id).copied())
-            .or_else(|| self.row_bounds.get(rev).and_then(|rows| rows.get(id).map(|rb| rb.bounds)))
+    /// Changes when the slots do, and their painted places are out of date.
+    fn geometry_sig(&self) -> (u64, u64, usize) {
+        let rev = self.slots_rev.wrapping_mul(31).wrapping_add(self.status_gen);
+        (self.doc_rev, rev, self.slots.len())
     }
 
     pub(crate) fn clear_rejected_cold_prep(&mut self, req_prep_gen: u64) -> bool {
@@ -1858,10 +1855,9 @@ impl Editor {
             ix.hover.borrow_mut().clear_row_hover(cx);
         }
         if let Some(ix) = &mut self.index_view {
-            let sig_rev = ix.slots_rev.wrapping_mul(31).wrapping_add(ix.status_gen);
             let fold_moving = !ix.fold_clips.is_empty() || crate::motion::fold_has_active(cx.entity_id());
             let mut hv = ix.hover.borrow_mut();
-            hv.sync_geometry_sig((ix.doc_rev, sig_rev, ix.slots.len()), |id| {
+            hv.sync_geometry_sig(ix.geometry_sig(), |id| {
                 ix.slots.iter().position(|s| matches!(s, IndexSlot::Entry(r) if r.ix_id == id))
             });
             hv.set_fold_moving(fold_moving);
@@ -1869,7 +1865,6 @@ impl Editor {
             ix.last_raw_open_block = raw_open;
             ix.last_details_sig = details_sig;
             ix.row_bounds.begin(ix.doc_rev);
-            ix.menu_row_bounds.begin(ix.doc_rev);
             #[cfg(feature = "shot")]
             {
                 let mut b = ix.shot_bounds.borrow_mut();
@@ -2711,13 +2706,11 @@ impl Editor {
         self.set_mode(crate::modes::Mode::Edit, window, cx);
     }
 
-    /// Where index row `id` is now. Scrolling moves a row without painting it again.
-    pub(crate) fn index_row_bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
-        let ix = self.index_view.as_ref()?;
-        let slot = slots::live_hierarchy(ix).index_of_id(id)?;
-        let painted = ix.painted_row(id, self.doc_rev())?;
-        let live = self.list.bounds_for_item(slot)?;
-        ix.hover.borrow().moved_with_slot(slot, painted, live.origin)
+    /// Where the row in slot `slot_ix` is now. Scrolling moves a row without painting it again.
+    pub(crate) fn index_row_bounds(&self, slot_ix: usize) -> Option<Bounds<Pixels>> {
+        let ix = self.index_view.as_ref().filter(|ix| ix.doc_rev == self.doc_rev())?;
+        let live = self.list.bounds_for_item(slot_ix)?;
+        ix.hover.borrow().row_at(ix.geometry_sig(), slot_ix, live.origin)
     }
 
     pub(crate) fn index_entry_source_range_at(
@@ -2781,7 +2774,7 @@ pub(crate) fn try_step(
                         .and_then(|ix| ix.focused_ix_id.clone());
                     let row_bounds = e.index_view.as_ref().and_then(|ix| {
                         let id = ix.focused_ix_id.as_deref()?;
-                        ix.menu_row_bounds.borrow().get(id).map(|b| {
+                        e.index_row_bounds(slots::live_hierarchy(ix).index_of_id(id)?).map(|b| {
                             format!(
                                 "({:.0},{:.0},{:.0},{:.0})",
                                 f32::from(b.origin.x),

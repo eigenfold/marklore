@@ -352,23 +352,21 @@ mod suite {
     }
 
     #[test]
-    fn painted_row_takes_the_focused_row_first_and_only_at_the_painted_revision() {
+    fn a_painted_row_moves_with_its_slot_until_the_slots_change() {
         let at = |y: f32| Bounds::new(point(px(0.0), px(y)), gpui::size(px(100.0), px(20.0)));
-        let ix = IndexViewState::new();
-        assert_eq!(ix.painted_row("own:0", 0), None, "nothing before the first paint");
-        let row = PaintedRowBound { entry_index: 0, line: 1, href: "A.md".into(), bounds: at(10.0) };
-        ix.row_bounds.begin(3).insert("own:0".into(), row);
-        ix.menu_row_bounds.begin(3);
-        assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)));
-        ix.menu_row_bounds.record(3, |rows| { rows.insert("unlisted:header".into(), at(50.0)); });
-        assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)), "another row has the focus");
-        assert_eq!(ix.painted_row("unlisted:header", 3), Some(at(50.0)));
-        for id in ["own:0", "unlisted:header"] {
-            assert_eq!(ix.painted_row(id, 4), None, "{id}: changed since the paint");
-        }
-        ix.row_bounds.invalidate();
-        ix.menu_row_bounds.invalidate();
-        assert_eq!(ix.painted_row("own:0", 3), None);
+        let live = point(px(0.0), px(38.0));
+        let mut st = super::super::hover::IndexHoverState::default();
+        st.sync_geometry_sig((3, 0, 2), |_| None);
+        st.record_slot_origin(1, point(px(0.0), px(8.0)));
+        st.record_row(1, at(10.0));
+        assert_eq!(st.row_at((3, 0, 2), 1, live), Some(at(40.0)));
+        // The page can be drawn again without its rows, which only moved.
+        st.sync_geometry_sig((3, 0, 2), |_| None);
+        assert_eq!(st.row_at((3, 0, 2), 1, live), Some(at(40.0)));
+        assert_eq!(st.row_at((3, 0, 2), 0, live), None, "not painted");
+        assert_eq!(st.row_at((4, 0, 2), 1, live), None, "changed since the paint");
+        st.sync_geometry_sig((4, 0, 2), |_| None);
+        assert_eq!(st.row_at((4, 0, 2), 1, live), None);
     }
 
     #[test]
