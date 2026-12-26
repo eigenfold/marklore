@@ -64,7 +64,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 ## 4. Typography Scale (Chrome Only)
 
 - **Which font** (owner 2026-12-22): a preview of a note's text (the excerpt under a name on an index page, the note in a hover preview) uses the reading font; everything else, names, counts, labels, controls, search hits and backlink lines, uses the UI font, on every page.
-- **Size of note lists** (start page and index pages, one row code): names `16 px`, excerpts `14 px` beside a body of `18 px`, folders set apart by weight only. Both scale with the reading size and the window width as the body does; there is no size setting of their own. The sidebar tree and the outline keep their own setting.
+- **Size of note lists** (owner 2026-12-25): the start page, index pages and generated folder pages use the file tree's rows. Names share `navigation_size` with the tree and outline, excerpts are `1 px` smaller, and labels and counts use fixed chrome sizes. Reading size and window width do not scale the rows.
 - **UI family**: the system stack, `"Segoe UI"` for Latin with `"Microsoft YaHei"` for Chinese (`"PingFang SC"` on macOS), returned by one `ui_font()` helper. Both are hinted for 11–13 px on Windows. Electron's bundled Inter + Noto Sans SC is not adopted (Noto Sans SC alone is over 10 MB and unhinted at these sizes); revisit only if side-by-side screenshots after the polish pass show the letterforms still stand out.
 - **Mono family**: `"Consolas"` via one `mono_font()` helper — used only for hex inputs, paths in tooltips, and the `Aa` toggle.
 - **Numeric alignment**: `tabular-nums` mandatory on zoom `%`, find match counts (`3/12`), backlink badges, and link counts.

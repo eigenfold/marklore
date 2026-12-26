@@ -2437,7 +2437,7 @@ fn render_tree_row(
             ))
         })
         .when_some(drop.filter(|place| *place != DropPlace::Into), |d, place| {
-            d.child(div().absolute().left_0().right_0().h(px(DROP_LINE)).bg(p.accent)
+            d.child(div().absolute().left_0().right_0().h(px(css::DROP_LINE)).bg(p.accent)
                 .when(place == DropPlace::Before, |line| line.top_0())
                 .when(place == DropPlace::After, |line| line.bottom_0()))
         })

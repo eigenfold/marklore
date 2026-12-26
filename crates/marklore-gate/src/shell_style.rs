@@ -679,6 +679,7 @@ pub(super) mod sidebar {
     pub const ARROW_HEIGHT: f32 = 14.;
     pub const ARROW_SIZE: f32 = crate::icons::COMPACT_GLYPH;
     pub const ARROW_GAP: f32 = 2.;
+    pub const DROP_LINE: f32 = super::space::INSET_HAIR;
     #[allow(dead_code)]
     pub const FONT: f32 = 12.; // layout.css --navigation-size (settings default).
     pub const ROW_WEIGHT: FontWeight = FontWeight::NORMAL; // layout.css #tree summary / .file
@@ -914,42 +915,19 @@ pub(crate) mod tab_preview {
     pub const MENU_W: f32 = 200.0;
 }
 
-/// Folder index page (`_目录.md`, `SUMMARY.md`) list & footer metrics (`indexview.rs`).
-#[allow(dead_code)]
+/// Note lists on the start page and on index pages.
 pub(crate) mod index_page {
-    use super::{layout, space};
+    use super::{sidebar, space};
 
-    // Sizes at a body of 18 px; `indexrow::reading_scale` makes them follow the reading size.
-    pub const FOLDER_SIZE: f32 = 16.0;
-    pub const FOLDER_LH: f32 = 24.0;
-    pub const NOTE_SIZE: f32 = 16.0;
-    pub const NOTE_LH: f32 = 24.0;
-    pub const ROW_MIN_H: f32 = layout::CONTROL_H;
-    pub const TWISTY_W: f32 = 22.0;
-    pub const TWISTY_H: f32 = 22.0;
-    pub const INDENT_HALF: f32 = 11.0;
-    pub const GUIDE_W: f32 = 1.0;
-    pub const INDENT_STEP: f32 = 23.0;
-    pub const RAIL_HIT: f32 = 12.0;
-    pub const ROW_GAP: f32 = 6.0;
-    pub const ROW_PAD_R: f32 = space::S1;
-    pub const ROW_PAD_Y: f32 = space::INSET_HAIR;
-    pub const ROW_PAD_Y_BELOW: f32 = 5.0;
+    // A list row has the tree's border and the full page disclosure target inside it.
+    pub const INNER_H: f32 = sidebar::ROW - 2.0 * ROW_BORDER;
+    pub const TWISTY_W: f32 = sidebar::ROW_LEFT + sidebar::ARROW_COL + sidebar::ARROW_GAP;
     pub const ROW_BORDER: f32 = 1.0;
-    pub const FOLDER_ICON: f32 = 16.0;
-    pub const TAG_PAD_X: f32 = 6.0;
-    pub const COUNT_PAD_R: f32 = 6.0;
-    pub const EXCERPT_HOVER_SIZE: f32 = 14.0;
-    pub const EXCERPT_HOVER_LH: f32 = 20.0;
     pub const EXCERPT_HOVER_GAP: f32 = space::S3;
-    pub const EXCERPT_BELOW_SIZE: f32 = 14.0;
-    pub const EXCERPT_BELOW_LH: f32 = 21.0;
     pub const EXCERPT_BELOW_MT: f32 = 1.0;
-    pub const UNLISTED_LABEL_TRACKING_EM: f32 = 0.04;
     pub const POPOVER_W: f32 = 320.0;
     pub const POPOVER_MAX_H: f32 = 240.0;
     pub const DROP_GAP_PX: f32 = 1.0;
-    pub const BLOCK_EDIT_EST_H: f32 = 112.0;
 }
 
 #[cfg(test)]

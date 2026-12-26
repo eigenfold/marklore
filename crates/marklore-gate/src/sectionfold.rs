@@ -2613,7 +2613,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                                 }
                             }
                             col = col.child(el);
-                            est_h += layout.row_height();
+                            est_h += crate::shell_style::sidebar::ROW;
                             built += 1;
                         }
                     }

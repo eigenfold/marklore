@@ -12,7 +12,7 @@ mod suite {
     use crate::editor::state_tests::test_editor;
     use crate::modes::Mode;
     use crate::settings::IndexExcerptMode;
-    use crate::shell_style::index_page as ix_css;
+    use crate::shell_style::sidebar;
 
     use super::super::{
         EntryRowData, FolderChild, FolderInfo, IndexSlot, IndexViewState, LAYOUT_READS, LoadStatus, NewEntryKind,
@@ -93,7 +93,10 @@ mod suite {
     }
 
     #[test]
-    fn a_new_reading_size_gives_unmeasured_rows_new_heights_and_keeps_the_place() {
+    fn an_open_index_remeasures_for_navigation_size_and_keeps_the_place() {
+        let mut settings = crate::settings::current();
+        settings.navigation_size = 10;
+        crate::settings::set(settings.clone());
         let mut cx = TestAppContext::single();
         // More rows than the list measures while idle: the far ones keep their estimates.
         let (ed, vcx) = open_pages(&mut cx, 300, Mode::Read);
@@ -108,20 +111,34 @@ mod suite {
             vcx.update(|_, cx| {
                 let e = ed.read(cx);
                 let far = e.list.item_span(290).expect("an estimate for every row").1;
-                (e.index_layout(), e.list.logical_scroll_top(), f32::from(far))
+                let ix = e.index_view.as_ref().unwrap();
+                (ix.list_layout.unwrap(), ix.list_gen, e.list.logical_scroll_top(), f32::from(far))
             })
         };
-        let (small, _, far) = state(vcx);
-        assert!((far - small.row_height()).abs() < 0.1, "{far}");
+        let (small, _, _, far) = state(vcx);
+        assert_eq!((small.nav_size, far), (10.0, sidebar::ROW));
 
         vcx.simulate_resize(size(px(1920.0), px(400.0)));
         vcx.run_until_parked();
-        let (large, top, far) = state(vcx);
-        assert!(large.zoom > small.zoom);
-        assert!((far - large.row_height()).abs() < 0.1, "{far} at {}", large.zoom);
+        let (wide, generation, top, far) = state(vcx);
+        assert!(wide.note_px > small.note_px);
+        assert_eq!((wide.nav_size, far), (small.nav_size, sidebar::ROW));
         assert_eq!(top.item_ix, 100);
-        let offset = 20.0 * large.zoom / small.zoom;
-        assert!((f32::from(top.offset_in_item) - offset).abs() < 0.5, "{:?}", top.offset_in_item);
+        assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5);
+
+        // A new name size can rewrap excerpts, but a plain row keeps the tree height.
+        settings.navigation_size = 14;
+        crate::settings::set(settings);
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let (large, next_generation, top, far) = state(vcx);
+        assert_ne!(generation, next_generation);
+        assert_eq!((large.nav_size, far), (14.0, sidebar::ROW));
+        assert_eq!(top.item_ix, 100);
+        assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5, "{:?}", top.offset_in_item);
     }
 
     /// The rows that replace the placeholder of a folder being read are a new
@@ -191,8 +208,8 @@ mod suite {
                 page_count: None,
             })
             .collect();
-        // Sixty letters: one line of a wide column, more of a narrow one.
-        let text: String = names.iter().map(|name| format!("- [{name}]({name}) {}\n", "word ".repeat(12))).collect();
+        // At the smaller excerpt size, use enough text to still wrap in a narrow window.
+        let text: String = names.iter().map(|name| format!("- [{name}]({name}) {}\n", "word ".repeat(20))).collect();
         let view = view_of(&folder, children);
         let mut cx = TestAppContext::single();
         let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view, Mode::Read);
@@ -231,10 +248,13 @@ mod suite {
     fn a_name_being_typed_follows_the_size_of_the_rows() {
         let mut cx = TestAppContext::single();
         let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
-        let resize = |vcx: &mut VisualTestContext, width: f32| {
+        let resize = |vcx: &mut VisualTestContext, width: f32, nav: u16| {
+            let mut settings = crate::settings::current();
+            settings.navigation_size = nav;
+            crate::settings::set(settings);
             vcx.simulate_resize(size(px(width), px(400.0)));
             vcx.run_until_parked();
-            vcx.update(|_, cx| ed.read(cx).index_layout().zoom)
+            assert_eq!(vcx.update(|_, cx| ed.read(cx).index_layout().nav_size), nav as f32);
         };
 
         let typed = vcx.update(|window, cx| {
@@ -251,14 +271,13 @@ mod suite {
             })
         });
         vcx.run_until_parked();
-        let zoom = resize(vcx, 1920.0);
-        assert!(zoom > 1.0);
+        resize(vcx, 1920.0, 14);
         let named = vcx.update(|window, cx| {
             ed.update(cx, |e, cx| {
                 let input = &e.index_view.as_ref().unwrap().title_edit.as_ref().expect("still being typed").input;
                 assert_eq!(input.entity_id(), typed);
                 let input = input.read(cx);
-                assert_eq!(input.name_style(), (Some(ix_css::NOTE_SIZE * zoom), false));
+                assert_eq!(input.name_style(), (Some(14.0), false));
                 assert_eq!((input.text.as_str(), input.selected_text()), ("Note001", "ot"));
                 assert!(input.caret_at_start());
                 super::super::actions::cancel_index_title_edit(e, true, window, cx);
@@ -272,13 +291,13 @@ mod suite {
             })
         });
         vcx.run_until_parked();
-        let zoom = resize(vcx, 900.0);
+        resize(vcx, 900.0, 10);
         vcx.update(|_, cx| {
             let e = ed.read(cx);
             let input = &e.index_view.as_ref().unwrap().new_page.as_ref().expect("still being named").input;
             assert_eq!(input.entity_id(), named);
             let input = input.read(cx);
-            assert_eq!(input.name_style(), (Some(ix_css::FOLDER_SIZE * zoom), true));
+            assert_eq!(input.name_style(), (Some(10.0), true));
             assert_eq!((input.text.as_str(), input.selected_text()), ("Draft", "raf"));
             assert!(!input.caret_at_start());
         });

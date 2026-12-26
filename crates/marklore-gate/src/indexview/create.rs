@@ -661,7 +661,7 @@ pub(super) fn start_index_new_entry(
             cx,
         )
     });
-    actions::size_name_input(&input, kind.row_kind(), render::index_zoom(this_ed), cx);
+    actions::size_name_input(&input, kind.row_kind(), this_ed.index_layout().nav_size, cx);
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
     let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, |e, w, cx| {

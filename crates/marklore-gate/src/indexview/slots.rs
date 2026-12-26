@@ -13,7 +13,7 @@ use crate::indexrow::{
     self, Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep,
 };
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{index_page as ix_css, space, typography};
+use crate::shell_style::{index_page as ix_css, sidebar, space, typography};
 use super::*;
 
 fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
@@ -1264,7 +1264,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     Some(doc_ref),
                     layout.note_px,
                     line_height,
-                    layout.zoom,
+                    layout.nav_size,
                     layout.col_w,
                     layout.excerpt_mode,
                     excerpts,
@@ -2138,7 +2138,7 @@ pub(super) fn remap_scroll_top_after_placeholder(
 }
 
 fn estimate_excerpt_lines(text: &str, avail_w: f32, font_px: f32) -> f32 {
-    let cap_em = (avail_w / font_px.max(1.0)).max(1.0);
+    let cap_em = (avail_w / font_px).max(1.0);
     let text_em: f32 = text
         .chars()
         .map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.52 })
@@ -2151,21 +2151,20 @@ pub(super) fn estimate_slot_heights(
     doc: Option<&Document>,
     font_px: f32,
     line_height: f32,
-    zoom: f32,
+    nav_size: f32,
     col_w: f32,
     excerpt_mode: IndexExcerptMode,
     excerpts: Option<&HashMap<String, String>>,
 ) -> Vec<Pixels> {
-    let sm = typography::CHROME_SM;
     let eff_col_w = col_w.max(120.0);
     slots
         .iter()
         .map(|slot| match slot {
-            IndexSlot::Loading => px((ix_css::ROW_MIN_H + space::S5 * 2.0) * zoom),
-            IndexSlot::Empty(_) => px((sm.line_height + space::S5 * 2.0) * zoom),
+            IndexSlot::Loading => px(typography::CHROME_SM.line_height + space::S5 * 2.0),
+            IndexSlot::Empty(_) => px(typography::CHROME_MD.line_height + space::S4 * 2.0),
             IndexSlot::Entry(row) => {
                 let top = if row.level == 1 && row.first_top_in_run {
-                    space::S2 * zoom
+                    space::S2
                 } else {
                     space::S0
                 };
@@ -2182,14 +2181,11 @@ pub(super) fn estimate_slot_heights(
                 };
                 let below = excerpt_mode == IndexExcerptMode::Below;
                 let ex_lines = excerpt_text.filter(|_| below).map_or(0.0, |ex_text| {
-                    let indent = indexrow::indent_px(row.level.saturating_sub(1), zoom);
-                    let overhead =
-                        (ix_css::TWISTY_W + ix_css::ROW_GAP + ix_css::ROW_PAD_R) * zoom + ix_css::ROW_BORDER * 2.0;
-                    let ex_fs = (ix_css::EXCERPT_BELOW_SIZE * zoom).max(1.0);
-                    let avail_w = (col_w - indent - overhead).max(ex_fs * 4.0);
-                    estimate_excerpt_lines(ex_text, avail_w, ex_fs)
+                    let indent = indexrow::indent_px(row.level.saturating_sub(1));
+                    let overhead = ix_css::TWISTY_W + sidebar::NOTE_RIGHT + ix_css::ROW_BORDER * 2.0;
+                    estimate_excerpt_lines(ex_text, col_w - indent - overhead, indexrow::excerpt_size(nav_size))
                 });
-                px(top + indexrow::row_height(ex_lines, below, zoom))
+                px(top + indexrow::row_height(ex_lines))
             }
             IndexSlot::Prose { block_ix, space_above } => {
                 let body = doc
@@ -2199,13 +2195,10 @@ pub(super) fn estimate_slot_heights(
                     });
                 px((*space_above + body).max(0.0))
             }
-            IndexSlot::RunHeader { .. } => {
-                px(render::run_header_line_h(zoom) + (space::S4 + space::S2 + 1.0) * zoom)
-            }
-            IndexSlot::NewPageRow { .. } => px(ix_css::ROW_MIN_H * zoom),
-            IndexSlot::RunFooter { .. } => px((space::S2 + space::S3 + 1.0) * zoom),
-            IndexSlot::UnlistedHeader { .. } => px((ix_css::ROW_MIN_H + space::S2) * zoom),
-            IndexSlot::UnlistedItem { .. } => px(ix_css::ROW_MIN_H * zoom),
+            IndexSlot::RunHeader { .. } => px(render::run_header_line_h() + space::S4 + space::S2 + sidebar::GUIDE),
+            IndexSlot::NewPageRow { .. } | IndexSlot::UnlistedItem { .. } => px(sidebar::ROW),
+            IndexSlot::RunFooter { .. } => px(space::S2 + space::S3 + sidebar::GUIDE),
+            IndexSlot::UnlistedHeader { .. } => px(sidebar::ROW + space::S2),
         })
         .collect()
 }

@@ -12,14 +12,13 @@ use gpui::{
 use crate::icons::{self, Icon};
 use crate::indexrow;
 use crate::motion;
-use crate::shell_style::{index_page as ix_css, motion as motion_style};
+use crate::shell_style::{motion as motion_style, sidebar};
 
 #[derive(Clone, Copy)]
 struct TwistyPaint {
     slot_ix: usize,
     bounds: Bounds<Pixels>,
     closed: bool,
-    zoom: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +34,6 @@ struct ExcerptPaint {
     slot_ix: usize,
     bounds: Bounds<Pixels>,
     text: String,
-    zoom: f32,
     font: Font,
 }
 
@@ -119,7 +117,6 @@ impl IndexHoverState {
         fold_key: String,
         bounds: Bounds<Pixels>,
         closed: bool,
-        zoom: f32,
     ) {
         if fold_key.is_empty() {
             return;
@@ -130,7 +127,6 @@ impl IndexHoverState {
                 slot_ix,
                 bounds,
                 closed,
-                zoom,
             },
         );
     }
@@ -141,7 +137,6 @@ impl IndexHoverState {
         row_id: &str,
         ancestor_rails: &[(usize, String)],
         row_bounds: Bounds<Pixels>,
-        zoom: f32,
     ) {
         if ancestor_rails.is_empty() {
             return;
@@ -150,7 +145,7 @@ impl IndexHoverState {
             if anc_key.is_empty() {
                 continue;
             }
-            let x = row_bounds.origin.x + px(indexrow::rail_axis_x_px(*anc_depth, zoom));
+            let x = row_bounds.origin.x + px(indexrow::rail_axis_x_px(*anc_depth));
             self.rails
                 .entry(anc_key.clone())
                 .or_default()
@@ -172,7 +167,6 @@ impl IndexHoverState {
         ix_id: String,
         bounds: Bounds<Pixels>,
         text: String,
-        zoom: f32,
         font: Font,
     ) {
         self.excerpts.insert(
@@ -181,7 +175,6 @@ impl IndexHoverState {
                 slot_ix,
                 bounds,
                 text,
-                zoom,
                 font,
             },
         );
@@ -357,6 +350,7 @@ struct OverlayProps {
     hover: Rc<RefCell<IndexHoverState>>,
     list: ListState,
     list_gen: u64,
+    excerpt_size: f32,
     theme: crate::theme::Theme,
     fold_moving: bool,
     toolbar_cover: Pixels,
@@ -366,6 +360,7 @@ impl PartialEq for OverlayProps {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.hover, &other.hover)
             && self.list_gen == other.list_gen
+            && self.excerpt_size == other.excerpt_size
             && self.theme == other.theme
             && self.fold_moving == other.fold_moving
             && self.toolbar_cover == other.toolbar_cover
@@ -483,16 +478,7 @@ impl Render for IndexHoverOverlayView {
                     if bounds.bottom() <= vp.top() || bounds.top() >= vp.bottom() {
                         return None;
                     }
-                    Some((
-                        id.clone(),
-                        ExcerptPaint {
-                            slot_ix: ex.slot_ix,
-                            bounds,
-                            text: ex.text.clone(),
-                            zoom: ex.zoom,
-                            font: ex.font.clone(),
-                        },
-                    ))
+                    Some((id.clone(), ExcerptPaint { bounds, ..ex.clone() }))
                 });
                 (st.overlay_origin.get(), rails, twisty, excerpt)
             }
@@ -523,7 +509,7 @@ impl Render for IndexHoverOverlayView {
                         .absolute()
                         .left(r.x - vp.origin.x)
                         .top(r.y - vp.origin.y)
-                        .w(px(ix_css::GUIDE_W))
+                        .w(px(sidebar::GUIDE))
                         .h(r.h)
                         .bg(p.accent),
                 );
@@ -531,7 +517,7 @@ impl Render for IndexHoverOverlayView {
         }
 
         if let Some(tw) = twisty_hit {
-            let glyph = icons::icon(Icon::ChevronRight, icons::COMPACT_GLYPH * tw.zoom, p.ink)
+            let glyph = icons::icon(Icon::ChevronRight, sidebar::ARROW_SIZE, p.ink)
                 .with_transformation(if !tw.closed {
                     Transformation::rotate(radians(std::f32::consts::FRAC_PI_2))
                 } else {
@@ -544,6 +530,8 @@ impl Render for IndexHoverOverlayView {
                     .top(tw.bounds.origin.y - vp.origin.y)
                     .w(tw.bounds.size.width)
                     .h(tw.bounds.size.height)
+                    .pl(px(sidebar::ROW_LEFT))
+                    .pr(px(sidebar::ARROW_GAP))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -559,8 +547,8 @@ impl Render for IndexHoverOverlayView {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .font(slot.font)
-                .text_size(px(ix_css::EXCERPT_HOVER_SIZE * slot.zoom))
-                .line_height(px(ix_css::EXCERPT_HOVER_LH * slot.zoom))
+                .text_size(px(self.props.borrow().excerpt_size))
+                .line_height(px(sidebar::NOTE_LINE))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(p.muted)
                 .child(slot.text);
@@ -612,12 +600,14 @@ pub(crate) fn render_hover_overlay(
     list_gen: u64,
     fold_moving: bool,
     toolbar_cover: Pixels,
+    excerpt_size: f32,
 ) -> AnyElement {
     HoverOverlayElement {
         props: OverlayProps {
             hover,
             list,
             list_gen,
+            excerpt_size,
             theme: crate::theme::current(),
             fold_moving,
             toolbar_cover,

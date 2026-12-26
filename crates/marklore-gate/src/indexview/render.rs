@@ -18,7 +18,7 @@ use crate::indexrow;
 use crate::linkpreview::ContentsRow;
 use crate::motion;
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{elevation, focus, index_page as ix_css, layout, radius, space, typography, ui_font};
+use crate::shell_style::{elevation, focus, index_page as ix_css, radius, sidebar, space, typography, ui_font};
 use crate::theme::{self, Palette};
 use super::*;
 
@@ -99,12 +99,8 @@ pub(super) fn hover_excerpt_look(focused: bool, in_fold_clip: bool) -> HoverExce
 
 /// Height of the run header's line box (`目录 · N 项` plus its icon buttons). It holds a
 /// compact icon box whether or not any button is shown, so Read and Edit match.
-pub(super) fn run_header_line_h(zoom: f32) -> f32 {
-    icons::COMPACT_BOX.max(typography::CHROME_XS.line_height) * zoom
-}
-
-pub(super) fn index_zoom(this_ed: &Editor) -> f32 {
-    this_ed.index_layout().zoom
+pub(super) fn run_header_line_h() -> f32 {
+    icons::COMPACT_BOX
 }
 
 pub(super) use indexrow::RowLook;
@@ -134,16 +130,15 @@ fn render_slot_inner(
     match slot {
         IndexSlot::Loading => {
             let p = theme::palette();
-            let z = render::index_zoom(this_ed);
             let sm = typography::CHROME_SM;
             #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
             let mut el = div()
                 .w_full()
                 .max_w(col_w)
-                .py(px(space::S5 * z))
+                .py(px(space::S5))
                 .font(ui_font(cx))
-                .text_size(px(sm.size * z))
-                .line_height(px(sm.line_height * z))
+                .text_size(px(sm.size))
+                .line_height(px(sm.line_height))
                 .text_color(p.muted)
                 .child(marklore_core::i18n::t("正在加载目录…"));
             #[cfg(feature = "shot")]
@@ -159,15 +154,14 @@ fn render_slot_inner(
         }
         IndexSlot::Empty(msg) => {
             let p = theme::palette();
-            let z = render::index_zoom(this_ed);
             let md = typography::CHROME_MD;
             div()
                 .w_full()
                 .max_w(col_w)
-                .py(px(space::S4 * z))
+                .py(px(space::S4))
                 .font(ui_font(cx))
-                .text_size(px(md.size * z))
-                .line_height(px(md.line_height * z))
+                .text_size(px(md.size))
+                .line_height(px(md.line_height))
                 .text_color(p.muted)
                 .child(marklore_core::i18n::t(*msg))
                 .into_any_element()
@@ -231,7 +225,6 @@ fn render_slot_inner(
             ancestor_rails,
             ..
         } => render::render_new_page_input_row(
-            this_ed,
             ix,
             slot_ix,
             *level,
@@ -239,7 +232,7 @@ fn render_slot_inner(
             col_w,
             in_fold_clip,
         ),
-        IndexSlot::RunFooter { run_idx, .. } => render::render_run_footer(this_ed, ix, *run_idx, col_w),
+        IndexSlot::RunFooter { run_idx, .. } => render::render_run_footer(ix, *run_idx, col_w),
         IndexSlot::UnlistedHeader { count, open } => {
             render::render_unlisted_header(this_ed, this, ix, *count, *open, col_w, cx)
         }
@@ -291,7 +284,6 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         .flatten();
     let mut gen_cta = (slot_ix == 0 && ix.generated_folder.is_some()).then(|| {
         let p = theme::palette();
-        let z = render::index_zoom(this_ed);
         let sm = typography::CHROME_SM;
         let ed_cta = this.clone();
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
@@ -299,14 +291,14 @@ pub(super) fn render_index_slot(this_ed: &Editor,
             .id("ix-create-index")
             .relative()
             .flex_none()
-            .px(px(space::S2 * z))
-            .py(px(space::INSET_HAIR * z))
+            .px(px(space::S2))
+            .py(px(space::INSET_HAIR))
             .rounded(px(radius::SM))
             .border_1()
             .border_color(p.line)
             .font(ui_font(cx))
-            .text_size(px(sm.size * z))
-            .line_height(px(sm.line_height * z))
+            .text_size(px(sm.size))
+            .line_height(px(sm.line_height))
             .text_color(p.muted)
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover).border_color(p.accent).text_color(p.accent))
@@ -334,16 +326,16 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         div()
             .w_full()
             .max_w(col_w)
-            .pt(px(space::S1 * z))
-            .pb(px(space::S3 * z))
+            .pt(px(space::S1))
+            .pb(px(space::S3))
             .flex()
             .items_center()
-            .gap(px(space::S2 * z))
+            .gap(px(space::S2))
             .child(
                 div()
                     .font(ui_font(cx))
-                    .text_size(px(sm.size * z))
-                    .line_height(px(sm.line_height * z))
+                    .text_size(px(sm.size))
+                    .line_height(px(sm.line_height))
                     .text_color(p.muted)
                     .child(marklore_core::i18n::t("自动目录 · 按名称排列")),
             )
@@ -366,10 +358,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
             key,
             children.len(),
             vp_h,
-            |i| match &children[i] {
-                IndexSlot::UnlistedItem { .. } => ix_css::ROW_MIN_H * layout.zoom,
-                _ => layout.row_height(),
-            },
+            |_| sidebar::ROW,
             |i| render_slot_inner(this_ed, this, ix, slot_ix, &children[i], col_w, true, window, cx),
         )
     });
@@ -399,13 +388,12 @@ fn push_hover_rail_recorder(
     row_id: &str,
     ancestor_rails: &[(usize, String)],
     in_fold_clip: bool,
-    zoom: f32,
 ) {
     if !in_fold_clip && !ancestor_rails.is_empty() {
         let (hover_rec, anc_rec, id_rec) = (ix.hover.clone(), ancestor_rails.to_vec(), row_id.to_string());
         rails.push(
             canvas(|_, _, _| (), move |bounds, _, _, _| {
-                hover_rec.borrow_mut().record_row_rails(slot_ix, &id_rec, &anc_rec, bounds, zoom);
+                hover_rec.borrow_mut().record_row_rails(slot_ix, &id_rec, &anc_rec, bounds);
             })
             .absolute()
             .inset_0()
@@ -414,7 +402,26 @@ fn push_hover_rail_recorder(
     }
 }
 
-pub(super) fn render_new_page_input_row(this_ed: &Editor,
+// As in the tree, take the name box's border and padding out of the leading space.
+fn name_box(id: &'static str, p: &Palette) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .ml(px(-space::S1 - ix_css::ROW_BORDER))
+        .px(px(space::S1))
+        .h(px(icons::COMPACT_BOX))
+        .flex()
+        .items_center()
+        .rounded(px(radius::SM))
+        .border_1()
+        .border_color(p.accent)
+        .bg(p.bg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+}
+
+pub(super) fn render_new_page_input_row(
     ix: &IndexViewState,
     slot_ix: usize,
     level: usize,
@@ -426,8 +433,7 @@ pub(super) fn render_new_page_input_row(this_ed: &Editor,
         return div().into_any_element();
     };
     let p = theme::palette();
-    let z = render::index_zoom(this_ed);
-    let left_indent = indexrow::indent_px(level.saturating_sub(1), z) + (ix_css::TWISTY_W + ix_css::ROW_GAP) * z;
+    let left_indent = indexrow::indent_px(level.saturating_sub(1)) + ix_css::ROW_BORDER + ix_css::TWISTY_W;
     let mut rails: Vec<AnyElement> = ancestor_rails
         .iter()
         .map(|(anc_depth, _)| {
@@ -435,13 +441,13 @@ pub(super) fn render_new_page_input_row(this_ed: &Editor,
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(px(indexrow::rail_axis_x_px(*anc_depth, z)))
-                .w(px(ix_css::GUIDE_W))
+                .left(px(indexrow::rail_axis_x_px(*anc_depth)))
+                .w(px(sidebar::GUIDE))
                 .bg(p.line)
                 .into_any_element()
         })
         .collect();
-    push_hover_rail_recorder(&mut rails, ix, slot_ix, "new", ancestor_rails, in_fold_clip, z);
+    push_hover_rail_recorder(&mut rails, ix, slot_ix, "new", ancestor_rails, in_fold_clip);
     div()
         .w_full()
         .flex()
@@ -451,27 +457,12 @@ pub(super) fn render_new_page_input_row(this_ed: &Editor,
                 .relative()
                 .w_full()
                 .max_w(col_w)
-                .min_h(px(ix_css::ROW_MIN_H * z))
+                .h(px(sidebar::ROW))
                 .pl(px(left_indent))
-                .pr(px(ix_css::ROW_PAD_R * z))
-                .py(px(ix_css::ROW_PAD_Y * z))
+                .pr(px(sidebar::NOTE_RIGHT + ix_css::ROW_BORDER))
                 .flex()
                 .items_center()
-                .child(
-                    div()
-                        .id("ix-new-page-input-wrap")
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(space::S2 * z))
-                        .py(px(ix_css::ROW_PAD_Y * z))
-                        .rounded(px(radius::SM))
-                        .border_1()
-                        .border_color(p.accent)
-                        .bg(p.bg)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(np.input.clone()),
-                )
+                .child(name_box("ix-new-page-input-wrap", p).child(np.input.clone()))
                 .children(rails),
         )
         .into_any_element()
@@ -491,16 +482,15 @@ pub(super) fn render_run_header(
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let z = render::index_zoom(this_ed);
     let xs = typography::CHROME_XS;
-    let line_h = run_header_line_h(z);
+    let line_h = run_header_line_h();
     let label = marklore_core::i18n::tf!("目录 · {count} 项", count => count);
     let mut tools = div()
         .flex_none()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(space::S1 * z));
+        .gap(px(space::S1));
     if show_add {
         // Edit mode: new page / new folder, keyboard focus id `header:{run_idx}`
         // (action 0 or none = page, 1 = folder, as `slots::row_actions_for_slot`).
@@ -524,7 +514,6 @@ pub(super) fn render_run_header(
                 this_ed,
                 id,
                 icon,
-                icons::COMPACT_GLYPH * z,
                 tip,
                 false,
                 btn_focused,
@@ -562,7 +551,6 @@ pub(super) fn render_run_header(
             this_ed,
             format!("ix-run-hdr-fold:{run_idx}"),
             icon,
-            icons::COMPACT_GLYPH * z,
             tip,
             false,
             false,
@@ -581,8 +569,8 @@ pub(super) fn render_run_header(
         .relative()
         .w_full()
         .max_w(col_w)
-        .mt(px(space::S4 * z))
-        .pb(px(space::S2 * z))
+        .mt(px(space::S4))
+        .pb(px(space::S2))
         .border_b_1()
         .border_color(p.line)
         .flex()
@@ -595,8 +583,8 @@ pub(super) fn render_run_header(
                 .flex()
                 .items_center()
                 .font(ui_font(cx))
-                .text_size(px(xs.size * z))
-                .line_height(px(xs.line_height * z))
+                .text_size(px(xs.size))
+                .line_height(px(xs.line_height))
                 .font_features(crate::shell_style::tabular_nums())
                 .text_color(p.muted)
                 .child(label),
@@ -627,22 +615,20 @@ pub(super) fn render_run_header(
 /// Closing hairline of a list band; the same in Read and Edit (the new page / new
 /// folder actions live in the run header).
 pub(super) fn render_run_footer(
-    this_ed: &Editor,
     #[cfg_attr(not(feature = "shot"), allow(unused_variables))] ix: &IndexViewState,
     #[cfg_attr(not(feature = "shot"), allow(unused_variables))] run_idx: usize,
     col_w: Pixels,
 ) -> AnyElement {
     let p = theme::palette();
-    let z = render::index_zoom(this_ed);
     #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
     let mut bar = div()
         .relative()
         .w_full()
         .max_w(col_w)
-        .pt(px(space::S2 * z))
+        .pt(px(space::S2))
         .border_b_1()
         .border_color(p.line)
-        .mb(px(space::S3 * z));
+        .mb(px(space::S3));
     #[cfg(feature = "shot")]
     {
         let bounds_map = ix.shot_bounds.clone();
@@ -677,9 +663,9 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 ) -> AnyElement {
     let p = theme::palette();
     let layout = this_ed.index_layout();
-    let z = layout.zoom;
+    let excerpt_size = indexrow::excerpt_size(layout.nav_size);
     let kind = entry_row_kind(row);
-    let look = indexrow::row_look(kind, false, z, p);
+    let look = indexrow::row_look(kind, false, layout.nav_size, p);
     // The excerpt is the note's own text, so it takes the reading font; the names around it stay chrome.
     let excerpt_font = &this_ed.style.font;
     let excerpt_mode = layout.excerpt_mode;
@@ -697,14 +683,14 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let (repair_visible_at_rest, allow_hover_excerpt) =
         row_modality_flags(is_touch, focused, relocate_open);
     let top_pad = if row.level == 1 && row.first_top_in_run {
-        space::S2 * z
+        space::S2
     } else {
         space::S0
     };
     let row_id = SharedString::from(format!("ix-row:{}", row.ix_id));
     let group_name = SharedString::from(format!("ix-grp:{}", row.ix_id));
 
-    // 1. Twisty (22x22) or spacer
+    // 1. Tree disclosure target or spacer
     let fk = row.fold_key.clone();
     let fk_h = row.fold_key.clone();
     let def_closed = row.default_closed;
@@ -727,9 +713,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         row.expandable,
         row.closed,
         false,
-        look.line_height,
-        is_below_mode,
-        z,
         p,
         move |on, window, cx| {
             let under = on && {
@@ -768,7 +751,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                             fk_rec.clone(),
                             bounds,
                             closed_rec,
-                            z,
                         );
                     },
                 )
@@ -781,9 +763,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     };
 
     // 2. Folder icon on the title axis
-    let folder_icon_el = row
-        .is_folder
-        .then(|| indexrow::render_folder_icon(look.line_height, z, p));
+    let folder_icon_el = row.is_folder.then(|| indexrow::render_folder_icon(p));
 
     // 3. Title (or inline title editor) + tooltip
     let is_editing_title = ix
@@ -804,20 +784,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .as_ref()
         .filter(|t| t.ix_id == row.ix_id)
     {
-        div()
-            .id("ix-title-edit-wrap")
-            .flex_1()
-            .min_w_0()
-            .px(px(space::S2 * z))
-            .py(px(ix_css::ROW_PAD_Y * z))
-            .rounded(px(radius::SM))
-            .border_1()
-            .border_color(p.accent)
-            .bg(p.bg)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(te.input.clone())
-            .into_any_element()
+        name_box("ix-title-edit-wrap", p).child(te.input.clone()).into_any_element()
     } else {
         let allow_link_hover = !row.missing && !ix.mode_is_edit;
         let find_hits = row
@@ -871,7 +838,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     // 5. Missing tag
     let missing_tag_el = row
         .missing
-        .then(|| indexrow::render_missing_tag(z, p, cx));
+        .then(|| indexrow::render_missing_tag(p, cx));
 
     // 6. Hover/focus right-side actions: open-folder + Edit-mode `.ix-tools` (incl. unify)
     let mut tool_btns: Vec<AnyElement> = Vec::new();
@@ -884,7 +851,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         tool_btns.push(render::render_ix_tool_icon_btn(this_ed, 
             format!("ix-open-folder:{}", row.ix_id),
             Icon::Open,
-            icons::COMPACT_GLYPH * z,
             marklore_core::i18n::t("打开此目录"),
             false,
             false,
@@ -906,7 +872,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             tool_btns.push(render::render_ix_tool_icon_btn(this_ed, 
                 format!("ix-unify:{}", row.ix_id),
                 Icon::Refresh,
-                icons::COMPACT_GLYPH * z,
                 marklore_core::i18n::tf!("文件名“{child_name}”与标题不同，点击统一名字", child_name => child_name),
                 false,
                 false,
@@ -934,7 +899,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             tool_btns.push(render::render_ix_tool_icon_btn(this_ed, 
                 format!("ix-tool-plus:{}", row.ix_id),
                 Icon::Plus,
-                icons::COMPACT_GLYPH * z,
                 marklore_core::i18n::t("新建子页"),
                 false,
                 false,
@@ -976,7 +940,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             tool_btns.push(render::render_ix_tool_icon_btn(this_ed, 
                 format!("ix-tool-rename:{}", row.ix_id),
                 Icon::Pencil,
-                icons::COMPACT_GLYPH * z,
                 marklore_core::i18n::t("改标题"),
                 false,
                 false,
@@ -1006,7 +969,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             tool_btns.push(render::render_ix_tool_icon_btn(this_ed, 
                 format!("ix-tool-remove:{}", row.ix_id),
                 Icon::Close,
-                icons::COMPACT_GLYPH * z,
                 marklore_core::i18n::t("移出目录（不删除文件）"),
                 true,
                 false,
@@ -1030,21 +992,17 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         }
     }
     let has_tools = !tool_btns.is_empty();
-    let tools_top = if is_below_mode {
-        ix_css::ROW_PAD_Y_BELOW * z
-    } else {
-        space::S1 * z
-    };
+    let tools_top = (ix_css::INNER_H - icons::COMPACT_BOX) * 0.5;
     let tools_cluster = has_tools.then(|| {
         div()
             .absolute()
             .top(px(tools_top))
-            .right(px(ix_css::ROW_PAD_R * z))
+            .right(px(sidebar::NOTE_RIGHT))
             .rounded(px(radius::SM))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(space::INSET_HAIR * z))
+            .gap(px(space::INSET_HAIR))
             .opacity(0.0)
             .group_hover(group_name.clone(), move |s| s.bg(p.hover).opacity(1.0))
             .when(focused, |d| d.bg(p.hover).opacity(1.0))
@@ -1055,10 +1013,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let count_el = (!row.missing && row.expandable && row.closed && row.total_count > 0).then(|| {
         indexrow::render_count(
             row.total_count,
-            look.line_height,
-            is_below_mode,
             has_tools.then(|| (group_name.clone(), focused)),
-            z,
             p,
             cx,
         )
@@ -1071,7 +1026,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(space::INSET_HAIR * z))
+            .gap(px(space::INSET_HAIR))
             .when(!repair_visible_at_rest, |d| {
                 d.opacity(0.0)
                     .group_hover(group_name.clone(), |s| s.opacity(1.0))
@@ -1179,22 +1134,14 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 Some((ix.shot_bounds.clone(), format!("remove:{}", row.ix_id))),
             ));
         }
-        if is_below_mode {
-            div()
-                .flex_none()
-                .ml_auto()
-                .h(px(look.line_height))
-                .flex()
-                .items_center()
-                .child(repair)
-                .into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .ml_auto()
-                .child(repair)
-                .into_any_element()
-        }
+        div()
+            .flex_none()
+            .ml_auto()
+            .h(px(ix_css::INNER_H))
+            .flex()
+            .items_center()
+            .child(repair)
+            .into_any_element()
     });
 
     // 9. Title + Excerpt body layout (Below vs Hover)
@@ -1207,7 +1154,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(space::S2))
+            .gap(px(space::S1))
             .child(title_slot)
             .children(missing_tag_el);
         let mut col = div()
@@ -1215,15 +1162,16 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .min_w_0()
             .flex()
             .flex_col()
+            .py(px((ix_css::INNER_H - look.line_height) * 0.5))
             .child(line1);
         if should_show_row_excerpt(IndexExcerptMode::Below, !excerpt_text.is_empty(), is_touch) {
             col = col.child(
                 div()
                     .min_w_0()
-                    .mt(px(ix_css::EXCERPT_BELOW_MT * z))
+                    .mt(px(ix_css::EXCERPT_BELOW_MT))
                     .font(excerpt_font.clone())
-                    .text_size(px(ix_css::EXCERPT_BELOW_SIZE * z))
-                    .line_height(px(ix_css::EXCERPT_BELOW_LH * z))
+                    .text_size(px(excerpt_size))
+                    .line_height(px(sidebar::NOTE_LINE))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(p.muted)
                     .child(excerpt_text),
@@ -1236,8 +1184,8 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .min_w_0()
             .flex()
             .flex_row()
-            .items_baseline()
-            .gap(px(ix_css::EXCERPT_HOVER_GAP * z))
+            .items_center()
+            .gap(px(if row.missing { space::S1 } else { ix_css::EXCERPT_HOVER_GAP }))
             .child(title_slot)
             .children(missing_tag_el);
         if should_show_row_excerpt(IndexExcerptMode::Below, !excerpt_text.is_empty(), is_touch) {
@@ -1248,8 +1196,8 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .font(excerpt_font.clone())
-                .text_size(px(ix_css::EXCERPT_HOVER_SIZE * z))
-                .line_height(px(ix_css::EXCERPT_HOVER_LH * z))
+                .text_size(px(excerpt_size))
+                .line_height(px(sidebar::NOTE_LINE))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(p.muted)
                 .child(excerpt_text.clone());
@@ -1273,7 +1221,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                                         ix_id_ex.clone(),
                                         bounds,
                                         ex_text_rec.clone(),
-                                        z,
                                         ex_font_rec.clone(),
                                     );
                                 },
@@ -1338,11 +1285,11 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let mut row_div = indexrow::row_shell(
         row_id,
         group_name,
-        is_below_mode,
+        row.is_folder,
+        is_below_mode && !is_editing_title,
         border_col,
         bg_col,
         !row.missing,
-        z,
         p,
     )
     .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
@@ -1480,7 +1427,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                         .absolute()
                         .left_0()
                         .right_0()
-                        .h(px(DROP_BAR_H))
+                        .h(px(sidebar::DROP_LINE))
                         .when(is_before, |b| b.top_0())
                         .when(!is_before, |b| b.bottom_0())
                         .bg(p.accent),
@@ -1543,7 +1490,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         &row.ix_id,
         &row.ancestor_rails,
         None,
-        z,
         p,
         move |fk_h, on, window, cx| {
             let under = on && {
@@ -1565,7 +1511,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         #[cfg(feature = "shot")]
         rail_bounds,
     );
-    push_hover_rail_recorder(&mut rails, ix, slot_ix, &row.ix_id, &row.ancestor_rails, in_fold_clip, z);
+    push_hover_rail_recorder(&mut rails, ix, slot_ix, &row.ix_id, &row.ancestor_rails, in_fold_clip);
 
     div()
         .w_full()
@@ -1577,7 +1523,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             row.level.saturating_sub(1),
             top_pad,
             Some(col_w),
-            z,
         ))
         .into_any_element()
 }
@@ -1586,7 +1531,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
     id: String,
     icon: Icon,
-    icon_size: f32,
     tip: impl Into<SharedString>,
     danger: bool,
     focused: bool,
@@ -1594,7 +1538,6 @@ pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] shot_target: Option<(Rc<RefCell<IndexShotBounds>>, String)>,
 ) -> AnyElement {
-    let z = render::index_zoom(this_ed);
     let hover_bg = if danger { p.danger_soft } else { p.paper };
     let hover_fg = if danger { p.danger } else { p.accent };
     let btn_grp = SharedString::from(format!("{id}-grp"));
@@ -1604,7 +1547,7 @@ pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
         .group(btn_grp.clone())
         .relative()
         .flex_none()
-        .size(px(icons::COMPACT_BOX * z))
+        .size(px(icons::COMPACT_BOX))
         .rounded(px(radius::SM))
         .flex()
         .items_center()
@@ -1620,7 +1563,7 @@ pub(super) fn render_ix_tool_icon_btn(this_ed: &Editor,
             on_click(ev, window, cx);
         })
         .child(
-            icons::icon(icon, icon_size, if focused { hover_fg } else { p.muted })
+            icons::icon(icon, icons::COMPACT_GLYPH, if focused { hover_fg } else { p.muted })
                 .group_hover(btn_grp, move |s| s.text_color(hover_fg)),
         );
     #[cfg(feature = "shot")]
@@ -1650,7 +1593,6 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] shot_target: Option<(Rc<RefCell<IndexShotBounds>>, String)>,
 ) -> gpui::Stateful<gpui::Div> {
-    let z = render::index_zoom(this_ed);
     let sm = typography::CHROME_SM;
     let hover_bg = if danger { p.danger_soft } else { p.paper };
     let hover_fg = if danger { p.danger } else { p.accent };
@@ -1658,12 +1600,12 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
         .id(SharedString::from(id))
         .relative()
         .flex_none()
-        .px(px(space::S2 * z))
-        .py(px(space::INSET_HAIR * z))
+        .px(px(space::S2))
+        .py(px(space::INSET_HAIR))
         .rounded(px(radius::SM))
         .font(ui_font(cx))
-        .text_size(px(sm.size * z))
-        .line_height(px(sm.line_height * z))
+        .text_size(px(sm.size))
+        .line_height(px(sm.line_height))
         .text_color(if focused { hover_fg } else { p.muted })
         .when(focused, |d| d.bg(hover_bg).children(focus_ring(this_ed, focus::Kind::Button)))
         .cursor_pointer()
@@ -1701,8 +1643,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let z = render::index_zoom(this_ed);
-    let look = indexrow::row_look(indexrow::RowKind::UnlistedGroup, false, z, p);
+    let look = indexrow::row_look(indexrow::RowKind::UnlistedGroup, false, this_ed.index_layout().nav_size, p);
     let ed_t = this.clone();
     let label = marklore_core::i18n::tf!("未列入目录 · {count}", count => count);
     let focused = ix.focused_ix_id.as_deref() == Some("unlisted:header");
@@ -1712,12 +1653,13 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .group("ix-unlisted-hdr-grp")
         .relative()
         .w_full()
-        .min_h(px(ix_css::ROW_MIN_H * z))
+        .h(px(sidebar::ROW))
         .rounded(px(radius::SM))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(space::S2 * z))
+        .pl(px(ix_css::ROW_BORDER + sidebar::ROW_LEFT))
+        .gap(px(sidebar::ARROW_GAP))
         .cursor_pointer()
         .text_color(if focused { p.ink } else { p.muted })
         .when(focused, |d| d.bg(p.hover).children(focus_ring(this_ed, focus::Kind::Row)))
@@ -1737,7 +1679,8 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .child(
             div()
                 .flex_none()
-                .size(px(ix_css::TWISTY_W * z))
+                .w(px(sidebar::ARROW_COL))
+                .h(px(sidebar::ARROW_HEIGHT))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1745,7 +1688,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
                     "ix-unlisted-arrow",
                     open,
                     move |_| {
-                        icons::icon(Icon::ChevronRight, icons::COMPACT_GLYPH * z, p.muted)
+                        icons::icon(Icon::ChevronRight, sidebar::ARROW_SIZE, p.muted)
                             .group_hover("ix-unlisted-hdr-grp", move |s| s.text_color(p.ink))
                     },
                 )),
@@ -1760,7 +1703,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
                 .font_features(crate::shell_style::tabular_nums())
                 .child(label),
         )
-        .child(div().flex_1().h(px(ix_css::GUIDE_W)).bg(p.line));
+        .child(div().flex_1().h(px(sidebar::GUIDE)).bg(p.line));
 
     btn = render::record_menu_row_bounds(btn, focused, "unlisted:header", ix);
 
@@ -1787,7 +1730,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
             div()
                 .w_full()
                 .max_w(col_w)
-                .mt(px(space::S2 * z))
+                .mt(px(space::S2))
                 .child(btn),
         )
         .into_any_element()
@@ -1804,10 +1747,9 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let z = render::index_zoom(this_ed);
     let is_dir = child.directory;
     let kind = if is_dir { indexrow::RowKind::Folder } else { indexrow::RowKind::Note };
-    let look = indexrow::row_look(kind, true, z, p);
+    let look = indexrow::row_look(kind, true, this_ed.index_layout().nav_size, p);
     let tip = if let Some(t) = &child.title {
         format!("{t}\n{}", child.name)
     } else {
@@ -1821,7 +1763,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let (peek, peek_open) =
         if is_dir { (None, false) } else { peek_row(this_ed, this, &uid, &child.path, cx) };
 
-    let folder_icon_el = is_dir.then(|| indexrow::render_folder_icon(look.line_height, z, p));
+    let folder_icon_el = is_dir.then(|| indexrow::render_folder_icon(p));
     let allow_link_hover = !ix.mode_is_edit;
     let title_el = indexrow::render_title(
         SharedString::from(format!("ix-unlisted-link:{}", child.name)),
@@ -1843,7 +1785,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(space::INSET_HAIR * z))
+            .gap(px(space::INSET_HAIR))
             .when(!row_focused, |d| {
                 d.opacity(0.0)
                     .group_hover(group_name.clone(), |s| s.opacity(1.0))
@@ -1856,7 +1798,6 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
             cluster = cluster.child(render::render_ix_tool_icon_btn(this_ed, 
                 format!("ix-unlisted-unify:{child_name}"),
                 Icon::Refresh,
-                icons::COMPACT_GLYPH * z,
                 marklore_core::i18n::tf!("文件名“{child_name}”与标题不同，点击统一名字", child_name => child_name),
                 false,
                 act_idx == Some(0),
@@ -1906,14 +1847,14 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let mut row = indexrow::row_shell(
         SharedString::from(format!("ix-unlisted-item:{}", child.name)),
         group_name,
+        is_dir,
         false,
         gpui::transparent_black(),
         (row_focused || peek_open).then_some(p.hover),
         true,
-        z,
         p,
     )
-    .pl(px((ix_css::TWISTY_W + ix_css::ROW_GAP) * z))
+    .pl(px(ix_css::TWISTY_W))
     .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
     .when_some(peek, |d, row| {
         row.track(d).on_hover(move |on, window, cx| hover_peek_row(&ed_peek, &row, *on, window, cx))
@@ -2034,7 +1975,8 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
         list_col = list_col.child(
             div()
                 .w_full()
-                .min_h(px(layout::ROW_H))
+                .flex_none()
+                .h(px(sidebar::ROW))
                 .px(px(space::S2))
                 .flex()
                 .items_center()
@@ -2052,7 +1994,8 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
                 div()
                     .id(SharedString::from(format!("ix-rel-choice:{ci}")))
                     .w_full()
-                    .min_h(px(layout::ROW_H))
+                    .flex_none()
+                    .h(px(sidebar::ROW))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()

@@ -1558,25 +1558,15 @@ mod suite {
     }
 
     #[test]
-    fn index_zoom_scales_row_look_and_slot_heights() {
+    fn index_rows_keep_tree_sizes_across_reading_sizes_and_widths() {
+        use crate::indexrow::{RowKind, excerpt_size, row_look};
+        use crate::settings::{self, Typeface};
+        use crate::shell_style::sidebar;
+
         let p = crate::theme::palette();
-        let folder_base = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.0, p);
-        assert_eq!(folder_base.size, crate::shell_style::index_page::FOLDER_SIZE);
-        assert_eq!(folder_base.line_height, crate::shell_style::index_page::FOLDER_LH);
-        let note_base = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 1.0, p);
-        assert_eq!(note_base.size, crate::shell_style::index_page::NOTE_SIZE);
-        assert_eq!(note_base.line_height, crate::shell_style::index_page::NOTE_LH);
-
-        let folder_zoomed = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.5, p);
-        assert!((folder_zoomed.size - folder_base.size * 1.5).abs() < 1e-4);
-        assert!((folder_zoomed.line_height - folder_base.line_height * 1.5).abs() < 1e-4);
-
-        let note_small = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 0.8, p);
-        assert!((note_small.size - note_base.size * 0.8).abs() < 1e-4);
-        assert!((note_small.line_height - note_base.line_height * 0.8).abs() < 1e-4);
-
         let slots = vec![
             IndexSlot::Loading,
+            IndexSlot::Empty(""),
             IndexSlot::RunHeader {
                 run_idx: 0,
                 count: 2,
@@ -1600,49 +1590,32 @@ mod suite {
                 open: false,
             },
         ];
-        let h_100 = estimate_slot_heights(
-            &slots,
-            None,
-            16.0,
-            1.7,
-            1.0,
-            680.0,
-            IndexExcerptMode::Hover,
-            None,
-        );
-        let h_150 = estimate_slot_heights(
-            &slots,
-            None,
-            24.0,
-            1.7,
-            1.5,
-            1020.0,
-            IndexExcerptMode::Hover,
-            None,
-        );
-        let h_80 = estimate_slot_heights(
-            &slots,
-            None,
-            12.8,
-            1.7,
-            0.8,
-            544.0,
-            IndexExcerptMode::Hover,
-            None,
-        );
-        for i in 0..slots.len() {
-            assert!(
-                (f32::from(h_150[i]) - f32::from(h_100[i]) * 1.5).abs() < 1e-3,
-                "slot {i} height at 150%: {} vs 1.5 * {}",
-                f32::from(h_150[i]),
-                f32::from(h_100[i]),
-            );
-            assert!(
-                (f32::from(h_80[i]) - f32::from(h_100[i]) * 0.8).abs() < 1e-3,
-                "slot {i} height at 80%: {} vs 0.8 * {}",
-                f32::from(h_80[i]),
-                f32::from(h_100[i]),
-            );
+        // The body still scales. Interface slots keep the space their controls use.
+        let mut s = settings::current();
+        for nav in [10, 12, 14] {
+            s.navigation_size = nav;
+            for (zoom, width, face) in [
+                (50, 900.0, Typeface::Serif),
+                (80, 1280.0, Typeface::Balanced),
+                (100, 1280.0, Typeface::Balanced),
+                (150, 1280.0, Typeface::Balanced),
+                (200, 1920.0, Typeface::Serif),
+            ] {
+                s.zoom = zoom;
+                s.typeface = face;
+                settings::set(s.clone());
+                let layout = IndexLayout::read(settings::note_size_px(face, zoom, width));
+                let folder = row_look(RowKind::Folder, false, layout.nav_size, p);
+                let note = row_look(RowKind::Note, false, layout.nav_size, p);
+                let tree = s.navigation_size as f32;
+                assert_eq!((folder.size, folder.line_height), (tree, sidebar::FOLDER_LINE));
+                assert_eq!((note.size, note.line_height), (tree, sidebar::NOTE_LINE));
+                assert_eq!(excerpt_size(layout.nav_size), tree - 1.0);
+                let heights = estimate_slot_heights(
+                    &slots, None, layout.note_px, 1.7, layout.nav_size, layout.col_w, IndexExcerptMode::Hover, None,
+                );
+                assert_eq!(heights, [56.0, 52.0, 49.0, 28.0, 21.0, 36.0].map(px));
+            }
         }
     }
 
@@ -2081,8 +2054,8 @@ mod suite {
         let bounds = gpui::Bounds::new(point(px(10.0), px(20.0)), gpui::size(px(300.0), px(28.0)));
         st.sync_geometry_sig((1, 0, 2), |_| None);
         st.record_slot_origin(0, point(px(0.0), px(100.0)));
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds, 1.0);
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds, 1.0);
+        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds);
+        st.record_row_rails(0, "own:1", &[(0, "folder-a".to_string())], bounds);
         let shifted = super::super::hover::shift_bounds(
             bounds,
             point(px(0.0), px(100.0)),
@@ -2445,17 +2418,25 @@ mod suite {
         let note = |rest: &str| make_entry_slot("a", 2, false, false, rest, None);
         let folder = make_entry_slot("sub", 2, true, false, "", None);
         let slots = [note(""), folder, note("short")];
-        let heights = |zoom: f32, mode: IndexExcerptMode| -> Vec<f32> {
-            estimate_slot_heights(&slots, None, 16.0 * zoom, 1.7, zoom, 680.0 * zoom, mode, None)
+        let heights = |body: f32, nav: f32, mode: IndexExcerptMode| -> Vec<f32> {
+            estimate_slot_heights(&slots, None, body, 1.7, nav, 680.0, mode, None)
                 .into_iter()
                 .map(f32::from)
                 .collect()
         };
-        assert_eq!(heights(1.0, IndexExcerptMode::Hover), [32.0, 32.0, 32.0]);
-        assert_eq!(heights(1.5, IndexExcerptMode::Hover), [48.0, 48.0, 48.0]);
-        // A row without an excerpt has the padding of the rows with one.
-        assert_eq!(heights(1.0, IndexExcerptMode::Below), [36.0, 36.0, 58.0]);
-        assert_eq!(heights(1.5, IndexExcerptMode::Below), [53.0, 53.0, 86.0]);
+        for (body, nav) in [(8.0, 10.0), (16.0, 12.0), (24.0, 14.0), (32.0, 12.0)] {
+            // Only a visible excerpt adds its gap and line to the tree row.
+            assert_eq!(heights(body, nav, IndexExcerptMode::Hover), [28.0, 28.0, 28.0]);
+            assert_eq!(heights(body, nav, IndexExcerptMode::Below), [28.0, 28.0, 49.0]);
+        }
+
+        // At depth one, 142 px leaves 100 px for the excerpt. Ten full-width
+        // characters fit on one line at 9 px, but take two at 11 or 13 px.
+        let rows = [note("一二三四五六七八九十")];
+        for (nav, height) in [(10.0, 49.0), (12.0, 69.0), (14.0, 69.0)] {
+            let hint = estimate_slot_heights(&rows, None, 16.0, 1.7, nav, 142.0, IndexExcerptMode::Below, None);
+            assert_eq!(hint, [px(height)]);
+        }
     }
 
     #[test]
@@ -2498,7 +2479,7 @@ mod suite {
             Some(&doc),
             16.0,
             1.7,
-            1.0,
+            12.0,
             320.0,
             IndexExcerptMode::Below,
             Some(&excerpts),
@@ -2508,7 +2489,7 @@ mod suite {
             Some(&doc),
             16.0,
             1.7,
-            1.0,
+            12.0,
             760.0,
             IndexExcerptMode::Below,
             Some(&excerpts),
@@ -2518,7 +2499,7 @@ mod suite {
             Some(&doc),
             16.0,
             1.7,
-            1.0,
+            12.0,
             320.0,
             IndexExcerptMode::Hover,
             Some(&excerpts),
@@ -2578,8 +2559,8 @@ mod suite {
     fn hover_state_clears_cached_rails_while_fold_moves() {
         let mut st = super::super::hover::IndexHoverState::default();
         let bounds = gpui::Bounds::new(point(px(10.0), px(20.0)), gpui::size(px(300.0), px(28.0)));
-        st.record_row_rails(0, "own:1", &[(0, "folder-a".into())], bounds, 1.0);
-        st.record_twisty(0, "folder-a".into(), bounds, false, 1.0);
+        st.record_row_rails(0, "own:1", &[(0, "folder-a".into())], bounds);
+        st.record_twisty(0, "folder-a".into(), bounds, false);
         assert!(!st.fold_moving);
         let _ = st.set_fold_moving(true);
         assert!(st.fold_moving);
@@ -2594,8 +2575,8 @@ mod suite {
         st.sync_geometry_sig((1, 0, 5), |_| None);
         st.record_slot_origin(3, point(px(0.0), px(90.0)));
         st.record_slot_origin(4, point(px(0.0), px(120.0)));
-        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
-        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), 1.0, gpui::Font::default());
+        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), gpui::Font::default());
+        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), gpui::Font::default());
         st.hover_row_ix_id = Some("ix-g1".into());
         st.hover_excerpt_ix_id = Some("ix-g1".into());
 
@@ -2609,7 +2590,7 @@ mod suite {
         st.sync_geometry_sig((1, 2, 3), |_| None);
         assert_eq!(st.excerpt_slot("ix-g1"), None);
         st.record_slot_origin(2, point(px(0.0), px(90.0)));
-        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
+        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), gpui::Font::default());
         st.clear_row_hover_quiet();
         st.sync_geometry_sig((1, 3, 3), |_| Some(2));
         assert_eq!(st.excerpt_slot("ix-g1"), None);
@@ -2690,19 +2671,19 @@ mod suite {
             is_edit,
             block_ix: None,
         };
-        for zoom in [0.8f32, 1.0, 1.5] {
-            // The line box holds a compact icon button, so Edit's buttons fit inside it.
-            let line = run_header_line_h(zoom);
-            assert!(line + 1e-4 >= crate::icons::COMPACT_BOX * zoom);
-            assert!(line + 1e-4 >= crate::shell_style::typography::CHROME_XS.line_height * zoom);
+        for (body, nav) in [(12.8, 10.0), (16.0, 12.0), (24.0, 14.0)] {
+            // The line holds a compact icon button in both modes, at every size.
+            let line = run_header_line_h();
+            assert!(line >= crate::icons::COMPACT_BOX);
+            assert!(line >= crate::shell_style::typography::CHROME_XS.line_height);
             let est = |slots: &[IndexSlot]| {
                 estimate_slot_heights(
                     slots,
                     None,
-                    16.0 * zoom,
+                    body,
                     1.7,
-                    zoom,
-                    680.0 * zoom,
+                    nav,
+                    42.0 * body,
                     IndexExcerptMode::Hover,
                     None,
                 )
@@ -2712,12 +2693,11 @@ mod suite {
             };
             let read = est(&[header(false, false), header(false, true), footer(false)]);
             let edit = est(&[header(true, false), header(true, true), footer(true)]);
-            assert_eq!(read, edit, "zoom {zoom}");
-            assert_eq!(read[0], read[1], "zoom {zoom}");
-            let sp = |v: f32| v * zoom;
+            assert_eq!(read, edit, "navigation size {nav}");
+            assert_eq!(read[0], read[1], "navigation size {nav}");
             use crate::shell_style::space;
-            assert!((read[0] - (line + sp(space::S4 + space::S2 + 1.0))).abs() < 1e-3);
-            assert!((read[2] - sp(space::S2 + space::S3 + 1.0)).abs() < 1e-3);
+            assert_eq!(read[0], line + space::S4 + space::S2 + 1.0);
+            assert_eq!(read[2], space::S2 + space::S3 + 1.0);
         }
     }
 
@@ -3234,15 +3214,20 @@ mod suite {
             let x1 = f32::from(b.rows.get(&group_a_id).expect("L1 row painted").origin.x);
             let x2 = f32::from(b.rows.get(&child1_id).expect("L2 row painted").origin.x);
             let x3 = f32::from(b.rows.get(&leaf1_id).expect("L3 row painted").origin.x);
-            let z = index_zoom(ed.read(cx));
-            let step = crate::shell_style::index_page::INDENT_STEP * z;
+            let step = crate::shell_style::sidebar::STEP + crate::shell_style::sidebar::GUIDE;
             assert!(((x2 - x1) - step).abs() < 0.5);
             assert!(((x3 - x2) - step).abs() < 0.5);
 
             let tw1 = f32::from(b.twisties.get(&group_a_id).expect("L1 twisty painted").center().x);
             let tw2 = f32::from(b.twisties.get(&child1_id).expect("L2 twisty painted").center().x);
-            let r0 = f32::from(b.rails.get(&group_a_fk).expect("rail 0 painted").center().x);
-            let r1 = f32::from(b.rails.get(&child1_fk).expect("rail 1 painted").center().x);
+            // The guide runs down the right edge of its hit area, clear of the next twisty.
+            let rail = b.rails.get(&group_a_fk).expect("rail 0 painted");
+            assert_eq!(rail.size.width, px(step));
+            assert!(rail.right() <= b.twisties[&child1_id].left());
+            assert_eq!(b.twisties[&child1_id].size, gpui::size(px(21.0), px(26.0)));
+            let half_guide = crate::shell_style::sidebar::GUIDE * 0.5;
+            let r0 = f32::from(rail.right()) - half_guide;
+            let r1 = f32::from(b.rails.get(&child1_fk).expect("rail 1 painted").right()) - half_guide;
             assert!((r0 - tw1).abs() <= 1.0, "rail 0 ({r0}) aligns under L1 twisty ({tw1})");
             assert!((r1 - tw2).abs() <= 1.0, "rail 1 ({r1}) aligns under L2 twisty ({tw2})");
             assert!(((r1 - r0) - step).abs() < 0.5);

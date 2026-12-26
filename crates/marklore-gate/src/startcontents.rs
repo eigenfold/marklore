@@ -30,7 +30,7 @@ use marklore_core::treeops;
 use crate::indexrow;
 use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
-use crate::shell_style::{radius, space, start as css, typography, ui_font};
+use crate::shell_style::{radius, sidebar, space, start as css, typography, ui_font};
 
 /// Read again when shown after this long (the library changes on disk).
 const FRESH_SECS: u64 = 2;
@@ -539,9 +539,7 @@ pub(crate) struct StartContents {
     pending_expand_key: Option<String>,
     fold_rev: u64,
     last_had_library: Option<bool>,
-    scale: f32,
-    /// The scale the list's row heights were made for.
-    list_scale: f32,
+    nav_size: f32,
     cached_vp_h: f32,
     #[cfg(feature = "shot")]
     shot_bounds: Rc<RefCell<StartShotBounds>>,
@@ -696,8 +694,8 @@ fn flatten_subtree(
 }
 
 /// The height a row of the list takes, before it is measured.
-fn row_step(row: &FlatRow, z: f32) -> f32 {
-    indexrow::row_height(0.0, false, z) + row.top_pad * z
+fn row_step(row: &FlatRow) -> f32 {
+    sidebar::ROW + row.top_pad
 }
 
 impl StartContents {
@@ -744,8 +742,7 @@ impl StartContents {
             pending_expand_key: None,
             fold_rev: 0,
             last_had_library: None,
-            scale: 1.0,
-            list_scale: 1.0,
+            nav_size: crate::settings::with_current(|s| s.navigation_size as f32),
             cached_vp_h: crate::motion::FOLD_SHORT_PX,
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
@@ -1074,7 +1071,7 @@ impl StartContents {
                     .item_span(row_start_ix + 1 + i)
                     .map(|(_, h)| f32::from(h))
                     .filter(|&h| h > 0.5)
-                    .unwrap_or_else(|| row_step(row, self.scale))
+                    .unwrap_or_else(|| row_step(row))
             })
             .sum()
     }
@@ -1330,7 +1327,7 @@ impl StartContents {
         out
     }
 
-    fn sync_list(&mut self, cx: &mut Context<Self>) {
+    fn sync_list(&mut self, resized: bool, cx: &mut Context<Self>) {
         let library = !self.roots.is_empty();
         if !self.rows_dirty && self.list_initialized {
             if self.stale && library {
@@ -1347,7 +1344,6 @@ impl StartContents {
         let animate = crate::motion::enabled(cx);
         self.fold_clips
             .retain(|k, _| crate::motion::fold_state(owner, k).is_some());
-        let z = self.scale;
         let mut fold_started_anchor = None;
         if let Some(pend) = self.pending_expand_key.clone() {
             if !animate {
@@ -1364,7 +1360,7 @@ impl StartContents {
                 {
                     self.pending_expand_key = None;
                     next_rows.drain(anchor_ix + 1..anchor_ix + 1 + desc.len());
-                    let open_h: f32 = desc.iter().map(|r| row_step(r, z)).sum();
+                    let open_h: f32 = desc.iter().map(row_step).sum();
                     let anchor_item = anchor_ix + 1;
                     let fctx = indexrow::FoldMotionCtx {
                         owner,
@@ -1399,7 +1395,6 @@ impl StartContents {
         let restored_top = self.list_initialized.then(|| self.list.logical_scroll_top());
         let next_h_rows = project_start_rows(&self.flat_rows, true);
         let can_splice = self.list_initialized && self.last_had_library == Some(library);
-        let resized = self.list_scale != z;
         if resized {
             self.smooth.cancel();
         }
@@ -1441,7 +1436,7 @@ impl StartContents {
                 let last_ix = flat_rows_ref.len().saturating_sub(1);
                 for (i, row) in flat_rows_ref.iter().enumerate() {
                     let bottom = if i == last_ix { css::SECTION_GAP } else { space::S0 };
-                    hints.push(px(row_step(row, z) + bottom));
+                    hints.push(px(row_step(row) + bottom));
                 }
                 hints
             },
@@ -1458,7 +1453,6 @@ impl StartContents {
             ));
         }
         self.last_had_library = Some(library);
-        self.list_scale = z;
         self.list_initialized = true;
         self.rows_dirty = false;
         self.sanitize_kb_focus();
@@ -1466,7 +1460,6 @@ impl StartContents {
 
     fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, in_fold_clip: bool, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
-        let z = self.scale;
         let is_group = row.kind == Kind::Group;
         let is_missing = row.kind == Kind::Missing;
         let is_folder = matches!(row.kind, Kind::Folder(_));
@@ -1479,7 +1472,7 @@ impl StartContents {
         } else {
             indexrow::RowKind::Note
         };
-        let look = indexrow::row_look(kind, row.unlisted, z, p);
+        let look = indexrow::row_look(kind, row.unlisted, self.nav_size, p);
         let id_base = format!("start-ix:{}", row.id_path);
         let lit = self.hover.as_deref() == Some(row.fold_key.as_str());
         let focused = matches!(&self.kb_focus, Some(StartFocus::Row(fk)) if fk == &row.fold_key);
@@ -1504,9 +1497,6 @@ impl StartContents {
             row.expandable,
             closed,
             lit,
-            look.line_height,
-            false,
-            z,
             p,
             move |on, _, cx| {
                 let _ = tw_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
@@ -1521,7 +1511,7 @@ impl StartContents {
             twisty_bounds,
         );
 
-        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(look.line_height, z, p));
+        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(p));
 
         let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
         let (peek, peek_open) = match &row.kind {
@@ -1550,16 +1540,16 @@ impl StartContents {
             p,
             cx,
         );
-        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(z, p, cx));
+        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(p, cx));
         let count_el = (!is_missing && row.expandable && row.closed && row.count > 0)
-            .then(|| indexrow::render_count(row.count, look.line_height, false, None, z, p, cx));
+            .then(|| indexrow::render_count(row.count, None, p, cx));
         let center_line = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_row()
             .items_baseline()
-            .gap(px(space::S2 * z))
+            .gap(px(space::S1))
             .child(title_el)
             .children(missing_tag_el);
 
@@ -1580,11 +1570,11 @@ impl StartContents {
         let mut row_div = indexrow::row_shell(
             SharedString::from(format!("{id_base}:row")),
             SharedString::from(format!("{id_base}:grp")),
+            is_folder,
             false,
             gpui::transparent_black(),
             (focused || peek_open).then_some(p.hover),
             clickable || (is_group && expandable),
-            z,
             p,
         )
         .when_some(peek, |d, row| row.follow(d))
@@ -1665,7 +1655,6 @@ impl StartContents {
             &row.id_path,
             &row.ancestor_rails,
             self.hover.as_deref(),
-            z,
             p,
             move |fk_h, on, _, cx| {
                 let _ = this_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
@@ -1681,9 +1670,8 @@ impl StartContents {
             row_div.into_any_element(),
             rails,
             row.level.saturating_sub(1),
-            row.top_pad * z,
+            row.top_pad,
             None,
-            z,
         )
     }
 
@@ -1830,16 +1818,14 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
-        let vp_w = f32::from(window.viewport_size().width);
-        let z = crate::settings::with_current(|s| {
-            indexrow::reading_scale(s.typeface, crate::settings::note_size_px(s.typeface, s.zoom, vp_w))
-        });
-        if self.scale != z {
-            self.scale = z;
+        let nav_size = crate::settings::with_current(|s| s.navigation_size as f32);
+        let resized = self.nav_size != nav_size;
+        if resized {
+            self.nav_size = nav_size;
             self.rows_dirty = true;
         }
         if self.rows_dirty || self.stale || !self.list_initialized {
-            self.sync_list(cx);
+            self.sync_list(resized, cx);
         }
         self.stale = false;
         #[cfg(feature = "shot")]
@@ -1921,7 +1907,7 @@ impl Render for StartContents {
                             key,
                             children.len(),
                             sc.cached_vp_h,
-                            |i| row_step(&children[i], z),
+                            |i| row_step(&children[i]),
                             |i| sc.render_flat_row(&weak, &children[i], true, cx),
                         )
                     });
@@ -3209,9 +3195,13 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
-    fn a_wider_window_gives_unmeasured_rows_new_heights_and_keeps_the_place() {
+    fn an_open_start_page_follows_navigation_size_and_keeps_the_place() {
         use gpui::{ListOffset, size};
 
+        let mut settings = crate::settings::current();
+        settings.navigation_size = 10;
+        settings.zoom = 50;
+        crate::settings::set(settings.clone());
         let dir = fixture("rescale");
         // More rows than the list measures while idle: the far ones keep their estimates.
         let index: String = (0..300).map(|n| format!("- [Note{n:03}](n{n:03}.md)\n")).collect();
@@ -3238,25 +3228,39 @@ mod tests {
             vcx.update(|_, cx| {
                 let s = sc.read(cx);
                 let far = s.list.item_span(290).expect("an estimate for every row").1;
-                (s.scale, s.list.logical_scroll_top(), f32::from(far))
+                (s.nav_size, s.list.logical_scroll_top(), f32::from(far))
             })
         };
         let (small, _, far) = state(vcx);
-        assert!((far - indexrow::row_height(0.0, false, small)).abs() < 0.1, "{far}");
+        assert_eq!(small, 10.0);
+        assert_eq!(far, sidebar::ROW);
 
+        // Reading size and width leave both the row and the offset in it alone.
+        settings.zoom = 200;
+        crate::settings::set(settings.clone());
         vcx.simulate_resize(size(px(1920.0), px(400.0)));
         vcx.run_until_parked();
-        let (large, top, far) = state(vcx);
-        assert!(large > small);
-        assert!((far - indexrow::row_height(0.0, false, large)).abs() < 0.1, "{far} at {large}");
+        let (wide, top, far) = state(vcx);
+        assert_eq!((wide, far), (small, sidebar::ROW));
         assert_eq!(top.item_ix, 100);
-        assert!((f32::from(top.offset_in_item) - 20.0 * large / small).abs() < 0.5, "{:?}", top.offset_in_item);
+        assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5);
+
+        settings.navigation_size = 14;
+        crate::settings::set(settings);
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let (large, top, far) = state(vcx);
+        assert_eq!((large, far), (14.0, sidebar::ROW));
+        assert_eq!(top.item_ix, 100);
+        assert!((f32::from(top.offset_in_item) - 20.0).abs() < 0.5, "{:?}", top.offset_in_item);
     }
 
     #[cfg(feature = "shot")]
     #[test]
     fn pin_start_live_keys_offscreen_reveal_fold_scroll_anchor_and_depth_indent() {
-        use crate::shell_style::index_page as ix_css;
         use gpui::{ListOffset, size};
 
         let dir = Fixture(
@@ -3332,19 +3336,25 @@ mod tests {
             let x2 = f32::from(b.rows.get("GroupA").expect("L2 painted").origin.x);
             let x3 = f32::from(b.rows.get("Child1").expect("L3 painted").origin.x);
             let x4 = f32::from(b.rows.get("Deep1").expect("L4 painted").origin.x);
-            assert!(((x2 - x1) - ix_css::INDENT_STEP).abs() < 0.5);
-            assert!(((x3 - x2) - ix_css::INDENT_STEP).abs() < 0.5);
-            assert!(((x4 - x3) - ix_css::INDENT_STEP).abs() < 0.5);
+            let step = sidebar::STEP + sidebar::GUIDE;
+            assert!(((x2 - x1) - step).abs() < 0.5);
+            assert!(((x3 - x2) - step).abs() < 0.5);
+            assert!(((x4 - x3) - step).abs() < 0.5);
 
             let root_fk = s.flat_rows[0].fold_key.clone();
             let group_fk = s.flat_rows.iter().find(|r| r.title == "GroupA").unwrap().fold_key.clone();
             let tw1 = f32::from(b.twisties.get("Live Root").expect("L1 twisty painted").center().x);
             let tw2 = f32::from(b.twisties.get("GroupA").expect("L2 twisty painted").center().x);
-            let r0 = f32::from(b.rails.get(&root_fk).expect("rail 0 painted").center().x);
-            let r1 = f32::from(b.rails.get(&group_fk).expect("rail 1 painted").center().x);
+            // The guide runs down the right edge of its hit area, clear of the next twisty.
+            let rail = b.rails.get(&root_fk).expect("rail 0 painted");
+            assert_eq!(rail.size.width, px(step));
+            assert!(rail.right() <= b.twisties["GroupA"].left());
+            assert_eq!(b.twisties["GroupA"].size, size(px(21.0), px(26.0)));
+            let r0 = f32::from(rail.right()) - sidebar::GUIDE * 0.5;
+            let r1 = f32::from(b.rails.get(&group_fk).expect("rail 1 painted").right()) - sidebar::GUIDE * 0.5;
             assert!((r0 - tw1).abs() <= 1.0, "rail 0 ({r0}) aligns under L1 twisty ({tw1})");
             assert!((r1 - tw2).abs() <= 1.0, "rail 1 ({r1}) aligns under L2 twisty ({tw2})");
-            assert!(((r1 - r0) - ix_css::INDENT_STEP).abs() < 0.5);
+            assert!(((r1 - r0) - step).abs() < 0.5);
         });
 
         // Collapse Child1 and GroupA via Left arrow.

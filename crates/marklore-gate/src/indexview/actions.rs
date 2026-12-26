@@ -1146,18 +1146,18 @@ pub(super) fn start_focused_title_edit(this_ed: &mut Editor, window: &mut Window
 }
 
 /// Gives a name being typed the size and weight its row draws names in.
-pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, zoom: f32, cx: &mut Context<Editor>) {
-    let look = crate::indexrow::row_look(kind, false, zoom, theme::palette());
+pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, nav_size: f32, cx: &mut Context<Editor>) {
+    let look = crate::indexrow::row_look(kind, false, nav_size, theme::palette());
     let bold = look.weight >= FontWeight::SEMIBOLD;
     input.update(cx, |inp, cx| inp.set_text_style(Some(look.size), bold, cx));
 }
 
-pub(super) fn size_name_inputs(ix: &IndexViewState, zoom: f32, cx: &mut Context<Editor>) {
+pub(super) fn size_name_inputs(ix: &IndexViewState, nav_size: f32, cx: &mut Context<Editor>) {
     if let Some(te) = &ix.title_edit {
-        actions::size_name_input(&te.input, te.kind, zoom, cx);
+        actions::size_name_input(&te.input, te.kind, nav_size, cx);
     }
     if let Some(np) = &ix.new_page {
-        actions::size_name_input(&np.input, np.kind.row_kind(), zoom, cx);
+        actions::size_name_input(&np.input, np.kind.row_kind(), nav_size, cx);
     }
 }
 
@@ -1227,7 +1227,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
             cx,
         )
     });
-    actions::size_name_input(&input, kind, render::index_zoom(this_ed), cx);
+    actions::size_name_input(&input, kind, this_ed.index_layout().nav_size, cx);
     input.update(cx, |inp, cx| {
         inp.set_text(&start_text, cx);
         inp.select_all_text(cx);
@@ -2034,7 +2034,6 @@ pub(super) fn should_publish_relocate(
 }
 
 fn index_slot_top_pad(ed: &Editor, slot_ix: usize) -> f32 {
-    let zoom = render::index_zoom(ed);
     let top_inset = if slot_ix == 0 {
         f32::from(ed.note_top_inset)
     } else {
@@ -2043,7 +2042,7 @@ fn index_slot_top_pad(ed: &Editor, slot_ix: usize) -> f32 {
     let pad = match ed.index_view.as_ref().and_then(|ix| ix.slots.get(slot_ix)) {
         Some(IndexSlot::Prose { space_above, .. }) => *space_above,
         Some(IndexSlot::Entry(r)) if r.level == 1 && r.first_top_in_run => {
-            crate::shell_style::space::S2 * zoom
+            crate::shell_style::space::S2
         }
         _ => 0.0,
     };

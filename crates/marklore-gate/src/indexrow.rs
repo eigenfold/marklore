@@ -23,8 +23,7 @@ use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::icons::{self, Icon};
 use crate::motion::{self, FoldClip, FoldKey};
 use crate::scrollbar::{self, Scrollbar};
-use crate::settings::Typeface;
-use crate::shell_style::{index_page as ix_css, radius, space, tabular_nums, typography, ui_font};
+use crate::shell_style::{index_page as ix_css, radius, sidebar, space, tabular_nums, typography, ui_font};
 use crate::theme::Palette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,7 +497,7 @@ impl HierarchyList {
             smooth_id,
             |ix, row| {
                 let body = render_row(ix, row);
-                if row.depth == 0 { body } else { div().w_full().pl(px(indent_px(row.depth, 1.0))).child(body).into_any_element() }
+                if row.depth == 0 { body } else { div().w_full().pl(px(indent_px(row.depth))).child(body).into_any_element() }
             },
             self.rows.is_empty().then(empty),
         )
@@ -532,8 +531,8 @@ impl HierarchyList {
     }
 }
 
-pub(crate) fn indent_px(depth: usize, zoom: f32) -> f32 {
-    (depth as f32) * (ix_css::INDENT_STEP * zoom)
+pub(crate) fn indent_px(depth: usize) -> f32 {
+    depth as f32 * (sidebar::STEP + sidebar::GUIDE)
 }
 
 pub(crate) fn cancel_fold_clip<T>(fold_clips: &mut HashMap<FoldKey, Vec<T>>, owner: EntityId, key: &FoldKey) {
@@ -632,8 +631,8 @@ pub(crate) fn render_fold_clip(
     let frame = motion::fold_state(owner, &key)?;
     let build = frame.need_measure || (frame.cur_h > 0.5 && frame.cur_opacity > 0.001);
     let content = if build && child_count > 0 {
-        let max_b = viewport_h + ix_css::ROW_MIN_H * 2.0;
-        let budget = if frame.need_measure { max_b } else { (frame.cur_h + ix_css::ROW_MIN_H * 2.0).min(max_b) };
+        let max_b = viewport_h + sidebar::ROW * 2.0;
+        let budget = if frame.need_measure { max_b } else { (frame.cur_h + sidebar::ROW * 2.0).min(max_b) };
         let (mut col, mut est_h) = (div().w_full().flex().flex_col(), 0.0f32);
         for i in 0..child_count {
             if est_h >= budget && i >= 1 {
@@ -649,26 +648,17 @@ pub(crate) fn render_fold_clip(
     Some(FoldClip::new(owner, key, frame, content).into_any_element())
 }
 
-/// How far the body text is scaled from its base size, by the reading size and the window width.
-/// The lists of notes on the start page and on index pages scale by the same factor.
-pub(crate) fn reading_scale(typeface: Typeface, note_px: f32) -> f32 {
-    (note_px / crate::settings::base_note_px(typeface)).max(0.5)
+pub(crate) fn excerpt_size(nav_size: f32) -> f32 {
+    nav_size - 1.0
 }
 
-fn row_pad_y(below: bool, zoom: f32) -> f32 {
-    (if below { ix_css::ROW_PAD_Y_BELOW } else { ix_css::ROW_PAD_Y }) * zoom
-}
-
-/// The height `row_shell` gives a row with a one-line title and `excerpt_lines` lines of excerpt
-/// under it. `below`: the page shows excerpts under its rows.
-pub(crate) fn row_height(excerpt_lines: f32, below: bool, zoom: f32) -> f32 {
-    let excerpt = if excerpt_lines > 0.0 {
-        ix_css::EXCERPT_BELOW_MT + ix_css::EXCERPT_BELOW_LH * excerpt_lines
+/// Only a visible excerpt below the title adds to the tree row.
+pub(crate) fn row_height(excerpt_lines: f32) -> f32 {
+    if excerpt_lines > 0.0 {
+        sidebar::ROW + ix_css::EXCERPT_BELOW_MT + sidebar::NOTE_LINE * excerpt_lines
     } else {
-        0.0
-    };
-    let content = (ix_css::NOTE_LH + excerpt) * zoom;
-    (content + (row_pad_y(below, zoom) + ix_css::ROW_BORDER) * 2.0).max(ix_css::ROW_MIN_H * zoom)
+        sidebar::ROW
+    }
 }
 
 /// Drops the heights of a list whose rows all get another size, estimates included. The row at
@@ -811,27 +801,22 @@ pub(crate) struct RowLook {
 }
 
 /// `unlisted`: the index leaves the row out, which only mutes its ink.
-pub(crate) fn row_look(kind: RowKind, unlisted: bool, zoom: f32, p: &Palette) -> RowLook {
+pub(crate) fn row_look(kind: RowKind, unlisted: bool, nav_size: f32, p: &Palette) -> RowLook {
     let (size, line_height, weight, ink) = match kind {
-        RowKind::Folder => (ix_css::FOLDER_SIZE, ix_css::FOLDER_LH, FontWeight::SEMIBOLD, p.ink),
-        RowKind::Note => (ix_css::NOTE_SIZE, ix_css::NOTE_LH, FontWeight::NORMAL, p.ink),
-        RowKind::Missing => (ix_css::NOTE_SIZE, ix_css::NOTE_LH, FontWeight::NORMAL, p.danger),
+        RowKind::Folder => (nav_size, sidebar::FOLDER_LINE, FontWeight::SEMIBOLD, p.ink),
+        RowKind::Note => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.ink),
+        RowKind::Missing => (nav_size, sidebar::NOTE_LINE, sidebar::ROW_WEIGHT, p.danger),
         RowKind::UnlistedGroup => {
-            let sm = typography::CHROME_SM;
-            (sm.size, sm.line_height, FontWeight::NORMAL, p.muted)
+            let xs = typography::CHROME_XS;
+            (xs.size, xs.line_height, xs.weight, p.muted)
         }
     };
     let ink = if unlisted && kind != RowKind::Missing { p.muted } else { ink };
-    RowLook {
-        size: size * zoom,
-        line_height: line_height * zoom,
-        weight,
-        ink,
-    }
+    RowLook { size, line_height, weight, ink }
 }
 
-pub(crate) fn rail_axis_x_px(anc_depth: usize, zoom: f32) -> f32 {
-    (anc_depth as f32) * (ix_css::INDENT_STEP * zoom) + (ix_css::INDENT_HALF * zoom)
+pub(crate) fn rail_axis_x_px(anc_depth: usize) -> f32 {
+    indent_px(anc_depth) + sidebar::STEP
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,16 +827,13 @@ pub(crate) fn render_twisty(
     expandable: bool,
     closed: bool,
     lit: bool,
-    line_height: f32,
-    align_first_line: bool,
-    zoom: f32,
     p: &Palette,
     on_hover: impl Fn(bool, &mut Window, &mut App) + 'static,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] on_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>>,
 ) -> AnyElement {
     let marker_col = if lit { p.ink } else { p.muted };
-    let inner = if expandable {
+    if expandable {
         let hover_fg = p.ink;
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut tw = div()
@@ -859,14 +841,17 @@ pub(crate) fn render_twisty(
             .group(tw_grp.clone())
             .relative()
             .flex_none()
-            .size(px(ix_css::TWISTY_W * zoom))
+            .w(px(ix_css::TWISTY_W))
+            .h(px(ix_css::INNER_H))
+            .pl(px(sidebar::ROW_LEFT))
+            .pr(px(sidebar::ARROW_GAP))
             .rounded(px(radius::SM))
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .child(motion::disclosure(arrow_id, !closed, move |_| {
-                icons::icon(Icon::ChevronRight, icons::COMPACT_GLYPH * zoom, marker_col)
+                icons::icon(Icon::ChevronRight, sidebar::ARROW_SIZE, marker_col)
                     .group_hover(tw_grp, move |s| s.text_color(hover_fg))
             }))
             .on_hover(move |on, window, cx| on_hover(*on, window, cx))
@@ -890,30 +875,20 @@ pub(crate) fn render_twisty(
     } else {
         div()
             .flex_none()
-            .w(px(ix_css::TWISTY_W * zoom))
-            .h(px(ix_css::TWISTY_H * zoom))
+            .w(px(ix_css::TWISTY_W))
+            .h(px(ix_css::INNER_H))
             .into_any_element()
-    };
-    if align_first_line {
-        div()
-            .flex_none()
-            .h(px(line_height))
-            .flex()
-            .items_center()
-            .child(inner)
-            .into_any_element()
-    } else {
-        inner
     }
 }
 
-pub(crate) fn render_folder_icon(line_height: f32, zoom: f32, p: &Palette) -> AnyElement {
+pub(crate) fn render_folder_icon(p: &Palette) -> AnyElement {
     div()
         .flex_none()
-        .h(px(line_height))
+        .h(px(ix_css::INNER_H))
+        .mr(px(sidebar::ARROW_GAP))
         .flex()
         .items_center()
-        .child(icons::icon(Icon::Folder, ix_css::FOLDER_ICON * zoom, p.muted))
+        .child(icons::icon(Icon::Folder, icons::STANDARD_GLYPH, p.muted))
         .into_any_element()
 }
 
@@ -950,16 +925,16 @@ pub(crate) fn render_title(
         .into_any_element()
 }
 
-pub(crate) fn render_missing_tag(zoom: f32, p: &Palette, cx: &App) -> AnyElement {
+pub(crate) fn render_missing_tag(p: &Palette, cx: &App) -> AnyElement {
     let xs = typography::CHROME_XS;
     div()
         .flex_none()
-        .px(px(ix_css::TAG_PAD_X * zoom))
+        .px(px(space::S1))
         .rounded(px(radius::SM))
         .bg(p.danger_soft)
         .font(ui_font(cx))
-        .text_size(px(xs.size * zoom))
-        .line_height(px(xs.line_height * zoom))
+        .text_size(px(xs.size))
+        .line_height(px(xs.line_height))
         .font_weight(FontWeight::NORMAL)
         .text_color(p.danger)
         .child(marklore_core::i18n::t("不存在"))
@@ -968,21 +943,18 @@ pub(crate) fn render_missing_tag(zoom: f32, p: &Palette, cx: &App) -> AnyElement
 
 pub(crate) fn render_count(
     count: usize,
-    line_height: f32,
-    align_first_line: bool,
     hide_on_group_hover: Option<(SharedString, bool)>,
-    zoom: f32,
     p: &Palette,
     cx: &App,
 ) -> AnyElement {
-    let sm = typography::CHROME_SM;
+    let xs = typography::CHROME_XS;
     let label = marklore_core::i18n::t_plural(count, "{n} 页", "{n} page", "{n} pages");
     let cnt = div()
         .flex_none()
-        .pr(px(ix_css::COUNT_PAD_R * zoom))
+        .pl(px(space::S1))
         .font(ui_font(cx))
-        .text_size(px(sm.size * zoom))
-        .line_height(px(sm.line_height * zoom))
+        .text_size(px(xs.size))
+        .line_height(px(xs.line_height))
         .font_features(tabular_nums())
         .text_color(p.muted)
         .when_some(hide_on_group_hover, |d, (group_name, focused)| {
@@ -990,16 +962,7 @@ pub(crate) fn render_count(
                 .when(focused, |f| f.opacity(0.0))
         })
         .child(label);
-    let wrap = div().flex_none().ml_auto();
-    if align_first_line {
-        wrap.h(px(line_height))
-            .flex()
-            .items_center()
-            .child(cnt)
-            .into_any_element()
-    } else {
-        wrap.child(cnt).into_any_element()
-    }
+    div().flex_none().ml_auto().h(px(ix_css::INNER_H)).flex().items_center().child(cnt).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1008,16 +971,14 @@ pub(crate) fn render_ancestor_rails(
     row_id: &str,
     ancestor_rails: &[(usize, String)],
     hover_fold_key: Option<&str>,
-    zoom: f32,
     p: &Palette,
     on_hover: impl Fn(String, bool, &mut Window, &mut App) + Clone + 'static,
     on_click: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
     #[cfg(feature = "shot")] on_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>>,
 ) -> Vec<AnyElement> {
-    let rail_offset = (ix_css::RAIL_HIT * zoom - ix_css::GUIDE_W) * 0.5;
+    // Use the whole indent for the rail, ending where the child row starts.
     let mut rails = Vec::with_capacity(ancestor_rails.len());
     for (anc_depth, anc_key) in ancestor_rails {
-        let axis_x = rail_axis_x_px(*anc_depth, zoom);
         let rail_lit = hover_fold_key == Some(anc_key.as_str());
         let rail_col = if rail_lit { p.accent } else { p.line };
         let fk = anc_key.clone();
@@ -1030,8 +991,8 @@ pub(crate) fn render_ancestor_rails(
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(axis_x - rail_offset))
-            .w(px(ix_css::RAIL_HIT * zoom))
+            .left(px(indent_px(*anc_depth)))
+            .w(px(indent_px(1)))
             .cursor_pointer()
             .on_hover(move |on, window, cx| hover_cb(fk_h.clone(), *on, window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1044,8 +1005,8 @@ pub(crate) fn render_ancestor_rails(
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(rail_offset))
-                    .w(px(ix_css::GUIDE_W))
+                    .right_0()
+                    .w(px(sidebar::GUIDE))
                     .bg(rail_col),
             );
         #[cfg(feature = "shot")]
@@ -1071,11 +1032,11 @@ pub(crate) fn render_ancestor_rails(
 pub(crate) fn row_shell(
     row_id: SharedString,
     group_name: SharedString,
+    folder: bool,
     below: bool,
     border_color: Hsla,
     bg_color: Option<Hsla>,
     clickable: bool,
-    zoom: f32,
     p: &Palette,
 ) -> gpui::Stateful<gpui::Div> {
     let hover_bg = p.hover;
@@ -1084,10 +1045,8 @@ pub(crate) fn row_shell(
         .group(group_name)
         .relative()
         .w_full()
-        .min_h(px(ix_css::ROW_MIN_H * zoom))
-        .pr(px(ix_css::ROW_PAD_R * zoom))
-        .py(px(row_pad_y(below, zoom)))
-        .rounded(px(radius::SM))
+        .pr(px(if folder { sidebar::FOLDER_RIGHT } else { sidebar::NOTE_RIGHT }))
+        .rounded(px(sidebar::RADIUS))
         .border(px(ix_css::ROW_BORDER))
         .border_color(border_color)
         .when_some(bg_color, |d, bg| d.bg(bg))
@@ -1095,8 +1054,7 @@ pub(crate) fn row_shell(
         .flex()
         .flex_row()
         .when(below, |d| d.items_start())
-        .when(!below, |d| d.items_center())
-        .gap(px(ix_css::ROW_GAP * zoom))
+        .when(!below, |d| d.h(px(sidebar::ROW)).items_center())
         .when(clickable, |d| d.cursor_pointer())
 }
 
@@ -1106,9 +1064,8 @@ pub(crate) fn wrap_row_with_rails(
     depth: usize,
     top_pad: f32,
     max_w: Option<Pixels>,
-    zoom: f32,
 ) -> AnyElement {
-    let left_indent = indent_px(depth, zoom);
+    let left_indent = indent_px(depth);
     div()
         .relative()
         .w_full()
@@ -1128,59 +1085,57 @@ mod tests {
     #[test]
     fn row_look_decides_by_kind_without_level() {
         let p = palette_for(Theme::Light);
-        let folder = row_look(RowKind::Folder, false, 1.0, &p);
+        let folder = row_look(RowKind::Folder, false, 12.0, &p);
         assert_eq!(
             (folder.size, folder.line_height, folder.weight, folder.ink),
-            (16.0, 24.0, FontWeight::SEMIBOLD, p.ink)
+            (12.0, 20.0, FontWeight::SEMIBOLD, p.ink)
         );
 
-        let note = row_look(RowKind::Note, false, 1.0, &p);
+        let note = row_look(RowKind::Note, false, 12.0, &p);
         assert_eq!(
             (note.size, note.line_height, note.weight, note.ink),
-            (16.0, 24.0, FontWeight::NORMAL, p.ink)
+            (12.0, 20.0, FontWeight::NORMAL, p.ink)
         );
 
-        let miss = row_look(RowKind::Missing, false, 1.0, &p);
+        let miss = row_look(RowKind::Missing, false, 12.0, &p);
         assert_eq!(
             (miss.size, miss.line_height, miss.weight, miss.ink),
-            (16.0, 24.0, FontWeight::NORMAL, p.danger)
+            (12.0, 20.0, FontWeight::NORMAL, p.danger)
         );
 
-        let grp = row_look(RowKind::UnlistedGroup, false, 1.0, &p);
+        let grp = row_look(RowKind::UnlistedGroup, false, 12.0, &p);
         assert_eq!(
             (grp.size, grp.line_height, grp.weight, grp.ink),
-            (12.0, 16.0, FontWeight::NORMAL, p.muted)
+            (11.0, 16.0, FontWeight::NORMAL, p.muted)
         );
 
         // Left out by the index: only the ink tells it, a folder keeps its weight.
-        assert_eq!(row_look(RowKind::Note, true, 1.0, &p), RowLook { ink: p.muted, ..note });
-        assert_eq!(row_look(RowKind::Folder, true, 1.0, &p), RowLook { ink: p.muted, ..folder });
-        assert_eq!(row_look(RowKind::Missing, true, 1.0, &p), miss);
-
-        let folder_z = row_look(RowKind::Folder, false, 1.5, &p);
-        assert_eq!((folder_z.size, folder_z.line_height), (24.0, 36.0));
-        let note_z = row_look(RowKind::Note, false, 1.5, &p);
-        assert_eq!((note_z.size, note_z.line_height), (24.0, 36.0));
+        assert_eq!(row_look(RowKind::Note, true, 12.0, &p), RowLook { ink: p.muted, ..note });
+        assert_eq!(row_look(RowKind::Folder, true, 12.0, &p), RowLook { ink: p.muted, ..folder });
+        assert_eq!(row_look(RowKind::Missing, true, 12.0, &p), miss);
     }
 
     #[test]
-    fn rows_scale_with_the_body_text() {
-        use crate::settings::{current, note_size_px};
-        let typeface = current().typeface;
-        assert_eq!(reading_scale(typeface, note_size_px(typeface, 100, 1280.0)), 1.0);
-        assert!((reading_scale(typeface, note_size_px(typeface, 150, 1280.0)) - 1.5).abs() < 1e-4);
-        assert!((reading_scale(typeface, note_size_px(typeface, 100, 1920.0)) - 1.09).abs() < 1e-4);
+    fn names_follow_the_tree_and_excerpts_are_one_pixel_smaller() {
+        let p = palette_for(Theme::Light);
+        for nav in [10.0, 12.0, 14.0] {
+            for kind in [RowKind::Folder, RowKind::Note, RowKind::Missing] {
+                let look = row_look(kind, false, nav, &p);
+                assert_eq!((look.size, look.line_height), (nav, 20.0));
+            }
+            assert_eq!(excerpt_size(nav), nav - 1.0);
+            assert_eq!(row_look(RowKind::UnlistedGroup, false, nav, &p).size, 11.0);
+        }
     }
 
     #[test]
     fn a_row_is_as_high_as_its_parts() {
-        assert_eq!(row_height(0.0, false, 1.0), 32.0);
-        assert_eq!(row_height(0.0, false, 1.5), 48.0);
-        // The border does not scale: 24 + 2 * 5 at the row's scale, and 2 * 1.
-        assert_eq!(row_height(0.0, true, 1.0), 36.0);
-        assert_eq!(row_height(0.0, true, 1.5), 53.0);
-        // One line of title, the gap and two lines of excerpt.
-        assert_eq!(row_height(2.0, true, 1.0), 24.0 + 1.0 + 42.0 + 12.0);
+        // The tree row includes the border, the excerpt adds its gap and line boxes.
+        assert_eq!(row_height(0.0), 28.0);
+        assert_eq!(row_height(1.0), 49.0);
+        assert_eq!(row_height(2.0), 69.0);
+        assert_eq!(ix_css::INNER_H + 2.0 * ix_css::ROW_BORDER, sidebar::ROW);
+        assert_eq!(ix_css::TWISTY_W, 21.0);
     }
 
     #[test]
@@ -1253,10 +1208,10 @@ mod tests {
 
     #[test]
     fn indent_and_rail_axis_align_under_parent_twisty() {
-        assert_eq!(indent_px(0, 1.0), 0.0);
-        assert_eq!(indent_px(1, 1.0), ix_css::INDENT_STEP);
-        assert_eq!(rail_axis_x_px(0, 1.0), ix_css::INDENT_HALF);
-        assert_eq!(rail_axis_x_px(1, 1.0), ix_css::INDENT_STEP + ix_css::INDENT_HALF);
+        assert_eq!(indent_px(0), 0.0);
+        assert_eq!(indent_px(1), 13.0);
+        assert_eq!(rail_axis_x_px(0), 12.0);
+        assert_eq!(rail_axis_x_px(1), 25.0);
     }
 
     #[test]

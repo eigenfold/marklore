@@ -59,7 +59,6 @@ pub(super) const EXCERPT_READ_BYTES_LIMIT: u64 = 4 * 1024;
 pub(super) const EXCERPT_LIMIT: usize = 200;
 pub(super) const MAX_NEXT_ROWS: usize = 300;
 pub(super) const DRAG_THRESHOLD_PX: f32 = 4.0;
-pub(super) const DROP_BAR_H: f32 = 2.0;
 pub(super) const DRAG_SOURCE_OPACITY: f32 = 0.45;
 pub(super) const DROP_BEFORE_RATIO: f32 = 0.3;
 pub(super) const DROP_AFTER_RATIO: f32 = 0.7;
@@ -388,7 +387,7 @@ impl NewEntryKind {
 pub(crate) struct IndexLayout {
     pub(crate) excerpt_mode: crate::settings::IndexExcerptMode,
     pub(crate) note_px: f32,
-    pub(crate) zoom: f32,
+    pub(crate) nav_size: f32,
     pub(crate) col_w: f32,
 }
 
@@ -405,15 +404,9 @@ impl IndexLayout {
         crate::settings::with_current(|s| Self {
             excerpt_mode: s.index_excerpt,
             note_px,
-            zoom: crate::indexrow::reading_scale(s.typeface, note_px),
+            nav_size: s.navigation_size as f32,
             col_w: s.column_width_px(note_px),
         })
-    }
-
-    /// The height of a row without an excerpt, before it is measured.
-    pub(crate) fn row_height(self) -> f32 {
-        let below = self.excerpt_mode == crate::settings::IndexExcerptMode::Below;
-        crate::indexrow::row_height(0.0, below, self.zoom)
     }
 }
 
@@ -1944,7 +1937,10 @@ impl Editor {
             div()
                 .absolute()
                 .inset_0()
-                .child(hover::render_hover_overlay(hover, self.list.clone(), list_gen, fold_moving, self.toolbar_cover()))
+                .child(hover::render_hover_overlay(
+                    hover, self.list.clone(), list_gen, fold_moving, self.toolbar_cover(),
+                    crate::indexrow::excerpt_size(self.index_layout().nav_size),
+                ))
                 .children(popover)
                 .into_any_element(),
         )

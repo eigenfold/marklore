@@ -319,7 +319,6 @@ pub(super) fn render_focus_bar(
 }
 
 pub(super) const DRAG_EDGE: f32 = 48.0;
-pub(super) const DROP_LINE: f32 = 2.0;
 
 pub(super) fn width_max(viewport: f32, other_dock: f32) -> f32 {
     css::WIDTH_MAX.min(viewport - other_dock - css::READING_MIN).max(css::WIDTH_MIN)

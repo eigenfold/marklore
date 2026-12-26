@@ -479,8 +479,8 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         } else if rev_changed {
             ix.doc_rev = doc_rev;
         }
-        if ix.layout.replace(layout).is_some_and(|before| before.zoom != layout.zoom) {
-            actions::size_name_inputs(ix, layout.zoom, cx);
+        if ix.layout.replace(layout).is_some_and(|before| before.nav_size != layout.nav_size) {
+            actions::size_name_inputs(ix, layout.nav_size, cx);
         }
         let fold_changed = ix.last_fold_rev != fold_rev;
         (scan_changed, scan_changed, mode_changed, fold_changed)
