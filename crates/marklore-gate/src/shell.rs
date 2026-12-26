@@ -2407,8 +2407,11 @@ impl Render for Shell {
         let vp_size = window.viewport_size();
         let viewport = f32::from(vp_size.width);
         self.last_vp_w = viewport;
-        self.style.dpr = window.scale_factor();
         let cfg = crate::settings::current();
+        if self.style.dpr != window.scale_factor() {
+            crate::settings::apply_to_text_style(&mut self.style, &cfg, window.scale_factor(), cx);
+            self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), cfg.preview_size, cx));
+        }
         let lib_btn_right = match cfg.library_placement {
             LibraryPlacement::Right => true,
             LibraryPlacement::Left => false,

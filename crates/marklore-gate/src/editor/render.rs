@@ -602,6 +602,7 @@ impl Render for Editor {
         } else {
             self.source_list = None;
         }
+        self.sync_scale_factor(window.scale_factor());
         if let Some(el) = self.render_source(window, cx) {
             crate::trace::end(t_render, "render", "");
             return el;
@@ -626,7 +627,6 @@ impl Render for Editor {
         if (live || previous_w <= 1.0) && preview_w > 1.0 && (preview_w - previous_w).abs() > 0.5 {
             self.last_list_w = preview_w;
         }
-        self.sync_scale_factor(window.scale_factor());
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
         self.sync_cached_hit_positions();

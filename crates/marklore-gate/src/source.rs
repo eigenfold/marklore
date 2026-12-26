@@ -2232,8 +2232,22 @@ impl Render for SourceView {
             .child(self.scrollbar.render(self.list.clone(), look.ink, self.smooth.clone()))
             .child(
                 canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |bounds, hit, window, cx| {
+                        // Painted last, so asked before the list, which would scroll.
+                        let zoomer = post.read(cx).editor.clone();
+                        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+                            if phase != gpui::DispatchPhase::Bubble
+                                || !crate::keys::primary_or_ctrl(&ev.modifiers)
+                                || !hit.should_handle_scroll(window)
+                            {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
+                                let _ = zoomer.update(cx, |e, cx| e.step_body_size(step, cx));
+                            }
+                        });
                         let focus = post.read(cx).focus.clone();
                         if focus.is_focused(window) {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
@@ -3142,6 +3156,29 @@ mod tests {
         let wanted = ed.read_with(vcx, |e, _| e.style.size);
         assert!(wanted > before);
         assert_eq!(src.read_with(vcx, |s, _| s.style.size), wanted);
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn ctrl_wheel_over_the_source_sets_the_body_size_and_does_not_scroll() {
+        let mut cx = gpui::TestAppContext::single();
+        let (src, vcx) = source_window(&mut cx, &"line\n\n".repeat(200));
+        frame(vcx);
+        let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+        let place = |vcx: &mut gpui::VisualTestContext| src.read_with(vcx, |s, _| s.list.logical_scroll_top().item_ix);
+        let (before, top) = (ed.read_with(vcx, |e, _| e.style.size), place(vcx));
+        let position = src.read_with(vcx, |s, _| s.list.viewport_bounds()).center();
+        vcx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        vcx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)),
+            modifiers: gpui::Modifiers { control: true, ..Default::default() },
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        frame(vcx);
+        assert_eq!(ed.read_with(vcx, |e, _| e.style.size), before - px(1.0));
+        assert_eq!(place(vcx), top);
     }
 
     /// Presses in the view, then holds the button 200 px below its bottom edge.
