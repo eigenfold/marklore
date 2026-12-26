@@ -251,6 +251,11 @@ pub struct Recent {
 struct RecentWrites(Option<gpui::Task<()>>);
 impl gpui::Global for RecentWrites {}
 
+/// The write of the recent list still under way, which quitting waits for.
+pub(crate) fn take_recent_write(cx: &mut App) -> Option<gpui::Task<()>> {
+    cx.default_global::<RecentWrites>().0.take()
+}
+
 impl Recent {
     fn same(a: &Path, b: &Path) -> bool {
         a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
@@ -523,7 +528,7 @@ impl Shell {
         // A test run must not write over the list of the app installed on the same computer.
         if !cfg!(test) {
             let recent = self.recent.clone();
-            let previous = cx.default_global::<RecentWrites>().0.take();
+            let previous = take_recent_write(cx);
             let write = cx.background_executor().spawn(async move {
                 if let Some(previous) = previous {
                     previous.await;
@@ -3322,6 +3327,9 @@ mod tests {
             }
             desk.act(|s, w, cx| s.open_paths(notes.clone(), w, cx));
             opens_in_current_tab(true);
+            // The window's first size settles, which notifies the open note.
+            desk.vcx.executor().advance_clock(crate::shell_style::motion::RESIZE_SETTLE);
+            desk.draw();
             let d = desk.path("d.md");
             desk.act(|s, w, cx| {
                 s.disk.session_on = true;
@@ -3336,15 +3344,8 @@ mod tests {
             assert!(session.active.as_ref().is_some_and(|path| same_path(path, &d)));
             let path = desk.dir.join("settings.session");
             assert!(!path.exists());
-            // A change of the opened note starts the wait again; one that never
-            // ended would still be waiting after three.
-            for _ in 0..3 {
-                if desk.with(|s, _, _| s.disk.session_debounce.is_none()) {
-                    break;
-                }
-                desk.vcx.executor().advance_clock(std::time::Duration::from_millis(crate::session::DEBOUNCE_MS));
-                desk.draw();
-            }
+            desk.vcx.executor().advance_clock(std::time::Duration::from_millis(crate::session::DEBOUNCE_MS));
+            desk.draw();
             desk.with(|s, _, _| {
                 s.disk.session_on = false;
                 assert!(s.disk.session_debounce.is_none());

@@ -1135,7 +1135,14 @@ fn main() {
             if cx.has_global::<AppHost>() {
                 drop(cx.global_mut::<AppHost>().single_instance.take());
             }
-            ai_runs::close(cx)
+            let recent = appshell::take_recent_write(cx);
+            let runs = ai_runs::close(cx);
+            async move {
+                if let Some(recent) = recent {
+                    recent.await;
+                }
+                runs.await;
+            }
         })
         .detach();
         cx.set_text_rendering_mode(initial_settings.text_rendering.to_gpui_mode());

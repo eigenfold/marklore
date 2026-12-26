@@ -596,7 +596,7 @@ impl NotePeek {
         // Invalidate both the first result and any full-text upgrade. The
         // host is still applying the rename, so look up its live tab later.
         self.generation = self.generation.wrapping_add(1);
-        if self.visible && (self.loading || self.load_task.is_some() || self.upgrade_task.is_some() || self.live_refresh_task.is_some()) {
+        if self.visible && (self.loading || self.loaded.is_none() || self.load_task.is_some() || self.upgrade_task.is_some() || self.live_refresh_task.is_some()) {
             self.upgrade_task = None;
             self.live_refresh_task = None;
             if let Some(loaded) = &self.loaded && loaded.user_scrolled.get() {
