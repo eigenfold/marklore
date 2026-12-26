@@ -123,6 +123,11 @@ pub(crate) fn tabular_nums() -> gpui::FontFeatures {
     TNUM.clone()
 }
 
+/// The find bar's count, as wide as its longest usual text in the interface font.
+pub(crate) fn find_count_w(ui: &UiScale, window: &Window, cx: &App) -> f32 {
+    chrome_text_width("999/999", ui.sm, window, cx) + space::S1 * 2.0
+}
+
 /// Width one line of chrome text takes in a row: whole pixels, rounded up as its element does.
 pub(crate) fn chrome_text_width(text: &'static str, step: typography::TypeStep, window: &Window, cx: &App) -> f32 {
     let run = TextRun {
@@ -189,8 +194,7 @@ pub(crate) struct UiScale {
     pub style_width_zh: f32,
     pub style_width_en: f32,
     pub image_bar_label_w: f32,
-    pub find_count_w: f32,
-    pub find_chrome_w: f32,
+    /// The find bar besides its input and its count (`find_count_w`).
     pub find_edit_chrome_w: f32,
     pub find_read_chrome_w: f32,
 }
@@ -233,8 +237,6 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
     let row_h = md.line_height + space::S2;
     let control_h = md.line_height + space::S3;
     let topbar_h = control_h + space::S2;
-    let find_count_w = (52.0 * sm.size / 12.0).ceil();
-    let find_delta = find_count_w - 52.0;
     UiScale {
         ui: ui_size,
         xs,
@@ -270,10 +272,8 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
         style_width_zh: (76.0 * sm.size / 12.0).ceil(),
         style_width_en: (100.0 * sm.size / 12.0).ceil(),
         image_bar_label_w: (56.0 * xs.size / 11.0).ceil(),
-        find_count_w,
-        find_chrome_w: 192.0 + find_delta,
-        find_edit_chrome_w: 284.0 + find_delta,
-        find_read_chrome_w: 204.0 + find_delta,
+        find_edit_chrome_w: 232.0,
+        find_read_chrome_w: 152.0,
     }
 }
 
@@ -1022,8 +1022,8 @@ mod tests {
         assert_eq!((ui.settings_header_h, ui.card_header_h, ui.peek_footer_h, ui.badge_h), (48.0, 36.0, 28.0, 20.0));
         assert_eq!((ui.detail_row_h, ui.lib_action_h, ui.aimark_badge, ui.prop_row_h), (44.0, 36.0, 16.0, 30.0));
         assert_eq!((ui.index_inner_h, ui.find_replace_row_offset, ui.select_row_est_h), (26.0, 32.0, 30.0));
-        assert_eq!((ui.style_width_zh, ui.style_width_en, ui.image_bar_label_w, ui.find_count_w), (76.0, 100.0, 56.0, 52.0));
-        assert_eq!((ui.find_chrome_w, ui.find_edit_chrome_w, ui.find_read_chrome_w), (192.0, 284.0, 204.0));
+        assert_eq!((ui.style_width_zh, ui.style_width_en, ui.image_bar_label_w), (76.0, 100.0, 56.0));
+        assert_eq!((ui.find_edit_chrome_w, ui.find_read_chrome_w), (232.0, 152.0));
         let ui14 = ui_scale_for(14);
         assert_eq!((ui14.xs.size, ui14.sm.size, ui14.md.size, ui14.lg.size), (13.0, 14.0, 15.0, 18.0));
         assert_eq!((ui14.row_h, ui14.control_h, ui14.topbar_h), (30.0, 34.0, 42.0));
@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!((ui16.xs.size, ui16.sm.size, ui16.md.size, ui16.lg.size), (15.0, 16.0, 17.0, 20.0));
         assert_eq!((ui16.xs.line_height, ui16.sm.line_height, ui16.md.line_height, ui16.lg.line_height), (22.0, 22.0, 26.0, 30.0));
         assert_eq!((ui16.row_h, ui16.control_h, ui16.topbar_h, ui16.peek_footer_h), (34.0, 38.0, 46.0, 34.0));
-        assert_eq!((ui16.style_width_zh, ui16.style_width_en, ui16.image_bar_label_w, ui16.find_count_w), (102.0, 134.0, 77.0, 70.0));
+        assert_eq!((ui16.style_width_zh, ui16.style_width_en, ui16.image_bar_label_w), (102.0, 134.0, 77.0));
         assert_eq!(sidebar::HEADER_WEIGHT, FontWeight::NORMAL);
         assert_eq!(tabs::ACTIVE_WEIGHT, FontWeight::NORMAL);
         let tnum = tabular_nums();
@@ -1365,8 +1365,6 @@ mod tests {
                 let w_en = chrome_text_width(en, ui.xs, window, cx);
                 assert!(w_en <= ui.image_bar_label_w, "en image label {en} needs {w_en} > {}", ui.image_bar_label_w);
             }
-            let count_w = chrome_text_width("999/999", ui.sm, window, cx) + space::S1 * 2.0;
-            assert!(count_w <= ui.find_count_w, "find count needs {count_w} > {}", ui.find_count_w);
         });
     }
 }

@@ -2952,10 +2952,6 @@ pub(crate) fn find_bar_layout_with_chrome(
     (right, input_w)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn find_bar_layout(insets: crate::shell_style::ChromeInsets) -> (f32, f32) {
-    find_bar_layout_with_chrome(insets, crate::shell_style::ui_scale().find_chrome_w)
-}
 
 #[cfg(test)]
 #[path = "find_tests.rs"]

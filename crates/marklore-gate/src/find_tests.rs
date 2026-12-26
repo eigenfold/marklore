@@ -67,51 +67,54 @@ mod suite {
         assert_eq!(placeholder_x_offset(false, false), 0.0);
     }
 
+    /// The plain find bar besides its input at interface size 12: its fields, icons and a 52 px count.
+    const PLAIN_FIND_CHROME_W: f32 = 192.0;
+
     #[test]
     fn find_bar_layout_clears_toggles_and_overlay_docks() {
         use crate::shell_style::{ChromeInsets, left_toggle_clearance, right_toggle_clearance};
 
         // 1000 px docked right outline: sits at 12 px right margin with full 200 px input.
         assert_eq!(
-            find_bar_layout(ChromeInsets { editor_w: 624.0, ..Default::default() }),
+            find_bar_layout_with_chrome(ChromeInsets { editor_w: 624.0, ..Default::default() }, PLAIN_FIND_CHROME_W),
             (12.0, 200.0)
         );
         // 1000 px hidden right outline (1 button): shifts left of the toggle (48 px).
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 right_toggle_clear: right_toggle_clearance(1),
                 editor_w: 812.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (48.0, 200.0)
         );
         // 1000 px both hidden on right (2 buttons): clears both toggles (80 px).
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 right_toggle_clear: right_toggle_clearance(2),
                 editor_w: 1000.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (80.0, 200.0)
         );
         // 760 px both overlay docks open: shrinks input to stay clear between overlays.
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 left_overlay_w: 212.0,
                 right_overlay_w: 212.0,
                 editor_w: 760.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (220.0, 128.0)
         );
         // 480 px toggles on both sides (2 left, 1 right): shrinks input to clear left toggles.
         assert_eq!(
-            find_bar_layout(ChromeInsets {
+            find_bar_layout_with_chrome(ChromeInsets {
                 left_toggle_clear: left_toggle_clearance(2),
                 right_toggle_clear: right_toggle_clearance(1),
                 editor_w: 480.0,
                 ..Default::default()
-            }),
+            }, PLAIN_FIND_CHROME_W),
             (48.0, 164.0)
         );
     }

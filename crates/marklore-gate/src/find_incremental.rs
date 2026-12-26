@@ -688,7 +688,8 @@ fn render_find_bar_in_editor(
 
     let insets = ed.chrome_insets.get();
     let ui = crate::shell_style::ui_scale();
-    let chrome_w = if is_read_bar {
+    let count_w = crate::shell_style::find_count_w(&ui, window, cx);
+    let chrome_w = count_w + if is_read_bar {
         ui.find_read_chrome_w
     } else {
         ui.find_edit_chrome_w
@@ -711,7 +712,7 @@ fn render_find_bar_in_editor(
         .child(
             div()
                 .flex_none()
-                .min_w(px(ui.find_count_w))
+                .min_w(px(count_w))
                 .px(px(crate::shell_style::space::S1))
                 .text_size(px(sm.size))
                 .line_height(px(sm.line_height))
