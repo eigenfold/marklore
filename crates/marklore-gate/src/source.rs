@@ -554,10 +554,24 @@ pub(crate) fn validate_captured_source_range(
         && text.is_char_boundary(range.end)
 }
 
+fn source_line_heights(lines: usize, line_h: Pixels, top_inset: Pixels) -> Vec<Pixels> {
+    let mut hints = vec![line_h; lines];
+    if let Some(first) = hints.first_mut() {
+        *first += top_inset;
+    }
+    if let Some(last) = hints.last_mut() {
+        *last += px(PAD_BOTTOM);
+    }
+    hints
+}
+
 impl SourceView {
     pub fn new(editor: WeakEntity<Editor>, text: String, shared: Rc<RefCell<String>>, style: TextStyle, read_only: bool, plain_text: bool, cx: &mut Context<Self>) -> SourceView {
         let buf = Buffer::with_shared(text, shared.clone());
-        let list = ListState::new(buf.lines(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW));
+        let list = crate::scrollbar::with_item_height_hints(
+            ListState::new(buf.lines(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW)),
+            source_line_heights(buf.lines(), look(&style).line_h, px(0.0)),
+        );
         let smooth = Rc::new(crate::smooth_scroll::SmoothScroller::new(list.clone(), editor.clone()));
         SourceView {
             editor,
@@ -621,12 +635,17 @@ impl SourceView {
     }
 
     pub fn set_style(&mut self, style: TextStyle) {
-        if style.size != self.style.size || style.mono.family != self.style.mono.family {
+        let changed = style.size != self.style.size || style.mono.family != self.style.mono.family;
+        self.style = style;
+        if changed {
             self.shaped.borrow_mut().clear();
             self.stop_scrolling();
-            self.list.remeasure();
+            crate::scrollbar::forget_heights(&self.list);
+            crate::scrollbar::set_item_height_hints(
+                &self.list,
+                source_line_heights(self.buf.lines(), look(&self.style).line_h, self.top_inset),
+            );
         }
-        self.style = style;
     }
 
     pub(crate) fn set_top_inset(&mut self, inset: Pixels, cover: Pixels) {
@@ -656,6 +675,10 @@ impl SourceView {
         self.shaped.borrow_mut().clear();
         self.stop_scrolling();
         self.list.reset(self.buf.lines());
+        crate::scrollbar::set_item_height_hints(
+            &self.list,
+            source_line_heights(self.buf.lines(), look(&self.style).line_h, self.top_inset),
+        );
         self.scroll_to_offset_quiet(top);
         self.rev += 1;
         self.goal_x = None;
@@ -3349,6 +3372,50 @@ mod tests {
         vcx.dispatch_action(crate::htmlclip::PastePlain);
         vcx.run_until_parked();
         assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), "one\ntwo");
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn source_size_change_updates_offscreen_heights_and_keeps_anchor() {
+        let text: String = (0..250).map(|i| format!("source line {i}\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (src, vcx) = source_window(&mut cx, &text);
+        let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let h0 = src.read_with(vcx, |s, _| f32::from(look(&s.style).line_h));
+        vcx.update(|_, cx| {
+            let s = src.read(cx);
+            s.list.scroll_to(gpui::ListOffset { item_ix: 80, offset_in_item: px(h0 * 0.5) });
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let (content0, top0, far0) = src.read_with(vcx, |s, _| {
+            let (_, content, _) = crate::scrollbar::estimated_metrics(&s.list);
+            let far = s.list.item_span(200).expect("hint for off-screen line").1;
+            (f32::from(content), s.list.logical_scroll_top(), f32::from(far))
+        });
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(28, cx)));
+        vcx.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let (content1, top1, far1, h1) = src.read_with(vcx, |s, _| {
+            let (_, content, _) = crate::scrollbar::estimated_metrics(&s.list);
+            let far = s.list.item_span(200).expect("updated hint for off-screen line").1;
+            (f32::from(content), s.list.logical_scroll_top(), f32::from(far), f32::from(look(&s.style).line_h))
+        });
+        assert!(content1 > content0, "content={content0} -> {content1}");
+        assert!(far1 > far0, "far={far0} -> {far1}");
+        assert_eq!(top1.item_ix, top0.item_ix);
+        assert!(top1.offset_in_item > px(0.0));
+        let expected_off = f32::from(top0.offset_in_item) * (h1 / h0);
+        assert!(
+            (f32::from(top1.offset_in_item) - expected_off).abs() < 2.0,
+            "offset={:?} expected={expected_off}",
+            top1.offset_in_item
+        );
     }
 }
 

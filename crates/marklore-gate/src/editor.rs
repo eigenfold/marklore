@@ -348,6 +348,15 @@ impl Editor {
         let font_px = f32::from(style.size);
         let places_settings_rev = crate::settings::revision();
         let (places_cache, places) = crate::sections::PlacesCache::init(&doc.blocks, font_px, places_settings_rev);
+        let footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&doc));
+        let initial_index_view = (diff_offsets.is_none() && crate::indexview::is_index_file(&file))
+            .then(crate::indexview::IndexViewState::new);
+        let is_index = initial_index_view.is_some();
+        let is_read = modes.is_read();
+        let last_visible = (0..doc.blocks.len())
+            .rev()
+            .find(|&j| !places.get(j).is_some_and(|p| p.anchor));
+        let bottom_pad = if is_index { 0.0 } else { f32::from(Self::bottom_pad_for_viewport(0.0)) };
         let col_w = crate::settings::current().column_width_px(font_px);
         let hints = crate::sections::estimate_block_heights(
             &block_refs,
@@ -355,7 +364,13 @@ impl Editor {
             font_px,
             style.line_height,
             col_w,
-            editable,
+            Self::breadcrumb_bar_height(),
+            |ix| if last_visible == Some(ix) { bottom_pad } else { 0.0 },
+            |ix, anchor| {
+                let drawn_at_end = is_read && footnotes.is_def_block(ix);
+                let carries = is_read && !footnotes.is_empty() && last_visible == Some(ix);
+                crate::sections::undrawn_row_height(anchor, false, drawn_at_end, carries)
+            },
         );
         let list = crate::scrollbar::with_item_height_hints(
             ListState::new(doc.blocks.len(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW))
@@ -452,7 +467,6 @@ impl Editor {
             &std::collections::HashMap::new(),
         ));
         let outline_flags = crate::outline::outline_flags(&doc);
-        let footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&doc));
         let bc_title = marklore_core::breadcrumb::leading_h1_title(&doc);
         let bc_data = library_root.as_deref().and_then(|root| {
             marklore_core::breadcrumb::plain_breadcrumb_for_note(
@@ -461,8 +475,6 @@ impl Editor {
                 bc_title.as_deref(),
             )
         });
-        let initial_index_view = (diff_offsets.is_none() && crate::indexview::is_index_file(&file))
-            .then(crate::indexview::IndexViewState::new);
         let undo = crate::undo::UndoLog::with_fresh_doc(&doc, diff_offsets.is_none(), 1);
         let mut ed = Editor {
             doc,
@@ -2304,7 +2316,6 @@ impl Editor {
         self.block_gap = gap;
         self.list.reset(self.doc.blocks.len());
         let font_px = f32::from(self.style.size);
-        let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
         let (places_cache, places) = crate::sections::PlacesCache::init(
             &self.doc.blocks,
             font_px,
@@ -2313,15 +2324,7 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
-        let col_w = crate::settings::current().column_width_px(font_px);
-        let hints = crate::sections::estimate_block_heights(
-            &block_refs,
-            &self.places,
-            font_px,
-            self.style.line_height,
-            col_w,
-            self.editable,
-        );
+        let hints = self.estimate_note_heights();
         crate::scrollbar::set_item_height_hints(&self.list, hints);
         self.settle();
         self.on_find_doc_edited(cx);
@@ -2912,9 +2915,13 @@ impl Editor {
         self.emit_event(EditorEvent::OutlineSpy(now), cx);
     }
 
+    pub(crate) fn bottom_pad_for_viewport(viewport_h: f32) -> Pixels {
+        px((viewport_h * 0.25).clamp(80.0, 200.0))
+    }
+
     pub(crate) fn last_visible_bottom_pad(&self, ix: usize) -> Pixels {
         if !self.is_index_view() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
-            px((self.viewport_h * 0.25).clamp(80.0, 200.0))
+            Self::bottom_pad_for_viewport(self.viewport_h)
         } else {
             px(0.0)
         }

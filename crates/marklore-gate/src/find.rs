@@ -555,7 +555,7 @@ impl FindInput {
         self
     }
 
-    #[cfg(feature = "shot")]
+    #[cfg(any(feature = "shot", test))]
     pub(crate) fn bounds_for_script(&self) -> Option<Bounds<Pixels>> {
         self.last_layout.borrow().as_ref().map(|(b, _)| *b)
     }

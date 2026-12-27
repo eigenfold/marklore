@@ -219,6 +219,7 @@ pub(super) struct TreeListView {
     hovered_ix: Rc<Cell<Option<usize>>>,
     pointer_pos: Rc<Cell<Option<Point<Pixels>>>>,
     list_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    drawn_row_h: Rc<Cell<f32>>,
     /// The note whose preview card is open from its row, and the
     /// subscription that keeps it current as the card opens and closes.
     preview_row: Option<PathBuf>,
@@ -234,6 +235,7 @@ impl TreeListView {
             hovered_ix: Rc::new(Cell::new(None)),
             pointer_pos: Rc::new(Cell::new(None)),
             list_bounds: Rc::new(Cell::new(None)),
+            drawn_row_h: Rc::new(Cell::new(0.0)),
             preview_row: None,
             peek_sub: None,
         }
@@ -278,6 +280,7 @@ pub(super) fn row_ix_at(
     scroll_y: Pixels,
     pos: Point<Pixels>,
     rows_len: usize,
+    row_h: f32,
 ) -> Option<usize> {
     if !list_bounds.contains(&pos) {
         return None;
@@ -286,7 +289,7 @@ pub(super) fn row_ix_at(
     if rel_y < 0.0 {
         return None;
     }
-    let ix = (rel_y / crate::shell_style::ui_scale().row_h) as usize;
+    let ix = (rel_y / row_h) as usize;
     (ix < rows_len).then_some(ix)
 }
 
@@ -306,11 +309,12 @@ pub(super) fn hovered_row_at(
     scroll_y: Pixels,
     pos: Point<Pixels>,
     active_drag: bool,
+    row_h: f32,
 ) -> Option<usize> {
     if active_drag || tree.drag.is_some() {
         return None;
     }
-    let ix = row_ix_at(list_bounds, scroll_y, pos, tree.rows.len())?;
+    let ix = row_ix_at(list_bounds, scroll_y, pos, tree.rows.len(), row_h)?;
     (!is_name_box_row(tree, ix)).then_some(ix)
 }
 
@@ -344,13 +348,13 @@ fn row_indent(tree: &Tree, ix: usize) -> Pixels {
     px(tree.hierarchy.row_indent_px(ix, 0.0, css::STEP + css::GUIDE, None))
 }
 
-fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>) {
+fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>, row_h: f32) {
     let Some(tree) = state.tree.as_ref() else {
         return;
     };
     let scroll_y = tree.scroll.0.borrow().base_handle.offset().y;
     let scroll_top = (-f32::from(scroll_y)).max(0.0);
-    let rh = crate::shell_style::ui_scale().row_h;
+    let rh = row_h;
     let first = (scroll_top / rh).floor() as usize;
     let end = ((scroll_top + f32::from(list_bounds.size.height)) / rh)
         .ceil()
@@ -410,9 +414,9 @@ fn tree_row_press_target(
 }
 
 /// The row of a note at `pos`.
-fn note_row_at(state: &Shell, list_bounds: Bounds<Pixels>, scroll_y: Pixels, pos: Point<Pixels>) -> Option<TreePressTarget> {
+fn note_row_at(state: &Shell, list_bounds: Bounds<Pixels>, scroll_y: Pixels, pos: Point<Pixels>, row_h: f32) -> Option<TreePressTarget> {
     let tree = state.tree.as_ref()?;
-    let ix = row_ix_at(list_bounds, scroll_y, pos, tree.rows.len())?;
+    let ix = row_ix_at(list_bounds, scroll_y, pos, tree.rows.len(), row_h)?;
     let target = tree_row_press_target(state, ix, pos, list_bounds)?;
     let row = &tree.rows[ix];
     (!row.separator && !row.entry.directory).then_some(target)
@@ -522,17 +526,27 @@ impl Render for TreeListView {
         *tree.list_view.borrow_mut() = Some(cx.weak_entity());
         #[cfg(feature = "shot")]
         tree.index_btn_bounds.borrow_mut().clear();
+        let settings = crate::settings::current();
+        let ui = crate::shell_style::ui_scale_for(settings.ui_size);
+        let row_h = ui.row_h;
+        let prev_row_h = self.drawn_row_h.replace(row_h);
+        if prev_row_h > 0.0 && (prev_row_h - row_h).abs() > 1e-3 {
+            let base = tree.scroll.0.borrow().base_handle.clone();
+            let mut offset = base.offset();
+            if offset.y < px(0.0) {
+                offset.y = px(f32::from(offset.y) * (row_h / prev_row_h));
+                base.set_offset(offset);
+            }
+        }
         let focus_handle = tree.focus.clone();
         self.preview_row = tree_preview_row(state, cx);
         if let Some(bounds) = self.list_bounds.get() {
             let scroll_y = tree.scroll.0.borrow().base_handle.offset().y;
             let next_ix = self.pointer_pos.get().and_then(|pos| {
-                hovered_row_at(tree, bounds, scroll_y, pos, cx.has_active_drag())
+                hovered_row_at(tree, bounds, scroll_y, pos, cx.has_active_drag(), row_h)
             });
             self.hovered_ix.set(next_ix);
         }
-        let settings = crate::settings::current();
-        let ui = crate::shell_style::ui_scale_for(settings.ui_size);
         let row_ctx = Rc::new(TreeRowRenderCtx {
             palette: crate::theme::palette(),
             ui,
@@ -649,8 +663,8 @@ impl Render for TreeListView {
                         return;
                     };
                     let scroll_y = scroll_dn.offset().y;
-                    let hover_ix = hovered_row_at(tree, bounds, scroll_y, ev.position, cx.has_active_drag());
-                    let target = row_ix_at(bounds, scroll_y, ev.position, tree.rows.len())
+                    let hover_ix = hovered_row_at(tree, bounds, scroll_y, ev.position, cx.has_active_drag(), row_h);
+                    let target = row_ix_at(bounds, scroll_y, ev.position, tree.rows.len(), row_h)
                         .and_then(|ix| tree_row_press_target(state, ix, ev.position, bounds));
                     (hover_ix, target)
                 };
@@ -690,7 +704,7 @@ impl Render for TreeListView {
                 let next_ix = bounds_mv.get().and_then(|b| {
                     let state = shell_mv.read(cx);
                     let tree = state.tree.as_ref()?;
-                    hovered_row_at(tree, b, scroll_mv.offset().y, ev.position, cx.has_active_drag())
+                    hovered_row_at(tree, b, scroll_mv.offset().y, ev.position, cx.has_active_drag(), row_h)
                 });
                 if next_ix != hovered_mv.get() {
                     hovered_mv.set(next_ix);
@@ -714,8 +728,8 @@ impl Render for TreeListView {
                         return;
                     };
                     let scroll_y = scroll_up.offset().y;
-                    let hover_ix = hovered_row_at(tree, bounds, scroll_y, ev.position, false);
-                    let matched = row_ix_at(bounds, scroll_y, ev.position, tree.rows.len())
+                    let hover_ix = hovered_row_at(tree, bounds, scroll_y, ev.position, false, row_h);
+                    let matched = row_ix_at(bounds, scroll_y, ev.position, tree.rows.len(), row_h)
                         .and_then(|ix| tree_row_press_target(state, ix, ev.position, bounds))
                         .as_ref()
                         == Some(&target);
@@ -734,7 +748,7 @@ impl Render for TreeListView {
                 let target = bounds_mid_dn
                     .get()
                     .filter(|_| !cx.has_active_drag())
-                    .and_then(|bounds| note_row_at(shell_mid_dn.read(cx), bounds, scroll_mid_dn.offset().y, ev.position));
+                    .and_then(|bounds| note_row_at(shell_mid_dn.read(cx), bounds, scroll_mid_dn.offset().y, ev.position, row_h));
                 *press_mid_dn.borrow_mut() = target.map(|target| (target, ev.position));
             })
             .on_mouse_up(MouseButton::Middle, move |ev, window, cx| {
@@ -743,7 +757,7 @@ impl Render for TreeListView {
                 };
                 let released = bounds_mid_up
                     .get()
-                    .and_then(|bounds| note_row_at(shell_mid_up.read(cx), bounds, scroll_mid_up.offset().y, ev.position));
+                    .and_then(|bounds| note_row_at(shell_mid_up.read(cx), bounds, scroll_mid_up.offset().y, ev.position, row_h));
                 if released.as_ref() == Some(&target) {
                     handle_tree_row_click(&shell_mid_up, target, OpenDisposition::NewTab, window, cx);
                 }
@@ -754,7 +768,7 @@ impl Render for TreeListView {
                     return;
                 };
                 let len = shell_rt.read(cx).tree.as_ref().map_or(0, |t| t.rows.len());
-                let Some(ix) = row_ix_at(bounds, scroll_rt.offset().y, ev.position, len) else {
+                let Some(ix) = row_ix_at(bounds, scroll_rt.offset().y, ev.position, len, row_h) else {
                     return;
                 };
                 if handle_tree_row_right_click(&shell_rt, ix, ev.position, window, cx) {
@@ -774,7 +788,7 @@ impl Render for TreeListView {
                         let shell = shell_ex.upgrade()?;
                         let state = shell.read(cx);
                         let tree = state.tree.as_ref()?;
-                        hovered_row_at(tree, b, scroll_ex.offset().y, pos, cx.has_active_drag())
+                        hovered_row_at(tree, b, scroll_ex.offset().y, pos, cx.has_active_drag(), row_h)
                     });
                     if hovered_ex.replace(next_ix) != next_ix {
                         cx.notify(view_id);
@@ -798,11 +812,11 @@ impl Render for TreeListView {
                         list_bounds_paint.set(Some(bounds));
                         if let Some(s) = bounds_shell.upgrade() {
                             let state = s.read(cx);
-                            populate_visible_row_bounds(state, bounds);
+                            populate_visible_row_bounds(state, bounds, row_h);
                             if let Some(tree) = state.tree.as_ref() {
                                 let scroll_y = tree.scroll.0.borrow().base_handle.offset().y;
                                 let next_ix = pointer_paint.get().and_then(|pos| {
-                                    hovered_row_at(tree, bounds, scroll_y, pos, cx.has_active_drag())
+                                    hovered_row_at(tree, bounds, scroll_y, pos, cx.has_active_drag(), row_h)
                                 });
                                 if hovered_paint.get() != next_ix {
                                     hovered_paint.set(next_ix);

@@ -437,22 +437,38 @@ pub(crate) struct ChromeInsets {
     pub preview_w: f32,
 }
 
-pub(crate) fn left_toggle_clearance(count: usize, ui: UiScale) -> f32 {
-    let b = ui.row_h;
-    match count {
-        0 => 0.0,
-        1 => space::S2 + b + space::S2,
-        _ => space::S2 + b + space::S1 + b + space::S2,
+pub(crate) const CORNER_TOGGLE_GAP: f32 = space::S1;
+
+pub(crate) fn corner_toggle_edge(right_side: bool) -> f32 {
+    if right_side { space::S3 } else { space::S2 }
+}
+
+pub(crate) fn toggle_clearance(right_side: bool, count: usize, ui: UiScale) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        corner_toggle_edge(right_side)
+            + count as f32 * ui.row_h
+            + (count - 1) as f32 * CORNER_TOGGLE_GAP
+            + space::S2
     }
 }
 
+pub(crate) fn left_toggle_clearance(count: usize, ui: UiScale) -> f32 {
+    toggle_clearance(false, count, ui)
+}
+
 pub(crate) fn right_toggle_clearance(count: usize, ui: UiScale) -> f32 {
-    let b = ui.row_h;
-    match count {
-        0 => 0.0,
-        1 => space::S3 + b + space::S2,
-        _ => space::S3 + b + space::S1 + b + space::S2,
+    toggle_clearance(true, count, ui)
+}
+
+pub(crate) fn sidebar_header_insets(right_side: bool, toggle_count: usize, ui: UiScale) -> (f32, f32) {
+    let rest = sidebar::HEADER_RIGHT;
+    if toggle_count == 0 {
+        return (rest, rest);
     }
+    let clear = toggle_clearance(right_side, toggle_count, ui) - layout::PANEL_PAD_X;
+    if right_side { (rest, clear) } else { (clear, rest) }
 }
 
 /// The editing toolbar's pane overlay, on the 4 px grid.
@@ -806,7 +822,6 @@ pub(super) mod sidebar {
     pub const PANEL_BOTTOM: f32 = super::layout::PANEL_PAD_Y;
     pub const GAP: f32 = super::layout::PANEL_HEADER_GAP;
     pub const HEADER_HEIGHT: f32 = 32.;
-    pub const HEADER_LEFT: f32 = 30.;
     pub const HEADER_RIGHT: f32 = 5.;
     pub const HEADER_WEIGHT: FontWeight = FontWeight::NORMAL;
     // layout.css .panel-controls, style.css .icon and .ui-icon.
@@ -913,9 +928,6 @@ pub(super) mod outline {
     pub const ROW_Y: f32 = 4.;
     pub const ROW_RIGHT: f32 = 10.; // style.css button padding 9 px + 1 px border.
     pub const ROW_BORDER: f32 = 1.;
-    pub const HEADER_RIGHT_ONE: f32 = 36.;
-    pub const HEADER_RIGHT_TWO: f32 = 68.;
-    pub const HEADER_LEFT_TWO: f32 = 68.;
     #[allow(dead_code)]
     pub const TOGGLE_RIGHT: f32 = 14.;
     #[allow(dead_code)]
@@ -1391,7 +1403,12 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("bad_const_and_extra.rs"),
-            "const LABEL: f32 = 11.0;\nfn a() { let s = px(LABEL); w.shape_line(t, s, &runs, None); }\nfn b() { let _ = div().text_size(gpui::px(12.0)); }\nfn c() -> T { T { size: gpui::px(14.0) } }\nfn d() { let _ = w.shape_text(t, px(15.0), &runs, None, None); }\n",
+            "const LABEL: f32 = 11.0;\nfn a() { let s = px(LABEL); w.shape_line(t, s, &runs, None); }\nfn b() { let _ = div().text_size(gpui::px(12.0)); }\nfn c() -> TextStyle { TextStyle { size: gpui::px(14.0) } }\nfn d() { let _ = w.shape_text(t, px(15.0), &runs, None, None); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bad_cast_and_fixed.rs"),
+            "fn a() { let _ = div().text_size(px(12 as f32)); }\nfn b() -> InputTextSize { InputTextSize::Fixed { size: 12.0, line_height: 16.0 } }\nfn ok_icon() -> IconSpec { IconSpec { size: px(16.0) } }\n",
         )
         .unwrap();
         std::fs::write(
@@ -1429,6 +1446,9 @@ mod tests {
         for n in 2..=5 {
             assert!(ts_err.contains(&format!("bad_const_and_extra.rs:{n} [text-size]:")), "{ts_err}");
         }
+        assert!(ts_err.contains("bad_cast_and_fixed.rs:1 [text-size]:"), "{ts_err}");
+        assert!(ts_err.contains("bad_cast_and_fixed.rs:2 [text-size]:"), "{ts_err}");
+        assert!(!ts_err.contains("bad_cast_and_fixed.rs:3 "), "{ts_err}");
         assert!(ts_err.contains("standalone_test.rs:5 [text-size]:"), "{ts_err}");
         assert!(!ts_err.contains("standalone_test.rs:3 "), "{ts_err}");
         assert!(!ts_err.contains("my_tests.rs"), "{ts_err}");
@@ -1438,6 +1458,35 @@ mod tests {
         assert!(!ts_err.contains("ok_comment_test.rs"), "{ts_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_header_insets_clear_corner_toggles_at_every_ui_size() {
+        for ui_size in [10u16, 12, 16] {
+            let ui = ui_scale_for(ui_size);
+            for right_side in [false, true] {
+                for count in [0usize, 1, 2] {
+                    let (hl, hr) = sidebar_header_insets(right_side, count, ui);
+                    let expected_clear = toggle_clearance(right_side, count, ui);
+                    if count == 0 {
+                        assert_eq!((hl, hr), (sidebar::HEADER_RIGHT, sidebar::HEADER_RIGHT));
+                    } else if right_side {
+                        assert_eq!(hl, sidebar::HEADER_RIGHT);
+                        assert_eq!(layout::PANEL_PAD_X + hr, expected_clear);
+                    } else {
+                        assert_eq!(hr, sidebar::HEADER_RIGHT);
+                        assert_eq!(layout::PANEL_PAD_X + hl, expected_clear);
+                    }
+                }
+            }
+        }
+        // Regression for Finding 1: at ui_size=16, right single toggle spans 12..46 px.
+        let ui16 = ui_scale_for(16);
+        assert_eq!(ui16.row_h, 34.0);
+        assert_eq!(corner_toggle_edge(true) + ui16.row_h, 46.0);
+        let (_, hr) = sidebar_header_insets(true, 1, ui16);
+        assert_eq!(hr, 46.0);
+        assert_eq!(layout::PANEL_PAD_X + hr, 54.0);
     }
 
     #[cfg(feature = "shot")]

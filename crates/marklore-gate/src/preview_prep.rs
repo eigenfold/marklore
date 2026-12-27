@@ -91,6 +91,8 @@ pub(super) struct PreviewBundle {
     pub hints: Arc<Vec<Pixels>>,
     /// The text size `places` and `hints` are for.
     pub preview_px: f32,
+    /// The line height `hints` are for.
+    pub line_height: f32,
     pub anchor_cache: Arc<Mutex<HashMap<String, Option<TextPath>>>>,
     pub loc_cache: Arc<Mutex<HashMap<String, ResolvedLoc>>>,
     pub is_partial: bool,
@@ -113,24 +115,30 @@ pub(super) struct PreparedPreview {
 }
 
 impl PreparedPreview {
-    /// The size may have changed while this was prepared: laid out for the size it is shown at.
+    /// The size or line height may have changed while this was prepared: laid out for what it is shown at.
     pub(super) fn at_size(mut self, preview_px: f32, line_height: f32) -> Self {
-        if self.bundle.preview_px == preview_px {
+        let size_changed = self.bundle.preview_px != preview_px;
+        let lh_changed = (self.bundle.line_height - line_height).abs() > 1e-4;
+        if !size_changed && !lh_changed {
             return self;
         }
-        let blocks: Vec<&Block> = self.bundle.doc.blocks.iter().map(|e| &e.block).collect();
-        self.bundle.places = Arc::new(sections::places(&blocks, preview_px));
+        if size_changed {
+            let blocks: Vec<&Block> = self.bundle.doc.blocks.iter().map(|e| &e.block).collect();
+            self.bundle.places = Arc::new(sections::places(&blocks, preview_px));
+            self.bundle.preview_px = preview_px;
+            self.initial_offset = initial_target_offset(&self.bundle.places, self.target_path.as_ref());
+        }
         self.hints = preview_height_hints(
             &self.bundle.doc,
             &self.bundle.places,
             &self.bundle.footnotes,
+            None,
             preview_px,
             line_height,
             PREVIEW_HINT_COL_W,
             false,
         );
-        self.bundle.preview_px = preview_px;
-        self.initial_offset = initial_target_offset(&self.bundle.places, self.target_path.as_ref());
+        self.bundle.line_height = line_height;
         self
     }
 }
@@ -314,26 +322,37 @@ impl PreviewBundle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preview_height_hints(
     doc: &Document,
     places: &[Place],
     footnotes: &FootnoteIndex,
+    folded: Option<(&crate::sectionfold::Sections, &std::collections::HashSet<String>)>,
     preview_px: f32,
     line_height: f32,
     col_w: f32,
     is_footnote_preview: bool,
 ) -> Vec<Pixels> {
     let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
-    let mut hints =
-        sections::estimate_block_heights(&blocks, places, preview_px, line_height, col_w, false);
-    if !is_footnote_preview {
-        for (ix, h) in hints.iter_mut().enumerate() {
-            if footnotes.is_def_block(ix) {
-                *h = px(0.0);
-            }
-        }
-    }
-    hints
+    let is_undrawn = |ix: usize, anchor: bool| {
+        let is_folded = folded.is_some_and(|(sec, set)| sec.hidden(ix, set));
+        let drawn_at_end = !is_footnote_preview && footnotes.is_def_block(ix);
+        sections::undrawn_row_height(anchor, is_folded, drawn_at_end, false)
+    };
+    let last_visible = (0..blocks.len()).rev().find(|&ix| {
+        let anchor = places.get(ix).is_some_and(|p| p.anchor);
+        is_undrawn(ix, anchor).is_none()
+    });
+    sections::estimate_block_heights(
+        &blocks,
+        places,
+        preview_px,
+        line_height,
+        col_w,
+        space::S4,
+        |ix| if Some(ix) == last_visible { space::S4 } else { 0.0 },
+        is_undrawn,
+    )
 }
 
 pub(super) fn initial_target_offset(
@@ -810,6 +829,7 @@ fn build_bundle_from_doc(
         &doc,
         &places,
         &footnotes,
+        None,
         preview_px,
         line_height,
         col_w,
@@ -826,6 +846,7 @@ fn build_bundle_from_doc(
         sections,
         hints,
         preview_px,
+        line_height,
         anchor_cache: Arc::new(Mutex::new(HashMap::new())),
         loc_cache: Arc::new(Mutex::new(HashMap::new())),
         is_partial,

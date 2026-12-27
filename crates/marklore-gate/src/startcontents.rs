@@ -696,8 +696,8 @@ fn flatten_subtree(
 }
 
 /// The height a row of the list takes, before it is measured.
-fn row_step(row: &FlatRow) -> f32 {
-    crate::shell_style::ui_scale().row_h + row.top_pad
+fn row_step(row: &FlatRow, ui: crate::shell_style::UiScale) -> f32 {
+    ui.row_h + row.top_pad
 }
 
 impl StartContents {
@@ -1081,6 +1081,7 @@ impl StartContents {
     }
 
     fn measure_descendants_h(&self, desc: &[FlatRow], row_start_ix: usize) -> f32 {
+        let ui = crate::shell_style::ui_scale();
         desc.iter()
             .enumerate()
             .map(|(i, row)| {
@@ -1088,7 +1089,7 @@ impl StartContents {
                     .item_span(row_start_ix + 1 + i)
                     .map(|(_, h)| f32::from(h))
                     .filter(|&h| h > 0.5)
-                    .unwrap_or_else(|| row_step(row))
+                    .unwrap_or_else(|| row_step(row, ui))
             })
             .sum()
     }
@@ -1382,7 +1383,7 @@ impl StartContents {
                 {
                     self.pending_expand_key = None;
                     next_rows.drain(anchor_ix + 1..anchor_ix + 1 + desc.len());
-                    let open_h: f32 = desc.iter().map(row_step).sum();
+                    let open_h: f32 = desc.iter().map(|r| row_step(r, ui)).sum();
                     let anchor_item = anchor_ix + 1;
                     let fctx = indexrow::FoldMotionCtx {
                         owner,
@@ -1459,7 +1460,7 @@ impl StartContents {
                 let last_ix = flat_rows_ref.len().saturating_sub(1);
                 for (i, row) in flat_rows_ref.iter().enumerate() {
                     let bottom = if i == last_ix { css::SECTION_GAP } else { space::S0 };
-                    hints.push(px(row_step(row) + bottom));
+                    hints.push(px(row_step(row, ui) + bottom));
                 }
                 hints
             },
@@ -1496,7 +1497,7 @@ impl StartContents {
         } else {
             indexrow::RowKind::Note
         };
-        let look = indexrow::row_look(kind, row.unlisted, self.nav_size, p);
+        let look = indexrow::row_look(kind, row.unlisted, ui, p);
         let id_base = format!("start-ix:{}", row.id_path);
         let focused = matches!(&self.kb_focus, Some(StartFocus::Row(fk)) if fk == &row.fold_key);
 
@@ -1926,7 +1927,7 @@ impl Render for StartContents {
                             children.len(),
                             sc.cached_vp_h,
                             ui,
-                            |i| row_step(&children[i]),
+                            |i| row_step(&children[i], ui),
                             |i| sc.render_flat_row(&weak, &children[i], None, ui, cx),
                         )
                     });

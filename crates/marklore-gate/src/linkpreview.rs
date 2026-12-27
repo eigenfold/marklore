@@ -529,9 +529,13 @@ impl PreviewLoaded {
     fn refresh_last_visible(&mut self) {
         let fn_preview = self.is_footnote_preview;
         self.last_visible = (0..self.doc.blocks.len()).rev().find(|&j| {
-            !self.sections.hidden(j, &self.folded_sections)
-                && !self.places.get(j).is_some_and(|pl| pl.anchor)
-                && !(!fn_preview && self.footnotes.is_def_block(j))
+            crate::sections::undrawn_row_height(
+                self.places.get(j).is_some_and(|pl| pl.anchor),
+                self.sections.hidden(j, &self.folded_sections),
+                !fn_preview && self.footnotes.is_def_block(j),
+                false,
+            )
+            .is_none()
         });
     }
 }
@@ -950,6 +954,7 @@ impl NotePeek {
                 &loaded.doc,
                 &loaded.places,
                 &loaded.footnotes,
+                Some((&loaded.sections, &loaded.folded_sections)),
                 sz,
                 self.style.line_height,
                 PREVIEW_HINT_COL_W,
@@ -1501,6 +1506,7 @@ impl NotePeek {
                 &doc,
                 &places,
                 &footnotes,
+                None,
                 preview_px,
                 self.style.line_height,
                 PREVIEW_HINT_COL_W,
@@ -1906,10 +1912,6 @@ impl NotePeek {
             return;
         };
         let full = full.at_size(self.preview_size as f32, self.style.line_height);
-        let list = crate::scrollbar::with_item_height_hints(
-            ListState::new(full.bundle.doc.blocks.len(), ListAlignment::Top, px(80.0)),
-            full.hints,
-        );
         let mut details_folds = full.details_folds;
         for (p, v) in old.details_folds {
             if p.block == old.target_block.unwrap_or(usize::MAX) {
@@ -1925,6 +1927,24 @@ impl NotePeek {
                 }
             }
         }
+        let hints = if folded_sections.is_empty() {
+            full.hints
+        } else {
+            preview_height_hints(
+                &full.bundle.doc,
+                &full.bundle.places,
+                &full.bundle.footnotes,
+                Some((&full.bundle.sections, &folded_sections)),
+                self.preview_size as f32,
+                self.style.line_height,
+                PREVIEW_HINT_COL_W,
+                false,
+            )
+        };
+        let list = crate::scrollbar::with_item_height_hints(
+            ListState::new(full.bundle.doc.blocks.len(), ListAlignment::Top, px(80.0)),
+            hints,
+        );
         if old.user_scrolled.get() {
             let old_top = old.list.logical_scroll_top();
             let shift = match (full.target_block, old.target_block) {

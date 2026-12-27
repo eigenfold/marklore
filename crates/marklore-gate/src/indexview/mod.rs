@@ -389,6 +389,7 @@ pub(crate) struct IndexLayout {
     pub(crate) excerpt_mode: crate::settings::IndexExcerptMode,
     pub(crate) note_px: f32,
     pub(crate) nav_size: f32,
+    pub(crate) ui: crate::shell_style::UiScale,
     pub(crate) col_w: f32,
 }
 
@@ -402,11 +403,15 @@ impl IndexLayout {
     fn read(note_px: f32) -> Self {
         #[cfg(all(test, feature = "shot"))]
         LAYOUT_READS.with(|n| n.set(n.get() + 1));
-        crate::settings::with_current(|s| Self {
-            excerpt_mode: s.index_excerpt,
-            note_px,
-            nav_size: s.ui_size as f32,
-            col_w: s.column_width_px(note_px),
+        crate::settings::with_current(|s| {
+            let ui = crate::shell_style::ui_scale_for(s.ui_size);
+            Self {
+                excerpt_mode: s.index_excerpt,
+                note_px,
+                nav_size: ui.sm.size,
+                ui,
+                col_w: s.column_width_px(note_px),
+            }
         })
     }
 }

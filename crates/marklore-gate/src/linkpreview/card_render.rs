@@ -325,11 +325,13 @@ impl NotePeek {
                             return div().into_any_element();
                         };
                         let place = places.get(ix).copied().unwrap_or_default();
-                        if place.anchor
-                            || sections.hidden(ix, &folded_sections)
-                            || (!is_footnote_preview && footnotes.is_def_block(ix))
-                        {
-                            return div().h(px(0.0)).into_any_element();
+                        if let Some(h) = crate::sections::undrawn_row_height(
+                            place.anchor,
+                            sections.hidden(ix, &folded_sections),
+                            !is_footnote_preview && footnotes.is_def_block(ix),
+                            false,
+                        ) {
+                            return div().h(h).into_any_element();
                         }
                         let is_target = target_path
                             .as_ref()

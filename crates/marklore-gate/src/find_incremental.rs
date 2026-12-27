@@ -453,6 +453,27 @@ pub(super) fn compute_bar_render_sig(ed: &Editor, window: &Window, cx: &App) -> 
     h.finish()
 }
 
+pub(super) fn find_count_text(ed: &Editor, cx: &App) -> String {
+    let Some(f) = ed.find.as_ref() else {
+        return String::new();
+    };
+    let is_read_bar = ed.modes.is_read();
+    let query_empty = ed.find_input.read(cx).committed_text().is_empty();
+    let invalid_regex = !is_read_bar && f.invalid_regex && !query_empty;
+    let n = f.count();
+    if query_empty {
+        String::new()
+    } else if invalid_regex {
+        marklore_core::i18n::t("正则有误").to_string()
+    } else if n > 0 {
+        let cur = f.current.map(|i| (i + 1).to_string()).unwrap_or_else(|| "–".into());
+        let plus = if f.capped { "+" } else { "" };
+        format!("{cur}/{n}{plus}")
+    } else {
+        marklore_core::i18n::t("无结果").to_string()
+    }
+}
+
 fn render_find_bar_in_editor(
     ed_entity: &Entity<Editor>,
     window: &Window,
@@ -466,17 +487,7 @@ fn render_find_bar_in_editor(
     let query_empty = ed.find_input.read(cx).committed_text().is_empty();
     let invalid_regex = !is_read_bar && f.invalid_regex && !query_empty;
     let n = f.count();
-    let count_text = if query_empty {
-        String::new()
-    } else if invalid_regex {
-        marklore_core::i18n::t("正则有误").to_string()
-    } else if n > 0 {
-        let cur = f.current.map(|i| (i + 1).to_string()).unwrap_or_else(|| "–".into());
-        let plus = if f.capped { "+" } else { "" };
-        format!("{cur}/{n}{plus}")
-    } else {
-        marklore_core::i18n::t("无结果").to_string()
-    };
+    let count_text = find_count_text(ed, cx);
 
     let input_focused = ed.find_input.read(cx).is_focused(window);
     let no_results = !query_empty && (n == 0 || invalid_regex);

@@ -2620,10 +2620,11 @@ fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool, ui: 
 
 /// `search`: the library search box, and its results in the rows' place while
 /// a query has some (`libsearch.rs`).
-pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bool,
+pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, toggle_count: usize,
+                      ui: crate::shell_style::UiScale,
                       search: Option<(AnyElement, Option<AnyElement>)>,
                       chrome: crate::theme::ChromeColors, window: &Window, cx: &Context<Shell>) -> AnyElement {
-    let (ui, (search_box, results)) = (crate::shell_style::ui_scale(), search.map_or((None, None), |(b, r)| (Some(b), r)));
+    let (search_box, results) = search.map_or((None, None), |(b, r)| (Some(b), r));
     #[cfg(feature = "shot")]
     tree.focus_header_bounds.set(None);
     #[cfg(feature = "shot")]
@@ -2700,20 +2701,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
         });
     }).absolute();
     let theme = crate::theme::current();
-    let header_left = if !right_side && two_btns {
-        super::shell_style::outline::HEADER_LEFT_TWO
-    } else if right_side {
-        css::HEADER_RIGHT
-    } else {
-        css::HEADER_LEFT
-    };
-    let header_right = if right_side && two_btns {
-        super::shell_style::outline::HEADER_RIGHT_TWO
-    } else if right_side {
-        css::HEADER_LEFT
-    } else {
-        css::HEADER_RIGHT
-    };
+    let (header_left, header_right) = super::shell_style::sidebar_header_insets(right_side, toggle_count, ui);
     div().w_full().flex_none().h_full().flex().flex_col().overflow_hidden()
         .track_focus(&tree.focus)
         .key_context("LibraryTree")
@@ -2902,10 +2890,10 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
         .child(drag_events).into_any_element()
 }
 
-pub(super) fn toggle_button(visible: bool, cx: &Context<Shell>) -> AnyElement {
+pub(super) fn toggle_button(visible: bool, ui: crate::shell_style::UiScale, cx: &Context<Shell>) -> AnyElement {
     let p = crate::theme::palette();
     let icon_color = if visible { p.accent } else { p.muted };
-    let button = crate::icons::standard_icon_box("sidebar-toggle", crate::icons::Icon::Folder, icon_color)
+    let button = crate::icons::standard_icon_box_for("sidebar-toggle", crate::icons::Icon::Folder, icon_color, ui)
         .cursor_pointer()
         .tooltip(crate::tooltip::Tooltip::text(t("切换文件夹浏览")))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

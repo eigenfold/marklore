@@ -1264,7 +1264,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     Some(doc_ref),
                     layout.note_px,
                     line_height,
-                    layout.nav_size,
+                    layout.ui,
                     layout.col_w,
                     layout.excerpt_mode,
                     excerpts,
@@ -2154,12 +2154,13 @@ fn estimate_excerpt_lines(text: &str, avail_w: f32, font_px: f32) -> f32 {
     (text_em / cap_em).ceil().clamp(1.0, 8.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn estimate_slot_heights(
     slots: &[IndexSlot],
     doc: Option<&Document>,
     font_px: f32,
     line_height: f32,
-    nav_size: f32,
+    ui: crate::shell_style::UiScale,
     col_w: f32,
     excerpt_mode: IndexExcerptMode,
     excerpts: Option<&HashMap<String, String>>,
@@ -2168,8 +2169,8 @@ pub(super) fn estimate_slot_heights(
     slots
         .iter()
         .map(|slot| match slot {
-            IndexSlot::Loading => px(crate::shell_style::ui_scale().sm.line_height + space::S5 * 2.0),
-            IndexSlot::Empty(_) => px(crate::shell_style::ui_scale().md.line_height + space::S4 * 2.0),
+            IndexSlot::Loading => px(ui.sm.line_height + space::S5 * 2.0),
+            IndexSlot::Empty(_) => px(ui.md.line_height + space::S4 * 2.0),
             IndexSlot::Entry(row) => {
                 let top = if row.level == 1 && row.first_top_in_run {
                     space::S2
@@ -2191,9 +2192,9 @@ pub(super) fn estimate_slot_heights(
                 let ex_lines = excerpt_text.filter(|_| below).map_or(0.0, |ex_text| {
                     let indent = indexrow::indent_px(row.level.saturating_sub(1));
                     let overhead = ix_css::TWISTY_W + sidebar::NOTE_RIGHT + ix_css::ROW_BORDER * 2.0;
-                    estimate_excerpt_lines(ex_text, col_w - indent - overhead, indexrow::excerpt_size(nav_size))
+                    estimate_excerpt_lines(ex_text, col_w - indent - overhead, indexrow::excerpt_size(ui.sm.size))
                 });
-                px(top + indexrow::row_height(ex_lines))
+                px(top + indexrow::row_height(ex_lines, ui))
             }
             IndexSlot::Prose { block_ix, space_above } => {
                 let body = doc
@@ -2204,9 +2205,9 @@ pub(super) fn estimate_slot_heights(
                 px((*space_above + body).max(0.0))
             }
             IndexSlot::RunHeader { .. } => px(render::run_header_line_h() + space::S4 + space::S2 + sidebar::GUIDE),
-            IndexSlot::NewPageRow { .. } | IndexSlot::UnlistedItem { .. } => px(crate::shell_style::ui_scale().row_h),
+            IndexSlot::NewPageRow { .. } | IndexSlot::UnlistedItem { .. } => px(ui.row_h),
             IndexSlot::RunFooter { .. } => px(space::S2 + space::S3 + sidebar::GUIDE),
-            IndexSlot::UnlistedHeader { .. } => px(crate::shell_style::ui_scale().row_h + space::S2),
+            IndexSlot::UnlistedHeader { .. } => px(ui.row_h + space::S2),
         })
         .collect()
 }
