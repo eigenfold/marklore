@@ -32,10 +32,8 @@ use super::proposals::{
     self, ChangeState, Proposal, ProposalKind, RenderKind, ReviewState, ScopeKind,
 };
 use super::review_doc::{
-    self, ChangeKind, CompareDoc, ReviseDoc, ReviewColors, SourceDoc,
+    self, ChangeKind, CompareDoc, ReviseDoc, ReviseRow, ReviewColors, SourceDoc, SourceItem,
 };
-#[cfg(feature = "shot")]
-use super::review_doc::ReviseRow;
 use crate::editor::{OpenDisposition, on_open_click};
 use crate::ctxmenu::{ListEdge, ListStep, MenuRow, step_list_cursor};
 use crate::editor::Editor;
@@ -88,6 +86,8 @@ struct CacheKey {
     render: RenderKind,
     scope: ScopeKind,
     state_rev: u64,
+    /// How the texts were read: see `marklore_core::read`.
+    cjk_emphasis: bool,
 }
 
 /// What the rows are laid out with.
@@ -128,6 +128,7 @@ enum CachedBody {
 struct CachedView {
     key: CacheKey,
     look: RowLook,
+    states: Vec<ChangeState>,
     body: CachedBody,
     row_count: usize,
     change_row: Vec<usize>,
@@ -162,6 +163,21 @@ fn revise_places(revise: &ReviseDoc, look: RowLook) -> Vec<Place> {
     sections::places(&blocks, look.font_px)
 }
 
+/// The changes the row `row` shows.
+fn changes_of_row(body: &CachedBody, row: usize) -> &[usize] {
+    match body {
+        CachedBody::Revise { revise, .. } => match &revise.rows[row] {
+            ReviseRow::Block { changes, .. } | ReviseRow::ChangedBlock { changes, .. } => changes,
+            ReviseRow::DeletedBlock { change_ix, .. } => std::slice::from_ref(change_ix),
+        },
+        CachedBody::Compare(cmp) => std::slice::from_ref(&cmp.cards[row].change_ix),
+        CachedBody::Source(src) => match &src.items[row] {
+            SourceItem::Hunk { changes, .. } => changes,
+            SourceItem::Context(_) | SourceItem::Gap => &[],
+        },
+    }
+}
+
 impl ActiveReview {
     pub fn items(&self) -> &[usize] {
         if self.kind == ProposalKind::Note {
@@ -179,6 +195,7 @@ impl ActiveReview {
             render: self.render,
             scope: self.scope,
             state_rev: state.revision,
+            cjk_emphasis: marklore_core::read::cjk_emphasis(),
         };
         let mut guard = self.cache.borrow_mut();
         if let Some(cache) = guard.as_mut()
@@ -254,10 +271,12 @@ impl ActiveReview {
                 (CachedBody::Source(src), row_count, change_row, change_kinds)
             }
         };
-        let old = guard.as_ref();
-        let reset_list = old
-            .is_none_or(|old| old.row_count != row_count || old.key.render != key.render || old.key.scope != key.scope);
-        if reset_list {
+        let same_rows = guard.as_ref().filter(|old| {
+            old.row_count == row_count && old.key.render == key.render && old.key.scope == key.scope
+        });
+        if let Some(old) = same_rows {
+            self.measure_answered(old, &body, &states, look);
+        } else {
             self.stop_scrolling();
             self.list.reset(row_count);
             set_item_height_hints(&self.list, pane::estimate_rows(&body, look));
@@ -265,6 +284,7 @@ impl ActiveReview {
         *guard = Some(CachedView {
             key,
             look,
+            states,
             body,
             row_count,
             change_row,
@@ -272,13 +292,57 @@ impl ActiveReview {
         });
     }
 
+    /// Has the rows measured again whose changes got another answer: the answer is told in the
+    /// row. Till then each is as tall as it was, with what the answer adds or takes.
+    fn measure_answered(&self, old: &CachedView, body: &CachedBody, states: &[ChangeState], look: RowLook) {
+        let answered: Vec<usize> = (0..old.row_count)
+            .filter(|&row| changes_of_row(body, row).iter().any(|&c| old.states.get(c) != states.get(c)))
+            .collect();
+        if answered.is_empty() {
+            return;
+        }
+        self.stop_scrolling();
+        let was = pane::estimate_rows(&old.body, look);
+        let mut heights = pane::estimate_rows(body, look);
+        for &row in &answered {
+            if let Some((_, height)) = self.list.item_span(row) {
+                heights[row] = height + heights[row] - was[row];
+            }
+        }
+        let top = self.list.logical_scroll_top();
+        for &row in &answered {
+            self.list.splice(row..row + 1, 1);
+        }
+        self.list.scroll_to(top);
+        set_item_height_hints(&self.list, heights);
+    }
+
+    /// The row the current change leads to.
+    fn current_row(&self) -> Option<usize> {
+        let cache = self.cache.borrow();
+        let cache = cache.as_ref()?;
+        cache.change_row.get(self.at).copied().filter(|&row| row < cache.row_count)
+    }
+
+    /// Whether `row` is reached over rows whose height is measured, not estimated.
+    fn is_near(&self, row: usize) -> bool {
+        (self.list.logical_scroll_top().item_ix..=row).all(|ix| self.list.bounds_for_item(ix).is_some())
+    }
+
     fn reveal_current(&self) {
-        if let Some(cache) = self.cache.borrow().as_ref()
-            && let Some(&row) = cache.change_row.get(self.at)
-            && row < cache.row_count
-        {
-            self.stop_scrolling();
+        if let Some(row) = self.current_row() {
+            self.reveal(row, self.is_near(row));
+        }
+    }
+
+    /// Scrolls no further than it takes to show a `near` row. One further off goes to the top of
+    /// the pane: estimated heights on the way could leave it outside.
+    fn reveal(&self, row: usize, near: bool) {
+        self.stop_scrolling();
+        if near {
             self.list.scroll_to_reveal_item(row);
+        } else {
+            self.list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.0) });
         }
     }
 
@@ -1127,7 +1191,15 @@ impl Proposals {
             keep,
         );
         active.at = next_at;
-        active.reveal_current();
+        if let Some(row) = active.current_row() {
+            // Asked before the answered rows lose their measured heights.
+            let near = active.is_near(row);
+            let look = active.cache.borrow().as_ref().map(|cache| cache.look);
+            if let Some(look) = look {
+                active.sync_cache(&self.state, look);
+            }
+            active.reveal(row, near);
+        }
         cx.notify();
         all_decided.then_some(pid)
     }
@@ -3066,6 +3138,104 @@ mod tests {
             row.top() >= view.top() && row.bottom() <= view.bottom() + big * 0.5,
             "{row:?} in {view:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change among the rows on screen leaves the page where it is. One beyond rows that are
+    /// taller than taken to be comes to the top of the pane, not under its end.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_change_far_down_is_in_view_whatever_the_rows_on_the_way_measure() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-far-{}", std::process::id()));
+        let items: String = (0..600).map(|i| format!("- Item {i}\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &items,
+            &[&[("Item 2\n", "Item two\n"), ("Item 5\n", "Item five\n"), ("Item 500", "Item changed")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        let top = list.logical_scroll_top();
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.go_proposal_change(1, cx)));
+        vcx.run_until_parked();
+        assert_eq!(list.logical_scroll_top(), top, "the next change is on screen");
+
+        vcx.update(|_, cx| {
+            list.splice(490..500, 10);
+            set_item_height_hints(&list, vec![px(1.0); 600]);
+            shell.update(cx, |s, cx| s.go_proposal_change(1, cx));
+        });
+        vcx.run_until_parked();
+        let row = list.bounds_for_item(500).expect("the row is laid out");
+        let view = list.viewport_bounds();
+        assert!((row.top() - view.top()).abs() < px(1.0), "{row:?} in {view:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer adds a line to its card, which the page counts with before it goes on to the next
+    /// change.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_answer_is_in_the_height_of_its_card_before_the_page_moves() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-answer-{}", std::process::id()));
+        let filler: String = (0..60).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("```\nalpha\n```\n\nBeta line.\n\n{filler}"),
+            &[&[("alpha", "gamma"), ("Beta line.", "Beta revised.")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        let top = list.logical_scroll_top();
+        let open = list.item_span(0).expect("a height").1;
+        let counted = vcx.update(|_, cx| {
+            let proposals = shell.read(cx).ai_marks.proposals.clone();
+            proposals.update(cx, |p, cx| {
+                p.stage_one(Verdict::Accept, None, false, cx);
+                assert_eq!(p.active.as_ref().expect("a review").at, 1);
+            });
+            list.item_span(0).expect("a height").1
+        });
+        draw_again(vcx);
+        let shown = list.bounds_for_item(0).expect("the card is laid out").size.height;
+        assert!(shown > open + px(space::S4), "{shown:?} after {open:?}");
+        assert!((shown - counted).abs() < px(2.0), "{shown:?} for {counted:?}");
+        assert_eq!(list.logical_scroll_top(), top, "the next change is on screen");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An open review reads its texts again once emphasis beside CJK text follows the other rule.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_open_review_follows_the_rule_for_cjk_emphasis() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-cjk-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "**定义：**其中\n\nAlpha line.\n",
+            &[&[("Alpha line.", "Alpha revised.")]],
+        );
+        enter_review(&shell, vcx, 0);
+        for (on, want) in [(false, "**定义：**其中"), (true, "定义：其中")] {
+            let text = marklore_core::read::with_cjk_emphasis(on, || {
+                draw_again(vcx);
+                vcx.update(|_, cx| {
+                    let p = shell.read(cx).ai_marks.proposals.read(cx);
+                    let cache = p.active.as_ref().expect("a review").cache.borrow();
+                    let CachedBody::Revise { revise, .. } = &cache.as_ref().expect("the pane is drawn").body else {
+                        panic!("not the whole text");
+                    };
+                    revise.doc.flat(&marklore_core::edit::TextPath::top(0)).expect("a paragraph").text
+                })
+            });
+            assert_eq!(text, want, "{on}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

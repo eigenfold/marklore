@@ -3319,6 +3319,7 @@ mod tests {
         crate::settings::set(settings);
     }
 
+    #[cfg(feature = "shot")]
     #[test]
     fn the_layout_key_tells_the_languages_of_a_picture_apart() {
         use marklore_core::i18n::Lang;

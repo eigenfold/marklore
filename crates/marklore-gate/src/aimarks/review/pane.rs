@@ -277,6 +277,8 @@ pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
         if stacked { before + after } else { before.max(after) }
     };
     let head = space::S2 * 2.0 + ui.sm.line_height;
+    // The line of an answer or a note.
+    let pills = space::S2 * 2.0 + space::INSET_HAIR * 2.0 + ui.xs.line_height;
     let line = |row: &SourceRow| {
         let content = Inline::Text { text: row.line.clone(), marks: Marks::default() };
         sections::block_height_hint(
@@ -310,7 +312,7 @@ pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
                     space::S1 * 2.0 + space::S2 + blocks(doc, look.deleted_w())
                 }
                 ReviseRow::ChangedBlock { before_doc, after_doc, prefer_stack, badge, note, .. } => {
-                    let head = if badge.is_some() || note.is_some() { head } else { 0.0 };
+                    let head = if badge.is_some() || note.is_some() { pills } else { 0.0 };
                     space::S2 * 2.0 + head + sides(before_doc, after_doc, *prefer_stack || look.stacked())
                 }
             })
