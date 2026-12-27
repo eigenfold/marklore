@@ -9,14 +9,13 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, Entity, Hsla, MouseButton, MouseDownEvent,
+    AnyElement, Bounds, Context, CursorStyle, Div, Entity, Hsla, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, Window, canvas, div, point, px,
 };
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
-use crate::formula::display_formula;
-use crate::textblock::{TextBlock, formula};
+use crate::textblock::TextBlock;
 
 #[derive(Default)]
 pub struct MathEditState {
@@ -77,138 +76,111 @@ impl Editor {
         self.math_edit.open.as_ref() == Some(path) && self.doc.is_math_display(path)
     }
 
-    pub(crate) fn render_math_display(
-        &self,
-        this: &Entity<Editor>,
-        path: &TextPath,
-        tex: &str,
-        max_width: Pixels,
-    ) -> AnyElement {
-        let s = &self.style;
-        let pal = math_editor_palette_for(crate::theme::current());
-        let hits = self.math_edit.hits.clone();
-        let hit_path = path.clone();
-        let paint_rev = self.doc_rev();
-
-        if self.is_math_open(path) {
-            let mut math_style = s.clone();
-            math_style.font = s.mono.clone();
-            math_style.size = s.size * 0.85;
-            math_style.line_height = 1.6;
-            math_style.color = pal.text_ink;
-            math_style.caret = pal.caret;
-            math_style.selection = pal.selection;
-
-            let (lead, tail) = self.doc.math_display_delims(path);
-            let flat = Flat::from_code(tex);
-            let text = TextBlock::new(this.clone(), path.clone(), math_style.clone())
-                .with_flat(flat)
-                .as_code(Rc::new(Vec::new()));
-            let line_h = px(f32::from(math_style.size) * math_style.line_height);
-            let ed_click = this.clone();
-            let click_path = path.clone();
-
-            let mut col = div()
-                .w_full()
-                .relative()
-                .flex()
-                .flex_col()
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(pal.box_border)
-                .bg(pal.box_bg)
-                .p(px(18.0))
-                .cursor(CursorStyle::IBeam)
-                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    ed_click.update(cx, |e, cx| {
-                        if !e.preview_hit_is_stale(paint_rev) {
-                            e.click_math_padding(&click_path, ev, window, cx);
-                        }
-                    });
-                });
-
-            if !lead.is_empty() {
-                col = col.child(
-                    div()
-                        .font(math_style.font.clone())
-                        .text_size(math_style.size)
-                        .line_height(line_h)
-                        .text_color(pal.delim_muted)
-                        .child(lead),
-                );
+    /// What stands for the formula at `path` while it is edited: its source in
+    /// a box, or, before anything is typed in its popover, a word for it.
+    pub(crate) fn render_edited_math(&self, this: &Entity<Editor>, path: &TextPath, tex: &str) -> Option<AnyElement> {
+        if !self.is_math_open(path) {
+            let typed = self.display_preview(path)?;
+            if !typed.trim().is_empty() {
+                return None;
             }
-            col = col.child(text);
-            if !tail.is_empty() {
-                col = col.child(
-                    div()
-                        .font(math_style.font.clone())
-                        .text_size(math_style.size)
-                        .line_height(line_h)
-                        .text_color(pal.delim_muted)
-                        .child(tail),
-                );
-            }
-            return col
-                .child(bounds_recorder(move |b| {
-                    hits.borrow_mut().push((hit_path.clone(), b));
-                }))
-                .into_any_element();
-        }
-
-        let shown_tex = self.display_preview(path).unwrap_or(tex);
-        let pop_el = self.display_pop(path);
-        let pop_open = pop_el.is_some();
-        let pop_anchor = self.note_display_pop_size(path);
-        let empty_pop = pop_open && shown_tex.trim().is_empty();
-        let inner = if empty_pop {
             let p = crate::theme::palette();
-            let xs = crate::shell_style::ui_scale().xs;
-            div()
+            let ui = crate::shell_style::ui_scale();
+            let hint = div()
                 .relative()
                 .w_full()
-                .h(px(crate::shell_style::ui_scale().row_h))
+                .h(px(ui.row_h))
                 .rounded(px(crate::shell_style::radius::SM))
                 .bg(p.panel)
                 .flex()
                 .justify_center()
                 .items_center()
-                .text_size(px(xs.size))
-                .line_height(px(xs.line_height))
-                .text_color(pal.delim_muted)
-                .child(marklore_core::i18n::t("块级公式"))
-                .when(cfg!(feature = "shot"), |d| {
-                    #[cfg(feature = "shot")]
-                    {
-                        d.child(crate::chromefont::probe("math-empty-hint"))
-                    }
-                    #[cfg(not(feature = "shot"))]
-                    d
-                })
-                .into_any_element()
-        } else if shown_tex.trim().is_empty() {
-            div()
-                .w_full()
-                .min_h(px(f32::from(s.size) * s.line_height))
-                .into_any_element()
-        } else if let Some(f) = formula(&self.formulas, shown_tex, true) {
-            let id = format!("math:{}:{path:?}", self.table_hits.scope_id());
-            display_formula(f, s, max_width, id).into_any_element()
-        } else {
-            crate::formula::render_math_error_block(shown_tex, &s)
-        };
+                .text_size(px(ui.xs.size))
+                .line_height(px(ui.xs.line_height))
+                .text_color(math_editor_palette_for(crate::theme::current()).delim_muted)
+                .child(marklore_core::i18n::t("块级公式"));
+            #[cfg(feature = "shot")]
+            let hint = hint.child(crate::chromefont::probe("math-empty-hint"));
+            let frame = div().w_full().py(px(crate::shell_style::space::S1)).child(hint);
+            return Some(self.wrap_math_display(this, path, frame));
+        }
 
-        let ed_down = this.clone();
-        let down_path = path.clone();
-        div()
+        let s = &self.style;
+        let pal = math_editor_palette_for(crate::theme::current());
+        let hits = self.math_edit.hits.clone();
+        let hit_path = path.clone();
+        let paint_rev = self.doc_rev();
+        let mut math_style = s.clone();
+        math_style.font = s.mono.clone();
+        math_style.size = s.size * 0.85;
+        math_style.line_height = 1.6;
+        math_style.color = pal.text_ink;
+        math_style.caret = pal.caret;
+        math_style.selection = pal.selection;
+
+        let (lead, tail) = self.doc.math_display_delims(path);
+        let flat = Flat::from_code(tex);
+        let text = TextBlock::new(this.clone(), path.clone(), math_style.clone())
+            .with_flat(flat)
+            .as_code(Rc::new(Vec::new()));
+        let line_h = px(f32::from(math_style.size) * math_style.line_height);
+        let ed_click = this.clone();
+        let click_path = path.clone();
+
+        let mut col = div()
             .w_full()
             .relative()
-            // `--pad-math-y`: 0.125 em above and below (compact while empty popover is open).
-            .py(px(if empty_pop {
-                crate::shell_style::space::S1
-            } else {
-                f32::from(s.size) * 0.125
-            }))
+            .flex()
+            .flex_col()
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(pal.box_border)
+            .bg(pal.box_bg)
+            .p(px(18.0))
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                ed_click.update(cx, |e, cx| {
+                    if !e.preview_hit_is_stale(paint_rev) {
+                        e.click_math_padding(&click_path, ev, window, cx);
+                    }
+                });
+            });
+
+        if !lead.is_empty() {
+            col = col.child(
+                div()
+                    .font(math_style.font.clone())
+                    .text_size(math_style.size)
+                    .line_height(line_h)
+                    .text_color(pal.delim_muted)
+                    .child(lead),
+            );
+        }
+        col = col.child(text);
+        if !tail.is_empty() {
+            col = col.child(
+                div()
+                    .font(math_style.font.clone())
+                    .text_size(math_style.size)
+                    .line_height(line_h)
+                    .text_color(pal.delim_muted)
+                    .child(tail),
+            );
+        }
+        Some(
+            col.child(bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))))
+                .into_any_element(),
+        )
+    }
+
+    /// `frame` holds the formula at `path`, drawn: a press edits it.
+    pub(crate) fn wrap_math_display(&self, this: &Entity<Editor>, path: &TextPath, frame: Div) -> AnyElement {
+        let (hits, hit_path) = (self.math_edit.hits.clone(), path.clone());
+        let pop_anchor = self.note_display_pop_size(path);
+        let (ed_down, down_path, paint_rev) = (this.clone(), path.clone(), self.doc_rev());
+        frame
+            .relative()
             .rounded(px(3.0))
             .cursor(CursorStyle::PointingHand)
             .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
@@ -219,8 +191,7 @@ impl Editor {
                     }
                 });
             })
-            .child(inner)
-            .children(pop_el)
+            .children(self.display_pop(path))
             .child(bounds_recorder(move |b| {
                 if let Some(slot) = &pop_anchor {
                     slot.set(Some(Bounds { origin: point(px(0.0), px(0.0)), size: b.size }));

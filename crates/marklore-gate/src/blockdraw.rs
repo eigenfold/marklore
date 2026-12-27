@@ -82,7 +82,7 @@ pub(crate) struct FoldOwner {
 }
 
 pub(crate) type FoldToggle = Rc<dyn Fn(&mut Window, &mut App)>;
-pub(crate) type FoldHits = Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>;
+type FoldHits = Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>;
 
 /// What a view says about a fold it draws.
 pub(crate) struct DetailsFrame<'a> {
@@ -233,7 +233,7 @@ pub(crate) fn details_frame(
 /// The blocks of the body of the fold at `path` (its children after the
 /// summary), each drawn by `draw` with its index and its path: all of them, or
 /// as many as are needed to fill `room`.
-pub(crate) fn body_blocks(
+fn body_blocks(
     children: &[Block],
     path: &TextPath,
     style: &TextStyle,
@@ -758,7 +758,11 @@ pub(crate) fn render_footnotes_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shot")]
+    use crate::editor::{Editor, EditorHost};
     use crate::theme::{Theme, palette_for};
+    #[cfg(feature = "shot")]
+    use std::collections::BTreeMap;
 
     #[test]
     fn guide_ink_and_geometry_match_section_rails() {
@@ -803,33 +807,135 @@ mod tests {
         assert_eq!(drawn(Some(f32::MAX)), vec![1, 2, 3]);
     }
 
-    /// A note 600 px wide in the card of a link, and the texts it paints.
+    #[cfg(feature = "shot")]
+    type Boxes = Rc<RefCell<BTreeMap<TextPath, Bounds<Pixels>>>>;
+
+    /// A view as it is, that also tells where each block is painted.
+    #[cfg(feature = "shot")]
+    struct Placed<'a>(&'a dyn BlockHost, &'a Boxes);
+
+    #[cfg(feature = "shot")]
+    impl BlockHost for Placed<'_> {
+        fn doc(&self) -> &Document {
+            self.0.doc()
+        }
+        fn formulas(&self) -> &Formulas {
+            self.0.formulas()
+        }
+        fn footnotes(&self) -> Option<&Arc<FootnoteIndex>> {
+            self.0.footnotes()
+        }
+        fn is_read(&self) -> bool {
+            self.0.is_read()
+        }
+        fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement {
+            self.0.text(path, style, align, image_align)
+        }
+        fn task_box(&self, list: &TextPath, item_ix: usize, done: bool, face: Div, window: &mut Window) -> AnyElement {
+            self.0.task_box(list, item_ix, done, face, window)
+        }
+        fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
+            self.0.details(path, fold, style)
+        }
+        fn code_height_cap(&self, path: &TextPath, source: &str, font_px: f32) -> Option<f32> {
+            self.0.code_height_cap(path, source, font_px)
+        }
+        fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
+            self.0.dragged_column_shares(path)
+        }
+        fn wrap_columns(&self, path: &TextPath, side_by_side: bool, row: Div) -> Div {
+            self.0.wrap_columns(path, side_by_side, row)
+        }
+        fn open_source(&self, block: &Block, path: &TextPath, style: &TextStyle) -> Option<AnyElement> {
+            self.0.open_source(block, path, style)
+        }
+        fn typed_math(&self, path: &TextPath) -> Option<&str> {
+            self.0.typed_math(path)
+        }
+        fn math_id(&self, path: &TextPath) -> String {
+            self.0.math_id(path)
+        }
+        fn wrap_math(&self, path: &TextPath, frame: Div) -> AnyElement {
+            self.0.wrap_math(path, frame)
+        }
+        fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
+            self.0.frontmatter(path, source, style)
+        }
+        fn wrap_footnote_def(&self, path: &TextPath, pill: Div) -> AnyElement {
+            self.0.wrap_footnote_def(path, pill)
+        }
+        fn diagram(
+            &self,
+            path: &TextPath,
+            kind: RawKind,
+            source: &str,
+            ctx: DrawCtx<'_>,
+            window: &mut Window,
+        ) -> Result<AnyElement, Option<String>> {
+            self.0.diagram(path, kind, source, ctx, window)
+        }
+        fn raw_parts(&self, path: &TextPath, kind: RawKind, style: &TextStyle) -> RawParts<'_> {
+            self.0.raw_parts(path, kind, style)
+        }
+        fn wrap_raw(&self, path: &TextPath, el: AnyElement) -> AnyElement {
+            self.0.wrap_raw(path, el)
+        }
+        fn wrap_node(&self, block: &Block, path: &TextPath, style: &TextStyle, el: AnyElement) -> AnyElement {
+            let (boxes, at) = (Rc::clone(self.1), path.clone());
+            let place = crate::mathedit::bounds_recorder(move |b| {
+                boxes.borrow_mut().insert(at.clone(), b);
+            });
+            div().relative().child(self.0.wrap_node(block, path, style, el)).child(place).into_any_element()
+        }
+    }
+
+    /// A note 600 px wide in the card of a link, or drawn by `editor`, and what it paints.
     #[cfg(feature = "shot")]
     struct Card {
         doc: Document,
         footnotes: Arc<FootnoteIndex>,
         flats: Rc<RefCell<crate::linkpreview::PaintedFlats>>,
+        boxes: Boxes,
+        editor: Option<gpui::Entity<Editor>>,
     }
 
     #[cfg(feature = "shot")]
     impl Card {
         fn new(text: &str) -> Self {
             let doc = Document::open(text);
-            Self { footnotes: Arc::new(FootnoteIndex::build(&doc)), doc, flats: Rc::default() }
+            let footnotes = Arc::new(FootnoteIndex::build(&doc));
+            Self { doc, footnotes, flats: Rc::default(), boxes: Rc::default(), editor: None }
+        }
+
+        /// Where the texts and the blocks are painted.
+        fn places(&self, cx: &App) -> [BTreeMap<TextPath, Bounds<Pixels>>; 2] {
+            let texts = match &self.editor {
+                Some(editor) => editor.read(cx).painted.iter().map(|(path, (at, _))| (path.clone(), *at)).collect(),
+                None => self.flats.borrow().rows.iter().map(|(path, at, ..)| (path.clone(), *at)).collect(),
+            };
+            [texts, self.boxes.borrow().clone()]
         }
     }
 
     #[cfg(feature = "shot")]
     impl gpui::Render for Card {
-        fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
             let style = crate::editor::state_tests::test_style();
             let (formulas, selection) = (Formulas::default(), Rc::default());
             let (editor, peek) = (gpui::WeakEntity::new_invalid(), gpui::WeakEntity::new_invalid());
             let card = crate::linkpreview::PreviewCard { selection: &selection, painted_flats: &self.flats, peek: &peek };
-            let host = PreviewHost {
+            let preview = PreviewHost {
                 card: Some(card),
+                prop_unfolded: true,
                 ..PreviewHost::new(&self.doc, &formulas, "Note.md".as_ref(), &editor, None, Some(&self.footnotes))
             };
+            let app: &App = cx;
+            let read = self.editor.as_ref().map(|this| EditorHost { ed: this.read(app), this });
+            let view: &dyn BlockHost = match &read {
+                Some(read) => read,
+                None => &preview,
+            };
+            let host = Placed(view, &self.boxes);
             let blocks: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
             let places = crate::sections::places(&blocks, f32::from(style.size));
             let rows: Vec<_> = (0..blocks.len())
@@ -860,5 +966,160 @@ mod tests {
         assert!(from_left(item) > 200.0, "a text in a list in the tag");
         assert!(from_left(TextPath::top(2)) > 200.0);
         assert_eq!(from_left(TextPath::top(4)), 0.0);
+    }
+
+    #[cfg(feature = "shot")]
+    const EVERY_KIND: &str = r#"---
+title: Every kind
+tags: [one, two]
+url: https://example.com
+---
+
+## Heading
+
+A text with **bold**, `code`, $a + b$ and a note[^1], long enough that it takes more than a single line of the column it is in.
+
+<div align="center">
+
+A centred text.
+
+- a centred item
+
+> a centred quote
+
+</div>
+
+- item
+  - nested
+    - deeper
+
+  after the nested list
+- [ ] open
+- [x] done
+
+3. three
+
+   ```rust
+   let nested = 1;
+   ```
+4. four
+
+> Quoted.
+>
+> > Deeper, with a table:
+>
+> | a | b |
+> | --- | ---: |
+> | 1 | 2 |
+
+<details open>
+<summary>Unfolded</summary>
+
+Its body.
+
+- an item in it
+
+<details>
+<summary>Folded in it</summary>
+
+Not seen.
+
+</details>
+
+</details>
+
+<div class="columns">
+<div class="column" data-width="60%">
+
+The wide column.
+
+> A quote in it.
+
+</div>
+<div class="column" data-width="40%">
+
+The narrow column, whose text takes two lines or more in it.
+
+</div>
+</div>
+
+$$
+x^2 + y^2 = z^2
+$$
+
+```rust
+fn main() {}
+```
+
+| Name | Much longer name of a column |
+| :--- | :---: |
+| a cell | another **cell** |
+| short | a cell with $x$ in it |
+
+---
+
+### Last
+
+[^1]: The note.
+"#;
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_card_places_every_kind_of_block_as_read_does() {
+        let kinds: [(&str, fn(&Block) -> bool); 10] = [
+            ("front matter", |b| matches!(b, Block::Raw { kind: RawKind::FrontMatter, .. })),
+            ("list", |b| matches!(b, Block::List { .. })),
+            ("quote", |b| matches!(b, Block::Quote(_))),
+            ("fold", |b| matches!(b, Block::Details { .. })),
+            ("columns", |b| matches!(b, Block::Columns(_))),
+            ("formula", |b| matches!(b, Block::MathDisplay { .. })),
+            ("code", |b| matches!(b, Block::Raw { kind: RawKind::Code, .. })),
+            ("table", |b| matches!(b, Block::Raw { kind: RawKind::Table, .. })),
+            ("rule", |b| matches!(b, Block::Raw { kind: RawKind::Rule, .. })),
+            ("HTML", |b| matches!(b, Block::Raw { kind: RawKind::Html, .. })),
+        ];
+        let doc = Document::open(EVERY_KIND);
+        for (kind, is) in kinds {
+            assert!(doc.blocks.iter().any(|e| is(&e.block)), "the note has a {kind}");
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let mut drawn = |in_read: bool| {
+            let (view, vcx) = cx.add_window_view(|window, cx| {
+                let editor = in_read.then(|| {
+                    let editor = crate::editor::state_tests::test_editor("Note.md".into(), EVERY_KIND, cx);
+                    editor.update(cx, |e, cx| {
+                        e.prop_card.unfolded = true;
+                        e.set_mode(crate::modes::Mode::Read, window, cx);
+                    });
+                    editor
+                });
+                Card { editor, ..Card::new(EVERY_KIND) }
+            });
+            vcx.simulate_resize(gpui::size(px(700.0), px(4000.0)));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| view.read(cx).places(cx))
+        };
+        let read = drawn(true);
+        crate::trace::reset();
+        let card = drawn(false);
+        assert_eq!(crate::trace::miss_counts()[2], 0, "the card shows the texts Read laid out");
+
+        for (what, read, card) in [("text", &read[0], &card[0]), ("block", &read[1], &card[1])] {
+            assert_eq!(read.keys().collect::<Vec<_>>(), card.keys().collect::<Vec<_>>(), "every {what} is in both");
+            for (path, read) in read {
+                let card = &card[path];
+                let apart = [
+                    read.origin.x - card.origin.x,
+                    read.origin.y - card.origin.y,
+                    read.size.width - card.size.width,
+                    read.size.height - card.size.height,
+                ];
+                assert!(
+                    apart.iter().all(|d| f32::from(*d).abs() <= 0.5),
+                    "the {what} at {path:?}: {read:?} in Read, {card:?} in the card"
+                );
+            }
+        }
     }
 }
