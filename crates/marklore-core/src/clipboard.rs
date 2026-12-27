@@ -93,7 +93,8 @@ pub(crate) fn inline_ref_links(inlines: &mut [Inline], defs: &Arc<RefDefs>) -> b
                     if let Some(spec) =
                         crate::read::with_ref_defs_arc(defs, || crate::images::parse_inline_image(source))
                     {
-                        *source = write_inline_image(&spec.alt, spec.src.to_string(), spec.title.unwrap_or_default());
+                        let title = spec.title.as_deref().unwrap_or_default().to_string();
+                        *source = write_inline_image(&spec.alt, spec.src.to_string(), title);
                         changed = true;
                     }
                 }
@@ -793,7 +794,7 @@ fn render_inlines_rendered(inlines: &[Inline], html: &mut String, text: &mut Str
                     .as_ref()
                     .and_then(|lr| crate::read::lookup_active_ref_def(lr.label()));
                 let (dest, title) = match &resolved {
-                    Some((d, t)) => (&**d, t.as_str()),
+                    Some((d, t)) => (&**d, &**t),
                     None if ref_label.is_some() => ("", ""),
                     None => (dest.as_str(), title.as_str()),
                 };

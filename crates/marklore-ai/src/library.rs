@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     edits::unix,
-    store::{Result, Store, absolute, exclusion_place, exclusions, timestamp},
+    store::{Result, Store, absolute, exclusions, timestamp},
 };
 
 const MAX_READ: usize = 4 * 1024 * 1024;
@@ -228,10 +228,10 @@ impl Access {
         );
         let mut excluded = Vec::new();
         let mut lost = false;
-        for (chosen, known) in exclusions(&access) {
+        for (chosen, place) in exclusions(&access) {
             excluded.push(chosen.to_owned());
-            match known.map(str::to_owned).or_else(|| exclusion_place(chosen, None)) {
-                Some(place) => excluded.push(place),
+            match place {
+                Some(place) => excluded.push(place.to_owned()),
                 None => lost = true,
             }
         }

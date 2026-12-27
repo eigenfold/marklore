@@ -24,7 +24,7 @@ use crate::{
 };
 
 const MAX_WALK: usize = 5000;
-const MAX_SEARCH: usize = 3000;
+pub(crate) const MAX_SEARCH: usize = 3000;
 const MAX_WRITE: usize = 1024 * 1024;
 
 fn text<'a>(
@@ -109,18 +109,18 @@ fn shown(p: &Value, client: &str) -> Value {
 }
 
 /// Gives `visit` the notes of `roots` (of `start` in them when given), breadth
-/// first and `limit` at most, each with its folder and its name in it. Each
-/// folder is opened from its library's root handle, so a folder renamed or
-/// swapped for a link while the walk waits leads nowhere else. Folders wait by
-/// path, not by handle, so a wide library does not hold a handle for each.
-/// What is in a folder is told by its listing: no note is opened, nor
-/// anything else unless the file system does not say what it is.
+/// first, each with its folder and its name in it, until it has said of `limit`
+/// notes that they count. Each folder is opened from its library's root handle,
+/// so a folder renamed or swapped for a link while the walk waits leads nowhere
+/// else. Folders wait by path, not by handle, so a wide library does not hold a
+/// handle for each. What is in a folder is told by its listing: no note is
+/// opened, nor anything else unless the file system does not say what it is.
 fn walk(
     access: &Access,
     roots: &[Library],
     start: Option<&Path>,
     limit: usize,
-    mut visit: impl FnMut(Note, &LocalDir, &OsStr),
+    mut visit: impl FnMut(Note, &LocalDir, &OsStr) -> bool,
 ) {
     let mut count = 0;
     for library in roots {
@@ -156,10 +156,11 @@ fn walk(
                     LocalKind::Folder => queue.push_back(path),
                     LocalKind::File if markdown(&path) => {
                         let note = library.note_name(&path).expect("walk stays inside library");
-                        visit(Note { file: path, name: note }, &dir, &name);
-                        count += 1;
-                        if count == limit {
-                            return;
+                        if visit(Note { file: path, name: note }, &dir, &name) {
+                            count += 1;
+                            if count == limit {
+                                return;
+                            }
                         }
                     }
                     _ => {}
@@ -197,7 +198,10 @@ fn list_notes(store: &Store, args: &Value) -> Result<Value> {
         (access.libraries.as_slice(), None)
     };
     let mut notes = Vec::new();
-    walk(&access, roots, inside.as_deref(), MAX_WALK + 1, |note, _, _| notes.push(note));
+    walk(&access, roots, inside.as_deref(), MAX_WALK + 1, |note, _, _| {
+        notes.push(note);
+        true
+    });
     let incomplete = notes.len() > MAX_WALK;
     notes.truncate(MAX_WALK);
     notes.sort_by(|a, b| locale_compare(&a.name, &b.name));
@@ -232,13 +236,14 @@ fn search_notes(store: &Store, args: &Value) -> Result<Value> {
     walk(&access, &access.libraries, None, MAX_SEARCH, |note, dir, name| {
         // Read through the handle that was checked: the name is not opened twice.
         let Ok(LocalChild::Other(file, meta, at)) = dir.child(name) else {
-            return;
+            return false;
         };
         if !meta.is_file() || access.left_out(&at) {
-            return;
+            return false;
         }
+        // The note is open: it counts, whatever is in it.
         let Ok(content) = Content::from_file(file, &meta) else {
-            return;
+            return true;
         };
         let name = name.to_string_lossy().into_owned();
         let lower = content.text.to_lowercase();
@@ -259,6 +264,7 @@ fn search_notes(store: &Store, args: &Value) -> Result<Value> {
             });
             ranked.truncate(20);
         }
+        true
     });
     let results: Vec<_> = ranked
         .into_iter()

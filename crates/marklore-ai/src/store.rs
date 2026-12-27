@@ -254,10 +254,11 @@ pub(crate) fn exclusion_place(chosen: &str, known: Option<&str>) -> Option<Strin
     }
 }
 
-/// `access` with the place `place` gives for each of its exclusions.
-fn with_places<'a>(access: &'a Value, place: impl Fn(&'a str) -> Option<String>) -> Value {
+/// `access` with the place `place` gives for each of its exclusions, told the
+/// path as chosen and the place `access` has for it.
+fn with_places(access: &Value, place: impl Fn(&str, Option<&str>) -> Option<String>) -> Value {
     let places: Map<String, Value> = exclusions(access)
-        .filter_map(|(chosen, _)| Some((chosen.to_owned(), place(chosen)?.into())))
+        .filter_map(|(chosen, known)| Some((chosen.to_owned(), place(chosen, known)?.into())))
         .collect();
     let mut access = access.clone();
     if let Some(entries) = access.as_object_mut() {
@@ -537,9 +538,24 @@ impl Store {
         self.folder.join("proposals")
     }
 
-    pub fn access(&self) -> Result<Value> {
+    /// access.json as it was written last, without a look at the folders it
+    /// names.
+    pub fn written_access(&self) -> Result<Value> {
         self.require_bound_root()?;
-        let value = read_json(&self.folder.join("access.json"))?.unwrap_or_default();
+        Ok(read_json(&self.folder.join("access.json"))?.unwrap_or_default())
+    }
+
+    /// What is open to AI, each excluded path with the place it leads to now
+    /// ([`exclusion_place`]): every load looks for all of them, whatever is
+    /// recorded. Places that changed are kept in the file for a later load
+    /// that cannot find them; when that fails this load has them all the same.
+    /// Asks the disk for every folder on the way, so never on the UI thread.
+    pub fn access(&self) -> Result<Value> {
+        let read = self.written_access()?;
+        let value = with_places(&read, exclusion_place);
+        if value != read {
+            let _ = self.keep_places(&read, &value);
+        }
         let mut access = json!({
             "libraries": value["libraries"].as_array().map(Vec::as_slice).unwrap_or_default(),
             "excluded": value["excluded"].as_array().map(Vec::as_slice).unwrap_or_default(),
@@ -553,41 +569,29 @@ impl Store {
     /// Writes what is open to AI. A library root is the canonical path the
     /// app granted and is written as it is: resolved again here, a link put
     /// in its place would open its target. The excluded paths keep the places
-    /// known of them; [`Self::complete_access`] looks for them anew.
+    /// known of them; [`Self::access`] looks for them anew.
     pub fn write_access(&self, value: &Value) -> Result<()> {
         let file = self.folder.join("access.json");
         locked(self, &file, || {
             // Without the old file the places are looked for again.
             let before = read_json(&file).ok().flatten().unwrap_or_default();
-            let access = with_places(value, |chosen| {
+            let access = with_places(value, |chosen, _| {
                 before[PLACES].get(chosen).and_then(Value::as_str).map(str::to_owned)
             });
             write_json(self, &file, &access)
         })
     }
 
-    /// Finds the place of every excluded path and keeps it beside the path as
-    /// chosen, which is how the reads spell what is in a library. Asks the
-    /// disk for every folder on the way, so never on the UI thread.
-    pub fn complete_access(&self) -> Result<()> {
-        let access = self.access()?;
-        let found: BTreeMap<&str, String> = exclusions(&access)
-            .filter_map(|(chosen, known)| Some((chosen, exclusion_place(chosen, known)?)))
-            .collect();
-        if exclusions(&access).all(|(chosen, known)| known == found.get(chosen).map(String::as_str)) {
-            return Ok(());
-        }
+    /// Writes `found`, which is access.json as it was `read` with the places
+    /// found since. Not when the file is another by now: the owner chose anew,
+    /// and the next load looks for the places of that choice.
+    fn keep_places(&self, read: &Value, found: &Value) -> Result<()> {
         let file = self.folder.join("access.json");
         locked(self, &file, || {
-            // The app may have written it anew since.
-            let Some(now) = read_json(&file)? else {
-                return Ok(());
-            };
-            let next = with_places(&now, |chosen| {
-                let known = || now[PLACES].get(chosen).and_then(Value::as_str).map(str::to_owned);
-                found.get(chosen).cloned().or_else(known)
-            });
-            if next == now { Ok(()) } else { write_json(self, &file, &next) }
+            if read_json(&file)?.as_ref() == Some(read) {
+                write_json(self, &file, found)?;
+            }
+            Ok(())
         })
     }
 
@@ -1093,7 +1097,7 @@ mod tests {
         let base = crate::library::real(tmp.path())?;
         let store = Store::new(base.join("data"));
         // Nothing is made where nothing was written.
-        store.complete_access()?;
+        store.access()?;
         assert!(!base.join("data").exists());
         let chosen = base.join("Notes").join("..").join("Notes").join("Data");
         fs::create_dir_all(base.join("Notes").join("Data"))?;
@@ -1102,22 +1106,68 @@ mod tests {
         let written = json!({"libraries": [{"path": base.join("Notes")}], "excluded": [chosen]});
         store.write_access(&written)?;
         assert_eq!(read_json(&file)?, Some(written.clone()));
-        store.complete_access()?;
         let place = |access: &Value| exclusions(access).map(|(_, place)| place.map(str::to_owned)).collect::<Vec<_>>();
         let kept = vec![Some(base.join("Notes").join("Data").to_string_lossy().into_owned())];
+        // One load finds the place, has it at once and keeps it.
         assert_eq!(place(&store.access()?), kept);
+        assert_eq!(place(&read_json(&file)?.unwrap()), kept);
         assert_eq!(store.access()?["excluded"], written["excluded"]);
         // Not there now: the last place stays, through a write by the app too.
         fs::remove_dir(base.join("Notes").join("Data"))?;
-        store.complete_access()?;
         assert_eq!(place(&store.access()?), kept);
+        assert_eq!(place(&read_json(&file)?.unwrap()), kept);
         store.write_access(&written)?;
         assert_eq!(place(&store.access()?), kept);
         // An exclusion taken back takes its place along, one never found has none.
         store.write_access(&json!({"libraries": [], "excluded": [base.join("Gone")]}))?;
-        store.complete_access()?;
         assert_eq!(place(&store.access()?), vec![None]);
         assert!(store.access()?.get(PLACES).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_found_late_never_overwrites_a_newer_choice() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = crate::library::real(tmp.path())?;
+        let store = Store::new(base.join("data"));
+        let file = store.folder.join("access.json");
+        let (notes, data) = (base.join("Notes"), base.join("Data"));
+        store.write_access(&json!({"libraries": [{"path": notes}], "excluded": [data]}))?;
+        let read = read_json(&file)?.unwrap();
+        let found = with_places(&read, |chosen, _| Some(chosen.to_owned()));
+        assert_ne!(found, read);
+        // The owner closes the library while the places are looked for.
+        store.write_access(&json!({"libraries": [], "excluded": [data]}))?;
+        let newer = read_json(&file)?;
+        store.keep_places(&read, &found)?;
+        assert_eq!(read_json(&file)?, newer);
+        // Nothing chosen since: kept.
+        let read = newer.unwrap();
+        let found = with_places(&read, |chosen, _| Some(chosen.to_owned()));
+        store.keep_places(&read, &found)?;
+        assert_eq!(read_json(&file)?, Some(found));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_excluded_link_led_elsewhere_has_its_new_place_at_the_next_load() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = crate::library::real(tmp.path())?;
+        let store = Store::new(base.join("data"));
+        let (first, second, link) = (base.join("First"), base.join("Second"), base.join("Link"));
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        std::os::unix::fs::symlink(&first, &link)?;
+        store.write_access(&json!({"libraries": [], "excluded": [link]}))?;
+        let place = |access: Value| exclusions(&access).next().unwrap().1.map(PathBuf::from);
+        assert_eq!(place(store.access()?), Some(first));
+        // A place is recorded, and the settings are as they were.
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(&second, &link)?;
+        assert_eq!(place(store.access()?), Some(second.clone()));
+        fs::remove_file(&link)?;
+        assert_eq!(place(store.access()?), Some(second));
         Ok(())
     }
 
@@ -1139,7 +1189,6 @@ mod tests {
         let access = json!({"libraries": [{"path": note.parent(), "extra": true}], "excluded": []});
         store.write_access(&access)?;
         assert_eq!(store.access()?, access);
-        store.complete_access()?;
         assert_eq!(read_json(&store.folder.join("access.json"))?, Some(access));
         let context = json!({"file": note, "selection": {"text":"plan","from":2,"to":6}});
         store.write_context(&context)?;

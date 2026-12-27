@@ -39,13 +39,7 @@ impl Server {
     fn from_store(store: Option<Store>, version: impl Into<String>, run: Option<String>) -> Self {
         Self {
             store: store
-                .map(|store| {
-                    let store = store.bind_root();
-                    // Without the app, nothing else finds where the excluded
-                    // paths lead. When it cannot be kept every tool finds it anew.
-                    let _ = store.complete_access();
-                    store
-                })
+                .map(Store::bind_root)
                 .ok_or(data_dir::START_MARKLORE),
             version: version.into(),
             client: "unknown".into(),
@@ -1127,10 +1121,11 @@ mod tests {
         let fixture = setup()?;
         let alias = fixture.notes.with_file_name("Alias");
         std::os::unix::fs::symlink(fixture.notes.join("Projects"), &alias)?;
-        // The chosen path alone, as the released version wrote it: the server
-        // finds where it leads when it starts, without the app.
+        // The chosen path alone, as the released version wrote it: a tool that
+        // loads the access finds where it leads, without the app.
         fixture.store.write_access(&json!({"libraries": [{"path": fixture.notes}], "excluded": [alias]}))?;
-        drop(Server::new(fixture.store.clone(), "1", None));
+        let mut ai = Server::new(fixture.store.clone(), "1", None);
+        call(&mut ai, "list_notes", json!({}));
         fs::remove_file(&alias)?;
         let mut ai = Server::new(fixture.store, "1", None);
         assert_eq!(call(&mut ai, "list_notes", json!({}))["notes"], json!(["Notes/Data/Out.md", "Notes/Plan.md"]));
@@ -1161,7 +1156,7 @@ mod tests {
         assert!(access.find(&fixture.notes.join("Plan.md"), None).is_none());
         // Found once, it is known from then on.
         fs::create_dir(&gone)?;
-        drop(Server::new(fixture.store.clone(), "1", None));
+        call(&mut ai, "list_notes", json!({}));
         fs::remove_dir(&gone)?;
         let mut ai = Server::new(fixture.store, "1", None);
         assert!(call(&mut ai, "read_note", json!({"note": "Notes/Plan.md"}))["text"].is_string());
@@ -1240,6 +1235,23 @@ mod tests {
             call(&mut ai, "list_notes", json!({}))["notes"],
             json!(["Notes/Plan.md", "Notes/Projects/Alpha.md"])
         );
+        assert_eq!(call(&mut ai, "search_notes", json!({"query": "alpha"}))["total"], 1);
+        Ok(())
+    }
+
+    /// A search looks at a number of notes: names that open to none do not use
+    /// it up before the notes behind them.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_does_not_open_takes_no_place_of_a_note_in_a_search() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fixture = setup()?;
+        for i in 0..crate::tools::MAX_SEARCH {
+            let closed = fixture.notes.join(format!("Closed {i}.md"));
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o000).open(closed)?;
+        }
+        // The folder of the note comes after everything in the library's root.
+        let mut ai = Server::new(fixture.store, "1", None);
         assert_eq!(call(&mut ai, "search_notes", json!({"query": "alpha"}))["total"], 1);
         Ok(())
     }

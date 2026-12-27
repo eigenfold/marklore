@@ -3007,6 +3007,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pulldown-cmark",
  "rustix",
+ "unicode-normalization",
 ]
 
 [[package]]

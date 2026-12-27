@@ -1,5 +1,6 @@
 //! The pictures a note shows, found in its document model.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::columns;
@@ -9,7 +10,7 @@ use crate::htmlmark::{parse_close_tag, parse_open_tag};
 use crate::images::{ImageSpec, parse_inline_image};
 use crate::model::{Block, Inline, RawKind};
 use crate::rawview::{self, RawView, html_images};
-use crate::read::{parse_blocks, with_ref_defs_arc};
+use crate::read::{link_tails, parse_blocks, with_ref_defs_arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteImage {
@@ -25,11 +26,24 @@ pub struct NoteImage {
 pub fn note_images(text: &str) -> Vec<NoteImage> {
     let doc = Document::open(text);
     with_ref_defs_arc(doc.ref_defs_arc(), || {
-        let mut finder =
-            Finder { text, at: 0, end: 0, line: 1, counted: 0, pre: Pre::default(), images: Vec::new() };
+        let mut finder = Finder {
+            text,
+            at: 0,
+            end: 0,
+            tails: Vec::new(),
+            line: 1,
+            counted: 0,
+            pre: Pre::default(),
+            images: Vec::new(),
+        };
         for slot in doc.slots() {
-            finder.at = finder.at.max(slot.span.start);
+            let start = slot.span.start;
+            finder.at = finder.at.max(start);
             finder.end = slot.span.end;
+            finder.tails = link_tails(&text[slot.span.clone()])
+                .into_iter()
+                .map(|tail| start + tail.start..start + tail.end)
+                .collect();
             finder.read(slot.node.clone());
         }
         finder.images
@@ -44,12 +58,15 @@ enum Part {
 }
 
 /// How a paragraph, heading or cell stands to `<pre>`, whose tags are nodes of
-/// their own in it. One that is not closed there holds nothing.
-#[derive(Clone, Copy, Default)]
+/// their own in it. Only a start tag with its own end tag there holds
+/// anything.
+#[derive(Default)]
 struct Pre {
+    /// The pairs around what is read next.
     open: usize,
-    /// The `</pre>` still to come in it.
-    ends: usize,
+    /// For each `<pre>` and `</pre>` still to come, last one first, whether it
+    /// is one of a pair.
+    paired: Vec<bool>,
 }
 
 fn blocks(blocks: impl IntoIterator<Item = Block>) -> Vec<Part> {
@@ -62,19 +79,50 @@ fn inlines(inlines: impl IntoIterator<Item = Inline>) -> Vec<Part> {
 
 /// The parts of a paragraph, a heading or a cell.
 fn line(content: Vec<Inline>) -> Vec<Part> {
-    let mut ends = 0;
-    let mut nodes: Vec<&Inline> = content.iter().collect();
+    let mut paired = Vec::new();
+    // The start tags whose end tag has not come.
+    let mut open = Vec::new();
+    let mut nodes: Vec<&Inline> = content.iter().rev().collect();
     while let Some(inline) = nodes.pop() {
         match inline {
             Inline::Html { mark, .. } if mark.tag == "code" => {}
-            Inline::Link { children, .. } | Inline::Html { children, .. } => nodes.extend(children),
-            Inline::Raw { source } if parse_close_tag(source).as_deref() == Some("pre") => ends += 1,
+            Inline::Link { children, .. } | Inline::Html { children, .. } => nodes.extend(children.iter().rev()),
+            Inline::Raw { source } => match pre_tag(source) {
+                Some(PreTag::Start) => {
+                    open.push(paired.len());
+                    paired.push(false);
+                }
+                Some(PreTag::End) => {
+                    let start = open.pop();
+                    if let Some(start) = start {
+                        paired[start] = true;
+                    }
+                    paired.push(start.is_some());
+                }
+                None => {}
+            },
             _ => {}
         }
     }
-    let mut parts = vec![Part::Pre(Pre { open: 0, ends })];
+    paired.reverse();
+    let mut parts = vec![Part::Pre(Pre { open: 0, paired })];
     parts.extend(inlines(content));
     parts
+}
+
+enum PreTag {
+    Start,
+    End,
+}
+
+fn pre_tag(source: &str) -> Option<PreTag> {
+    if parse_open_tag(source).as_deref() == Some("pre") {
+        Some(PreTag::Start)
+    } else if parse_close_tag(source).as_deref() == Some("pre") {
+        Some(PreTag::End)
+    } else {
+        None
+    }
 }
 
 /// Reads the model front to back and keeps its place in the note's text. The
@@ -85,6 +133,9 @@ struct Finder<'t> {
     text: &'t str,
     at: usize,
     end: usize,
+    /// What the links of the current block have behind their text, front to
+    /// back. A target or a title is no piece of the model, whatever it says.
+    tails: Vec<Range<usize>>,
     /// The line of the byte `counted`.
     line: usize,
     counted: usize,
@@ -159,12 +210,14 @@ impl Finder<'_> {
             Inline::Link { children, .. } | Inline::Html { children, .. } => inlines(children),
             Inline::Raw { source } => {
                 let start = self.place(&source);
-                if parse_open_tag(&source).as_deref() == Some("pre") {
-                    self.pre.open += 1;
-                } else if parse_close_tag(&source).as_deref() == Some("pre") {
-                    self.pre.open = self.pre.open.saturating_sub(1);
-                    self.pre.ends = self.pre.ends.saturating_sub(1);
-                } else if self.pre.open > 0 && self.pre.ends > 0 {
+                if let Some(tag) = pre_tag(&source) {
+                    if self.pre.paired.pop() == Some(true) {
+                        match tag {
+                            PreTag::Start => self.pre.open += 1,
+                            PreTag::End => self.pre.open -= 1,
+                        }
+                    }
+                } else if self.pre.open > 0 {
                     // Shown as code: a picture or a footnote in it is text.
                 } else if let Some(image) = parse_inline_image(&source) {
                     let line = self.line_of(start);
@@ -172,7 +225,7 @@ impl Finder<'_> {
                 } else if let Some(body) = parse_inline_footnote(&source) {
                     self.at = start;
                     let mut parts = blocks(parse_blocks(body));
-                    parts.push(Part::Pre(self.pre));
+                    parts.push(Part::Pre(std::mem::take(&mut self.pre)));
                     return parts;
                 } else {
                     self.html(&source, start);
@@ -233,7 +286,7 @@ impl Finder<'_> {
         let found = (self.at..self.end).filter(|_| !source.is_empty()).find_map(|from| {
             let end = match_end(text, from, source)?;
             let slashes = text[..from].iter().rev().take_while(|&&b| b == b'\\').count();
-            (slashes % 2 == 0).then_some((from, end))
+            (slashes % 2 == 0 && !self.in_tail(from)).then_some((from, end))
         });
         match found {
             Some((start, end)) => {
@@ -242,6 +295,12 @@ impl Finder<'_> {
             }
             None => self.at,
         }
+    }
+
+    /// Whether the byte `at` is in what a link has behind its text.
+    fn in_tail(&self, at: usize) -> bool {
+        let next = self.tails.partition_point(|tail| tail.start <= at);
+        self.tails[..next].last().is_some_and(|tail| at < tail.end)
     }
 }
 
@@ -428,6 +487,46 @@ $![x](a.png)$
         assert_eq!(
             found("Text <pre>a</pre>^[note </pre> ![n](n.png)] <pre>![x](a.png)</pre> ![y](b.png)\n"),
             [image(1, "n.png", "n"), image(1, "b.png", "y")]
+        );
+    }
+
+    #[test]
+    fn only_a_pre_with_its_own_end_tag_holds_anything() {
+        // The end tag is that of the inner one; the outer one is not closed.
+        assert_eq!(found("Text <pre>![x](a.png)<pre>![y](b.png)</pre>\n"), [image(1, "a.png", "x")]);
+        assert_eq!(
+            found("Text <pre>![x](a.png)<pre>![y](b.png)</pre> ![z](c.png)\n![y](b.png)\n"),
+            [image(1, "a.png", "x"), image(1, "c.png", "z"), image(2, "b.png", "y")]
+        );
+        assert!(found("Text <pre>![x](a.png) <pre>b</pre> **![y](b.png)** <pre>c</pre></pre>\n").is_empty());
+        // The start tags of one line of text end with it.
+        assert_eq!(found("Text <pre>a\n\nMore ![x](a.png)</pre>\n"), [image(3, "a.png", "x")]);
+    }
+
+    #[test]
+    fn what_a_link_has_behind_its_text_is_no_picture() {
+        // The end tag and the picture in the title are text.
+        assert_eq!(
+            found("Text <pre>[a](u \"</pre> ![x](a.png)\")</pre>\n![x](a.png)\n"),
+            [image(2, "a.png", "x")]
+        );
+        assert!(found("[a](u \"![x](a.png)\") then\n> quote\n").is_empty());
+        assert_eq!(found("[a](u \"![x](a.png)\") then\n![x](a.png)\n"), [image(2, "a.png", "x")]);
+        // In a quote, a cell, an inline footnote and the summary of a fold too.
+        assert_eq!(found("> - [a](u \"![x](a.png)\")\n>   ![x](a.png)\n"), [image(2, "a.png", "x")]);
+        assert_eq!(
+            found("| a |\n|---|\n| [a](u \"![x](a.png)\") |\n| ![x](a.png) |\n"),
+            [image(4, "a.png", "x")]
+        );
+        assert_eq!(found("Text^[[a](u \"![x](a.png)\")\n![x](a.png)]\n"), [image(2, "a.png", "x")]);
+        assert_eq!(
+            found("<details><summary>[a](u \"![x](a.png)\")</summary>\n\n![x](a.png)\n\n</details>\n"),
+            [image(3, "a.png", "x")]
+        );
+        // A picture that is the text of a link is one.
+        assert_eq!(
+            found("[![x](a.png)](u \"![x](a.png)\")\n![x](a.png)\n"),
+            [image(1, "a.png", "x"), image(2, "a.png", "x")]
         );
     }
 

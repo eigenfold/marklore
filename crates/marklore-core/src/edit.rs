@@ -186,7 +186,7 @@ impl Flat {
                                     .unwrap_or_default()
                             } else {
                                 crate::read::lookup_active_ref_def(lr.label())
-                                    .map(|(d, t)| (d.to_string(), t))
+                                    .map(|(d, t)| (d.to_string(), t.to_string()))
                                     .unwrap_or_default()
                             }
                         }

@@ -6,9 +6,10 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use gpui::{App, Context};
 use marklore_ai::connect::{Connections, Kind, Setup, State, Status};
 use marklore_ai::store::{Store, now};
 use marklore_core::excluded::excluded_key;
@@ -17,6 +18,7 @@ use marklore_core::paths::strip_verbatim_prefix;
 use marklore_core::selfupdate::MCP_EXE_NAME;
 use serde_json::{Value, json};
 
+use crate::ai_runs::Signal;
 use crate::settings::Settings;
 use crate::shell::Shell;
 
@@ -34,16 +36,232 @@ pub(crate) fn roots(shell: &Shell) -> Vec<PathBuf> {
     shell.roots().iter().map(|path| PathBuf::from(plain(path))).collect()
 }
 
-/// What was last written to access.json (None: nothing yet this run).
-static WRITTEN: Mutex<Option<String>> = Mutex::new(None);
+/// What the owner chose to open to AI, and what access.json opens so far.
+struct AccessState {
+    chosen: Option<Value>,
+    /// How many choices there were: a write is for one of them.
+    serial: u64,
+    /// None: the file was not read yet this run.
+    written: Option<Value>,
+    /// The owner was told that a withdrawal is not in effect yet.
+    told: bool,
+    /// Closed once the newest choice is written.
+    waiting: Vec<Signal>,
+}
 
-/// Brings access.json in step with the library folder and the settings. Cheap
-/// when nothing changed; called at start, when the library changes and when
-/// settings are applied.
+impl AccessState {
+    /// Whether AI may still read what the newest choice takes away. A file
+    /// that was not read yet may open anything.
+    fn withdrawal_waits(&self) -> bool {
+        self.chosen != self.written
+            && self.chosen.as_ref().is_some_and(|chosen| {
+                self.written.as_ref().is_none_or(|written| withdraws(written, chosen))
+            })
+    }
+}
+
+/// The writes of access.json, off the UI thread: its lock can take seconds.
+/// Guarded as those of the session (`session.rs`): one at a time, and only
+/// for the newest choice.
+struct AccessWrites {
+    state: Mutex<AccessState>,
+    writing: Mutex<()>,
+}
+
+static ACCESS: AccessWrites = AccessWrites::new();
+
+/// An ordinary write is done by then: nothing is said before, so nothing
+/// flashes, and one that failed is tried again after it.
+const ORDINARY_WRITE: Duration = crate::shell_style::motion::SLOW;
+
+impl AccessWrites {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(AccessState {
+                chosen: None,
+                serial: 0,
+                written: None,
+                told: false,
+                waiting: Vec::new(),
+            }),
+            writing: Mutex::new(()),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, AccessState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes `value` in the background, unless it is the newest choice already.
+    fn sync(&'static self, store: Store, value: Value) {
+        let Some(serial) = self.choose(value) else { return };
+        std::thread::spawn(move || {
+            // Where the excluded folders lead is asked of the disk, which can
+            // be slow: after the write, so no newer choice waits for it.
+            if self.write(&store, serial, std::thread::sleep)
+                && let Err(e) = store.access()
+            {
+                crate::log(&format!("ai access: {e}"));
+            }
+        });
+    }
+
+    fn choose(&self, value: Value) -> Option<u64> {
+        let mut state = self.state();
+        if state.chosen.as_ref() == Some(&value) {
+            return None;
+        }
+        state.chosen = Some(value);
+        state.serial += 1;
+        Some(state.serial)
+    }
+
+    /// Writes choice `serial`, again after a growing pause while that fails
+    /// and no newer one took its place. Whether the file was written.
+    fn write(&self, store: &Store, serial: u64, mut pause: impl FnMut(Duration)) -> bool {
+        let mut wait = ORDINARY_WRITE;
+        loop {
+            match self.try_write(store, serial) {
+                Ok(written) => return written,
+                Err(e) => crate::log(&format!("ai access: {e}")),
+            }
+            pause(wait);
+            wait *= 2;
+        }
+    }
+
+    fn try_write(&self, store: &Store, serial: u64) -> marklore_ai::store::Result<bool> {
+        let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let (value, known) = {
+            let state = self.state();
+            match &state.chosen {
+                Some(value) if state.serial == serial => (value.clone(), state.written.is_some()),
+                _ => return Ok(false),
+            }
+        };
+        let mut untouched = false;
+        if !known && let Ok(before) = store.written_access() {
+            // Nothing opened and nothing written before: leave the profile as it is.
+            untouched = libraries(&before).is_empty() && libraries(&value).is_empty();
+            self.state().written = Some(before);
+        }
+        if !untouched {
+            store.write_access(&value)?;
+        }
+        let mut state = self.state();
+        state.written = Some(value);
+        if state.serial == serial {
+            state.told = false;
+            for signal in state.waiting.drain(..) {
+                signal.close();
+            }
+        }
+        Ok(!untouched)
+    }
+
+    /// Closes when the newest choice is written; None when it is.
+    fn unwritten(&self) -> Option<Signal> {
+        let mut state = self.state();
+        if state.chosen == state.written {
+            return None;
+        }
+        let signal = Signal::default();
+        state.waiting.push(signal.clone());
+        Some(signal)
+    }
+
+    /// Whether the owner has to be told that a withdrawal is not in effect
+    /// yet; from then on the settings page says so until it is.
+    fn tell(&self) -> bool {
+        let mut state = self.state();
+        let waits = state.withdrawal_waits();
+        state.told |= waits;
+        waits
+    }
+
+    fn warning(&self) -> Option<&'static str> {
+        let state = self.state();
+        (state.told && state.withdrawal_waits()).then(withdrawal_text)
+    }
+}
+
+/// The keys of the libraries that rules in access.json open.
+fn libraries(access: &Value) -> Vec<String> {
+    let list = access["libraries"].as_array().map(Vec::as_slice).unwrap_or_default();
+    list.iter().filter_map(|l| l["path"].as_str()).map(excluded_key).collect()
+}
+
+/// Whether AI may read less by the rules `next` than by the rules `before`.
+fn withdraws(before: &Value, next: &Value) -> bool {
+    let excluded = |access: &Value| -> Vec<String> {
+        let list = access["excluded"].as_array().map(Vec::as_slice).unwrap_or_default();
+        list.iter().filter_map(Value::as_str).map(excluded_key).collect()
+    };
+    let (open, left_out) = (libraries(before), excluded(before));
+    let still_open = libraries(next);
+    !open.is_empty()
+        && (open.iter().any(|l| !still_open.contains(l))
+            || excluded(next).iter().any(|e| !left_out.contains(e)))
+}
+
+fn withdrawal_text() -> &'static str {
+    t("新的 AI 读取范围还没有生效，AI 仍可能读到已关闭或排除的内容；Marklore 会继续重试")
+}
+
+/// What the settings page says while AI may still read what was turned off.
+pub(crate) fn withdrawal_warning() -> Option<&'static str> {
+    ACCESS.warning()
+}
+
+/// Brings access.json in step with the library folder and the settings, in
+/// the background. Cheap when nothing changed; called at start, when the
+/// library changes and when settings are applied.
 pub(crate) fn sync_access(shell: &Shell) {
     let roots = roots(shell);
     ROOTS.with(|r| *r.borrow_mut() = roots.clone());
-    sync_access_for(&roots, &crate::settings::current());
+    // A test run must not change what the app installed on the same computer opens to AI.
+    if !cfg!(test) {
+        ACCESS.sync(store(), access_for(&roots, &crate::settings::current()));
+    }
+}
+
+/// [`sync_access`], and tells the owner when something turned off can still be
+/// read because the write takes long or fails. Quitting waits for the write.
+pub(crate) fn sync_access_and_tell(shell: &Shell, cx: &mut Context<Shell>) {
+    sync_access(shell);
+    let Some(written) = ACCESS.unwritten() else { return };
+    let quit = App::on_app_quit(cx, |_| {
+        let written = ACCESS.unwritten();
+        async move {
+            if let Some(written) = written {
+                while written.next().await {}
+            }
+        }
+    });
+    cx.spawn(async move |this, cx| {
+        let _quit = quit;
+        cx.background_executor().timer(ORDINARY_WRITE).await;
+        let told = this
+            .update(cx, |shell, cx| {
+                let waits = ACCESS.tell();
+                if waits {
+                    shell.show_toast(withdrawal_text(), false, cx);
+                    redraw_settings(shell, cx);
+                }
+                waits
+            })
+            .unwrap_or(false);
+        while written.next().await {}
+        if told {
+            let _ = this.update(cx, redraw_settings);
+        }
+    })
+    .detach();
+}
+
+fn redraw_settings(shell: &mut Shell, cx: &mut Context<Shell>) {
+    shell.settings_search.update(cx, |_, cx| cx.notify());
+    cx.notify();
 }
 
 thread_local! {
@@ -66,7 +284,9 @@ pub(crate) fn close_library(root: &Path) {
     crate::settings::set(next);
 }
 
-pub(crate) fn sync_access_for(roots: &[PathBuf], s: &Settings) {
+/// The rules for access.json: the libraries opened to AI that are still in
+/// the app, and the folders left out of search.
+fn access_for(roots: &[PathBuf], s: &Settings) -> Value {
     let chosen: Vec<String> = s.ai_libraries.iter().map(|p| excluded_key(p)).collect();
     let libraries: Vec<Value> = roots
         .iter()
@@ -74,36 +294,7 @@ pub(crate) fn sync_access_for(roots: &[PathBuf], s: &Settings) {
         .filter(|r| chosen.contains(&excluded_key(r)))
         .map(|r| json!({ "path": r }))
         .collect();
-    let value = json!({ "libraries": libraries, "excluded": s.search_exclude });
-    let text = value.to_string();
-    let Ok(mut written) = WRITTEN.lock() else { return };
-    if written.as_deref() == Some(text.as_str()) {
-        return;
-    }
-    let store = store();
-    // Nothing opened and nothing written before: leave the profile as it is.
-    if written.is_none() && libraries.is_empty() {
-        let none_before = store
-            .access()
-            .map(|a| a["libraries"].as_array().is_none_or(|l| l.is_empty()))
-            .unwrap_or(true);
-        if none_before {
-            *written = Some(text);
-            return;
-        }
-    }
-    match store.write_access(&value) {
-        Ok(()) => *written = Some(text),
-        Err(e) => return crate::log(&format!("ai access: {e}")),
-    }
-    // Where the excluded folders lead is asked of the disk, which can be slow.
-    if !s.search_exclude.is_empty() {
-        std::thread::spawn(move || {
-            if let Err(e) = store.complete_access() {
-                crate::log(&format!("ai access: {e}"));
-            }
-        });
-    }
+    json!({ "libraries": libraries, "excluded": s.search_exclude })
 }
 
 /// Returns `marklore-mcp.exe` beside `exe` when that file exists.
@@ -401,6 +592,123 @@ fn running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rules(libraries: &[&str], excluded: &[&str]) -> Value {
+        let libraries: Vec<Value> = libraries.iter().map(|l| json!({ "path": l })).collect();
+        json!({ "libraries": libraries, "excluded": excluded })
+    }
+
+    /// A data folder of its own, and the store in it with access.json's path.
+    fn access_store(name: &str) -> (PathBuf, Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("marklore-ai-access-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(dir.join("ai"));
+        store.ensure_folder().unwrap();
+        (dir.clone(), store, dir.join("ai").join("access.json"))
+    }
+
+    #[test]
+    fn a_choice_does_not_wait_for_the_lock_of_the_access_rules() {
+        let (dir, store, file) = access_store("lock");
+        let writes: &'static AccessWrites = Box::leak(Box::new(AccessWrites::new()));
+        let lock = file.with_file_name("access.json.lock");
+        std::fs::create_dir(&lock).unwrap();
+        writes.sync(store.clone(), rules(&["/lib/a"], &[]));
+        assert!(writes.unwritten().is_some());
+        assert!(!file.exists());
+        std::fs::remove_dir(&lock).unwrap();
+        let start = Instant::now();
+        while writes.unwritten().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(30), "the choice was never written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/a"], &[])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_withdrawal_that_cannot_be_written_is_tried_again_and_told_until_it_is() {
+        let (dir, store, file) = access_store("retry");
+        let writes = AccessWrites::new();
+        let open = writes.choose(rules(&["/lib/a", "/lib/b"], &[])).unwrap();
+        assert!(writes.write(&store, open, |_| panic!("nothing stands in the way")));
+        assert_eq!(writes.warning(), None);
+
+        // No file can take the place of a folder.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let closed = writes.choose(rules(&["/lib/a"], &[])).unwrap();
+        assert!(writes.unwritten().is_some());
+        // Nothing is said of a write that has only begun.
+        assert_eq!(writes.warning(), None);
+        let mut pauses = 0;
+        assert!(writes.write(&store, closed, |_| {
+            pauses += 1;
+            assert!(writes.tell());
+            assert_eq!(writes.warning(), Some(withdrawal_text()));
+            if pauses == 2 {
+                std::fs::remove_dir(&file).unwrap();
+            }
+        }));
+        assert_eq!(pauses, 2);
+        assert!(!writes.tell());
+        assert_eq!(writes.warning(), None);
+        assert!(writes.unwritten().is_none());
+        assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/a"], &[])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_withdrawal_left_from_the_last_run_is_told_too() {
+        let (dir, store, file) = access_store("left");
+        store.write_access(&rules(&["/lib/a"], &[])).unwrap();
+        let writes = AccessWrites::new();
+        let serial = writes.choose(rules(&[], &[])).unwrap();
+        // What the file opens is not known yet.
+        assert!(writes.tell());
+        assert!(writes.write(&store, serial, |_| panic!("nothing stands in the way")));
+        assert_eq!(writes.warning(), None);
+        assert!(libraries(&store.written_access().unwrap()).is_empty());
+        assert!(file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_choice_never_replaces_a_newer_one() {
+        let (dir, store, _) = access_store("order");
+        let writes = AccessWrites::new();
+        let older = writes.choose(rules(&["/lib/a"], &[])).unwrap();
+        let newer = writes.choose(rules(&["/lib/b"], &[])).unwrap();
+        assert_eq!(writes.choose(rules(&["/lib/b"], &[])), None);
+        assert!(writes.write(&store, newer, |_| panic!("nothing stands in the way")));
+        assert!(!writes.write(&store, older, |_| panic!("nothing stands in the way")));
+        assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/b"], &[])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_profile_that_never_opened_anything_is_left_as_it_is() {
+        let (dir, store, file) = access_store("none");
+        let writes = AccessWrites::new();
+        let serial = writes.choose(rules(&[], &["/lib/a/private"])).unwrap();
+        assert!(!writes.write(&store, serial, |_| panic!("nothing stands in the way")));
+        assert!(!file.exists());
+        assert!(writes.unwritten().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_less_to_read_is_a_withdrawal() {
+        let open = rules(&["/lib/a", "/lib/b"], &["/lib/a/x"]);
+        assert!(withdraws(&open, &rules(&["/lib/a"], &["/lib/a/x"])));
+        assert!(withdraws(&open, &rules(&["/lib/a", "/lib/b"], &["/lib/a/x", "/lib/b/y"])));
+        assert!(!withdraws(&open, &rules(&["/lib/b", "/lib/a", "/lib/c"], &[])));
+        assert!(!withdraws(&open, &open));
+        // Nothing was open.
+        assert!(!withdraws(&rules(&[], &[]), &rules(&[], &["/lib/a"])));
+        assert!(!withdraws(&Value::Null, &rules(&["/lib/a"], &["/lib/a/x"])));
+    }
 
     #[test]
     fn button_warning_and_tooltip_cover_all_states() {

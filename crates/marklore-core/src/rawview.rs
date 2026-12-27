@@ -51,7 +51,7 @@ pub enum HtmlInline {
     Img {
         src: Arc<str>,
         alt: String,
-        title: Option<String>,
+        title: Option<Arc<str>>,
         width: Option<ImageWidth>,
     },
 }
@@ -1003,7 +1003,7 @@ impl HtmlParser {
             "img" => {
                 let mut src = String::new();
                 let mut alt = String::new();
-                let mut title: Option<String> = None;
+                let mut title: Option<Arc<str>> = None;
                 let mut width: Option<ImageWidth> = None;
                 for (k, v) in attrs {
                     match k.as_str() {
@@ -1011,7 +1011,7 @@ impl HtmlParser {
                         "alt" => alt = v.trim().to_string(),
                         "title" => {
                             if !v.is_empty() {
-                                title = Some(v);
+                                title = Some(v.into());
                             }
                         }
                         "width" => width = parse_width(&v),

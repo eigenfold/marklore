@@ -97,7 +97,8 @@ pub struct ImageSpec {
     /// Shared by the uses of one reference definition.
     pub src: Arc<str>,
     pub alt: String,
-    pub title: Option<String>,
+    /// Shared like `src`.
+    pub title: Option<Arc<str>>,
     pub width: Option<ImageWidth>,
 }
 
@@ -180,7 +181,7 @@ pub fn parse_img_tag(source: &str) -> Option<ImageSpec> {
 
     let mut src: Option<String> = None;
     let mut alt = String::new();
-    let mut title: Option<String> = None;
+    let mut title: Option<Arc<str>> = None;
     let mut width: Option<ImageWidth> = None;
 
     let bytes = body.as_bytes();
@@ -240,7 +241,7 @@ pub fn parse_img_tag(source: &str) -> Option<ImageSpec> {
             "alt" => alt = val,
             "title" => {
                 if !val.is_empty() {
-                    title = Some(val);
+                    title = Some(val.into());
                 }
             }
             "width" => width = parse_width(&val),
@@ -263,7 +264,7 @@ pub fn parse_inline_image(source: &str) -> Option<ImageSpec> {
     if trimmed.starts_with("![") {
         // The parser would copy a definition (a data URI may take megabytes)
         // for every use: it gets the number of the one found instead.
-        let mut found: Vec<(Arc<str>, String)> = Vec::new();
+        let mut found: Vec<(Arc<str>, Arc<str>)> = Vec::new();
         let events: Vec<(Event, _)> = if crate::read::has_active_ref_defs() {
             let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
                 found.push(crate::read::lookup_active_ref_def(&broken.reference)?);
@@ -308,7 +309,7 @@ pub fn parse_inline_image(source: &str) -> Option<ImageSpec> {
             LinkType::ReferenceUnknown | LinkType::CollapsedUnknown | LinkType::ShortcutUnknown => {
                 found.get(dest_url.parse::<usize>().ok()?)?.clone()
             }
-            _ => (Arc::from(&**dest_url), title.to_string()),
+            _ => (Arc::from(&**dest_url), Arc::from(&**title)),
         };
         return Some(ImageSpec {
             src,
@@ -1443,6 +1444,8 @@ mod tests {
             assert_eq!(&*first.src, "data:image/png;base64,QUJD");
             assert_eq!((first.alt.as_str(), first.title.as_deref()), ("a", Some("Title")));
             assert!(Arc::ptr_eq(&first.src, &second.src) && Arc::ptr_eq(&first.src, &third.src));
+            let [first, second, third] = [first, second, third].map(|image| image.title.unwrap());
+            assert!(Arc::ptr_eq(&first, &second) && Arc::ptr_eq(&first, &third));
             assert_eq!(parse_inline_image("![a][missing]"), None);
         });
     }

@@ -281,8 +281,9 @@ impl LocalDir {
     /// Where the absolute `path` leads, a file or a folder: opened like
     /// [`Self::open`], but a link on the way is read and its target gone
     /// through the same way, so a target off this computer is told by its
-    /// name. What is there is not read. None when there is nothing or it
-    /// cannot be told.
+    /// name. A `..` leads out of the folder a link before it led to; only
+    /// Windows takes that of a path it is given as written. What is there is
+    /// not read. None when there is nothing or it cannot be told.
     pub fn place(path: &Path) -> Option<LocalPlace> {
         Self::followed(path, &network_mounts().ok()?.into())
     }
@@ -293,11 +294,20 @@ impl LocalDir {
         if on_network(&path) {
             return Some(LocalPlace::Elsewhere);
         }
+        // The steps of a path, last one first; None is a `..`.
+        let steps = |path: &Path| -> Vec<Option<std::ffi::OsString>> {
+            let step = |part: Component<'_>| match part {
+                Component::Normal(name) => Some(Some(name.to_owned())),
+                Component::ParentDir => Some(None),
+                _ => None,
+            };
+            path.components().rev().filter_map(step).collect()
+        };
         let (root, parts) = local_parts(&path)?;
-        // The folders gone through, and the names still ahead, last one first;
-        // None is a `..` of a link.
+        let written: PathBuf = parts.into_iter().collect();
+        // The folders gone through, and the steps still ahead.
         let mut way = vec![Self::root(&root, Rights::Pass, elsewhere)?];
-        let mut ahead: Vec<_> = parts.into_iter().rev().map(|name| Some(name.to_owned())).collect();
+        let mut ahead = steps(if cfg!(windows) { written.as_path() } else { &*path });
         let mut links = 0;
         while let Some(step) = ahead.pop() {
             let Some(name) = step else {
@@ -305,7 +315,7 @@ impl LocalDir {
                 continue;
             };
             let dir = way.last()?;
-            if dir.elsewhere.contains(&dir.path.join(&name)) {
+            if dir.mounted(&name) {
                 return Some(LocalPlace::Elsewhere);
             }
             if let Some(target) = link_at(&dir.handle, &name).ok()? {
@@ -322,11 +332,7 @@ impl LocalDir {
                 } else if target.has_root() {
                     way.truncate(1);
                 }
-                ahead.extend(target.components().rev().filter_map(|part| match part {
-                    Component::Normal(name) => Some(Some(name.to_owned())),
-                    Component::ParentDir => Some(None),
-                    _ => None,
-                }));
+                ahead.extend(steps(&target));
                 continue;
             }
             if ahead.is_empty() {
@@ -388,7 +394,7 @@ impl LocalDir {
         if !one || (cfg!(windows) && name.to_string_lossy().contains(':')) {
             return Err(LocalRefusal::Refused);
         }
-        if self.elsewhere.contains(&self.path.join(name)) {
+        if self.mounted(name) {
             return Err(LocalRefusal::Refused);
         }
         let file = match open_at(&self.handle, name, rights) {
@@ -400,8 +406,7 @@ impl LocalDir {
             return Err(LocalRefusal::Refused);
         }
         let path = plain_opened(&file).ok_or(LocalRefusal::Refused)?;
-        // The mounts again, by the name on disk: macOS ignores letter case.
-        if path.parent() != Some(self.path.as_path()) || self.elsewhere.contains(&path) {
+        if path.parent() != Some(self.path.as_path()) {
             return Err(LocalRefusal::Refused);
         }
         Ok(if meta.is_dir() {
@@ -414,6 +419,28 @@ impl LocalDir {
         } else {
             LocalChild::Other(file, meta, path)
         })
+    }
+
+    /// Whether a file system that is not on this computer is mounted on `name`
+    /// in this folder, told before anything of it is opened. A volume may
+    /// ignore letter case and how an accent is written, as macOS does, so a
+    /// name that differs from the mount's in these alone is the mount too,
+    /// unless this folder lists both: then its volume tells them apart.
+    fn mounted(&self, name: &std::ffi::OsStr) -> bool {
+        self.elsewhere
+            .iter()
+            .filter(|at| at.parent() == Some(self.path.as_path()))
+            .filter_map(|at| at.file_name())
+            .any(|at| at == name || (folded(at) == folded(name) && !self.lists(&[at, name])))
+    }
+
+    /// Whether this folder surely has every one of `names`, spelled just so.
+    fn lists(&self, names: &[&std::ffi::OsStr]) -> bool {
+        // Opened anew: a folder passed through has no right to be read.
+        open_at(&self.handle, std::ffi::OsStr::new("."), Rights::Read)
+            .ok()
+            .and_then(|dir| names_in(&dir).ok())
+            .is_some_and(|listed| names.iter().all(|name| listed.iter().any(|(at, _)| at.as_os_str() == *name)))
     }
 
     /// Whether the folder is still where it was opened.
@@ -437,6 +464,24 @@ impl LocalDir {
         let names = names_in(&self.handle)?;
         if self.in_place() { Ok(names) } else { Err(std::io::ErrorKind::NotFound.into()) }
     }
+}
+
+/// `name` with everything dropped that a volume may not tell names apart by:
+/// letter case, how an accent is written, and the characters without a shape
+/// that HFS+ skips (Apple TN1150).
+fn folded(name: &std::ffi::OsStr) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let name = name.to_string_lossy();
+    let name: &str = &name;
+    name.nfd()
+        .filter(|c| {
+            !matches!(c, '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}')
+        })
+        // To upper case first: ß and ſ have a lower case of their own.
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfd()
+        .collect()
 }
 
 /// The path `file` was opened as, without a verbatim prefix.
@@ -700,7 +745,10 @@ fn link_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<Optio
 fn reparse_target(data: &[u8]) -> Option<String> {
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
-    // SubstituteNameOffset and SubstituteNameLength, in bytes.
+    // ReparseDataLength, which counts what follows the header it ends, then
+    // SubstituteNameOffset and SubstituteNameLength, all in bytes.
+    const DATA_LENGTH: usize = 4;
+    const HEADER: usize = 8;
     const NAME_OFFSET: usize = 8;
     const NAME_LENGTH: usize = 10;
     let two = |at: usize| Some(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]));
@@ -710,8 +758,13 @@ fn reparse_target(data: &[u8]) -> Option<String> {
         IO_REPARSE_TAG_SYMLINK => 20,
         _ => return None,
     };
-    let start = names + usize::from(two(NAME_OFFSET)?);
-    let name = data.get(start..start + usize::from(two(NAME_LENGTH)?))?;
+    let (offset, length) = (usize::from(two(NAME_OFFSET)?), usize::from(two(NAME_LENGTH)?));
+    // Both count whole UTF-16 units.
+    if offset % 2 != 0 || length % 2 != 0 {
+        return None;
+    }
+    let told = data.get(..HEADER + usize::from(two(DATA_LENGTH)?))?;
+    let name = told.get(names + offset..names + offset + length)?;
     let wide: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
     let target = String::from_utf16(&wide).ok()?;
     Some(match target.strip_prefix(r"\??\") {
@@ -1300,8 +1353,43 @@ mod tests {
         assert_eq!(place(&["Lib", "Sub"]), Some(LocalPlace::Found(real.join("Lib").join("Sub"))));
         let root = real.ancestors().last().unwrap().to_owned();
         assert!(LocalDir::root(&root, Rights::Pass, &vec![root.clone()].into()).is_none());
+        // Spelled otherwise than the mount it is that folder where the volume
+        // says so, and is refused by its name, before it is opened.
+        assert_eq!(lib.child(OsStr::new("share")).err(), Some(LocalRefusal::Refused));
+        assert!(lib.pass(OsStr::new("SHARE")).is_none());
+        assert_eq!(place(&["Lib", "share"]), Some(LocalPlace::Elsewhere));
+        assert_eq!(place(&["Lib", "SHARE", "Sub"]), Some(LocalPlace::Elsewhere));
+        // Another name that is not there is just missing.
+        assert_eq!(lib.child(OsStr::new("Shared")).err(), Some(LocalRefusal::Missing));
+        // Where the folder has both, they are two.
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::create_dir(real.join("Lib").join("share")).unwrap();
+            assert!(matches!(lib.child(OsStr::new("share")), Ok(LocalChild::Folder(_))));
+            assert!(lib.pass(OsStr::new("share")).is_some());
+            assert_eq!(place(&["Lib", "share"]), Some(LocalPlace::Found(real.join("Lib").join("share"))));
+            assert_eq!(place(&["Lib", "Share"]), Some(LocalPlace::Elsewhere));
+        }
         drop((lib, sub));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_is_folded_as_a_volume_may_fold_it() {
+        let same = |a: &str, b: &str| folded(a.as_ref()) == folded(b.as_ref());
+        for (a, b) in [
+            ("Share", "sHARE"),
+            ("Caf\u{e9}", "CAFE\u{301}"),
+            ("Stra\u{df}e", "STRASSE"),
+            ("\u{17f}hare", "share"),
+            ("sha\u{200d}re", "share"),
+            ("笔记", "笔记"),
+        ] {
+            assert!(same(a, b), "{a} {b}");
+        }
+        for (a, b) in [("Share", "Shared"), ("Cafe", "Caf\u{e9}"), ("笔记", "筆記")] {
+            assert!(!same(a, b), "{a} {b}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1345,6 +1433,14 @@ mod tests {
             assert_eq!(LocalDir::place(&dir.join("Absolute").join("Relative")), found(real.join("Lib").join("a.md")));
             assert_eq!(LocalDir::place(&dir.join("Loop")), None);
             assert_eq!(LocalDir::place(&dir.join("Dangling")), None);
+            // A `..` after a link leads out of where the link led.
+            std::fs::create_dir(dir.join("Lib").join("Private")).unwrap();
+            std::fs::create_dir(dir.join("Private")).unwrap();
+            symlink("Lib/Sub", dir.join("Deep")).unwrap();
+            assert_eq!(LocalDir::place(&dir.join("Deep").join("..").join("Private")), found(real.join("Lib").join("Private")));
+            assert_eq!(LocalDir::place(&dir.join("Deep").join("..")), found(real.join("Lib")));
+            assert_eq!(LocalDir::place(&dir.join("Lib").join("..").join("Private")), found(real.join("Private")));
+            assert_eq!(LocalDir::place(&dir.join("Gone").join("..").join("Lib")), None);
         }
         #[cfg(windows)]
         {
@@ -1384,6 +1480,8 @@ mod tests {
             }
             data.extend(b"C\0:\0");
             data.extend(wide);
+            let length = (data.len() - 8) as u16;
+            data[4..6].copy_from_slice(&length.to_le_bytes());
             data
         };
         for (tag, name, target) in [
@@ -1396,6 +1494,22 @@ mod tests {
         }
         let whole = data(0xA000_0003, r"\??\D:\Notes");
         assert_eq!(reparse_target(&whole[..whole.len() - 1]), None);
+        // What lies behind the length the data tells is no part of it, and an
+        // odd offset or length counts no UTF-16 units.
+        let with = |at: usize, value: u16| {
+            let mut data = whole.clone();
+            data[at..at + 2].copy_from_slice(&value.to_le_bytes());
+            data
+        };
+        let two = |at: usize| u16::from_le_bytes([whole[at], whole[at + 1]]);
+        let (told, length) = (two(4), two(10));
+        assert_eq!(reparse_target(&with(4, told)).as_deref(), Some(r"D:\Notes"));
+        assert_eq!(reparse_target(&with(4, told - 2)), None);
+        assert_eq!(reparse_target(&with(4, told + 2)), None);
+        assert_eq!(reparse_target(&with(8, 3)), None);
+        assert_eq!(reparse_target(&with(10, length - 1)), None);
+        let padded = [whole.as_slice(), &[0; 6]].concat();
+        assert_eq!(reparse_target(&padded).as_deref(), Some(r"D:\Notes"));
         assert_eq!(reparse_target(&data(0xA000_001D, "/mnt/d")), None);
         assert_eq!(reparse_target(&[]), None);
     }

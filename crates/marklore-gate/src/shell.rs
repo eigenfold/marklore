@@ -424,7 +424,7 @@ impl Shell {
         }
         self.sync_open_tab_roots(cx);
         self.follow_disk(cx);
-        crate::ai_settings::sync_access(self);
+        crate::ai_settings::sync_access_and_tell(self, cx);
         self.schedule_session_save(cx);
     }
 
@@ -1522,7 +1522,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        crate::ai_settings::sync_access(self);
+        crate::ai_settings::sync_access_and_tell(self, cx);
         if other_formats_changed {
             if let Err(e) = self.desktop.set_other_formats(next.other_formats) {
                 self.show_toast(e, false, cx);

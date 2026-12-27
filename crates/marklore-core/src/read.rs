@@ -384,7 +384,7 @@ pub(crate) fn has_active_ref_defs() -> bool {
     REF_DEFS.with(|r| r.borrow().as_ref().is_some_and(|d| !d.is_empty()))
 }
 
-pub(crate) fn lookup_active_ref_def(label: &str) -> Option<(Arc<str>, String)> {
+pub(crate) fn lookup_active_ref_def(label: &str) -> Option<(Arc<str>, Arc<str>)> {
     REF_DEFS.with(|r| r.borrow().as_ref().and_then(|defs| defs.entry(label)).cloned())
 }
 
@@ -657,6 +657,61 @@ fn parse_blocks_depth_inner(
         }
         return vec![cols];
     }
+    with_events(text, |events| {
+        let containers = crate::columns::Containers::new(text);
+        let cx = BlockCx::new(&containers);
+        let mut i = 0;
+        let mut out = Vec::new();
+        while i < events.len() {
+            i = read_block_into(text, events, i, quote_depth, 0, &cx, &mut out, heading_spans.as_deref_mut());
+        }
+        crate::details::fold_blocks(out)
+    })
+}
+
+/// Where in `text` the links have what follows their text, front to back: the
+/// target and title of one, or the label it is defined by. Those in an inline
+/// footnote and in the summary of a fold, which are read on their own, too.
+pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
+    let mut tails = Vec::new();
+    // The texts still to read, each with its place in `text`.
+    let mut texts = vec![(0, Cow::Borrowed(text))];
+    while let Some((at, text)) = texts.pop() {
+        with_events(&text, |events| {
+            for (i, (event, range)) in events.iter().enumerate() {
+                match event {
+                    Event::End(TagEnd::Link) => {
+                        // The last thing in the link, or the link when it has none.
+                        let from = match &events[i - 1] {
+                            (Event::Start(_), link) => link.start,
+                            (_, last) => last.end,
+                        };
+                        tails.push(at + from..at + range.end);
+                    }
+                    Event::DisplayMath(_) => {
+                        if let Some(body) = crate::footnotes::parse_inline_footnote(&text[range.clone()]) {
+                            texts.push((at + range.start + "^[".len(), Cow::Owned(body.to_owned())));
+                        }
+                    }
+                    Event::Start(Tag::HtmlBlock) => {
+                        let html = &text[range.start..trim_breaks(&text, range.start, range.end)];
+                        if let Some((head, summary, _)) = crate::details::match_open(html) {
+                            texts.push((at + range.start + head.len(), Cow::Owned(summary)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    tails.sort_by_key(|tail| tail.start);
+    tails
+}
+
+/// Hands `read` what the Markdown parser finds in `text`, each with its byte
+/// range there. The masks that [`cow`] and the formulas ask for are in force
+/// until `read` returns.
+fn with_events<R>(text: &str, read: impl FnOnce(&[(Event, Range<usize>)]) -> R) -> R {
     struct ParseGuard {
         outer_pipe: Option<char>,
         outer_math: Option<HashMap<usize, MathToken>>,
@@ -708,14 +763,7 @@ fn parse_blocks_depth_inner(
     } else {
         Parser::new_ext(parse_src, options()).into_offset_iter().collect()
     };
-    let containers = crate::columns::Containers::new(text);
-    let cx = BlockCx::new(&containers);
-    let mut i = 0;
-    let mut out = Vec::new();
-    while i < events.len() {
-        i = read_block_into(text, &events, i, quote_depth, 0, &cx, &mut out, heading_spans.as_deref_mut());
-    }
-    crate::details::fold_blocks(out)
+    read(&events)
 }
 
 /// Index just after the End matching the Start at `i`.

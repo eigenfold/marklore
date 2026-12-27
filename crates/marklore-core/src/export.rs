@@ -2647,7 +2647,7 @@ fn render_inlines_with(
                 let spec = ImageSpec {
                     src: unmask(dest_url, marker).into(),
                     alt,
-                    title: (!t.is_empty()).then_some(t),
+                    title: (!t.is_empty()).then(|| t.into()),
                     width: None,
                 };
                 out.push_str(&ctx.resolve_and_render_img_with_height(&spec, None)?);

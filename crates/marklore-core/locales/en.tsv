@@ -817,6 +817,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 新建这篇笔记	Create this note
 新建页面	New page
 新文件夹名称	New folder name
+新的 AI 读取范围还没有生效，AI 仍可能读到已关闭或排除的内容；Marklore 会继续重试	The new limits on what AI may read are not in effect yet, so AI may still read what you turned off or left out; Marklore keeps trying
 新笔记自带属性	New notes start with properties
 新页面名称	New page name
 无序列表	Bulleted list
