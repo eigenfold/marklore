@@ -1045,10 +1045,10 @@ impl Editor {
                 Some(self.doc.copy_read_all_rendered(
                     self.prop_card.unfolded,
                     self.prop_card.more_open,
-                    &|path| self.sorted_order(path),
+                    &|path| self.sorted_order(path).map(|o| o.to_vec()),
                 ))
             } else {
-                Some(self.doc.copy_node_rendered(p, &|path| self.sorted_order(path)))
+                Some(self.doc.copy_node_rendered(p, &|path| self.sorted_order(path).map(|o| o.to_vec())))
             }
         } else {
             self.selection_range().map(|r| {
@@ -1056,7 +1056,7 @@ impl Editor {
                     &r,
                     self.prop_card.unfolded,
                     self.prop_card.more_open,
-                    &|p| self.sorted_order(p),
+                    &|p| self.sorted_order(p).map(|o| o.to_vec()),
                 )
             })
         }

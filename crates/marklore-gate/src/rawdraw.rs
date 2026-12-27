@@ -19,7 +19,7 @@ use gpui::{
 use marklore_core::edit::{ATOM, Flat, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::model::plain;
-use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView, TableView};
+use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView};
 use marklore_core::refdefs::RefDefs;
 use marklore_core::{Block, Inline, Marks, RawKind};
 
@@ -71,17 +71,6 @@ pub(super) enum PreparedQuoteBlock {
         math_flat: Option<Rc<Flat>>,
     },
     Other(Block),
-}
-
-pub(super) struct PreparedTable {
-    pub(super) source: String,
-    pub(super) align: Vec<Align>,
-    pub(super) header: Vec<Vec<Inline>>,
-    pub(super) rows: Vec<Vec<Vec<Inline>>>,
-    pub(super) has_images: bool,
-    pub(super) has_inline_footnotes: bool,
-    pub(super) header_is_blank: bool,
-    pub(super) first_col_row_header: bool,
 }
 
 #[derive(Clone)]
@@ -257,23 +246,17 @@ fn cell_has_inline_footnote(inlines: &[Inline]) -> bool {
 }
 
 fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
+    // A table is read once, for its cells (`cell::grid`) and its drawing.
+    if kind == RawKind::Table
+        && let Some(grid) = with_active_ref_defs(|| marklore_core::cell::grid(source))
+        && let Some(view) = &grid.view
+    {
+        return PreparedView::Table(Rc::new(PreparedTable::new(Rc::clone(view), Some(&grid.table))));
+    }
     with_active_ref_defs(|| match rawview::parse(kind, source) {
-        RawView::Table(TableView { align, header, rows }) => {
+        RawView::Table(view) => {
             let shape = marklore_core::table::Table::parse(source);
-            let has_images = header.iter().chain(rows.iter().flatten()).any(|cell| crate::tablewidths::holds_image(cell));
-            let has_inline_footnotes = header.iter().chain(rows.iter().flatten()).any(|cell| cell_has_inline_footnote(cell));
-            let header_is_blank = shape.as_ref().is_some_and(|t| t.header_is_blank());
-            let first_col_row_header = shape.as_ref().is_some_and(|t| t.first_column_is_row_header());
-            PreparedView::Table(Rc::new(PreparedTable {
-                source: source.to_string(),
-                align,
-                header,
-                rows,
-                has_images,
-                has_inline_footnotes,
-                header_is_blank,
-                first_col_row_header,
-            }))
+            PreparedView::Table(Rc::new(PreparedTable::new(Rc::new(view), shape.as_ref())))
         }
         RawView::Quote(blocks) => PreparedView::Quote(prepare_quote_blocks(blocks)),
         RawView::Code { lang, code } => PreparedView::Code {
@@ -874,17 +857,17 @@ pub fn render_with_hits(
     hits: Option<&RawHitMap>,
     table_hits: Option<&TableHits>,
     cells: Option<crate::tablecell::CellBox>,
-    order: Option<&[usize]>,
     code_box: Option<CodeRenderer>,
     window: &mut Window,
 ) -> Option<AnyElement> {
     render_with_marks(
         max_width, path, kind, source, style, formulas, images, hits, None,
-        table_hits, cells, order, code_box, None, None, window,
+        table_hits, cells, None, code_box, None, None, window,
     )
 }
 
 /// Renders a `Block::Raw` block with optional search hits and AI marks.
+/// `note` is the block as a table of the note, already read.
 #[allow(clippy::too_many_arguments)]
 pub fn render_with_marks(
     max_width: Pixels,
@@ -898,7 +881,7 @@ pub fn render_with_marks(
     marks: Option<&RawMarksCtx<'_>>,
     table_hits: Option<&TableHits>,
     cells: Option<crate::tablecell::CellBox>,
-    order: Option<&[usize]>,
+    note: Option<&NoteTable>,
     code_box: Option<CodeRenderer>,
     html_sel: Option<html::HtmlSelectCtx>,
     table_pins: Option<TablePins>,
@@ -909,7 +892,11 @@ pub fn render_with_marks(
     let mut fn_occ: HashMap<(TextPath, String), usize> = HashMap::new();
     // A table of the note: where its rows and columns are laid out is kept
     // for the context menu (`TableHits`).
-    let view = (kind == RawKind::Table || kind == RawKind::Code).then(|| cached_view(kind, source));
+    let view = match note {
+        Some(note) => Some(Rc::clone(&note.view)),
+        None => (kind == RawKind::Table || kind == RawKind::Code).then(|| cached_view(kind, source)),
+    };
+    let order = note.and_then(|note| note.sorted.as_ref()).map(|sorted| Rc::clone(&sorted.order));
     let out = with_active_ref_defs(|| match (kind, view.as_deref(), table_hits, code_box) {
         (_, Some(PreparedView::Table(table)), sink, _) if sink.is_some() || cells.is_some() => {
             let record = sink.map(|s| (s.clone(), path.clone()));
@@ -2588,8 +2575,11 @@ pub(crate) mod hscroll;
 pub(crate) mod codetoolbar;
 mod table;
 use html::{HtmlBox, render_html_blocks, render_html_flow};
-use table::{cell_images, render_table};
+use table::{PreparedTable, cell_images, render_table};
 pub use table::{TableBoxes, TableHits, TablePins};
+pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_table};
+#[cfg(test)]
+pub(crate) use table::table_work;
 #[cfg(feature = "shot")]
 pub use table::table_cell_center;
 

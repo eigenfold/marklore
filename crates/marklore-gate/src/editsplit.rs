@@ -1342,7 +1342,7 @@ fn preview_dblclick_excluded(ed: &Editor, pos: Point<Pixels>, cx: &App) -> bool 
             && on_head.as_ref() == Some(&table)
         {
             let mut right = head.left();
-            for &w in &boxes.cols {
+            for &w in boxes.cols.iter() {
                 right += w;
                 if sort_button_hit_bounds(right, head.top(), head.bottom()).contains(&pos) {
                     return true;

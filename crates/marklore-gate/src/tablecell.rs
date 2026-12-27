@@ -15,6 +15,8 @@
 //! (`handlePaste`). The text itself is edited through the tree
 //! (`marklore_core::cell`).
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, MouseButton, MouseDownEvent, Pixels, TextAlign, Window, div, point, px};
 use marklore_core::cell::CellRect;
@@ -22,6 +24,8 @@ use marklore_core::edit::{Caret, TextPath};
 use marklore_core::table::TableEdit;
 
 use crate::editor::Editor;
+use crate::rawdraw::{CaretCells, NoteTable};
+use crate::tablesort::RowOrder;
 use crate::textblock::{TextBlock, TextStyle};
 
 /// Draws one cell's text.
@@ -97,7 +101,7 @@ fn is_multi_row_paste(parsed_cells: Option<&[Vec<marklore_core::cell::PastedCell
 fn apply_sorted_selection_paste(
     doc: &mut marklore_core::Document,
     sel: &CellRect,
-    order: &[usize],
+    order: &RowOrder,
     cells: &[Vec<marklore_core::cell::PastedCell>],
 ) -> bool {
     let Some(first_row) = cells.first().filter(|r| !r.is_empty()) else {
@@ -116,7 +120,7 @@ fn apply_sorted_selection_paste(
 /// displayed order (`order`, or written order when `None`).
 pub(crate) fn cell_rect_contains(
     rect: &CellRect,
-    order: Option<&[usize]>,
+    order: Option<&RowOrder>,
     row: usize,
     col: usize,
 ) -> bool {
@@ -135,7 +139,7 @@ pub(crate) fn cell_rect_contains(
 }
 
 /// The written row indices selected by `rect`, in displayed order.
-pub(crate) fn selected_written_rows(rect: &CellRect, order: Option<&[usize]>) -> Vec<usize> {
+pub(crate) fn selected_written_rows(rect: &CellRect, order: Option<&RowOrder>) -> Vec<usize> {
     match order {
         Some(ord) => {
             let a = crate::tablesort::shown_row(ord, rect.anchor.0);
@@ -173,11 +177,32 @@ impl Editor {
             .collect()
     }
 
+    /// The table at `table` as this version of the note has it, for the
+    /// frames that draw it: its text, its cells and how it is sorted are
+    /// looked up once for a version, not once for a frame.
+    pub(crate) fn note_table(&self, table: &TextPath) -> Option<Rc<NoteTable>> {
+        let source = crate::tablesort::source_of(&self.doc, table)?;
+        let version = crate::rawdraw::NoteVersion {
+            doc_rev: self.doc_rev(),
+            table_writes: self.doc.table_writes(),
+            sort_clicks: self.table_sorts.clicks(),
+            cjk_emphasis: marklore_core::read::cjk_emphasis(),
+        };
+        Some(crate::rawdraw::note_table(&self.table_hits, table, version, || {
+            let (ref_defs, footnotes) = (self.doc.ref_defs_arc().clone(), self.footnotes.clone());
+            crate::rawdraw::with_doc_ctx(Some(ref_defs), Some(footnotes), self.modes.is_read(), || {
+                let cells = self.doc.table_cells(table).zip(self.doc.cell_texts(table));
+                let cells = cells.map(|((rows, cols), texts)| CaretCells { rows, cols, texts: Rc::new(texts) });
+                NoteTable::new(source, cells, self.sorted_rows(table))
+            })
+        }))
+    }
+
     /// The cells of the table at `table` drawn as text blocks taking a caret,
     /// when its cells read as markdown-it reads them.
     pub(crate) fn cell_renderer(&self, this: &Entity<Editor>, table: &TextPath) -> Option<CellBox> {
-        let (rows, cols) = self.doc.table_cells(table)?;
-        let texts = self.doc.cell_texts(table)?;
+        let note = self.note_table(table)?;
+        let CaretCells { rows, cols, texts } = note.cells.clone()?;
         let selected = self.cells.sel.clone().filter(|s| s.table == *table);
         // A header and body rows: the header cells carry the sort button.
         let sortable = rows > 1;
@@ -190,9 +215,8 @@ impl Editor {
             caret_in_header,
             Some(header_texts.iter().map(String::as_str)),
         );
-        let sorted_rows = self.sorted_rows(table);
-        let sorted = sorted_rows.as_ref().map(|s| (s.column, s.direction));
-        let sort_order = sorted_rows.map(|s| s.order.clone());
+        let sorted = note.sorted.as_ref().map(|s| (s.column, s.direction));
+        let sort_order = note.sorted.as_ref().map(|s| Rc::clone(&s.order));
         let paint_rev = self.doc_rev();
         let (editor, table) = (this.clone(), table.clone());
         let pop_target = self.math_pop.as_ref().and_then(|pop| match &pop.target {
@@ -1024,7 +1048,7 @@ mod tests {
     #[test]
     fn sorted_cell_rect_maps_non_contiguous_written_rows_in_display_order() {
         // Displayed order of body rows: written body 1 (row 2), written body 2 (row 3), written body 0 (row 1).
-        let order = [1, 2, 0];
+        let order = RowOrder::new(vec![1, 2, 0]);
         let rect = CellRect {
             table: TextPath::top(1),
             anchor: (2, 0), // shown row 1 (Alice)
@@ -1102,7 +1126,7 @@ mod tests {
         let mut doc = marklore_core::Document::open(
             "| Name | Score |\n| --- | --- |\n| Charlie | 3 |\n| Alice | 1 |\n| Bob | 2 |\n",
         );
-        let order = [1, 2, 0]; // shown: row 2 (Alice), row 3 (Bob), row 1 (Charlie)
+        let order = RowOrder::new(vec![1, 2, 0]); // shown: row 2 (Alice), row 3 (Bob), row 1 (Charlie)
         let non_contig = CellRect {
             table: TextPath::top(0),
             anchor: (3, 0), // Bob
@@ -1166,7 +1190,7 @@ mod tests {
                         e.set_mode(crate::modes::Mode::Edit, w, cx);
                         if sorted {
                             e.sort_table(&TextPath::top(0), 0, cx);
-                            assert_eq!(e.sorted_order(&TextPath::top(0)), Some(vec![1, 2, 0]));
+                            assert_eq!(e.sorted_order(&TextPath::top(0)).as_deref(), Some(&RowOrder::new(vec![1, 2, 0])));
                         }
                         e.caret = Caret { path: TextPath { cell: Some((last_shown, 1)), ..TextPath::top(0) }, at: 0 };
                         e.cell_below(cx);

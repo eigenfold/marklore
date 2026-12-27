@@ -11,9 +11,13 @@
 //! out itself (at most 12 columns, no images), else the browser's layout
 //! between the columns' narrowest and natural widths.
 
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use gpui::{App, Pixels, Window, px};
 use marklore_core::Inline;
-use marklore_core::edit::Flat;
+use marklore_core::edit::{Flat, TextPath};
 use marklore_core::tablesort::cell_text;
 use marklore_core::tablewidths::{
     WidthOption, auto_layout, choose_column_widths, costs_by_width, readable_cell_min, reading_step,
@@ -21,17 +25,30 @@ use marklore_core::tablewidths::{
 };
 
 use crate::images::ImageContext;
+use crate::rawdraw::FnOccMap;
 use crate::textblock::{
-    Formulas, TextStyle, layout_unwrapped_with_footnotes, layout_with_footnotes,
+    Formulas, TextStyle, layout_unwrapped_with_footnotes_at, layout_with_footnotes_at,
 };
 
-/// A table's cell padding and column widths.
+/// A table's cell padding and column widths, and what its rows measured on
+/// the way to them (the header first).
 pub(crate) struct Columns {
     pub pad_x: Pixels,
     pub pad_y: Pixels,
     /// A header cell's padding at its end (room for the sort button).
     pub pad_end: Pixels,
-    pub boxes: Vec<Pixels>,
+    pub boxes: Rc<Vec<Pixels>>,
+    pub measures: Vec<RowMeasure>,
+}
+
+impl Columns {
+    /// Whether a cell has the same box in both.
+    pub(crate) fn same_boxes(&self, other: &Columns) -> bool {
+        self.pad_x == other.pad_x
+            && self.pad_y == other.pad_y
+            && self.pad_end == other.pad_end
+            && self.boxes == other.boxes
+    }
 }
 
 /// `--pad-table-cell`: `(vertical, horizontal)` in ems.
@@ -57,6 +74,22 @@ struct Measure {
     length: usize,
 }
 
+/// What the cells of one row measure. The next layout of the table takes it
+/// over for a row that stayed as it was.
+pub(crate) struct RowMeasure {
+    cells: Rc<Vec<Measure>>,
+    /// The heights asked for, by column and text width.
+    heights: RefCell<HashMap<(usize, u32), f32>>,
+}
+
+/// A cell's place, for the numbers of the footnotes in it: its path, and how
+/// many of each came before it under that path.
+#[derive(Clone, Copy)]
+struct CellAt<'a> {
+    path: &'a TextPath,
+    before: &'a [(String, usize)],
+}
+
 /// One cell's content, kept to measure it again at other widths.
 enum Content {
     Runs(gpui::SharedString, Vec<gpui::TextRun>),
@@ -75,15 +108,19 @@ fn content(inlines: &[Inline], style: &TextStyle, caret_cells: bool) -> Content 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure(
     inlines: &[Inline],
     content: &Content,
+    at: CellAt,
     style: &TextStyle,
     image_room: Pixels,
     images: Option<(&ImageContext, &App)>,
     formulas: &Formulas,
     window: &mut Window,
 ) -> Measure {
+    #[cfg(test)]
+    crate::rawdraw::table_work::count(|w| w.cells_measured += 1);
     let length = cell_text(inlines).encode_utf16().count();
     match content {
         Content::Empty => Measure { natural: 0.0, narrowest: 0.0, atomic: 0.0, length },
@@ -118,7 +155,7 @@ fn measure(
         }
         Content::Rich(flat) => {
             let layout = crate::rawdraw::with_active_footnotes(|fns| {
-                layout_unwrapped_with_footnotes(flat, style, image_room, formulas, images, fns, window)
+                layout_unwrapped_with_footnotes_at(flat, style, image_room, formulas, images, fns, Some(at.path), at.before, window)
             });
             let (natural, narrowest, atomic) = layout.intrinsic_widths(flat);
             Measure { natural: f32::from(natural), narrowest: f32::from(narrowest), atomic: f32::from(atomic), length }
@@ -136,7 +173,7 @@ fn own_lines(content: &Content) -> usize {
 }
 
 /// The height of a cell's text laid out `width` wide.
-fn height(content: &Content, style: &TextStyle, width: f32, formulas: &Formulas, window: &mut Window) -> f32 {
+fn height(content: &Content, at: CellAt, style: &TextStyle, width: f32, formulas: &Formulas, window: &mut Window) -> f32 {
     let line = f32::from(style.size) * style.line_height;
     match content {
         Content::Empty => line,
@@ -150,7 +187,7 @@ fn height(content: &Content, style: &TextStyle, width: f32, formulas: &Formulas,
         Content::Rich(flat) => {
             let width = if width > 0.0 { px(width.max(1.0)) } else { Pixels::MAX };
             let h = crate::rawdraw::with_active_footnotes(|fns| {
-                layout_with_footnotes(flat, style, width, formulas, fns, window).height
+                layout_with_footnotes_at(flat, style, width, formulas, fns, Some(at.path), at.before, window).height
             });
             f32::from(h).max(line)
         }
@@ -168,12 +205,17 @@ pub(crate) fn holds_image(inlines: &[Inline]) -> bool {
     })
 }
 
-/// The columns of a table with `header` and `rows` (each row's cells, the
-/// header's count of columns `ncols`), drawn in a frame whose columns may
-/// take `max_table_w` and whose box takes `outer` (borders included, the
-/// width Electron's `available` is taken from).
+/// The columns of the table at `path` with `header` and `rows` (each row's
+/// cells, the header's count of columns `ncols`), drawn in a frame whose
+/// columns may take `max_table_w` and whose box takes `outer` (borders
+/// included, the width Electron's `available` is taken from). `kept` has what
+/// each row that stayed as it was measured in the table's last layout (the
+/// header first); only the others are measured. `fn_occ_map` has the inline
+/// footnotes counted before a cell, for a table inside another block.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn columns(
+    path: &TextPath,
+    kept: &[Option<&RowMeasure>],
     header: &[Vec<Inline>],
     rows: &[Vec<Vec<Inline>>],
     ncols: usize,
@@ -186,6 +228,7 @@ pub(crate) fn columns(
     cell_style: &TextStyle,
     header_style: &TextStyle,
     formulas: &Formulas,
+    fn_occ_map: Option<&FnOccMap>,
     window: &mut Window,
 ) -> Columns {
     // Device-pixel rounding adapted from `gpui-kit` (`crates/base/src/text/node.rs:4284`, Apache-2.0).
@@ -209,16 +252,43 @@ pub(crate) fn columns(
         pad_x + end + border
     };
     let nrows = rows.len() + 1;
-    let contents: Vec<Vec<Content>> =
-        (0..nrows).map(|r| (0..ncols).map(|c| content(cell(r, c), style_of(r), caret_cells)).collect()).collect();
-    let measures: Vec<Vec<Measure>> = (0..nrows)
+    let cell_path = |r: usize, c: usize| TextPath { cell: Some((r, c)), ..path.clone() };
+    let before = |r: usize, c: usize| -> &[(String, usize)] {
+        fn_occ_map.and_then(|m| m.get(&(r, c))).map_or(&[][..], |(_, before)| before.as_slice())
+    };
+    let contents: Vec<OnceCell<Content>> = (0..nrows * ncols).map(|_| OnceCell::new()).collect();
+    let content_of = |r: usize, c: usize| contents[r * ncols + c].get_or_init(|| content(cell(r, c), style_of(r), caret_cells));
+    let rows_measured: Vec<RowMeasure> = (0..nrows)
         .map(|r| {
-            (0..ncols).map(|c| {
-                let image_room = max_table_w - px(pads(r, c));
-                measure(cell(r, c), &contents[r][c], style_of(r), image_room, images, formulas, window)
-            }).collect()
+            let cells = match kept[r] {
+                Some(row) => Rc::clone(&row.cells),
+                None => Rc::new(
+                    (0..ncols)
+                        .map(|c| {
+                            let image_room = max_table_w - px(pads(r, c));
+                            let at = CellAt { path: &cell_path(r, c), before: before(r, c) };
+                            measure(cell(r, c), content_of(r, c), at, style_of(r), image_room, images, formulas, window)
+                        })
+                        .collect(),
+                ),
+            };
+            RowMeasure { cells, heights: RefCell::default() }
         })
         .collect();
+    let measures: Vec<Rc<Vec<Measure>>> = rows_measured.iter().map(|row| Rc::clone(&row.cells)).collect();
+    // The height of a cell's text laid out `width` wide, as the last layout
+    // of the row found it if it asked for the same width.
+    let height_at = |r: usize, c: usize, width: f32, window: &mut Window| -> f32 {
+        let key = (c, width.to_bits());
+        let now = rows_measured[r].heights.borrow().get(&key).copied();
+        let known = now.or_else(|| kept[r].and_then(|row| row.heights.borrow().get(&key).copied()));
+        let h = known.unwrap_or_else(|| {
+            let at = CellAt { path: &cell_path(r, c), before: before(r, c) };
+            height(content_of(r, c), at, style_of(r), width, formulas, window)
+        });
+        rows_measured[r].heights.borrow_mut().insert(key, h);
+        h
+    };
 
     // Keep each column at least as wide as its longest unbreakable word/atom
     // (CSS min-content, floored at 2.5em) and give CJK text cells a readable
@@ -256,90 +326,94 @@ pub(crate) fn columns(
     let to_f64 = |v: &[f32]| v.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>();
     let native: Vec<f32> =
         auto_layout(&to_f64(&native_min), &to_f64(&natural_box), f64::from(width), full).into_iter().map(|w| w as f32).collect();
-    let done = |boxes: Vec<f32>| Columns { pad_x: px(pad_x), pad_y: px(pad_y), pad_end: px(pad_end), boxes: boxes.into_iter().map(px).collect() };
-
     // Electron's reading widths (`optimizeTable`).
-    let available = (f32::from(outer) - 4.0).floor();
-    if ncols == 0 || ncols > 12 || available < 100.0 || has_images {
-        return done(native);
-    }
-    let samples: Vec<Vec<usize>> = (0..ncols)
-        .map(|c| sample_rows(&(0..nrows).map(|r| measures[r][c].length).collect::<Vec<_>>()))
-        .collect();
-    if samples.iter().enumerate().map(|(c, rs)| rs.iter().map(|&r| measures[r][c].length).sum::<usize>()).sum::<usize>() > 50000 {
-        return done(native);
-    }
-    let minimum: Vec<f64> = (0..ncols)
-        .map(|c| {
-            samples[c]
-                .iter()
-                .map(|&r| f64::from(min_content(r, c) + pads(r, c)) + 2.0)
-                .fold(f64::from(native_min[c]), f64::max)
-        })
-        .collect();
-    let natural: Vec<f64> = (0..ncols)
-        .map(|c| {
-            samples[c]
-                .iter()
-                .map(|&r| f64::from(measures[r][c].natural + pads(r, c)) + 2.0)
-                .fold(0.0, f64::max)
-                .max(minimum[c])
-        })
-        .collect();
-    let available = f64::from(available);
-    if natural.iter().sum::<f64>() <= available {
-        return done(native);
-    }
-    let fill = |widths: &[f64]| -> Vec<f32> {
-        let sum: f64 = widths.iter().sum();
-        widths.iter().map(|w| (w / sum * f64::from(width)) as f32).collect()
-    };
-    if minimum.iter().sum::<f64>() > available {
-        // Electron gives the narrowest widths and lets the table scroll sideways.
-        return done(overflow_widths(&minimum, &native_min));
-    }
-    let step = reading_step(available);
-    let choices = width_choices(&minimum, &natural, &to_f64(&native), available, step);
-    let line = |r: usize| f32::from(style_of(r).size) * style_of(r).line_height;
-    let mut options: Vec<Vec<WidthOption>> = Vec::with_capacity(ncols);
-    for c in 0..ncols {
-        let mut list: Vec<WidthOption> = choices[c].iter().map(|&width| WidthOption { width, cost: 0 }).collect();
-        for &r in &samples[c] {
-            // Laying a cell out is what costs here (key caps, formulas).
-            let unwrapped = |w: f64| w as f32 - pads(r, c) > measures[r][c].natural + 1.0;
-            if choices[c].iter().all(|&w| unwrapped(w)) {
-                continue;
-            }
-            let base = height(&contents[r][c], style_of(r), 0.0, formulas, window);
-            let tall = base > own_lines(&contents[r][c]) as f32 * line(r) + 1.0;
-            let cost = |w: f64| {
-                if unwrapped(w) {
-                    return 0;
-                }
-                let h = height(&contents[r][c], style_of(r), w as f32 - pads(r, c), formulas, window);
-                ((h - base) / line(r)).round().max(0.0) as u32
-            };
-            // Two tall formulas can share a line in a narrow cell and stand on
-            // one each in a wider one: such a cell can grow with its width.
-            let costs: Vec<u32> = if tall { choices[c].iter().copied().map(cost).collect() } else { costs_by_width(&choices[c], cost) };
-            for (option, cost) in list.iter_mut().zip(costs) {
-                option.cost += cost;
-            }
+    let reading = |window: &mut Window| -> Option<Vec<f32>> {
+        let available = (f32::from(outer) - 4.0).floor();
+        if ncols == 0 || ncols > 12 || available < 100.0 || has_images {
+            return None;
         }
-        options.push(list);
-    }
-    let Some(chosen) = choose_column_widths(&options, available, step) else { return done(native) };
-    let reading = fill(&chosen);
-    // Not a taller table than the browser's own layout for fewer breaks.
-    let table_height = |boxes: &[f32], window: &mut Window| -> f32 {
-        (0..nrows)
-            .map(|r| (0..ncols).map(|c| height(&contents[r][c], style_of(r), boxes[c] - pads(r, c), formulas, window)).fold(0.0, f32::max))
-            .sum()
+        let samples: Vec<Vec<usize>> = (0..ncols)
+            .map(|c| sample_rows(&(0..nrows).map(|r| measures[r][c].length).collect::<Vec<_>>()))
+            .collect();
+        if samples.iter().enumerate().map(|(c, rs)| rs.iter().map(|&r| measures[r][c].length).sum::<usize>()).sum::<usize>() > 50000 {
+            return None;
+        }
+        let minimum: Vec<f64> = (0..ncols)
+            .map(|c| {
+                samples[c]
+                    .iter()
+                    .map(|&r| f64::from(min_content(r, c) + pads(r, c)) + 2.0)
+                    .fold(f64::from(native_min[c]), f64::max)
+            })
+            .collect();
+        let natural: Vec<f64> = (0..ncols)
+            .map(|c| {
+                samples[c]
+                    .iter()
+                    .map(|&r| f64::from(measures[r][c].natural + pads(r, c)) + 2.0)
+                    .fold(0.0, f64::max)
+                    .max(minimum[c])
+            })
+            .collect();
+        let available = f64::from(available);
+        if natural.iter().sum::<f64>() <= available {
+            return None;
+        }
+        let fill = |widths: &[f64]| -> Vec<f32> {
+            let sum: f64 = widths.iter().sum();
+            widths.iter().map(|w| (w / sum * f64::from(width)) as f32).collect()
+        };
+        if minimum.iter().sum::<f64>() > available {
+            // Electron gives the narrowest widths and lets the table scroll sideways.
+            return Some(overflow_widths(&minimum, &native_min));
+        }
+        let step = reading_step(available);
+        let choices = width_choices(&minimum, &natural, &to_f64(&native), available, step);
+        let line = |r: usize| f32::from(style_of(r).size) * style_of(r).line_height;
+        let mut options: Vec<Vec<WidthOption>> = Vec::with_capacity(ncols);
+        for c in 0..ncols {
+            let mut list: Vec<WidthOption> = choices[c].iter().map(|&width| WidthOption { width, cost: 0 }).collect();
+            for &r in &samples[c] {
+                // Laying a cell out is what costs here (key caps, formulas).
+                let unwrapped = |w: f64| w as f32 - pads(r, c) > measures[r][c].natural + 1.0;
+                if choices[c].iter().all(|&w| unwrapped(w)) {
+                    continue;
+                }
+                let base = height_at(r, c, 0.0, window);
+                let tall = base > own_lines(content_of(r, c)) as f32 * line(r) + 1.0;
+                let cost = |w: f64| {
+                    if unwrapped(w) {
+                        return 0;
+                    }
+                    let h = height_at(r, c, w as f32 - pads(r, c), window);
+                    ((h - base) / line(r)).round().max(0.0) as u32
+                };
+                // Two tall formulas can share a line in a narrow cell and stand on
+                // one each in a wider one: such a cell can grow with its width.
+                let costs: Vec<u32> = if tall { choices[c].iter().copied().map(cost).collect() } else { costs_by_width(&choices[c], cost) };
+                for (option, cost) in list.iter_mut().zip(costs) {
+                    option.cost += cost;
+                }
+            }
+            options.push(list);
+        }
+        let reading = fill(&choose_column_widths(&options, available, step)?);
+        // Not a taller table than the browser's own layout for fewer breaks.
+        let table_height = |boxes: &[f32], window: &mut Window| -> f32 {
+            (0..nrows)
+                .map(|r| (0..ncols).map(|c| height_at(r, c, boxes[c] - pads(r, c), window)).fold(0.0, f32::max))
+                .sum()
+        };
+        (table_height(&reading, window) <= table_height(&native, window) + 2.0).then_some(reading)
     };
-    if table_height(&reading, window) > table_height(&native, window) + 2.0 {
-        return done(native);
+    let boxes = reading(window).unwrap_or(native);
+    Columns {
+        pad_x: px(pad_x),
+        pad_y: px(pad_y),
+        pad_end: px(pad_end),
+        boxes: Rc::new(boxes.into_iter().map(px).collect()),
+        measures: rows_measured,
     }
-    done(reading)
 }
 
 fn overflow_widths(minimum: &[f64], native_min: &[f32]) -> Vec<f32> {

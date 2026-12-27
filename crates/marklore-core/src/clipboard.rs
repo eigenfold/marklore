@@ -2064,6 +2064,7 @@ impl Document {
             self.cell_trees.remove(&written);
         }
         self.tables.insert(written, table);
+        self.table_writes += 1;
         Some(())
     }
 

@@ -44,7 +44,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     .map(|(p, b)| {
                         let ys: Vec<String> = (0..b.row_count()).filter_map(|i| b.row_bounds(i)).map(|r| format!("{:.0}+{:.0}", f32::from(r.origin.y), f32::from(r.size.height))).collect();
                         let ws: Vec<String> = b.cols.iter().map(|w| format!("{:.0}", f32::from(*w))).collect();
-                        let order = if b.order.iter().enumerate().all(|(i, &o)| i == o) { String::new() } else { format!(" order {:?}", b.order) };
+                        let order = if b.order.iter().enumerate().all(|(i, &o)| i == o) { String::new() } else { format!(" order {:?}", b.order.to_vec()) };
                         format!("{}{:?} rows {} cols {}{}", p.block, p.steps, ys.join(","), ws.join(","), order)
                     })
                     .collect();

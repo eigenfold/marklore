@@ -296,3 +296,77 @@ fn nested_section_fold_keeps_index_row_width_equal_to_rest() {
         motion::fold_finish_all(ed.entity_id(), false);
     });
 }
+
+#[cfg(feature = "shot")]
+#[test]
+fn a_long_table_after_a_list_of_pages_is_drawn_where_it_is_scrolled_to() {
+    let folder = PathBuf::from("Folder");
+    let pages: Vec<String> = (1..=8).map(|n| format!("p{n}.md")).collect();
+    let mut src = String::from("# Folder\n\n");
+    for page in &pages {
+        src.push_str(&format!("- [Page {page}]({page})\n"));
+    }
+    src.push_str("\n| Key | Value |\n| --- | --- |\n");
+    for r in 1..=1000 {
+        src.push_str(&format!("| {r:04} | row-{r:04} |\n"));
+    }
+    let table = marklore_core::edit::TextPath::top(2);
+    let mut cx = gpui::TestAppContext::single();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (ed, vcx) = cx.add_window_view(move |_, cx| {
+        let mut info = super::FolderInfo::new(folder.clone());
+        info.status = super::LoadStatus::Ready;
+        info.has_presented = true;
+        info.unlisted_meta_loaded = true;
+        info.set_children(
+            pages
+                .iter()
+                .map(|name| super::FolderChild {
+                    name: name.as_str().into(),
+                    path: folder.join(name),
+                    directory: false,
+                    title: None,
+                    heading: None,
+                    excerpt: None,
+                    page_count: None,
+                })
+                .collect(),
+        );
+        let mut view = super::IndexViewState::new();
+        view.folder = Some(info);
+        let style = crate::editor::state_tests::test_style();
+        let path = folder.join("_目录.md");
+        let mut ed = crate::editor::Editor::from_text(path, src, None, style, "test", 18, Default::default(), cx);
+        ed.index_view = Some(view);
+        ed
+    });
+    vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert!(e.is_index_view());
+        assert!(e.block_to_list_item(2).is_some_and(|item| item > 2), "each page has a row of its own");
+    });
+
+    for dy in [400.0, 12000.0] {
+        vcx.update(|w, cx| {
+            let list = ed.read(cx).list.clone();
+            list.scroll_by_as_wheel(px(dy), ed.entity_id(), w, cx);
+            // The first frame there already shows the rows, with no gap.
+            w.draw(cx).clear(cx);
+            let e = ed.read(cx);
+            assert!(e.visible_tables().iter().any(|(path, _)| *path == table), "dy={dy}: the table is on screen");
+            let view = e.list.viewport_bounds();
+            let drawn = e.table_hits.drawn_rows(&table);
+            let (Some(first), Some(last)) = (drawn.first(), drawn.last()) else {
+                panic!("dy={dy}: no rows drawn");
+            };
+            assert!(first.0 == 0 || first.1.top() <= view.top(), "dy={dy}: {first:?} leaves the top of {view:?} empty");
+            assert!(last.1.bottom() >= view.bottom(), "dy={dy}: {last:?} leaves the bottom of {view:?} empty");
+            assert!(drawn.len() < 150, "dy={dy}: {} rows drawn", drawn.len());
+            assert!(dy < 1000.0 || first.0 > 200, "dy={dy}: late rows expected, got row {}", first.0);
+        });
+        vcx.run_until_parked();
+    }
+}

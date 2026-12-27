@@ -117,7 +117,9 @@ impl Editor {
                         cx.stop_propagation();
                     });
                 }
-                if !self.doc.is_math_display(path) && (self.is_selectable_atom(path) || self.doc.table_cells(path).is_some()) {
+                if !self.doc.is_math_display(path)
+                    && (self.is_selectable_atom(path) || self.note_table(path).is_some_and(|table| table.cells.is_some()))
+                {
                     let (hits, hit_path) = (self.math_edit.atom_hits.clone(), path.clone());
                     wrap = wrap.child(crate::mathedit::bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))));
                 }
@@ -216,7 +218,8 @@ impl Editor {
                     pressed: self.ai_marks.pressed_raw.clone(),
                     has_dialog: self.shell_modal_open || self.modal_dialog.is_some(),
                 });
-                let table_pins = (*kind == RawKind::Table).then(|| self.table_pins_for(path));
+                let note_table = self.note_table(path);
+                let table_pins = (*kind == RawKind::Table).then(|| self.table_pins_for(path, note_table.as_deref()));
                 let el = crate::rawdraw::render_with_marks(
                     max_width,
                     path,
@@ -229,7 +232,7 @@ impl Editor {
                     raw_marks.as_ref(),
                     Some(&self.table_hits),
                     self.cell_renderer(this, path),
-                    self.sorted_order(path).as_deref(),
+                    note_table.as_deref(),
                     self.code_renderer(this, path).as_deref(),
                     self.html_select_ctx(this, path),
                     table_pins,
@@ -471,7 +474,10 @@ impl Editor {
         }
     }
 
-    fn table_pins_for(&self, table: &TextPath) -> crate::rawdraw::TablePins {
+    /// The rows of `table` drawn wherever they are, and what the row whose
+    /// cell shows something still being typed depends on beside the text.
+    pub(super) fn table_pins_for(&self, table: &TextPath, note: Option<&crate::rawdraw::NoteTable>) -> crate::rawdraw::TablePins {
+        use std::hash::{Hash, Hasher};
         let mut pins = crate::rawdraw::TablePins::default();
         let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
         let row_of = |p: &TextPath| p.cell.map(|(r, _)| r);
@@ -485,13 +491,13 @@ impl Editor {
         };
         pin(&self.caret.path, row_of(&self.caret.path));
         if same_table(&self.caret.path)
-            && let Some((r, _)) = self.caret.path.cell
+            && let Some((r, c)) = self.caret.path.cell
             && (self.marked.is_some() || self.open_block == Some(self.caret.path.block))
         {
-            use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
             self.marked.hash(&mut h);
-            self.doc.flat(&self.caret.path).map(|f| f.text).hash(&mut h);
+            note.and_then(|note| note.cells.as_ref()?.texts.flat(r, c)).map(|f| f.text).hash(&mut h);
             pins.preview_row = Some((r, h.finish()));
         }
         if let Some(f) = &self.find
@@ -519,11 +525,14 @@ impl Editor {
             let p = pop.target.path();
             pin(p, row_of(p));
             if same_table(p)
-                && let Some((r, _)) = p.cell
+                && let Some((r, c)) = p.cell
             {
-                use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 pins.preview_row.hash(&mut h);
+                c.hash(&mut h);
+                if let crate::mathpop::PopTarget::Inline { at, .. } = &pop.target {
+                    at.hash(&mut h);
+                }
                 pop.preview.hash(&mut h);
                 pins.preview_row = Some((r, h.finish()));
             }
@@ -543,16 +552,16 @@ impl Editor {
             px(crate::scrollbar::OVERDRAW)
         };
         self.table_hits.prepare_viewport(bounds.top(), bounds.bottom(), overdraw, |block| {
-            let &old_y = self.drag.row_ys.get(&block)?;
-            let item_ix = self.block_to_list_item(block)?;
-            let (cur_y, _) = self.list.item_span_snapped_untracked(item_ix, dpr)?;
+            let item = self.block_to_list_item(block)?;
+            let &old_y = self.drag.row_ys.get(&item)?;
+            let (cur_y, _) = self.list.item_span_snapped_untracked(item, dpr)?;
             Some(cur_y - old_y)
         })
     }
 
     fn needs_post_paint_core(&self, window: &Window) -> bool {
         if !self.paint_shows_doc()
-            || !self.drag.fresh_blocks.borrow().is_empty()
+            || !self.drag.fresh_items.borrow().is_empty()
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
             || self.drag.pending_drag_sample.is_some()

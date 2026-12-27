@@ -13,7 +13,7 @@
 //! shown, and cells can be selected across displayed rows and copied in the
 //! displayed order.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -28,12 +28,61 @@ use crate::icons::{self, Icon};
 use crate::shell_style::space;
 use crate::textblock::TextStyle;
 
+/// A table's body rows in the order shown, and the place of each in it
+/// (0: the first under the header). Read as a slice it is the order shown.
+#[derive(Debug, Default, PartialEq)]
+pub struct RowOrder {
+    shown: Vec<usize>,
+    place: Vec<usize>,
+}
+
+impl RowOrder {
+    /// `shown` holds each of the rows `0..shown.len()` once.
+    pub(crate) fn new(shown: Vec<usize>) -> Self {
+        let mut place = vec![0; shown.len()];
+        for (i, &row) in shown.iter().enumerate() {
+            place[row] = i;
+        }
+        Self { shown, place }
+    }
+
+    /// `rows` body rows in the order written.
+    pub(crate) fn written(rows: usize) -> Self {
+        Self::new((0..rows).collect())
+    }
+}
+
+impl std::ops::Deref for RowOrder {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        &self.shown
+    }
+}
+
+/// How a table is shown sorted.
+pub(crate) struct SortedTable {
+    pub column: usize,
+    pub direction: Direction,
+    pub order: Rc<RowOrder>,
+}
+
 /// The tables shown sorted, by where they are, with the text they had when
 /// sorted.
 #[derive(Default)]
-pub(crate) struct TableSorts(RefCell<HashMap<TextPath, (String, Rc<SortedRows>)>>);
+pub(crate) struct TableSorts {
+    sorted: RefCell<HashMap<TextPath, (String, Rc<SortedTable>)>>,
+    clicks: Cell<u64>,
+}
 
-fn source_of<'a>(doc: &'a Document, table: &TextPath) -> Option<&'a str> {
+impl TableSorts {
+    /// Another number after each click on a sort button.
+    pub(crate) fn clicks(&self) -> u64 {
+        self.clicks.get()
+    }
+}
+
+pub(crate) fn source_of<'a>(doc: &'a Document, table: &TextPath) -> Option<&'a str> {
     match doc.node(table) {
         Some(Block::Raw { kind: RawKind::Table, source }) => Some(source),
         _ => None,
@@ -42,7 +91,7 @@ fn source_of<'a>(doc: &'a Document, table: &TextPath) -> Option<&'a str> {
 
 /// The row as written (0: the header) shown as row `shown`, the body rows
 /// shown in `order`.
-pub(crate) fn written_row(order: &[usize], shown: usize) -> usize {
+pub(crate) fn written_row(order: &RowOrder, shown: usize) -> usize {
     match shown.checked_sub(1) {
         Some(i) => order.get(i).map_or(shown, |r| r + 1),
         None => 0,
@@ -50,9 +99,9 @@ pub(crate) fn written_row(order: &[usize], shown: usize) -> usize {
 }
 
 /// Where row `row` as written (0: the header) is shown.
-pub(crate) fn shown_row(order: &[usize], row: usize) -> usize {
+pub(crate) fn shown_row(order: &RowOrder, row: usize) -> usize {
     match row.checked_sub(1) {
-        Some(r) => order.iter().position(|&o| o == r).map_or(row, |i| i + 1),
+        Some(r) => order.place.get(r).map_or(row, |i| i + 1),
         None => 0,
     }
 }
@@ -73,8 +122,8 @@ impl Editor {
     /// How the table at `table` is shown sorted, if it is: when its text is
     /// still what was sorted, where it is or where it was before blocks
     /// before it came or went.
-    pub(crate) fn sorted_rows(&self, table: &TextPath) -> Option<Rc<SortedRows>> {
-        let mut sorts = self.table_sorts.0.borrow_mut();
+    pub(crate) fn sorted_rows(&self, table: &TextPath) -> Option<Rc<SortedTable>> {
+        let mut sorts = self.table_sorts.sorted.borrow_mut();
         if sorts.is_empty() {
             return None;
         }
@@ -97,8 +146,8 @@ impl Editor {
     }
 
     /// The body rows of the table at `table` in the order shown, if sorted.
-    pub(crate) fn sorted_order(&self, table: &TextPath) -> Option<Vec<usize>> {
-        self.sorted_rows(table).map(|s| s.order.clone())
+    pub(crate) fn sorted_order(&self, table: &TextPath) -> Option<Rc<RowOrder>> {
+        self.sorted_rows(table).map(|s| Rc::clone(&s.order))
     }
 
     /// A click on the sort button of column `column` of the table at
@@ -114,10 +163,12 @@ impl Editor {
         // Tables changed since they were sorted are shown in their own order
         // again; this one is kept at its place now.
         let doc = &self.doc;
-        self.table_sorts.0.borrow_mut().retain(|p, (s, _)| p != table && source_of(doc, p) == Some(s.as_str()));
-        if let Some(rows) = click(&body, now, column) {
-            self.table_sorts.0.borrow_mut().insert(table.clone(), (source, Rc::new(rows)));
+        self.table_sorts.sorted.borrow_mut().retain(|p, (s, _)| p != table && source_of(doc, p) == Some(s.as_str()));
+        if let Some(SortedRows { column, direction, order }) = click(&body, now, column) {
+            let sorted = SortedTable { column, direction, order: Rc::new(RowOrder::new(order)) };
+            self.table_sorts.sorted.borrow_mut().insert(table.clone(), (source, Rc::new(sorted)));
         }
+        self.table_sorts.clicks.set(self.table_sorts.clicks.get() + 1);
         // Cells selected across rows would no longer be one block of cells.
         if self.cells.sel.as_ref().is_some_and(|s| s.table == *table) {
             self.cells.sel = None;
@@ -189,12 +240,23 @@ mod tests {
 
     #[test]
     fn rows_map_between_written_and_shown() {
-        let order = [2, 0, 1];
+        let order = RowOrder::new(vec![2, 0, 1]);
         assert_eq!(written_row(&order, 0), 0);
         assert_eq!(written_row(&order, 1), 3);
         assert_eq!(written_row(&order, 3), 2);
         assert_eq!(shown_row(&order, 3), 1);
         assert_eq!(shown_row(&order, 1), 2);
-        assert_eq!(shown_row(&[], 2), 2);
+        assert_eq!(shown_row(&RowOrder::default(), 2), 2);
+    }
+
+    /// Both ways are one lookup, whatever the number of rows.
+    #[test]
+    fn a_long_order_reads_the_same_both_ways() {
+        let order = RowOrder::new((0..1000).rev().collect());
+        assert_eq!(&order[..3], &[999, 998, 997]);
+        for shown in 0..=1000 {
+            assert_eq!(shown_row(&order, written_row(&order, shown)), shown);
+        }
+        assert_eq!(shown_row(&RowOrder::written(3), 2), 2);
     }
 }

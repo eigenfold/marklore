@@ -18,7 +18,7 @@ use crate::doc::Document;
 use crate::edit::{Caret, Flat, Step, TextPath};
 use crate::merge::splices;
 use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
-use crate::rawview::{self, Align, RawView};
+use crate::rawview::{self, Align, RawView, TableView};
 use crate::read::parse_blocks;
 use crate::table::{Cell, Table};
 use crate::write::write_cell;
@@ -171,8 +171,10 @@ pub fn inlines_from_blocks(blocks: &[Block]) -> Vec<Inline> {
 pub struct Grid {
     pub table: Table,
     pub cells: Vec<Vec<Vec<Inline>>>,
-    /// Whether the drawn table (`rawview`) has the same rows and columns, so
-    /// its cells can take a caret.
+    /// The drawn table (`rawview`), when the text is drawn as one.
+    pub view: Option<Rc<TableView>>,
+    /// Whether the drawn table has the same rows and columns, so its cells
+    /// can take a caret.
     pub editable: bool,
 }
 
@@ -189,11 +191,12 @@ pub fn grid(source: &str) -> Option<Rc<Grid>> {
     }
     let made = Table::parse(source).map(|table| {
         let cells = table.rows.iter().map(|r| r.iter().map(|c| cell_inlines(&c.text)).collect()).collect();
-        let editable = match rawview::parse(RawKind::Table, source) {
-            RawView::Table(v) => v.align.len() == table.width() && v.rows.len() + 1 == table.height(),
-            _ => false,
+        let view = match rawview::parse(RawKind::Table, source) {
+            RawView::Table(v) => Some(Rc::new(v)),
+            _ => None,
         };
-        Rc::new(Grid { table, cells, editable })
+        let editable = view.as_ref().is_some_and(|v| v.align.len() == table.width() && v.rows.len() + 1 == table.height());
+        Rc::new(Grid { table, cells, view, editable })
     });
     GRIDS.with(|g| {
         let mut map = g.borrow_mut();
@@ -529,6 +532,7 @@ impl Document {
         if let Some(Block::Raw { source, .. }) = self.node_mut(table) {
             *source = text;
         }
+        self.table_writes += 1;
     }
 
     /// Keeps what the tree holds that the text `text` written for it cannot

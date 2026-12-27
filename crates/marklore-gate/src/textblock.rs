@@ -705,18 +705,6 @@ pub fn layout_with_broken(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn layout_with_footnotes(
-    flat: &Flat,
-    style: &TextStyle,
-    width: Pixels,
-    formulas: &Formulas,
-    footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
-    window: &mut Window,
-) -> BlockLayout {
-    layout_with_footnotes_at(flat, style, width, formulas, footnotes, None, &[], window)
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_with_footnotes_at(
     flat: &Flat,
     style: &TextStyle,
@@ -746,13 +734,16 @@ pub(crate) fn layout_with_footnotes_at(
 }
 
 /// Measure unwrapped text and image boxes capped to the available room.
-pub(crate) fn layout_unwrapped_with_footnotes(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_unwrapped_with_footnotes_at(
     flat: &Flat,
     style: &TextStyle,
     image_room: Pixels,
     formulas: &Formulas,
     img_ctx: Option<(&crate::images::ImageContext, &App)>,
     footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
+    fn_path: Option<&TextPath>,
+    fn_occ_offsets: &[(String, usize)],
     window: &mut Window,
 ) -> BlockLayout {
     layout_full(
@@ -767,8 +758,8 @@ pub(crate) fn layout_unwrapped_with_footnotes(
         None,
         None,
         footnotes.filter(|(idx, _)| !idx.is_empty()),
-        None,
-        &[],
+        fn_path,
+        fn_occ_offsets,
         window,
     )
 }
