@@ -633,13 +633,12 @@ fn render_html_details(
     ctx: BlockCtx<'_>,
     window: &mut Window,
 ) -> AnyElement {
-    let sz = f32::from(style.size);
     let my_ix = *detail_index;
     *detail_index += 1;
     let is_open = html_sel.as_ref().and_then(|(c, _)| c.open_overrides.get(&my_ix).copied()).unwrap_or(open);
     let active = html_sel.as_ref().is_some_and(|(c, _)| c.active_details.contains(&my_ix));
-    let id = format!("html-details:{}:{slot}:{my_ix}", images.map_or(0, |ctx| ctx.block_ix));
-    let inner = HtmlBox { room: (bx.room - px(crate::detailsedit::DETAILS_INSET)).max(px(40.0)), margins: true };
+    let key = format!("html-details:{:?}:{slot}:{my_ix}", ctx.0);
+    let inner = HtmlBox { room: nested_width(bx.room, px(DETAILS_INSET)), margins: true };
     let summary_ix = *slot;
 
     let (summary_el, summary_slot_ix) = if let Some((hctx, ref mut sel_slot)) = html_sel {
@@ -713,21 +712,9 @@ fn render_html_details(
         }
         Vec::new()
     };
-    let marker_id: ElementId = SharedString::from(format!("{id}:btn")).into();
-    crate::detailsedit::render_static_details_active(
-        marker_id,
-        id.into(),
-        !is_open,
-        active,
-        px(sz * style.line_height),
-        style.muted,
-        crate::theme::palette().accent,
-        on_toggle,
-        fold_hits,
-        summary_el,
-        body_els,
-        crate::detailsedit::details_body_gap(sz),
-    )
+    let frame =
+        DetailsFrame { key, style, folded: !is_open, active, on_toggle, marker_hits: fold_hits, motion: None, on_rows: None };
+    details_frame(frame, summary_el, |_| body_els)
 }
 
 fn slot_text_block(
@@ -936,7 +923,7 @@ fn render_html_quote(
     let sz = f32::from(style.size);
     let pad_y = px(sz * 0.6);
     let pad_x = px(sz * 1.15);
-    let inner_max_w = (max_width - px(4.0) - pad_x * 2.0).max(px(40.0));
+    let inner_max_w = nested_width(max_width, px(4.0) + pad_x * 2.0);
     let mut content = div().flex_1().min_w(px(0.0)).py(pad_y).px(pad_x).flex().flex_col().gap(px(sz * 0.55));
     if blocks.is_empty() {
         content = content.child(div().h(style.size * style.line_height));
@@ -1064,7 +1051,7 @@ fn render_html_list(
 ) -> AnyElement {
     let sz = f32::from(style.size);
     let marker_w = px(sz * 1.5);
-    let child_max_w = (max_width - marker_w).max(px(40.0));
+    let child_max_w = nested_width(max_width, marker_w);
     let mut col = div().w_full().flex().flex_col().gap(px(sz * 0.35));
     for (ix, item) in items.iter().enumerate() {
         let label = match (start, item.task) {
@@ -1153,14 +1140,12 @@ fn render_html_inner_block(
             )
         }
         Block::Details { fold, children } => {
-            let n = f32::from(style.size);
             let my_ix = *detail_index;
             *detail_index += 1;
             let is_open = ctx.open_overrides.get(&my_ix).copied().unwrap_or(fold.open);
             let active = ctx.active_details.contains(&my_ix);
-            let inner_w = (max_width - px(crate::detailsedit::DETAILS_INSET)).max(px(40.0));
-            let base_key = format!("html-quote-details:{}:{slot}:{my_ix}", images.map_or(0, |c| c.block_ix));
-            let marker_id: ElementId = SharedString::from(format!("{base_key}:btn")).into();
+            let inner_w = nested_width(max_width, px(DETAILS_INSET));
+            let key = format!("html-details:{path:?}:{slot}:{my_ix}");
             let (first, rest) = children.split_first().map_or((None, &[][..]), |(f, r)| (Some(f), r));
             let mut sum_slot_ix = None;
             let summary_el = first.map(|child| {
@@ -1211,20 +1196,9 @@ fn render_html_inner_block(
                 *detail_index += rest.iter().map(|b| count_block_details(b, depth)).sum::<usize>();
                 Vec::new()
             };
-            crate::detailsedit::render_static_details_active(
-                marker_id,
-                base_key.into(),
-                !is_open,
-                active,
-                px(n * style.line_height),
-                style.muted,
-                crate::theme::palette().accent,
-                on_toggle,
-                fold_hits,
-                summary_el,
-                body,
-                crate::detailsedit::details_body_gap(n),
-            )
+            let frame =
+                DetailsFrame { key, style, folded: !is_open, active, on_toggle, marker_hits: fold_hits, motion: None, on_rows: None };
+            details_frame(frame, summary_el, |_| body)
         }
         Block::Columns(cols) => {
             let mapped: Vec<_> = cols.iter().map(|c| (c.width_share(), c.blocks.clone())).collect();

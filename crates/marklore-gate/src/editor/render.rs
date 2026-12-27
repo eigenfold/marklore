@@ -58,7 +58,7 @@ impl Editor {
         let n = f32::from(self.style.size);
         let rs = crate::settings::current().reading_style;
         let nesting = base.steps.iter().filter(|s| matches!(s, Step::List(_, _))).count();
-        let child_max_w = (max_width - px(1.6 * n)).max(px(40.0));
+        let child_max_w = crate::blockdraw::nested_width(max_width, px(1.6 * n));
         let mut col = div().flex().flex_col();
         for (i, item) in items.iter().enumerate() {
             // As Electron draws them: ink markers, numbers always "N." (CSS
@@ -205,9 +205,18 @@ impl Editor {
                     .with_image_align(align)
                     .into_any_element()
             }
-            Block::Raw { kind: marklore_core::RawKind::FrontMatter, source } => {
-                self.render_frontmatter_block(this, path, source)
+            Block::Raw { kind: marklore_core::RawKind::FrontMatter, source }
+                if self.prop_card.source_open == Some(path.block) =>
+            {
+                self.render_frontmatter_source(this, path, source, s)
             }
+            Block::Raw { kind: marklore_core::RawKind::FrontMatter, source } => crate::propcard::PropCardRoot {
+                ed: this.clone(),
+                block_ix: path.block,
+                source: source.to_string(),
+                style: s.clone(),
+            }
+            .into_any_element(),
             Block::Raw { kind: marklore_core::RawKind::Other, source }
                 if self.raw_block_open.as_ref() == Some(path)
                     || marklore_core::footnotes::is_footnote_def_source(source) =>

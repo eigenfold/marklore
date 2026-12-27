@@ -1951,36 +1951,7 @@ impl Render for StartContents {
                 .size_full(),
             )
             .child(guides)
-            .child({
-                let guard = entity.clone();
-                gpui::canvas(
-                    |_, _, _| {},
-                    move |_, _, window, _| {
-                        if crate::motion::fold_has_active(guard.entity_id()) {
-                            let g_mouse = guard.clone();
-                            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
-                                if phase == gpui::DispatchPhase::Capture {
-                                    g_mouse.update(cx, |s, cx| s.finish_fold_motions(true, cx));
-                                }
-                            });
-                            let g_wheel = guard.clone();
-                            window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
-                                if phase == gpui::DispatchPhase::Capture {
-                                    g_wheel.update(cx, |s, cx| s.finish_fold_motions(false, cx));
-                                }
-                            });
-                            let g_key = guard.clone();
-                            window.on_key_event(move |_: &gpui::KeyDownEvent, phase, _, cx| {
-                                if phase == gpui::DispatchPhase::Capture {
-                                    g_key.update(cx, |s, cx| s.finish_fold_motions(false, cx));
-                                }
-                            });
-                        }
-                    },
-                )
-                .absolute()
-                .size_0()
-            })
+            .child(crate::motion::fold_input_guard_element(entity, Self::finish_fold_motions))
             .child(crate::smooth_scroll::wheel_for_scroller(
                 "start-page-smooth",
                 self.list.clone(),

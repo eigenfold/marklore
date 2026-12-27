@@ -314,6 +314,7 @@ impl NotePeek {
                 }
             });
             let invalid_ed = WeakEntity::new_invalid();
+            let folds = crate::blockdraw::FoldOwner { owner: peek.entity_id(), doc_rev: self.doc_rev };
             let raw_body = div()
                 .relative()
                 .size_full()
@@ -371,7 +372,7 @@ impl NotePeek {
                             details_folds: &details_folds,
                             prop_unfolded,
                             prop_more_open,
-                            interactive: true,
+                            folds: Some(folds),
                             viewport_h: body_h,
                             target_path: target_path.as_ref(),
                             target_bounds: Some(&target_bounds),
@@ -461,6 +462,7 @@ impl NotePeek {
                     },
                     |_, _, _, _| {},
                 ).absolute().size_0())
+                .child(crate::motion::fold_input_guard_element(peek.clone(), Self::finish_fold_motions))
                 .child(super::arrival::overlay(peek))
                 .child(crate::smooth_scroll::wheel_for_list(
                     "link-preview-smooth",

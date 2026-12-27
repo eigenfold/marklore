@@ -1141,6 +1141,49 @@ pub(crate) fn fold_has_active(owner: EntityId) -> bool {
     FOLD_MOTIONS.with(|m| m.borrow().get(&owner).is_some_and(|o| !o.active.is_empty()))
 }
 
+/// Painted in a view whose folds move: a press, a wheel turn or a key ends
+/// their motion before anything else sees it, so that it meets the rows where
+/// they come to rest. `finish` is told whether a click may turn a fold back
+/// from the height it had.
+pub(crate) fn fold_input_guard<T: 'static>(
+    view: &Entity<T>,
+    finish: fn(&mut T, bool, &mut gpui::Context<T>),
+    window: &mut Window,
+) {
+    if !fold_has_active(view.entity_id()) {
+        return;
+    }
+    let pressed = view.clone();
+    window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            pressed.update(cx, |v, cx| finish(v, true, cx));
+        }
+    });
+    let scrolled = view.clone();
+    window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            scrolled.update(cx, |v, cx| finish(v, false, cx));
+        }
+    });
+    let typed = view.clone();
+    window.on_key_event(move |_: &gpui::KeyDownEvent, phase, _, cx| {
+        if phase == DispatchPhase::Capture {
+            typed.update(cx, |v, cx| finish(v, false, cx));
+        }
+    });
+}
+
+/// `fold_input_guard` as an element that paints nothing.
+pub(crate) fn fold_input_guard_element<T: 'static>(
+    view: Entity<T>,
+    finish: fn(&mut T, bool, &mut gpui::Context<T>),
+) -> AnyElement {
+    canvas(|_, _, _| {}, move |_, _, window, _| fold_input_guard(&view, finish, window))
+        .absolute()
+        .size_0()
+        .into_any_element()
+}
+
 pub(crate) fn fold_animating_sections(owner: EntityId) -> HashSet<String> {
     FOLD_MOTIONS.with(|m| {
         let map = m.borrow();

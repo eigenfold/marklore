@@ -15,6 +15,7 @@ mod aimarks;
 mod appicon_tests;
 mod appshell;
 mod backlinks;
+mod blockdraw;
 mod bubble;
 mod breadcrumb;
 mod chromefont;

@@ -178,17 +178,32 @@ fn clamp_char_boundary(s: &str, mut ix: usize, ceil: bool) -> usize {
     ix
 }
 
-pub(super) fn extract_selected_text(doc: &Document, sel: &PreviewSelection) -> String {
+/// The texts of block `b` in reading order: those of its property card as far as it is
+/// unfolded, each with whether it begins a line, and the places of the body.
+fn block_texts(doc: &Document, b: usize, unfolded: bool, more_open: bool) -> Vec<(TextPath, bool)> {
+    doc.frontmatter_card_slots(b, unfolded, more_open)
+        .into_iter()
+        .map(|s| (Document::frontmatter_card_path(b, s.slot), s.row_break))
+        .chain(doc.places_in(b).into_iter().map(|p| (p, true)))
+        .collect()
+}
+
+pub(super) fn extract_selected_text(
+    doc: &Document,
+    sel: &PreviewSelection,
+    unfolded: bool,
+    more_open: bool,
+) -> String {
     if sel.is_empty() {
         return String::new();
     }
     let (start, end) = sel.ordered();
-    let mut pieces: Vec<(TextPath, String)> = Vec::new();
+    let mut pieces: Vec<(TextPath, bool, String)> = Vec::new();
     for b in 0..doc.blocks.len() {
         if b < start.path.block || b > end.path.block {
             continue;
         }
-        for path in doc.places_in(b) {
+        for (path, begins_line) in block_texts(doc, b, unfolded, more_open) {
             if path < start.path || path > end.path {
                 continue;
             }
@@ -201,16 +216,18 @@ pub(super) fn extract_selected_text(doc: &Document, sel: &PreviewSelection) -> S
             }
             let cleaned: String = flat.text[lo..hi].chars().filter(|&c| c != ATOM).collect();
             if !cleaned.is_empty() {
-                pieces.push((path, cleaned));
+                pieces.push((path, begins_line, cleaned));
             }
         }
     }
     let mut out = String::new();
-    for (i, (path, text)) in pieces.iter().enumerate() {
+    for (i, (path, begins_line, text)) in pieces.iter().enumerate() {
         if i > 0 {
             let prev = &pieces[i - 1].0;
             let same_table = prev.block == path.block && prev.steps == path.steps;
+            let same_card = prev.block == path.block && doc.frontmatter_card_slot(path).is_some();
             let sep = match (same_table, prev.cell, path.cell) {
+                _ if same_card => if *begins_line { "\n" } else { " " },
                 (true, Some((r0, _)), Some((r1, _))) if r0 == r1 => "\t",
                 (true, Some(_), Some(_)) => "\n",
                 _ => "\n\n",
@@ -222,11 +239,11 @@ pub(super) fn extract_selected_text(doc: &Document, sel: &PreviewSelection) -> S
     out
 }
 
-pub(super) fn full_doc_selection(doc: &Document) -> Option<PreviewSelection> {
+pub(super) fn full_doc_selection(doc: &Document, unfolded: bool, more_open: bool) -> Option<PreviewSelection> {
     let mut first: Option<PreviewPoint> = None;
     let mut last: Option<PreviewPoint> = None;
     for b in 0..doc.blocks.len() {
-        for path in doc.places_in(b) {
+        for (path, _) in block_texts(doc, b, unfolded, more_open) {
             let Some(flat) = doc.flat(&path) else { continue };
             if first.is_none() {
                 first = Some(PreviewPoint { path: path.clone(), at: 0 });
@@ -397,7 +414,7 @@ mod tests {
             head: PreviewPoint { path: p1, at: 5 },
             dragging: false,
         };
-        assert_eq!(extract_selected_text(&doc, &sel), "beta\n\nlet x");
+        assert_eq!(extract_selected_text(&doc, &sel, false, false), "beta\n\nlet x");
 
         // Reverse drag yields identical text.
         let rev = PreviewSelection {
@@ -405,13 +422,30 @@ mod tests {
             head: sel.anchor.clone(),
             dragging: false,
         };
-        assert_eq!(extract_selected_text(&doc, &rev), "beta\n\nlet x");
+        assert_eq!(extract_selected_text(&doc, &rev, false, false), "beta\n\nlet x");
 
-        let all = full_doc_selection(&doc).unwrap();
+        let all = full_doc_selection(&doc, false, false).unwrap();
         assert_eq!(
-            extract_selected_text(&doc, &all),
+            extract_selected_text(&doc, &all, false, false),
             "Alpha beta\n\nlet x = 1;\n\nA\tB\nc1\tc2"
         );
+    }
+
+    /// A selection over the property card copies what the card shows, as it does in the editor.
+    #[test]
+    fn a_selection_over_the_property_card_copies_the_texts_it_shows() {
+        let doc = Document::open("---\ntitle: Name\nuuid: u-1\nauthor: Ann\ntags: [x, y]\n---\n\nBody\n");
+        let copy_all = |unfolded, more_open| {
+            let all = full_doc_selection(&doc, unfolded, more_open).unwrap();
+            extract_selected_text(&doc, &all, unfolded, more_open)
+        };
+        assert_eq!(copy_all(false, false), "Name\n\nBody");
+        assert_eq!(copy_all(true, false), "Name\nAnn\nx y\n\nBody");
+        assert_eq!(copy_all(true, true), "Name\nAnn\nx y\nu-1\n\nBody");
+
+        let slot = |slot, at| PreviewPoint { path: Document::frontmatter_card_path(0, slot), at };
+        let sel = PreviewSelection { anchor: slot(1, 1), head: slot(2, 1), dragging: false };
+        assert_eq!(extract_selected_text(&doc, &sel, true, false), "nn\nx");
     }
 
     #[test]

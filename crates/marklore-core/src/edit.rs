@@ -24,7 +24,7 @@ pub struct FrontMatterSlot {
     pub row_break: bool,
 }
 
-/// Display text runs for one unfolded property field (matching `propcard.rs::render_prop_value`).
+/// Display text runs for one unfolded property field (matching `PropValues::render` in `propcard.rs`).
 /// Empty for checkboxes and empty placeholders, which stay unselectable.
 pub fn frontmatter_field_texts(f: &crate::properties::PropertyField) -> Vec<String> {
     match f.kind {

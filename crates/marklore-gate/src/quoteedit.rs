@@ -302,7 +302,7 @@ impl Editor {
         let pad_y = px(sz * 0.6);
         let pad_x = px(sz * 1.15);
         let gap = px(sz * 0.55);
-        let inner_max_w = (max_width - px(4.0) - pad_x * 2.0).max(px(40.0));
+        let inner_max_w = crate::blockdraw::nested_width(max_width, px(4.0) + pad_x * 2.0);
         let pal = crate::theme::palette();
 
         let mut content = div()

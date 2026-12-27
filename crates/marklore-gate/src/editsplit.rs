@@ -1350,8 +1350,8 @@ fn preview_dblclick_excluded(ed: &Editor, pos: Point<Pixels>, cx: &App) -> bool 
     for (path, (bounds, lay)) in ed.painted_for(pos) {
         if matches!(path.steps.last(), Some(Step::Details(0))) {
             let expanded = Bounds::new(
-                point(bounds.left() - px(crate::detailsedit::DETAILS_INSET), bounds.top()),
-                size(bounds.size.width + px(crate::detailsedit::DETAILS_INSET), bounds.size.height),
+                point(bounds.left() - px(crate::blockdraw::DETAILS_INSET), bounds.top()),
+                size(bounds.size.width + px(crate::blockdraw::DETAILS_INSET), bounds.size.height),
             );
             if expanded.contains(&pos) {
                 return true;

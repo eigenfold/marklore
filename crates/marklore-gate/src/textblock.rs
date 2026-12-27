@@ -792,7 +792,7 @@ pub(crate) const UNWRAPPED_W: Pixels = Pixels::MAX;
 /// Lays out a read-only block (`preview_render.rs`, image-holding inline text in
 /// `rawdraw.rs`, a diff's bands) with optional images, code highlighting, footnotes
 /// (looked up at `path`, with the occurrence offsets, and whether they read as
-/// links), and text alignment.
+/// links), and the alignment of the text and of its lines of images (`effective_image_align`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_read_only_at(
     flat: &Flat,
@@ -805,12 +805,13 @@ pub(crate) fn layout_read_only_at(
     footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
     fn_occ_offsets: &[(String, usize)],
     align: TextAlign,
+    image_align: Option<marklore_core::images::ImageAlign>,
     window: &mut Window,
     cx: &App,
 ) -> Rc<BlockLayout> {
     cached_layout(
         flat, path, style, width, true, formulas, None, images, code_highlights,
-        BrokenMarks::default(), footnotes, fn_occ_offsets, align, None, window, cx,
+        BrokenMarks::default(), footnotes, fn_occ_offsets, align, image_align, window, cx,
     )
 }
 
@@ -2085,7 +2086,97 @@ impl BlockLayout {
     }
 }
 
+/// The style of a text element: text that wraps fills the width of what holds it, text that does
+/// not has its own width and is never squeezed.
+pub(crate) fn text_element_style(no_wrap: bool) -> Style {
+    let mut style = Style::default();
+    if no_wrap {
+        style.size.width = gpui::Length::Auto;
+        style.flex_shrink = 0.0;
+    } else {
+        style.size.width = relative(1.).into();
+    }
+    style
+}
+
+/// Measures a text element: `lay_out` at the width it is given, kept in `laid` for `laid_text`.
+/// Text that wraps fills what holds it, so it asks for no room of its own while that has no
+/// width yet.
+pub(crate) fn measure_text(
+    no_wrap: bool,
+    known: gpui::Size<Option<Pixels>>,
+    available: gpui::Size<AvailableSpace>,
+    laid: &RefCell<Option<Rc<BlockLayout>>>,
+    lay_out: impl FnOnce(Pixels) -> Rc<BlockLayout>,
+) -> gpui::Size<Pixels> {
+    let width = match (known.width, available.width) {
+        _ if no_wrap => UNWRAPPED_W,
+        (Some(w), _) | (None, AvailableSpace::Definite(w)) => w,
+        _ => return size(px(0.0), px(0.0)),
+    };
+    let lay = lay_out(width);
+    let measured = size(if no_wrap { lay.content_width() } else { width }, lay.height);
+    *laid.borrow_mut() = Some(lay);
+    measured
+}
+
+/// The layout of a text element drawn `width` wide: the one measured, or a new one when it was
+/// measured at another width.
+pub(crate) fn laid_text(
+    no_wrap: bool,
+    width: Pixels,
+    laid: &RefCell<Option<Rc<BlockLayout>>>,
+    lay_out: impl FnOnce(Pixels) -> Rc<BlockLayout>,
+) -> Rc<BlockLayout> {
+    let width = if no_wrap { UNWRAPPED_W } else { width };
+    let measured = laid.borrow().clone().filter(|lay| lay.width == width);
+    measured.unwrap_or_else(|| lay_out(width))
+}
+
+/// The hitboxes of the links of a text element, and the cards over its images that cannot be
+/// shown; its images begin to load.
+pub(crate) fn prepaint_text_links_and_images(
+    lay: &BlockLayout,
+    path: &TextPath,
+    bounds: Bounds<Pixels>,
+    store: Option<&Entity<crate::images::ImageStore>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Vec<Hitbox>, Vec<gpui::AnyElement>) {
+    let mut links = Vec::new();
+    for (range, _) in &lay.links {
+        for r in lay.rects(range.clone()) {
+            links.push(window.insert_hitbox(
+                Bounds { origin: bounds.origin + r.origin, size: r.size },
+                HitboxBehavior::Normal,
+            ));
+        }
+    }
+    let cards = store.map(|store| lay.prepaint_images(store, path, bounds.origin, window, cx)).unwrap_or_default();
+    (links, cards)
+}
+
+/// How the lines of images of the text at `path` are aligned: as it says itself (`<p align="...">`),
+/// and in a table cell otherwise as the cell's text.
+pub(crate) fn effective_image_align(
+    path: Option<&TextPath>,
+    align: TextAlign,
+    image_align: Option<marklore_core::images::ImageAlign>,
+    has_images: bool,
+) -> Option<marklore_core::images::ImageAlign> {
+    use marklore_core::images::ImageAlign;
+    let in_cell = has_images && path.is_some_and(|p| p.cell.is_some());
+    image_align.or_else(|| {
+        in_cell.then_some(match align {
+            TextAlign::Left => ImageAlign::Left,
+            TextAlign::Center => ImageAlign::Center,
+            TextAlign::Right => ImageAlign::Right,
+        })
+    })
+}
+
 /// The element for one text block of the editor.
+#[derive(Clone)]
 pub struct TextBlock {
     editor: Entity<Editor>,
     path: TextPath,
@@ -2131,6 +2222,13 @@ impl TextBlock {
     pub fn no_wrap(mut self, on: bool) -> TextBlock {
         self.no_wrap = on;
         self
+    }
+
+    fn lay_out(&self, width: Pixels, window: &mut Window, cx: &mut App) -> Rc<BlockLayout> {
+        build(
+            &self.editor, &self.path, &self.style, self.align, self.image_align, self.flat.as_ref(),
+            self.code_highlights.as_ref(), width, window, cx,
+        )
     }
 }
 
@@ -2245,13 +2343,6 @@ fn build(
             std::sync::Arc::clone(ed.doc.ref_defs_arc()),
         )
     };
-    let image_align = image_align.or_else(|| {
-        (path.cell.is_some() && images.is_some()).then_some(match align {
-            TextAlign::Left => marklore_core::images::ImageAlign::Left,
-            TextAlign::Center => marklore_core::images::ImageAlign::Center,
-            TextAlign::Right => marklore_core::images::ImageAlign::Right,
-        })
-    });
     marklore_core::read::with_ref_defs_arc(&ref_defs, || {
         cached_layout(
             &flat,
@@ -2303,6 +2394,7 @@ fn cached_layout(
     let t = crate::trace::begin();
     let has_img = has_image_atom(flat);
     let images = images.filter(|_| has_img);
+    let image_align = effective_image_align(path, align, image_align, has_img);
     let img_rev = if has_img {
         images.map_or(0, |ctx| ctx.store.read(cx).rev()) ^ marklore_core::read::active_ref_defs_hash()
     } else {
@@ -2441,49 +2533,9 @@ impl Element for TextBlock {
         window: &mut Window,
         _cx: &mut App,
     ) -> (LayoutId, ()) {
-        let mut style = Style::default();
-        let no_wrap = self.no_wrap;
-        if no_wrap {
-            style.size.width = gpui::Length::Auto;
-            style.flex_shrink = 0.0;
-        } else {
-            style.size.width = relative(1.).into();
-        }
-        let (editor, path, tstyle, cell, align, image_align, flat, code_hl) = (
-            self.editor.clone(),
-            self.path.clone(),
-            self.style.clone(),
-            self.cell.clone(),
-            self.align,
-            self.image_align,
-            self.flat.clone(),
-            self.code_highlights.clone(),
-        );
-        let id = window.request_measured_layout(style, move |known, available, window, cx| {
-            let width = if no_wrap {
-                UNWRAPPED_W
-            } else if let Some(w) = known.width.or(match available.width {
-                AvailableSpace::Definite(w) => Some(w),
-                _ => None,
-            }) {
-                w
-            } else {
-                return size(px(640.0), tstyle.size * tstyle.line_height);
-            };
-            let lay = build(&editor, &path, &tstyle, align, image_align, flat.as_ref(), code_hl.as_ref(), width, window, cx);
-            let h = lay.height;
-            let measured_w = if no_wrap {
-                lay.lines
-                    .iter()
-                    .flat_map(|l| l.pieces.iter())
-                    .map(|p| p.x + p.width)
-                    .fold(px(0.0), |a, b| a.max(b))
-                    .ceil()
-            } else {
-                width
-            };
-            *cell.borrow_mut() = Some(lay);
-            size(measured_w, h)
+        let el = self.clone();
+        let id = window.request_measured_layout(text_element_style(self.no_wrap), move |known, available, window, cx| {
+            measure_text(el.no_wrap, known, available, &el.cell, |width| el.lay_out(width, window, cx))
         });
         (id, ())
     }
@@ -2497,37 +2549,11 @@ impl Element for TextBlock {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let target_w = if self.no_wrap { UNWRAPPED_W } else { bounds.size.width };
-        let current = self.cell.borrow().clone();
-        let lay = match current {
-            Some(l) if l.width == target_w => l,
-            _ => build(
-                &self.editor,
-                &self.path,
-                &self.style,
-                self.align,
-                self.image_align,
-                self.flat.as_ref(),
-                self.code_highlights.as_ref(),
-                target_w,
-                window,
-                cx,
-            ),
-        };
+        let lay = laid_text(self.no_wrap, bounds.size.width, &self.cell, |width| self.lay_out(width, window, cx));
         let store = self.editor.read(cx).images.clone();
         self.editor.read(cx).apply_pre_paint_pin(&self.path, bounds, &lay, window);
         self.editor.read(cx).apply_pre_paint_outline(&self.path, bounds, window);
-        let mut link_hitboxes = Vec::new();
-        for (range, _) in &lay.links {
-            for r in lay.rects(range.clone()) {
-                let hb = window.insert_hitbox(
-                    Bounds { origin: bounds.origin + r.origin, size: r.size },
-                    HitboxBehavior::Normal,
-                );
-                link_hitboxes.push(hb);
-            }
-        }
-        let cards = lay.prepaint_images(&store, &self.path, bounds.origin, window, cx);
+        let (link_hitboxes, cards) = prepaint_text_links_and_images(&lay, &self.path, bounds, Some(&store), window, cx);
         Some((lay, link_hitboxes, cards))
     }
 
@@ -3267,7 +3293,7 @@ mod tests {
                 let index = FootnoteIndex::build(&doc);
                 layout_read_only_at(
                     &flat, Some(&path), &style, px(300.0), &Formulas::default(), None, None, Some((&index, true)), &[],
-                    TextAlign::Left, window, cx,
+                    TextAlign::Left, None, window, cx,
                 )
             };
             shared_cache::clear();
@@ -3300,7 +3326,7 @@ mod tests {
                 crate::settings::set(next);
                 let flat = Flat::from_inlines(&[inline]);
                 layout_read_only_at(
-                    &flat, None, &style, px(600.0), &Formulas::default(), None, None, None, &[], TextAlign::Left, window, cx,
+                    &flat, None, &style, px(600.0), &Formulas::default(), None, None, None, &[], TextAlign::Left, None, window, cx,
                 )
             };
             let picture = || Inline::Raw { source: "![Map](https://example.com/map.png)".into() };
@@ -3346,11 +3372,48 @@ mod tests {
             let flat = Flat::from_inlines(&[Inline::Text { text: "word ".repeat(60), marks: Default::default() }]);
             let lay = layout_read_only_at(
                 &flat, None, &style, UNWRAPPED_W, &Formulas::default(), None, Some(&Rc::new(Vec::new())), None, &[],
-                gpui::TextAlign::Left, window, cx,
+                gpui::TextAlign::Left, None, window, cx,
             );
             let wide = lay.lines.iter().flat_map(|l| &l.pieces).map(|p| p.width).fold(px(0.0), |a, b| a + b);
             assert!(wide > px(1_000_000.0), "{wide:?}");
             assert_eq!(lay.lines.len(), 1);
+        });
+    }
+
+    /// The images of a table cell stand where the cell's text does, or where they are told to, in a
+    /// preview as in Read: both take the one layout.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_preview_aligns_the_images_of_a_cell_as_reading_does() {
+        use super::{Draw, Formulas, build, layout_read_only_at, shared_cache};
+        use gpui::TextAlign;
+        use marklore_core::edit::TextPath;
+        use marklore_core::images::ImageAlign;
+        use std::rc::Rc;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let text = "| a |\n|:-:|\n| ![Map](https://example.com/map.png) |\n";
+            let ed = crate::editor::state_tests::test_editor("Note.md".into(), text, cx);
+            ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, window, cx));
+            let (style, images, footnotes) = {
+                let e = ed.read(cx);
+                (e.style.clone(), e.image_context(0), e.footnotes.clone())
+            };
+            let path = TextPath { cell: Some((1, 0)), ..TextPath::top(0) };
+            let flat = ed.read(cx).doc.flat(&path).expect("the cell");
+            shared_cache::clear();
+            for (own, expected) in [(None, 0.5), (Some(ImageAlign::Left), 0.0), (Some(ImageAlign::Right), 1.0)] {
+                let read = build(&ed, &path, &style, TextAlign::Center, own, None, None, px(2000.0), window, cx);
+                let shown = layout_read_only_at(
+                    &flat, Some(&path), &style, px(2000.0), &Formulas::default(), Some(&images), None,
+                    Some((&*footnotes, true)), &[], TextAlign::Center, own, window, cx,
+                );
+                assert!(Rc::ptr_eq(&read, &shown), "{own:?}");
+                let image = shown.lines.iter().flat_map(|l| &l.pieces).find(|p| matches!(p.draw, Draw::Image(_)));
+                let image = image.expect("the image");
+                let free = f32::from(px(2000.0) - image.width);
+                assert!(free > 0.0 && (f32::from(image.x) - free * expected).abs() < 0.5, "{own:?}: {:?}", image.x);
+            }
         });
     }
 
@@ -3368,7 +3431,7 @@ mod tests {
             let mut lay = |text: &str, style: &TextStyle, width: f32, code: Option<&Rc<Vec<CodeSpan>>>, align| {
                 let flat = Flat::from_inlines(&[Inline::Text { text: text.into(), marks: Default::default() }]);
                 layout_read_only_at(
-                    &flat, None, style, px(width), &Formulas::default(), None, code, None, &[], align, window, cx,
+                    &flat, None, style, px(width), &Formulas::default(), None, code, None, &[], align, None, window, cx,
                 )
             };
             shared_cache::clear();

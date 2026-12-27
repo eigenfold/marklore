@@ -376,6 +376,7 @@ fn diff_bg_canvas(
                     None,
                     &[],
                     TextAlign::Left,
+                    None,
                     window,
                     cx,
                 );

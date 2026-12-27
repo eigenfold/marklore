@@ -9,6 +9,8 @@ use gpui::{Pixels, px};
 use marklore_core::edit::{Step, TextPath};
 use marklore_core::model::{Block, Inline, ListItem, RawKind};
 
+use crate::blockdraw::{DETAILS_INSET, NESTED_MIN_W};
+
 /// Heading sizes, `--h1-scale` … `--h6-scale`.
 pub const HEAD_SCALE: [f32; 6] = [1.85, 1.5, 1.25, 1.1, 1.0, 0.95];
 pub const HEAD_SCALE_COMPACT: [f32; 6] = [1.6, 1.32, 1.15, 1.05, 1.0, 0.94];
@@ -751,7 +753,7 @@ pub(crate) fn list_item_height_hint(
     line_height: f32,
     eff_w: f32,
 ) -> f32 {
-    let inner_w = (eff_w - 1.6 * font_px).max(120.0);
+    let inner_w = (eff_w - 1.6 * font_px).max(NESTED_MIN_W);
     estimate_list_item(items, i, None, font_px, line_height, inner_w, &head_scale(), &|_, _| None)
 }
 
@@ -810,7 +812,7 @@ fn estimate_block_body(
             estimate_inlines_height(content, h_fs, 1.3, eff_w)
         }
         Block::List { items, .. } => {
-            let inner_w = (eff_w - 1.6 * font_px).max(120.0);
+            let inner_w = (eff_w - 1.6 * font_px).max(NESTED_MIN_W);
             let mut total = 0.0;
             for i in 0..items.len() {
                 total += estimate_list_item(items, i, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
@@ -818,7 +820,7 @@ fn estimate_block_body(
             total.max(font_px * line_height)
         }
         Block::Quote(children) => {
-            let inner_w = (eff_w - 16.0).max(120.0);
+            let inner_w = (eff_w - 16.0).max(NESTED_MIN_W);
             let mut total = 0.5 * font_px;
             for (j, b) in children.iter().enumerate() {
                 if j > 0 {
@@ -835,7 +837,7 @@ fn estimate_block_body(
             total.max(font_px * line_height)
         }
         Block::Details { fold, children } => {
-            let inner_w = (eff_w - crate::detailsedit::DETAILS_INSET).max(80.0);
+            let inner_w = (eff_w - DETAILS_INSET).max(NESTED_MIN_W);
             let summary = match children.first() {
                 Some(b) => {
                     if let Some(p) = path.as_deref_mut() {

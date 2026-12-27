@@ -1,9 +1,6 @@
-//! Editable `<details>` folds (`Block::Details`, `marklore_core::details`)
-//! in the gate (`DESIGN.md` §15.5): a borderless body block whose `12 px`
-//! disclosure arrow sits on the text column (`24×24` hit box from the text
-//! start), followed by the summary text and open body indented by the same
-//! `DETAILS_INSET` (`24 px`), with a faint guide line under the arrow. A click
-//! on the marker folds or unfolds; a folded body is not drawn and arrows pass
+//! Editable `<details>` folds (`Block::Details`, `marklore_core::details`) in
+//! the gate; how they look and move is `blockdraw::details_frame`. A click on
+//! the marker folds or unfolds; a folded body is not drawn and arrows pass
 //! over it; Down from the summary goes into the body, opening it; the caret
 //! coming into a folded body opens it.
 
@@ -11,11 +8,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, ElementId, Entity, Hsla, IntoElement, MouseButton, Pixels, Point, SharedString, Window, canvas, div, px, svg};
+use gpui::{AnyElement, Bounds, Context, Entity, IntoElement, MouseButton, Pixels, Point, Window, div, px};
 use marklore_core::Block;
 use marklore_core::details::Fold;
 use marklore_core::edit::{Caret, Flat, Step, TextPath};
 
+use crate::blockdraw::{DETAILS_INSET, DetailsFrame, FoldOwner, body_blocks, details_frame, nested_width};
 use crate::editor::Editor;
 use crate::textblock::TextBlock;
 
@@ -45,170 +43,15 @@ pub(crate) fn with_clip_budget<R>(budget_px: f32, f: impl FnOnce() -> R) -> R {
     out
 }
 
-pub(crate) const DETAILS_HIT: f32 = 24.0;
-pub(crate) const DETAILS_HALF_HIT: f32 = DETAILS_HIT / 2.0;
-/// Left indent for both `<details>` summary text and open body (matches the
-/// `24×24` marker hit box starting at the text start).
-pub(crate) const DETAILS_INSET: f32 = DETAILS_HIT;
-/// Horizontal centre of the disclosure triangle and open-body guide line
-/// inside the fold's own box (relative to the enclosing text start).
-pub(crate) const DETAILS_AXIS: f32 = DETAILS_HALF_HIT;
-pub(crate) const DETAILS_MARK: f32 = 12.0;
-pub(crate) const DETAILS_GUIDE_GAP: f32 = 12.0;
-pub(crate) const DETAILS_GUIDE_W: f32 = 1.0;
-pub(crate) const DETAILS_TRI_RIGHT: &[u8] =
-    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="black" d="M4 2.5 10 6 4 9.5Z"/></svg>"#;
-pub(crate) const DETAILS_TRI_DOWN: &[u8] =
-    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="black" d="M9.5 4 6 10 2.5 4Z"/></svg>"#;
-
-pub(crate) fn details_guide_ink(p: &crate::theme::Palette, active: bool) -> Hsla {
-    p.reading_ink.opacity(if active { 0.28 } else { 0.12 })
-}
-
 pub(crate) fn caret_in_details(caret: &TextPath, fold_path: &TextPath) -> bool {
     caret.block == fold_path.block
         && caret.steps.len() > fold_path.steps.len()
         && caret.steps.starts_with(&fold_path.steps)
 }
 
-pub(crate) fn details_guide_rect(line_px: f32) -> (f32, f32) {
-    (DETAILS_AXIS - DETAILS_GUIDE_W * 0.5, line_px * 0.5 + DETAILS_GUIDE_GAP)
-}
-
-fn details_guide_el(line: Pixels, ink: Hsla) -> AnyElement {
-    let (left, top) = details_guide_rect(f32::from(line));
-    div()
-        .absolute()
-        .left(px(left))
-        .top(px(top))
-        .bottom_0()
-        .w(px(DETAILS_GUIDE_W))
-        .bg(ink)
-        .into_any_element()
-}
-
-pub(crate) fn details_body_gap(n: f32) -> f32 {
-    match crate::settings::current().reading_style {
-        crate::settings::ReadingStyle::Compact => 0.95 * n,
-        crate::settings::ReadingStyle::Relaxed => 1.15 * n,
-        _ => n,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_static_details(
-    marker_id: ElementId,
-    group_name: SharedString,
-    folded: bool,
-    line: Pixels,
-    muted: Hsla,
-    accent: Hsla,
-    on_toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-    fold_hits: Option<(std::rc::Rc<std::cell::RefCell<Vec<(TextPath, gpui::Bounds<Pixels>)>>>, TextPath)>,
-    summary_el: Option<AnyElement>,
-    body: Vec<AnyElement>,
-    gap_px: f32,
-) -> AnyElement {
-    render_static_details_active(
-        marker_id,
-        group_name,
-        folded,
-        false,
-        line,
-        muted,
-        accent,
-        on_toggle,
-        fold_hits,
-        summary_el,
-        body,
-        gap_px,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_static_details_active(
-    marker_id: ElementId,
-    group_name: SharedString,
-    folded: bool,
-    active: bool,
-    line: Pixels,
-    muted: Hsla,
-    accent: Hsla,
-    on_toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-    fold_hits: Option<(std::rc::Rc<std::cell::RefCell<Vec<(TextPath, gpui::Bounds<Pixels>)>>>, TextPath)>,
-    summary_el: Option<AnyElement>,
-    body: Vec<AnyElement>,
-    gap_px: f32,
-) -> AnyElement {
-    let tri = if folded { DETAILS_TRI_RIGHT } else { DETAILS_TRI_DOWN };
-    let group_hover_id = group_name.clone();
-    let mut marker = div()
-        .id(marker_id)
-        .group(group_name)
-        .absolute()
-        .left(px(0.0))
-        .top(px(f32::from(line) * 0.5 - DETAILS_HALF_HIT))
-        .size(px(DETAILS_HIT))
-        .child(
-            div()
-                .absolute()
-                .left(px(DETAILS_HALF_HIT - DETAILS_MARK * 0.5))
-                .top(px(DETAILS_HALF_HIT - DETAILS_MARK * 0.5))
-                .size(px(DETAILS_MARK))
-                .child(
-                    svg()
-                        .data(tri)
-                        .size(px(DETAILS_MARK))
-                        .text_color(muted)
-                        .group_hover(group_hover_id, move |s| s.text_color(accent)),
-                ),
-        );
-    if let Some(toggle) = on_toggle {
-        marker = marker.cursor_pointer().on_mouse_down(
-            MouseButton::Left,
-            move |_, window, cx| {
-                cx.stop_propagation();
-                toggle(window, cx);
-            },
-        );
-    }
-    if let Some((hits, hit_path)) = fold_hits {
-        marker = marker.child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    hits.borrow_mut().push((hit_path.clone(), bounds));
-                },
-            )
-            .absolute()
-            .inset_0(),
-        );
-    }
-    let summary = div()
-        .relative()
-        .w_full()
-        .pl(px(DETAILS_INSET))
-        .min_h(line)
-        .children(summary_el)
-        .child(marker);
-    let has_body = !folded && !body.is_empty();
-    let mut out = div().relative().w_full().flex().flex_col().child(summary);
-    if has_body {
-        let mut body_col = div().w_full().pl(px(DETAILS_INSET)).flex().flex_col();
-        for child in body {
-            body_col = body_col.child(div().pt(px(gap_px)).child(child));
-        }
-        let ink = details_guide_ink(&crate::theme::palette(), active);
-        out = out.child(body_col).child(details_guide_el(line, ink));
-    }
-    out.into_any_element()
-}
-
 impl Editor {
-    /// A borderless prose fold (`DESIGN.md` §15.5): `12×12` disclosure arrow
-    /// centred inside a `24×24` hit box starting at the text start, summary
-    /// text and open body both indented by `DETAILS_INSET` (`24 px`), and a
-    /// faint guide line under the arrow.
+    /// A fold of the note: the summary is a text of its own, the body's blocks
+    /// are drawn as anywhere else.
     pub(crate) fn render_details_block(
         &self,
         this: &Entity<Editor>,
@@ -219,202 +62,55 @@ impl Editor {
         window: &mut Window,
     ) -> AnyElement {
         let n = f32::from(self.style.size);
-        let inner_w = (max_width - px(DETAILS_INSET)).max(px(40.0));
-        let summary_style = self.style.clone();
+        let inner_w = nested_width(max_width, px(DETAILS_INSET));
+        let ed_id = this.entity_id();
+        let paint_rev = self.doc_rev();
         let mut summary_path = path.clone();
         summary_path.steps.push(Step::Details(0));
-        let line = px(n * self.style.line_height);
-        let p_colors = crate::theme::palette();
-
-        let ed = this.clone();
-        let fold_path = path.clone();
-        let marker_path = path.clone();
-        let paint_rev = self.doc_rev();
-        let fold_hits = self.fold_hits.clone();
-        let chrome_key = format!("details:{}:{path:?}", this.entity_id());
-        let marker_id: ElementId = SharedString::from(format!("{chrome_key}:btn")).into();
-        let arrow_id: ElementId = SharedString::from(format!("{chrome_key}:arrow")).into();
-        let group_name: SharedString = chrome_key.into();
-        let group_hover = group_name.clone();
-        let marker_color = self.style.muted;
-        let accent = p_colors.accent;
-        let marker = div()
-            .id(marker_id)
-            .group(group_name)
-            .absolute()
-            .left(px(0.0))
-            .top(px(f32::from(line) * 0.5 - DETAILS_HALF_HIT))
-            .size(px(DETAILS_HIT))
-            .cursor(gpui::CursorStyle::PointingHand)
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                cx.stop_propagation();
+        let summary = div()
+            .w_full()
+            .when(!self.editable, |d| d.cursor_pointer())
+            .child(TextBlock::new(this.clone(), summary_path, self.style.clone()).aligned(crate::rawdraw::html::wrap_text_align()))
+            .into_any_element();
+        let (ed, fold_path) = (this.clone(), path.clone());
+        let images_in_reach = path.cell.is_none()
+            && path.steps.iter().all(|step| matches!(step, Step::Details(_)))
+            && self.image_editing();
+        let on_rows = images_in_reach.then(|| {
+            let (sink, fold) = (self.img_edit.hits.clone(), path.clone());
+            Box::new(move |rows: &[Bounds<Pixels>]| sink.record_fold(fold.clone(), rows)) as Box<dyn Fn(&[Bounds<Pixels>])>
+        });
+        let frame = DetailsFrame {
+            key: format!("details:{ed_id}:{path:?}"),
+            style: &self.style,
+            folded: fold.folded,
+            active: self.editable && caret_in_details(&self.caret.path, path),
+            on_toggle: Some(Rc::new(move |_, cx| {
                 ed.update(cx, |e, cx| {
                     if !e.preview_hit_is_stale(paint_rev) {
                         e.toggle_fold(&fold_path, cx);
                     }
                 });
-            })
-            .child(
-                div()
-                    .absolute()
-                    .left(px(DETAILS_HALF_HIT - DETAILS_MARK * 0.5))
-                    .top(px(DETAILS_HALF_HIT - DETAILS_MARK * 0.5))
-                    .size(px(DETAILS_MARK))
-                    .child(crate::motion::disclosure(arrow_id, !fold.folded, move |_| {
-                        gpui::svg()
-                            .data(DETAILS_TRI_RIGHT)
-                            .size(px(DETAILS_MARK))
-                            .text_color(marker_color)
-                            .group_hover(group_hover, move |s| s.text_color(accent))
-                    })),
-            )
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| {
-                        fold_hits.borrow_mut().push((marker_path.clone(), bounds));
-                    },
-                )
-                .absolute()
-                .inset_0(),
+            })),
+            marker_hits: Some((self.fold_hits.clone(), path.clone())),
+            motion: Some((FoldOwner { owner: ed_id, doc_rev: paint_rev }, path.clone())),
+            on_rows,
+        };
+        details_frame(frame, Some(summary), |room| {
+            let room = match (room, DETAILS_CLIP_BUDGET.with(Cell::get)) {
+                (Some(own), Some(around)) => Some(own.min(around)),
+                (own, around) => own.or(around),
+            };
+            let wraps = marklore_core::rawview::block_wrapper_aligns(
+                children.get(1..).unwrap_or_default(),
+                crate::rawdraw::html::wrap_align(),
             );
-        let summary = div()
-            .relative()
-            .w_full()
-            .pl(px(DETAILS_INSET))
-            .min_h(line)
-            .when(!self.editable, |d| d.cursor(gpui::CursorStyle::PointingHand))
-            .child(TextBlock::new(this.clone(), summary_path, summary_style).aligned(crate::rawdraw::html::wrap_text_align()))
-            .child(marker);
-        let owner_id = this.entity_id();
-        let fold_key = crate::motion::FoldKey::Details(path.clone());
-        let fold_anim = crate::motion::fold_state(owner_id, &fold_key).and_then(|frame| {
-            if frame.target_expanded != !fold.folded {
-                crate::motion::fold_cancel(owner_id, &fold_key);
-                None
-            } else {
-                Some(frame)
-            }
-        });
-        let gap = details_body_gap(n);
-        let eff_w = f32::from(inner_w).max(120.0);
-        let build_body = |this: &Entity<Editor>, window: &mut Window, budget_h: Option<f32>| {
-            let mut out = Vec::new();
-            let mut est_h = 0.0f32;
-            let body_wraps = if children.len() > 1 {
-                marklore_core::rawview::block_wrapper_aligns(&children[1..], crate::rawdraw::html::wrap_align())
-            } else {
-                Vec::new()
-            };
-            for (i, child) in children.iter().enumerate().skip(1) {
-                if let Some(limit) = budget_h
-                    && !out.is_empty()
-                    && est_h >= limit
-                {
-                    break;
-                }
-                let mut p = path.clone();
-                p.steps.push(Step::Details(i));
-                let el = crate::rawdraw::html::with_wrap_align(body_wraps[i - 1], || {
-                    self.render_block_node(this, child, &p, inner_w, window)
-                });
-                out.push(
-                    div()
-                        .pt(px(gap))
-                        .child(el)
-                        .into_any_element(),
-                );
-                let ed_id = this.entity_id();
-                est_h += gap + crate::sections::block_height_hint_for(
-                    child,
-                    p,
-                    n,
-                    self.style.line_height,
-                    eff_w,
-                    &|cp, src| crate::rawdraw::codetoolbar::code_drawn_height_cap(self, ed_id, cp, src, n),
-                );
-            }
-            out
-        };
-        let caret_inside = self.editable && caret_in_details(&self.caret.path, path);
-        let has_body = children.len() > 1;
-        let guide = if !has_body {
-            None
-        } else if let Some(frame) = fold_anim {
-            (frame.cur_h > 0.5).then(|| {
-                details_guide_el(line, details_guide_ink(p_colors, caret_inside))
+            let code_cap =
+                |path: &TextPath, source: &str| crate::rawdraw::codetoolbar::code_drawn_height_cap(self, ed_id, path, source, n);
+            body_blocks(children, path, &self.style, inner_w, room, &code_cap, |i, child, path| {
+                crate::rawdraw::html::with_wrap_align(wraps[i - 1], || self.render_block_node(this, child, path, inner_w, window))
             })
-        } else if !fold.folded {
-            Some(details_guide_el(line, details_guide_ink(p_colors, caret_inside)))
-        } else {
-            None
-        };
-        let inherited_budget = DETAILS_CLIP_BUDGET.with(Cell::get);
-        let vp_h = self.viewport_h.max(crate::motion::FOLD_SHORT_PX);
-        let body = if let Some(frame) = fold_anim {
-            let need_children = frame.need_measure || frame.cur_h > 0.5;
-            let inner = if need_children {
-                let own_budget = (!frame.need_measure)
-                    .then(|| (frame.cur_h + 48.0).min(vp_h + 40.0));
-                let cap = match (own_budget, inherited_budget) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-                div().w_full().pl(px(DETAILS_INSET)).flex().flex_col().children(build_body(this, window, cap))
-            } else {
-                div().w_full().pl(px(DETAILS_INSET))
-            };
-            Some(crate::motion::FoldClip::new(owner_id, fold_key, frame, inner.into_any_element()).into_any_element())
-        } else if !fold.folded {
-            let record_key = fold_key;
-            let record_rev = self.doc_rev();
-            let drop_rows = (path.cell.is_none()
-                && path.steps.iter().all(|step| matches!(step, Step::Details(_)))
-                && self.image_editing())
-            .then(|| (self.img_edit.hits.clone(), path.clone()));
-            let body_col = div()
-                .relative()
-                .w_full()
-                .pl(px(DETAILS_INSET))
-                .flex()
-                .flex_col()
-                .children(build_body(this, window, inherited_budget))
-                .child(
-                    canvas(
-                        move |b, _, _| {
-                            crate::motion::fold_record_open_height(
-                                owner_id,
-                                record_rev,
-                                record_key.clone(),
-                                f32::from(b.size.height),
-                            );
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-                .when_some(drop_rows, |body, (sink, fold)| {
-                    body.on_children_prepainted(move |boxes, _, _| {
-                        // The last box is the canvas that records the height.
-                        if let Some((_, rows)) = boxes.split_last() {
-                            sink.record_fold(fold.clone(), rows);
-                        }
-                    })
-                });
-            Some(body_col.into_any_element())
-        } else {
-            None
-        };
-        div()
-            .relative()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(summary)
-            .children(body)
-            .children(guide)
-            .into_any_element()
+        })
     }
 
     pub(crate) fn render_columns_block(
@@ -1119,21 +815,6 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{Theme, palette_for};
-
-    #[test]
-    fn guide_ink_and_geometry_match_section_rails() {
-        for theme in [Theme::Light, Theme::Dark] {
-            let p = palette_for(theme);
-            let rest = details_guide_ink(&p, false);
-            let active = details_guide_ink(&p, true);
-            assert!((rest.a - 0.12).abs() < 0.001);
-            assert!(active.a > rest.a);
-        }
-        assert_eq!(DETAILS_INSET, DETAILS_HIT);
-        assert_eq!(DETAILS_AXIS, DETAILS_HALF_HIT);
-        assert_eq!(details_guide_rect(27.2), (11.5, 25.6));
-    }
 
     #[test]
     fn caret_in_details_checks_enclosing_folds() {

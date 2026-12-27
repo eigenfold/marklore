@@ -17,11 +17,12 @@ use marklore_core::edit::{Flat, Step, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::{Block, Document, ListItem};
 
+use crate::blockdraw::{DETAILS_INSET, DetailsFrame, FoldOwner, FoldToggle, body_blocks, details_frame, nested_width};
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
 use crate::links::{ResolvedLink, resolve_link};
 use crate::rawdraw;
 use crate::shell_style::{radius, space};
-use crate::textblock::{BlockLayout, Formulas, TextStyle};
+use crate::textblock::{BlockLayout, Formulas, TextStyle, laid_text, measure_text, prepaint_text_links_and_images, text_element_style};
 
 use super::interact;
 
@@ -116,7 +117,7 @@ pub(crate) fn render_preview_block(
         details_folds: &empty_folds,
         prop_unfolded: false,
         prop_more_open: false,
-        interactive: false,
+        folds: None,
         viewport_h: 0.0,
         target_path: None,
         target_bounds: None,
@@ -201,7 +202,7 @@ fn render_standalone_footnotes_section(
         details_folds: &empty_folds,
         prop_unfolded: false,
         prop_more_open: false,
-        interactive: false,
+        folds: None,
         viewport_h: images.map_or(0.0, |i| i.viewport_h),
         target_path: None,
         target_bounds: None,
@@ -220,7 +221,8 @@ pub(crate) struct PreviewRenderCtx<'a> {
     pub details_folds: &'a HashMap<TextPath, bool>,
     pub prop_unfolded: bool,
     pub prop_more_open: bool,
-    pub interactive: bool,
+    /// The view whose folds move here; `None` where they only show how they are.
+    pub folds: Option<FoldOwner>,
     pub viewport_h: f32,
     pub target_path: Option<&'a TextPath>,
     pub target_bounds: Option<&'a Rc<Cell<Option<Bounds<Pixels>>>>>,
@@ -257,7 +259,7 @@ fn render_footnotes_section_inner(
     let gap_section = n * 1.55;
     let gap_block = n * 0.95;
     let num_w = fn_n * 1.6;
-    let body_w = (max_width - px(num_w + fn_n * 0.4)).max(px(120.0));
+    let body_w = nested_width(max_width, px(num_w + fn_n * 0.4));
     let empty_folds = HashMap::new();
 
     let mut list_col = div()
@@ -305,14 +307,7 @@ fn render_footnotes_section_inner(
         let last_is_para = matches!(entry.blocks.last(), Some(Block::Paragraph(_)));
         if entry.blocks.is_empty() {
             let flat = Flat::from_inlines(&backlink_inlines());
-            body_col = body_col.child(render_read_only_flat(
-                flat,
-                &fn_style,
-                ctx.formulas,
-                ctx.note_path,
-                ctx.ed_weak,
-                Some(footnotes),
-            ));
+            body_col = body_col.child(PreviewFlatElement::new(flat, TextPath::top(0), &fn_style, ctx));
         } else {
             let fn_doc = Document::from_blocks_with_refs(
                 entry.blocks.clone(),
@@ -328,7 +323,7 @@ fn render_footnotes_section_inner(
                 details_folds: &empty_folds,
                 prop_unfolded: false,
                 prop_more_open: false,
-                interactive: false,
+                folds: None,
                 viewport_h: ctx.viewport_h,
                 target_path: None,
                 target_bounds: None,
@@ -343,23 +338,7 @@ fn render_footnotes_section_inner(
                     let mut with_back = inlines.clone();
                     with_back.extend(backlink_inlines());
                     let flat = Flat::from_inlines_with_refs(&with_back, ctx.doc.ref_defs());
-                    body_col = body_col.child(PreviewFlatElement {
-                        flat,
-                        path: TextPath::top(bi),
-                        style: fn_style.clone(),
-                        formulas: ctx.formulas.clone(),
-                        note_path: ctx.note_path.to_path_buf(),
-                        ed_weak: ctx.ed_weak.clone(),
-                        images: ctx.images.cloned(),
-                        code_highlights: None,
-                        footnotes: Some(footnotes.clone()),
-                        ref_defs: Some(Arc::clone(ctx.doc.ref_defs_arc())),
-                        align: TextAlign::Left,
-                        no_wrap: false,
-                        selection: None,
-                        painted_flats: None,
-                        cell: Rc::new(RefCell::new(None)),
-                    });
+                    body_col = body_col.child(PreviewFlatElement::new(flat, TextPath::top(bi), &fn_style, ctx));
                     continue;
                 }
                 body_col = body_col.child(render_preview_block_with(
@@ -373,18 +352,13 @@ fn render_footnotes_section_inner(
             }
             if !last_is_para {
                 let flat = Flat::from_inlines(&backlink_inlines());
-                body_col = body_col.child(render_read_only_flat(
-                    flat,
-                    &fn_style,
-                    ctx.formulas,
-                    ctx.note_path,
-                    ctx.ed_weak,
-                    Some(footnotes),
-                ));
+                body_col = body_col.child(PreviewFlatElement::new(flat, TextPath::top(0), &fn_style, ctx));
             }
         }
         let fn_num = entry.num;
+        // Its blocks count from 0 like those of the note and of every other footnote.
         let mut row = div()
+            .id(("footnote", fn_num))
             .w_full()
             .relative()
             .flex()
@@ -528,7 +502,7 @@ fn render_preview_block_node(
             let pad_y = px(sz * 0.6);
             let pad_x = px(sz * 1.15);
             let gap = px(sz * 0.55);
-            let child_w = (max_width - px(space::S1) - pad_x * 2.0).max(px(120.0));
+            let child_w = nested_width(max_width, px(space::S1) + pad_x * 2.0);
             let mut content = div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -560,49 +534,34 @@ fn render_preview_block_node(
                 .into_any_element()
         }
         Block::Details { fold, children } => {
-            let n = f32::from(style.size);
-            let inner_w = (max_width - px(crate::detailsedit::DETAILS_INSET)).max(px(120.0));
-            let folded = ctx.details_folds.get(path).copied().unwrap_or(fold.folded);
-            let line = px(n * style.line_height);
-            let p_colors = crate::theme::palette();
-            let peek_weak = current_card_select().and_then(|c| c.peek_weak);
-            let click_path = path.clone();
+            let inner_w = nested_width(max_width, px(DETAILS_INSET));
             let default_folded = fold.folded;
-            let on_toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>> = ctx.interactive.then(|| {
+            let on_toggle = current_card_select().and_then(|c| c.peek_weak).map(|peek| {
+                let path = path.clone();
                 Rc::new(move |_: &mut Window, cx: &mut App| {
-                    if let Some(pk) = peek_weak.as_ref().and_then(WeakEntity::upgrade) {
-                        pk.update(cx, |p, cx| p.toggle_details(&click_path, default_folded, cx));
-                    }
-                }) as Rc<dyn Fn(&mut Window, &mut App)>
+                    peek.update(cx, |p, cx| p.toggle_details(&path, default_folded, cx)).ok();
+                }) as FoldToggle
             });
-            let summary_el = children.first().map(|sum_blk| {
-                let mut sp = path.clone();
-                sp.steps.push(Step::Details(0));
-                render_preview_block_inner(sum_blk, &sp, inner_w, style, ctx, window)
+            let summary = children.first().map(|child| {
+                let mut path = path.clone();
+                path.steps.push(Step::Details(0));
+                render_preview_block_inner(child, &path, inner_w, style, ctx, window)
             });
-            let mut body = Vec::new();
-            if !folded {
-                for (ci, child) in children.iter().enumerate().skip(1) {
-                    let mut cp = path.clone();
-                    cp.steps.push(Step::Details(ci));
-                    body.push(render_preview_block_inner(child, &cp, inner_w, style, ctx, window));
-                }
-            }
-            let base_key = format!("preview-details:{}:{path:?}", ctx.note_path.display());
-            let marker_id: gpui::ElementId = gpui::SharedString::from(format!("{base_key}:btn")).into();
-            crate::detailsedit::render_static_details(
-                marker_id,
-                base_key.into(),
-                folded,
-                line,
-                style.muted,
-                p_colors.accent,
+            let frame = DetailsFrame {
+                key: format!("preview-details:{}:{path:?}", ctx.note_path.display()),
+                style,
+                folded: ctx.details_folds.get(path).copied().unwrap_or(default_folded),
+                active: false,
                 on_toggle,
-                None,
-                summary_el,
-                body,
-                crate::detailsedit::details_body_gap(n),
-            )
+                marker_hits: None,
+                motion: ctx.folds.map(|owner| (owner, path.clone())),
+                on_rows: None,
+            };
+            details_frame(frame, summary, |room| {
+                body_blocks(children, path, style, inner_w, room, &|_, _| None, |_, child, path| {
+                    render_preview_block_inner(child, path, inner_w, style, ctx, window)
+                })
+            })
         }
         Block::Columns(cols) => {
             let shares: Vec<Option<f32>> = cols.iter().map(|c| c.width_share()).collect();
@@ -633,48 +592,35 @@ fn render_preview_block_node(
         }
         Block::Raw { kind: marklore_core::RawKind::FrontMatter, source } => {
             let block_ix = path.block;
-            let peek_weak = current_card_select().and_then(|c| c.peek_weak);
-            let (on_toggle, on_more, on_open_url) = if ctx.interactive {
-                let pk1 = peek_weak.clone();
-                let pk2 = peek_weak.clone();
-                let pk3 = peek_weak;
-                let ed3 = ctx.ed_weak.clone();
-                (
-                    Some(Rc::new(move |_: &mut Window, cx: &mut App| {
-                        if let Some(pk) = pk1.as_ref().and_then(WeakEntity::upgrade) {
-                            pk.update(cx, |p, cx| p.toggle_prop_unfolded(block_ix, cx));
-                        }
-                    }) as Rc<dyn Fn(&mut Window, &mut App)>),
-                    Some(Rc::new(move |_: &mut Window, cx: &mut App| {
-                        if let Some(pk) = pk2.as_ref().and_then(WeakEntity::upgrade) {
-                            pk.update(cx, |p, cx| p.toggle_prop_more(block_ix, cx));
-                        }
-                    }) as Rc<dyn Fn(&mut Window, &mut App)>),
-                    Some(Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
-                        if let Some(pk) = pk3.as_ref().and_then(WeakEntity::upgrade) {
-                            let path = pk.read(cx).active_path().map(Path::to_path_buf).unwrap_or_default();
-                            pk.update(cx, |p, cx| p.open_link_dest(path, &url, OpenDisposition::Default, window, cx));
-                        } else if let Some(ed) = ed3.upgrade() {
-                            ed.update(cx, |e, cx| {
-                                e.dismiss_link_preview(true, cx);
-                                e.confirm_external_link(url, window, cx);
-                            });
-                        }
-                    }) as Rc<dyn Fn(String, &mut Window, &mut App)>),
-                )
-            } else {
-                (None, None, None)
+            let peek = current_card_select().and_then(|c| c.peek_weak);
+            let act = |act: fn(&mut super::NotePeek, usize, &mut gpui::Context<super::NotePeek>)| {
+                peek.clone().map(|peek| {
+                    Rc::new(move |_: &mut Window, cx: &mut App| {
+                        peek.update(cx, |p, cx| act(p, block_ix, cx)).ok();
+                    }) as crate::propcard::PropAction
+                })
             };
-            crate::propcard::render_frontmatter_readonly(
-                source,
-                ctx.doc.frontmatter_has_leading_h1(block_ix),
-                ctx.prop_unfolded,
-                ctx.prop_more_open,
-                style,
-                on_toggle,
-                on_more,
-                on_open_url,
-            )
+            let text = |path: TextPath, flat: Flat, style: TextStyle, no_wrap: bool| {
+                PreviewFlatElement { no_wrap, ..PreviewFlatElement::new(flat, path, &style, ctx) }.into_any_element()
+            };
+            crate::propcard::render_frontmatter(source, style, &crate::propcard::PropCardView {
+                block_ix,
+                has_h1: ctx.doc.frontmatter_has_leading_h1(block_ix),
+                unfolded: ctx.prop_unfolded,
+                more_open: ctx.prop_more_open,
+                on_toggle: act(super::NotePeek::toggle_prop_unfolded),
+                on_more: act(super::NotePeek::toggle_prop_more),
+                text: Some(&text),
+                hits: crate::propcard::preview_hits(),
+                editor: None,
+            })
+        }
+        Block::Raw { kind: marklore_core::RawKind::Html, source }
+            if marklore_core::imglayout::html_image_line_inlines(source).is_some() =>
+        {
+            let image_align = marklore_core::imglayout::html_image_line_inlines(source).and_then(|(_, a)| a);
+            let flat = ctx.doc.flat(path).unwrap_or_default();
+            PreviewFlatElement { image_align, ..PreviewFlatElement::new(flat, path.clone(), style, ctx) }.into_any_element()
         }
         Block::Raw { kind, source } => {
             let peek_weak = current_card_select().and_then(|c| c.peek_weak);
@@ -707,7 +653,7 @@ fn render_preview_block_node(
                 return el;
             }
             let cells = if *kind == marklore_core::RawKind::Table {
-                preview_cell_renderer(path, ctx)
+                preview_cell_renderer(path, style, ctx)
             } else {
                 None
             };
@@ -718,34 +664,16 @@ fn render_preview_block_node(
                         let flat = Flat::from_code(&cb.text);
                         let p = path.clone();
                         let cb_cloned = cb.clone();
-                        let formulas = ctx.formulas.clone();
-                        let note_path = ctx.note_path.to_path_buf();
-                        let ed_weak = ctx.ed_weak.clone();
-                        let card = current_card_select();
-                        let sel = card.as_ref().map(|c| c.selection.clone());
-                        let pf = card.as_ref().map(|c| c.painted_flats.clone());
+                        let text = PreviewFlatElement {
+                            code_highlights: Some(Rc::clone(&hl)),
+                            ..PreviewFlatElement::new(flat.clone(), path.clone(), style, ctx)
+                        };
                         let box_fn: Box<dyn Fn(&TextStyle) -> AnyElement> =
                             Box::new(move |cs: &TextStyle| {
                                 let code_style = crate::codeedit::readonly_code_style(cs);
                                 let make_el = |no_wrap: bool| {
-                                    PreviewFlatElement {
-                                        flat: flat.clone(),
-                                        path: p.clone(),
-                                        style: code_style.clone(),
-                                        formulas: formulas.clone(),
-                                        note_path: note_path.clone(),
-                                        ed_weak: ed_weak.clone(),
-                                        images: None,
-                                        code_highlights: Some(Rc::clone(&hl)),
-                                        footnotes: None,
-                                        ref_defs: None,
-                                        align: TextAlign::Left,
-                                        no_wrap,
-                                        selection: sel.clone(),
-                                        painted_flats: pf.clone(),
-                                        cell: Rc::new(RefCell::new(None)),
-                                    }
-                                    .into_any_element()
+                                    PreviewFlatElement { style: code_style.clone(), no_wrap, cell: Rc::default(), ..text.clone() }
+                                        .into_any_element()
                                 };
                                 let ro_body = crate::codeedit::code_body_box(make_el(false)).into_any_element();
                                 let ro_unwrapped = crate::codeedit::code_body_box_unwrapped(make_el(true)).into_any_element();
@@ -797,6 +725,7 @@ fn render_preview_block_node(
 
 fn preview_cell_renderer(
     table: &TextPath,
+    style: &TextStyle,
     ctx: &PreviewRenderCtx<'_>,
 ) -> Option<crate::tablecell::CellBox> {
     let (rows, cols) = ctx.doc.table_cells(table)?;
@@ -807,40 +736,15 @@ fn preview_cell_renderer(
                 .collect()
         })
         .collect();
-    let table = table.clone();
-    let formulas = ctx.formulas.clone();
-    let note_path = ctx.note_path.to_path_buf();
-    let ed_weak = ctx.ed_weak.clone();
-    let images = ctx.images.cloned();
-    let footnotes = ctx.footnotes.cloned();
-    let ref_defs = Some(Arc::clone(ctx.doc.ref_defs_arc()));
-    let card = current_card_select();
-    let sel = card.as_ref().map(|c| c.selection.clone());
-    let pf = card.as_ref().map(|c| c.painted_flats.clone());
+    let text = PreviewFlatElement::new(Flat::default(), table.clone(), style, ctx);
     Some(Box::new(move |row, col, style, align, _| {
         let flat = flats
             .get(row)
             .and_then(|r| r.get(col))
             .and_then(|o| o.clone())
-            .unwrap_or_else(|| Flat::from_inlines(&[]));
-        PreviewFlatElement {
-            flat,
-            path: TextPath { cell: Some((row, col)), ..table.clone() },
-            style: style.clone(),
-            formulas: formulas.clone(),
-            note_path: note_path.clone(),
-            ed_weak: ed_weak.clone(),
-            images: images.clone(),
-            code_highlights: None,
-            footnotes: footnotes.clone(),
-            ref_defs: ref_defs.clone(),
-            align,
-            no_wrap: false,
-            selection: sel.clone(),
-            painted_flats: pf.clone(),
-            cell: Rc::new(RefCell::new(None)),
-        }
-        .into_any_element()
+            .unwrap_or_default();
+        let path = TextPath { cell: Some((row, col)), ..text.path.clone() };
+        PreviewFlatElement { flat, path, style: style.clone(), align, cell: Rc::default(), ..text.clone() }.into_any_element()
     }))
 }
 
@@ -912,7 +816,7 @@ fn render_preview_list_item(
         .iter()
         .filter(|s| matches!(s, Step::List(_, _)))
         .count();
-    let child_max_w = (max_width - px(1.6 * n)).max(px(120.0));
+    let child_max_w = nested_width(max_width, px(1.6 * n));
     let line = px(n * style.line_height);
     let marker = match (item.task, start) {
         (Some(done), _) => preview_task_box(style, done),
@@ -965,66 +869,16 @@ fn render_preview_list_item(
         .into_any_element()
 }
 
-fn render_read_only_flat(
-    flat: Flat,
-    style: &TextStyle,
-    formulas: &Formulas,
-    note_path: &Path,
-    ed_weak: &WeakEntity<Editor>,
-    footnotes: Option<&Arc<FootnoteIndex>>,
-) -> AnyElement {
-    PreviewFlatElement {
-        flat,
-        path: TextPath::top(0),
-        style: style.clone(),
-        formulas: formulas.clone(),
-        note_path: note_path.to_path_buf(),
-        ed_weak: ed_weak.clone(),
-        images: None,
-        code_highlights: None,
-        footnotes: footnotes.cloned(),
-        ref_defs: None,
-        align: TextAlign::Left,
-        no_wrap: false,
-        selection: None,
-        painted_flats: None,
-        cell: Rc::new(RefCell::new(None)),
-    }
-    .into_any_element()
-}
-
 fn render_preview_flat_with(
     path: &TextPath,
     style: &TextStyle,
     ctx: &PreviewRenderCtx<'_>,
 ) -> AnyElement {
-    let flat = ctx
-        .doc
-        .flat(path)
-        .unwrap_or_else(|| Flat::from_inlines(&[]));
-    let card = current_card_select();
-    let (selection, painted_flats) = card
-        .map_or((None, None), |c| (Some(c.selection), Some(c.painted_flats)));
-    PreviewFlatElement {
-        flat,
-        path: path.clone(),
-        style: style.clone(),
-        formulas: ctx.formulas.clone(),
-        note_path: ctx.note_path.to_path_buf(),
-        ed_weak: ctx.ed_weak.clone(),
-        images: ctx.images.cloned(),
-        code_highlights: None,
-        footnotes: ctx.footnotes.cloned(),
-        ref_defs: Some(Arc::clone(ctx.doc.ref_defs_arc())),
-        align: TextAlign::Left,
-        no_wrap: false,
-        selection,
-        painted_flats,
-        cell: Rc::new(RefCell::new(None)),
-    }
-    .into_any_element()
+    PreviewFlatElement::new(ctx.doc.flat(path).unwrap_or_default(), path.clone(), style, ctx).into_any_element()
 }
 
+/// One text of a note drawn to read. In a link's card it takes part in the card's selection.
+#[derive(Clone)]
 struct PreviewFlatElement {
     flat: Flat,
     path: TextPath,
@@ -1035,12 +889,58 @@ struct PreviewFlatElement {
     images: Option<crate::images::ImageContext>,
     code_highlights: Option<Rc<Vec<crate::textblock::CodeSpan>>>,
     footnotes: Option<Arc<FootnoteIndex>>,
-    ref_defs: Option<Arc<marklore_core::refdefs::RefDefs>>,
+    ref_defs: Arc<marklore_core::refdefs::RefDefs>,
     align: TextAlign,
+    /// Explicit image alignment (`<p align="...">`), if any.
+    image_align: Option<marklore_core::images::ImageAlign>,
     no_wrap: bool,
     selection: Option<Rc<RefCell<Option<interact::PreviewSelection>>>>,
     painted_flats: Option<Rc<RefCell<interact::PaintedFlats>>>,
     cell: Rc<RefCell<Option<Rc<BlockLayout>>>>,
+}
+
+impl PreviewFlatElement {
+    fn new(flat: Flat, path: TextPath, style: &TextStyle, ctx: &PreviewRenderCtx<'_>) -> Self {
+        let (selection, painted_flats) = current_card_select().map(|c| (c.selection, c.painted_flats)).unzip();
+        Self {
+            flat,
+            path,
+            style: style.clone(),
+            formulas: ctx.formulas.clone(),
+            note_path: ctx.note_path.to_path_buf(),
+            ed_weak: ctx.ed_weak.clone(),
+            images: ctx.images.cloned(),
+            code_highlights: None,
+            footnotes: ctx.footnotes.cloned(),
+            ref_defs: Arc::clone(ctx.doc.ref_defs_arc()),
+            align: TextAlign::Left,
+            image_align: None,
+            no_wrap: false,
+            selection,
+            painted_flats,
+            cell: Rc::default(),
+        }
+    }
+
+    fn lay_out(&self, width: Pixels, window: &mut Window, cx: &App) -> Rc<BlockLayout> {
+        marklore_core::read::with_ref_defs_arc(&self.ref_defs, || {
+            crate::textblock::layout_read_only_at(
+                &self.flat,
+                Some(&self.path),
+                &self.style,
+                width,
+                &self.formulas,
+                self.images.as_ref(),
+                self.code_highlights.as_ref(),
+                self.footnotes.as_deref().map(|f| (f, true)),
+                &[],
+                self.align,
+                self.image_align,
+                window,
+                cx,
+            )
+        })
+    }
 }
 
 impl Element for PreviewFlatElement {
@@ -1063,58 +963,9 @@ impl Element for PreviewFlatElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        let mut st = gpui::Style::default();
-        let no_wrap = self.no_wrap;
-        if no_wrap {
-            st.size.width = gpui::Length::Auto;
-            st.flex_shrink = 0.0;
-        } else {
-            st.size.width = gpui::relative(1.0).into();
-        }
-        let flat = self.flat.clone();
-        let path = self.path.clone();
-        let style = self.style.clone();
-        let formulas = self.formulas.clone();
-        let images = self.images.clone();
-        let code_hl = self.code_highlights.clone();
-        let footnotes = self.footnotes.clone();
-        let ref_defs = self.ref_defs.clone();
-        let align = self.align;
-        let cell = self.cell.clone();
-        let id = window.request_measured_layout(st, move |known, available, window, cx| {
-            let width = match (known.width, available.width) {
-                _ if no_wrap => crate::textblock::UNWRAPPED_W,
-                (Some(w), _) | (None, gpui::AvailableSpace::Definite(w)) => w,
-                _ => return size(px(0.0), px(0.0)),
-            };
-            let mut do_layout = || {
-                crate::textblock::layout_read_only_at(
-                    &flat,
-                    Some(&path),
-                    &style,
-                    width,
-                    &formulas,
-                    images.as_ref(),
-                    code_hl.as_ref(),
-                    footnotes.as_deref().map(|f| (f, true)),
-                    &[],
-                    align,
-                    window,
-                    cx,
-                )
-            };
-            let lay = match ref_defs.as_ref() {
-                Some(r) => marklore_core::read::with_ref_defs_arc(r, do_layout),
-                None => do_layout(),
-            };
-            let h = lay.height;
-            let measured_w = if no_wrap {
-                lay.content_width()
-            } else {
-                lay.width
-            };
-            *cell.borrow_mut() = Some(lay);
-            size(measured_w, h)
+        let el = self.clone();
+        let id = window.request_measured_layout(text_element_style(self.no_wrap), move |known, available, window, cx| {
+            measure_text(el.no_wrap, known, available, &el.cell, |width| el.lay_out(width, window, cx))
         });
         (id, ())
     }
@@ -1128,33 +979,7 @@ impl Element for PreviewFlatElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let current = self.cell.borrow().clone();
-        let width = if self.no_wrap { crate::textblock::UNWRAPPED_W } else { bounds.size.width };
-        let lay = match current {
-            Some(l) if l.width == width => l,
-            _ => {
-                let mut do_layout = || {
-                    crate::textblock::layout_read_only_at(
-                        &self.flat,
-                        Some(&self.path),
-                        &self.style,
-                        width,
-                        &self.formulas,
-                        self.images.as_ref(),
-                        self.code_highlights.as_ref(),
-                        self.footnotes.as_deref().map(|f| (f, true)),
-                        &[],
-                        self.align,
-                        window,
-                        cx,
-                    )
-                };
-                match self.ref_defs.as_ref() {
-                    Some(r) => marklore_core::read::with_ref_defs_arc(r, do_layout),
-                    None => do_layout(),
-                }
-            }
-        };
+        let lay = laid_text(self.no_wrap, bounds.size.width, &self.cell, |width| self.lay_out(width, window, cx));
         if let Some(pf) = &self.painted_flats {
             pf.borrow_mut().laid.push((self.path.clone(), bounds, lay.clone(), window.content_mask().bounds));
         }
@@ -1163,23 +988,9 @@ impl Element for PreviewFlatElement {
             let hb = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
             cursors.push((CursorStyle::IBeam, hb));
         }
-        for (range, _) in &lay.links {
-            for r in lay.rects(range.clone()) {
-                let hb = window.insert_hitbox(
-                    Bounds {
-                        origin: bounds.origin + r.origin,
-                        size: r.size,
-                    },
-                    gpui::HitboxBehavior::Normal,
-                );
-                cursors.push((CursorStyle::PointingHand, hb));
-            }
-        }
-        let cards = self
-            .images
-            .as_ref()
-            .map(|ctx| lay.prepaint_images(&ctx.store, &self.path, bounds.origin, window, cx))
-            .unwrap_or_default();
+        let store = self.images.as_ref().map(|ctx| &ctx.store);
+        let (links, cards) = prepaint_text_links_and_images(&lay, &self.path, bounds, store, window, cx);
+        cursors.extend(links.into_iter().map(|hb| (CursorStyle::PointingHand, hb)));
         Some((lay, cards, cursors))
     }
 

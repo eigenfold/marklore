@@ -49,6 +49,8 @@ mod float_ctl;
 mod list_peek;
 #[path = "linkpreview/arrival.rs"]
 mod arrival;
+#[path = "linkpreview/folds.rs"]
+mod folds;
 
 use self::prep::{
     DiskPrepResult, PREVIEW_HINT_COL_W, PreparedPreview, PreviewBundle, initial_target_offset,
@@ -461,6 +463,8 @@ pub struct NotePeek {
     active_path: Option<PathBuf>,
     library_root: Option<PathBuf>,
     loaded: Option<PreviewLoaded>,
+    /// Counts the documents `loaded` held.
+    doc_rev: u64,
     preview_size: u16,
     placement: PeekPlacement,
     session_rect: Option<float_win::PinnedSessionRect>,
@@ -502,6 +506,23 @@ pub struct NotePeek {
 }
 
 impl PreviewLoaded {
+    /// The words selected in the card, as it shows its properties now.
+    fn selected_text(&self) -> Option<String> {
+        let sel = self.selection.borrow().clone()?;
+        Some(interact::extract_selected_text(&self.doc, &sel, self.prop_unfolded, self.prop_more_open))
+    }
+
+    /// Row `block` shows other texts now. Those folded away paint nothing that would replace them.
+    fn row_changed(&self, block: usize) {
+        self.painted_flats.borrow_mut().rows.retain(|(p, ..)| p.block != block);
+        if self.target_block == Some(block) {
+            self.target_bounds.set(None);
+        }
+        if block < self.list.item_count() {
+            self.list.remeasure_items(block..block + 1);
+        }
+    }
+
     /// The last row drawn (not folded away, not an anchor, not a footnote
     /// definition); worked out when the card loads and when a fold changes,
     /// not on every render.
@@ -557,6 +578,7 @@ impl NotePeek {
             active_path: None,
             library_root: None,
             loaded: None,
+            doc_rev: 0,
             preview_size: crate::settings::current().preview_size,
             placement: PeekPlacement::InlineRect(Bounds::default()),
             session_rect: None,
@@ -884,9 +906,7 @@ impl NotePeek {
 
     #[cfg(feature = "shot")]
     pub(crate) fn preview_selection_text(&self) -> String {
-        let Some(loaded) = &self.loaded else { return String::new() };
-        let Some(sel) = loaded.selection.borrow().clone() else { return String::new() };
-        interact::extract_selected_text(&loaded.doc, &sel)
+        self.loaded.as_ref().and_then(PreviewLoaded::selected_text).unwrap_or_default()
     }
 
     #[cfg(feature = "shot")]
@@ -1501,7 +1521,7 @@ impl NotePeek {
                 format!("[^{}]", entry.label)
             };
             self.ensure_images(cx);
-            let mut loaded = PreviewLoaded {
+            let loaded = PreviewLoaded {
                 bundle_key: format!(
                     "footnote|{}|{}|{gen_id}",
                     marklore_core::backlinks::path_key(host_file),
@@ -1531,9 +1551,7 @@ impl NotePeek {
                 painted_flats: Rc::default(),
                 pending_link_click: Rc::new(RefCell::new(None)),
             };
-            loaded.refresh_last_visible();
-            self.loaded = Some(loaded);
-            self.sync_preview_images(cx);
+            self.show_loaded(loaded, cx);
             cx.notify();
             return;
         }
@@ -1816,9 +1834,7 @@ impl NotePeek {
             }
         }
         loaded.align_pending.set(!user_scrolled_initial && loaded.target_path.is_some());
-        loaded.refresh_last_visible();
-        self.loaded = Some(loaded);
-        self.sync_preview_images(cx);
+        self.show_loaded(loaded, cx);
         #[cfg(feature = "shot")]
         {
             let mut timing = prepared.timing;
@@ -1928,7 +1944,7 @@ impl NotePeek {
         }
         self.status = full.status;
         let prev_user_scrolled = old.user_scrolled.get();
-        let mut loaded = PreviewLoaded {
+        let loaded = PreviewLoaded {
             bundle_key: full.bundle.key,
             note_path: full.path,
             doc: full.bundle.doc,
@@ -1957,10 +1973,15 @@ impl NotePeek {
         if loaded.target_path.is_some() && !prev_user_scrolled {
             loaded.align_pending.set(true);
         }
+        self.show_loaded(loaded, cx);
+        cx.notify();
+    }
+
+    fn show_loaded(&mut self, mut loaded: PreviewLoaded, cx: &mut Context<Self>) {
         loaded.refresh_last_visible();
         self.loaded = Some(loaded);
+        self.doc_rev += 1;
         self.sync_preview_images(cx);
-        cx.notify();
     }
 
     pub(crate) fn cancel_leave(&mut self) {
@@ -2111,8 +2132,7 @@ impl NotePeek {
             if loaded.drag_frames.get() > 0 {
                 loaded.drag_selection_to(loaded.drag_pos.get());
             }
-            let sel = loaded.selection.borrow().clone()?;
-            interact::extract_selected_text(&loaded.doc, &sel)
+            loaded.selected_text()?
         };
         if text.is_empty() {
             return None;
@@ -2161,7 +2181,9 @@ impl NotePeek {
             let Some(loaded) = &pk.loaded else {
                 return;
             };
-            let Some(all) = interact::full_doc_selection(&loaded.doc) else {
+            let Some(all) =
+                interact::full_doc_selection(&loaded.doc, loaded.prop_unfolded, loaded.prop_more_open)
+            else {
                 return;
             };
             *loaded.selection.borrow_mut() = Some(all);
@@ -2249,60 +2271,6 @@ impl NotePeek {
         if let Some(path) = active_path {
             let cb = self.host.on_open_note.clone();
             window.defer(cx, move |w, cx| cb(path, anchor, disposition, w, cx));
-        }
-    }
-
-    pub(crate) fn toggle_section(&mut self, s: usize, cx: &mut Context<Self>) {
-        if let Some(loaded) = &mut self.loaded
-            && let Some(sec) = loaded.sections.list.get(s)
-        {
-            let key = sec.key.clone();
-            if !loaded.folded_sections.remove(&key) {
-                loaded.folded_sections.insert(key);
-            }
-            loaded.refresh_last_visible();
-            loaded.user_scrolled.set(true);
-            loaded.align_pending.set(false);
-            // Rows folded away paint nothing that would replace their texts.
-            loaded.painted_flats.borrow_mut().rows.clear();
-            loaded.target_bounds.set(None);
-            loaded.list.remeasure();
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn toggle_details(&mut self, path: &TextPath, default_folded: bool, cx: &mut Context<Self>) {
-        if let Some(loaded) = &mut self.loaded {
-            let next = !loaded.details_folds.get(path).copied().unwrap_or(default_folded);
-            loaded.details_folds.insert(path.clone(), next);
-            loaded.painted_flats.borrow_mut().rows.retain(|(p, ..)| p.block != path.block);
-            if loaded.target_block == Some(path.block) {
-                loaded.target_bounds.set(None);
-            }
-            if path.block < loaded.list.item_count() {
-                loaded.list.remeasure_items(path.block..path.block + 1);
-            }
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn toggle_prop_unfolded(&mut self, block_ix: usize, cx: &mut Context<Self>) {
-        if let Some(loaded) = &mut self.loaded {
-            loaded.prop_unfolded = !loaded.prop_unfolded;
-            if block_ix < loaded.list.item_count() {
-                loaded.list.remeasure_items(block_ix..block_ix + 1);
-            }
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn toggle_prop_more(&mut self, block_ix: usize, cx: &mut Context<Self>) {
-        if let Some(loaded) = &mut self.loaded {
-            loaded.prop_more_open = !loaded.prop_more_open;
-            if block_ix < loaded.list.item_count() {
-                loaded.list.remeasure_items(block_ix..block_ix + 1);
-            }
-            cx.notify();
         }
     }
 
@@ -2932,6 +2900,7 @@ fn render_peek_card_body(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
+    peek.update(cx, |pk, cx| pk.step_folds(window, cx));
     let body = peek.read(cx).render_card_body_part(peek, window, cx)?;
     let (left, top, card_w, card_h, preview_size, hover_list, raw_body) = body;
     let body_el = if let Some(preview_list) = hover_list {

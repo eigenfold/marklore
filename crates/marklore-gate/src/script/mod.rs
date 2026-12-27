@@ -1130,9 +1130,8 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
             })
             .map_err(|e| e.to_string())?,
         "preview-click-prop" => {
-            let b = crate::propcard::preview_prop_hit(arg.trim())
+            let position = crate::propcard::preview_prop_hit(arg.trim())
                 .ok_or_else(|| format!("preview prop target {arg:?} not painted"))?;
-            let position = b.center();
             let modifiers = gpui::Modifiers::default();
             send(
                 any,

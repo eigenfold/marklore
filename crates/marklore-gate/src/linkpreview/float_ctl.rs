@@ -16,7 +16,6 @@ use super::card_render::PeekCtxMenu;
 use super::float_win::{
     self, DragKind, DragSession, FloatRect, PeekHistoryEntry, PinnedSessionRect, ResizeEdge,
 };
-use super::interact;
 use super::prep::{preview_name, preview_name_with_heading, preview_path_label};
 use super::{NotePeek, PeekLocation};
 
@@ -505,11 +504,7 @@ impl NotePeek {
     }
 
     pub(crate) fn copy_as_quote(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let selected = {
-            let loaded = self.loaded.as_ref()?;
-            let sel = loaded.selection.borrow().clone()?;
-            interact::extract_selected_text(&loaded.doc, &sel)
-        };
+        let selected = self.loaded.as_ref()?.selected_text()?;
         if selected.is_empty() {
             return None;
         }

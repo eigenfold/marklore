@@ -1302,7 +1302,9 @@ impl Editor {
     /// Also attaches a zero-paint input guard while any fold motion is active.
     pub(crate) fn render_section_rails(&self, this: &Entity<Editor>) -> Option<AnyElement> {
         let active_fold_motion = motion::fold_has_active(this.entity_id());
-        let guard_only = || active_fold_motion.then(|| fold_input_guard_element(this.clone()));
+        let guard_only = || {
+            active_fold_motion.then(|| motion::fold_input_guard_element(this.clone(), Editor::finish_fold_motions))
+        };
         if !self.modes.is_read() {
             return guard_only();
         }
@@ -2006,9 +2008,7 @@ impl gpui::Render for SectionRailView {
                             .map(|hb| (r.hit.section, hb.clone()))
                     })
                     .collect();
-                if motion::fold_has_active(ed.entity_id()) {
-                    install_fold_input_guard(ed.clone(), window);
-                }
+                motion::fold_input_guard(&ed, Editor::finish_fold_motions, window);
                 let click_ed = ed.clone();
                 window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
@@ -2531,40 +2531,6 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
         let clip = motion::FoldClip::new(ed_id, fold_key, self.frame, content);
         div().w_full().child(clip).into_any_element()
     }
-}
-
-fn install_fold_input_guard(ed: Entity<Editor>, window: &mut Window) {
-    let ed_mouse = ed.clone();
-    window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
-        if phase == DispatchPhase::Capture {
-            ed_mouse.update(cx, |e, cx| e.finish_fold_motions(true, cx));
-        }
-    });
-    let ed_wheel = ed.clone();
-    window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
-        if phase == DispatchPhase::Capture {
-            ed_wheel.update(cx, |e, cx| e.finish_fold_motions(false, cx));
-        }
-    });
-    window.on_key_event(move |_: &gpui::KeyDownEvent, phase, _, cx| {
-        if phase == DispatchPhase::Capture {
-            ed.update(cx, |e, cx| e.finish_fold_motions(false, cx));
-        }
-    });
-}
-
-pub(crate) fn fold_input_guard_element(ed: Entity<Editor>) -> AnyElement {
-    canvas(
-        |_, _, _| {},
-        move |_, _, window, _| {
-            if motion::fold_has_active(ed.entity_id()) {
-                install_fold_input_guard(ed.clone(), window);
-            }
-        },
-    )
-    .absolute()
-    .size_0()
-    .into_any_element()
 }
 
 /// "N 块" after a folded heading's last line, painted where the heading

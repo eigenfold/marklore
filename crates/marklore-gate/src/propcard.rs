@@ -17,8 +17,8 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, EntityInputHandler, FocusHandle,
-    Focusable, FontWeight, Hsla, KeyBinding, MouseButton, MouseDownEvent, PathBuilder, Pixels,
-    SharedString, Window, actions, canvas, div, point, px, relative,
+    Focusable, Hsla, KeyBinding, MouseButton, MouseDownEvent, PathBuilder, Pixels, SharedString,
+    Stateful, Window, actions, canvas, div, point, px, relative,
 };
 use marklore_core::Document;
 use marklore_core::edit::{Caret, FM_TITLE_SLOT, Flat, TextPath};
@@ -136,14 +136,32 @@ pub(crate) fn ensure_keys_bound(cx: &mut App) {
     ]);
 }
 
-#[cfg(feature = "shot")]
 thread_local! {
-    static PREVIEW_PROP_HITS: RefCell<std::collections::HashMap<String, Bounds<Pixels>>> = RefCell::new(std::collections::HashMap::new());
+    static PREVIEW_HITS: Rc<RefCell<PropCardHits>> = Rc::default();
 }
 
+/// The hits of the card a preview draws now.
+pub(crate) fn preview_hits() -> Rc<RefCell<PropCardHits>> {
+    PREVIEW_HITS.with(|hits| {
+        *hits.borrow_mut() = PropCardHits::default();
+        hits.clone()
+    })
+}
+
+/// Where a click meets a part of the card in the preview, at its start: a link is as wide as its text.
 #[cfg(feature = "shot")]
-pub(crate) fn preview_prop_hit(target: &str) -> Option<Bounds<Pixels>> {
-    PREVIEW_PROP_HITS.with(|h| h.borrow().get(target).copied())
+pub(crate) fn preview_prop_hit(target: &str) -> Option<gpui::Point<Pixels>> {
+    let bounds = PREVIEW_HITS.with(|hits| {
+        let hits = hits.borrow();
+        match PropFocusTarget::parse(target)? {
+            PropFocusTarget::Title => hits.title,
+            PropFocusTarget::Summary => hits.summary,
+            PropFocusTarget::More => hits.more,
+            PropFocusTarget::Url(key) => hits.rows.iter().find(|(k, ..)| *k == key).map(|(_, value, _)| *value),
+            _ => None,
+        }
+    })?;
+    Some(point(bounds.left() + px(4.0), bounds.center().y))
 }
 
 pub(crate) fn focus_order(
@@ -307,40 +325,6 @@ fn fm_checkbox(on: bool) -> AnyElement {
             .border_color(p.muted)
             .into_any_element()
     }
-}
-
-fn fm_pill_box() -> gpui::Div {
-    let pc = crate::theme::props_card();
-    div()
-        .flex_none()
-        .px(px(7.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .bg(pc.pill_bg)
-        .text_color(pc.pill_fg)
-        .text_size(px(crate::shell_style::ui_scale().sm.size))
-        .line_height(px(crate::shell_style::ui_scale().sm.line_height))
-}
-
-/// Pill tag matching Electron `.fm-pill` (adapted from `Ely-GPUI-Components` `Tag`).
-fn fm_pill(text: &str) -> AnyElement {
-    fm_pill_box().child(text.to_string()).into_any_element()
-}
-
-fn fm_pill_selectable(
-    text: &str,
-    editor: &Entity<Editor>,
-    path: TextPath,
-    pill_style: &TextStyle,
-) -> AnyElement {
-    fm_pill_box()
-        .cursor(CursorStyle::IBeam)
-        .child(
-            TextBlock::new(editor.clone(), path, pill_style.clone())
-                .with_flat(Flat::from_code(text))
-                .no_wrap(true),
-        )
-        .into_any_element()
 }
 
 impl Editor {
@@ -965,7 +949,7 @@ impl Editor {
         })
     }
 
-    fn render_frontmatter_source(
+    pub(crate) fn render_frontmatter_source(
         &self,
         this: &Entity<Editor>,
         path: &TextPath,
@@ -1216,14 +1200,8 @@ impl Editor {
                 self.start_edit_title(0, window, cx);
             }
             PropFocusTarget::Summary => {
-                self.commit_prop_edit_only(false, window, cx);
-                self.prop_card.unfolded = !self.prop_card.unfolded;
-                if !self.prop_card.unfolded {
-                    self.clear_folded_fm_value_selection();
-                }
-                self.remeasure_doc_block(0);
+                self.toggle_prop_rows(0, window, cx);
                 self.prop_card.focused_target = Some(PropFocusTarget::Summary);
-                cx.notify();
             }
             PropFocusTarget::Value(key) => {
                 let is_bool = self
@@ -1262,13 +1240,11 @@ impl Editor {
                 cx.notify();
             }
             PropFocusTarget::More => {
-                self.prop_card.more_open = true;
-                self.remeasure_doc_block(0);
+                self.show_more_props(0, cx);
                 let next_order = self.prop_focus_order(0);
                 self.prop_card.focused_target = next_order
                     .get(cur_ix.min(next_order.len().saturating_sub(1)))
                     .cloned();
-                cx.notify();
             }
             PropFocusTarget::Add => {
                 self.prop_card.focused_target = None;
@@ -1315,84 +1291,83 @@ impl Editor {
         format!("focused={active} card_focused={card_focused} order=[{order_str}]")
     }
 
-    pub(crate) fn render_frontmatter_block(
-        &self,
-        this: &Entity<Editor>,
-        path: &TextPath,
-        source: &str,
-    ) -> AnyElement {
-        if self.prop_card.source_open == Some(path.block) {
-            return self.render_frontmatter_source(this, path, source, &self.style);
+    /// The fold of the card; what is typed in it is taken over first.
+    fn toggle_prop_rows(&mut self, block_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_prop_edit_only(false, window, cx);
+        self.prop_card.unfolded = !self.prop_card.unfolded;
+        if !self.prop_card.unfolded {
+            self.clear_folded_fm_value_selection();
         }
-        PropCardRoot {
-            ed: this.clone(),
-            block_ix: path.block,
-            source: source.to_string(),
-            style: self.style.clone(),
-        }
-        .into_any_element()
+        self.remeasure_doc_block(block_ix);
+        cx.notify();
+    }
+
+    fn show_more_props(&mut self, block_ix: usize, cx: &mut Context<Self>) {
+        self.prop_card.more_open = true;
+        self.remeasure_doc_block(block_ix);
+        cx.notify();
     }
 }
 
 #[derive(IntoElement)]
-struct PropCardRoot {
-    ed: Entity<Editor>,
-    block_ix: usize,
-    source: String,
-    style: TextStyle,
+pub(crate) struct PropCardRoot {
+    pub ed: Entity<Editor>,
+    pub block_ix: usize,
+    pub source: String,
+    pub style: TextStyle,
 }
 
 impl RenderOnce for PropCardRoot {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         ensure_keys_bound(cx);
         let fh = self.ed.read(cx).prop_focus_handle(cx);
-        let (has_h1, editable, unfolded, more_open, editing, source_open, stored_focus) = {
-            let ed = self.ed.read(cx);
-            (
-                ed.doc.frontmatter_has_leading_h1(self.block_ix),
-                ed.editable,
-                ed.prop_card.unfolded,
-                ed.prop_card.more_open,
-                ed.prop_card.editing.clone(),
-                ed.prop_card.source_open,
-                ed.prop_card.focused_target.clone(),
-            )
-        };
-        let is_editing = editing.is_some() || source_open == Some(self.block_ix);
+        let block_ix = self.block_ix;
+        let ed = self.ed.read(cx);
+        let has_h1 = ed.doc.frontmatter_has_leading_h1(block_ix);
+        let state = &ed.prop_card;
+        let is_editing = state.editing.is_some() || state.source_open == Some(block_ix);
         let order = focus_order(
             &self.source,
             has_h1,
-            editable,
-            unfolded,
-            more_open,
-            editing.as_ref(),
+            ed.editable,
+            state.unfolded,
+            state.more_open,
+            state.editing.as_ref(),
         );
-        let active_focus = (!is_editing && fh.is_focused(window))
-            .then(|| {
-                stored_focus
-                    .filter(|t| order.contains(t))
-                    .or_else(|| order.first().cloned())
-            })
+        let focused = (!is_editing && fh.is_focused(window))
+            .then(|| state.focused_target.as_ref().filter(|t| order.contains(t)).or_else(|| order.first()))
             .flatten();
-        let card = render_prop_card(
-            &self.source,
+        let editor = PropCardEditor { ed, this: &self.ed, focused };
+        let text = |path: TextPath, flat: Flat, style: TextStyle, one_line: bool| {
+            TextBlock::new(self.ed.clone(), path, style).with_flat(flat).no_wrap(one_line).into_any_element()
+        };
+        let card = render_frontmatter(&self.source, &self.style, &PropCardView {
+            block_ix,
             has_h1,
-            unfolded,
-            more_open,
-            &self.style,
-            PropCardMode::Editor {
-                ed: self.ed.read(cx),
-                this: &self.ed,
-                block_ix: self.block_ix,
-                focused: active_focus.as_ref(),
-            },
-        );
+            unfolded: state.unfolded,
+            more_open: state.more_open,
+            on_toggle: Some(editor.press(move |e, window, cx| {
+                e.clear_index_focus();
+                e.toggle_prop_rows(block_ix, window, cx);
+            })),
+            on_more: Some(editor.press(move |e, _, cx| {
+                e.clear_index_focus();
+                e.show_more_props(block_ix, cx);
+            })),
+            text: if ed.editable { None } else { Some(&text) },
+            hits: state.hits.clone(),
+            editor: Some(editor),
+        });
         let mut wrap = div()
-            .id(("prop-card-root", self.block_ix))
+            .id(("prop-card-root", block_ix))
             .w_full()
             .track_focus(&fh)
             .tab_index(0)
             .child(card);
+        #[cfg(feature = "shot")]
+        {
+            wrap = wrap.relative().child(crate::chromefont::probe("prop-card"));
+        }
         if !is_editing {
             let ed_tab = self.ed.clone();
             let ed_stab = self.ed.clone();
@@ -1417,24 +1392,59 @@ impl RenderOnce for PropCardRoot {
     }
 }
 
-enum PropCardMode<'a> {
-    Editor {
-        ed: &'a Editor,
-        this: &'a Entity<Editor>,
-        block_ix: usize,
-        focused: Option<&'a PropFocusTarget>,
-    },
-    Preview {
-        on_toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-        on_more: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-        on_open_url: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
-    },
+pub(crate) type PropAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Draws a text of the card that can be selected, on one line or wrapped.
+type PropText<'a> = &'a dyn Fn(TextPath, Flat, TextStyle, bool) -> AnyElement;
+
+/// What the views that draw a note's properties do each in their own way.
+pub(crate) struct PropCardView<'a> {
+    pub block_ix: usize,
+    pub has_h1: bool,
+    pub unfolded: bool,
+    pub more_open: bool,
+    /// Without it the card stays as it is.
+    pub on_toggle: Option<PropAction>,
+    pub on_more: Option<PropAction>,
+    /// `None` where a press on a text edits it.
+    pub text: Option<PropText<'a>>,
+    pub hits: Rc<RefCell<PropCardHits>>,
+    pub editor: Option<PropCardEditor<'a>>,
+}
+
+/// The card of an editor: it has the keys, and in Edit its values are typed in it.
+pub(crate) struct PropCardEditor<'a> {
+    ed: &'a Editor,
+    this: &'a Entity<Editor>,
+    focused: Option<&'a PropFocusTarget>,
+}
+
+impl PropCardEditor<'_> {
+    /// A press, unless the note changed since the card was drawn.
+    fn press(&self, act: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static) -> PropAction {
+        let (this, paint_rev) = (self.this.clone(), self.ed.doc_rev());
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |e, cx| {
+                if !e.preview_hit_is_stale(paint_rev) {
+                    act(e, window, cx);
+                }
+            });
+        })
+    }
 }
 
 /// The shared keyboard focus ring (`focus::ring`) on a property control.
 fn focus_ring_overlay() -> AnyElement {
     crate::shell_style::focus::ring(crate::shell_style::radius::SM, crate::shell_style::focus::Kind::Button)
         .into_any_element()
+}
+
+fn pressable(el: Stateful<gpui::Div>, act: Option<PropAction>) -> Stateful<gpui::Div> {
+    el.when_some(act, |d, act| {
+        d.cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| act(window, cx))
+    })
 }
 
 fn render_prop_key(f: &PropertyField) -> gpui::Div {
@@ -1463,94 +1473,99 @@ fn render_prop_key(f: &PropertyField) -> gpui::Div {
         )
 }
 
-struct PropValCtx<'a> {
-    this: &'a Entity<Editor>,
+/// The page title above the card, also while it is typed.
+fn title_style(style: &TextStyle) -> TextStyle {
+    TextStyle { color: crate::theme::palette().reading_ink, ..style.heading(1) }
+}
+
+/// The values of the card. Those to select take the paths of `Document::frontmatter_card_slots`,
+/// so they are drawn in its order.
+struct PropValues<'a> {
     block_ix: usize,
-    val_style: TextStyle,
-    url_style: TextStyle,
-    pill_style: TextStyle,
-    next_slot: &'a mut usize,
+    text: Option<PropText<'a>>,
+    next_slot: Cell<usize>,
+    value: TextStyle,
+    url: TextStyle,
+    pill: TextStyle,
 }
 
-impl<'a> PropValCtx<'a> {
-    fn new(this: &'a Entity<Editor>, block_ix: usize, style: &TextStyle, next_slot: &'a mut usize) -> Self {
+impl<'a> PropValues<'a> {
+    fn new(style: &TextStyle, view: &PropCardView<'a>) -> Self {
         let p = crate::theme::palette();
-        let pc = crate::theme::props_card();
-        let mut val_style = style.clone();
-        val_style.font = crate::shell_style::cached_ui_font().unwrap_or_else(|| style.font.clone());
         let ui = crate::shell_style::ui_scale();
-        val_style.size = px(ui.md.size);
-        val_style.line_height = ui.md.line_height / ui.md.size;
-        val_style.color = p.ink;
-        let mut url_style = val_style.clone();
-        url_style.color = p.accent;
-        let mut pill_style = val_style.clone();
-        pill_style.size = px(ui.sm.size);
-        pill_style.line_height = ui.sm.line_height / ui.sm.size;
-        pill_style.color = pc.pill_fg;
-        Self { this, block_ix, val_style, url_style, pill_style, next_slot }
+        let mut value = style.clone();
+        value.font = crate::shell_style::cached_ui_font().unwrap_or_else(|| style.font.clone());
+        value.size = px(ui.md.size);
+        value.line_height = ui.md.line_height / ui.md.size;
+        value.color = p.ink;
+        let url = TextStyle { color: p.accent, ..value.clone() };
+        let pill = TextStyle {
+            size: px(ui.sm.size),
+            line_height: ui.sm.line_height / ui.sm.size,
+            color: crate::theme::props_card().pill_fg,
+            ..value.clone()
+        };
+        Self { block_ix: view.block_ix, text: view.text, next_slot: Cell::new(FM_TITLE_SLOT + 1), value, url, pill }
     }
 
-    fn take_path(&mut self) -> TextPath {
-        let slot = *self.next_slot;
-        *self.next_slot += 1;
-        Document::frontmatter_card_path(self.block_ix, slot)
+    fn text(&self, flat: Flat, style: &TextStyle, one_line: bool) -> AnyElement {
+        let is_link = !flat.link_ranges().is_empty();
+        let Some(text) = self.text else {
+            return div()
+                .text_color(style.color)
+                .when(is_link, |d| d.underline())
+                .child(flat.text)
+                .into_any_element();
+        };
+        let slot = self.next_slot.get();
+        self.next_slot.set(slot + 1);
+        div()
+            .cursor(if is_link { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .child(text(Document::frontmatter_card_path(self.block_ix, slot), flat, style.clone(), one_line))
+            .into_any_element()
     }
-}
 
-fn render_prop_value(
-    f: &PropertyField,
-    row_ix: usize,
-    mut sel: Option<&mut PropValCtx<'_>>,
-    preview_open_url: Option<&Rc<dyn Fn(String, &mut Window, &mut App)>>,
-) -> AnyElement {
-    let p = crate::theme::palette();
-    match f.kind {
-        PropKind::List => {
-            if f.items.is_empty() {
-                div().text_color(p.muted).opacity(0.7).child(marklore_core::i18n::t("空")).into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(px(4.0))
-                    .gap_y(px(2.0))
-                    .children(f.items.iter().map(|item| match sel.as_deref_mut() {
-                        Some(ctx) => {
-                            let path = ctx.take_path();
-                            fm_pill_selectable(item, ctx.this, path, &ctx.pill_style)
-                        }
-                        None => fm_pill(item),
-                    }))
-                    .into_any_element()
+    /// Pill tag matching Electron `.fm-pill` (adapted from `Ely-GPUI-Components` `Tag`).
+    fn pill(&self, text: &str) -> gpui::Div {
+        let pc = crate::theme::props_card();
+        let sm = crate::shell_style::ui_scale().sm;
+        div()
+            .flex_none()
+            .px(px(7.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(pc.pill_bg)
+            .text_size(px(sm.size))
+            .line_height(px(sm.line_height))
+            .child(self.text(Flat::from_code(text), &self.pill, true))
+    }
+
+    fn render(&self, f: &PropertyField) -> AnyElement {
+        let empty = || {
+            div()
+                .text_color(crate::theme::palette().muted)
+                .opacity(0.7)
+                .child(marklore_core::i18n::t("空"))
+                .into_any_element()
+        };
+        match f.kind {
+            PropKind::List if f.items.is_empty() => empty(),
+            PropKind::List => div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(4.0))
+                .gap_y(px(2.0))
+                .children(f.items.iter().map(|item| self.pill(item)))
+                .into_any_element(),
+            PropKind::Bool => {
+                let on = f.text.eq_ignore_ascii_case("true");
+                div().flex().items_center().py(px(2.0)).child(fm_checkbox(on)).into_any_element()
             }
-        }
-        PropKind::Bool => {
-            let on = f.text.eq_ignore_ascii_case("true");
-            div().flex().items_center().py(px(2.0)).child(fm_checkbox(on)).into_any_element()
-        }
-        PropKind::Date => {
-            let text = format_date(&f.text, false);
-            match sel {
-                Some(ctx) => {
-                    let path = ctx.take_path();
-                    div()
-                        .cursor(CursorStyle::IBeam)
-                        .child(
-                            TextBlock::new(ctx.this.clone(), path, ctx.val_style.clone())
-                                .with_flat(Flat::from_code(&text)),
-                        )
-                        .into_any_element()
-                }
-                None => div().text_color(p.ink).child(text).into_any_element(),
-            }
-        }
-        PropKind::Url => match sel {
-            Some(ctx) => {
-                let path = ctx.take_path();
-                let link_flat = Flat::from_inlines(&[marklore_core::Inline::Link {
+            PropKind::Date => self.text(Flat::from_code(&format_date(&f.text, false)), &self.value, false),
+            PropKind::Url => {
+                let link = Flat::from_inlines(&[marklore_core::Inline::Link {
                     dest: f.text.clone(),
                     title: String::new(),
                     ref_label: None,
@@ -1559,270 +1574,98 @@ fn render_prop_value(
                         marks: Default::default(),
                     }],
                 }]);
-                div()
-                    .cursor_pointer()
-                    .child(
-                        TextBlock::new(ctx.this.clone(), path, ctx.url_style.clone())
-                            .with_flat(link_flat),
-                    )
-                    .into_any_element()
+                self.text(link, &self.url, false)
             }
-            None => {
-                if let Some(cb) = preview_open_url {
-                    let cb = cb.clone();
-                    let url = f.text.clone();
-                    #[cfg(feature = "shot")]
-                    let hit_key = format!("url:{}", f.key);
-                    div()
-                        .id(("preview-fm-url", row_ix))
-                        .relative()
-                        .self_start()
-                        .cursor_pointer()
-                        .text_color(p.accent)
-                        .hover(|s| s.underline())
-                        .tooltip(crate::tooltip::Tooltip::text(url.clone()))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| cb(url.clone(), window, cx))
-                        .child(f.text.clone())
-                        .when(cfg!(feature = "shot"), |d| {
-                            #[cfg(feature = "shot")]
-                            {
-                                d.child(bounds_recorder(move |b| {
-                                    PREVIEW_PROP_HITS.with(|h| {
-                                        h.borrow_mut().insert(hit_key.clone(), b);
-                                    });
-                                }))
-                            }
-                            #[cfg(not(feature = "shot"))]
-                            d
-                        })
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_color(p.accent)
-                        .underline()
-                        .child(f.text.clone())
-                        .into_any_element()
-                }
+            PropKind::Complex | PropKind::Text if f.text.is_empty() => empty(),
+            PropKind::Complex | PropKind::Text
+                if f.key.eq_ignore_ascii_case("notebook") || f.key.eq_ignore_ascii_case("section") =>
+            {
+                div().flex().items_center().child(self.pill(&f.text)).into_any_element()
             }
-        },
-        PropKind::Complex | PropKind::Text => {
-            if f.text.is_empty() {
-                div().text_color(p.muted).opacity(0.7).child(marklore_core::i18n::t("空")).into_any_element()
-            } else if f.key.eq_ignore_ascii_case("notebook") || f.key.eq_ignore_ascii_case("section") {
-                let pill = match sel {
-                    Some(ctx) => {
-                        let path = ctx.take_path();
-                        fm_pill_selectable(&f.text, ctx.this, path, &ctx.pill_style)
-                    }
-                    None => fm_pill(&f.text),
-                };
-                div().flex().items_center().child(pill).into_any_element()
-            } else {
-                match sel {
-                    Some(ctx) => {
-                        let path = ctx.take_path();
-                        div()
-                            .cursor(CursorStyle::IBeam)
-                            .child(
-                                TextBlock::new(ctx.this.clone(), path, ctx.val_style.clone())
-                                    .with_flat(Flat::from_code(&f.text)),
-                            )
-                            .into_any_element()
-                    }
-                    None => div().text_color(p.ink).child(f.text.clone()).into_any_element(),
-                }
-            }
+            PropKind::Complex | PropKind::Text => self.text(Flat::from_code(&f.text), &self.value, false),
         }
     }
 }
 
-fn render_prop_card(
-    source: &str,
-    has_h1: bool,
-    unfolded: bool,
-    more_open: bool,
-    style: &TextStyle,
-    mode: PropCardMode<'_>,
-) -> AnyElement {
+/// The properties of a note, in every view: the page title when no heading of the note says it,
+/// the line that sums them up, and the rows below it.
+pub(crate) fn render_frontmatter(source: &str, style: &TextStyle, view: &PropCardView<'_>) -> AnyElement {
     let p = crate::theme::palette();
     let pc = crate::theme::props_card();
-    let n = f32::from(style.size);
-    let parts = split_frontmatter_block(source);
-    let all = read_properties(parts.yaml);
-    let title_f = (!has_h1).then(|| title_field(&all)).flatten();
+    let ui = crate::shell_style::ui_scale();
+    let block_ix = view.block_ix;
+    let all = read_properties(split_frontmatter_block(source).yaml);
+    let title_f = (!view.has_h1).then(|| title_field(&all)).flatten();
+    // The card names every property but the title shown above it.
+    let fields: Vec<(usize, &PropertyField)> =
+        all.iter().enumerate().filter(|(_, f)| title_f.is_none_or(|tf| !std::ptr::eq(*f, tf))).collect();
 
-    // Fields shown inside the card (excludes `title` when displayed above).
-    let fields: Vec<(usize, &PropertyField)> = all
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| match title_f {
-            Some(tf) => !std::ptr::eq(*f, tf),
-            None => true,
-        })
-        .collect();
+    // Where its values are typed.
+    let edit = view.editor.as_ref().filter(|e| e.ed.editable);
+    let focused = |target: &PropFocusTarget| view.editor.as_ref().is_some_and(|e| e.focused == Some(target));
+    let record = |set: fn(&mut PropCardHits, Bounds<Pixels>)| {
+        let hits = view.hits.clone();
+        bounds_recorder(move |b| set(&mut hits.borrow_mut(), b))
+    };
+    let (hover_bg, ink) = (p.hover, p.ink);
 
-    let mut root = div().w_full().relative().flex().flex_col();
-    if matches!(mode, PropCardMode::Preview { .. }) {
-        #[cfg(feature = "shot")]
-        PREVIEW_PROP_HITS.with(|h| h.borrow_mut().clear());
-    }
-    if matches!(mode, PropCardMode::Editor { .. }) {
-        root = root
-            .cursor(CursorStyle::Arrow)
-            .when(cfg!(feature = "shot"), |d| {
-                #[cfg(feature = "shot")]
-                {
-                    d.child(crate::chromefont::probe("prop-card"))
-                }
-                #[cfg(not(feature = "shot"))]
-                d
-            });
-    }
+    let mut root = div().w_full().relative().flex().flex_col().cursor(CursorStyle::Arrow);
 
-    // 1. Page title above the card when no leading H1 names the note.
     if let Some(tf) = title_f {
-        let title_size = px(n * crate::sections::HEAD_SCALE[0]);
-        let title_mb = px(0.3 * n);
-        let is_editing_title = matches!(
-            &mode,
-            PropCardMode::Editor { ed, block_ix, .. }
-                if matches!(&ed.prop_card.editing, Some(PropEdit::Title { block, .. }) if *block == *block_ix)
-        );
-        if is_editing_title {
-            if let PropCardMode::Editor { ed, .. } = &mode {
-                let eb = ed.prop_card.edit_bounds.clone();
-                root = root.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .mb(title_mb)
-                        .ml(px(-5.0))
-                        .px(px(4.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(pc.input_border)
-                        .bg(p.paper)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(ed.prop_value_input.clone())
-                        .child(bounds_recorder(move |b| eb.set(Some(b)))),
-                );
-            }
-        } else if let PropCardMode::Editor { ed, this, block_ix, focused } = &mode {
-            let block_ix = *block_ix;
-            let paint_rev = ed.doc_rev();
-            let hits_t = ed.prop_card.hits.clone();
-            if ed.editable {
-                let ed_c = (*this).clone();
-                let is_focused = *focused == Some(&PropFocusTarget::Title);
-                root = root.child(
-                    div()
-                        .id(("fm-title", block_ix))
-                        .relative()
-                        .w_full()
-                        .mb(title_mb)
-                        .font(style.font.clone())
-                        .text_size(title_size)
-                        .line_height(relative(1.3))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.reading_ink)
-                        .rounded(px(4.0))
-                        .cursor(CursorStyle::IBeam)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            ed_c.update(cx, |e, cx| {
-                                if !e.preview_hit_is_stale(paint_rev) {
-                                    e.start_edit_title(block_ix, window, cx);
-                                }
-                            });
-                        })
-                        .child(tf.text.clone())
-                        .when(is_focused, |d| d.child(focus_ring_overlay()))
-                        .child(bounds_recorder(move |b| {
-                            hits_t.borrow_mut().title = Some(b);
-                        })),
-                );
-            } else {
-                let mut title_style = style.heading(1);
-                title_style.color = p.reading_ink;
-                let title_path = Document::frontmatter_card_path(block_ix, FM_TITLE_SLOT);
-                root = root.child(
-                    div()
-                        .id(("fm-title", block_ix))
-                        .relative()
-                        .w_full()
-                        .mb(title_mb)
-                        .cursor(CursorStyle::IBeam)
-                        .child(
-                            TextBlock::new((*this).clone(), title_path, title_style)
-                                .with_flat(Flat::from_code(&tf.text)),
-                        )
-                        .child(bounds_recorder(move |b| {
-                            hits_t.borrow_mut().title = Some(b);
-                        })),
-                );
-            }
+        let title = div().relative().w_full().mb(px(0.3 * f32::from(style.size)));
+        let typed = edit.filter(|e| {
+            matches!(&e.ed.prop_card.editing, Some(PropEdit::Title { block, .. }) if *block == block_ix)
+        });
+        root = root.child(if let Some(e) = typed {
+            let eb = e.ed.prop_card.edit_bounds.clone();
+            title
+                .ml(px(-5.0))
+                .px(px(4.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(pc.input_border)
+                .bg(p.paper)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(e.ed.prop_value_input.clone())
+                .child(bounds_recorder(move |b| eb.set(Some(b))))
+                .into_any_element()
         } else {
-            root = root.child(
-                div()
-                    .w_full()
-                    .mb(title_mb)
-                    .font(style.font.clone())
-                    .text_size(title_size)
-                    .line_height(relative(1.3))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.reading_ink)
-                    .child(tf.text.clone()),
-            );
-        }
-    }
-
-    // 2. Summary row (`when` + `N 项属性` + chevron).
-    let field_refs: Vec<&PropertyField> = fields.iter().map(|(_, f)| *f).collect();
-    let when_field = summary_when_field(&field_refs);
-    let count_label = marklore_core::i18n::t_plural(fields.len(), "{n} 项属性", "{n} property", "{n} properties");
-    let hover_bg = p.hover;
-    let ink_col = p.ink;
-    let muted_col = p.muted;
-
-    let mut summary_content = Vec::new();
-    if let Some(wf) = when_field {
-        let when_text = if wf.kind == PropKind::Date {
-            format_date(&wf.text, true)
-        } else {
-            wf.text.clone()
-        };
-        summary_content.push(
-            div()
-                .text_color(p.ink)
-                .opacity(0.78)
-                .child(when_text)
-                .into_any_element(),
-        );
-    }
-    summary_content.push(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .child(count_label)
-            .child(
-                icon(
-                    if unfolded {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    10.0,
-                    muted_col,
-                )
-                .flex_none(),
+            let style = title_style(style);
+            let title = pressable(
+                title.id(("fm-title", block_ix)),
+                edit.map(|e| e.press(move |e, window, cx| e.start_edit_title(block_ix, window, cx))),
             )
-            .into_any_element(),
-    );
+            .cursor(CursorStyle::IBeam)
+            .child(record(|h, b| h.title = Some(b)));
+            match view.text {
+                Some(text) => title.child(text(
+                    Document::frontmatter_card_path(block_ix, FM_TITLE_SLOT),
+                    Flat::from_code(&tf.text),
+                    style,
+                    false,
+                )),
+                None => title
+                    .font(style.font.clone())
+                    .text_size(style.size)
+                    .line_height(relative(style.line_height))
+                    .text_color(style.color)
+                    .child(tf.text.clone())
+                    .when(focused(&PropFocusTarget::Title), |d| d.child(focus_ring_overlay())),
+            }
+            .into_any_element()
+        });
+    }
 
-    let summary_base = div()
+    // The line that sums it up: the date, `N 项属性` and the arrow.
+    let field_refs: Vec<&PropertyField> = fields.iter().map(|(_, f)| *f).collect();
+    let when_text = summary_when_field(&field_refs).map(|wf| {
+        if wf.kind == PropKind::Date { format_date(&wf.text, true) } else { wf.text.clone() }
+    });
+    let count_label = marklore_core::i18n::t_plural(fields.len(), "{n} 项属性", "{n} property", "{n} properties");
+    let arrow = if view.unfolded { Icon::ChevronDown } else { Icon::ChevronRight };
+    let summary = div()
+        .id(("fm-summary", block_ix))
+        .relative()
         .self_start()
         .flex()
         .flex_row()
@@ -1834,467 +1677,221 @@ fn render_prop_card(
         .py(px(2.0))
         .ml(px(-6.0))
         .rounded(px(5.0))
-        .text_size(px(crate::shell_style::ui_scale().md.size))
-        .text_color(muted_col)
-        .hover(move |s| s.bg(hover_bg).text_color(ink_col))
-        .children(summary_content);
-
-    let summary_el = match &mode {
-        PropCardMode::Editor { ed, this, block_ix, focused } => {
-            let block_ix = *block_ix;
-            let paint_rev = ed.doc_rev();
-            let ed_toggle = (*this).clone();
-            let hits_sum = ed.prop_card.hits.clone();
-            let is_focused = *focused == Some(&PropFocusTarget::Summary);
-            summary_base
-                .id(("fm-summary", block_ix))
-                .relative()
-                .cursor_pointer()
-                .when(is_focused, |d| d.bg(hover_bg).text_color(ink_col))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    ed_toggle.update(cx, |e, cx| {
-                        if e.preview_hit_is_stale(paint_rev) {
-                            return;
-                        }
-                        e.clear_index_focus();
-                        e.commit_prop_edit_only(false, window, cx);
-                        e.prop_card.unfolded = !e.prop_card.unfolded;
-                        if !e.prop_card.unfolded {
-                            e.clear_folded_fm_value_selection();
-                        }
-                        e.remeasure_doc_block(block_ix);
-                        cx.notify();
-                    });
-                })
-                .when(is_focused, |d| d.child(focus_ring_overlay()))
-                .child(bounds_recorder(move |b| {
-                    hits_sum.borrow_mut().summary = Some(b);
-                }))
-                .into_any_element()
-        }
-        PropCardMode::Preview { on_toggle, .. } => {
-            let mut s = summary_base.id("preview-fm-summary").relative();
-            if let Some(cb) = on_toggle {
-                let cb = cb.clone();
-                s = s
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| cb(window, cx));
-            }
-            #[cfg(feature = "shot")]
-            {
-                s = s.child(bounds_recorder(|b| {
-                    PREVIEW_PROP_HITS.with(|h| {
-                        h.borrow_mut().insert("summary".to_string(), b);
-                    });
-                }));
-            }
-            s.into_any_element()
-        }
-    };
-    root = root.child(summary_el);
-
-    // 3. Unfolded rows + technical fold + optional bottom actions/add row.
-    if unfolded {
-        let shown: Vec<(usize, &PropertyField)> = fields
-            .iter()
-            .copied()
-            .filter(|(_, f)| !is_technical(&f.key))
-            .collect();
-        let tools: Vec<(usize, &PropertyField)> = fields
-            .iter()
-            .copied()
-            .filter(|(_, f)| is_technical(&f.key))
-            .collect();
-
-        let mut rows_col = div()
-            .w_full()
-            .mt(px(6.0))
-            .pt(px(2.0))
-            .pb(px(6.0))
-            .border_b_1()
-            .border_color(p.line)
-            .flex()
-            .flex_col();
-
-        let mut next_slot = 1usize;
-        let render_row = |row_ix: usize, f: &PropertyField, next_slot: &mut usize| -> AnyElement {
-            let key_el = render_prop_key(f);
-            let PropCardMode::Editor { ed, this, block_ix, focused } = &mode else {
-                let preview_open_url = match &mode {
-                    PropCardMode::Preview { on_open_url, .. } => on_open_url.as_ref(),
-                    PropCardMode::Editor { .. } => None,
-                };
-                return div()
-                    .w_full()
-                    .min_h(px(crate::shell_style::ui_scale().prop_row_h))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .mx(px(-6.0))
-                    .rounded(px(5.0))
-                    .text_size(px(crate::shell_style::ui_scale().md.size))
-                    .line_height(px(crate::shell_style::ui_scale().md.line_height))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(key_el)
-                    .child(div().flex_1().min_w_0().child(render_prop_value(f, row_ix, None, preview_open_url)))
-                    .into_any_element();
-            };
-            let editable = ed.editable;
-            let row_base = div()
-                .w_full()
-                .min_h(px(crate::shell_style::ui_scale().prop_row_h))
-                .px(px(6.0))
-                .py(px(2.0))
-                .mx(px(-6.0))
-                .rounded(px(5.0))
-                .text_size(px(crate::shell_style::ui_scale().md.size))
-                .line_height(px(crate::shell_style::ui_scale().md.line_height))
+        .text_size(px(ui.md.size))
+        .text_color(p.muted)
+        .hover(move |s| s.bg(hover_bg).text_color(ink))
+        .children(when_text.map(|when| div().text_color(ink).opacity(0.78).child(when)))
+        .child(
+            div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
-                .child(key_el.when(!editable, |d| {
-                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                }));
+                .gap(px(4.0))
+                .child(count_label)
+                .child(icon(arrow, 10.0, p.muted).flex_none()),
+        )
+        .when(focused(&PropFocusTarget::Summary), |d| {
+            d.bg(hover_bg).text_color(ink).child(focus_ring_overlay())
+        })
+        .child(record(|h, b| h.summary = Some(b)));
+    root = root.child(pressable(summary, view.on_toggle.clone()));
+    if !view.unfolded {
+        return root.into_any_element();
+    }
 
-            let block_ix = *block_ix;
-            let paint_rev = ed.doc_rev();
-            let hits = ed.prop_card.hits.clone();
-            let is_editing_val = matches!(
-                &ed.prop_card.editing,
+    let values = PropValues::new(style, view);
+    let row = |row_ix: usize, f: &PropertyField| -> AnyElement {
+        let row_group = SharedString::from(format!("fm-row-{block_ix}-{row_ix}"));
+        let val_bounds = Rc::new(Cell::new(Bounds::default()));
+        let del_bounds = Rc::new(Cell::new(Bounds::default()));
+        let focus = view.editor.as_ref().and_then(|e| e.focused).filter(|t| t.row_key() == Some(f.key.as_str()));
+        let del_focused = matches!(focus, Some(PropFocusTarget::Delete(_)));
+        // A press beside the texts to select leaves the caret of the note where it is.
+        let quiet = view.editor.is_some() && edit.is_none();
+
+        let val_hits = val_bounds.clone();
+        let typed = edit.filter(|e| {
+            matches!(
+                &e.ed.prop_card.editing,
                 Some(PropEdit::Value { block, key, .. }) if *block == block_ix && key == &f.key
-            );
-            let row_group = SharedString::from(format!("fm-row-{block_ix}-{row_ix}"));
-            let val_bounds_cell = Rc::new(Cell::new(Bounds::default()));
-            let del_bounds_cell = Rc::new(Cell::new(Bounds::default()));
-            let val_hits_cell = val_bounds_cell.clone();
-            let del_hits_cell = del_bounds_cell.clone();
-            let row_has_focus = focused
-                .and_then(|t| t.row_key())
-                .is_some_and(|k| k == f.key);
-            let val_focused = focused.is_some_and(|t| {
-                matches!(t, PropFocusTarget::Value(k) | PropFocusTarget::Url(k) if k == &f.key)
-            });
-            let del_focused = focused.is_some_and(|t| {
-                matches!(t, PropFocusTarget::Delete(k) if k == &f.key)
-            });
+            )
+        });
+        let value = div().relative().flex_1().min_w_0().rounded(px(4.0));
+        let value: AnyElement = if let Some(e) = typed {
+            let eb = e.ed.prop_card.edit_bounds.clone();
+            value
+                .border_1()
+                .border_color(pc.input_border)
+                .bg(p.paper)
+                .px(px(6.0))
+                .py(px(2.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(e.ed.prop_value_input.clone())
+                .child(bounds_recorder(move |b| {
+                    eb.set(Some(b));
+                    val_hits.set(b);
+                }))
+                .into_any_element()
+        } else {
+            let key = f.key.clone();
+            let act = edit.map(|e| e.press(move |e, window, cx| e.start_edit_value(block_ix, &key, window, cx)));
+            let has_text = !marklore_core::edit::frontmatter_field_texts(f).is_empty();
+            let value = value
+                .id(("fm-val", row_ix))
+                .py(px(1.0))
+                .child(values.render(f))
+                .when(focus.is_some() && !del_focused, |d| d.child(focus_ring_overlay()))
+                .child(bounds_recorder(move |b| val_hits.set(b)))
+                .when(quiet && !has_text, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                });
+            pressable(value, act)
+                .when(edit.is_some() && !matches!(f.kind, PropKind::Bool | PropKind::Complex), |d| {
+                    d.cursor(CursorStyle::IBeam)
+                })
+                .into_any_element()
+        };
 
-            let value_el: AnyElement = if is_editing_val {
-                let eb = ed.prop_card.edit_bounds.clone();
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(pc.input_border)
-                    .bg(p.paper)
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(ed.prop_value_input.clone())
-                    .child(bounds_recorder(move |b| {
-                        eb.set(Some(b));
-                        val_hits_cell.set(b);
-                    }))
-                    .into_any_element()
-            } else {
-                let ed_val = (*this).clone();
-                let key_click = f.key.clone();
-                let val_cursor = match f.kind {
-                    PropKind::Bool | PropKind::Complex => CursorStyle::PointingHand,
-                    PropKind::Url if !editable => CursorStyle::PointingHand,
-                    _ => CursorStyle::IBeam,
-                };
-                let mut val_ctx = (!editable).then(|| PropValCtx::new(this, block_ix, style, next_slot));
-                let val_has_slots = !marklore_core::edit::frontmatter_field_texts(f).is_empty();
-                let mut val_btn = div()
-                    .id(("fm-val", row_ix))
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(4.0))
-                    .py(px(1.0))
-                    .child(render_prop_value(f, row_ix, val_ctx.as_mut(), None))
-                    .when(val_focused, |d| d.child(focus_ring_overlay()))
-                    .child(bounds_recorder(move |b| val_hits_cell.set(b)));
-                if editable {
-                    val_btn = val_btn
-                        .cursor(val_cursor)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            ed_val.update(cx, |e, cx| {
-                                if !e.preview_hit_is_stale(paint_rev) {
-                                    e.start_edit_value(block_ix, &key_click, window, cx);
-                                }
-                            });
-                        });
-                } else if !val_has_slots {
-                    val_btn = val_btn
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-                }
-                val_btn.into_any_element()
-            };
-
-            let mut row = row_base
-                .group(row_group.clone())
+        let delete = edit.map(|e| {
+            let key = f.key.clone();
+            let danger = p.danger;
+            let del_hits = del_bounds.clone();
+            let el = div()
+                .id(("fm-del", row_ix))
                 .relative()
-                .when(row_has_focus, |d| d.bg(hover_bg))
-                .hover(move |s| s.bg(hover_bg))
-                .child(value_el);
+                .flex_none()
+                .size(px(22.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(if focus.is_some() { 1.0 } else { 0.0 })
+                .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                .hover(move |s| s.bg(hover_bg).text_color(danger))
+                .child(icon(Icon::Close, 13.0, if del_focused { danger } else { p.muted }).flex_none())
+                .when(del_focused, |d| d.child(focus_ring_overlay()))
+                .child(bounds_recorder(move |b| del_hits.set(b)));
+            pressable(el, Some(e.press(move |e, window, cx| e.remove_prop_row(block_ix, &key, window, cx))))
+        });
 
-            if editable {
-                let ed_del = (*this).clone();
-                let key_del = f.key.clone();
-                let danger_col = p.danger;
-                let del_hover = p.hover;
-                row = row.child(
-                    div()
-                        .id(("fm-del", row_ix))
-                        .relative()
-                        .flex_none()
-                        .size(px(22.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .opacity(if row_has_focus { 1.0 } else { 0.0 })
-                        .group_hover(row_group, |s| s.opacity(1.0))
-                        .hover(move |s| s.bg(del_hover).text_color(danger_col))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, window, cx| {
-                            ed_del.update(cx, |e, cx| {
-                                if !e.preview_hit_is_stale(paint_rev) {
-                                    e.remove_prop_row(block_ix, &key_del, window, cx);
-                                }
-                            });
-                        })
-                        .child(icon(Icon::Close, 13.0, if del_focused { danger_col } else { p.muted }).flex_none())
-                        .when(del_focused, |d| d.child(focus_ring_overlay()))
-                        .child(bounds_recorder(move |b| del_hits_cell.set(b))),
-                );
-            }
-
-            let key_hit = f.key.clone();
-            row.child(
+        let hits = view.hits.clone();
+        let key = f.key.clone();
+        div()
+            .group(row_group)
+            .relative()
+            .w_full()
+            .min_h(px(ui.prop_row_h))
+            .px(px(6.0))
+            .py(px(2.0))
+            .mx(px(-6.0))
+            .rounded(px(5.0))
+            .text_size(px(ui.md.size))
+            .line_height(px(ui.md.line_height))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .when(focus.is_some(), |d| d.bg(hover_bg))
+            .hover(move |s| s.bg(hover_bg))
+            .child(render_prop_key(f).when(quiet, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            }))
+            .child(value)
+            .children(delete)
+            .child(
                 canvas(
                     |_, _, _| (),
                     move |_, _, _, _| {
-                        hits.borrow_mut().rows.push((
-                            key_hit.clone(),
-                            val_bounds_cell.get(),
-                            del_bounds_cell.get(),
-                        ));
+                        hits.borrow_mut().rows.push((key.clone(), val_bounds.get(), del_bounds.get()));
                     },
                 )
                 .absolute()
                 .size_0(),
             )
             .into_any_element()
-        };
+    };
 
-        for (ix, f) in shown {
-            rows_col = rows_col.child(render_row(ix, f, &mut next_slot));
-        }
-
-        if !tools.is_empty() {
-            if !more_open {
-                let more_base = div()
-                    .self_start()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .mt(px(2.0))
-                    .ml(px(-6.0))
-                    .rounded(px(5.0))
-                    .text_size(px(crate::shell_style::ui_scale().sm.size))
-                    .text_color(p.muted)
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(marklore_core::i18n::tf!("另 {} 项", tools.len()));
-                let more_el = match &mode {
-                    PropCardMode::Editor { ed, this, block_ix, focused } => {
-                        let block_ix = *block_ix;
-                        let paint_rev = ed.doc_rev();
-                        let ed_more = (*this).clone();
-                        let hits_more = ed.prop_card.hits.clone();
-                        let is_focused = *focused == Some(&PropFocusTarget::More);
-                        more_base
-                            .id(("fm-more", block_ix))
-                            .relative()
-                            .cursor_pointer()
-                            .when(is_focused, |d| d.bg(hover_bg))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                                ed_more.update(cx, |e, cx| {
-                                    if e.preview_hit_is_stale(paint_rev) {
-                                        return;
-                                    }
-                                    e.clear_index_focus();
-                                    e.prop_card.more_open = true;
-                                    e.remeasure_doc_block(block_ix);
-                                    cx.notify();
-                                });
-                            })
-                            .when(is_focused, |d| d.child(focus_ring_overlay()))
-                            .child(bounds_recorder(move |b| {
-                                hits_more.borrow_mut().more = Some(b);
-                            }))
-                            .into_any_element()
-                    }
-                    PropCardMode::Preview { on_more, .. } => {
-                        let mut m = more_base.id("preview-fm-more").relative();
-                        if let Some(cb) = on_more {
-                            let cb = cb.clone();
-                            m = m
-                                .cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, window, cx| cb(window, cx));
-                        }
-                        #[cfg(feature = "shot")]
-                        {
-                            m = m.child(bounds_recorder(|b| {
-                                PREVIEW_PROP_HITS.with(|h| {
-                                    h.borrow_mut().insert("more".to_string(), b);
-                                });
-                            }));
-                        }
-                        m.into_any_element()
-                    }
-                };
-                rows_col = rows_col.child(more_el);
-            } else {
-                for (ix, f) in tools {
-                    rows_col = rows_col.child(render_row(ix, f, &mut next_slot));
-                }
-            }
-        }
-
-        if let PropCardMode::Editor { ed, this, block_ix, focused } = &mode {
-            if ed.editable {
-                let block_ix = *block_ix;
-                let paint_rev = ed.doc_rev();
-                let hits = &ed.prop_card.hits;
-                let add_focused = *focused == Some(&PropFocusTarget::Add);
-                let src_focused = *focused == Some(&PropFocusTarget::Source);
-                let is_adding = matches!(
-                    &ed.prop_card.editing,
-                    Some(PropEdit::Add { block }) if *block == block_ix
-                );
-                if is_adding {
-                    rows_col = rows_col.child(ed.render_prop_pair_row(30.0, 6.0, 10.0, p.paper));
-                } else {
-                    let ed_add = (*this).clone();
-                    let ed_src = (*this).clone();
-                    let hits_add = hits.clone();
-                    let hits_src = hits.clone();
-                    let btn_hover = p.hover;
-                    let btn_ink = p.ink;
-                    let btn_muted = p.muted;
-
-                    rows_col = rows_col.child(
-                        div()
-                            .w_full()
-                            .mt(px(4.0))
-                            .ml(px(-6.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id(("fm-add", block_ix))
-                                    .relative()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .text_size(px(crate::shell_style::ui_scale().md.size))
-                                    .text_color(if add_focused { btn_ink } else { btn_muted })
-                                    .when(add_focused, |d| d.bg(btn_hover))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(btn_hover).text_color(btn_ink))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        ed_add.update(cx, |e, cx| {
-                                            if !e.preview_hit_is_stale(paint_rev) {
-                                                e.start_add_prop(block_ix, window, cx);
-                                            }
-                                        });
-                                    })
-                                    .child(icon(Icon::Plus, 14.0, btn_muted).flex_none())
-                                    .child(marklore_core::i18n::t("添加属性"))
-                                    .when(add_focused, |d| d.child(focus_ring_overlay()))
-                                    .child(bounds_recorder(move |b| {
-                                        hits_add.borrow_mut().add = Some(b);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id(("fm-source", block_ix))
-                                    .relative()
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .text_size(px(crate::shell_style::ui_scale().md.size))
-                                    .text_color(if src_focused { btn_ink } else { btn_muted })
-                                    .when(src_focused, |d| d.bg(btn_hover))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(btn_hover).text_color(btn_ink))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        ed_src.update(cx, |e, cx| {
-                                            if !e.preview_hit_is_stale(paint_rev) {
-                                                e.open_frontmatter_source(block_ix, window, cx);
-                                            }
-                                        });
-                                    })
-                                    .child(marklore_core::i18n::t("编辑源码"))
-                                    .when(src_focused, |d| d.child(focus_ring_overlay()))
-                                    .child(bounds_recorder(move |b| {
-                                        hits_src.borrow_mut().source = Some(b);
-                                    })),
-                            ),
-                    );
-                }
-            }
-        }
-
-        root = root.child(rows_col);
+    let (tools, shown): (Vec<_>, Vec<_>) = fields.into_iter().partition(|(_, f)| is_technical(&f.key));
+    let mut rows = div()
+        .w_full()
+        .mt(px(6.0))
+        .pt(px(2.0))
+        .pb(px(6.0))
+        .border_b_1()
+        .border_color(p.line)
+        .flex()
+        .flex_col()
+        .children(shown.into_iter().map(|(ix, f)| row(ix, f)));
+    if view.more_open {
+        rows = rows.children(tools.into_iter().map(|(ix, f)| row(ix, f)));
+    } else if !tools.is_empty() {
+        let more = div()
+            .id(("fm-more", block_ix))
+            .relative()
+            .self_start()
+            .px(px(6.0))
+            .py(px(2.0))
+            .mt(px(2.0))
+            .ml(px(-6.0))
+            .rounded(px(5.0))
+            .text_size(px(ui.sm.size))
+            .text_color(p.muted)
+            .hover(move |s| s.bg(hover_bg))
+            .child(marklore_core::i18n::tf!("另 {} 项", tools.len()))
+            .when(focused(&PropFocusTarget::More), |d| d.bg(hover_bg).child(focus_ring_overlay()))
+            .child(record(|h, b| h.more = Some(b)));
+        rows = rows.child(pressable(more, view.on_more.clone()));
     }
 
-    root.into_any_element()
-}
+    if let Some(e) = edit {
+        let is_adding =
+            matches!(&e.ed.prop_card.editing, Some(PropEdit::Add { block }) if *block == block_ix);
+        rows = rows.child(if is_adding {
+            e.ed.render_prop_pair_row(30.0, 6.0, 10.0, p.paper)
+        } else {
+            let button = |id: &'static str, lit: bool, act: PropAction| {
+                let el = div()
+                    .id((id, block_ix))
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .text_size(px(ui.md.size))
+                    .text_color(if lit { ink } else { p.muted })
+                    .hover(move |s| s.bg(hover_bg).text_color(ink))
+                    .when(lit, |d| d.bg(hover_bg).child(focus_ring_overlay()));
+                pressable(el, Some(act))
+            };
+            let add = e.press(move |e, window, cx| e.start_add_prop(block_ix, window, cx));
+            let open_source = e.press(move |e, window, cx| e.open_frontmatter_source(block_ix, window, cx));
+            div()
+                .w_full()
+                .mt(px(4.0))
+                .ml(px(-6.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    button("fm-add", focused(&PropFocusTarget::Add), add)
+                        .child(icon(Icon::Plus, 14.0, p.muted).flex_none())
+                        .child(marklore_core::i18n::t("添加属性"))
+                        .child(record(|h, b| h.add = Some(b))),
+                )
+                .child(
+                    button("fm-source", focused(&PropFocusTarget::Source), open_source)
+                        .child(marklore_core::i18n::t("编辑源码"))
+                        .child(record(|h, b| h.source = Some(b))),
+                )
+                .into_any_element()
+        });
+    }
 
-/// Read-only properties card for link preview (`render_frontmatter_block` layout).
-pub(crate) fn render_frontmatter_readonly(
-    source: &str,
-    has_h1: bool,
-    unfolded: bool,
-    more_open: bool,
-    style: &TextStyle,
-    on_toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-    on_more: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
-    on_open_url: Option<Rc<dyn Fn(String, &mut Window, &mut App)>>,
-) -> AnyElement {
-    render_prop_card(
-        source,
-        has_h1,
-        unfolded,
-        more_open,
-        style,
-        PropCardMode::Preview { on_toggle, on_more, on_open_url },
-    )
+    root.child(rows).into_any_element()
 }
 
 pub(crate) fn apply_pending_prop_to_doc(

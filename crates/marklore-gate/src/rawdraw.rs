@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, DispatchPhase, Element, ElementId, Font, FontStyle,
+    AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Font, FontStyle,
     FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, SharedString, StrikethroughStyle, Style, StyledText, TextAlign,
+    MouseUpEvent, Pixels, Point, SharedString, StrikethroughStyle, StyledText, TextAlign,
     TextRun, UnderlineStyle, Window, canvas, div, fill, point, px, relative, size,
 };
 use marklore_core::edit::{ATOM, Flat, TextPath};
@@ -23,6 +23,7 @@ use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView, TableV
 use marklore_core::refdefs::RefDefs;
 use marklore_core::{Block, Inline, Marks, RawKind};
 
+use crate::blockdraw::{DETAILS_INSET, DetailsFrame, details_frame, nested_width};
 use crate::find::{HitSpan, current_match_bg, match_bg};
 use crate::formula::display_formula;
 use crate::images::ImageContext;
@@ -1656,6 +1657,7 @@ fn build_inline_cached(
     lay
 }
 
+#[derive(Clone)]
 struct MathInlineElement {
     flat: Rc<Flat>,
     style: TextStyle,
@@ -1668,7 +1670,7 @@ struct MathInlineElement {
     hits: Vec<(Vec<HitSpan>, bool)>,
     ai_marks: Vec<crate::aimarks::Span>,
     mark_click: Option<RawMarkClick>,
-    cell: Rc<RefCell<Option<(Pixels, Rc<BlockLayout>)>>>,
+    cell: Rc<RefCell<Option<Rc<BlockLayout>>>>,
 }
 
 impl MathInlineElement {
@@ -1710,40 +1712,31 @@ impl MathInlineElement {
         self.mark_click = Some(click);
         self
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn layout_math_inline(
-    flat: &Flat,
-    style: &TextStyle,
-    width: Pixels,
-    formulas: &Formulas,
-    footnotes: Option<(&FootnoteIndex, bool)>,
-    fn_path: Option<&TextPath>,
-    fn_occ_offsets: &[(String, usize)],
-    images: Option<&(crate::images::ImageContext, TextPath)>,
-    align: TextAlign,
-    window: &mut Window,
-    cx: &App,
-) -> Rc<BlockLayout> {
-    // The image path names the image controls only; footnotes keep theirs.
-    if let Some((ctx, _)) = images {
-        return crate::textblock::layout_read_only_at(
-            flat,
-            fn_path,
-            style,
-            width,
-            formulas,
-            Some(ctx),
-            None,
-            footnotes,
-            fn_occ_offsets,
-            align,
-            window,
-            cx,
-        );
+    fn lay_out(&self, width: Pixels, window: &mut Window, cx: &App) -> Rc<BlockLayout> {
+        let footnotes = self.footnotes.as_ref().map(|(index, links)| (&**index, *links));
+        // The image path names the images' controls and their cell; footnotes keep theirs.
+        if let Some((ctx, img_path)) = &self.images {
+            return crate::textblock::layout_read_only_at(
+                &self.flat,
+                self.fn_path.as_ref(),
+                &self.style,
+                width,
+                &self.formulas,
+                Some(ctx),
+                None,
+                footnotes,
+                &self.fn_occ_offsets,
+                self.align,
+                crate::textblock::effective_image_align(Some(img_path), self.align, None, true),
+                window,
+                cx,
+            );
+        }
+        build_inline_cached(
+            &self.flat, &self.style, width, &self.formulas, footnotes, self.fn_path.as_ref(), &self.fn_occ_offsets, window,
+        )
     }
-    build_inline_cached(flat, style, width, formulas, footnotes, fn_path, fn_occ_offsets, window)
 }
 
 impl Element for MathInlineElement {
@@ -1765,30 +1758,10 @@ impl Element for MathInlineElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> (LayoutId, ()) {
-        let mut s = Style::default();
-        s.size.width = relative(1.).into();
-        let flat = Rc::clone(&self.flat);
-        let tstyle = self.style.clone();
-        let formulas = self.formulas.clone();
-        let footnotes = self.footnotes.clone();
-        let fn_path = self.fn_path.clone();
-        let fn_occ_offsets = self.fn_occ_offsets.clone();
-        let images = self.images.clone();
-        let align = self.align;
-        let cell = Rc::clone(&self.cell);
-        let id = window.request_measured_layout(s, move |known, available, window, cx| {
-            let width = known.width.unwrap_or(match available.width {
-                AvailableSpace::Definite(w) => w,
-                _ => px(640.0),
-            });
-            let lay = layout_math_inline(
-                &flat, &tstyle, width, &formulas,
-                footnotes.as_ref().map(|(f, r)| (&**f, *r)),
-                fn_path.as_ref(), &fn_occ_offsets, images.as_ref(), align, window, cx,
-            );
-            let h = lay.height.max(tstyle.size * tstyle.line_height);
-            *cell.borrow_mut() = Some((width, Rc::clone(&lay)));
-            size(width, h)
+        let el = self.clone();
+        let id = window.request_measured_layout(crate::textblock::text_element_style(false), move |known, available, window, cx| {
+            let text = crate::textblock::measure_text(false, known, available, &el.cell, |width| el.lay_out(width, window, cx));
+            size(text.width, text.height.max(el.style.size * el.style.line_height))
         });
         (id, ())
     }
@@ -1802,15 +1775,7 @@ impl Element for MathInlineElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (Rc<BlockLayout>, Vec<AnyElement>) {
-        let cached = self.cell.borrow().clone();
-        let lay = match cached {
-            Some((w, lay)) if w == bounds.size.width => lay,
-            _ => layout_math_inline(
-                &self.flat, &self.style, bounds.size.width, &self.formulas,
-                self.footnotes.as_ref().map(|(f, r)| (&**f, *r)),
-                self.fn_path.as_ref(), &self.fn_occ_offsets, self.images.as_ref(), self.align, window, cx,
-            ),
-        };
+        let lay = crate::textblock::laid_text(false, bounds.size.width, &self.cell, |width| self.lay_out(width, window, cx));
         let cards = self.images.as_ref()
             .map(|(ctx, img_path)| lay.prepaint_images(&ctx.store, img_path, bounds.origin, window, cx))
             .unwrap_or_default();
@@ -1933,7 +1898,7 @@ pub(super) fn render_quote(
     let pad_y = px(sz * 0.6);
     let pad_x = px(sz * 1.15);
     let gap = px(sz * 0.55);
-    let inner_max_w = (max_width - px(4.0) - pad_x * 2.0).max(px(40.0));
+    let inner_max_w = nested_width(max_width, px(4.0) + pad_x * 2.0);
 
     let mut content = div()
         .flex_1()
@@ -2079,10 +2044,9 @@ pub(super) fn render_inner_block(
         }
         // A fold in HTML blocks or deep quotes: respects `fold.folded`, borderless prose look.
         Block::Details { fold, children } => {
-            let n = f32::from(style.size);
-            let inner_w = (max_width - px(crate::detailsedit::DETAILS_INSET)).max(px(40.0));
-            let base_key = format!("quote-details:{}:{slot}", images.map_or(0, |ctx| ctx.block_ix));
-            let marker_id: ElementId = SharedString::from(format!("{base_key}:btn")).into();
+            let inner_w = nested_width(max_width, px(DETAILS_INSET));
+            // One raw block can hold several folds under one path.
+            let key = format!("raw-details:{path:?}:{slot}");
             let (first, rest) = children.split_first().map_or((None, &[][..]), |(first, rest)| (Some(first), rest));
             let summary_el = first.map(|child| {
                 let mut cp = path.clone();
@@ -2101,19 +2065,17 @@ pub(super) fn render_inner_block(
             } else {
                 Vec::new()
             };
-            crate::detailsedit::render_static_details(
-                marker_id,
-                base_key.into(),
-                fold.folded,
-                px(n * style.line_height),
-                style.muted,
-                crate::theme::palette().accent,
-                None,
-                None,
-                summary_el,
-                body,
-                crate::detailsedit::details_body_gap(n),
-            )
+            let frame = DetailsFrame {
+                key,
+                style,
+                folded: fold.folded,
+                active: false,
+                on_toggle: None,
+                marker_hits: None,
+                motion: None,
+                on_rows: None,
+            };
+            details_frame(frame, summary_el, |_| body)
         }
         Block::Columns(cols) => {
             let mapped: Vec<_> = cols.iter().map(|c| (c.width_share(), c.blocks.clone())).collect();
@@ -2258,7 +2220,7 @@ pub(super) fn render_inner_list(
 ) -> AnyElement {
     let sz = f32::from(style.size);
     let marker_w = px(sz * 1.5);
-    let child_max_w = (max_width - marker_w).max(px(40.0));
+    let child_max_w = nested_width(max_width, marker_w);
     let mut col = div().w_full().flex().flex_col().gap(px(sz * 0.35));
 
     for (ix, item) in items.iter().enumerate() {

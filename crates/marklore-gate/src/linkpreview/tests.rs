@@ -778,6 +778,122 @@ mod suite {
         });
     }
 
+    /// The property card of a preview shows the texts the note shows in Read: the title in the
+    /// style of a heading, and in the rows each value as a text that can be selected.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_property_card_is_made_of_texts_like_the_rest_of_the_note() {
+        use super::super::NotePeek;
+
+        let text = "---\ntitle: My note\nsource: https://example.com/a\ntags: [x, y]\nuuid: u-1\n---\n\nBody\n\n# My note\n";
+        with_preview("properties", text, true, |path, peek, vcx| {
+            vcx.update(|_, cx| {
+                let req = row_preview(path, peek.entity_id(), PeekLocation::Top);
+                peek.update(cx, |pk, cx| pk.request(req, cx));
+            });
+            paint_preview(vcx);
+            let slots = |pk: &NotePeek| -> Vec<TextPath> {
+                let flats = pk.loaded().expect("preview loaded").painted_flats.borrow();
+                flats.rows.iter().map(|(p, ..)| p.clone()).filter(|p| p.block == 0).collect()
+            };
+            let of_card = |upto: usize| -> Vec<TextPath> {
+                (0..=upto).map(|slot| marklore_core::Document::frontmatter_card_path(0, slot)).collect()
+            };
+            vcx.update(|_, cx| {
+                let pk = peek.read(cx);
+                assert_eq!(slots(pk), of_card(0), "folded: the title alone");
+                let flats = pk.loaded().unwrap().painted_flats.borrow();
+                let size_of = |at: &TextPath| {
+                    let (_, bounds, layout, _) = flats.rows.iter().find(|(p, ..)| p == at).expect("painted");
+                    (bounds.size.height, layout.rects(0..layout.len())[0].size)
+                };
+                assert_eq!(size_of(&of_card(0)[0]), size_of(&TextPath::top(2)), "as the heading of the same words");
+            });
+            type Change = fn(&mut NotePeek, usize, &mut gpui::Context<NotePeek>);
+            for (change, upto, copied) in [
+                (NotePeek::toggle_prop_unfolded as Change, 3, "My note\nhttps://example.com/a\nx y\n\nBody\n\nMy note"),
+                (NotePeek::toggle_prop_more as Change, 4, "My note\nhttps://example.com/a\nx y\nu-1\n\nBody\n\nMy note"),
+                (NotePeek::toggle_prop_unfolded as Change, 0, "My note\n\nBody\n\nMy note"),
+            ] {
+                vcx.update(|_, cx| peek.update(cx, |pk, cx| {
+                    change(pk, 0, cx);
+                    assert!(slots(pk).is_empty(), "forgotten until they are painted again");
+                }));
+                paint_preview(vcx);
+                vcx.update(|_, cx| {
+                    assert_eq!(slots(peek.read(cx)), of_card(upto));
+                    NotePeek::select_all(peek, cx);
+                    assert_eq!(peek.read(cx).preview_selection_text(), copied);
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_fold_moves_in_the_card_as_in_the_note() {
+        use crate::motion::fold_has_active;
+
+        let text = "Before\n\n<details open>\n<summary>More</summary>\n\nInside\n\n</details>\n\nAfter\n";
+        for still in [false, true] {
+            with_preview(if still { "fold-still" } else { "fold" }, text, still, |path, peek, vcx| {
+                let owner = peek.entity_id();
+                vcx.update(|_, cx| {
+                    let req = row_preview(path, owner, PeekLocation::Top);
+                    peek.update(cx, |pk, cx| pk.request(req, cx));
+                });
+                paint_preview(vcx);
+                let toggle = |vcx: &mut gpui::VisualTestContext| {
+                    vcx.update(|_, cx| peek.update(cx, |pk, cx| pk.toggle_details(&TextPath::top(1), false, cx)));
+                    vcx.run_until_parked();
+                };
+                let moving = |vcx: &mut gpui::VisualTestContext| vcx.update(|_, _| fold_has_active(owner));
+                // The frames come by themselves: nothing here asks for a redraw.
+                let settle = |vcx: &mut gpui::VisualTestContext| {
+                    let mut frames = 0;
+                    while moving(vcx) {
+                        assert!(frames < 400, "the fold did not end");
+                        frames += 1;
+                        vcx.update(|w, cx| w.simulate_next_frame(cx));
+                        vcx.run_until_parked();
+                    }
+                };
+                let texts = |vcx: &mut gpui::VisualTestContext| {
+                    vcx.update(|_, cx| {
+                        let flats = peek.read(cx).loaded().expect("preview loaded").painted_flats.borrow();
+                        flats.rows.iter().filter(|(p, ..)| p.block == 1).map(|(p, ..)| p.steps.clone()).collect::<Vec<_>>()
+                    })
+                };
+                let (summary, body) = (vec![Step::Details(0)], vec![Step::Details(1)]);
+                let open = vec![summary.clone(), body];
+                let closed = vec![summary];
+                assert_eq!(texts(vcx), open);
+
+                toggle(vcx);
+                assert_eq!(moving(vcx), !still);
+                assert_eq!(texts(vcx), if still { closed.clone() } else { open.clone() }, "the body goes with the motion");
+                settle(vcx);
+                assert_eq!(texts(vcx), closed);
+
+                toggle(vcx);
+                assert_eq!(moving(vcx), !still);
+                settle(vcx);
+                assert_eq!(texts(vcx), open);
+
+                // A press meets the rows where they come to rest.
+                toggle(vcx);
+                let beside = vcx.update(|_, cx| {
+                    let flats = peek.read(cx).loaded().expect("preview loaded").painted_flats.borrow();
+                    flats.rows.iter().find(|(p, ..)| p.block == 0).expect("painted").1.center()
+                });
+                vcx.simulate_mouse_down(beside, gpui::MouseButton::Left, gpui::Modifiers::default());
+                assert!(!moving(vcx));
+                assert_eq!(texts(vcx), closed);
+                vcx.simulate_mouse_up(beside, gpui::MouseButton::Left, gpui::Modifiers::default());
+            });
+        }
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn a_block_with_no_text_laid_out_is_marked_whole() {
