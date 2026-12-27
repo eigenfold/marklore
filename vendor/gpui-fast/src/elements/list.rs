@@ -505,6 +505,23 @@ impl ListState {
         self.remeasure_items_with_scroll_anchor(range, ScrollAnchorMode::Absolute);
     }
 
+    /// marklore: marks item `ix` as needing remeasurement, as
+    /// [`Self::remeasure_items`] does, and takes it to be `height` tall until
+    /// it is measured, for a caller that knows what changed in it.
+    pub fn remeasure_item_as(&self, ix: usize, height: Pixels) {
+        self.remeasure_items(ix..ix + 1);
+        let state = &mut *self.0.borrow_mut();
+        let (_, _, item) = state.items.find::<Count, _>((), &Count(ix), Bias::Right);
+        let Some(item) = item else {
+            return;
+        };
+        let estimate = ListItem::Unmeasured {
+            size_hint: Some(size(px(0.), height)),
+            focus_handle: item.focus_handle(),
+        };
+        state.items = replace_item_range(&state.items, ix..ix + 1, [estimate]);
+    }
+
     fn remeasure_items_with_scroll_anchor(&self, range: Range<usize>, mode: ScrollAnchorMode) {
         let state = &mut *self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
@@ -890,6 +907,17 @@ impl ListState {
         {
             anchor.pending = Some(PendingScroll::Reveal { space_above });
         }
+    }
+
+    /// marklore: scrolls until item `ix` is fully visible, as
+    /// [`Self::scroll_to_reveal_item`] does, from the heights the next prepaint
+    /// measures: items on the way whose height is only estimated leave it
+    /// neither under the end of the viewport nor scrolled too far.
+    pub fn scroll_to_reveal_measured_item(&self, ix: usize) {
+        let state = &mut *self.0.borrow_mut();
+        crate::fast::dependencies::StateVersion::bump(&state.version);
+        state.follow_state.stop_following();
+        crate::fast::list_measure::reveal_measured(state, ix);
     }
 
     /// Get the bounds for the given item in window coordinates, if it's
