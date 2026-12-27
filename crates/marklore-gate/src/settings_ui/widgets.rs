@@ -139,6 +139,7 @@ pub(super) fn select_widget(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
+    let ui = crate::shell_style::ui_scale();
     let Some((opts, selected_ix)) = row_select_options(key, s) else {
         return div().into_any_element();
     };

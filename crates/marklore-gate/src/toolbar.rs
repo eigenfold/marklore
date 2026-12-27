@@ -644,6 +644,8 @@ impl Editor {
             return None;
         }
         let appearance = self.toolbar_appearance(cx);
+        let ui = crate::shell_style::ui_scale_for(appearance.ui_size);
+        let top = self.toolbar_top(ui, appearance.theme);
         let bar = if let Some(bar) = &self.toolbar.bar {
             if bar.read(cx).appearance != appearance {
                 bar.update(cx, |bar, cx| {
@@ -667,9 +669,7 @@ impl Editor {
             self.toolbar.bar = Some(bar.clone());
             bar
         };
-        let ui = crate::shell_style::ui_scale_for(appearance.ui_size);
         let (left, right) = self.toolbar_sides();
-        let top = self.toolbar_top(ui, appearance.theme);
         let height = Self::toolbar_row_height(ui) + self.toolbar_wrap_clearance(ui, window);
         let style_menu = match self.render_style_menu(window, cx) {
             Some(menu) => Some(menu),

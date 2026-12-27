@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, ListState, MouseButton, MouseMoveEvent,
-    Pixels, Point, ScrollEvent, WeakEntity, Window, canvas, div, linear_color_stop,
+    Pixels, Point, ScrollEvent, SharedString, WeakEntity, Window, canvas, div, linear_color_stop,
     linear_gradient, list, point, px, size,
 };
 use marklore_core::edit::TextPath;

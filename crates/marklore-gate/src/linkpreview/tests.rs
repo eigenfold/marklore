@@ -1539,7 +1539,8 @@ mod suite {
 
         // Focusing the preview card routes Ctrl+= to the preview size alone.
         vcx.update(|w, cx| {
-            shell.read(cx).note_peek().update(cx, |pk, cx| {
+            let peek = shell.read(cx).note_peek().clone();
+            peek.update(cx, |pk, cx| {
                 let _ = pk.focus_card(w, cx);
             });
         });
