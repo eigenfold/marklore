@@ -601,7 +601,7 @@ mod drag {
                 let row = list.bounds_for_item(before.item_ix).expect("the top row is in view").size.height;
                 let up = point(x, lower.y - px(2.0));
                 let (_, content, view) = crate::scrollbar::estimated_metrics(&list);
-                let step = (content - view) * (2.0 / (pane.size.height - h - px(4.0)));
+                let step = (content - view) * (px(2.0) / (pane.size.height - h - px(4.0)));
                 vcx.simulate_mouse_move(up, MouseButton::Left, Modifiers::default());
                 now(vcx);
                 let back = before.item_ix - list.logical_scroll_top().item_ix;
