@@ -12,7 +12,7 @@ use marklore_core::edit::{Flat, LinkMeta, Step, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::htmlmark::HtmlMark;
 use marklore_core::i18n::{t, tf};
-use marklore_core::merge::best_pairs;
+use marklore_core::merge::{best_pairs, enough_overlap};
 use marklore_core::refdefs::RefDefs;
 use marklore_core::{Block, Document, Inline, ListItem, Marks, RawKind};
 
@@ -603,8 +603,9 @@ fn in_turn(old: Range<usize>, new: Range<usize>) -> Vec<Pair> {
     fill(old, new, &met, &alone)
 }
 
-/// Sets `old` of `before` beside `new` of `after` in reading order: equal ones meet, and `left`
-/// pairs what stands between them.
+/// Sets `old` of `before` beside `new` of `after` in reading order: the longest pairing of equal
+/// items wins, and among equally long ones the one that keeps most items at their own place
+/// (same offset in `old` and `new`) wins. `left` pairs what stands between them.
 fn pair_up<T: PartialEq>(
     before: &[T],
     after: &[T],
@@ -614,21 +615,24 @@ fn pair_up<T: PartialEq>(
 ) -> Vec<Pair> {
     let (olds, news) = (&before[old.clone()], &after[new.clone()]);
     let head = olds.iter().zip(news).take_while(|(b, a)| b == a).count();
-    let tail = olds[head..].iter().rev().zip(news[head..].iter().rev()).take_while(|(b, a)| b == a).count();
+    let tail = if olds.len() == news.len() || olds.len() + news.len() - 2 * head > DIFF_MAX {
+        olds[head..].iter().rev().zip(news[head..].iter().rev()).take_while(|(b, a)| b == a).count()
+    } else {
+        0
+    };
     let mut met: Vec<(usize, usize)> = (0..head).map(|i| (old.start + i, new.start + i)).collect();
-    let (mut b, mut a) = (old.start + head, new.start + head);
-    for (op, _) in diff_seq(&olds[head..olds.len() - tail], &news[head..news.len() - tail]) {
-        match op {
-            DiffOp::Same => {
-                met.push((b, a));
-                b += 1;
-                a += 1;
-            }
-            DiffOp::Remove => b += 1,
-            DiffOp::Add => a += 1,
-        }
+    let mid_old = &olds[head..olds.len() - tail];
+    let mid_new = &news[head..news.len() - tail];
+    if !mid_old.is_empty() && !mid_new.is_empty() && mid_old.len() + mid_new.len() <= DIFF_MAX {
+        met.extend(
+            best_pairs(mid_old.len(), mid_new.len(), |r, c| {
+                (mid_old[r] == mid_new[c]).then_some((1, usize::from(r == c)))
+            })
+            .into_iter()
+            .map(|(r, c)| (old.start + head + r, new.start + head + c)),
+        );
     }
-    met.extend((0..tail).map(|i| (b + i, a + i)));
+    met.extend((0..tail).map(|i| (old.end - tail + i, new.end - tail + i)));
     fill(old, new, &met, left)
 }
 
@@ -643,7 +647,7 @@ fn sorted_words(blocks: &[Block]) -> Vec<String> {
     words
 }
 
-/// How many words two sorted lists share.
+/// How many words two sorted lists share, or `0` when that is less than half of the shorter one.
 fn shared_words(a: &[String], b: &[String]) -> usize {
     let (mut i, mut j, mut shared) = (0, 0, 0);
     while i < a.len() && j < b.len() {
@@ -652,12 +656,13 @@ fn shared_words(a: &[String], b: &[String]) -> usize {
         i += usize::from(order.is_le());
         j += usize::from(order.is_ge());
     }
-    shared
+    enough_overlap(shared, a.len(), b.len())
 }
 
-/// Pairs the items `old` and `new` so that their own lines share the most words. Two that share
-/// none meet only when neither has its words anywhere in the other list: an item that went on in
-/// another one, or came out of it, does not stand for a third.
+/// Pairs the items `old` and `new` so that their own lines share the most words (counting only
+/// pairs that share at least half of the shorter one). Two that share none meet only when neither
+/// has enough words in common with anything in the other list: an item that went on in another
+/// one, or came out of it, does not stand for a third. Ties keep the most items at their own place.
 fn by_likeness(before: &[ListItem], after: &[ListItem], old: Range<usize>, new: Range<usize>) -> Vec<Pair> {
     if old.len() + new.len() > DIFF_MAX {
         return in_turn(old, new);
@@ -676,8 +681,8 @@ fn by_likeness(before: &[ListItem], after: &[ListItem], old: Range<usize>, new: 
     let (old_known, new_known) = (known(&old_words, &all_words(news)), known(&new_words, &all_words(olds)));
     let met: Vec<(usize, usize)> =
         best_pairs(olds.len(), news.len(), |b, a| match shared_words(&old_words[b], &new_words[a]) {
-            0 => (!old_known[b] && !new_known[a]).then_some(0),
-            shared => Some(shared),
+            0 => (!old_known[b] && !new_known[a]).then_some((0, usize::from(b == a))),
+            shared => Some((shared, usize::from(b == a))),
         })
         .into_iter()
         .map(|(b, a)| (old.start + b, new.start + a))
@@ -705,6 +710,8 @@ struct ItemSide<'a> {
     text: &'a str,
     items: &'a [ListItem],
     places: Vec<Range<usize>>,
+    /// The text slices of each item, excluding blank lines between items at any depth.
+    parts: Vec<Vec<Range<usize>>>,
 }
 
 impl ItemSide<'_> {
@@ -755,11 +762,29 @@ fn has_text(place: &Range<usize>, span: &Range<usize>) -> bool {
 struct RowOf {
     /// The changes it tells of.
     changes: Vec<usize>,
-    /// Those its text comes from: blank lines after it are none of it.
-    text: Vec<usize>,
+    /// Those its removed text comes from: blank lines between items at any depth are none of it.
+    old_text: Vec<usize>,
+    /// Those its added text comes from: blank lines between items at any depth are none of it.
+    new_text: Vec<usize>,
     /// Those of its changes that lead here: a change shown by several rows leads to one.
     leads: Vec<usize>,
     note: Option<String>,
+}
+
+impl RowOf {
+    /// The change a click on this row goes to: one whose text is in this row (preferring one
+    /// that leads here), or else one it merely tells.
+    fn target(&self) -> Option<usize> {
+        let has_text = |c: &usize| self.old_text.contains(c) || self.new_text.contains(c);
+        self.leads
+            .iter()
+            .copied()
+            .find(has_text)
+            .or_else(|| self.new_text.first().copied())
+            .or_else(|| self.old_text.first().copied())
+            .or_else(|| self.leads.first().copied())
+            .or_else(|| self.changes.first().copied())
+    }
 }
 
 /// The rows of `block` when nothing in it changed.
@@ -783,9 +808,10 @@ fn apart(place: &Range<usize>, span: &Range<usize>) -> usize {
 }
 
 /// The rows of two lists set side by side, each with its changes. Every change belongs to a row,
-/// and every row that differs has a change: those with text of the change on either side, or else
-/// the nearest (a side without text is in no item, and a blank line may be after the last one).
-/// A change leads to the first row that shows it where it stands in the new text.
+/// and every row that differs has a change: those whose item text parts on either side hold the
+/// change (recording the old and new sides separately so each colour reflects its own change, and
+/// leaving blank lines between items at any depth out of both), or else the nearest. A change
+/// leads to the first row that shows it where it stands in the new text.
 fn rows_of_list(
     pairs: &[Pair],
     before: &ItemSide,
@@ -793,23 +819,25 @@ fn rows_of_list(
     changes: &[usize],
     hunks: &[edits::Piece],
 ) -> Vec<RowOf> {
-    let places = |row: usize| match pairs[row] {
-        Pair::Both(b, a) => (before.places.get(b), after.places.get(a)),
-        Pair::Before(b) => (before.places.get(b), None),
-        Pair::After(a) => (None, after.places.get(a)),
+    let sides = |row: usize| match pairs[row] {
+        Pair::Both(b, a) => (Some(b), Some(a)),
+        Pair::Before(b) => (Some(b), None),
+        Pair::After(a) => (None, Some(a)),
+    };
+    let places = |row: usize| {
+        let (b, a) = sides(row);
+        (b.and_then(|b| before.places.get(b)), a.and_then(|a| after.places.get(a)))
     };
     let differs = |row: usize| !matches!(pairs[row], Pair::Both(b, a) if before.items[b] == after.items[a]);
-    let holds = |row: usize, c: usize| {
-        // Without text on this side, the change is in the item it stood right before in the line.
-        let within = |side: &ItemSide, place: Option<&Range<usize>>, span: &Range<usize>, other: &str| {
-            place.is_some_and(|place| {
-                let text = place.start..place.start + side.text[place.clone()].trim_end_matches('\n').len();
-                has_text(&text, span) || (span.is_empty() && span.start == place.start && !other.ends_with('\n'))
-            })
-        };
-        let (b, a) = places(row);
-        let edits::Piece { old, new } = &hunks[c];
-        within(before, b, old, &after.text[new.clone()]) || within(after, a, new, &before.text[old.clone()])
+    // Without text on this side, the change is in the item it stood right before in the line.
+    let within = |side: &ItemSide, item: Option<usize>, span: &Range<usize>, other: &str| {
+        let Some(item) = item else { return false };
+        let Some(place) = side.places.get(item) else { return false };
+        let parts = side.parts.get(item).map_or(&[][..], Vec::as_slice);
+        parts
+            .iter()
+            .any(|part| has_text(part, span) || (span.is_empty() && part.start < span.start && span.start < part.end))
+            || (span.is_empty() && span.start == place.start && !other.ends_with('\n'))
     };
     let distance = |row: usize, c: usize| {
         let (b, a) = places(row);
@@ -818,14 +846,25 @@ fn rows_of_list(
     };
     let mut rows: Vec<RowOf> = (0..pairs.len())
         .map(|row| {
-            let mut own: Vec<usize> = Vec::new();
+            let (mut own, mut old_text, mut new_text) = (Vec::new(), Vec::new(), Vec::new());
             if differs(row) {
-                own.extend(changes.iter().copied().filter(|&c| holds(row, c)));
+                let (b, a) = sides(row);
+                for &c in changes {
+                    let edits::Piece { old, new } = &hunks[c];
+                    if within(before, b, old, &after.text[new.clone()]) {
+                        old_text.push(c);
+                    }
+                    if within(after, a, new, &before.text[old.clone()]) {
+                        new_text.push(c);
+                    }
+                }
+                merge_sorted_unique(&mut own, &old_text);
+                merge_sorted_unique(&mut own, &new_text);
                 if own.is_empty() {
                     own.extend(changes.iter().copied().min_by_key(|&c| distance(row, c)));
                 }
             }
-            RowOf { changes: own.clone(), text: own, ..RowOf::default() }
+            RowOf { changes: own, old_text, new_text, ..RowOf::default() }
         })
         .collect();
     for &c in changes {
@@ -1321,7 +1360,8 @@ fn build_side_pair(
     after_doc: &Document,
     a_blocks: &[usize],
     colors: &ReviewColors,
-    rejected: bool,
+    del_rejected: bool,
+    add_rejected: bool,
 ) -> (Document, Document, Option<Unfolded>, bool) {
     let pick = |doc: &Document, indices: &[usize]| -> Document {
         let blocks = indices
@@ -1332,8 +1372,8 @@ fn build_side_pair(
     };
     let mut before_side = pick(before_doc, b_blocks);
     let mut after_side = pick(after_doc, a_blocks);
-    let del_m = del_mark(colors, rejected);
-    let add_m = add_mark(colors, rejected);
+    let del_m = del_mark(colors, del_rejected);
+    let add_m = add_mark(colors, add_rejected);
     let unfolded = diff_side_docs(&mut before_side, &mut after_side, &del_m, &add_m).then(|| Unfolded {
         before: unfold_details_map(&before_side),
         after: unfold_details_map(&after_side),
@@ -1395,6 +1435,8 @@ pub(crate) enum ReviseRow {
         item: Option<usize>,
         kind: Option<ChangeKind>,
         changes: Vec<usize>,
+        /// The change a click on this row goes to.
+        target: Option<usize>,
         state: Option<ChangeState>,
         badge: Option<(usize, ChangeState)>,
         note: Option<String>,
@@ -1406,6 +1448,8 @@ pub(crate) enum ReviseRow {
         prefer_stack: bool,
         kind: ChangeKind,
         changes: Vec<usize>,
+        /// The change a click on this row goes to.
+        target: usize,
         state: Option<ChangeState>,
         badge: Option<(usize, ChangeState)>,
         note: Option<String>,
@@ -1428,8 +1472,9 @@ pub(crate) struct ReviseDoc {
 
 struct RevGroup {
     changes: Vec<usize>,
-    /// Those of its changes its text comes from, as in `RowOf`.
-    text: Vec<usize>,
+    /// Those of its changes its removed and added text come from, as in `RowOf`.
+    old_text: Vec<usize>,
+    new_text: Vec<usize>,
     b_blocks: Vec<usize>,
     a_blocks: Vec<usize>,
     new_pos: usize,
@@ -1438,7 +1483,13 @@ struct RevGroup {
 impl RevGroup {
     /// The one row of a block that is no list.
     fn row(&self, note: Option<String>) -> RowOf {
-        RowOf { changes: self.changes.clone(), text: self.text.clone(), leads: self.changes.clone(), note }
+        RowOf {
+            changes: self.changes.clone(),
+            old_text: self.old_text.clone(),
+            new_text: self.new_text.clone(),
+            leads: self.changes.clone(),
+            note,
+        }
     }
 }
 
@@ -1518,6 +1569,8 @@ pub(crate) fn build_revise_doc(
     let mut new_blocks: Vec<Vec<usize>> = Vec::with_capacity(revs.len());
     // The changes of blank lines alone, each with the block before it, which tells them.
     let mut blank: Vec<(usize, usize)> = Vec::new();
+    // Changes that have no block before them; shown at the first row there is.
+    let mut before_first: Vec<usize> = Vec::new();
     for (i, rev) in revs.iter().enumerate() {
         let (b_blocks, a_blocks) = touched_sides(
             (&before_doc, &before_pos, before_unix),
@@ -1527,25 +1580,40 @@ pub(crate) fn build_revise_doc(
         let blank_lines =
             only_breaks(&before_pos, before_unix, &rev.span.old) && only_breaks(&after_pos, after_unix, &rev.span.new);
         if blank_lines || (b_blocks.is_empty() && a_blocks.is_empty()) {
-            let block = block_before(&after_pos, rev.span.new.start);
-            blank.extend(block.map(|block| (i, block)));
-            new_blocks.push(block.into_iter().collect());
+            match block_before(&after_pos, rev.span.new.start) {
+                Some(block) => {
+                    blank.push((i, block));
+                    new_blocks.push(vec![block]);
+                }
+                None => {
+                    before_first.push(i);
+                    new_blocks.push(Vec::new());
+                }
+            }
             continue;
         }
         new_blocks.push(a_blocks.clone());
+        let has_old = !rev.span.old.is_empty() && !only_breaks(&before_pos, before_unix, &rev.span.old);
+        let has_new = !rev.span.new.is_empty() && !only_breaks(&after_pos, after_unix, &rev.span.new);
         let overlap = groups.iter_mut().find(|g| {
             (!g.a_blocks.is_empty() && a_blocks.iter().any(|ab| g.a_blocks.contains(ab)))
                 || (!g.b_blocks.is_empty() && b_blocks.iter().any(|bb| g.b_blocks.contains(bb)))
         });
         if let Some(g) = overlap {
             g.changes.push(i);
-            g.text.push(i);
+            if has_old {
+                g.old_text.push(i);
+            }
+            if has_new {
+                g.new_text.push(i);
+            }
             merge_sorted_unique(&mut g.b_blocks, &b_blocks);
             merge_sorted_unique(&mut g.a_blocks, &a_blocks);
         } else {
             groups.push(RevGroup {
                 changes: vec![i],
-                text: vec![i],
+                old_text: has_old.then_some(i).into_iter().collect(),
+                new_text: has_new.then_some(i).into_iter().collect(),
                 b_blocks,
                 a_blocks,
                 new_pos: rev.span.new.start,
@@ -1570,6 +1638,7 @@ pub(crate) fn build_revise_doc(
         }
     }
     let all_rejected = |changes: &[usize]| aggregate_state(changes, states) == Some(ChangeState::Rejected);
+    let side_rejected = |own: &[usize], other: &[usize]| all_rejected(if own.is_empty() { other } else { own });
     // A change with an answer, which the row it leads to tells.
     let answered = |c: usize| {
         states.get(c).copied().filter(|&state| state != ChangeState::Pending).map(|state| (c, state))
@@ -1577,7 +1646,8 @@ pub(crate) fn build_revise_doc(
 
     for g in &groups {
         let st = aggregate_state(&g.changes, states);
-        let rejected = all_rejected(&g.text);
+        let del_rejected = side_rejected(&g.old_text, &g.new_text);
+        let add_rejected = side_rejected(&g.new_text, &g.old_text);
         let kind = group_kind(&g.changes, &change_kinds);
         let badge = g.changes.first().copied().and_then(answered);
 
@@ -1588,7 +1658,7 @@ pub(crate) fn build_revise_doc(
                 .filter_map(|&bi| before_doc.blocks.get(bi).map(|e| e.block.clone()))
                 .collect();
             let mut del_doc = Document::from_blocks_with_refs(picked, Arc::clone(before_doc.ref_defs_arc()));
-            mark_doc_all(&mut del_doc, &del_mark(colors, rejected));
+            mark_doc_all(&mut del_doc, &del_mark(colors, del_rejected));
             let anchor_b = after_pos
                 .blocks
                 .iter()
@@ -1598,7 +1668,7 @@ pub(crate) fn build_revise_doc(
                 Some(b) => (b, false),
                 None => (after_doc.blocks.len().saturating_sub(1), true),
             };
-            removed.push(RemovedBlocks { anchor, below, doc: del_doc, changes: g.changes.clone(), rejected, badge });
+            removed.push(RemovedBlocks { anchor, below, doc: del_doc, changes: g.changes.clone(), rejected: del_rejected, badge });
             continue;
         }
 
@@ -1607,8 +1677,9 @@ pub(crate) fn build_revise_doc(
                 let list_rows = match &after_doc.blocks[ai].block {
                     Block::List { items, .. } => {
                         let pairs: Vec<Pair> = (0..items.len()).map(Pair::After).collect();
-                        let before = ItemSide { text: before_unix, items: &[], places: Vec::new() };
-                        let after = ItemSide { text: after_unix, items, places: after_pos.items(ai) };
+                        let before = ItemSide { text: before_unix, items: &[], places: Vec::new(), parts: Vec::new() };
+                        let (places, parts) = after_pos.list_items(ai);
+                        let after = ItemSide { text: after_unix, items, places, parts };
                         let own: Vec<usize> =
                             g.changes.iter().copied().filter(|&c| new_blocks[c].contains(&ai)).collect();
                         let hunks = hunks_of_lists(&before, &after, revs);
@@ -1619,12 +1690,16 @@ pub(crate) fn build_revise_doc(
                 let rows = match list_rows {
                     Some(rows) => {
                         for (row, places) in rows.iter().zip(places_by_item(&after_doc, ai, rows.len())) {
-                            mark_places(&mut after_doc, places, &add_mark(colors, all_rejected(&row.text)));
+                            mark_places(
+                                &mut after_doc,
+                                places,
+                                &add_mark(colors, side_rejected(&row.new_text, &row.old_text)),
+                            );
                         }
                         rows
                     }
                     None => {
-                        mark_block_all(&mut after_doc, ai, &add_mark(colors, rejected));
+                        mark_block_all(&mut after_doc, ai, &add_mark(colors, add_rejected));
                         vec![g.row(None)]
                     }
                 };
@@ -1645,8 +1720,10 @@ pub(crate) fn build_revise_doc(
                     Block::List { start: b_start, items: old, .. },
                     Block::List { start, marker, tight, items: new },
                 ) => {
-                    let before = ItemSide { text: before_unix, items: old, places: before_pos.items(bi) };
-                    let after = ItemSide { text: after_unix, items: new, places: after_pos.items(ai) };
+                    let (b_places, b_parts) = before_pos.list_items(bi);
+                    let (a_places, a_parts) = after_pos.list_items(ai);
+                    let before = ItemSide { text: before_unix, items: old, places: b_places, parts: b_parts };
+                    let after = ItemSide { text: after_unix, items: new, places: a_places, parts: a_parts };
                     let hunks = hunks_of_lists(&before, &after, revs);
                     let pairs = pair_items(old, new);
                     let mut rows = rows_of_list(&pairs, &before, &after, &g.changes, &hunks);
@@ -1656,8 +1733,11 @@ pub(crate) fn build_revise_doc(
                         row.note = kind_note.take().or_else(|| item_note(pair, old, new));
                     }
                     let marks = |row: usize| {
-                        let rejected = all_rejected(&rows[row].text);
-                        (del_mark(colors, rejected), add_mark(colors, rejected))
+                        let row = &rows[row];
+                        (
+                            del_mark(colors, side_rejected(&row.old_text, &row.new_text)),
+                            add_mark(colors, side_rejected(&row.new_text, &row.old_text)),
+                        )
                     };
                     merge_items(old, new, &pairs, b_refs, a_refs, &marks)
                         .map(|items| (Block::List { start: *start, marker: *marker, tight: *tight, items }, rows))
@@ -1667,8 +1747,8 @@ pub(crate) fn build_revise_doc(
                     a_blk,
                     b_refs,
                     a_refs,
-                    &del_mark(colors, rejected),
-                    &add_mark(colors, rejected),
+                    &del_mark(colors, del_rejected),
+                    &add_mark(colors, add_rejected),
                 )
                 .map(|block| (block, vec![g.row(note.clone())])),
             };
@@ -1678,7 +1758,7 @@ pub(crate) fn build_revise_doc(
                 continue;
             }
             let (before_side, after_side, unfolded, prefer_stack) =
-                build_side_pair(&before_doc, &g.b_blocks, &after_doc, &g.a_blocks, colors, rejected);
+                build_side_pair(&before_doc, &g.b_blocks, &after_doc, &g.a_blocks, colors, del_rejected, add_rejected);
             block_row_override.insert(
                 ai,
                 ReviseRow::ChangedBlock {
@@ -1688,6 +1768,7 @@ pub(crate) fn build_revise_doc(
                     prefer_stack,
                     kind,
                     changes: g.changes.clone(),
+                    target: g.row(None).target().unwrap_or(0),
                     state: st,
                     badge,
                     note,
@@ -1699,7 +1780,7 @@ pub(crate) fn build_revise_doc(
         if !g.a_blocks.is_empty() {
             let first_a = g.a_blocks[0];
             let (before_side, after_side, unfolded, prefer_stack) =
-                build_side_pair(&before_doc, &g.b_blocks, &after_doc, &g.a_blocks, colors, rejected);
+                build_side_pair(&before_doc, &g.b_blocks, &after_doc, &g.a_blocks, colors, del_rejected, add_rejected);
             for &ai in &g.a_blocks[1..] {
                 skip_blocks[ai] = true;
             }
@@ -1712,6 +1793,7 @@ pub(crate) fn build_revise_doc(
                     prefer_stack,
                     kind,
                     changes: g.changes.clone(),
+                    target: g.row(None).target().unwrap_or(0),
                     state: st,
                     badge,
                     note: None,
@@ -1742,7 +1824,9 @@ pub(crate) fn build_revise_doc(
             let block = &after_doc.blocks[b].block;
             let is_list = matches!(block, Block::List { .. });
             let own = block_rows.remove(&b).unwrap_or_else(|| plain_rows(block));
-            for (i, RowOf { changes, leads, note, .. }) in own.into_iter().enumerate() {
+            for (i, row_of) in own.into_iter().enumerate() {
+                let target = row_of.target();
+                let RowOf { changes, leads, note, .. } = row_of;
                 let at = rows.len();
                 lead_to(at, &leads, &mut lead_row);
                 rows.push(ReviseRow::Block {
@@ -1753,6 +1837,7 @@ pub(crate) fn build_revise_doc(
                     // Said once, by the row the change leads to.
                     badge: leads.iter().filter(|&&c| lead_row[c] == Some(at)).find_map(|&c| answered(c)),
                     changes,
+                    target,
                     note,
                 });
             }
@@ -1767,6 +1852,38 @@ pub(crate) fn build_revise_doc(
     if after_doc.blocks.is_empty() {
         for gone in &removed {
             gone.push_row(&mut rows, &mut lead_row);
+        }
+    }
+
+    // Changes with no block before them are shown at the first row there is.
+    if !before_first.is_empty()
+        && let Some((row_ix, row)) = rows
+            .iter_mut()
+            .enumerate()
+            .find(|(_, row)| !matches!(row, ReviseRow::DeletedBlock { .. }))
+    {
+        lead_to(row_ix, &before_first, &mut lead_row);
+        match row {
+            ReviseRow::Block { changes, kind, state, badge, target, .. } => {
+                merge_sorted_unique(changes, &before_first);
+                *kind = Some(group_kind(changes, &change_kinds));
+                *state = aggregate_state(changes, states);
+                if badge.is_none() {
+                    *badge = before_first.iter().copied().find_map(answered);
+                }
+                if target.is_none() {
+                    *target = before_first.first().copied();
+                }
+            }
+            ReviseRow::ChangedBlock { changes, kind, state, badge, .. } => {
+                merge_sorted_unique(changes, &before_first);
+                *kind = group_kind(changes, &change_kinds);
+                *state = aggregate_state(changes, states);
+                if badge.is_none() {
+                    *badge = before_first.iter().copied().find_map(answered);
+                }
+            }
+            ReviseRow::DeletedBlock { .. } => {}
         }
     }
 
@@ -1823,7 +1940,7 @@ pub(crate) fn build_compare_doc(
             None
         };
         let (before_side, after_side, unfolded, _) =
-            build_side_pair(&before_doc, &b_blocks, &after_doc, &a_blocks, colors, false);
+            build_side_pair(&before_doc, &b_blocks, &after_doc, &a_blocks, colors, false, false);
         cards.push(CompareCard {
             change_ix: i,
             kind,
@@ -2470,6 +2587,212 @@ mod tests {
             assert_eq!(told(&doc)[at].1, [0, 1], "{edits:?}");
             let styles = styles_at(&doc.doc, &path);
             assert!(styles.contains(colors().dropped_bg_hex) && !styles.contains(colors().add_bg_hex), "{styles}");
+        }
+    }
+
+    /// Among equally long pairings of equal whole items, the one that keeps the most items at
+    /// their own place wins.
+    #[test]
+    fn an_equal_item_at_its_own_place_keeps_it() {
+        let before = "- [ ] A\n- [x] A\n- B\n";
+        let whole: &[(&str, &str)] = &[("- [ ] A\n- [x] A\n- B", "- [x] A\n- [x] A\n- C")];
+        let apart: &[(&str, &str)] = &[("- [ ] A", "- [x] A"), ("B", "C")];
+        for (edits, own, leads) in [
+            (whole, vec![vec![0], vec![], vec![0]], vec![0]),
+            (apart, vec![vec![0], vec![], vec![1]], vec![0, 2]),
+        ] {
+            assert_eq!(led(before, edits), (own, leads), "{edits:?}");
+            let (doc, cmp) = reviewed(before, edits, &vec![ChangeState::Pending; edits.len()]);
+            assert_eq!((0..3).map(|i| item_text(&doc.doc, &[Step::List(i, 0)])).collect::<Vec<_>>(), ["A", "A", "BC"]);
+            let notes: Vec<Option<&str>> = doc
+                .rows
+                .iter()
+                .map(|row| match row {
+                    ReviseRow::Block { note, .. } => note.as_deref(),
+                    _ => panic!("a row that is not a block"),
+                })
+                .collect();
+            assert_eq!(notes, [Some(t("待办 → 已完成")), None, None], "{edits:?}");
+            let item = |i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(0) };
+            assert_eq!(styles_at(&cmp.cards[0].before_doc, &item(1)), "", "{edits:?}");
+            assert_eq!(styles_at(&cmp.cards[0].after_doc, &item(1)), "", "{edits:?}");
+        }
+    }
+
+    /// Keeping equal items at their own place also works when the two lists differ in length or
+    /// the duplicate items stand in the middle.
+    #[test]
+    fn an_equal_item_keeps_its_own_place_even_when_the_list_grows() {
+        let (doc, _) = reviewed(
+            "- [ ] B\n- [x] A\n",
+            &[("- [ ] B\n- [x] A", "- [ ] C\n- [x] A\n- [x] A")],
+            &[ChangeState::Pending],
+        );
+        assert_eq!((0..3).map(|i| item_text(&doc.doc, &[Step::List(i, 0)])).collect::<Vec<_>>(), ["BC", "A", "A"]);
+        assert_eq!(told(&doc).into_iter().map(|(_, changes)| changes).collect::<Vec<_>>(), [vec![0], vec![], vec![0]]);
+
+        let (doc, _) = reviewed(
+            "- [ ] B\n- [ ] A\n- [x] A\n- [ ] D\n",
+            &[("- [ ] B\n- [ ] A\n- [x] A\n- [ ] D", "- [ ] C\n- [x] A\n- [x] A\n- [ ] E")],
+            &[ChangeState::Pending],
+        );
+        let notes: Vec<Option<&str>> = doc
+            .rows
+            .iter()
+            .map(|row| match row {
+                ReviseRow::Block { note, .. } => note.as_deref(),
+                _ => panic!("a row that is not a block"),
+            })
+            .collect();
+        assert_eq!(notes, [None, Some(t("待办 → 已完成")), None, None]);
+        assert_eq!(
+            told(&doc).into_iter().map(|(_, changes)| changes).collect::<Vec<_>>(),
+            [vec![0], vec![0], vec![], vec![0]]
+        );
+    }
+
+    /// A single common word (below half of the shorter item) does not cross-pair rewritten items.
+    #[test]
+    fn a_single_common_word_does_not_cross_pair_rewritten_items() {
+        for (before, edits, expected) in [
+            (
+                "- 审阅客户的合同\n- 预订航班\n",
+                [("审阅客户的合同", "核对条款"), ("预订航班", "买明天的机票")],
+                [("审阅客户的合同", "核对条款"), ("预订航班", "买明天的机票")],
+            ),
+            (
+                "- Review the contract\n- Book flights\n",
+                [("Review the contract", "Check terms"), ("Book flights", "Reserve the tickets")],
+                [("Review", "Check"), ("Book", "Reserve")],
+            ),
+        ] {
+            let (doc, _) = reviewed(before, &edits, &[ChangeState::Pending; 2]);
+            assert_eq!(doc.rows.len(), 2, "{before:?}");
+            assert_eq!(doc.change_row, [0, 1], "{before:?}");
+            for (i, (old, new)) in expected.iter().enumerate() {
+                let text = item_text(&doc.doc, &[Step::List(i, 0)]);
+                assert!(text.contains(old) && text.contains(new), "{before:?} row {i}: {text:?}");
+            }
+        }
+    }
+
+    /// Two items are alike only when they share at least half of the words of the shorter one.
+    #[test]
+    fn items_are_alike_only_from_half_of_the_shorter_item() {
+        let (below, _) = reviewed(
+            "- a b c\n- d e\n",
+            &[("a b c", "f g"), ("d e", "a x y")],
+            &[ChangeState::Pending; 2],
+        );
+        assert_eq!(below.rows.len(), 2);
+        assert_eq!(below.change_row, [0, 1]);
+
+        let (at_half, _) = reviewed(
+            "- a b\n- d e\n",
+            &[("a b", "f g"), ("d e", "a x y")],
+            &[ChangeState::Pending; 2],
+        );
+        assert_eq!(at_half.rows.len(), 3);
+        let texts: Vec<String> = (0..3).map(|i| item_text(&at_half.doc, &[Step::List(i, 0)])).collect();
+        assert_eq!(texts, ["f g", "a bx y", "d e"]);
+    }
+
+    /// When a row combines text from two changes, each side takes the state of the change that
+    /// owns that side, and clicking the row jumps to the change that leads there.
+    #[test]
+    fn cross_paired_row_colours_each_side_from_its_own_change_and_clicks_its_lead() {
+        let item = |i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(0) };
+        let (doc, _) = reviewed(
+            "- red\n- blue\n",
+            &[("red", "new"), ("blue", "red revised")],
+            &[ChangeState::Pending, ChangeState::Rejected],
+        );
+        assert_eq!(told(&doc)[1].1, [0, 1]);
+        let styles = styles_at(&doc.doc, &item(1));
+        assert!(styles.contains(colors().dropped_bg_hex) && !styles.contains(colors().add_bg_hex), "{styles}");
+        let targets: Vec<Option<usize>> = doc
+            .rows
+            .iter()
+            .map(|row| match row {
+                ReviseRow::Block { target, .. } => *target,
+                _ => panic!("a row that is not a block"),
+            })
+            .collect();
+        assert_eq!(targets, [Some(0), Some(1), Some(1)]);
+
+        let (doc, _) = reviewed(
+            "- red old\n- blue\n",
+            &[("red old", "new"), ("blue", "red revised")],
+            &[ChangeState::Rejected, ChangeState::Pending],
+        );
+        let styles = styles_at(&doc.doc, &item(1));
+        assert!(styles.contains(colors().del_rejected_bg_hex), "{styles}");
+        assert!(styles.contains(colors().add_bg_hex), "{styles}");
+    }
+
+    /// Blank lines between nested items at any depth belong to no item's text.
+    #[test]
+    fn a_blank_line_between_nested_items_does_not_colour_rejected_text() {
+        let (doc, _) = reviewed(
+            "- top\n  - one\n  - two\n",
+            &[("on", "un"), ("e\n", "e\n\n")],
+            &[ChangeState::Rejected, ChangeState::Pending],
+        );
+        assert_eq!(doc.change_row, [0, 0]);
+        assert_eq!(told(&doc)[0].1, [0, 1]);
+        let nested = TextPath { steps: vec![Step::List(0, 1), Step::List(0, 0)], ..TextPath::top(0) };
+        let styles = styles_at(&doc.doc, &nested);
+        assert!(styles.contains(colors().dropped_bg_hex) && !styles.contains(colors().add_bg_hex), "{styles}");
+        assert!(matches!(doc.rows[0], ReviseRow::Block { target: Some(0), .. }));
+
+        // Deeper nesting keeps the same rule.
+        let (doc, _) = reviewed(
+            "- top\n  - mid\n    - one\n    - two\n",
+            &[("on", "un"), ("e\n", "e\n\n")],
+            &[ChangeState::Rejected, ChangeState::Pending],
+        );
+        let deep = TextPath {
+            steps: vec![Step::List(0, 1), Step::List(0, 1), Step::List(0, 0)],
+            ..TextPath::top(0)
+        };
+        let styles = styles_at(&doc.doc, &deep);
+        assert!(styles.contains(colors().dropped_bg_hex) && !styles.contains(colors().add_bg_hex), "{styles}");
+
+        // When the blank-line change is listed first, clicking still jumps to the text change.
+        let (doc, _) = reviewed(
+            "- top\n  - one\n  - two\n",
+            &[("e\n", "e\n\n"), ("tw", "do")],
+            &[ChangeState::Pending, ChangeState::Rejected],
+        );
+        assert!(matches!(doc.rows[0], ReviseRow::Block { target: Some(1), .. }));
+    }
+
+    /// A change with no block before it is shown at the first row there is.
+    #[test]
+    fn a_change_before_every_block_is_shown_at_the_first_row() {
+        for (before, edit, state, kind) in [
+            ("\n", ("\n", ""), ChangeState::Accepted, ChangeKind::Del),
+            ("\n", ("\n", ""), ChangeState::Pending, ChangeKind::Del),
+            ("\nHello\n", ("\nHello", "Hello"), ChangeState::Rejected, ChangeKind::Del),
+        ] {
+            let (doc, _) = reviewed(before, &[edit], &[state]);
+            assert_eq!(doc.change_row, [0], "{before:?} {state:?}");
+            let badge = (state != ChangeState::Pending).then_some((0, state));
+            assert!(
+                matches!(
+                    &doc.rows[0],
+                    ReviseRow::Block {
+                        kind: Some(k),
+                        changes,
+                        state: Some(st),
+                        badge: b,
+                        target: Some(0),
+                        ..
+                    } if *k == kind && changes == &[0] && *st == state && *b == badge
+                ),
+                "{before:?} {state:?}: {:?}",
+                doc.rows[0]
+            );
         }
     }
 

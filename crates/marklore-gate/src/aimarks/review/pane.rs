@@ -602,6 +602,7 @@ fn render_revise_row(
             prefer_stack,
             kind,
             changes,
+            target,
             state,
             badge,
             note,
@@ -610,7 +611,7 @@ fn render_revise_row(
             let bar_w = if is_cur { space::S1 } else { space::INSET_HAIR };
             let rejected = *state == Some(ChangeState::Rejected);
             let bar_col = bar_color_for(*kind, rejected, pp, p);
-            let target = changes.first().copied().unwrap_or(0);
+            let target = *target;
             let sides = render_before_after_sides(
                 "revise-side",
                 ix,
@@ -688,6 +689,7 @@ fn render_revise_row(
             item,
             kind,
             changes,
+            target,
             state,
             badge,
             note,
@@ -775,7 +777,7 @@ fn render_revise_row(
                 let bar_w = if is_cur { space::S1 } else { space::INSET_HAIR };
                 let rejected = *state == Some(ChangeState::Rejected);
                 let bar_col = bar_color_for(*kind, rejected, pp, p);
-                let target = changes.first().copied().unwrap_or(0);
+                let target = target.unwrap_or(0);
                 box_el = box_el
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
