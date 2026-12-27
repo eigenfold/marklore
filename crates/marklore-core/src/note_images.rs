@@ -218,7 +218,7 @@ impl Finder<'_> {
                 }
             }
             RawKind::Other => {
-                if let Some(nest) = self.nest.quote()
+                if let Some(nest) = self.nest.definition()
                     && let Some((_, children)) = parse_footnote_def(source)
                 {
                     return self.within(nest, blocks(children));
@@ -314,8 +314,7 @@ impl Finder<'_> {
         let text = self.text.as_bytes();
         let found = (self.at..self.end).filter(|_| !source.is_empty()).find_map(|from| {
             let end = match_end(text, from, source)?;
-            let slashes = text[..from].iter().rev().take_while(|&&b| b == b'\\').count();
-            (slashes % 2 == 0 && !self.in_tail(from)).then_some((from, end))
+            (!crate::backlinks::is_escaped(text, from) && !self.in_tail(from)).then_some((from, end))
         });
         match found {
             Some((start, end)) => {
@@ -621,6 +620,9 @@ $![x](a.png)$
         let (most_columns, most_quotes) = (crate::columns::MAX_COL_DEPTH, crate::quote::MAX_QUOTE_DEPTH);
         assert_eq!(found(&columns(most_columns)), [image(2 * most_columns + 2, "a.png", "甲")]);
         assert_eq!(found(&quotes(most_quotes)), [image(4, "a.png", "甲")]);
+        // A footnote definition is read as a note of its own.
+        let noted: String = quotes(most_quotes).lines().map(|line| format!("    {line}\n")).collect();
+        assert_eq!(found(&format!("Text[^1]\n\n[^1]: Note\n\n{noted}")), [image(8, "a.png", "甲")]);
         // One deeper stays source, and what follows it has its own line.
         for deeper in [columns(most_columns + 1), quotes(most_quotes + 1), columns(200), quotes(200)] {
             let line = deeper.lines().count() + 2;

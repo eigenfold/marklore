@@ -241,7 +241,8 @@ impl Access {
 
     /// What `make` reads by the choice in force when it is done. When what is
     /// open to AI changed meanwhile, all of it is thrown away, an error too,
-    /// and made again by the new choice: `make` must write nothing.
+    /// and made again by the new choice: `make` must do nothing that differs
+    /// when it is done twice.
     pub fn by_choice_in_force<T>(store: &Store, mut make: impl FnMut(&Self) -> Result<T>) -> Result<T> {
         loop {
             let access = Self::load(store)?;

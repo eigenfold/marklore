@@ -670,24 +670,29 @@ fn parse_blocks_depth_inner(
 }
 
 /// How deep a text stands in others, counted as the reader does: in columns,
-/// and in quotes since the last column. A footnote definition counts as a
-/// quote, as where the note is drawn.
+/// and in quotes since the last column or footnote definition.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Nest {
     quotes: usize,
+    definitions: usize,
     columns: usize,
 }
 
 impl Nest {
-    /// A quote or a footnote definition further in; `None` behind the last one
-    /// that is read.
+    /// A quote further in; `None` behind the last one that is read.
     pub(crate) fn quote(self) -> Option<Self> {
         (self.quotes < crate::quote::MAX_QUOTE_DEPTH).then(|| Nest { quotes: self.quotes + 1, ..self })
     }
 
+    /// A footnote definition further in, whose text is read as a note's own.
+    pub(crate) fn definition(self) -> Option<Self> {
+        (self.definitions < crate::quote::MAX_QUOTE_DEPTH)
+            .then(|| Nest { quotes: 0, definitions: self.definitions + 1, ..self })
+    }
+
     /// A column further in, as [`Self::quote`].
     pub(crate) fn column(self) -> Option<Self> {
-        (self.columns < crate::columns::MAX_COL_DEPTH).then(|| Nest { quotes: 0, columns: self.columns + 1 })
+        (self.columns < crate::columns::MAX_COL_DEPTH).then(|| Nest { quotes: 0, columns: self.columns + 1, ..self })
     }
 }
 
@@ -742,6 +747,8 @@ pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
         with_events(text, |events| {
             let cx = BlockCx::new(&containers);
             let mut i = 0;
+            // What stands before this byte holds no columns.
+            let mut without = 0;
             while let Some((event, range)) = events.get(i) {
                 match event {
                     Event::End(TagEnd::Link) => {
@@ -773,23 +780,31 @@ pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
                             pieces.push(piece.part(start..start + summary.len(), summary, piece.nest));
                         }
                     }
+                    Event::Start(Tag::BlockQuote(_) | Tag::FootnoteDefinition(_))
+                        if range.start >= without
+                            && !text.get(range.clone()).is_some_and(|raw| raw.contains("<div class=\"columns\">")) =>
+                    {
+                        without = range.end;
+                    }
                     // Its columns are whole lines only without the `>` or the
                     // indentation.
-                    Event::Start(tag @ (Tag::BlockQuote(_) | Tag::FootnoteDefinition(_)))
-                        if text.get(range.clone()).is_some_and(|raw| raw.contains("<div class=\"columns\">")) =>
-                    {
+                    Event::Start(tag @ (Tag::BlockQuote(_) | Tag::FootnoteDefinition(_))) if range.start >= without => {
+                        let quote = matches!(tag, Tag::BlockQuote(_));
+                        let Some(nest) = (if quote { piece.nest.quote() } else { piece.nest.definition() }) else {
+                            // Too deep to be read: source, with no link.
+                            i = skip(events, i);
+                            continue;
+                        };
                         let end = trim_breaks(text, range.start, range.end);
                         let raw = &text[range.start..end];
-                        let inner = if matches!(tag, Tag::BlockQuote(_)) {
+                        let inner = if quote {
                             let line = text[..range.start].rfind('\n').map_or(0, |k| k + 1);
                             Some((range.start, crate::quote::quote_inner(raw, range.start - line)))
                         } else {
                             crate::footnotes::split_def_header(raw)
                                 .map(|(_, rest)| (end - rest.len(), crate::footnotes::def_inner(rest)))
                         };
-                        if let Some(nest) = piece.nest.quote()
-                            && let Some((start, inner)) = inner
-                        {
+                        if let Some((start, inner)) = inner {
                             pieces.push(piece.part(start..end, inner, nest));
                             i = skip(events, i);
                             continue;
