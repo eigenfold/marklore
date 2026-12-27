@@ -1698,9 +1698,9 @@ impl Editor {
     }
 }
 
-/// A diagram where nothing is edited (the link preview): the same figure,
-/// without buttons; the expand viewer belongs to the note it is in.
-enum PreviewTarget {
+/// Who opens a diagram drawn where nothing is edited in the viewer.
+#[derive(Clone)]
+pub(crate) enum PreviewTarget {
     Editor(WeakEntity<Editor>),
     Peek(WeakEntity<crate::linkpreview::NotePeek>),
 }
@@ -1724,57 +1724,10 @@ fn preview_diagram_ids(path: &TextPath) -> PreviewDiagramIds {
     }
 }
 
+/// A diagram where nothing is edited: the same figure, without buttons.
+/// `preview` opens it; `Err` has the message of one that cannot be drawn, and
+/// none for a block that is no diagram.
 pub(crate) fn render_static(
-    kind: RawKind,
-    source: &str,
-    style: &crate::textblock::TextStyle,
-    max_width: Pixels,
-    path: &TextPath,
-) -> Option<AnyElement> {
-    render_static_inner(kind, source, style, max_width, 0.0, path, None)
-}
-
-pub(crate) fn render_static_in_preview(
-    kind: RawKind,
-    source: &str,
-    style: &crate::textblock::TextStyle,
-    max_width: Pixels,
-    viewport_h: f32,
-    editor: &WeakEntity<Editor>,
-    path: &TextPath,
-) -> Option<AnyElement> {
-    render_static_inner(
-        kind,
-        source,
-        style,
-        max_width,
-        viewport_h,
-        path,
-        Some(PreviewTarget::Editor(editor.clone())),
-    )
-}
-
-pub(crate) fn render_static_in_peek(
-    kind: RawKind,
-    source: &str,
-    style: &crate::textblock::TextStyle,
-    max_width: Pixels,
-    viewport_h: f32,
-    peek: &WeakEntity<crate::linkpreview::NotePeek>,
-    path: &TextPath,
-) -> Option<AnyElement> {
-    render_static_inner(
-        kind,
-        source,
-        style,
-        max_width,
-        viewport_h,
-        path,
-        Some(PreviewTarget::Peek(peek.clone())),
-    )
-}
-
-fn render_static_inner(
     kind: RawKind,
     source: &str,
     style: &crate::textblock::TextStyle,
@@ -1782,9 +1735,9 @@ fn render_static_inner(
     viewport_h: f32,
     path: &TextPath,
     preview: Option<PreviewTarget>,
-) -> Option<AnyElement> {
+) -> Result<AnyElement, Option<String>> {
     if kind != RawKind::Code || !diagram::may_be_mermaid(source) {
-        return None;
+        return Err(None);
     }
     let (font_px, inner_w) = diagram_metrics(style, max_width);
     let fit_inputs = FitInputs { inner_w, viewport_h, font_px };
@@ -1796,22 +1749,20 @@ fn render_static_inner(
         None => Waiter::view(window),
     };
     match lookup_compiled(source, font_px, inner_w) {
-        Lookup::NotDiagram | Lookup::Ready(Outcome::Failed(_)) => None,
+        Lookup::NotDiagram => Err(None),
+        Lookup::Ready(Outcome::Failed(message)) => Err(Some(message)),
         Lookup::Pending { key, text, known_size } => {
             let copy_source = Some(text.clone());
             let waiter = move |window: &Window| waiter_for(&preview, window);
             let frame = pending_frame(key, source.into(), text, known_size, fit_inputs, waiter, None);
             let card_id: gpui::ElementId = ids.pending_host.into();
-            Some(host_card(card_id, None, None, None, copy_source, None, None, frame, None, style))
+            Ok(host_card(card_id, None, None, None, copy_source, None, None, frame, None, style))
         }
         Lookup::Ready(Outcome::Drawn(compiled)) => {
             let fit = fit_inputs.fit(compiled.width, compiled.height);
             let crop = inline_crop(compiled.view_box, fit);
             let compiled_paint = compiled.clone();
-            let preview_paint = preview.as_ref().map(|t| match t {
-                PreviewTarget::Editor(ed) => PreviewTarget::Editor(ed.clone()),
-                PreviewTarget::Peek(pk) => PreviewTarget::Peek(pk.clone()),
-            });
+            let preview_paint = preview.clone();
             let copy_source = diagram::mermaid_source(source);
             let frame = figure_frame(fit, move |bounds, window, cx| {
                 let waiter = waiter_for(&preview_paint, window);
@@ -1820,12 +1771,9 @@ fn render_static_inner(
             .id(ids.frame);
             let Some(target) = preview.filter(|_| fit.reduced()) else {
                 let card_id: gpui::ElementId = ids.host.into();
-                return Some(host_card(card_id, None, None, None, copy_source, None, None, frame, None, style));
+                return Ok(host_card(card_id, None, None, None, copy_source, None, None, frame, None, style));
             };
-            let target_click = match &target {
-                PreviewTarget::Editor(ed) => PreviewTarget::Editor(ed.clone()),
-                PreviewTarget::Peek(pk) => PreviewTarget::Peek(pk.clone()),
-            };
+            let target_click = target.clone();
             let compiled_click = compiled.clone();
             let frame = frame
                 .cursor_pointer()
@@ -1834,7 +1782,7 @@ fn render_static_inner(
             let expand = icon_button(ids.expand, Icon::FullScreen, move |window, cx| {
                 open_viewer_from_preview(&target, &compiled, window, cx);
             });
-            Some(hover_card(ids.card, "preview-diagram-card", None, None, None, copy_source, None, None, frame, None, Some(expand.into_any_element()), style))
+            Ok(hover_card(ids.card, "preview-diagram-card", None, None, None, copy_source, None, None, frame, None, Some(expand.into_any_element()), style))
         }
     }
 }
@@ -2279,6 +2227,16 @@ mod tests {
         assert!(!small.reduced());
         assert!(!small.clip_y);
         assert!(!small.clip_x);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_diagram_that_cannot_be_drawn_in_a_preview_says_why() {
+        let style = crate::editor::state_tests::test_style();
+        let drawn = |source: &str| render_static(RawKind::Code, source, &style, px(600.0), 0.0, &TextPath::top(0), None);
+        let long = format!("```mermaid\ngraph LR\n%% {}\n```", "a".repeat(50_001));
+        assert_eq!(drawn(&long).err(), Some(Some(marklore_core::i18n::t(diagram::TOO_LONG).to_string())));
+        assert_eq!(drawn("```rust\nfn main() {}\n```").err(), Some(None), "no diagram");
     }
 
     #[test]

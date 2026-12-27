@@ -1,4 +1,5 @@
 use super::*;
+use crate::linkpreview::PreviewHost;
 
 impl Editor {
     pub(super) fn estimate_note_heights(&self) -> Vec<Pixels> {
@@ -320,18 +321,11 @@ impl Editor {
     ) -> AnyElement {
         let ed_weak = this.downgrade();
         let images = self.image_context(host_ix);
-        crate::linkpreview::render_editor_footnotes_section(
-            &self.doc,
-            max_width,
-            &self.style,
-            &self.formulas,
-            &self.file,
-            &ed_weak,
-            &images,
-            &self.footnotes,
-            &self.footnote_bounds,
-            window,
-        )
+        let host = PreviewHost {
+            viewport_h: images.viewport_h,
+            ..PreviewHost::new(&self.doc, &self.formulas, &self.file, &ed_weak, Some(&images), Some(&self.footnotes))
+        };
+        crate::blockdraw::render_footnotes_section(&host, max_width, &self.style, Some(&self.footnote_bounds), window)
     }
 
     fn raw(&self, source: &str, color: Hsla) -> AnyElement {

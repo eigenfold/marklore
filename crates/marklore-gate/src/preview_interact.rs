@@ -127,13 +127,13 @@ pub(super) fn step_link_index(current: Option<usize>, len: usize, backward: bool
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct PreviewPoint {
+pub(crate) struct PreviewPoint {
     pub path: TextPath,
     pub at: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PreviewSelection {
+pub(crate) struct PreviewSelection {
     pub anchor: PreviewPoint,
     pub head: PreviewPoint,
     pub dragging: bool,

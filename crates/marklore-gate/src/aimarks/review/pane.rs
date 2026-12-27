@@ -16,6 +16,7 @@ use marklore_core::Document;
 use marklore_core::edit::TextPath;
 use marklore_core::i18n::{t, tf};
 use marklore_core::model::{Block, Inline, Marks};
+use marklore_core::rawview::entry_wrapper_aligns;
 
 use super::{CachedBody, Proposals, RowLook};
 use super::super::keys::{
@@ -31,11 +32,10 @@ use super::super::proposals::{ChangeState, ProposalKind};
 use super::super::review_doc::{
     ChangeKind, CompareDoc, ReviseDoc, ReviseRow, SourceDoc, SourceItem, SourceRow, Unfolded,
 };
+use crate::blockdraw::{DrawCtx, render_block, render_footnotes_section, render_list_item};
 use crate::editor::Editor;
-use crate::linkpreview::{
-    PreviewRenderCtx, render_preview_block_with, render_preview_footnotes_section_standalone,
-    render_preview_list_item_with,
-};
+use crate::images::ImageContext;
+use crate::linkpreview::PreviewHost;
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{layout, mono_font, radius, space, tabular_nums, ui_font};
@@ -362,6 +362,34 @@ pub(super) fn estimate_row(body: &CachedBody, look: RowLook, row: usize) -> Pixe
     px(above + height + below)
 }
 
+/// The blocks of `doc`, a part of the note as it was or will be.
+#[allow(clippy::too_many_arguments)]
+fn render_part(
+    doc: &Document,
+    details_folds: Option<&HashMap<TextPath, bool>>,
+    max_width: Pixels,
+    note_path: &Path,
+    style: &crate::textblock::TextStyle,
+    ed: &Editor,
+    ed_weak: &WeakEntity<Editor>,
+    window: &mut Window,
+) -> Vec<AnyElement> {
+    let images = ImageContext::for_note(ed.images.clone(), note_path.to_path_buf(), ed.library_root.clone(), 0, 0.0);
+    let host = PreviewHost {
+        details_folds,
+        ..PreviewHost::new(doc, &ed.formulas, note_path, ed_weak, Some(&images), None)
+    };
+    doc.blocks
+        .iter()
+        .zip(entry_wrapper_aligns(&doc.blocks))
+        .enumerate()
+        .map(|(b_ix, (entry, wrap))| {
+            let ctx = DrawCtx { style, max_width, wrap, room: None };
+            render_block(&host, &entry.block, &TextPath::top(b_ix), ctx, window)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_before_after_sides(
     id_tag: &'static str,
@@ -384,13 +412,12 @@ fn render_before_after_sides(
     let xs = crate::shell_style::ui_scale().xs;
     let ui = ui_font(cx);
     let side_w = px(look.side_w(stacked));
-    let folded = HashMap::new();
 
     let render_side = |side_name: &'static str,
                        label: &'static str,
                        title_color: gpui::Hsla,
                        doc: &Document,
-                       details_folds: &HashMap<TextPath, bool>,
+                       details_folds: Option<&HashMap<TextPath, bool>>,
                        window: &mut Window| {
         let mut col = div()
             .id(SharedString::from(format!("{id_tag}:{ix}:{side_name}")))
@@ -420,48 +447,14 @@ fn render_before_after_sides(
                     .child(t("（无）")),
             );
         } else {
-            let img_ctx = crate::images::ImageContext {
-                store: ed.images.clone(),
-                note_path: note_path.to_path_buf(),
-                library_root: ed.library_root.clone(),
-                block_ix: 0,
-                viewport_h: 0.0,
-                hits: None,
-                layout: None,
-            };
-            let ctx = PreviewRenderCtx {
-                doc,
-                formulas: &ed.formulas,
-                note_path,
-                ed_weak,
-                images: Some(&img_ctx),
-                footnotes: None,
-                details_folds,
-                prop_unfolded: false,
-                prop_more_open: false,
-                folds: None,
-                viewport_h: 0.0,
-                target_path: None,
-                target_bounds: None,
-                align_pending: None,
-            };
-            for (b_ix, entry) in doc.blocks.iter().enumerate() {
-                col = col.child(render_preview_block_with(
-                    &entry.block,
-                    &TextPath::top(b_ix),
-                    side_w,
-                    style,
-                    &ctx,
-                    window,
-                ));
-            }
+            col = col.children(render_part(doc, details_folds, side_w, note_path, style, ed, ed_weak, window));
         }
         col
     };
 
-    let before_folds = unfolded.map_or(&folded, |u| &u.before);
+    let before_folds = unfolded.map(|u| &u.before);
     let before_col = render_side("before", t("原文"), pp.del_bar, before_doc, before_folds, window);
-    let after_folds = unfolded.map_or(&folded, |u| &u.after);
+    let after_folds = unfolded.map(|u| &u.after);
     let after_col = render_side("after", t("修改后"), pp.add_bar, after_doc, after_folds, window)
         .when(!stacked, |d| d.border_l_1().border_color(p.line))
         .when(stacked, |d| d.border_t_1().border_color(p.line));
@@ -498,7 +491,6 @@ fn render_revise_row(
     let p = theme::palette();
     let pp = theme::proposal_palette();
     let col_w = px(look.col_w);
-    let empty_folds = HashMap::new();
     let Some(row) = revise.rows.get(ix) else {
         return div().into_any_element();
     };
@@ -514,48 +506,14 @@ fn render_revise_row(
             let bar_col = bar_color_for(ChangeKind::Del, *rejected, pp, p);
             let ch = *change_ix;
             let pill = badge.and_then(|(_, st)| state_pill(st, cx));
-            let inner_w = px(look.deleted_w());
-            let img_ctx = crate::images::ImageContext {
-                store: ed.images.clone(),
-                note_path: note_path.to_path_buf(),
-                library_root: ed.library_root.clone(),
-                block_ix: 0,
-                viewport_h: 0.0,
-                hits: None,
-                layout: None,
-            };
-            let ctx = PreviewRenderCtx {
-                doc,
-                formulas: &ed.formulas,
-                note_path,
-                ed_weak,
-                images: Some(&img_ctx),
-                footnotes: None,
-                details_folds: &empty_folds,
-                prop_unfolded: false,
-                prop_more_open: false,
-                folds: None,
-                viewport_h: 0.0,
-                target_path: None,
-                target_bounds: None,
-                align_pending: None,
-            };
-            let mut body_col = div()
+            let blocks = render_part(doc, None, px(look.deleted_w()), note_path, style, ed, ed_weak, window);
+            let body_col = div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(space::S2));
-            for (b_ix, entry) in doc.blocks.iter().enumerate() {
-                body_col = body_col.child(render_preview_block_with(
-                    &entry.block,
-                    &TextPath::top(b_ix),
-                    inner_w,
-                    style,
-                    &ctx,
-                    window,
-                ));
-            }
+                .gap(px(space::S2))
+                .children(blocks);
             let mut inner = div()
                 .id(SharedString::from(format!("proposal-del-row:{ix}")))
                 .w_full()
@@ -699,41 +657,19 @@ fn render_revise_row(
             if place.anchor && kind.is_none() {
                 return div().h(px(0.0)).into_any_element();
             }
-            let img_ctx = crate::images::ImageContext {
-                store: ed.images.clone(),
-                note_path: note_path.to_path_buf(),
-                library_root: ed.library_root.clone(),
-                block_ix: *block_ix,
-                viewport_h: 0.0,
-                hits: None,
-                layout: None,
-            };
-            let render_ctx = PreviewRenderCtx {
-                doc: &revise.doc,
-                formulas: &ed.formulas,
-                note_path,
-                ed_weak,
-                images: Some(&img_ctx),
-                footnotes: (!revise.footnotes.is_empty()).then_some(&revise.footnotes),
-                details_folds: &empty_folds,
-                prop_unfolded: false,
-                prop_more_open: false,
-                folds: None,
-                viewport_h: 0.0,
-                target_path: None,
-                target_bounds: None,
-                align_pending: None,
-            };
+            let library_root = ed.library_root.clone();
+            let images = ImageContext::for_note(ed.images.clone(), note_path.to_path_buf(), library_root, *block_ix, 0.0);
+            let footnotes = (!revise.footnotes.is_empty()).then_some(&revise.footnotes);
+            let host = PreviewHost::new(&revise.doc, &ed.formulas, note_path, ed_weak, Some(&images), footnotes);
+            let ctx = DrawCtx { style, max_width: col_w - px(place.indent), wrap: place.wrap_align, room: None };
             let path = TextPath::top(*block_ix);
             let (block_el, is_first_row, is_last_row) = match (item, &entry.block) {
                 (Some(i), Block::List { items, start, .. }) => (
-                    render_preview_list_item_with(items, *i, *start, &path, col_w, style, &render_ctx, window),
+                    render_list_item(&host, items, *i, *start, &path, ctx, window),
                     *i == 0,
                     i + 1 == items.len(),
                 ),
-                (_, block) => {
-                    (render_preview_block_with(block, &path, col_w, style, &render_ctx, window), true, true)
-                }
+                (_, block) => (render_block(&host, block, &path, ctx, window), true, true),
             };
             let space_above = if is_first_row { place.space_above } else { 0.0 };
             // The bars of a list's rows join where the same changes go on.
@@ -791,7 +727,7 @@ fn render_revise_row(
                     );
             }
 
-            let show_fn = is_last_row && last_visible == Some(*block_ix) && !revise.footnotes.is_empty();
+            let show_fn = is_last_row && last_visible == Some(*block_ix) && footnotes.is_some();
             div()
                 .w_full()
                 .flex()
@@ -805,16 +741,7 @@ fn render_revise_row(
                         .flex_col()
                         .child(box_el)
                         .when(show_fn, |d| {
-                            d.child(render_preview_footnotes_section_standalone(
-                                &revise.doc,
-                                col_w,
-                                style,
-                                &ed.formulas,
-                                note_path,
-                                ed_weak,
-                                &revise.footnotes,
-                                window,
-                            ))
+                            d.child(render_footnotes_section(&host, col_w, style, None, window))
                         }),
                 )
                 .into_any_element()
