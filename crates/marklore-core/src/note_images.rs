@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::columns;
 use crate::doc::Document;
 use crate::footnotes::{parse_footnote_def, parse_inline_footnote};
+use crate::htmlmark::{parse_close_tag, parse_open_tag};
 use crate::images::{ImageSpec, parse_inline_image};
 use crate::model::{Block, Inline, RawKind};
 use crate::rawview::{self, RawView, html_images};
@@ -24,7 +25,8 @@ pub struct NoteImage {
 pub fn note_images(text: &str) -> Vec<NoteImage> {
     let doc = Document::open(text);
     with_ref_defs_arc(doc.ref_defs_arc(), || {
-        let mut finder = Finder { text, at: 0, end: 0, line: 1, counted: 0, images: Vec::new() };
+        let mut finder =
+            Finder { text, at: 0, end: 0, line: 1, counted: 0, pre: Pre::default(), images: Vec::new() };
         for slot in doc.slots() {
             finder.at = finder.at.max(slot.span.start);
             finder.end = slot.span.end;
@@ -37,6 +39,17 @@ pub fn note_images(text: &str) -> Vec<NoteImage> {
 enum Part {
     Block(Block),
     Inline(Inline),
+    /// Where the line of text read next stands.
+    Pre(Pre),
+}
+
+/// How a paragraph, heading or cell stands to `<pre>`, whose tags are nodes of
+/// their own in it. One that is not closed there holds nothing.
+#[derive(Clone, Copy, Default)]
+struct Pre {
+    open: usize,
+    /// The `</pre>` still to come in it.
+    ends: usize,
 }
 
 fn blocks(blocks: impl IntoIterator<Item = Block>) -> Vec<Part> {
@@ -45,6 +58,23 @@ fn blocks(blocks: impl IntoIterator<Item = Block>) -> Vec<Part> {
 
 fn inlines(inlines: impl IntoIterator<Item = Inline>) -> Vec<Part> {
     inlines.into_iter().map(Part::Inline).collect()
+}
+
+/// The parts of a paragraph, a heading or a cell.
+fn line(content: Vec<Inline>) -> Vec<Part> {
+    let mut ends = 0;
+    let mut nodes: Vec<&Inline> = content.iter().collect();
+    while let Some(inline) = nodes.pop() {
+        match inline {
+            Inline::Html { mark, .. } if mark.tag == "code" => {}
+            Inline::Link { children, .. } | Inline::Html { children, .. } => nodes.extend(children),
+            Inline::Raw { source } if parse_close_tag(source).as_deref() == Some("pre") => ends += 1,
+            _ => {}
+        }
+    }
+    let mut parts = vec![Part::Pre(Pre { open: 0, ends })];
+    parts.extend(inlines(content));
+    parts
 }
 
 /// Reads the model front to back and keeps its place in the note's text. The
@@ -58,6 +88,7 @@ struct Finder<'t> {
     /// The line of the byte `counted`.
     line: usize,
     counted: usize,
+    pre: Pre,
     images: Vec<NoteImage>,
 }
 
@@ -68,6 +99,10 @@ impl Finder<'_> {
             let inside = match part {
                 Part::Block(block) => self.block(block),
                 Part::Inline(inline) => self.inline(inline),
+                Part::Pre(pre) => {
+                    self.pre = pre;
+                    continue;
+                }
             };
             parts.extend(inside.into_iter().rev());
         }
@@ -75,7 +110,7 @@ impl Finder<'_> {
 
     fn block(&mut self, block: Block) -> Vec<Part> {
         match block {
-            Block::Paragraph(content) | Block::Heading { content, .. } => inlines(content),
+            Block::Paragraph(content) | Block::Heading { content, .. } => line(content),
             Block::List { items, .. } => blocks(items.into_iter().flat_map(|item| item.blocks)),
             Block::Quote(children) | Block::Details { children, .. } => blocks(children),
             Block::Columns(columns) => blocks(columns.into_iter().flat_map(|column| column.blocks)),
@@ -99,7 +134,7 @@ impl Finder<'_> {
             }
             RawKind::Table | RawKind::Quote => match rawview::parse(kind, source) {
                 RawView::Table(table) => {
-                    return inlines(table.header.into_iter().chain(table.rows.into_iter().flatten()).flatten());
+                    return table.header.into_iter().chain(table.rows.into_iter().flatten()).flat_map(line).collect();
                 }
                 RawView::Quote(children) => return blocks(children),
                 _ => {}
@@ -124,12 +159,21 @@ impl Finder<'_> {
             Inline::Link { children, .. } | Inline::Html { children, .. } => inlines(children),
             Inline::Raw { source } => {
                 let start = self.place(&source);
-                if let Some(image) = parse_inline_image(&source) {
+                if parse_open_tag(&source).as_deref() == Some("pre") {
+                    self.pre.open += 1;
+                } else if parse_close_tag(&source).as_deref() == Some("pre") {
+                    self.pre.open = self.pre.open.saturating_sub(1);
+                    self.pre.ends = self.pre.ends.saturating_sub(1);
+                } else if self.pre.open > 0 && self.pre.ends > 0 {
+                    // Shown as code: a picture or a footnote in it is text.
+                } else if let Some(image) = parse_inline_image(&source) {
                     let line = self.line_of(start);
                     self.push(line, image);
                 } else if let Some(body) = parse_inline_footnote(&source) {
                     self.at = start;
-                    return blocks(parse_blocks(body));
+                    let mut parts = blocks(parse_blocks(body));
+                    parts.push(Part::Pre(self.pre));
+                    return parts;
                 } else {
                     self.html(&source, start);
                 }
@@ -361,6 +405,29 @@ $![x](a.png)$
         assert_eq!(
             found("Text <code>**<img src=\"a.png\">** ![x](a.png)</code>\nthen <img src=\"a.png\"> ![x](a.png)\n"),
             [image(2, "a.png", ""), image(2, "a.png", "x")]
+        );
+    }
+
+    #[test]
+    fn a_picture_in_pre_inside_a_line_of_text_is_text_and_takes_no_number() {
+        assert_eq!(
+            found("Text <pre>![x](a.png) **<img src=\"a.png\">** ^[n ![x](a.png)]</pre> then\n<img src=\"a.png\"> ![x](a.png)\n"),
+            [image(2, "a.png", ""), image(2, "a.png", "x")]
+        );
+        assert!(found("# Head <PRE class=\"x\">[![x](a.png)](b.md)</PRE>\n").is_empty());
+        // The inner end tag ends the inner one; a stray one ends nothing.
+        assert!(found("Text <pre><pre></pre>![x](a.png)</pre>\n").is_empty());
+        assert_eq!(found("Text </pre>![x](a.png) <pre>![y](b.png)</pre>\n"), [image(1, "a.png", "x")]);
+        // One that is not closed in its line of text hides nothing.
+        assert_eq!(found("Text <pre>![x](a.png)\n\n</pre>\n"), [image(1, "a.png", "x")]);
+        assert_eq!(
+            found("| a | b |\n|---|---|\n| <pre>![x](a.png) | </pre> |\n| <pre>![y](b.png)</pre> | ![z](c.png) |\n"),
+            [image(3, "a.png", "x"), image(4, "c.png", "z")]
+        );
+        // What a footnote in the line holds does not end the `<pre>` around it.
+        assert_eq!(
+            found("Text <pre>a</pre>^[note </pre> ![n](n.png)] <pre>![x](a.png)</pre> ![y](b.png)\n"),
+            [image(1, "n.png", "n"), image(1, "b.png", "y")]
         );
     }
 

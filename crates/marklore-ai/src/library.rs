@@ -16,11 +16,12 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     edits::unix,
-    store::{Result, Store, absolute, timestamp},
+    store::{Result, Store, absolute, exclusion_place, exclusions, timestamp},
 };
 
 const MAX_READ: usize = 4 * 1024 * 1024;
 pub(crate) const NO_LIBRARY: &str = "The owner has not opened any library to AI. In Marklore: Settings → AI assistant, tick the libraries an AI may read.";
+const LOST_EXCLUSION: &str = "Marklore cannot find a folder the owner left out, nor tell what it led to, so nothing is open to AI. In Marklore: Settings → Navigation & files → Folders left out of search, take off the folder that is gone, or bring it back.";
 
 #[derive(Clone)]
 pub(crate) struct Library {
@@ -34,7 +35,11 @@ pub(crate) struct Library {
 
 pub(crate) struct Access {
     pub libraries: Vec<Library>,
-    pub excluded: Vec<String>,
+    /// The keys of the excluded paths, as chosen and as found.
+    excluded: Vec<String>,
+    /// An excluded path cannot be found and where it led is not known: it may
+    /// have been a link to any folder, so none opens.
+    lost: bool,
 }
 
 pub(crate) struct Note {
@@ -168,6 +173,17 @@ impl Library {
     }
 }
 
+/// What the notes of the library at `root` are named after: its folder, or
+/// for a whole drive its letter (`D:`). No separator is in it, as it is the
+/// first part of a note's name; the root of a Unix disk has only that.
+fn library_name(root: &Path) -> String {
+    let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
+    match name.trim_end_matches(['/', '\\']) {
+        "" => "Root".into(),
+        name => name.into(),
+    }
+}
+
 pub(crate) fn libraries_from_paths<'a>(
     paths: impl Iterator<Item = &'a Path>,
     allow_missing: bool,
@@ -186,11 +202,8 @@ pub(crate) fn libraries_from_paths<'a>(
             }
             None => continue,
         };
-        let name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy();
-        let mut unique = name.to_string();
+        let name = library_name(&path);
+        let mut unique = name.clone();
         for n in 2.. {
             if used.insert(unique.to_lowercase()) {
                 break;
@@ -213,21 +226,27 @@ impl Access {
                 .filter_map(|entry| entry["path"].as_str().map(Path::new)),
             false,
         );
-        let excluded = access["excluded"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.as_str().map(str::to_owned))
-            .collect::<Vec<_>>();
+        let mut excluded = Vec::new();
+        let mut lost = false;
+        for (chosen, known) in exclusions(&access) {
+            excluded.push(chosen.to_owned());
+            match known.map(str::to_owned).or_else(|| exclusion_place(chosen, None)) {
+                Some(place) => excluded.push(place),
+                None => lost = true,
+            }
+        }
         Ok(Self {
             libraries,
             excluded: excluded_keys(&excluded),
+            lost,
         })
     }
 
     pub fn open(&self) -> Result<()> {
         if self.libraries.is_empty() {
             Err(NO_LIBRARY.into())
+        } else if self.lost {
+            Err(LOST_EXCLUSION.into())
         } else {
             Ok(())
         }
@@ -279,6 +298,9 @@ impl Access {
     /// 8.3 short name) is matched by opening it from the root of its drive the
     /// same way. None for every path that is not open.
     pub fn find(&self, path: &Path, library: Option<&Library>) -> Option<(&Library, Found)> {
+        if self.lost {
+            return None;
+        }
         let path = absolute(&strip_verbatim_path(path)).ok()?;
         let open = || {
             self.libraries
@@ -298,36 +320,36 @@ impl Access {
             .find_map(|(lib, rest)| Some((lib, self.open_in(lib, &names(&rest)?)?)))
     }
 
-    /// Opens the names `parts` of `library` from its root handle; see [`Self::find`].
+    /// Opens the names `parts` of `library` from its root handle; see
+    /// [`Self::find`]. The folders on the way are only gone through.
     fn open_in(&self, library: &Library, parts: &[OsString]) -> Option<Found> {
         let mut dir = library.dir.clone()?;
         if is_excluded_by_keys(&self.excluded, dir.path()) {
             return None;
         }
         for (n, name) in parts.iter().enumerate() {
-            let last = n + 1 == parts.len();
             if skipped(&name.to_string_lossy()) {
                 return None;
             }
-            let child = match dir.child(name) {
-                Err(LocalRefusal::Missing) if last => {
-                    let path = dir.path().join(name);
-                    return (!self.left_out(&path)).then_some(Found::Missing(path));
+            if n + 1 < parts.len() {
+                let next = dir.pass(name)?;
+                if self.left_out(next.path()) || self.marked(library, &next) {
+                    return None;
                 }
-                Err(_) => return None,
-                Ok(child) => child,
-            };
-            match child {
-                LocalChild::Folder(next) => {
-                    if self.left_out(next.path()) || (!last && self.marked(library, &next)) {
-                        return None;
-                    }
-                    dir = Arc::new(next);
-                }
-                LocalChild::Other(file, meta, path) => {
-                    return (last && !self.left_out(&path)).then_some(Found::File(file, meta, path));
-                }
+                dir = Arc::new(next);
+                continue;
             }
+            let found = match dir.child(name) {
+                Ok(LocalChild::Folder(folder)) => Found::Folder(Arc::new(folder)),
+                Ok(LocalChild::Other(file, meta, path)) => Found::File(file, meta, path),
+                Err(LocalRefusal::Missing) => Found::Missing(dir.path().join(name)),
+                Err(LocalRefusal::Refused) => return None,
+            };
+            let path: &Path = match &found {
+                Found::Folder(folder) => folder.path(),
+                Found::File(_, _, path) | Found::Missing(path) => path,
+            };
+            return (!self.left_out(path)).then_some(found);
         }
         Some(Found::Folder(dir))
     }
@@ -415,7 +437,7 @@ pub(crate) struct Content {
 
 impl Content {
     /// The note in the open `file`, whose metadata is `stat`.
-    fn from_file(file: File, stat: &fs::Metadata) -> Result<Self> {
+    pub(crate) fn from_file(file: File, stat: &fs::Metadata) -> Result<Self> {
         const TOO_LARGE: &str = "The note is larger than 4 MB.";
         if stat.len() > MAX_READ as u64 {
             return Err(TOO_LARGE.into());

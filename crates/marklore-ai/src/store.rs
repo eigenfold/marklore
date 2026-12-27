@@ -14,10 +14,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use marklore_core::{
     data_dir::{self, DataPaths},
     excluded::is_absolute_path,
-    paths::{is_local_path, strip_verbatim_prefix},
+    paths::{LocalDir, LocalPlace, strip_verbatim_prefix},
     treeops::{FileIdentity, is_under, moved_path_of, path_identity},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -25,6 +25,10 @@ pub const SESSION_STALE: i64 = 150_000;
 const DAY: i64 = 86_400_000;
 const LAPSE: i64 = 14 * DAY;
 const KEEP: i64 = 30 * DAY;
+/// In access.json, for each path of `excluded` whose place is known: the real
+/// path found last. Not there while none is known; other writers of the file
+/// need not know it.
+const PLACES: &str = "excludedPlaces";
 
 pub fn now() -> i64 {
     DateTime::<Utc>::from(SystemTime::now()).timestamp_millis()
@@ -225,6 +229,44 @@ pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
 
 pub(crate) fn string(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
+}
+
+/// The excluded paths of `access` as the owner chose them, each with its place
+/// found last.
+pub(crate) fn exclusions(access: &Value) -> impl Iterator<Item = (&str, Option<&str>)> {
+    access["excluded"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(move |chosen| (chosen, access[PLACES].get(chosen).and_then(Value::as_str)))
+}
+
+/// Where the excluded path `chosen` leads, followed step by step without
+/// touching a share. What cannot be found now stays where it was `known` to
+/// be, and what is off this computer and always was stands for itself: no
+/// library opens there. None when nothing tells where it leads.
+pub(crate) fn exclusion_place(chosen: &str, known: Option<&str>) -> Option<String> {
+    match LocalDir::place(Path::new(chosen)) {
+        Some(LocalPlace::Found(place)) => Some(place.to_string_lossy().into_owned()),
+        Some(LocalPlace::Elsewhere) => Some(known.unwrap_or(chosen).to_owned()),
+        None => known.map(str::to_owned),
+    }
+}
+
+/// `access` with the place `place` gives for each of its exclusions.
+fn with_places<'a>(access: &'a Value, place: impl Fn(&'a str) -> Option<String>) -> Value {
+    let places: Map<String, Value> = exclusions(access)
+        .filter_map(|(chosen, _)| Some((chosen.to_owned(), place(chosen)?.into())))
+        .collect();
+    let mut access = access.clone();
+    if let Some(entries) = access.as_object_mut() {
+        entries.remove(PLACES);
+        if !places.is_empty() {
+            entries.insert(PLACES.into(), places.into());
+        }
+    }
+    access
 }
 
 fn plain_str(path: &Path) -> String {
@@ -498,33 +540,55 @@ impl Store {
     pub fn access(&self) -> Result<Value> {
         self.require_bound_root()?;
         let value = read_json(&self.folder.join("access.json"))?.unwrap_or_default();
-        Ok(json!({
+        let mut access = json!({
             "libraries": value["libraries"].as_array().map(Vec::as_slice).unwrap_or_default(),
             "excluded": value["excluded"].as_array().map(Vec::as_slice).unwrap_or_default(),
-        }))
+        });
+        if let Some(places) = value.get(PLACES).filter(|places| places.is_object()) {
+            access[PLACES] = places.clone();
+        }
+        Ok(access)
     }
 
     /// Writes what is open to AI. A library root is the canonical path the
     /// app granted and is written as it is: resolved again here, a link put
-    /// in its place would open its target. An excluded path is written with
-    /// the real path it leads to beside it, which is how the reads spell what
-    /// is in a library.
+    /// in its place would open its target. The excluded paths keep the places
+    /// known of them; [`Self::complete_access`] looks for them anew.
     pub fn write_access(&self, value: &Value) -> Result<()> {
-        let mut value = value.clone();
-        if let Some(excluded) = value.get_mut("excluded").and_then(Value::as_array_mut) {
-            let led: Vec<Value> = excluded
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|written| is_local_path(Path::new(written)))
-                .filter_map(|written| {
-                    let real = crate::library::real(Path::new(written)).ok()?;
-                    let real = real.to_string_lossy();
-                    (real != *written).then(|| Value::from(real.into_owned()))
-                })
-                .collect();
-            excluded.extend(led);
+        let file = self.folder.join("access.json");
+        locked(self, &file, || {
+            // Without the old file the places are looked for again.
+            let before = read_json(&file).ok().flatten().unwrap_or_default();
+            let access = with_places(value, |chosen| {
+                before[PLACES].get(chosen).and_then(Value::as_str).map(str::to_owned)
+            });
+            write_json(self, &file, &access)
+        })
+    }
+
+    /// Finds the place of every excluded path and keeps it beside the path as
+    /// chosen, which is how the reads spell what is in a library. Asks the
+    /// disk for every folder on the way, so never on the UI thread.
+    pub fn complete_access(&self) -> Result<()> {
+        let access = self.access()?;
+        let found: BTreeMap<&str, String> = exclusions(&access)
+            .filter_map(|(chosen, known)| Some((chosen, exclusion_place(chosen, known)?)))
+            .collect();
+        if exclusions(&access).all(|(chosen, known)| known == found.get(chosen).map(String::as_str)) {
+            return Ok(());
         }
-        write_json(self, &self.folder.join("access.json"), &value)
+        let file = self.folder.join("access.json");
+        locked(self, &file, || {
+            // The app may have written it anew since.
+            let Some(now) = read_json(&file)? else {
+                return Ok(());
+            };
+            let next = with_places(&now, |chosen| {
+                let known = || now[PLACES].get(chosen).and_then(Value::as_str).map(str::to_owned);
+                found.get(chosen).cloned().or_else(known)
+            });
+            if next == now { Ok(()) } else { write_json(self, &file, &next) }
+        })
     }
 
     pub fn read_context(&self) -> Result<Option<Value>> {
@@ -1024,6 +1088,48 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000;
 
     #[test]
+    fn an_excluded_path_keeps_its_place_as_chosen_and_as_found_last() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = crate::library::real(tmp.path())?;
+        let store = Store::new(base.join("data"));
+        // Nothing is made where nothing was written.
+        store.complete_access()?;
+        assert!(!base.join("data").exists());
+        let chosen = base.join("Notes").join("..").join("Notes").join("Data");
+        fs::create_dir_all(base.join("Notes").join("Data"))?;
+        let file = store.folder.join("access.json");
+        // As the released version wrote it: the chosen path alone.
+        let written = json!({"libraries": [{"path": base.join("Notes")}], "excluded": [chosen]});
+        store.write_access(&written)?;
+        assert_eq!(read_json(&file)?, Some(written.clone()));
+        store.complete_access()?;
+        let place = |access: &Value| exclusions(access).map(|(_, place)| place.map(str::to_owned)).collect::<Vec<_>>();
+        let kept = vec![Some(base.join("Notes").join("Data").to_string_lossy().into_owned())];
+        assert_eq!(place(&store.access()?), kept);
+        assert_eq!(store.access()?["excluded"], written["excluded"]);
+        // Not there now: the last place stays, through a write by the app too.
+        fs::remove_dir(base.join("Notes").join("Data"))?;
+        store.complete_access()?;
+        assert_eq!(place(&store.access()?), kept);
+        store.write_access(&written)?;
+        assert_eq!(place(&store.access()?), kept);
+        // An exclusion taken back takes its place along, one never found has none.
+        store.write_access(&json!({"libraries": [], "excluded": [base.join("Gone")]}))?;
+        store.complete_access()?;
+        assert_eq!(place(&store.access()?), vec![None]);
+        assert!(store.access()?.get(PLACES).is_none());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_excluded_share_stands_for_itself() {
+        let share = r"\\server\share\Notes";
+        assert_eq!(exclusion_place(share, None).as_deref(), Some(share));
+        assert_eq!(exclusion_place(share, Some(r"D:\Notes")).as_deref(), Some(r"D:\Notes"));
+    }
+
+    #[test]
     fn records_share_electron_names_and_round_trip() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let session = tmp.path().join("marklore-gate.session");
@@ -1033,6 +1139,8 @@ mod tests {
         let access = json!({"libraries": [{"path": note.parent(), "extra": true}], "excluded": []});
         store.write_access(&access)?;
         assert_eq!(store.access()?, access);
+        store.complete_access()?;
+        assert_eq!(read_json(&store.folder.join("access.json"))?, Some(access));
         let context = json!({"file": note, "selection": {"text":"plan","from":2,"to":6}});
         store.write_context(&context)?;
         assert_eq!(store.read_context()?, Some(context));

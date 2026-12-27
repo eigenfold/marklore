@@ -11,7 +11,7 @@ use std::{
 
 use marklore_core::{
     export::base64_encode,
-    images::{DataMime, ImageHeader, ImageSource, image_header, resolve_editor_image_source},
+    images::{DataMime, ImageHeader, ImageSource, MAX_IMAGE_SOURCE_LEN, image_header, resolve_editor_image_source},
     note_images::{NoteImage, note_images},
 };
 use serde_json::{Value, json};
@@ -36,6 +36,10 @@ const MAX_PICTURE_TOKENS: u32 = 1568;
 /// code.claude.com/docs/en/mcp. Several of the costliest pictures fit in it,
 /// so an answer always has room for one.
 const ANSWER_TOKENS: u32 = 10_000;
+/// The most bytes the pictures named in one answer take: their addresses,
+/// descriptions and why they cannot be shown. Some 300 pictures of a common
+/// note; the answer says how many were left out.
+const MAX_NAMED_BYTES: usize = 64 * 1024;
 
 trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
@@ -123,19 +127,28 @@ fn open_image_file(access: &Access, path: &Path) -> std::result::Result<File, St
     }
 }
 
-/// The media type of a data URI.
+/// The media type of a data URI, unless it is longer than an address may be.
 fn data_type(src: &str) -> Option<&str> {
     let src = src.trim();
     let rest = src.get(..5)?.eq_ignore_ascii_case("data:").then(|| &src[5..])?;
-    Some(rest.split_once([';', ','])?.0)
+    let kind = rest.split_once([';', ','])?.0;
+    (kind.len() <= MAX_IMAGE_SOURCE_LEN).then_some(kind)
 }
 
-/// `src` as the note has it, a data URI as its type and size.
+/// `src` as the note has it; a data URI as its type and size, and an address
+/// too long to be one as its size.
 fn source(src: &str) -> String {
     match data_type(src) {
         Some(kind) => format!("data:{kind} ({} characters)", src.chars().count()),
+        None if src.len() > MAX_IMAGE_SOURCE_LEN => format!("an address of {} characters", src.chars().count()),
         None => src.into(),
     }
+}
+
+/// The bytes `value` takes as an entry of a list of an answer, which is
+/// indented by four spaces.
+fn listed_bytes(value: &Value) -> usize {
+    format!("{value:#}").lines().map(|line| line.len() + "    ,\n".len()).sum()
 }
 
 /// Adds what `read_note` says about the pictures in `text`, if there are any.
@@ -144,19 +157,28 @@ pub(crate) fn describe(answer: &mut Value, access: &Access, note: &Path, text: &
     let mut images = Vec::new();
     let mut any_shown = false;
     // By address: the uses of one definition share its source.
-    let mut opened = HashMap::<*const str, Value>::new();
+    let mut opened = HashMap::<*const str, (String, Value)>::new();
+    let mut named = 0;
     for (index, NoteImage { line, src, alt }) in (1usize..).zip(&pictures) {
-        let found = opened.entry(Arc::as_ptr(src)).or_insert_with(|| match Picture::open(access, note, src) {
-            Ok(Picture { mime, width, height, bytes, .. }) => {
-                json!({"mime": mime.as_str(), "width": width, "height": height, "bytes": bytes})
-            }
-            Err(reason) => json!({"unavailable": reason}),
+        let (address, found) = opened.entry(Arc::as_ptr(src)).or_insert_with(|| {
+            let found = match Picture::open(access, note, src) {
+                Ok(Picture { mime, width, height, bytes, .. }) => {
+                    json!({"mime": mime.as_str(), "width": width, "height": height, "bytes": bytes})
+                }
+                Err(reason) => json!({"unavailable": reason}),
+            };
+            (source(src), found)
         });
-        any_shown |= found.get("mime").is_some();
-        let mut image = json!({"index": index, "line": line, "src": source(src), "alt": alt});
+        let mut image = json!({"index": index, "line": line, "src": address, "alt": alt});
         for (key, value) in found.as_object().into_iter().flatten() {
             image[key] = value.clone();
         }
+        named += listed_bytes(&image);
+        if named > MAX_NAMED_BYTES {
+            answer["images_left_out"] = json!(pictures.len() - images.len());
+            break;
+        }
+        any_shown |= found.get("mime").is_some();
         images.push(image);
     }
     if !images.is_empty() {
@@ -204,47 +226,75 @@ pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     let mut sent = HashMap::<[u8; 32], usize>::new();
     // By address, as in `describe`: the index it was sent as, or why it was not.
-    let mut opened = HashMap::<*const str, std::result::Result<usize, String>>::new();
+    let mut opened = HashMap::<*const str, (String, Option<std::result::Result<usize, String>>)>::new();
     let mut tokens = 0;
+    let mut named = 0;
     for (at, &index) in wanted.iter().enumerate() {
         let NoteImage { line, src, alt } = &images[index - 1];
-        let mut caption = format!("Picture {index}, line {line}, {}, ", source(src));
+        let (address, opening) = opened.entry(Arc::as_ptr(src)).or_insert_with(|| (source(src), None));
+        let mut caption = format!("Picture {index}, line {line}, {address}, ");
         if alt.is_empty() {
             caption.push_str("no description");
         } else {
             caption.push_str(&format!("description: {alt}"));
         }
+        let shown_bytes = listed_bytes(&json!(index));
         let mut fresh = None;
-        let outcome = opened.entry(Arc::as_ptr(src)).or_insert_with(|| {
-            let mut picture = Picture::open(&access, &note.file, src)?;
-            let data = picture.read()?;
-            let first = *sent.entry(Sha256::digest(&data).into()).or_insert(index);
-            if first == index {
-                fresh = Some((picture, data));
-            }
-            Ok(first)
-        });
+        // One that fits in no answer is not opened, so none is sent as its copy.
+        let outcome = if caption.len() + shown_bytes > MAX_NAMED_BYTES {
+            Err("Its description is too long.")
+        } else {
+            opening
+                .get_or_insert_with(|| {
+                    let mut picture = Picture::open(&access, &note.file, src)?;
+                    let data = picture.read()?;
+                    let first = *sent.entry(Sha256::digest(&data).into()).or_insert(index);
+                    if first == index {
+                        fresh = Some((picture, data));
+                    }
+                    Ok(first)
+                })
+                .as_ref()
+                .map_err(String::as_str)
+        };
         let first = match outcome {
             Ok(first) => first,
             Err(reason) => {
-                skipped.push(json!({"index": index, "reason": reason}));
+                let entry = json!({"index": index, "reason": reason});
+                named += listed_bytes(&entry);
+                if named > MAX_NAMED_BYTES {
+                    remaining = &wanted[at..];
+                    break;
+                }
+                skipped.push(entry);
                 continue;
             }
         };
-        let Some((picture, data)) = fresh else {
-            blocks.push(text_block(format!("{caption}\nThe same picture as {first}, sent above.")));
-            shown.push(index);
-            continue;
-        };
-        if tokens + picture.tokens() > ANSWER_TOKENS {
+        if fresh.is_none() {
+            caption.push_str(&format!("\nThe same picture as {first}, sent above."));
+        }
+        let cost = fresh.as_ref().map_or(0, |(picture, _)| picture.tokens());
+        named += caption.len() + shown_bytes;
+        if tokens + cost > ANSWER_TOKENS || named > MAX_NAMED_BYTES {
             remaining = &wanted[at..];
             break;
         }
-        tokens += picture.tokens();
+        tokens += cost;
         blocks.push(text_block(caption));
-        blocks.push(json!({"type": "image", "data": base64_encode(&data), "mimeType": picture.mime.as_str()}));
+        if let Some((picture, data)) = fresh {
+            blocks.push(json!({"type": "image", "data": base64_encode(&data), "mimeType": picture.mime.as_str()}));
+        }
         shown.push(index);
     }
+    // The indexes still to come are named twice, in `remaining` and `next`.
+    let fit = remaining
+        .iter()
+        .take_while(|index| {
+            named += 2 * listed_bytes(&json!(index));
+            named <= MAX_NAMED_BYTES
+        })
+        .count();
+    let (remaining, left_out) = remaining.split_at(fit);
     let mut answer = json!({
         "note": note.name,
         "version": content.version(),
@@ -252,8 +302,19 @@ pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
         "skipped": skipped,
         "remaining": remaining,
     });
+    let mut next = Vec::new();
     if !remaining.is_empty() {
-        answer["next"] = json!(format!("Call read_images with images {remaining:?} to see the rest."));
+        next.push(format!("Call read_images with images {remaining:?} to see the rest."));
+    }
+    if let Some(first) = left_out.first() {
+        answer["left_out"] = json!(left_out.len());
+        next.push(format!(
+            "{} pictures are not named in this answer, from picture {first} on: call read_images with their indexes.",
+            left_out.len()
+        ));
+    }
+    if !next.is_empty() {
+        answer["next"] = json!(next.join(" "));
     }
     blocks.insert(0, text_block(serde_json::to_string_pretty(&answer)?));
     Ok(blocks)
@@ -262,6 +323,69 @@ pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_address_is_told_by_its_size() {
+        let long = "a".repeat(MAX_IMAGE_SOURCE_LEN + 1);
+        assert_eq!(source(&long[1..]), long[1..]);
+        assert_eq!(source(&long), "an address of 8193 characters");
+        // A data URI whose type is as long names no type, here or in a reason.
+        assert_eq!(source(&format!("data:{long},x")), "an address of 8200 characters");
+        assert_eq!(source("data:image/png;base64,AAAA"), "data:image/png (26 characters)");
+    }
+
+    #[test]
+    fn the_pictures_an_answer_names_have_one_limit_and_it_says_how_many_are_left_out() -> Result<()> {
+        const USES: usize = 2000;
+        let dir = tempfile::tempdir()?;
+        let notes = crate::library::real(dir.path())?.join("Notes");
+        std::fs::create_dir(&notes)?;
+        let file = notes.join("Uses.md");
+        let text = format!("{}\n\n[far]: {}\n", "![x][far]\n".repeat(USES), "a".repeat(100_000));
+        std::fs::write(&file, &text)?;
+        let store = Store::new(notes.with_file_name("data"));
+        store.write_access(&json!({"libraries": [{"path": notes}]}))?;
+        let access = Access::load(&store)?;
+
+        let mut answer = json!({});
+        describe(&mut answer, &access, &file, &text);
+        let images = answer["images"].as_array().unwrap();
+        assert!(images.len() > 100, "{}", images.len());
+        assert_eq!(images[1]["src"], "an address of 100000 characters");
+        assert_eq!(answer["images_left_out"], json!(USES - images.len()));
+        assert!(format!("{answer:#}").len() < MAX_NAMED_BYTES + 100);
+
+        let read = |args: Value| -> Result<Value> {
+            let blocks = read_images(&store, &args)?;
+            assert_eq!(blocks.len(), 1);
+            let text = blocks[0]["text"].as_str().unwrap();
+            assert!(text.len() < MAX_NAMED_BYTES + 1000, "{}", text.len());
+            Ok(serde_json::from_str(text)?)
+        };
+        let answer = read(json!({"note": "Notes/Uses.md"}))?;
+        let count = |key: &str| answer[key].as_array().unwrap().len();
+        assert!(count("skipped") > 100);
+        let left_out = answer["left_out"].as_u64().unwrap() as usize;
+        assert_eq!(count("skipped") + count("remaining") + left_out, USES);
+        let first = USES - left_out + 1;
+        assert!(answer["next"].as_str().unwrap().contains(&format!("from picture {first} on")), "{}", answer["next"]);
+        // Asked for by its index it is answered, and nothing is left out.
+        let answer = read(json!({"note": "Notes/Uses.md", "images": [first]}))?;
+        assert_eq!(answer["skipped"][0]["index"], json!(first));
+        assert!(answer.get("left_out").is_none());
+
+        // A description too long for any answer holds up no other picture.
+        std::fs::write(&file, format!("![{}](a.png)\n\n![b](b.png)\n", "x".repeat(MAX_NAMED_BYTES)))?;
+        let answer = read(json!({"note": "Notes/Uses.md"}))?;
+        assert_eq!(
+            answer["skipped"],
+            json!([
+                {"index": 1, "reason": "Its description is too long."},
+                {"index": 2, "reason": "There is no such file."}
+            ])
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_picture_changed_after_its_check_is_not_sent() -> Result<()> {

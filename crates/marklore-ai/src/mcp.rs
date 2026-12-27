@@ -38,7 +38,15 @@ impl Server {
 
     fn from_store(store: Option<Store>, version: impl Into<String>, run: Option<String>) -> Self {
         Self {
-            store: store.map(Store::bind_root).ok_or(data_dir::START_MARKLORE),
+            store: store
+                .map(|store| {
+                    let store = store.bind_root();
+                    // Without the app, nothing else finds where the excluded
+                    // paths lead. When it cannot be kept every tool finds it anew.
+                    let _ = store.complete_access();
+                    store
+                })
+                .ok_or(data_dir::START_MARKLORE),
             version: version.into(),
             client: "unknown".into(),
             session: None,
@@ -1110,6 +1118,129 @@ mod tests {
         assert!(call(&mut ai, "read_note", json!({"note": "Notes/Projects/Alpha.md"}))["error"].is_string());
         let notes = call(&mut ai, "list_notes", json!({}))["notes"].to_string();
         assert!(notes.contains("Plan.md") && !notes.contains("Alpha.md"), "{notes}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_excluded_link_that_is_gone_leaves_out_what_it_led_to_last() -> Result<()> {
+        let fixture = setup()?;
+        let alias = fixture.notes.with_file_name("Alias");
+        std::os::unix::fs::symlink(fixture.notes.join("Projects"), &alias)?;
+        // The chosen path alone, as the released version wrote it: the server
+        // finds where it leads when it starts, without the app.
+        fixture.store.write_access(&json!({"libraries": [{"path": fixture.notes}], "excluded": [alias]}))?;
+        drop(Server::new(fixture.store.clone(), "1", None));
+        fs::remove_file(&alias)?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        assert_eq!(call(&mut ai, "list_notes", json!({}))["notes"], json!(["Notes/Data/Out.md", "Notes/Plan.md"]));
+        assert!(call(&mut ai, "read_note", json!({"note": "Notes/Projects/Alpha.md"}))["error"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn an_excluded_folder_that_was_never_found_closes_every_note() -> Result<()> {
+        let fixture = setup()?;
+        let gone = fixture.notes.with_file_name("Gone");
+        fixture.store.write_access(&json!({
+            "libraries": [{"path": fixture.notes}],
+            "excluded": [fixture.notes.join("Data"), gone],
+        }))?;
+        // It may have been a link to any folder of the library.
+        let mut ai = Server::new(fixture.store.clone(), "1", None);
+        for (tool, args) in [
+            ("list_notes", json!({})),
+            ("search_notes", json!({"query": "draft"})),
+            ("read_note", json!({"note": "Notes/Plan.md"})),
+            ("read_images", json!({"note": "Notes/Plan.md"})),
+        ] {
+            let error = call(&mut ai, tool, args)["error"].to_string();
+            assert!(error.contains("cannot find a folder the owner left out"), "{tool}: {error}");
+        }
+        let access = crate::library::Access::load(&fixture.store)?;
+        assert!(access.find(&fixture.notes.join("Plan.md"), None).is_none());
+        // Found once, it is known from then on.
+        fs::create_dir(&gone)?;
+        drop(Server::new(fixture.store.clone(), "1", None));
+        fs::remove_dir(&gone)?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        assert!(call(&mut ai, "read_note", json!({"note": "Notes/Plan.md"}))["text"].is_string());
+        assert!(call(&mut ai, "read_note", json!({"note": "Notes/Data/Out.md"}))["error"].is_string());
+        Ok(())
+    }
+
+    #[test]
+    fn a_library_moved_away_tells_a_missing_name_from_no_other() -> Result<()> {
+        let fixture = setup()?;
+        let access = crate::library::Access::load(&fixture.store)?;
+        let missing = access.open_checked(&fixture.notes.join("Missing.png"));
+        assert!(matches!(missing, Err(crate::library::Refused::Missing)));
+        fs::rename(&fixture.notes, fixture.notes.with_file_name("Moved"))?;
+        for name in ["image.png", "Missing.png"] {
+            let refused = access.open_checked(&fixture.notes.join(name));
+            assert!(matches!(refused, Err(crate::library::Refused::Closed)), "{name}");
+        }
+        let error = access.locate("Notes/Missing.md", false).err().unwrap().to_string();
+        assert_eq!(error, access.closed("Notes/Missing.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_library_that_is_a_whole_drive_has_a_name_without_a_separator() -> Result<()> {
+        // Not a folder of `tempfile`, whose name is a hidden one.
+        let dir = crate::library::real(&marklore_core::paths::canonical_temp_dir())?
+            .join(format!("marklore-mcp-drive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Sub"))?;
+        fs::write(dir.join("Sub").join("A.md"), "a\n")?;
+        let drive = dir.ancestors().last().unwrap().to_owned();
+        let store = Store::new(dir.join("data"));
+        store.write_access(&json!({"libraries": [{"path": drive}]}))?;
+        let name = match drive.to_string_lossy().trim_end_matches(['/', '\\']) {
+            "" => "Root".to_owned(),
+            letter => letter.to_owned(),
+        };
+        let inside = dir.strip_prefix(&drive)?.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/");
+        let folder = format!("{name}/{inside}");
+        let note = format!("{folder}/Sub/A.md");
+        let mut ai = Server::new(store, "1", None);
+        let listed = call(&mut ai, "list_notes", json!({"folder": folder}));
+        let read = call(&mut ai, "read_note", json!({"note": note}));
+        drop(ai);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(listed["notes"], json!([note]), "{listed}");
+        assert_eq!(read["text"], "a\n", "{read}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_note_below_a_folder_that_cannot_be_listed_opens() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = setup()?;
+        let folder = fixture.notes.join("Projects");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o311))?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        let note = call(&mut ai, "read_note", json!({"note": "Notes/Projects/Alpha.md"}));
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(note["text"], "Alpha notes\n", "{note}");
+        Ok(())
+    }
+
+    /// A note that cannot be opened is listed all the same: what is in a
+    /// folder is told by its listing.
+    #[cfg(unix)]
+    #[test]
+    fn listing_notes_opens_none_of_them() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = setup()?;
+        fs::set_permissions(fixture.notes.join("Plan.md"), fs::Permissions::from_mode(0o000))?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        assert_eq!(
+            call(&mut ai, "list_notes", json!({}))["notes"],
+            json!(["Notes/Plan.md", "Notes/Projects/Alpha.md"])
+        );
+        assert_eq!(call(&mut ai, "search_notes", json!({"query": "alpha"}))["total"], 1);
         Ok(())
     }
 

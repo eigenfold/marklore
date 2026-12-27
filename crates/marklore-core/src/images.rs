@@ -16,6 +16,10 @@ pub const DENSITY_BYTES: usize = 256 * 1024;
 
 pub const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The longest address of a picture, in bytes, and the longest SVG written in
+/// a note as one.
+pub const MAX_IMAGE_SOURCE_LEN: usize = 8192;
+
 /// The most pixels a picture may have to be decoded, whatever its file holds:
 /// 512 MB as RGBA, what GPUI decodes at most for one picture. A photo of 108
 /// megapixels fits.
@@ -518,7 +522,7 @@ pub fn decode_svg_data_uri(src: &str) -> Option<Result<Vec<u8>, &'static str>> {
     if !meta.split(';').next()?.eq_ignore_ascii_case("image/svg+xml") {
         return None;
     }
-    if src.len() > 8192 {
+    if src.len() > MAX_IMAGE_SOURCE_LEN {
         return Some(Err(t("无效图片路径")));
     }
     let payload = percent_decode(payload);
@@ -621,7 +625,7 @@ fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: 
         return data;
     }
 
-    if inner.is_empty() || inner.len() > 8192 {
+    if inner.is_empty() || inner.len() > MAX_IMAGE_SOURCE_LEN {
         return ImageSource::Invalid {
             reason: t("无效图片路径"),
         };

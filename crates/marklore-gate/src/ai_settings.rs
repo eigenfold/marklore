@@ -94,7 +94,15 @@ pub(crate) fn sync_access_for(roots: &[PathBuf], s: &Settings) {
     }
     match store.write_access(&value) {
         Ok(()) => *written = Some(text),
-        Err(e) => crate::log(&format!("ai access: {e}")),
+        Err(e) => return crate::log(&format!("ai access: {e}")),
+    }
+    // Where the excluded folders lead is asked of the disk, which can be slow.
+    if !s.search_exclude.is_empty() {
+        std::thread::spawn(move || {
+            if let Err(e) = store.complete_access() {
+                crate::log(&format!("ai access: {e}"));
+            }
+        });
     }
 }
 

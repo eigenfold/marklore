@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Strips Windows canonical `\\?\` / `\\?\UNC\` prefixes before a drive letter
 /// or `UNC\` share so stored paths match Electron and compare identically with
@@ -165,12 +166,19 @@ pub fn resolve_spelling(path: &Path) -> Option<PathBuf> {
 /// folder renamed, or replaced by a link, after it was opened leads nowhere
 /// else, and nothing on the network is touched before a path is refused. A
 /// share, a device path and a mapped network drive are refused before any
-/// part is opened; `\\?\C:\` stands for `C:\`. The folders above the one asked
-/// for are only passed through, so they need not be readable.
+/// part is opened, and so is, before it is entered, a folder another file
+/// system that is not on this computer is mounted on; `\\?\C:\` stands for
+/// `C:\`. The folders above the one asked for are only passed through, so they
+/// need not be readable.
 #[derive(Debug)]
 pub struct LocalDir {
     handle: std::fs::File,
     path: PathBuf,
+    /// Reading its names would fetch some of them (`recalls_names`).
+    recalls: bool,
+    /// Where file systems that are not on this computer are mounted, as it was
+    /// when the way here was begun ([`network_mounts`]).
+    elsewhere: Arc<[PathBuf]>,
 }
 
 /// A name in a [`LocalDir`], opened.
@@ -182,6 +190,33 @@ pub enum LocalChild {
     Other(std::fs::File, std::fs::Metadata, PathBuf),
 }
 
+/// What a name in a [`LocalDir`] is, as the listing tells it: nothing was
+/// opened to learn it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    Folder,
+    File,
+    /// What [`LocalDir::child`] refuses or no text is in: a link, a pipe, a
+    /// cloud file that is not on this computer.
+    Closed,
+    /// The file system does not say.
+    Unknown,
+}
+
+/// Where a path leads once every link on the way is followed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LocalPlace {
+    /// The real path of what is there, on a local disk.
+    Found(PathBuf),
+    /// Off this computer: nothing there was touched, and no [`LocalDir`]
+    /// opens it.
+    Elsewhere,
+}
+
+/// The most links followed for one path before they count as a loop, as Linux
+/// counts them.
+const MAX_LINKS: usize = 40;
+
 /// What a folder or file is opened for.
 #[derive(Clone, Copy)]
 enum Rights {
@@ -189,6 +224,8 @@ enum Rights {
     /// may be a folder this user cannot list. Opens folders alone.
     Pass,
     Read,
+    /// Only to ask what and where it is.
+    Look,
 }
 
 /// Why a name in a [`LocalDir`] did not open.
@@ -210,10 +247,11 @@ impl LocalDir {
     pub fn open(path: &Path) -> Option<Self> {
         let path = strip_verbatim_path(path);
         let (root, parts) = local_parts(&path)?;
+        let elsewhere: Arc<[PathBuf]> = network_mounts().ok()?.into();
         let Some((last, above)) = parts.split_last() else {
-            return Self::root(&root, Rights::Read);
+            return Self::root(&root, Rights::Read, &elsewhere);
         };
-        let mut dir = Self::root(&root, Rights::Pass)?;
+        let mut dir = Self::root(&root, Rights::Pass, &elsewhere)?;
         for name in above {
             dir = dir.folder(name, Rights::Pass)?;
         }
@@ -228,10 +266,10 @@ impl LocalDir {
     pub fn spellings(path: &Path) -> Vec<(PathBuf, PathBuf)> {
         let path = strip_verbatim_path(path);
         let mut found = Vec::new();
-        let Some((root, parts)) = local_parts(&path) else {
+        let (Some((root, parts)), Ok(elsewhere)) = (local_parts(&path), network_mounts()) else {
             return found;
         };
-        let mut dir = Self::root(&root, Rights::Pass);
+        let mut dir = Self::root(&root, Rights::Pass, &elsewhere.into());
         for n in 0..=parts.len() {
             let Some(at) = dir else { break };
             found.push((at.path.clone(), parts[n..].iter().collect()));
@@ -240,11 +278,78 @@ impl LocalDir {
         found
     }
 
+    /// Where the absolute `path` leads, a file or a folder: opened like
+    /// [`Self::open`], but a link on the way is read and its target gone
+    /// through the same way, so a target off this computer is told by its
+    /// name. What is there is not read. None when there is nothing or it
+    /// cannot be told.
+    pub fn place(path: &Path) -> Option<LocalPlace> {
+        Self::followed(path, &network_mounts().ok()?.into())
+    }
+
+    fn followed(path: &Path, elsewhere: &Arc<[PathBuf]>) -> Option<LocalPlace> {
+        use std::path::Component;
+        let path = strip_verbatim_path(path);
+        if on_network(&path) {
+            return Some(LocalPlace::Elsewhere);
+        }
+        let (root, parts) = local_parts(&path)?;
+        // The folders gone through, and the names still ahead, last one first;
+        // None is a `..` of a link.
+        let mut way = vec![Self::root(&root, Rights::Pass, elsewhere)?];
+        let mut ahead: Vec<_> = parts.into_iter().rev().map(|name| Some(name.to_owned())).collect();
+        let mut links = 0;
+        while let Some(step) = ahead.pop() {
+            let Some(name) = step else {
+                way.truncate((way.len() - 1).max(1));
+                continue;
+            };
+            let dir = way.last()?;
+            if dir.elsewhere.contains(&dir.path.join(&name)) {
+                return Some(LocalPlace::Elsewhere);
+            }
+            if let Some(target) = link_at(&dir.handle, &name).ok()? {
+                links += 1;
+                if links > MAX_LINKS {
+                    return None;
+                }
+                let target = strip_verbatim_path(&target).into_owned();
+                if on_network(&target) {
+                    return Some(LocalPlace::Elsewhere);
+                }
+                if matches!(target.components().next(), Some(Component::Prefix(_))) {
+                    way = vec![Self::root(&local_parts(&target)?.0, Rights::Pass, elsewhere)?];
+                } else if target.has_root() {
+                    way.truncate(1);
+                }
+                ahead.extend(target.components().rev().filter_map(|part| match part {
+                    Component::Normal(name) => Some(Some(name.to_owned())),
+                    Component::ParentDir => Some(None),
+                    _ => None,
+                }));
+                continue;
+            }
+            if ahead.is_empty() {
+                let last = open_at(&dir.handle, &name, Rights::Look).ok()?;
+                let place = plain_opened(&last)?;
+                let still = !last.metadata().ok()?.is_symlink() && place.parent() == Some(dir.path());
+                return still.then_some(LocalPlace::Found(place));
+            }
+            let next = dir.folder(&name, Rights::Pass)?;
+            way.push(next);
+        }
+        Some(LocalPlace::Found(way.pop()?.path))
+    }
+
     /// The root folder of a drive, or `/`.
-    fn root(path: &Path, rights: Rights) -> Option<Self> {
+    fn root(path: &Path, rights: Rights, elsewhere: &Arc<[PathBuf]>) -> Option<Self> {
+        if elsewhere.iter().any(|at| at == path) {
+            return None;
+        }
         let handle = open_root(path, rights)?;
         let path = plain_opened(&handle)?;
-        handle.metadata().ok()?.is_dir().then_some(Self { handle, path })
+        let meta = handle.metadata().ok()?;
+        meta.is_dir().then(|| Self { handle, path, recalls: recalls_names(&meta), elsewhere: elsewhere.clone() })
     }
 
     fn folder(&self, name: &std::ffi::OsStr, rights: Rights) -> Option<Self> {
@@ -252,6 +357,12 @@ impl LocalDir {
             Ok(LocalChild::Folder(dir)) => Some(dir),
             _ => None,
         }
+    }
+
+    /// The folder `name` in this one, by the rule of [`Self::child`] but only
+    /// to go through: this user need not be able to list it.
+    pub fn pass(&self, name: &std::ffi::OsStr) -> Option<Self> {
+        self.folder(name, Rights::Pass)
     }
 
     /// The folder's path as the file system spells it now, asked of the
@@ -264,7 +375,8 @@ impl LocalDir {
     /// Opens `name`, one part, in this folder without following it. A link or
     /// junction is refused; on Windows a reparse point that is no link, such
     /// as a OneDrive folder or a file kept on this computer, opens, while a
-    /// cloud file that is not on this computer is refused.
+    /// cloud file that is not on this computer is refused. Once this folder
+    /// itself was moved, every name in it is refused, a missing one too.
     pub fn child(&self, name: &std::ffi::OsStr) -> Result<LocalChild, LocalRefusal> {
         self.opened(name, Rights::Read)
     }
@@ -276,20 +388,37 @@ impl LocalDir {
         if !one || (cfg!(windows) && name.to_string_lossy().contains(':')) {
             return Err(LocalRefusal::Refused);
         }
-        let file = open_at(&self.handle, name, rights)?;
+        if self.elsewhere.contains(&self.path.join(name)) {
+            return Err(LocalRefusal::Refused);
+        }
+        let file = match open_at(&self.handle, name, rights) {
+            Err(LocalRefusal::Missing) if !self.in_place() => return Err(LocalRefusal::Refused),
+            opened => opened?,
+        };
         let meta = file.metadata().map_err(|_| LocalRefusal::Refused)?;
         if meta.file_type().is_symlink() || away(&meta) {
             return Err(LocalRefusal::Refused);
         }
         let path = plain_opened(&file).ok_or(LocalRefusal::Refused)?;
-        if path.parent() != Some(self.path.as_path()) {
+        // The mounts again, by the name on disk: macOS ignores letter case.
+        if path.parent() != Some(self.path.as_path()) || self.elsewhere.contains(&path) {
             return Err(LocalRefusal::Refused);
         }
         Ok(if meta.is_dir() {
-            LocalChild::Folder(LocalDir { handle: file, path })
+            LocalChild::Folder(LocalDir {
+                handle: file,
+                path,
+                recalls: recalls_names(&meta),
+                elsewhere: self.elsewhere.clone(),
+            })
         } else {
             LocalChild::Other(file, meta, path)
         })
+    }
+
+    /// Whether the folder is still where it was opened.
+    fn in_place(&self) -> bool {
+        plain_opened(&self.handle).as_ref() == Some(&self.path)
     }
 
     /// Whether `name` may be in this folder: only a name surely missing is
@@ -298,9 +427,15 @@ impl LocalDir {
         !matches!(self.child(std::ffi::OsStr::new(name)), Err(LocalRefusal::Missing))
     }
 
-    /// The names in this folder, read from its handle.
-    pub fn names(&self) -> std::io::Result<Vec<std::ffi::OsString>> {
-        names_in(&self.handle)
+    /// The names in this folder and what each is, read from its handle. Not
+    /// those of a folder that was moved, or that would fetch some from where
+    /// the cloud keeps them.
+    pub fn names(&self) -> std::io::Result<Vec<(std::ffi::OsString, LocalKind)>> {
+        if self.recalls {
+            return Err(std::io::Error::other("some of the folder is not on this computer"));
+        }
+        let names = names_in(&self.handle)?;
+        if self.in_place() { Ok(names) } else { Err(std::io::ErrorKind::NotFound.into()) }
     }
 }
 
@@ -339,12 +474,17 @@ fn local_parts(path: &Path) -> Option<(PathBuf, Vec<&std::ffi::OsStr>)> {
 #[cfg(unix)]
 fn open_flags(rights: Rights) -> rustix::fs::OFlags {
     use rustix::fs::OFlags;
+    let read = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY;
     let kind = match rights {
-        Rights::Read => OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY,
+        Rights::Read => read,
         #[cfg(target_os = "linux")]
         Rights::Pass => OFlags::PATH | OFlags::DIRECTORY,
         #[cfg(not(target_os = "linux"))]
         Rights::Pass => OFlags::RDONLY | OFlags::DIRECTORY,
+        #[cfg(target_os = "linux")]
+        Rights::Look => OFlags::PATH,
+        #[cfg(not(target_os = "linux"))]
+        Rights::Look => read,
     };
     kind | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
@@ -364,6 +504,18 @@ fn open_at(dir: &std::fs::File, name: &std::ffi::OsStr, rights: Rights) -> Resul
     }
 }
 
+/// Where the link `name` in the folder `dir` leads, as it is written; None
+/// when it is no link.
+#[cfg(unix)]
+fn link_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStringExt;
+    match rustix::fs::readlinkat(dir, name, Vec::<u8>::new()) {
+        Ok(target) => Ok(Some(std::ffi::OsString::from_vec(target.into_bytes()).into())),
+        Err(error) if error == rustix::io::Errno::INVAL => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The access an open asks for, of `<winnt.h>`. `CreateFileW` adds SYNCHRONIZE
 /// and FILE_READ_ATTRIBUTES by itself; `NtCreateFile` has to be asked, and
 /// refuses a synchronous open without the first.
@@ -376,6 +528,7 @@ fn access(rights: Rights) -> u32 {
     let kind = match rights {
         Rights::Read => GENERIC_READ,
         Rights::Pass => FILE_TRAVERSE,
+        Rights::Look => 0,
     };
     kind | SYNCHRONIZE | FILE_READ_ATTRIBUTES
 }
@@ -460,7 +613,7 @@ fn open_at(dir: &std::fs::File, name: &std::ffi::OsStr, rights: Rights) -> Resul
     };
     let folder = match rights {
         Rights::Pass => FILE_DIRECTORY_FILE,
-        Rights::Read => 0,
+        Rights::Read | Rights::Look => 0,
     };
     let mut handle: RawHandle = std::ptr::null_mut();
     let mut io = IoStatusBlock { status: 0, information: 0 };
@@ -491,6 +644,87 @@ fn open_at(dir: &std::fs::File, name: &std::ffi::OsStr, rights: Rights) -> Resul
     }
 }
 
+/// See the Unix version. Junctions are links too.
+#[cfg(windows)]
+fn link_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<Option<PathBuf>> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            device: RawHandle,
+            code: u32,
+            input: *const c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    // <winioctl.h> and MAXIMUM_REPARSE_DATA_BUFFER_SIZE of <winnt.h>.
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const MAX_REPARSE_DATA: usize = 16 * 1024;
+    let link = open_at(dir, name, Rights::Look).map_err(|_| std::io::Error::other("the name does not open"))?;
+    if !link.metadata()?.is_symlink() {
+        return Ok(None);
+    }
+    let mut words = vec![0u64; MAX_REPARSE_DATA / 8];
+    let mut returned = 0;
+    // The buffer is 8-byte aligned and its size is given in bytes; the handle
+    // was opened for synchronous use, so no OVERLAPPED is needed.
+    let done = unsafe {
+        DeviceIoControl(
+            link.as_raw_handle(),
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            words.as_mut_ptr().cast(),
+            (words.len() * 8) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if done == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let data: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).take(returned as usize).collect();
+    reparse_target(&data)
+        .map(|target| Some(target.into()))
+        .ok_or_else(|| std::io::Error::other("a link of an unknown kind"))
+}
+
+/// Where the `REPARSE_DATA_BUFFER` of `<ntifs.h>` of a symbolic link or a
+/// junction leads: its substitute name, without the prefix of an NT path.
+#[cfg(any(windows, test))]
+fn reparse_target(data: &[u8]) -> Option<String> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    // SubstituteNameOffset and SubstituteNameLength, in bytes.
+    const NAME_OFFSET: usize = 8;
+    const NAME_LENGTH: usize = 10;
+    let two = |at: usize| Some(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]));
+    // Where PathBuffer starts: a symbolic link has its flags before it.
+    let names = match u32::from(two(0)?) | (u32::from(two(2)?) << 16) {
+        IO_REPARSE_TAG_MOUNT_POINT => 16,
+        IO_REPARSE_TAG_SYMLINK => 20,
+        _ => return None,
+    };
+    let start = names + usize::from(two(NAME_OFFSET)?);
+    let name = data.get(start..start + usize::from(two(NAME_LENGTH)?))?;
+    let wide: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let target = String::from_utf16(&wide).ok()?;
+    Some(match target.strip_prefix(r"\??\") {
+        Some(rest) => strip_verbatim_prefix(&format!(r"\\?\{rest}")),
+        None => target,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_at(_: &std::fs::File, _: &std::ffi::OsStr) -> std::io::Result<Option<PathBuf>> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "links cannot be read by handle here"))
+}
+
 #[cfg(not(any(unix, windows)))]
 fn open_root(_: &Path, _: Rights) -> Option<std::fs::File> {
     None
@@ -501,13 +735,25 @@ fn open_at(_: &std::fs::File, _: &std::ffi::OsStr, _: Rights) -> Result<std::fs:
     Err(LocalRefusal::Refused)
 }
 
-/// Whether a Windows file is a cloud file kept elsewhere, which reading would
-/// download: offline, or recalled on open or on reading its data.
+/// FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS of `<winnt.h>`: reading a file, or the
+/// names of a folder, fetches what is not on this computer.
+#[cfg(any(windows, test))]
+const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// Whether opening what has these Windows attributes would fetch it from the
+/// cloud, or reading it, for a file. A folder can be gone through without
+/// reading its names, so what it holds on this computer stays open.
+#[cfg(any(windows, test))]
+fn away_by(attributes: u32, folder: bool) -> bool {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    attributes & (OFFLINE | RECALL_ON_OPEN) != 0 || (!folder && attributes & RECALL_ON_DATA_ACCESS != 0)
+}
+
 #[cfg(windows)]
 fn away(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
-    // FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN and _RECALL_ON_DATA_ACCESS.
-    meta.file_attributes() & (0x1000 | 0x0004_0000 | 0x0040_0000) != 0
+    away_by(meta.file_attributes(), meta.is_dir())
 }
 
 #[cfg(not(windows))]
@@ -515,15 +761,51 @@ fn away(_: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Whether reading the names of this folder would fetch some of them.
+#[cfg(windows)]
+fn recalls_names(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.is_dir() && meta.file_attributes() & RECALL_ON_DATA_ACCESS != 0
+}
+
+#[cfg(not(windows))]
+fn recalls_names(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// What an entry of a Windows folder is, by its attributes and, for a reparse
+/// point, its tag.
+#[cfg(any(windows, test))]
+fn listed_kind(attributes: u32, tag: u32) -> LocalKind {
+    const DIRECTORY: u32 = 0x10;
+    const REPARSE_POINT: u32 = 0x400;
+    // Set in the tags of links and junctions, which lead to another name.
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    let folder = attributes & DIRECTORY != 0;
+    if (attributes & REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0) || away_by(attributes, folder) {
+        LocalKind::Closed
+    } else if folder {
+        LocalKind::Folder
+    } else {
+        LocalKind::File
+    }
+}
+
 #[cfg(unix)]
-fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
+fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<(std::ffi::OsString, LocalKind)>> {
     use std::os::unix::ffi::OsStrExt;
     let mut names = Vec::new();
     for entry in rustix::fs::Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_bytes();
+        let kind = match entry.file_type() {
+            rustix::fs::FileType::RegularFile => LocalKind::File,
+            rustix::fs::FileType::Directory => LocalKind::Folder,
+            rustix::fs::FileType::Unknown => LocalKind::Unknown,
+            _ => LocalKind::Closed,
+        };
         if name != b"." && name != b".." {
-            names.push(std::ffi::OsStr::from_bytes(name).to_owned());
+            names.push((std::ffi::OsStr::from_bytes(name).to_owned(), kind));
         }
     }
     Ok(names)
@@ -531,7 +813,7 @@ fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
 
 /// Reads the folder as `FILE_FULL_DIR_INFO` records of `<winbase.h>`.
 #[cfg(windows)]
-fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
+fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<(std::ffi::OsString, LocalKind)>> {
     use std::os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, RawHandle},
@@ -543,9 +825,12 @@ fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
     const FILE_FULL_DIRECTORY_INFO: u32 = 14;
     const FILE_FULL_DIRECTORY_RESTART_INFO: u32 = 15;
     const ERROR_NO_MORE_FILES: i32 = 18;
-    // NextEntryOffset, FileNameLength in bytes and FileName.
+    // NextEntryOffset, FileAttributes, FileNameLength in bytes, EaSize, which
+    // holds the tag of a reparse point (MS-FSCC 2.4.14), and FileName.
     const NEXT: usize = 0;
+    const ATTRIBUTES: usize = 56;
     const NAME_LENGTH: usize = 60;
+    const EA_SIZE: usize = 64;
     const NAME: usize = 68;
     let damaged = || std::io::Error::other("a folder entry is cut short");
     let mut words = vec![0u64; 8192];
@@ -562,48 +847,56 @@ fn names_in(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
         }
         class = FILE_FULL_DIRECTORY_INFO;
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        let word = |at: usize| -> std::io::Result<usize> {
+        let word = |at: usize| -> std::io::Result<u32> {
             let four = bytes.get(at..at + 4).ok_or_else(damaged)?;
-            Ok(u32::from_ne_bytes([four[0], four[1], four[2], four[3]]) as usize)
+            Ok(u32::from_ne_bytes([four[0], four[1], four[2], four[3]]))
         };
         let mut at = 0;
         loop {
-            let length = word(at + NAME_LENGTH)?;
+            let length = word(at + NAME_LENGTH)? as usize;
             let name = bytes.get(at + NAME..at + NAME + length).ok_or_else(damaged)?;
             let wide: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_ne_bytes([pair[0], pair[1]])).collect();
             let name = std::ffi::OsString::from_wide(&wide);
             if name != "." && name != ".." {
-                names.push(name);
+                names.push((name, listed_kind(word(at + ATTRIBUTES)?, word(at + EA_SIZE)?)));
             }
             match word(at + NEXT)? {
                 0 => break,
-                next => at += next,
+                next => at += next as usize,
             }
         }
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn names_in(_: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
+fn names_in(_: &std::fs::File) -> std::io::Result<Vec<(std::ffi::OsString, LocalKind)>> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "folders cannot be read by handle here"))
 }
 
-/// Whether a drive is on this computer, asked without touching the network.
 #[cfg(windows)]
-fn local_prefix(prefix: std::path::Prefix<'_>) -> bool {
+const DRIVE_REMOTE: u32 = 4;
+
+/// What kind of drive a letter is, asked of `GetDriveTypeW` without touching
+/// the network. 0, unknown, for every other prefix.
+#[cfg(windows)]
+fn drive_type(prefix: std::path::Prefix<'_>) -> u32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetDriveTypeW(root: *const u16) -> u32;
     }
-    const DRIVE_NO_ROOT_DIR: u32 = 1;
-    const DRIVE_REMOTE: u32 = 4;
     let std::path::Prefix::Disk(letter) = prefix else {
-        return false;
+        return 0;
     };
     let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
     // The root is a NUL-terminated UTF-16 string that outlives the call.
-    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-    !matches!(kind, 0 | DRIVE_NO_ROOT_DIR | DRIVE_REMOTE)
+    unsafe { GetDriveTypeW(root.as_ptr()) }
+}
+
+/// Whether a drive is on this computer.
+#[cfg(windows)]
+fn local_prefix(prefix: std::path::Prefix<'_>) -> bool {
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    !matches!(drive_type(prefix), 0 | DRIVE_NO_ROOT_DIR | DRIVE_REMOTE)
 }
 
 /// Paths have no prefix outside Windows.
@@ -612,17 +905,140 @@ fn local_prefix(_: std::path::Prefix<'_>) -> bool {
     false
 }
 
-/// Whether the absolute `path` is on a local disk, told by its prefix alone
-/// and so without touching the network: not a share, a device path or a
-/// mapped network drive.
-pub fn is_local_path(path: &Path) -> bool {
-    use std::path::Component;
-    let path = strip_verbatim_path(path);
-    path.is_absolute()
-        && path.components().all(|part| match part {
-            Component::Prefix(prefix) => local_prefix(prefix.kind()),
-            _ => true,
-        })
+/// Whether `path` is on a share or a mapped network drive, told by its prefix
+/// alone. A drive that is not there now is neither local nor on the network.
+#[cfg(windows)]
+fn on_network(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            kind => drive_type(kind) == DRIVE_REMOTE,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn on_network(_: &Path) -> bool {
+    false
+}
+
+/// Where file systems that are not on this computer are mounted, as the
+/// kernel's own table tells it: no file system is asked, so none waits for a
+/// server that is gone.
+#[cfg(target_os = "linux")]
+fn network_mounts() -> std::io::Result<Vec<PathBuf>> {
+    std::fs::read("/proc/self/mountinfo").map(|table| network_mounts_in(&table))
+}
+
+/// The mounts of the `mountinfo` of proc(5) that are not on this computer: a
+/// network file system, one a program serves (FUSE), which tells nobody where
+/// its files are, unless it has a disk (`fuseblk`), and a place where one of
+/// them is mounted when it is entered (`autofs`). Of several mounted on one
+/// place the last covers the others.
+#[cfg(target_os = "linux")]
+fn network_mounts_in(table: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut mounts = std::collections::BTreeMap::new();
+    for line in table.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        let (Some(at), Some(kind)) = (fields.nth(4), fields.skip_while(|field| *field != b"-").nth(1)) else {
+            continue;
+        };
+        let network = kind == b"fuse"
+            || kind.starts_with(b"fuse.")
+            || matches!(
+                kind,
+                b"9p" | b"afs" | b"autofs" | b"beegfs" | b"ceph" | b"cifs" | b"coda" | b"gpfs" | b"lustre" | b"ncpfs" | b"nfs"
+                    | b"nfs4" | b"orangefs" | b"smb3" | b"smbfs"
+            );
+        mounts.insert(std::ffi::OsString::from_vec(unescaped(at)), network);
+    }
+    mounts.into_iter().filter(|(_, network)| *network).map(|(at, _)| at.into()).collect()
+}
+
+/// A field of `mountinfo`, in which a space, tab, line break and backslash
+/// stand as a backslash and three octal digits.
+#[cfg(target_os = "linux")]
+fn unescaped(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut at = 0;
+    while at < field.len() {
+        match field[at..] {
+            [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', ..] => {
+                out.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+                at += 4;
+            }
+            _ => {
+                out.push(field[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// See the Linux version. macOS marks each mount that is on this computer.
+#[cfg(target_os = "macos")]
+fn network_mounts() -> std::io::Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    // `struct statfs` of <sys/mount.h> with 64-bit inode numbers, which Intel
+    // Macs give under a name of its own.
+    #[repr(C)]
+    struct StatFs {
+        _sizes: [u64; 8],
+        flags: u32,
+        _subtype: u32,
+        _kind: [u8; 16],
+        mounted_on: [u8; 1024],
+        _mounted_from: [u8; 1024],
+        _rest: [u32; 8],
+    }
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "getfsstat$INODE64")]
+        fn getfsstat(buffer: *mut StatFs, size: i32, flags: i32) -> i32;
+    }
+    const MNT_NOWAIT: i32 = 2;
+    const MNT_LOCAL: u32 = 0x1000;
+    // The volume that `/Users` and other folders of `/` lie on, which a path
+    // names with it or without.
+    const DATA: &str = "/System/Volumes/Data";
+    let mut room = 64;
+    let mounts = loop {
+        let mut mounts = Vec::<StatFs>::with_capacity(room);
+        // The buffer holds `room` records and its size is given in bytes;
+        // MNT_NOWAIT takes what the kernel knows and asks no file system.
+        let count = unsafe {
+            getfsstat(mounts.as_mut_ptr(), (room * std::mem::size_of::<StatFs>()) as i32, MNT_NOWAIT)
+        };
+        let Ok(count) = usize::try_from(count) else {
+            return Err(std::io::Error::last_os_error());
+        };
+        if count < room {
+            // The call filled in that many records, which hold integers alone.
+            unsafe { mounts.set_len(count) };
+            break mounts;
+        }
+        room *= 2;
+    };
+    let mut network = Vec::new();
+    for mount in mounts.iter().filter(|mount| mount.flags & MNT_LOCAL == 0) {
+        let name = mount.mounted_on.split(|&b| b == 0).next().unwrap_or_default();
+        let at = Path::new(std::ffi::OsStr::from_bytes(name));
+        if let Ok(short) = at.strip_prefix(DATA) {
+            network.push(Path::new("/").join(short));
+        }
+        network.push(at.to_owned());
+    }
+    Ok(network)
+}
+
+/// Windows tells a share by its path ([`on_network`]) and mounts nothing else
+/// from the network; elsewhere no [`LocalDir`] opens.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn network_mounts() -> std::io::Result<Vec<PathBuf>> {
+    Ok(Vec::new())
 }
 
 /// The real path of the file `file` was opened as, asked of the handle: what a
@@ -812,8 +1228,8 @@ mod tests {
         let lib = LocalDir::open(&dir.join("Lib").join("..").join("Lib")).expect("a local folder opens");
         assert_eq!(lib.path(), real.join("Lib"));
         let mut names = lib.names().unwrap();
-        names.sort();
-        assert_eq!(names, vec![OsString::from("Sub"), OsString::from("a.png")]);
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(names, vec![(OsString::from("Sub"), LocalKind::Folder), (OsString::from("a.png"), LocalKind::File)]);
         let file = lib.child(OsStr::new("a.png"));
         assert!(
             matches!(&file, Ok(LocalChild::Other(_, meta, at)) if meta.is_file() && *at == real.join("Lib").join("a.png")),
@@ -834,6 +1250,9 @@ mod tests {
         drop(file);
         std::fs::rename(dir.join("Lib"), dir.join("Moved")).unwrap();
         assert_eq!(lib.child(OsStr::new("a.png")).err(), Some(LocalRefusal::Refused));
+        // Nor is a missing name told apart from one that is there.
+        assert_eq!(lib.child(OsStr::new("b.png")).err(), Some(LocalRefusal::Refused));
+        assert!(lib.names().is_err());
         drop(lib);
         assert!(LocalDir::open(&dir.join("Lib")).is_none());
         #[cfg(unix)]
@@ -842,6 +1261,7 @@ mod tests {
             let top = LocalDir::open(&dir).unwrap();
             assert_eq!(top.child(OsStr::new("Link")).err(), Some(LocalRefusal::Refused));
             assert!(top.has("Link"), "a link is no missing name");
+            assert!(top.names().unwrap().contains(&("Link".into(), LocalKind::Closed)));
             assert!(LocalDir::open(&dir.join("Link")).is_none());
             assert!(LocalDir::open(&dir.join("Link").join("Sub")).is_none());
         }
@@ -856,6 +1276,149 @@ mod tests {
             assert_eq!(top.child(OsStr::new("Moved:stream")).err(), Some(LocalRefusal::Refused));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Told by the table of mounts, before the folder is entered.
+    #[test]
+    fn local_dir_refuses_a_folder_mounted_from_elsewhere() {
+        use std::ffi::OsStr;
+        let dir = canonical_temp_dir().join(format!("marklore-paths-mounted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Lib").join("Share").join("Sub")).unwrap();
+        std::fs::create_dir(dir.join("Lib").join("Sub")).unwrap();
+        let real = strip_verbatim_path(&dir).into_owned();
+        let elsewhere: Arc<[PathBuf]> = vec![real.join("Lib").join("Share")].into();
+        let lib = LocalDir { elsewhere: elsewhere.clone(), ..LocalDir::open(&dir.join("Lib")).unwrap() };
+        assert_eq!(lib.child(OsStr::new("Share")).err(), Some(LocalRefusal::Refused));
+        assert!(lib.pass(OsStr::new("Share")).is_none());
+        // Asked about in every folder below the one opened first, too.
+        let sub = lib.pass(OsStr::new("Sub")).unwrap();
+        assert_eq!(sub.elsewhere, elsewhere);
+        let place = |path: &[&str]| LocalDir::followed(&path.iter().fold(dir.clone(), |at, name| at.join(name)), &elsewhere);
+        assert_eq!(place(&["Lib", "Share"]), Some(LocalPlace::Elsewhere));
+        assert_eq!(place(&["Lib", "Share", "Sub"]), Some(LocalPlace::Elsewhere));
+        assert_eq!(place(&["Lib", "Sub"]), Some(LocalPlace::Found(real.join("Lib").join("Sub"))));
+        let root = real.ancestors().last().unwrap().to_owned();
+        assert!(LocalDir::root(&root, Rights::Pass, &vec![root.clone()].into()).is_none());
+        drop((lib, sub));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_mounts_are_read_from_the_table_of_mounts() {
+        let table = b"22 28 0:21 / /proc rw,nosuid shared:12 - proc proc rw\n\
+            28 1 259:2 / / rw,relatime shared:1 - ext4 /dev/disk/by-path/pci-0000:00:1f.2 rw\n\
+            40 28 0:45 / /mnt/my\\040notes rw - nfs4 server:/export rw,vers=4.2\n\
+            41 28 0:46 / /mnt/cloud rw shared:30 master:2 - fuse.rclone remote: rw\n\
+            42 28 8:17 / /media/usb rw - fuseblk /dev/sdb1 rw\n\
+            43 28 0:47 / /srv/auto rw - autofs systemd-1 rw\n\
+            44 43 8:33 / /srv/auto rw - ext4 /dev/sdc1 rw\n\
+            45 28 0:48 / /srv/late rw - autofs systemd-1 rw\n";
+        assert_eq!(network_mounts_in(table), ["/mnt/cloud", "/mnt/my notes", "/srv/late"].map(PathBuf::from));
+        assert!(!network_mounts().unwrap().contains(&PathBuf::from("/proc")));
+    }
+
+    #[test]
+    fn place_is_where_the_links_on_the_way_lead() {
+        let dir = canonical_temp_dir().join(format!("marklore-paths-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Lib").join("Sub")).unwrap();
+        std::fs::write(dir.join("Lib").join("a.md"), "x").unwrap();
+        let real = strip_verbatim_path(&dir).into_owned();
+        let found = |path: PathBuf| Some(LocalPlace::Found(path));
+        assert_eq!(LocalDir::place(&dir.join("Lib").join("..").join("Lib").join("Sub")), found(real.join("Lib").join("Sub")));
+        assert_eq!(LocalDir::place(&dir.join("Lib").join("a.md")), found(real.join("Lib").join("a.md")));
+        let root = real.ancestors().last().unwrap();
+        assert_eq!(LocalDir::place(root), found(root.to_owned()));
+        for path in [dir.join("Gone"), dir.join("Lib").join("a.md").join("b"), PathBuf::from("Lib")] {
+            assert_eq!(LocalDir::place(&path), None, "{}", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(real.join("Lib"), dir.join("Absolute")).unwrap();
+            symlink("../Absolute/Sub/../a.md", dir.join("Lib").join("Relative")).unwrap();
+            symlink("Loop", dir.join("Loop")).unwrap();
+            symlink("Gone", dir.join("Dangling")).unwrap();
+            assert_eq!(LocalDir::place(&dir.join("Absolute").join("Sub")), found(real.join("Lib").join("Sub")));
+            assert_eq!(LocalDir::place(&dir.join("Absolute").join("Relative")), found(real.join("Lib").join("a.md")));
+            assert_eq!(LocalDir::place(&dir.join("Loop")), None);
+            assert_eq!(LocalDir::place(&dir.join("Dangling")), None);
+        }
+        #[cfg(windows)]
+        {
+            // Told by the name: nothing waits for a server.
+            for share in [r"\\server\share\Notes", r"\\?\UNC\server\share\Notes"] {
+                assert_eq!(LocalDir::place(Path::new(share)), Some(LocalPlace::Elsewhere), "{share}");
+            }
+            // Symbolic links need a right of their own, junctions do not.
+            let junction = |link: &Path, target: &str| {
+                let status = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).status();
+                assert!(status.unwrap().success());
+            };
+            junction(&real.join("Junction"), &real.join("Lib").to_string_lossy());
+            assert_eq!(LocalDir::place(&dir.join("Junction").join("Sub")), found(real.join("Lib").join("Sub")));
+            assert_eq!(LocalDir::place(&dir.join("Junction")), found(real.join("Lib")));
+            assert!(LocalDir::open(&dir.join("Junction")).is_none());
+            let names = LocalDir::open(&dir).unwrap().names().unwrap();
+            assert!(names.contains(&("Junction".into(), LocalKind::Closed)), "{names:?}");
+            std::fs::rename(dir.join("Lib"), dir.join("Moved")).unwrap();
+            assert_eq!(LocalDir::place(&dir.join("Junction")), None);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_target_of_a_windows_link_is_read_from_its_data() {
+        let data = |tag: u32, name: &str| {
+            let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut data = tag.to_le_bytes().to_vec();
+            data.extend([0; 4]);
+            // The print name, `C:`, stands before the substitute name.
+            for value in [4, wide.len() as u16, 0, 4] {
+                data.extend(value.to_le_bytes());
+            }
+            if tag == 0xA000_000C {
+                data.extend([0; 4]);
+            }
+            data.extend(b"C\0:\0");
+            data.extend(wide);
+            data
+        };
+        for (tag, name, target) in [
+            (0xA000_000C, r"\??\D:\Notes\Secret", r"D:\Notes\Secret"),
+            (0xA000_0003, r"\??\D:\Notes\Secret", r"D:\Notes\Secret"),
+            (0xA000_000C, r"\??\UNC\server\share\a", r"\\server\share\a"),
+            (0xA000_000C, r"..\Other", r"..\Other"),
+        ] {
+            assert_eq!(reparse_target(&data(tag, name)).as_deref(), Some(target), "{name}");
+        }
+        let whole = data(0xA000_0003, r"\??\D:\Notes");
+        assert_eq!(reparse_target(&whole[..whole.len() - 1]), None);
+        assert_eq!(reparse_target(&data(0xA000_001D, "/mnt/d")), None);
+        assert_eq!(reparse_target(&[]), None);
+    }
+
+    #[test]
+    fn a_cloud_folder_is_gone_through_but_a_cloud_file_is_refused() {
+        const FOLDER: u32 = 0x10;
+        const REPARSE: u32 = 0x400;
+        // A OneDrive folder is a reparse point that is no link.
+        const CLOUD: u32 = 0x9000_001A;
+        assert!(!away_by(FOLDER | REPARSE | RECALL_ON_DATA_ACCESS, true));
+        assert!(away_by(REPARSE | RECALL_ON_DATA_ACCESS, false));
+        for elsewhere in [0x1000, 0x0004_0000] {
+            assert!(away_by(FOLDER | elsewhere, true) && away_by(elsewhere, false));
+        }
+        assert_eq!(listed_kind(FOLDER | REPARSE | RECALL_ON_DATA_ACCESS, CLOUD), LocalKind::Folder);
+        assert_eq!(listed_kind(REPARSE | RECALL_ON_DATA_ACCESS, CLOUD), LocalKind::Closed);
+        assert_eq!(listed_kind(REPARSE, CLOUD), LocalKind::File);
+        for link in [0xA000_0003, 0xA000_000C] {
+            assert_eq!(listed_kind(FOLDER | REPARSE, link), LocalKind::Closed);
+        }
+        // Without a reparse point the field holds something else.
+        assert_eq!(listed_kind(0x20, 0xA000_0003), LocalKind::File);
     }
 
     #[test]
@@ -913,8 +1476,12 @@ mod tests {
         std::fs::create_dir_all(closed.join("Lib")).unwrap();
         mode(0o311).unwrap();
         let lib = LocalDir::open(&closed.join("Lib"));
+        let place = LocalDir::place(&closed.join("Lib"));
+        let passed = LocalDir::open(&dir).unwrap().pass(std::ffi::OsStr::new("closed"));
         mode(0o755).unwrap();
         assert_eq!(lib.expect("the library opens").path(), closed.join("Lib"));
+        assert_eq!(place, Some(LocalPlace::Found(closed.join("Lib"))));
+        assert_eq!(passed.expect("the folder is gone through").path(), closed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
