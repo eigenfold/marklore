@@ -1,5 +1,5 @@
 use marklore_core::i18n::t;
-use crate::settings::{IndexExcerptMode, LinkPreviewMode, Settings, SmoothScrollMode};
+use crate::settings::{IndexExcerptMode, LinkPreviewMode, PreviewMark, Settings, SmoothScrollMode};
 
 use super::{PageId, RowDef, SelectOption};
 
@@ -93,6 +93,10 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
             SelectOption::new("ctrl", t("按住 Ctrl 悬停")),
             SelectOption::new("off", t("关")),
         ],
+        "preview-mark" => vec![
+            SelectOption::new("frame", t("收拢的框")),
+            SelectOption::new("underline", t("下划线")),
+        ],
         "smooth-scroll" => vec![
             SelectOption::new("off", t("关")),
             SelectOption::new("touchpad", t("仅触控板")),
@@ -108,6 +112,7 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
         "open-notes" => (if s.open_in_current_tab { "current-tab" } else { "new-tab" }).to_string(),
         "navigation-scope" => (if s.navigation_current_only { "current" } else { "all" }).to_string(),
         "link-preview-mode" => s.link_preview.as_str().to_string(),
+        "preview-mark" => s.preview_mark.as_str().to_string(),
         "smooth-scroll" => s.smooth_scroll.as_str().to_string(),
         "index-excerpt" => s.index_excerpt.as_str().to_string(),
         _ => opts[0].value.to_string(),
@@ -145,6 +150,12 @@ pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str
                 return Err(format!("invalid link-preview-mode {value:?}"));
             }
             s.link_preview = LinkPreviewMode::from_setting(v);
+        }
+        "preview-mark" | "preview_mark" => {
+            if !PreviewMark::ALL.iter().any(|m| m.as_str() == v) {
+                return Err(format!("invalid preview-mark {value:?}"));
+            }
+            s.preview_mark = PreviewMark::from_setting(v);
         }
         "smooth-scroll" | "smooth_scroll" => {
             if !SmoothScrollMode::ALL.iter().any(|m| m.as_str() == v) {

@@ -11,6 +11,7 @@ use marklore_core::treeops;
 
 use crate::shell_style::{layout, motion};
 
+use super::arrival::Arrival;
 use super::card_render::PeekCtxMenu;
 use super::float_win::{
     self, DragKind, DragSession, FloatRect, PeekHistoryEntry, PinnedSessionRect, ResizeEdge,
@@ -450,6 +451,8 @@ impl NotePeek {
         let gen_id = self.generation;
         self.active_path = Some(path.clone());
         self.current_location = location.clone();
+        // Back or forward, the place was seen before.
+        self.arrival = if restore_scroll.is_some() { Arrival::settled() } else { Arrival::at_place(self.visible) };
         self.pending_restore_scroll = restore_scroll;
         let rel = preview_path_label(&path, self.library_root.as_deref());
         self.path_label = if Path::new(&rel).is_absolute() {

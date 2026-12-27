@@ -174,7 +174,7 @@ pub struct BlockLayout {
     pub lines: Vec<Line>,
     pub width: Pixels,
     pub height: Pixels,
-    line_height_px: Pixels,
+    pub(crate) line_height_px: Pixels,
     body_px: f32,
     em: Pixels,
     color: Hsla,

@@ -471,7 +471,7 @@ async fn split_locate_trace(
             .ok_or_else(|| "locate highlight did not activate".to_string())?;
         let elapsed = loc.started.elapsed().as_millis() as u64;
         Ok::<_, String>(
-            crate::editsplit::LOCATE_HOLD_MS
+            crate::shell_style::motion::LOCATE_HOLD_MS
                 .saturating_sub(elapsed)
                 .saturating_add(step_ms),
         )
@@ -510,7 +510,7 @@ async fn split_locate_trace(
 
     cx.background_executor()
         .timer(Duration::from_millis(
-            crate::editsplit::LOCATE_FADE_MS + step_ms * 4,
+            crate::shell_style::motion::LOCATE_FADE_MS + step_ms * 4,
         ))
         .await;
     cx.update(|cx| draw_demand(any, cx));

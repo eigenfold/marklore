@@ -1458,6 +1458,10 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 {n} 个标签页无法打开，未列入导出：{e}	{n} tab(s) could not be opened and are left out of the export: {e}
 正文字号	Body text size
 预览字号	Preview text size
+预览定位标记	Preview place mark
+标出预览打开后要看的词、链接或段落；细线留到卡片关闭	Marks the words, link or paragraph a preview was opened for; a thin line stays until the card closes
+收拢的框	Closing frame
+下划线	Underline
 恢复默认（{default} px）	Reset to default ({default} px)
 增大正文字号	Increase body text size
 减小正文字号	Decrease body text size

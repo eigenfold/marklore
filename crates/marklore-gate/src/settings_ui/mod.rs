@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(PageId::from_name("shortcuts"), Some(PageId::Shortcuts));
         assert_eq!(PageId::from_name("ai"), Some(PageId::Ai));
         assert!(PageId::visible().contains(&PageId::Ai));
-        assert_eq!(ROWS.len(), 53 + shortcuts::ROWS.len());
+        assert_eq!(ROWS.len(), 54 + shortcuts::ROWS.len());
         assert!(ROWS.iter().all(|r| GROUPS.iter().any(|g| g.id == r.group && g.page == r.page)));
     }
 
@@ -1603,6 +1603,12 @@ mod tests {
         assert_eq!(ix, 0);
         let hits = search_rows("目录页摘要", &s, &AssociationStatus::default());
         assert!(hits.iter().any(|g| g.page == PageId::Navigation && g.rows.iter().any(|r| r.key == "index-excerpt")));
+        apply_setting_kv(&mut s, "preview-mark", "underline").unwrap();
+        assert_eq!(s.preview_mark, crate::settings::PreviewMark::Underline);
+        assert!(apply_setting_kv(&mut s, "preview-mark", "halo").is_err());
+        let (opts, ix) = row_select_options("preview-mark", &s).unwrap();
+        assert_eq!(opts.iter().map(|o| o.label.as_ref()).collect::<Vec<_>>(), ["收拢的框", "下划线"]);
+        assert_eq!(ix, 1);
         assert!(apply_setting_kv(&mut s, "typeface", "comic-sans").is_err());
     }
 
@@ -1782,6 +1788,8 @@ mod tests {
         // English queries match names, notes, and live desktop notes regardless of active language
         assert!(has_hit("body font", PageId::Reading, "typeface"));
         assert!(has_hit("smooth scrolling", PageId::Reading, "smooth-scroll"));
+        assert!(has_hit("preview place mark", PageId::Reading, "preview-mark"));
+        assert!(has_hit("预览定位", PageId::Reading, "preview-mark"));
         assert!(has_hit("formula editing", PageId::Editing, "formula-edit"));
         assert!(has_hit("Source\" button in top bar", PageId::Editing, "show-source-button"));
         assert!(has_hit("顶栏显示", PageId::Editing, "show-source-button"));

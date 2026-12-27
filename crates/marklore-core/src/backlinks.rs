@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::doc::Document;
+use crate::edit::TextPath;
 use crate::i18n::t;
 use crate::model::{Block, RawKind};
 use crate::treeops::{
@@ -1230,9 +1231,34 @@ fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
     at + off
 }
 
+/// How many links the reader shows before byte `at` of `source`, the source of
+/// one span (`raw` its kind), of the links `Flat::link_ranges` gives for the
+/// texts of its blocks: the reader is asked with a mark put in at `at`.
+fn links_before(doc: &Document, source: &str, raw: Option<RawKind>, at: usize) -> usize {
+    const MARK: char = '\u{FDD0}';
+    let source = format!("{}{MARK}{}", &source[..at], &source[at..]);
+    let defs = doc.ref_defs_arc();
+    let blocks = match raw {
+        Some(kind) => vec![Block::Raw { source, kind }],
+        None => crate::read::with_ref_defs_arc(defs, || crate::read::parse_blocks(&source)),
+    };
+    let marked = Document::from_blocks_with_refs(blocks, std::sync::Arc::clone(defs));
+    let paths: Vec<TextPath> = (0..marked.blocks.len()).flat_map(|b| marked.places_in(b)).collect();
+    let mut before = 0;
+    for flat in paths.iter().filter_map(|p| marked.flat(p)) {
+        let links = flat.link_ranges();
+        if let Some(mark) = flat.text.find(MARK) {
+            return before + links.iter().filter(|(r, _)| r.start < mark).count();
+        }
+        before += links.len();
+    }
+    // In what is not shown (the address of a link).
+    0
+}
+
 /// The top-level block holding a 1-based `(line, col)` source position, and
-/// how many inline links of that block start before it, so the caret can be
-/// put on the link a backlink entry points at (Electron's `#L…C…` jump).
+/// how many links of that block start before it, so the caret can be put on
+/// the link a backlink entry points at (Electron's `#L…C…` jump).
 pub fn line_col_target(doc: &Document, source: &str, line: usize, col: usize) -> Option<(usize, usize)> {
     if doc.blocks.is_empty() || line == 0 {
         return None;
@@ -1259,12 +1285,8 @@ pub fn line_col_target(doc: &Document, source: &str, line: usize, col: usize) ->
                 slot += slots_here;
                 continue;
             };
-            let ordinal = find_destinations(text)
-                .iter()
-                .filter_map(|d| d.inline.as_ref())
-                .filter(|l| !l.image && l.from >= sp.from && l.from < byte_at)
-                .count();
-            return Some((bix, ordinal));
+            let at = byte_at.clamp(sp.from, sp.to) - sp.from;
+            return Some((bix, links_before(doc, &text[sp.from..sp.to], sp.raw, at)));
         }
         slot += slots_here;
     }
@@ -1698,6 +1720,12 @@ mod tests {
         assert_eq!(line_col_target(&doc, src, 6, 7), Some((2, 1)));
         let last = doc.blocks.len() - 1;
         assert_eq!(line_col_target(&doc, src, 8, 5), Some((last, 0)));
+        // Links by reference count as the reader's texts have them, in cells too.
+        let refs = "| a | b |\n|---|---|\n| [x][ref] | [x](b.md) |\n\nsee [x][ref] and [y](c.md)\n\n[ref]: a.md\n";
+        let by_ref = Document::open(refs);
+        assert_eq!(line_col_target(&by_ref, refs, 3, 3), Some((0, 0)));
+        assert_eq!(line_col_target(&by_ref, refs, 3, 14), Some((0, 1)));
+        assert_eq!(line_col_target(&by_ref, refs, 5, 18), Some((1, 1)));
         // Past the end of a line clamps to it; past the end of the note, the last block.
         assert_eq!(line_col_target(&doc, src, 3, 500).map(|t| t.0), Some(1));
         assert_eq!(line_col_target(&doc, src, 99, 1).map(|t| t.0), Some(last));

@@ -47,6 +47,8 @@ pub(crate) mod float_win;
 mod float_ctl;
 #[path = "linkpreview/list_peek.rs"]
 mod list_peek;
+#[path = "linkpreview/arrival.rs"]
+mod arrival;
 
 use self::prep::{
     DiskPrepResult, PREVIEW_HINT_COL_W, PreparedPreview, PreviewBundle, initial_target_offset,
@@ -181,6 +183,7 @@ pub struct PreviewLoaded {
     pub target_block: Option<usize>,
     pub(crate) target_path: Option<TextPath>,
     pub(crate) hit_highlight: Option<Arc<PeekHitHighlight>>,
+    found: RefCell<HashMap<TextPath, Rc<arrival::Found>>>,
     pub(crate) target_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     align_pending: Rc<Cell<bool>>,
     last_visible: Option<usize>,
@@ -208,11 +211,6 @@ pub(crate) enum PeekLocation {
         col: usize,
         terms: Vec<String>,
         link_text: Option<String>,
-        fallback_heading: Option<String>,
-    },
-    #[allow(dead_code)]
-    Quote {
-        text: String,
         fallback_heading: Option<String>,
     },
 }
@@ -448,6 +446,8 @@ pub struct NotePeek {
     generation: u64,
     /// Counts the times the card closed: each opening fades in afresh.
     pub(super) shown_seq: u64,
+    /// How the mark of the place the card was opened for comes in.
+    arrival: Rc<arrival::Arrival>,
     load_task: Option<Task<()>>,
     upgrade_task: Option<Task<()>>,
     leave_timer: Option<Task<()>>,
@@ -544,6 +544,7 @@ impl NotePeek {
             host,
             generation: 0,
             shown_seq: 0,
+            arrival: arrival::Arrival::settled(),
             load_task: None,
             upgrade_task: None,
             leave_timer: None,
@@ -843,7 +844,6 @@ impl NotePeek {
                             PeekHitHighlight::Backlink { link_text, .. } => {
                                 format!("backlink({})", link_text.as_deref().unwrap_or(""))
                             }
-                            PeekHitHighlight::Quote(q) => format!("quote({q})"),
                         };
                         format!("{label}:[{}]", ranges.join(","))
                     }
@@ -851,7 +851,6 @@ impl NotePeek {
                     (Some(PeekHitHighlight::Backlink { link_text, .. }), None) => {
                         format!("backlink({}):[]", link_text.as_deref().unwrap_or(""))
                     }
-                    (Some(PeekHitHighlight::Quote(q)), None) => format!("quote({q}):[]"),
                     (None, Some(flat)) if loaded.target_path.is_some() => {
                         format!("anchor:[0..{}]", flat.text.len())
                     }
@@ -899,8 +898,8 @@ impl NotePeek {
             .borrow()
             .rows
             .iter()
-            .find(|(p, _, _)| p.block == block)
-            .map(|(_, b, _)| *b)
+            .find(|(p, ..)| p.block == block)
+            .map(|(_, b, ..)| *b)
     }
 
     #[cfg(feature = "shot")]
@@ -1304,6 +1303,7 @@ impl NotePeek {
         self.pending_restore_scroll = None;
         self.generation = self.generation.wrapping_add(1);
         let gen_id = self.generation;
+        self.arrival = arrival::Arrival::at_place(self.visible);
         let rel = preview_path_label(&req.path, req.library_root.as_deref());
         let path_label = if matches!(req.source, PeekSourceKind::ProseLink { .. }) {
             let href_path = req.path.to_string_lossy();
@@ -1392,6 +1392,7 @@ impl NotePeek {
         self.pending_restore_scroll = None;
         self.generation = self.generation.wrapping_add(1);
         let gen_id = self.generation;
+        self.arrival = arrival::Arrival::at_place(self.visible);
         self.href = Some((host_file.to_path_buf(), hit.dest.clone()));
         if !keep_pinned {
             self.placement = placement;
@@ -1507,6 +1508,7 @@ impl NotePeek {
                 target_block: None,
                 target_path: None,
                 hit_highlight: None,
+                found: RefCell::default(),
                 target_bounds: Rc::new(Cell::new(None)),
                 align_pending: Rc::new(Cell::new(false)),
                 last_visible: None,
@@ -1783,6 +1785,7 @@ impl NotePeek {
             target_block: prepared.target_block,
             target_path: prepared.target_path,
             hit_highlight: prepared.hit_highlight,
+            found: RefCell::default(),
             target_bounds: Rc::new(Cell::new(None)),
             align_pending: Rc::new(Cell::new(false)),
             last_visible: None,
@@ -1928,6 +1931,7 @@ impl NotePeek {
             target_block: full.target_block,
             target_path: full.target_path,
             hit_highlight: full.hit_highlight,
+            found: RefCell::default(),
             target_bounds: Rc::new(Cell::new(None)),
             align_pending: Rc::new(Cell::new(!prev_user_scrolled && old.target_path.is_some())),
             last_visible: None,
@@ -2250,6 +2254,7 @@ impl NotePeek {
             loaded.align_pending.set(false);
             // Rows folded away paint nothing that would replace their texts.
             loaded.painted_flats.borrow_mut().rows.clear();
+            loaded.target_bounds.set(None);
             loaded.list.remeasure();
             cx.notify();
         }
@@ -2260,6 +2265,9 @@ impl NotePeek {
             let next = !loaded.details_folds.get(path).copied().unwrap_or(default_folded);
             loaded.details_folds.insert(path.clone(), next);
             loaded.painted_flats.borrow_mut().rows.retain(|(p, ..)| p.block != path.block);
+            if loaded.target_block == Some(path.block) {
+                loaded.target_bounds.set(None);
+            }
             if path.block < loaded.list.item_count() {
                 loaded.list.remeasure_items(path.block..path.block + 1);
             }
