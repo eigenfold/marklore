@@ -1443,7 +1443,7 @@ mod suite {
     fn prepared_preview_at_size_recomputes_hints_when_only_line_height_changes() {
         let text = "Paragraph text spanning enough words to make multiple lines in the preview card.\n\n".repeat(20);
         let prepared = super::super::prep::prepare_preview_payload(
-            PathBuf::from("lh.md"),
+            std::path::PathBuf::from("lh.md"),
             None,
             text,
             false,
