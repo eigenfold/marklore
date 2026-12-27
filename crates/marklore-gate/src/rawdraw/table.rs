@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::rc::Weak;
 
+use gpui::{AvailableSpace, Style};
 use marklore_core::cell::CellTexts;
 use marklore_core::rawview::TableView;
 

@@ -564,7 +564,7 @@ impl Editor {
                 crate::editsplit::PreviewLocation::Text { path, .. } => pin(path, row_of(path)),
                 crate::editsplit::PreviewLocation::Block {
                     path,
-                    kind: crate::editsplit::LocatedBlockKind::TableCell(r, _),
+                    kind: marklore_core::srcmap::LocatedBlockKind::TableCell(r, _),
                 } => pin(path, Some(*r)),
                 _ => {}
             }
