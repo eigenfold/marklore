@@ -110,11 +110,19 @@ pub(crate) struct SortedTable {
     pub order: Rc<RowOrder>,
 }
 
-/// The tables shown sorted, by where they are, with the text they had when
-/// sorted.
+/// A table shown sorted, with the text it had when sorted, and which of the
+/// tables of that text in the note it is, counted from 0, of how many.
+struct Sort {
+    text: String,
+    nth: usize,
+    of: usize,
+    rows: Rc<SortedTable>,
+}
+
+/// The tables shown sorted, by where they are.
 #[derive(Default)]
 pub(crate) struct TableSorts {
-    sorted: HashMap<TextPath, (String, Rc<SortedTable>)>,
+    sorted: HashMap<TextPath, Sort>,
     version: u64,
 }
 
@@ -125,30 +133,52 @@ impl TableSorts {
     }
 
     /// Called with each new revision of the note (`Editor::bump_rev`): a sort
-    /// stays with the text that was sorted. Where that is no longer the table
-    /// at its place, it goes to the table that has it now; when there is none
-    /// the table changed, and is shown in its own order from now on, an undo
-    /// back to the sorted text included (Electron draws it anew).
+    /// stays with its table while that has the text that was sorted. As many
+    /// tables of that text as before are the same ones, in the same order.
+    /// With more or fewer it is the one at the old place; when that is
+    /// another table now, the sort ends, and an undo does not bring it back
+    /// (Electron draws a changed table anew).
     pub(crate) fn follow(&mut self, doc: &Document) {
-        let stays = |path: &TextPath, text: &str| source_of(doc, path) == Some(text);
-        let mut left: Vec<TextPath> =
-            self.sorted.iter().filter(|(path, (text, _))| !stays(path, text)).map(|(path, _)| path.clone()).collect();
-        if left.is_empty() {
-            return;
+        let mut changed = false;
+        for (path, sort) in std::mem::take(&mut self.sorted) {
+            let tables = tables_of(doc, &sort.text);
+            let nth = if tables.len() == sort.of { Some(sort.nth) } else { tables.iter().position(|at| *at == path) };
+            let Some(nth) = nth else {
+                changed = true;
+                continue;
+            };
+            changed |= tables[nth] != path;
+            self.sorted.insert(tables[nth].clone(), Sort { nth, of: tables.len(), ..sort });
         }
-        // Tables of one text keep their order in the note.
-        left.sort();
-        let moved: Vec<_> = left.iter().filter_map(|path| self.sorted.remove(path)).collect();
-        for (text, rows) in moved {
-            let now = walk_blocks(doc, |path, _, _| {
-                (stays(path, &text) && !self.sorted.contains_key(path)).then(|| path.clone())
-            });
-            if let Some(path) = now {
-                self.sorted.insert(path, (text, rows));
+        if changed {
+            self.version += 1;
+        }
+    }
+
+    /// Shows the table at `path`, whose text is `text`, sorted as `rows`, or
+    /// in its own order.
+    fn set(&mut self, doc: &Document, path: &TextPath, text: String, rows: Option<SortedTable>) {
+        self.sorted.remove(path);
+        if let Some(rows) = rows {
+            let tables = tables_of(doc, &text);
+            if let Some(nth) = tables.iter().position(|at| at == path) {
+                self.sorted.insert(path.clone(), Sort { text, nth, of: tables.len(), rows: Rc::new(rows) });
             }
         }
         self.version += 1;
     }
+}
+
+/// Where the tables written as `text` are, in the order of the note.
+fn tables_of(doc: &Document, text: &str) -> Vec<TextPath> {
+    let mut tables = Vec::new();
+    walk_blocks(doc, |path, block, _| {
+        if matches!(block, Block::Raw { kind: RawKind::Table, source } if source == text) {
+            tables.push(path.clone());
+        }
+        None::<()>
+    });
+    tables
 }
 
 pub(crate) fn source_of<'a>(doc: &'a Document, table: &TextPath) -> Option<&'a str> {
@@ -190,7 +220,7 @@ pub(crate) fn cell_group(table: &TextPath, column: usize) -> SharedString {
 impl Editor {
     /// How the table at `table` is shown sorted, if it is.
     pub(crate) fn sorted_rows(&self, table: &TextPath) -> Option<Rc<SortedTable>> {
-        self.table_sorts.sorted.get(table).map(|(_, rows)| Rc::clone(rows))
+        self.table_sorts.sorted.get(table).map(|sort| Rc::clone(&sort.rows))
     }
 
     /// The body rows of the table at `table` in the order shown, if sorted.
@@ -208,13 +238,12 @@ impl Editor {
         }
         let body: Vec<Vec<String>> = grid.cells[1..].iter().map(|row| row.iter().map(|c| cell_text(c)).collect()).collect();
         let now = self.sorted_rows(table).map(|s| (s.column, s.direction));
-        if let Some(SortedRows { column, direction, order }) = click(&body, now, column) {
-            let sorted = SortedTable { column, direction, order: Rc::new(RowOrder::new(order)) };
-            self.table_sorts.sorted.insert(table.clone(), (source, Rc::new(sorted)));
-        } else {
-            self.table_sorts.sorted.remove(table);
-        }
-        self.table_sorts.version += 1;
+        let sorted = click(&body, now, column).map(|SortedRows { column, direction, order }| SortedTable {
+            column,
+            direction,
+            order: Rc::new(RowOrder::new(order)),
+        });
+        self.table_sorts.set(&self.doc, table, source, sorted);
         // Cells selected across rows would no longer be one block of cells.
         if self.cells.sel.as_ref().is_some_and(|s| s.table == *table) {
             self.cells.sel = None;
@@ -319,32 +348,63 @@ mod tests {
     const NAMES: &str = "| N |\n| --- |\n| c |\n| a |\n| b |\n";
     const OTHER: &str = "| M |\n| --- |\n| z |\n| x |\n| y |\n";
 
+    /// Shows the table `NAMES` at block `at` sorted.
+    fn sort_names(sorts: &mut TableSorts, doc: &Document, at: usize) {
+        let path = TextPath::top(at);
+        let text = source_of(doc, &path).expect("the table").to_string();
+        let rows = SortedTable { column: 0, direction: Direction::Ascending, order: Rc::new(RowOrder::new(vec![1, 2, 0])) };
+        sorts.set(doc, &path, text, Some(rows));
+    }
+
+    /// The tables shown sorted once the note is `doc`.
+    fn sorted(doc: &Document, sorts: &mut TableSorts) -> Vec<TextPath> {
+        sorts.follow(doc);
+        let mut paths: Vec<_> = sorts.sorted.keys().cloned().collect();
+        paths.sort();
+        paths
+    }
+
     /// A sort goes where its table goes, into another block too, and away
     /// with the text that was sorted.
     #[test]
     fn a_sort_follows_its_table() {
-        let sorted = |doc: &Document, sorts: &mut TableSorts| -> Vec<TextPath> {
-            sorts.follow(doc);
-            let mut paths: Vec<_> = sorts.sorted.keys().cloned().collect();
-            paths.sort();
-            paths
-        };
         let doc = Document::open(&format!("Text\n\n{NAMES}"));
-        let rows = SortedTable { column: 0, direction: Direction::Ascending, order: Rc::new(RowOrder::new(vec![1, 2, 0])) };
         let mut sorts = TableSorts::default();
-        let text = source_of(&doc, &TextPath::top(1)).expect("the table").to_string();
-        sorts.sorted.insert(TextPath::top(1), (text, Rc::new(rows)));
+        sort_names(&mut sorts, &doc, 1);
         assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(1)]);
-        assert_eq!(sorts.version(), 0);
+        assert_eq!(sorts.version(), 1);
         // Another table at its old place, before and after its new one.
         assert_eq!(sorted(&Document::open(&format!("{NAMES}\n{OTHER}")), &mut sorts), [TextPath::top(0)]);
         assert_eq!(sorted(&Document::open(&format!("{OTHER}\n{NAMES}")), &mut sorts), [TextPath::top(1)]);
-        assert_eq!(sorts.version(), 2);
+        assert_eq!(sorts.version(), 3);
         let quoted = Document::open(&format!("> {}\n", NAMES.trim_end().replace('\n', "\n> ")));
         let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(0) };
         assert_eq!(sorted(&quoted, &mut sorts), [inside]);
         assert!(sorted(&Document::open(OTHER), &mut sorts).is_empty());
-        assert_eq!(sorts.version(), 4);
+        assert_eq!(sorts.version(), 5);
+    }
+
+    /// Of two tables with the same text, the one that was sorted is sorted.
+    #[test]
+    fn a_sort_does_not_go_to_a_table_of_the_same_text() {
+        let both = Document::open(&format!("{NAMES}\n{NAMES}"));
+        for (at, other) in [(0, 1), (1, 0)] {
+            let mut sorts = TableSorts::default();
+            sort_names(&mut sorts, &both, at);
+            // With a paragraph before them both have another place.
+            assert_eq!(sorted(&Document::open(&format!("Text\n\n{NAMES}\n{NAMES}")), &mut sorts), [TextPath::top(at + 1)]);
+            assert_eq!(sorted(&both, &mut sorts), [TextPath::top(at)]);
+            // A letter in the other one, and back again.
+            let mut tables = [NAMES; 2];
+            tables[other] = OTHER;
+            assert_eq!(sorted(&Document::open(&tables.join("\n")), &mut sorts), [TextPath::top(at)]);
+            assert_eq!(sorted(&both, &mut sorts), [TextPath::top(at)]);
+            // A letter in the sorted one: neither is sorted then.
+            let mut tables = [NAMES; 2];
+            tables[at] = OTHER;
+            assert!(sorted(&Document::open(&tables.join("\n")), &mut sorts).is_empty());
+            assert!(sorted(&both, &mut sorts).is_empty());
+        }
     }
 
     /// A sorted table moves up and another takes its place: what is drawn is
