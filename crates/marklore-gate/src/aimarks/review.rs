@@ -125,6 +125,16 @@ enum CachedBody {
     Source(SourceDoc),
 }
 
+impl CachedBody {
+    fn row_count(&self) -> usize {
+        match self {
+            CachedBody::Revise { revise, .. } => revise.rows.len(),
+            CachedBody::Compare(cmp) => cmp.cards.len(),
+            CachedBody::Source(src) => src.items.len(),
+        }
+    }
+}
+
 struct CachedView {
     key: CacheKey,
     look: RowLook,
@@ -215,7 +225,7 @@ impl ActiveReview {
         let states = state.states_for(&self.proposal_id, self.items());
         let colors = review_colors(pp);
         let is_note = self.kind == ProposalKind::Note;
-        let (body, row_count, change_row, change_kinds) = match self.render {
+        let (body, change_row, change_kinds) = match self.render {
             RenderKind::Rendered if is_note || self.scope == ScopeKind::Full => {
                 let revise = review_doc::build_revise_doc(
                     &self.before_unix,
@@ -228,7 +238,6 @@ impl ActiveReview {
                 let last_visible = (0..revise.doc.blocks.len())
                     .rev()
                     .find(|&b| !revise.footnotes.is_def_block(b));
-                let row_count = revise.rows.len();
                 let change_row = revise.change_row.clone();
                 let change_kinds = revise.change_kinds.clone();
                 (
@@ -237,7 +246,6 @@ impl ActiveReview {
                         places,
                         last_visible,
                     },
-                    row_count,
                     change_row,
                     change_kinds,
                 )
@@ -250,10 +258,9 @@ impl ActiveReview {
                     &states,
                     &colors,
                 );
-                let row_count = cmp.cards.len();
-                let change_row = (0..row_count).collect();
+                let change_row = (0..cmp.cards.len()).collect();
                 let change_kinds = cmp.cards.iter().map(|c| c.kind).collect();
-                (CachedBody::Compare(cmp), row_count, change_row, change_kinds)
+                (CachedBody::Compare(cmp), change_row, change_kinds)
             }
             RenderKind::Source => {
                 let whole = is_note || self.scope == ScopeKind::Full;
@@ -265,12 +272,12 @@ impl ActiveReview {
                     whole,
                     is_note,
                 );
-                let row_count = src.items.len();
                 let change_row = src.change_item.clone();
                 let change_kinds = src.change_kinds.clone();
-                (CachedBody::Source(src), row_count, change_row, change_kinds)
+                (CachedBody::Source(src), change_row, change_kinds)
             }
         };
+        let row_count = body.row_count();
         let same_rows = guard.as_ref().filter(|old| {
             old.row_count == row_count && old.key.render == key.render && old.key.scope == key.scope
         });
@@ -293,7 +300,8 @@ impl ActiveReview {
     }
 
     /// Has the rows measured again whose changes got another answer: the answer is told in the
-    /// row. Till then each is as tall as it was, with what the answer adds or takes.
+    /// row. Till then each is as tall as it was, with what the answer adds or takes. The others
+    /// keep their heights and the page its place.
     fn measure_answered(&self, old: &CachedView, body: &CachedBody, states: &[ChangeState], look: RowLook) {
         let answered: Vec<usize> = (0..old.row_count)
             .filter(|&row| changes_of_row(body, row).iter().any(|&c| old.states.get(c) != states.get(c)))
@@ -302,19 +310,13 @@ impl ActiveReview {
             return;
         }
         self.stop_scrolling();
-        let was = pane::estimate_rows(&old.body, look);
-        let mut heights = pane::estimate_rows(body, look);
-        for &row in &answered {
-            if let Some((_, height)) = self.list.item_span(row) {
-                heights[row] = height + heights[row] - was[row];
-            }
+        for row in answered {
+            let height = pane::estimate_row(body, look, row);
+            let height = self.list.item_span(row).map_or(height, |(_, shown)| {
+                shown + height - pane::estimate_row(&old.body, look, row)
+            });
+            self.list.remeasure_item_as(row, height);
         }
-        let top = self.list.logical_scroll_top();
-        for &row in &answered {
-            self.list.splice(row..row + 1, 1);
-        }
-        self.list.scroll_to(top);
-        set_item_height_hints(&self.list, heights);
     }
 
     /// The row the current change leads to.
@@ -324,23 +326,16 @@ impl ActiveReview {
         cache.change_row.get(self.at).copied().filter(|&row| row < cache.row_count)
     }
 
-    /// Whether `row` is reached over rows whose height is measured, not estimated.
-    fn is_near(&self, row: usize) -> bool {
-        (self.list.logical_scroll_top().item_ix..=row).all(|ix| self.list.bounds_for_item(ix).is_some())
-    }
-
+    /// Scrolls no further than it takes to show a row that is on screen, with the heights the
+    /// rows have once they are laid out: an answer may just have made one taller. A row further
+    /// off goes to the top of the pane.
     fn reveal_current(&self) {
-        if let Some(row) = self.current_row() {
-            self.reveal(row, self.is_near(row));
-        }
-    }
-
-    /// Scrolls no further than it takes to show a `near` row. One further off goes to the top of
-    /// the pane: estimated heights on the way could leave it outside.
-    fn reveal(&self, row: usize, near: bool) {
+        let Some(row) = self.current_row() else {
+            return;
+        };
         self.stop_scrolling();
-        if near {
-            self.list.scroll_to_reveal_item(row);
+        if self.list.laid_out_item_range().contains(&row) {
+            self.list.scroll_to_reveal_measured_item(row);
         } else {
             self.list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.0) });
         }
@@ -1191,15 +1186,11 @@ impl Proposals {
             keep,
         );
         active.at = next_at;
-        if let Some(row) = active.current_row() {
-            // Asked before the answered rows lose their measured heights.
-            let near = active.is_near(row);
-            let look = active.cache.borrow().as_ref().map(|cache| cache.look);
-            if let Some(look) = look {
-                active.sync_cache(&self.state, look);
-            }
-            active.reveal(row, near);
+        let look = active.cache.borrow().as_ref().map(|cache| cache.look);
+        if let Some(look) = look {
+            active.sync_cache(&self.state, look);
         }
+        active.reveal_current();
         cx.notify();
         all_decided.then_some(pid)
     }
@@ -3205,6 +3196,151 @@ mod tests {
         assert!(shown > open + px(space::S4), "{shown:?} after {open:?}");
         assert!((shown - counted).abs() < px(2.0), "{shown:?} for {counted:?}");
         assert_eq!(list.logical_scroll_top(), top, "the next change is on screen");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shows the open review in the other look and draws it.
+    #[cfg(feature = "shot")]
+    fn show_as(shell: &Entity<Shell>, vcx: &mut gpui::VisualTestContext, render: RenderKind, scope: ScopeKind) {
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.set_proposal_look(Some(render), Some(scope), cx)));
+        vcx.run_until_parked();
+    }
+
+    /// Accepts the current change, and says what `see` finds before the window is drawn again.
+    #[cfg(feature = "shot")]
+    fn accept_current<R>(shell: &Entity<Shell>, vcx: &mut gpui::VisualTestContext, see: impl FnOnce() -> R) -> R {
+        vcx.update(|_, cx| {
+            let proposals = shell.read(cx).ai_marks.proposals.clone();
+            proposals.update(cx, |p, cx| {
+                p.stage_one(Verdict::Accept, None, false, cx);
+                see()
+            })
+        })
+    }
+
+    /// The label of an answer makes the head of a card as tall as itself, which a card that is not
+    /// drawn again yet counts with.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_answer_is_in_the_height_of_the_head_of_its_card() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-head-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "Alpha line.\n\nBeta line.\n",
+            &[&[("Alpha line.", "Alpha revised."), ("Beta line.", "Beta revised.")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        show_as(&shell, vcx, RenderKind::Rendered, ScopeKind::Changes);
+        let open = list.item_span(0).expect("a height").1;
+        let counted = accept_current(&shell, vcx, || list.item_span(0).expect("a height").1);
+        draw_again(vcx);
+        let shown = list.bounds_for_item(0).expect("the card is laid out").size.height;
+        assert!(shown > open, "{shown:?} after {open:?}");
+        assert!((shown - counted).abs() < px(1.0), "{shown:?} for {counted:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The label of an answer takes room from the first source line of its change. The next change
+    /// stays in view when that line then wraps once more, though it stood at the end of the pane.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_next_change_stays_in_view_when_an_answer_wraps_a_source_line() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-wrap-{}", std::process::id()));
+        // So many lines that the room the label takes from each comes to more than one.
+        let long = ["a"; 1500].join(" ");
+        let filler: String = (0..60).map(|i| format!("Filler {i}.\n\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &format!("{long}\n\nBeta line.\n\n{filler}"),
+            &[&[(long.as_str(), "Short."), ("Beta line.", "Beta revised.")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        show_as(&shell, vcx, RenderKind::Source, ScopeKind::Full);
+        let next = vcx.update(|_, cx| {
+            let p = shell.read(cx).ai_marks.proposals.read(cx);
+            let cache = p.active.as_ref().unwrap().cache.borrow();
+            cache.as_ref().unwrap().change_row[1]
+        });
+        let place = || (list.bounds_for_item(next).expect("the row is laid out"), list.viewport_bounds());
+        let tall = px(1600.0);
+        vcx.simulate_resize(size(px(1000.0), tall));
+        draw_again(vcx);
+        let (row, view) = place();
+        // The window ends a pixel below the next change.
+        vcx.simulate_resize(size(px(1000.0), tall + px(1.0) - (view.bottom() - row.bottom())));
+        draw_again(vcx);
+        let open = list.item_span(0).expect("a height").1;
+        let (row, view) = place();
+        assert!(row.bottom() <= view.bottom() && view.bottom() - row.bottom() < px(3.0), "{row:?} in {view:?}");
+
+        let counted = accept_current(&shell, vcx, || list.item_span(0).expect("a height").1);
+        assert!(counted > open + px(space::S3), "{counted:?} after {open:?}");
+        draw_again(vcx);
+        let shown = list.item_span(0).expect("a height").1;
+        assert!(shown > open + px(space::S3), "{shown:?} after {open:?}");
+        let (row, view) = place();
+        assert!(row.top() >= view.top() && row.bottom() <= view.bottom() + px(1.0), "{row:?} in {view:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer looks at the height of the row that tells it, before it and after, and at no
+    /// other, however long the page is. The rows on screen keep theirs.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_answer_estimates_only_its_own_row() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-one-{}", std::process::id()));
+        let items: String = (0..400).map(|i| format!("- Item {i}\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &items,
+            &[&[("Item 2\n", "Item two\n"), ("Item 5\n", "Item five\n")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        pane::ESTIMATES.with(|n| n.set(0));
+        accept_current(&shell, vcx, || {
+            assert_eq!(pane::ESTIMATES.with(|n| n.get()), 2);
+            assert!(list.bounds_for_item(2).is_none(), "the answered row is measured again");
+            assert!((3..=6).all(|row| list.bounds_for_item(row).is_some()), "the others are not");
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A change off the screen comes to the top of the pane, also when every row on the way has
+    /// been measured.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_change_off_the_screen_comes_to_the_top_over_measured_rows_too() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-seen-{}", std::process::id()));
+        let items: String = (0..200).map(|i| format!("- Item {i}\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &items,
+            &[&[("Item 2\n", "Item two\n"), ("Item 150\n", "Item changed\n")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        for item_ix in (0..=150).rev().step_by(10).chain([2]) {
+            list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.0) });
+            draw_again(vcx);
+        }
+        assert!((2..=150).all(|row| list.bounds_for_item(row).is_some()), "every row on the way is measured");
+
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.go_proposal_change(1, cx)));
+        vcx.run_until_parked();
+        let row = list.bounds_for_item(150).expect("the row is laid out");
+        let view = list.viewport_bounds();
+        assert!((row.top() - view.top()).abs() < px(1.0), "{row:?} in {view:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

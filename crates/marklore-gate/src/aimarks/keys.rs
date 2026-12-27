@@ -50,13 +50,32 @@ pub(crate) fn bar_color_for(kind: ChangeKind, rejected: bool, pp: &ProposalPalet
     }
 }
 
+/// What the pill of an answered change says.
+pub(crate) fn state_label(state: ChangeState) -> Option<&'static str> {
+    match state {
+        ChangeState::Pending => None,
+        ChangeState::Accepted => Some(marklore_core::i18n::t("已接受")),
+        ChangeState::Rejected => Some(marklore_core::i18n::t("已拒绝")),
+    }
+}
+
+/// The estimated width of the pill that says `label`, and its height.
+pub(crate) fn pill_size_hint(label: &str) -> (f32, f32) {
+    let xs = crate::shell_style::ui_scale().xs;
+    (
+        space::S2 * 2.0 + crate::sections::text_width_hint(label, xs.size),
+        space::INSET_HAIR * 2.0 + xs.line_height,
+    )
+}
+
 pub(crate) fn state_pill(state: ChangeState, cx: &App) -> Option<gpui::AnyElement> {
+    let label = state_label(state)?;
     let pp = theme::proposal_palette();
     let xs = crate::shell_style::ui_scale().xs;
-    let (label, bg, ink) = match state {
-        ChangeState::Pending => return None,
-        ChangeState::Accepted => (marklore_core::i18n::t("已接受"), pp.add_bg, pp.add_ink),
-        ChangeState::Rejected => (marklore_core::i18n::t("已拒绝"), pp.dropped_bg, pp.dropped_ink),
+    let (bg, ink) = if state == ChangeState::Accepted {
+        (pp.add_bg, pp.add_ink)
+    } else {
+        (pp.dropped_bg, pp.dropped_ink)
     };
     Some(
         div()

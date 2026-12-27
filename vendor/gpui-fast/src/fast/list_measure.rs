@@ -26,6 +26,7 @@
 //! reveal waits for the next prepaint, which lays out the item and those before
 //! it, back from it, until they fill the viewport, and puts the item at the
 //! bottom edge from those exact heights ([`resolve_pending_reveal`]).
+//! `scroll_to_reveal_measured_item` leaves every reveal to it.
 //!
 //! Unchanged: the first measurement, `reset`, `remeasure` and
 //! `remeasure_items` still measure every item in one frame (a full measurement
@@ -36,9 +37,10 @@
 //! The list calls in here from hooks in `elements/list.rs`:
 //! [`defers_width_change`] where a width change would forget every height,
 //! [`begin_prepaint`] and [`end_prepaint`] around the layout of its items,
-//! [`defer_reveal`] in `scroll_to_reveal_item`, [`forget_reveal`] where its
-//! items or its scroll position change, and [`end_deferred`] when every item
-//! has been measured.
+//! [`defer_reveal`] in `scroll_to_reveal_item`, [`reveal_measured`] in
+//! `scroll_to_reveal_measured_item`, [`forget_reveal`] where its items or its
+//! scroll position change, and [`end_deferred`] when every item has been
+//! measured.
 
 use std::time::Duration;
 
@@ -90,7 +92,8 @@ pub(crate) struct DeferredMeasure {
     /// frame.
     pub(crate) budget: Duration,
     /// An item `scroll_to_reveal_item` is to reveal while estimated heights
-    /// lie before it: the next prepaint measures back from it and places it.
+    /// lie before it, or `scroll_to_reveal_measured_item` in any case: the next
+    /// prepaint measures back from it and places it.
     pending_reveal: Option<usize>,
     /// The items as they were before the width change of this frame, whose
     /// heights the others' estimates are scaled from once this frame's items
@@ -534,8 +537,14 @@ pub(crate) fn defer_reveal(state: &mut StateInner, ix: usize) -> bool {
     if state.fast_measure.next.is_none() || ix <= state.logical_scroll_top().item_ix {
         return false;
     }
-    state.fast_measure.pending_reveal = Some(ix);
+    reveal_measured(state, ix);
     true
+}
+
+/// marklore: leaves the reveal of item `ix` to the next prepaint, which
+/// measures back from it.
+pub(crate) fn reveal_measured(state: &mut StateInner, ix: usize) {
+    state.fast_measure.pending_reveal = Some(ix);
 }
 
 /// Scales the estimates of the items still unmeasured after a width change by
@@ -678,7 +687,9 @@ fn replace_items(state: &mut StateInner, replacements: Vec<(usize, ListItem)>) {
 /// Places the item `scroll_to_reveal_item` left to reveal at the bottom of the
 /// viewport, as that method does, from heights measured now: the item and
 /// those before it are laid out, back from it, until they fill the viewport,
-/// rather than trusting the estimates a width change left.
+/// rather than trusting the estimates a width change left. An item that is
+/// fully visible already moves nothing, and one taller than the viewport is
+/// placed at its top.
 fn resolve_pending_reveal(
     state: &mut StateInner,
     bounds: Bounds<Pixels>,
@@ -738,7 +749,11 @@ fn resolve_pending_reveal(
         if height >= remaining {
             start = ListOffset {
                 item_ix,
-                offset_in_item: height - remaining.max(px(0.)),
+                offset_in_item: if item_ix == ix {
+                    px(0.)
+                } else {
+                    height - remaining.max(px(0.))
+                },
             };
             break;
         }
@@ -753,7 +768,7 @@ fn resolve_pending_reveal(
     measured.reverse();
     replace_items(state, measured);
 
-    if start.item_ix >= scroll_top.item_ix {
+    if (start.item_ix, start.offset_in_item) > (scroll_top.item_ix, scroll_top.offset_in_item) {
         state.set_scroll_anchor(Some(start), crate::fast::layers::lists::Scroll::Jump);
     }
 }
