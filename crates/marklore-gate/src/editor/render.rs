@@ -6,7 +6,7 @@ impl Editor {
         let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
         let col_w = crate::settings::current().column_width_px(font_px);
         let top_inset = f32::from(self.note_top_inset).max(Self::breadcrumb_bar_height());
-        let footnotes = crate::preview_prep::footnotes_now(self);
+        let footnotes = crate::linkpreview::footnotes_now(self);
         let is_read = self.modes.is_read();
         let last_visible = (0..self.doc.blocks.len())
             .rev()
