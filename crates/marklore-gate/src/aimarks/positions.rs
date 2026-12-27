@@ -204,14 +204,9 @@ impl Positions {
         })
     }
 
-    /// Where the items of the list at `block` stand, each from its marker to the next item's.
-    pub fn items(&self, block: usize) -> Vec<Range<usize>> {
-        self.list_items(block).0
-    }
-
-    /// Where the items of the list at `block` stand, and the text parts of each item: the slices
-    /// between item starts and ends at any depth, with trailing line breaks trimmed so blank lines
-    /// between items belong to no item.
+    /// Where the items of the list at `block` stand, each from its marker to the next item's, and
+    /// the text parts of each: the slices between the starts of the blocks in it at any depth,
+    /// with trailing line breaks trimmed so blank lines between them belong to none.
     pub fn list_items(&self, block: usize) -> (Vec<Range<usize>>, Vec<Vec<Range<usize>>>) {
         let Some(span) = self.blocks.get(block).and_then(Clone::clone) else {
             return (Vec::new(), Vec::new());
@@ -225,7 +220,16 @@ impl Positions {
         for (event, range) in Parser::new_ext(src, marklore_core::read::options()).into_offset_iter() {
             match event {
                 Event::Start(tag) => {
-                    if matches!(tag, Tag::Item) {
+                    if matches!(
+                        tag,
+                        Tag::Item
+                            | Tag::Paragraph
+                            | Tag::Heading { .. }
+                            | Tag::BlockQuote(_)
+                            | Tag::CodeBlock(_)
+                            | Tag::HtmlBlock
+                            | Tag::Table(_)
+                    ) {
                         let abs = span.start + range.start;
                         if depth == 1 {
                             starts.push(abs);
@@ -817,9 +821,9 @@ mod tests {
     fn the_items_of_a_list_are_found_with_their_markers() {
         let md = "Before.\n\n- [ ] one\n  - inner\n- [x] two\n\n  more\n- three\n\nAfter.\n";
         let map = Positions::new(&Document::open(md));
-        let items: Vec<&str> = map.items(1).into_iter().map(|r| &md[r]).collect();
+        let items: Vec<&str> = map.list_items(1).0.into_iter().map(|r| &md[r]).collect();
         assert_eq!(items, ["- [ ] one\n  - inner\n", "- [x] two\n\n  more\n", "- three"]);
-        assert!(map.items(0).is_empty());
+        assert!(map.list_items(0).0.is_empty());
     }
 
     /// The passage of `md` that selecting `shown` in the block at `path` gives,

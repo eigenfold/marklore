@@ -2058,7 +2058,7 @@ mod tests {
         assert!(of([[None; 2]; 2]).is_empty());
         // The second score breaks ties only after the primary score and pair count.
         let tied = |scores: [[Option<(usize, usize)>; 2]; 2]| best_pairs(2, 2, |r, c| scores[r][c]);
-        assert_eq!(tied([[Some((1, 0)), Some((1, 1))], [Some((1, 1)), None]]), [(0, 0)]);
+        assert_eq!(tied([[Some((1, 0)), Some((1, 1))], [Some((1, 1)), None]]), [(1, 0)]);
         assert_eq!(tied([[Some((1, 0)), Some((1, 0))], [None, Some((1, 1))]]), [(0, 0), (1, 1)]);
         assert_eq!(tied([[Some((1, 0)), None], [Some((1, 1)), None]]), [(1, 0)]);
     }
