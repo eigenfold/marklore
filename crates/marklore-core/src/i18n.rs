@@ -28,16 +28,17 @@ impl Lang {
     }
 }
 
-/// The active language: one for the process, or one per thread in this crate's unit tests,
-/// which run in parallel and must not see each other's `set_lang`.
+/// The active language: one for the process, or one per thread in unit tests (of the crates
+/// above through the feature `lang-per-thread`), which run in parallel and must not see each
+/// other's `set_lang`.
 #[inline]
 fn with_active_lang<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "lang-per-thread")))]
     {
         static ACTIVE_LANG: AtomicU8 = AtomicU8::new(Lang::Zh as u8);
         f(&ACTIVE_LANG)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "lang-per-thread"))]
     {
         thread_local! {
             static ACTIVE_LANG: AtomicU8 = const { AtomicU8::new(Lang::Zh as u8) };

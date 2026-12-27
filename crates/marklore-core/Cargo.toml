@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# For the unit tests of the crates above, as a dev-dependency only.
+lang-per-thread = []
+
 [dependencies]
 flate2 = "1"
 pulldown-cmark.workspace = true
