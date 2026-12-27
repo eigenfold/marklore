@@ -18,7 +18,7 @@ use crate::doc::Document;
 use crate::edit::{Caret, Flat, Step, TextPath};
 use crate::merge::splices;
 use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
-use crate::rawview::{self, Align, RawView};
+use crate::rawview::{self, Align, RawView, TableView};
 use crate::read::parse_blocks;
 use crate::table::{Cell, Table};
 use crate::write::write_cell;
@@ -171,8 +171,10 @@ pub fn inlines_from_blocks(blocks: &[Block]) -> Vec<Inline> {
 pub struct Grid {
     pub table: Table,
     pub cells: Vec<Vec<Vec<Inline>>>,
-    /// Whether the drawn table (`rawview`) has the same rows and columns, so
-    /// its cells can take a caret.
+    /// The drawn table (`rawview`), when the text is drawn as one.
+    pub view: Option<Rc<TableView>>,
+    /// Whether the drawn table has the same rows and columns, so its cells
+    /// can take a caret.
     pub editable: bool,
 }
 
@@ -183,17 +185,20 @@ thread_local! {
 /// The table `source` reads as (cached by its text and active ref defs: a table is read once,
 /// not once per cell).
 pub fn grid(source: &str) -> Option<Rc<Grid>> {
+    #[cfg(any(test, feature = "test-support"))]
+    table_reads::count();
     let key = (crate::read::active_ref_defs_hash(), crate::read::cjk_emphasis(), source.to_string());
     if let Some(hit) = GRIDS.with(|g| g.borrow().get(&key).cloned()) {
         return hit;
     }
     let made = Table::parse(source).map(|table| {
         let cells = table.rows.iter().map(|r| r.iter().map(|c| cell_inlines(&c.text)).collect()).collect();
-        let editable = match rawview::parse(RawKind::Table, source) {
-            RawView::Table(v) => v.align.len() == table.width() && v.rows.len() + 1 == table.height(),
-            _ => false,
+        let view = match rawview::parse(RawKind::Table, source) {
+            RawView::Table(v) => Some(Rc::new(v)),
+            _ => None,
         };
-        Rc::new(Grid { table, cells, editable })
+        let editable = view.as_ref().is_some_and(|v| v.align.len() == table.width() && v.rows.len() + 1 == table.height());
+        Rc::new(Grid { table, cells, view, editable })
     });
     GRIDS.with(|g| {
         let mut map = g.borrow_mut();
@@ -203,6 +208,26 @@ pub fn grid(source: &str) -> Option<Rc<Grid>> {
         map.insert(key, made.clone());
     });
     made
+}
+
+/// For tests: how often a table was looked up by its text. Each look-up
+/// hashes the whole of it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod table_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        COUNT.set(COUNT.get() + 1);
+    }
+
+    /// The look-ups on this thread since it was last asked.
+    pub fn take() -> usize {
+        COUNT.take()
+    }
 }
 
 /// A table as Electron's tree holds it: each cell's inline content, its
@@ -404,12 +429,50 @@ impl CellRect {
 /// One pasted cell: its inline content, alignment and kind.
 pub type PastedCell = (Vec<Inline>, Align, bool);
 
+/// The cells of one table as the note holds them now (`Document::cell_texts`).
+pub struct CellTexts {
+    cells: LiveCells,
+    ref_defs: Arc<crate::refdefs::RefDefs>,
+}
+
+enum LiveCells {
+    Grid(Rc<Grid>),
+    Tree(Vec<Vec<Vec<Inline>>>),
+}
+
+impl CellTexts {
+    /// The cell at `row`, `col` as flat text.
+    pub fn flat(&self, row: usize, col: usize) -> Option<Flat> {
+        let cells = match &self.cells {
+            LiveCells::Grid(grid) => &grid.cells,
+            LiveCells::Tree(tree) => tree,
+        };
+        Some(Flat::from_inlines_with_refs(cells.get(row)?.get(col)?, &self.ref_defs))
+    }
+
+    /// The cells, when they read otherwise than the table's text.
+    pub fn live(&self) -> Option<&[Vec<Vec<Inline>>]> {
+        match &self.cells {
+            LiveCells::Grid(_) => None,
+            LiveCells::Tree(tree) => Some(tree),
+        }
+    }
+}
+
 impl Document {
     fn table_source(&self, p: &TextPath) -> Option<&str> {
         match self.node(p) {
             Some(Block::Raw { source, kind: RawKind::Table }) => Some(source),
             _ => None,
         }
+    }
+
+    /// The cells kept for the table written as `source`, when that text
+    /// reads otherwise.
+    fn cell_tree(&self, source: &str) -> Option<&Vec<Vec<Vec<Inline>>>> {
+        #[cfg(any(test, feature = "test-support"))]
+        table_reads::count();
+        self.cell_trees.get(source)
     }
 
     /// Rows and columns of the table at `p` (its `cell` aside) when its
@@ -430,9 +493,9 @@ impl Document {
         out
     }
 
-    /// The text of every place of `places_in(block)`, each table parsed once.
+    /// The text of every place of `places_in(block)`, each table looked up once.
     pub fn texts_in(&self, block: usize) -> Vec<(TextPath, Flat)> {
-        let mut table: Option<(TextPath, Vec<Vec<Flat>>)> = None;
+        let mut table: Option<(TextPath, CellTexts)> = None;
         let mut out = Vec::new();
         for place in self.places_in(block) {
             let flat = match place.cell {
@@ -440,9 +503,9 @@ impl Document {
                 Some((row, col)) => {
                     let of = table_of(&place);
                     if table.as_ref().is_none_or(|(read, _)| *read != of) {
-                        table = self.table_cell_flats(&of).map(|cells| (of, cells));
+                        table = self.cell_texts(&of).map(|cells| (of, cells));
                     }
-                    table.as_ref().and_then(|(_, cells)| cells.get(row)?.get(col).cloned())
+                    table.as_ref().and_then(|(_, cells)| cells.flat(row, col))
                 }
             };
             out.extend(flat.map(|flat| (place, flat)));
@@ -453,7 +516,7 @@ impl Document {
     /// The cells of the table at `table` as Electron's tree holds them now.
     fn cells_now(&self, table: &TextPath) -> Option<Vec<Vec<Vec<Inline>>>> {
         let source = self.table_source(table)?;
-        if let Some(t) = self.cell_trees.get(source) {
+        if let Some(t) = self.cell_tree(source) {
             return Some(t.clone());
         }
         let g = crate::read::with_ref_defs_arc(self.ref_defs_arc(), || grid(source)).filter(|g| g.editable)?;
@@ -467,26 +530,24 @@ impl Document {
         Tree::new(&self.table_at(table)?, &self.cells_now(table)?)
     }
 
-    /// Every cell's flat text in the table at `table`, parsed once.
-    pub fn table_cell_flats(&self, table: &TextPath) -> Option<Vec<Vec<Flat>>> {
-        let cells = self.cells_now(table)?;
-        Some(
-            cells
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|cell| Flat::from_inlines_with_refs(cell, self.ref_defs()))
-                        .collect()
-                })
-                .collect(),
-        )
+    /// The texts of the table at `table`, to be read cell by cell: the table
+    /// is looked up once, not once per cell.
+    pub fn cell_texts(&self, table: &TextPath) -> Option<CellTexts> {
+        let source = self.table_source(table)?;
+        let cells = match self.cell_tree(source) {
+            Some(tree) => LiveCells::Tree(tree.clone()),
+            None => LiveCells::Grid(
+                crate::read::with_ref_defs_arc(self.ref_defs_arc(), || grid(source)).filter(|g| g.editable)?,
+            ),
+        };
+        Some(CellTexts { cells, ref_defs: Arc::clone(self.ref_defs_arc()) })
     }
 
     /// The text of the cell at `p` as flat text.
     pub(crate) fn cell_flat(&self, p: &TextPath) -> Option<Flat> {
         let (r, c) = p.cell?;
         let source = self.table_source(&table_of(p))?;
-        if let Some(t) = self.cell_trees.get(source) {
+        if let Some(t) = self.cell_tree(source) {
             return Some(Flat::from_inlines_with_refs(t.get(r)?.get(c)?, self.ref_defs()));
         }
         let g = crate::read::with_ref_defs_arc(self.ref_defs_arc(), || grid(source)).filter(|g| g.editable)?;
@@ -494,20 +555,24 @@ impl Document {
     }
 
     /// The cells of top-level block `block` holding a formula open for
-    /// editing (they close as text blocks do once the caret leaves).
+    /// editing (they close as text blocks do once the caret leaves). Each
+    /// table is looked up once.
     pub fn open_cells(&self, block: usize) -> Vec<TextPath> {
         if !self.blocks.get(block).is_some_and(|e| has_tables(&e.block)) {
             return Vec::new();
         }
-        self.places_in(block)
-            .into_iter()
-            .filter(|p| p.cell.is_some())
-            .filter(|p| {
-                self.table_source(&table_of(p)).and_then(|s| self.cell_trees.get(s)).is_some_and(|t| {
-                    let (r, c) = p.cell.unwrap();
-                    t.get(r).and_then(|row| row.get(c)).is_some_and(|i| i.iter().any(|x| matches!(x, Inline::Text { marks, .. } if marks.src)))
+        let places: Vec<TextPath> = self.places_in(block).into_iter().filter(|p| p.cell.is_some()).collect();
+        places
+            .chunk_by(|a, b| a.steps == b.steps)
+            .filter_map(|table| Some((table, self.cell_tree(self.table_source(&table_of(table.first()?))?)?)))
+            .flat_map(|(table, tree)| {
+                table.iter().filter(move |p| {
+                    p.cell
+                        .and_then(|(r, c)| tree.get(r)?.get(c))
+                        .is_some_and(|i| i.iter().any(|x| matches!(x, Inline::Text { marks, .. } if marks.src)))
                 })
             })
+            .cloned()
             .collect()
     }
 
@@ -529,6 +594,7 @@ impl Document {
         if let Some(Block::Raw { source, .. }) = self.node_mut(table) {
             *source = text;
         }
+        self.table_writes += 1;
     }
 
     /// Keeps what the tree holds that the text `text` written for it cannot
@@ -1223,9 +1289,9 @@ mod tests {
         let mut doc = Document::open("| a | b |\n| - | - |\n| $p|q$ x | y |\n");
         let p = TextPath { block: 0, steps: Vec::new(), cell: Some((1, 0)) };
         assert_eq!(doc.table_cells(&TextPath::top(0)), Some((2, 2)));
-        let flats = doc.table_cell_flats(&TextPath::top(0)).unwrap();
-        assert_eq!(flats.len(), 2);
-        assert_eq!(flats[1][0].atoms, vec![Inline::math("p|q")]);
+        let texts = doc.cell_texts(&TextPath::top(0)).unwrap();
+        assert_eq!(texts.flat(1, 0).unwrap().atoms, vec![Inline::math("p|q")]);
+        assert!(texts.flat(2, 0).is_none());
         assert_eq!(doc.flat(&p).unwrap().atoms, vec![Inline::math("p|q")]);
         let end = doc.flat(&p).unwrap().text.len();
         doc.insert_text(&Caret { path: p.clone(), at: end }, "z");
@@ -1240,6 +1306,26 @@ mod tests {
         assert!(doc.open_cells(0).is_empty());
         assert_eq!(doc.flat(&p).unwrap().atoms, vec![Inline::math("p|q|r")]);
         assert_eq!(doc.save(), "| a | b |\n| - | - |\n| $p|q|r$ xz | y |\n");
+    }
+
+    #[test]
+    fn open_formulas_are_looked_up_once_a_table() {
+        // Two tables in one quote, each with a formula open in its last row.
+        let looked_up = |rows: usize| {
+            let table = format!("> | a | b |\n> | - | - |\n{}> | $x$ | y |\n", "> | 1 | 2 |\n".repeat(rows));
+            let mut doc = Document::open(&format!("{table}>\n> between\n>\n{}", table.replace("$x$", "$z$")));
+            let formulas: Vec<TextPath> = doc.places_in(0).into_iter().filter(|p| p.cell == Some((rows + 1, 0))).collect();
+            assert_eq!(formulas.len(), 2);
+            for p in &formulas {
+                doc.open_formula(p, 0).unwrap();
+            }
+            table_reads::take();
+            assert_eq!(doc.open_cells(0), formulas);
+            table_reads::take()
+        };
+        let few = looked_up(1);
+        assert!(few > 0);
+        assert_eq!(looked_up(200), few);
     }
 
     #[test]

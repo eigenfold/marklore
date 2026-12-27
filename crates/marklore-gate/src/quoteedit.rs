@@ -65,6 +65,9 @@ pub(crate) struct HitEpoch {
     note_top_inset: Pixels,
     settings_rev: u64,
     editable: bool,
+    /// Which rows the list of an index page holds: they come and go with the
+    /// note's text unchanged.
+    index_rows: Option<u64>,
 }
 
 /// Where a painted code body sits (and, when clipped, where its text shows),
@@ -141,7 +144,11 @@ pub(crate) struct DragState {
     pub(crate) before_draw: Option<DragMove>,
     pub(crate) gap_origin: Option<(PointerTarget, gpui::Point<Pixels>)>,
     pub(crate) hit_epoch: Option<HitEpoch>,
+    /// Where the items of the note's list were when they were last painted: by
+    /// the list's item, which on an index page is not the block.
     pub(crate) row_ys: std::collections::HashMap<usize, Pixels>,
+    /// The blocks painted in this frame. The list is busy laying them out when
+    /// they are noted, so their items are looked up once the frame is painted.
     pub(crate) fresh_blocks: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<usize>>>,
     pub(crate) last_scale_factor: f32,
     pub(crate) pending_drag_sample: Option<gpui::Point<Pixels>>,
@@ -2726,6 +2733,7 @@ impl Editor {
             note_top_inset: self.note_top_inset,
             settings_rev: crate::settings::revision(),
             editable: self.editable,
+            index_rows: self.index_view.as_ref().filter(|_| self.is_index_view()).map(|ix| ix.list_rev),
         };
         let d = self.drag_state_mut();
         d.fresh_blocks.borrow_mut().clear();
@@ -2747,7 +2755,7 @@ impl Editor {
         if self.caret.path.block == ix {
             self.active = None;
         }
-        self.table_hits.inner().borrow_mut().retain(|p, _| p.block != ix);
+        self.table_hits.clear_block(ix);
         self.math_edit.hits.borrow_mut().retain(|(p, _)| p.block != ix);
         self.math_edit.atom_hits.borrow_mut().retain(|(p, _)| p.block != ix);
         self.task_hits.borrow_mut().retain(|(p, _, _)| p.block != ix);
@@ -2786,6 +2794,8 @@ impl Editor {
         if after_paint {
             let visible = self.list.laid_out_item_range();
             let fresh = std::mem::take(&mut *self.drag_state().fresh_blocks.borrow_mut());
+            let fresh: std::collections::HashSet<usize> =
+                fresh.into_iter().filter_map(|block| self.block_to_list_item(block)).collect();
             let (next_ys, next_deltas) = compute_after_paint_row_sync(
                 visible,
                 self.list.retained_item_range(),
@@ -2811,17 +2821,21 @@ impl Editor {
                 }
             }
         }
+        // The list moves its items; what they painted is kept by block.
+        let block_of = |item: usize| self.list_item_to_block(item).filter(|&b| self.block_to_list_item(b) == Some(item));
+        let deltas: std::collections::HashMap<usize, Pixels> =
+            deltas.into_iter().filter_map(|(item, dy)| Some((block_of(item)?, dy))).collect();
+        let keep: std::collections::HashSet<usize> = if after_paint {
+            self.drag_state().row_ys.keys().filter_map(|&item| block_of(item)).collect()
+        } else {
+            Default::default()
+        };
         let active_block = self.caret.path.block;
-        let active_in_vis = !after_paint || self.drag_state().row_ys.contains_key(&active_block);
-        let prop_in_vis = !after_paint || self.drag_state().row_ys.contains_key(&0);
+        let active_in_vis = !after_paint || keep.contains(&active_block);
+        let prop_in_vis = !after_paint || keep.contains(&0);
         let last_ix = self.doc.blocks.len().saturating_sub(1);
-        let last_in_vis = !after_paint || self.drag_state().row_ys.contains_key(&last_ix);
+        let last_in_vis = !after_paint || keep.contains(&last_ix);
         if after_paint || !deltas.is_empty() {
-            let keep: std::collections::HashSet<usize> = if after_paint {
-                self.drag_state().row_ys.keys().copied().collect()
-            } else {
-                Default::default()
-            };
             if after_paint {
                 self.painted.retain(|p, _| keep.contains(&p.block));
             }
@@ -2837,22 +2851,7 @@ impl Editor {
                     b.origin.y += dy;
                 }
             }
-            {
-                let mut tables = self.table_hits.inner().borrow_mut();
-                if after_paint {
-                    tables.retain(|p, _| keep.contains(&p.block));
-                }
-                for (p, boxes) in tables.iter_mut() {
-                    if let Some(&dy) = deltas.get(&p.block) {
-                        for r in &mut boxes.rows {
-                            r.origin.y += dy;
-                        }
-                        if let Some(v) = &mut boxes.view {
-                            v.origin.y += dy;
-                        }
-                    }
-                }
-            }
+            self.table_hits.sync_after_scroll(after_paint.then_some(&keep), &deltas);
             let sync_path_vec = |cell: &std::rc::Rc<std::cell::RefCell<Vec<(TextPath, Bounds<Pixels>)>>>| {
                 let mut hits = cell.borrow_mut();
                 if after_paint {
@@ -2989,7 +2988,7 @@ impl Editor {
         let vis = self.list.laid_out_item_range();
         let mut tables = self.table_hits.tables();
         if !vis.is_empty() {
-            tables.retain(|(p, _)| vis.contains(&p.block));
+            tables.retain(|(p, _)| self.block_to_list_item(p.block).is_some_and(|item| vis.contains(&item)));
         }
         tables
     }
@@ -3075,8 +3074,10 @@ mod tests {
             note_top_inset: px(0.0),
             settings_rev: 2,
             editable: true,
+            index_rows: None,
         };
         assert_eq!(base, base);
+        assert_ne!(base, HitEpoch { index_rows: Some(1), ..base });
         assert_ne!(base, HitEpoch { dpr_bits: 1.5f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { list_w_bits: 860.0f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { editable: false, ..base });

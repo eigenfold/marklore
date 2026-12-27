@@ -1193,6 +1193,30 @@ mod drag {
     }
 
     #[test]
+    fn a_row_with_an_open_formula_is_told_by_its_column_and_place() {
+        with_note("| a | b |\n| --- | --- |\n| $x$ $x$ | $x$ |\n", Mode::Edit, |ed, _, cx| {
+            ed.update(cx, |e, cx| {
+                let table = TextPath::top(0);
+                let mut open = |col: usize, nth: usize| {
+                    let cell = TextPath { cell: Some((1, col)), ..table.clone() };
+                    let text = e.doc.flat(&cell).expect("the cell").text;
+                    let (at, _) = text.match_indices(marklore_core::edit::ATOM).nth(nth).expect("a formula");
+                    assert!(e.open_math_inline(cell, at, None, cx));
+                    let (row, content) = e.table_pins_for(&table).preview_row.expect("the row of the formula");
+                    assert_eq!(row, 1);
+                    e.finish_math_pop(false, cx);
+                    content
+                };
+                let (first, second, beside) = (open(0, 0), open(0, 1), open(1, 0));
+                assert_ne!(first, second, "two formulas of one cell");
+                assert_ne!(first, beside, "one formula in two columns");
+                assert_ne!(second, beside);
+                assert_eq!(first, open(0, 0));
+            });
+        });
+    }
+
+    #[test]
     fn crossing_a_cell_and_returning_before_draw_still_selects_cells() {
         with_note("| left | right |\n| --- | --- |\n| alpha | bravo |\n", Mode::Edit, |ed, w, cx| {
             let cell = |col| TextPath { cell: Some((1, col)), ..TextPath::top(0) };

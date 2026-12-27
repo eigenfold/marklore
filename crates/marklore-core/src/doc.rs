@@ -62,6 +62,8 @@ pub struct Document {
     /// otherwise (a formula open for editing, a pasted line break), by the
     /// text written for the table (`cell.rs`).
     pub(crate) cell_trees: crate::cell::CellTrees,
+    /// Counts the writings of a table by its cells (`table_writes`).
+    pub(crate) table_writes: u64,
     /// Document-wide link/image reference definitions (`[id]: url "title"`).
     ref_defs: Arc<RefDefs>,
     /// Raw block currently open for local editing (footnote definition or raw
@@ -154,10 +156,10 @@ impl Document {
                 heading_spans: Vec::new(),
             });
             let blocks = vec![Entry { block: Block::empty_paragraph(), origin: Some(0) }];
-            return Document { lead: bom.to_string(), slots, blocks, tables: Default::default(), cell_trees: Default::default(), ref_defs, open_raw_block: None, html_details_open: Default::default() };
+            return Document { lead: bom.to_string(), slots, blocks, tables: Default::default(), cell_trees: Default::default(), table_writes: 0, ref_defs, open_raw_block: None, html_details_open: Default::default() };
         }
         let blocks = slots.iter().enumerate().map(|(i, s)| Entry { block: s.node.clone(), origin: Some(i) }).collect();
-        Document { lead, slots, blocks, tables: Default::default(), cell_trees: Default::default(), ref_defs, open_raw_block: None, html_details_open: Default::default() }
+        Document { lead, slots, blocks, tables: Default::default(), cell_trees: Default::default(), table_writes: 0, ref_defs, open_raw_block: None, html_details_open: Default::default() }
     }
 
     /// Builds a read-only in-memory document directly from parsed blocks (e.g. footnote preview).
@@ -177,6 +179,7 @@ impl Document {
             blocks,
             tables: Default::default(),
             cell_trees: Default::default(),
+            table_writes: 0,
             ref_defs,
             open_raw_block: None,
             html_details_open: Default::default(),
@@ -234,6 +237,12 @@ impl Document {
 
     pub fn ref_defs_arc(&self) -> &Arc<RefDefs> {
         &self.ref_defs
+    }
+
+    /// Another number after each writing of a table by its cells: opening or
+    /// closing a formula in a cell is one too, though no edit of the note.
+    pub fn table_writes(&self) -> u64 {
+        self.table_writes
     }
 
     pub(crate) fn refresh_ref_defs(&mut self) {

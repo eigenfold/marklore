@@ -12,6 +12,8 @@ workspace = true
 [features]
 # For the unit tests of the crates above, as a dev-dependency only.
 lang-per-thread = []
+# Counts for the tests of the crates above. Not in release builds.
+test-support = []
 
 [dependencies]
 flate2 = "1"

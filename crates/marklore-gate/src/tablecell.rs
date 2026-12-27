@@ -15,17 +15,36 @@
 //! (`handlePaste`). The text itself is edited through the tree
 //! (`marklore_core::cell`).
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, MouseButton, MouseDownEvent, Pixels, TextAlign, Window, div, point, px};
+use gpui::{AnyElement, App, Context, Entity, MouseButton, MouseDownEvent, Pixels, TextAlign, Window, div, point, px};
 use marklore_core::cell::CellRect;
 use marklore_core::edit::{Caret, TextPath};
 use marklore_core::table::TableEdit;
 
 use crate::editor::Editor;
+use crate::rawdraw::{CaretCells, NoteTable};
+use crate::tablesort::RowOrder;
 use crate::textblock::{TextBlock, TextStyle};
 
-/// Draws one cell's text (`rawdraw::CellRenderer`).
+/// Draws one cell's text.
 pub(crate) type CellBox = Box<dyn Fn(usize, usize, &TextStyle, TextAlign, (Pixels, Pixels, Pixels)) -> AnyElement>;
+
+#[derive(IntoElement)]
+struct InlinePopCell {
+    editor: Entity<Editor>,
+    path: TextPath,
+}
+
+impl RenderOnce for InlinePopCell {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.editor
+            .read(cx)
+            .inline_pop_element(&self.path)
+            .unwrap_or_else(|| div().into_any_element())
+    }
+}
 
 /// The cell selection, and the cell a press went down in.
 #[derive(Default)]
@@ -82,7 +101,7 @@ fn is_multi_row_paste(parsed_cells: Option<&[Vec<marklore_core::cell::PastedCell
 fn apply_sorted_selection_paste(
     doc: &mut marklore_core::Document,
     sel: &CellRect,
-    order: &[usize],
+    order: &RowOrder,
     cells: &[Vec<marklore_core::cell::PastedCell>],
 ) -> bool {
     let Some(first_row) = cells.first().filter(|r| !r.is_empty()) else {
@@ -101,7 +120,7 @@ fn apply_sorted_selection_paste(
 /// displayed order (`order`, or written order when `None`).
 pub(crate) fn cell_rect_contains(
     rect: &CellRect,
-    order: Option<&[usize]>,
+    order: Option<&RowOrder>,
     row: usize,
     col: usize,
 ) -> bool {
@@ -120,7 +139,7 @@ pub(crate) fn cell_rect_contains(
 }
 
 /// The written row indices selected by `rect`, in displayed order.
-pub(crate) fn selected_written_rows(rect: &CellRect, order: Option<&[usize]>) -> Vec<usize> {
+pub(crate) fn selected_written_rows(rect: &CellRect, order: Option<&RowOrder>) -> Vec<usize> {
     match order {
         Some(ord) => {
             let a = crate::tablesort::shown_row(ord, rect.anchor.0);
@@ -158,40 +177,62 @@ impl Editor {
             .collect()
     }
 
+    /// The table at `table` as this version of the note has it, for the
+    /// frames that draw it: its text, its cells and how it is sorted are
+    /// looked up once for a version, not once for a frame.
+    pub(crate) fn note_table(&self, table: &TextPath) -> Option<Rc<NoteTable>> {
+        let source = crate::tablesort::source_of(&self.doc, table)?;
+        let version = crate::rawdraw::NoteVersion {
+            doc_rev: self.doc_rev(),
+            table_writes: self.doc.table_writes(),
+            sorts: self.table_sorts.version(),
+            cjk_emphasis: marklore_core::read::cjk_emphasis(),
+        };
+        Some(crate::rawdraw::note_table(&self.table_hits, table, version, || {
+            let (ref_defs, footnotes) = (self.doc.ref_defs_arc().clone(), self.footnotes.clone());
+            crate::rawdraw::with_doc_ctx(Some(ref_defs), Some(footnotes), self.modes.is_read(), || {
+                let cells = self.doc.table_cells(table).zip(self.doc.cell_texts(table));
+                let cells = cells.map(|((rows, cols), texts)| CaretCells { rows, cols, texts: Rc::new(texts) });
+                NoteTable::new(source, cells, self.sorted_rows(table))
+            })
+        }))
+    }
+
     /// The cells of the table at `table` drawn as text blocks taking a caret,
     /// when its cells read as markdown-it reads them.
     pub(crate) fn cell_renderer(&self, this: &Entity<Editor>, table: &TextPath) -> Option<CellBox> {
-        // All cells' flats built from a single table parse.
-        let flats = self.doc.table_cell_flats(table)?;
-        let rows = flats.len();
+        let note = self.note_table(table)?;
+        let CaretCells { rows, cols, texts } = note.cells.clone()?;
         let selected = self.cells.sel.clone().filter(|s| s.table == *table);
         // A header and body rows: the header cells carry the sort button.
         let sortable = rows > 1;
         let caret_in_header = self.caret.path.cell.is_some_and(|(r, _)| r == 0) && table_of(&self.caret.path) == *table;
+        let header_texts: Vec<String> = (0..cols)
+            .map(|c| texts.flat(0, c).map(|f| f.text).unwrap_or_default())
+            .collect();
         let hint = shows_blank_header_hint(
             self.modes.is_read(),
             caret_in_header,
-            flats.first().map(|h| h.iter().map(|f| f.text.as_str())),
+            Some(header_texts.iter().map(String::as_str)),
         );
-        let sorted_rows = self.sorted_rows(table);
-        let sorted = sorted_rows.as_ref().map(|s| (s.column, s.direction));
-        let sort_order = sorted_rows.map(|s| s.order.clone());
+        let sorted = note.sorted.as_ref().map(|s| (s.column, s.direction));
+        let sort_order = note.sorted.as_ref().map(|s| Rc::clone(&s.order));
         let paint_rev = self.doc_rev();
         let (editor, table) = (this.clone(), table.clone());
-        let pop_cell = self.math_pop.as_ref().and_then(|pop| match &pop.target {
+        let pop_target = self.math_pop.as_ref().and_then(|pop| match &pop.target {
             crate::mathpop::PopTarget::Inline { path, .. } if path.block == table.block && path.steps == table.steps => {
-                path.cell.and_then(|(r, c)| self.inline_pop_element(path).map(|el| (r, c, el)))
+                path.cell
             }
             _ => None,
         });
-        let pop_cell = std::rc::Rc::new(std::cell::RefCell::new(pop_cell));
         Some(Box::new(move |row, col, style, align, (pad_x, pad_y, pad_end)| {
             let path = in_cell(&table, row, col);
             let mut text = TextBlock::new(editor.clone(), path.clone(), style.clone()).aligned(align);
-            if let Some(flat) = flats.get(row).and_then(|r| r.get(col)) {
-                text = text.with_flat(flat.clone());
+            if let Some(flat) = texts.flat(row, col) {
+                text = text.with_flat(flat);
             }
             let ed = editor.clone();
+            let click_path = path.clone();
             // The cell's padding takes a click too (the wrapper reaches over
             // it): the caret at the nearest character.
             let mut cell = div()
@@ -206,7 +247,7 @@ impl Editor {
                     cx.stop_propagation();
                     ed.update(cx, |e, cx| {
                         if !e.preview_hit_is_stale(paint_rev) {
-                            e.click_cell_padding(&path, ev, window, cx);
+                            e.click_cell_padding(&click_path, ev, window, cx);
                         }
                     });
                 })
@@ -214,12 +255,8 @@ impl Editor {
             if hint && row == 0 && col == 0 {
                 cell = cell.child(blank_header_hint(style, (pad_x, pad_y)));
             }
-            if let Some(pop_el) = pop_cell
-                .borrow_mut()
-                .take_if(|(r, c, _)| *r == row && *c == col)
-                .map(|(_, _, el)| el)
-            {
-                cell = cell.child(pop_el);
+            if pop_target == Some((row, col)) {
+                cell = cell.child(InlinePopCell { editor: editor.clone(), path });
             }
             // `.selectedCell::after`: the accent at 16% over the whole cell.
             if selected.as_ref().is_some_and(|s| cell_rect_contains(s, sort_order.as_deref(), row, col)) {
@@ -396,7 +433,7 @@ impl Editor {
         let x = self.active.as_ref().map(|(b, lay)| b.origin.x + lay.caret_rect(self.caret.at, self.upstream).origin.x);
         let boxes = self.table_hits.tables().into_iter().find(|(p, _)| *p == table).map(|(_, b)| b);
         let col = match (x, &boxes) {
-            (Some(x), Some(b)) => b.rows.get(b.shown_row(row)).and_then(|rb| crate::rawdraw::table_cell_at(&[*rb], &b.cols, point(x, rb.center().y))).map_or(0, |(_, c)| c),
+            (Some(x), Some(b)) => b.row_bounds_written(row).and_then(|rb| b.cell_at(point(x, rb.center().y))).map_or(0, |(_, c)| c),
             _ => 0,
         }
         .min(cols - 1);
@@ -552,11 +589,7 @@ impl Editor {
 
     pub(crate) fn nearest_cell_in(&self, table: &TextPath, pos: gpui::Point<Pixels>) -> Option<TextPath> {
         let (_, b) = self.table_hits.tables().into_iter().find(|(p, _)| p == table)?;
-        let (shown_r, rb) = b.rows.iter().enumerate().min_by(|(_, ra), (_, rb)| {
-            let da = if pos.y < ra.top() { ra.top() - pos.y } else if pos.y > ra.bottom() { pos.y - ra.bottom() } else { px(0.0) };
-            let db = if pos.y < rb.top() { rb.top() - pos.y } else if pos.y > rb.bottom() { pos.y - rb.bottom() } else { px(0.0) };
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        let (shown_r, rb) = b.nearest_row_at_y(pos.y)?;
         let mut right = rb.left();
         let mut col = b.cols.len().checked_sub(1)?;
         for (c, w) in b.cols.iter().enumerate() {
@@ -918,15 +951,24 @@ pub(crate) struct HeadLook {
 }
 
 impl HeadLook {
-    pub(crate) fn of(source: &str, is_read: bool, style: crate::settings::TableStyle) -> HeadLook {
-        let shape = marklore_core::table::Table::parse(source);
-        let blank = shape.as_ref().is_some_and(|t| t.header_is_blank());
+    pub(crate) fn from_flags(header_is_blank: bool, row_header: bool, is_read: bool, style: crate::settings::TableStyle) -> HeadLook {
         HeadLook {
-            hide: blank && is_read,
-            placeholder: blank && !is_read,
-            row_header: shape.as_ref().is_some_and(|t| t.first_column_is_row_header()),
+            hide: header_is_blank && is_read,
+            placeholder: header_is_blank && !is_read,
+            row_header,
             style,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(source: &str, is_read: bool, style: crate::settings::TableStyle) -> HeadLook {
+        let shape = marklore_core::table::Table::parse(source);
+        Self::from_flags(
+            shape.as_ref().is_some_and(|t| t.header_is_blank()),
+            shape.as_ref().is_some_and(|t| t.first_column_is_row_header()),
+            is_read,
+            style,
+        )
     }
 
     pub(crate) fn hides_header(&self) -> bool {
@@ -958,19 +1000,20 @@ impl HeadLook {
         }
     }
 
-    /// A body cell (`row` as written, 0 the header): a row-header cell takes
+    /// A body cell (`row` as written, 0 the header) of a row drawn as row
+    /// `place.0` of `place.1` (the header included): a row-header cell takes
     /// the header background, rounded where it meets the frame's corners.
-    pub(crate) fn body_cell(&self, cell: gpui::Div, row: usize, col: usize, order: &[usize]) -> gpui::Div {
+    pub(crate) fn body_cell(&self, cell: gpui::Div, row: usize, col: usize, place: Option<(usize, usize)>) -> gpui::Div {
         use crate::settings::TableStyle;
         if row == 0 || col != 0 || !self.row_header || matches!(self.style, TableStyle::Plain) {
             return cell;
         }
         let mut cell = cell.bg(crate::theme::palette().table_header_bg);
         if matches!(self.style, TableStyle::Soft) {
-            if self.hide && order.first() == Some(&(row - 1)) {
+            if self.hide && place.is_some_and(|(shown, _)| shown == 1) {
                 cell = cell.rounded_tl(px(7.0));
             }
-            if order.last() == Some(&(row - 1)) {
+            if place.is_some_and(|(shown, rows)| shown + 1 == rows) {
                 cell = cell.rounded_bl(px(7.0));
             }
         }
@@ -1006,7 +1049,7 @@ mod tests {
     #[test]
     fn sorted_cell_rect_maps_non_contiguous_written_rows_in_display_order() {
         // Displayed order of body rows: written body 1 (row 2), written body 2 (row 3), written body 0 (row 1).
-        let order = [1, 2, 0];
+        let order = RowOrder::new(vec![1, 2, 0]);
         let rect = CellRect {
             table: TextPath::top(1),
             anchor: (2, 0), // shown row 1 (Alice)
@@ -1084,7 +1127,7 @@ mod tests {
         let mut doc = marklore_core::Document::open(
             "| Name | Score |\n| --- | --- |\n| Charlie | 3 |\n| Alice | 1 |\n| Bob | 2 |\n",
         );
-        let order = [1, 2, 0]; // shown: row 2 (Alice), row 3 (Bob), row 1 (Charlie)
+        let order = RowOrder::new(vec![1, 2, 0]); // shown: row 2 (Alice), row 3 (Bob), row 1 (Charlie)
         let non_contig = CellRect {
             table: TextPath::top(0),
             anchor: (3, 0), // Bob
@@ -1099,13 +1142,11 @@ mod tests {
             false,
         )]];
         assert!(apply_sorted_selection_paste(&mut doc, &non_contig, &order, &fill));
-        let cells = doc.table_cell_flats(&TextPath::top(0)).unwrap();
-        assert_eq!(cells[1][0].text, "X");
-        assert_eq!(cells[1][1].text, "X");
-        assert_eq!(cells[2][0].text, "Alice");
-        assert_eq!(cells[2][1].text, "1");
-        assert_eq!(cells[3][0].text, "X");
-        assert_eq!(cells[3][1].text, "X");
+        let texts = doc.cell_texts(&TextPath::top(0)).unwrap();
+        let text = |r, c| texts.flat(r, c).unwrap().text;
+        assert_eq!([text(1, 0), text(1, 1)], ["X", "X"]);
+        assert_eq!([text(2, 0), text(2, 1)], ["Alice", "1"]);
+        assert_eq!([text(3, 0), text(3, 1)], ["X", "X"]);
     }
 
     #[test]
@@ -1150,7 +1191,7 @@ mod tests {
                         e.set_mode(crate::modes::Mode::Edit, w, cx);
                         if sorted {
                             e.sort_table(&TextPath::top(0), 0, cx);
-                            assert_eq!(e.sorted_order(&TextPath::top(0)), Some(vec![1, 2, 0]));
+                            assert_eq!(e.sorted_order(&TextPath::top(0)).as_deref(), Some(&RowOrder::new(vec![1, 2, 0])));
                         }
                         e.caret = Caret { path: TextPath { cell: Some((last_shown, 1)), ..TextPath::top(0) }, at: 0 };
                         e.cell_below(cx);
@@ -1229,8 +1270,9 @@ mod tests {
                     let rect = CellRect { table: TextPath::top(0), anchor: (1, 0), head: (2, 1) };
                     e.select_cells(rect.clone(), cx);
                     e.paste_html_or_text(Some(html), Some("x\ty\r\n\tz\r\n"), cx);
-                    let rows = e.doc.table_cell_flats(&TextPath::top(0)).unwrap();
-                    let rows: Vec<Vec<&str>> = rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect()).collect();
+                    assert_eq!(e.doc.table_cells(&TextPath::top(0)), Some((3, 2)));
+                    let texts = e.doc.cell_texts(&TextPath::top(0)).unwrap();
+                    let rows = [0, 1, 2].map(|r| [0, 1].map(|c| texts.flat(r, c).unwrap().text));
                     assert_eq!(rows, [["A", "B"], ["x", "y"], ["", "z"]]);
                     assert_eq!(e.cells.sel, Some(rect));
                 });

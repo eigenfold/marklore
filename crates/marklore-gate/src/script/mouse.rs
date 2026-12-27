@@ -147,12 +147,19 @@ fn ensure_table_path(
         .into_iter()
         .nth(n)
         .ok_or_else(|| format!("table {n} is not on screen"))?;
+    reveal_block(handle, any, path.block, cx)?;
+    Ok(path)
+}
+
+/// Scrolls block `block` into view and draws it.
+fn reveal_block(handle: &ActiveWindow, any: AnyWindowHandle, block: usize, cx: &mut App) -> Result<(), String> {
+    let item = handle.read(cx)?.block_to_list_item(block).ok_or_else(|| format!("block {block} is folded away"))?;
     handle.update(cx, |ed, _, cx| {
-        ed.list.scroll_to_reveal_item(path.block);
+        ed.list.scroll_to_reveal_item(item);
         cx.notify();
     })?;
     draw(any, cx);
-    Ok(path)
+    Ok(())
 }
 
 fn table_boxes_for(ed: &Editor, table_path: &TextPath, n: usize) -> Result<crate::rawdraw::TableBoxes, String> {
@@ -167,12 +174,7 @@ fn ensure_block_painted(handle: &ActiveWindow, any: AnyWindowHandle, path: &Text
     if handle.read(cx)?.painted.contains_key(path) {
         return Ok(());
     }
-    handle.update(cx, |ed, _, cx| {
-        ed.list.scroll_to_reveal_item(path.block);
-        cx.notify();
-    })?;
-    draw(any, cx);
-    Ok(())
+    reveal_block(handle, any, path.block, cx)
 }
 
 /// Where the text `needle` (its start, or its end) is painted, in the window,
@@ -258,7 +260,7 @@ pub(super) fn mouse(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -
         let table_path = ensure_table_path(handle, any, n, cx)?;
         let position = ensure_click_visible(handle, any, cx, |ed| {
             let b = table_boxes_for(ed, &table_path, n)?;
-            let r = b.rows.get(row).ok_or_else(|| format!("no cell {row},{col}"))?;
+            let r = b.row_bounds(row).ok_or_else(|| format!("no cell {row},{col}"))?;
             let pos = crate::rawdraw::table_cell_center(&b, row, col).ok_or_else(|| format!("no cell {row},{col}"))?;
             Ok((pos, r.top(), r.bottom()))
         })?;
@@ -275,7 +277,7 @@ pub(super) fn mouse(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -
         let table_path = ensure_table_path(handle, any, n, cx)?;
         let position = ensure_click_visible(handle, any, cx, |ed| {
             let b = table_boxes_for(ed, &table_path, n)?;
-            let head = b.rows.first().ok_or("no header row")?;
+            let head = b.first_row().ok_or("no header row")?;
             let right: Pixels = b.cols.iter().take(col + 1).copied().fold(head.left(), |a, w| a + w);
             Ok((point(right - px(10.0), head.center().y), head.top(), head.bottom()))
         })?;
@@ -291,10 +293,10 @@ pub(super) fn mouse(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -
         let mut num = || parts.next().and_then(|s| s.parse::<usize>().ok());
         let (Some(n), Some(row), Some(col)) = (num(), num(), num()) else { return Err(format!("expected table row column [text], got {arg:?}")) };
         let needle = parts.next().unwrap_or("");
-        let locate_cell = |ed: &Editor, table_path: &TextPath| -> Result<(Point<Pixels>, Pixels, Pixels), String> {
+        let locate_cell = |ed: &Editor, table_path: &TextPath, needle: &str| -> Result<(Point<Pixels>, Pixels, Pixels), String> {
             let b = table_boxes_for(ed, table_path, n)?;
             let shown = b.shown_row(row);
-            let row_bounds = b.rows.get(shown).ok_or_else(|| format!("no cell {row},{col}"))?;
+            let row_bounds = b.row_bounds(shown).ok_or_else(|| format!("no cell {row},{col}"))?;
             let center = crate::rawdraw::table_cell_center(&b, shown, col).ok_or_else(|| format!("no cell {row},{col}"))?;
             let path = TextPath { cell: Some((row, col)), ..table_path.clone() };
             match needle {
@@ -319,10 +321,13 @@ pub(super) fn mouse(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -
             let ed = handle.read(cx).map_err(|e| e.to_string())?;
             let tables = ed.visible_tables();
             let (table_path, _) = tables.get(n).ok_or_else(|| format!("table {n} is not on screen"))?;
-            locate_cell(ed, table_path)?.0
+            locate_cell(ed, table_path, needle)?.0
         } else {
             let table_path = ensure_table_path(handle, any, n, cx)?;
-            ensure_click_visible(handle, any, cx, |ed| locate_cell(ed, &table_path))?
+            // Only the rows near the view are drawn: the row comes into view by
+            // its bounds, and only then has its text a place.
+            ensure_click_visible(handle, any, cx, |ed| locate_cell(ed, &table_path, ""))?;
+            ensure_click_visible(handle, any, cx, |ed| locate_cell(ed, &table_path, needle))?
         };
         MOUSE.with(|m| m.set(position));
         if cmd == "mouse-move-cell" {
@@ -696,5 +701,63 @@ mod tests {
         assert!(shift > Pixels::ZERO);
         let new_y = click_y - shift;
         assert!(new_y >= view_top + toolbar_cover && new_y <= view_bottom);
+    }
+
+    #[test]
+    fn click_cell_reaches_a_row_that_is_not_drawn_yet() {
+        use super::ActiveWindow;
+        use crate::shell::Shell;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            marklore_core::paths::canonical_temp_dir().join(format!("marklore-click-cell-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut md = String::from("| Key | Value |\n| --- | --- |\n");
+        for r in 1..=1000 {
+            md.push_str(&format!("| {r:04} | row-{r:04} |\n"));
+        }
+        let note = dir.0.join("table.md");
+        std::fs::write(&note, md).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current());
+        let settings_path = dir.0.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            Shell::new(Some(note), Default::default(), style, "test-click-cell", 18, settings_path, window, cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|w, cx| {
+            let ed = shell.read(cx).editor().expect("the note").clone();
+            ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx));
+            ed
+        });
+        vcx.run_until_parked();
+        let cell = marklore_core::edit::TextPath { cell: Some((900, 1)), ..marklore_core::edit::TextPath::top(0) };
+        let handle = vcx.update(|w, cx| {
+            assert!(!ed.read(cx).painted.contains_key(&cell), "row 900 is drawn from the start");
+            ActiveWindow(w.window_handle().downcast::<Shell>().expect("the shell's window"))
+        });
+        // As the script runs it: from outside the window's own update.
+        let clicked = vcx.cx.update(|cx| super::mouse(&handle, "click-cell", "0 900 1 row-0900", cx));
+        assert_eq!(clicked, Ok(String::new()));
+        vcx.update(|_, cx| {
+            let caret = &ed.read(cx).caret;
+            assert_eq!((&caret.path, caret.at), (&cell, "row-0900".len()));
+        });
     }
 }

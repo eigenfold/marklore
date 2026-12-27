@@ -19,7 +19,7 @@ use gpui::{
 use marklore_core::edit::{ATOM, Flat, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::model::plain;
-use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView, TableView};
+use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView};
 use marklore_core::refdefs::RefDefs;
 use marklore_core::{Block, Inline, Marks, RawKind};
 
@@ -74,54 +74,10 @@ pub(super) enum PreparedQuoteBlock {
     Other(Block),
 }
 
-pub(super) struct PreparedTable {
-    pub(super) source: String,
-    pub(super) align: Vec<Align>,
-    pub(super) header: Vec<Vec<Inline>>,
-    pub(super) rows: Vec<Vec<Vec<Inline>>>,
-    pub(super) has_images: bool,
-}
-
 #[derive(Clone)]
-enum PreparedCell {
+pub(super) enum PreparedCell {
     Runs(SharedString, Vec<TextRun>),
     Math(Rc<Flat>),
-}
-
-struct CachedTableCols {
-    source: String,
-    ref_hash: u64,
-    fn_hash: u64,
-    max_table_w: Pixels,
-    outer: Pixels,
-    style_name: &'static str,
-    size_bits: u32,
-    lh_bits: u32,
-    scale_bits: u32,
-    full_width: bool,
-    caret_cells: bool,
-    table_style: crate::settings::TableStyle,
-    dark: bool,
-    font: Font,
-    header_font: Font,
-    mono: Font,
-    dpr_bits: u32,
-    image_scope: Option<TableImageScope>,
-    pad_x: Pixels,
-    pad_y: Pixels,
-    pad_end: Pixels,
-    col_boxes: Rc<Vec<Pixels>>,
-    header_cells: Rc<Vec<PreparedCell>>,
-    body_cells: Rc<Vec<Vec<PreparedCell>>>,
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct TableImageScope {
-    store: gpui::EntityId,
-    revision: u64,
-    viewport_height: u32,
-    note: std::path::PathBuf,
-    library: Option<std::path::PathBuf>,
 }
 
 struct CachedInline {
@@ -146,17 +102,16 @@ struct CacheEntry {
 }
 
 #[derive(Clone, Default)]
-struct RawDocCtx {
-    ref_defs: Option<Arc<RefDefs>>,
-    footnotes: Option<Arc<FootnoteIndex>>,
-    is_read: bool,
+pub(super) struct RawDocCtx {
+    pub(super) ref_defs: Option<Arc<RefDefs>>,
+    pub(super) footnotes: Option<Arc<FootnoteIndex>>,
+    pub(super) is_read: bool,
 }
 
 thread_local! {
     static VIEW_CACHE: RefCell<HashMap<u64, CacheEntry>> = RefCell::new(HashMap::new());
-    static TABLE_CACHE: RefCell<HashMap<u64, CachedTableCols>> = RefCell::new(HashMap::new());
     static INLINE_CACHE: RefCell<HashMap<u64, CachedInline>> = RefCell::new(HashMap::new());
-    static RAW_DOC_CTX: RefCell<RawDocCtx> = RefCell::new(RawDocCtx::default());
+    pub(super) static RAW_DOC_CTX: RefCell<RawDocCtx> = RefCell::new(RawDocCtx::default());
 }
 
 pub(crate) fn set_active_doc_ctx(
@@ -242,7 +197,7 @@ pub(crate) fn with_active_footnotes<R>(
 }
 
 pub fn invalidate_color_caches() {
-    TABLE_CACHE.with(|c| c.borrow_mut().clear());
+    table::clear_cache();
     INLINE_CACHE.with(|c| c.borrow_mut().clear());
 }
 
@@ -280,15 +235,27 @@ pub(super) fn prepare_quote_blocks(blocks: Vec<Block>) -> Vec<PreparedQuoteBlock
         .collect()
 }
 
+fn cell_has_inline_footnote(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|i| match i {
+        Inline::Raw { source } => marklore_core::footnotes::parse_inline_footnote(source).is_some(),
+        Inline::Link { children, .. } | Inline::Html { children, .. } => cell_has_inline_footnote(children),
+        _ => false,
+    })
+}
+
 fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
+    // A table is read once, for its cells (`cell::grid`) and its drawing.
+    if kind == RawKind::Table
+        && let Some(grid) = with_active_ref_defs(|| marklore_core::cell::grid(source))
+        && let Some(view) = &grid.view
+    {
+        return PreparedView::Table(Rc::new(PreparedTable::new(Rc::clone(view), Some(&grid.table))));
+    }
     with_active_ref_defs(|| match rawview::parse(kind, source) {
-        RawView::Table(TableView { align, header, rows }) => PreparedView::Table(Rc::new(PreparedTable {
-            source: source.to_string(),
-            has_images: header.iter().chain(rows.iter().flatten()).any(|cell| crate::tablewidths::holds_image(cell)),
-            align,
-            header,
-            rows,
-        })),
+        RawView::Table(view) => {
+            let shape = marklore_core::table::Table::parse(source);
+            PreparedView::Table(Rc::new(PreparedTable::new(Rc::new(view), shape.as_ref())))
+        }
         RawView::Quote(blocks) => PreparedView::Quote(prepare_quote_blocks(blocks)),
         RawView::Code { lang, code } => PreparedView::Code {
             lang,
@@ -332,10 +299,6 @@ pub(super) fn cached_view(kind: RawKind, source: &str) -> Rc<PreparedView> {
 }
 
 pub type RawHitMap = HashMap<usize, Vec<(Vec<HitSpan>, bool)>>;
-
-/// Draws the text of cell `(row, column)` of the note's table, with the
-/// cell's style, alignment and padding (`tablecell.rs`).
-pub type CellRenderer<'a> = &'a dyn Fn(usize, usize, &TextStyle, TextAlign, (Pixels, Pixels, Pixels)) -> AnyElement;
 
 /// Draws the editable body of a code block (`codeedit.rs`).
 pub type CodeRenderer<'a> = &'a dyn Fn(&TextStyle) -> AnyElement;
@@ -767,7 +730,7 @@ pub struct RawMarksCtx<'a> {
 }
 
 #[derive(Clone)]
-struct RawMarkClick {
+pub(super) struct RawMarkClick {
     editor: gpui::Entity<crate::editor::Editor>,
     popup: Rc<Cell<Option<Bounds<Pixels>>>>,
     rects: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -892,17 +855,17 @@ pub fn render_with_hits(
     hits: Option<&RawHitMap>,
     table_hits: Option<&TableHits>,
     cells: Option<crate::tablecell::CellBox>,
-    order: Option<&[usize]>,
     code_box: Option<CodeRenderer>,
     window: &mut Window,
 ) -> Option<AnyElement> {
     render_with_marks(
         max_width, path, kind, source, style, formulas, images, hits, None,
-        table_hits, cells, order, code_box, None, window,
+        table_hits, cells, None, code_box, None, None, window,
     )
 }
 
 /// Renders a `Block::Raw` block with optional search hits and AI marks.
+/// `note` is the block as a table of the note, already read.
 #[allow(clippy::too_many_arguments)]
 pub fn render_with_marks(
     max_width: Pixels,
@@ -916,9 +879,10 @@ pub fn render_with_marks(
     marks: Option<&RawMarksCtx<'_>>,
     table_hits: Option<&TableHits>,
     cells: Option<crate::tablecell::CellBox>,
-    order: Option<&[usize]>,
+    note: Option<&NoteTable>,
     code_box: Option<CodeRenderer>,
     html_sel: Option<html::HtmlSelectCtx>,
+    table_pins: Option<TablePins>,
     window: &mut Window,
 ) -> Option<AnyElement> {
     let t = crate::trace::begin();
@@ -926,31 +890,18 @@ pub fn render_with_marks(
     let mut fn_occ: HashMap<(TextPath, String), usize> = HashMap::new();
     // A table of the note: where its rows and columns are laid out is kept
     // for the context menu (`TableHits`).
-    let view = (kind == RawKind::Table || kind == RawKind::Code).then(|| cached_view(kind, source));
+    let view = match note {
+        Some(note) => Some(Rc::clone(&note.view)),
+        None => (kind == RawKind::Table || kind == RawKind::Code).then(|| cached_view(kind, source)),
+    };
+    let order = note.and_then(|note| note.sorted.as_ref()).map(|sorted| Rc::clone(&sorted.order));
     let out = with_active_ref_defs(|| match (kind, view.as_deref(), table_hits, code_box) {
         (_, Some(PreparedView::Table(table)), sink, _) if sink.is_some() || cells.is_some() => {
             let record = sink.map(|s| (s.clone(), path.clone()));
-            Some(match (table.has_images, images, cells) {
-                (true, Some(images), Some(cells)) => {
-                    let mut images = images.clone();
-                    images.layout = None;
-                    ImageTable {
-                        max_width,
-                        table: Rc::clone(table),
-                        style: style.clone(),
-                        formulas: formulas.clone(),
-                        images,
-                        record,
-                        cells,
-                        order: order.map(<[usize]>::to_vec),
-                        wrap: html::wrap_align(),
-                    }.into_any_element()
-                }
-                (_, images, cells) => render_table(
-                    max_width, table, path, style, formulas, hits, marks, &mut slot, &mut fn_occ, record,
-                    cells.as_deref(), order, None, cell_images(table, images).as_ref(), window,
-                ),
-            })
+            Some(render_table(
+                max_width, table, path, style, formulas, hits, marks, &mut slot, &mut fn_occ, record,
+                cells, order, cell_images(table, images).as_ref(), table_pins, window,
+            ))
         }
         (_, Some(PreparedView::Code { .. }), _, Some(renderer)) => {
             Some(renderer(style))
@@ -1081,8 +1032,8 @@ fn render_with_ctx(
     let view = cached_view(kind, source);
     match &*view {
         PreparedView::Table(table) => Some(render_table(
-            max_width, table, path, style, formulas, hits, marks, slot, fn_occ, None, None, None, None,
-            cell_images(table, images).as_ref(), window,
+            max_width, table, path, style, formulas, hits, marks, slot, fn_occ, None, None, None,
+            cell_images(table, images).as_ref(), None, window,
         )),
         PreparedView::Quote(blocks) => {
             Some(render_quote(max_width, path, blocks, style, formulas, images, depth, hits, marks, slot, fn_occ, window))
@@ -2566,8 +2517,11 @@ pub(crate) mod hscroll;
 pub(crate) mod codetoolbar;
 mod table;
 use html::{HtmlBox, render_html_blocks, render_html_flow};
-use table::{ImageTable, cell_images, render_table};
-pub use table::{TableBoxes, TableHits, table_cell_at};
+use table::{PreparedTable, cell_images, render_table};
+pub use table::{TableBoxes, TableHits, TablePins};
+pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_table};
+#[cfg(test)]
+pub(crate) use table::table_work;
 #[cfg(feature = "shot")]
 pub use table::table_cell_center;
 

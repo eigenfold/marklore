@@ -4,7 +4,6 @@
 //! descent, so a formula sits on the text baseline. The same layout answers
 //! where the caret is and which character a click hits.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -29,6 +28,10 @@ use crate::formula::paint_formula;
 mod highlights;
 mod layout_cache;
 pub(crate) mod linkhover;
+mod wraps;
+
+pub(crate) use wraps::TextWraps;
+use wraps::{MIN_WRAP_WIDTH, add_shaped_advances, line_breaks, wrap_shaped};
 
 use layout_cache::{CachedBlockLayout, ImageLayoutScope, LAYOUT_CACHE, block_layout_bytes, layout_cache_key};
 
@@ -126,6 +129,11 @@ struct PillBox {
 impl Piece {
     fn text_pad(&self) -> Pixels {
         self.pill.filter(|pill| pill.inset).map_or(px(0.0), |pill| pill.pad_x)
+    }
+
+    /// What `line_vertical_extents` takes of the piece.
+    fn line_extents(&self) -> (Pixels, Pixels, Pixels, bool) {
+        (self.ascent, self.descent, self.y_offset, matches!(self.draw, Draw::Formula { .. }) || self.pill.is_some())
     }
 
     fn empty_break(range: Range<usize>, x: Pixels) -> Self {
@@ -487,29 +495,6 @@ fn atom_draw(
     }
 }
 
-/// Trailing ASCII spaces hanging past a wrap boundary, kept at the end of the
-/// wrapped line instead of starting the continuation line with a leading space.
-/// Adapted from `gpui-kit` (`crates/base/src/text/inline_flow.rs::hanging_len`,
-/// Apache-2.0).
-fn hanging_space_len(rest: &str) -> usize {
-    rest.len() - rest.trim_start_matches(' ').len()
-}
-
-fn line_breaks(text: &str) -> Vec<usize> {
-    thread_local! {
-        static LINE_SEGMENTER: icu_segmenter::LineSegmenterBorrowed<'static> =
-            icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default());
-    }
-    // Treat inline objects like letters for line breaking, preserving byte
-    // offsets. This keeps a formula or code pill attached to adjacent text.
-    let text = if text.contains(ATOM) {
-        Cow::Owned(text.replace(ATOM, "ạ"))
-    } else {
-        Cow::Borrowed(text)
-    };
-    LINE_SEGMENTER.with(|seg| seg.segment_str(&text).collect())
-}
-
 fn runs_byte_ordered_with_glyphs(runs: &[gpui::ShapedRun], line_len: usize, text_len: usize, cuts: &[usize]) -> bool {
     if line_len != text_len || cuts.is_empty() {
         return false;
@@ -644,68 +629,11 @@ fn probe_line_metrics(style: &TextStyle, window: &mut Window) -> (Pixels, Pixels
     ext
 }
 
-/// Map shaped advances back to source bytes. Multiple glyphs in a cluster
-/// share an index, and RTL runs can list indices in visual order.
-fn add_shaped_advances(piece: &Piece, start: usize, advances: &mut [Pixels]) {
-    let Draw::Text(line) = &piece.draw else { return };
-    let mut x = line.width;
-    let mut first = None;
-    for glyph in line.runs.iter().rev().flat_map(|r| r.glyphs.iter().rev()) {
-        let at = piece.range.start - start + glyph.index;
-        advances[at] += x - glyph.position.x;
-        x = glyph.position.x;
-        first = Some(at);
-    }
-    if let Some(at) = first {
-        advances[at] += x;
-    }
-    if piece.pill.is_some_and(|pill| pill.inset) {
-        advances[piece.range.start - start] += piece.text_pad();
-        if let Some((last, _)) = line.text.char_indices().next_back() {
-            advances[piece.range.start - start + last] += piece.text_pad();
-        }
-    }
-}
-
-fn wrap_shaped(text: &str, advances: &[Pixels], wrap_width: Pixels) -> Vec<Range<usize>> {
-    thread_local! {
-        static GRAPHEME_SEGMENTER: icu_segmenter::GraphemeClusterSegmenterBorrowed<'static> =
-            icu_segmenter::GraphemeClusterSegmenter::new();
-    }
-    let breaks = line_breaks(text);
-    let graphemes: Vec<_> = GRAPHEME_SEGMENTER.with(|seg| seg.segment_str(text).collect());
-    let mut out = Vec::new();
-    let mut first = 0;
-    while first + 1 < graphemes.len() {
-        let start = graphemes[first];
-        let mut opportunity = None;
-        let mut next_break = breaks.partition_point(|&at| at <= start);
-        let mut width = px(0.0);
-        let mut seen_text = false;
-        let mut end = text.len();
-        for g in graphemes[first..].windows(2) {
-            let (at, to) = (g[0], g[1]);
-            while breaks.get(next_break).is_some_and(|&b| b <= at) {
-                if breaks[next_break] == at && seen_text {
-                    opportunity = Some((at, width));
-                }
-                next_break += 1;
-            }
-            seen_text |= text.as_bytes()[at] != b' ';
-            width += advances[at..to].iter().copied().sum::<Pixels>();
-            if width > wrap_width && at > start {
-                end = opportunity
-                    .filter(|&(_, before)| width - before <= wrap_width)
-                    .map_or(at, |(b, _)| b);
-                let hanging_end = end + hanging_space_len(&text[end..]);
-                end = graphemes[graphemes.partition_point(|&b| b <= hanging_end) - 1];
-                break;
-            }
-        }
-        out.push(start..end);
-        first += graphemes[first..].partition_point(|&at| at < end);
-    }
-    out
+/// Ascent and descent of the body font, and the CSS half-leading: negative
+/// when the line height is below the font's own height (headings at 1.3).
+fn base_line_metrics(style: &TextStyle, window: &mut Window) -> (Pixels, Pixels, Pixels) {
+    let (base_a, base_d) = probe_line_metrics(style, window);
+    (base_a, base_d, ((style.size * style.line_height) - (base_a + base_d)) / 2.0)
 }
 
 /// Lays out `flat` at `width`. `marked` is the IME composition, underlined.
@@ -738,17 +666,6 @@ pub fn layout_with_broken(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn layout_with_footnotes(
-    flat: &Flat,
-    style: &TextStyle,
-    width: Pixels,
-    formulas: &Formulas,
-    footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
-    window: &mut Window,
-) -> BlockLayout {
-    layout_with_notes(flat, style, width, formulas, &ShownNotes::of(flat, footnotes, None, &[]), window)
-}
-
 pub(crate) fn layout_with_notes(
     flat: &Flat,
     style: &TextStyle,
@@ -761,13 +678,16 @@ pub(crate) fn layout_with_notes(
 }
 
 /// Measure unwrapped text and image boxes capped to the available room.
-pub(crate) fn layout_unwrapped_with_footnotes(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_unwrapped_with_footnotes_at(
     flat: &Flat,
     style: &TextStyle,
     image_room: Pixels,
     formulas: &Formulas,
     img_ctx: Option<(&crate::images::ImageContext, &App)>,
     footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
+    fn_path: Option<&TextPath>,
+    fn_occ_offsets: &[(String, usize)],
     window: &mut Window,
 ) -> BlockLayout {
     layout_full(
@@ -781,7 +701,7 @@ pub(crate) fn layout_unwrapped_with_footnotes(
         img_ctx,
         None,
         None,
-        &ShownNotes::of(flat, footnotes, None, &[]),
+        &ShownNotes::of(flat, footnotes, fn_path, fn_occ_offsets),
         window,
     )
 }
@@ -1009,11 +929,7 @@ fn layout_full(
         image_atoms.insert(img_at, im);
     }
 
-    // Base metrics of the body font.
-    let (base_a, base_d) = probe_line_metrics(style, window);
-    // CSS half-leading: negative when the line height is below the font's
-    // own height (headings at 1.3).
-    let half = ((style.size * style.line_height) - (base_a + base_d)) / 2.0;
+    let (base_a, base_d, half) = base_line_metrics(style, window);
 
     let shape_pieces = |pieces: &mut Vec<Piece>, x: &mut Pixels, from: usize, to: usize, window: &mut Window| {
         if from >= to {
@@ -1254,7 +1170,7 @@ fn layout_full(
     let mut line_items: Vec<LineItem> = Vec::new();
     let has_images = !image_atoms.is_empty();
     {
-        let wrap_w = width.max(px(24.0));
+        let wrap_w = width.max(MIN_WRAP_WIDTH);
         let mut wrap_range = |line_items: &mut Vec<LineItem>, sub: Range<usize>| {
             if sub.is_empty() || !wrap || wrap_w == Pixels::MAX {
                 line_items.push(LineItem::Text(sub, None));
@@ -1456,9 +1372,7 @@ fn layout_full(
                     base_a,
                     base_d,
                     half,
-                    pieces
-                        .iter()
-                        .map(|p| (p.ascent, p.descent, p.y_offset, matches!(p.draw, Draw::Formula { .. }) || p.pill.is_some())),
+                    pieces.iter().map(Piece::line_extents),
                 );
                 let top = y;
                 let baseline = top + asc;
@@ -2573,7 +2487,7 @@ impl Element for TextBlock {
         for hb in link_hitboxes {
             window.set_cursor_style(CursorStyle::PointingHand, hb);
         }
-        let (paint_rev, active, focus, caret_at, selected, same_block_sel, any_sel, dragging, has_pin, read_only, is_read, upstream, reveal, zoom_pin, list, smooth_scroll, find_hits, bar_bounds, ctx_bounds, link_box_bounds, bubble_bounds, color_picker_bounds, has_dialog, has_marks, mark_popup, whole_note, has_img_frame, picked_formula) = {
+        let (paint_rev, active, focus, caret_at, selected, same_block_sel, any_sel, dragging, has_pin, read_only, is_read, upstream, reveal, zoom_pin, list, smooth_scroll, find_hits, bar_bounds, ctx_bounds, link_box_bounds, bubble_bounds, color_picker_bounds, has_dialog, has_marks, mark_popup, whole_note, has_img_frame, editing_formula) = {
             let ed = self.editor.read(cx);
             (
                 ed.doc_rev(),
@@ -2605,7 +2519,7 @@ impl Element for TextBlock {
                 ed.ai_marks.popup.clone(),
                 ed.node_selection() == Some(None),
                 ed.selected_image().is_some(),
-                ed.formula_selected().filter(|c| c.path == self.path && ed.math_pop.is_none()).map(|c| c.at),
+                ed.math_pop.is_some(),
             )
         };
         if active {
@@ -2672,7 +2586,7 @@ impl Element for TextBlock {
             None
         };
         if active && !read_only && !any_sel && focus.is_focused(window) && !self.editor.read(cx).index_row_focused()
-            && let Some(code) = self.editor.read(cx).inline_code_ring()
+            && let Some(code) = self.editor.read(cx).inline_code_ring(&layout.flat)
         {
             let ring = px(1.5);
             for line in &layout.lines {
@@ -2702,7 +2616,7 @@ impl Element for TextBlock {
         if let Some(r) = selected.as_ref().filter(|r| r.start < r.end.min(layout.len())) {
             // This block's part of the selection (it may run on over others).
             let end = r.end.min(layout.len());
-            let is_picked_formula = picked_formula.is_some_and(|at| r.start == at && end == r.end);
+            let is_picked_formula = same_block_sel && !editing_formula && crate::editor::is_one_formula(&layout.flat, r);
             let visual = if is_picked_formula {
                 crate::quoteedit::AtomSelVisual::Picked
             } else {

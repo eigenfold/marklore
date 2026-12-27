@@ -717,7 +717,6 @@ fn render_preview_block_node(
                 None,
                 None,
                 cells,
-                None,
                 code_box.as_deref(),
                 window,
             )

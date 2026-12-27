@@ -160,7 +160,9 @@ impl Editor {
                         cx.stop_propagation();
                     });
                 }
-                if !self.doc.is_math_display(path) && (self.is_selectable_atom(path) || self.doc.table_cells(path).is_some()) {
+                if !self.doc.is_math_display(path)
+                    && (self.is_selectable_atom(path) || self.note_table(path).is_some_and(|table| table.cells.is_some()))
+                {
                     let (hits, hit_path) = (self.math_edit.atom_hits.clone(), path.clone());
                     wrap = wrap.child(crate::mathedit::bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))));
                 }
@@ -268,6 +270,8 @@ impl Editor {
                     pressed: self.ai_marks.pressed_raw.clone(),
                     has_dialog: self.shell_modal_open || self.modal_dialog.is_some(),
                 });
+                let note_table = self.note_table(path);
+                let table_pins = (*kind == RawKind::Table).then(|| self.table_pins_for(path));
                 let el = crate::rawdraw::render_with_marks(
                     max_width,
                     path,
@@ -280,9 +284,10 @@ impl Editor {
                     raw_marks.as_ref(),
                     Some(&self.table_hits),
                     self.cell_renderer(this, path),
-                    self.sorted_order(path).as_deref(),
+                    note_table.as_deref(),
                     self.code_renderer(this, path).as_deref(),
                     self.html_select_ctx(this, path),
+                    table_pins,
                     window,
                 )
                 .unwrap_or_else(|| {
@@ -518,6 +523,90 @@ impl Editor {
         }
     }
 
+    /// The rows of `table` drawn wherever they are, and what the row whose
+    /// cell shows something still being typed depends on beside its cells.
+    pub(super) fn table_pins_for(&self, table: &TextPath) -> crate::rawdraw::TablePins {
+        use std::hash::{Hash, Hasher};
+        let mut pins = crate::rawdraw::TablePins::default();
+        let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
+        let row_of = |p: &TextPath| p.cell.map(|(r, _)| r);
+        let mut pin = |p: &TextPath, row: Option<usize>| {
+            if let Some(r) = row
+                && same_table(p)
+                && !pins.rows.contains(&r)
+            {
+                pins.rows.push(r);
+            }
+        };
+        pin(&self.caret.path, row_of(&self.caret.path));
+        if same_table(&self.caret.path)
+            && let Some((r, c)) = self.caret.path.cell
+            && self.marked.is_some()
+        {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
+            self.marked.hash(&mut h);
+            pins.preview_row = Some((r, h.finish()));
+        }
+        if let Some(f) = &self.find
+            && let Some(m) = f.current.and_then(|i| f.matches.get(i))
+        {
+            pin(m.path(), row_of(m.path()));
+        }
+        if let Some(target) = &self.outline_target {
+            pin(&target.path, row_of(&target.path));
+        }
+        if let Some((path, _)) = &self.heading_refine {
+            pin(path, row_of(path));
+        }
+        if let Some(locate) = &self.locate {
+            match &locate.loc {
+                crate::editsplit::PreviewLocation::Text { path, .. } => pin(path, row_of(path)),
+                crate::editsplit::PreviewLocation::Block {
+                    path,
+                    kind: crate::editsplit::LocatedBlockKind::TableCell(r, _),
+                } => pin(path, Some(*r)),
+                _ => {}
+            }
+        }
+        if let Some(pop) = &self.math_pop {
+            let p = pop.target.path();
+            pin(p, row_of(p));
+            if same_table(p)
+                && let Some((r, c)) = p.cell
+            {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                pins.preview_row.hash(&mut h);
+                c.hash(&mut h);
+                if let crate::mathpop::PopTarget::Inline { at, .. } = &pop.target {
+                    at.hash(&mut h);
+                }
+                pop.preview.hash(&mut h);
+                pins.preview_row = Some((r, h.finish()));
+            }
+        }
+        pins
+    }
+
+    pub(crate) fn prepare_table_viewport(
+        &self,
+        bounds: Bounds<Pixels>,
+        scale_factor: f32,
+    ) -> Vec<gpui::Entity<u64>> {
+        let dpr = if scale_factor > 0.0 { scale_factor } else { 1.0 };
+        let overdraw = if self.list.is_scrollbar_dragging() {
+            px(0.0)
+        } else {
+            px(crate::scrollbar::OVERDRAW)
+        };
+        self.table_hits.prepare_viewport(bounds.top(), bounds.bottom(), overdraw, |block| {
+            let item = self.block_to_list_item(block)?;
+            let &old_y = self.drag.row_ys.get(&item)?;
+            let (cur_y, _) = self.list.item_span_snapped_untracked(item, dpr)?;
+            Some(cur_y - old_y)
+        })
+    }
+
     fn needs_post_paint_core(&self, window: &Window) -> bool {
         if !self.paint_shows_doc()
             || !self.drag.fresh_blocks.borrow().is_empty()
@@ -678,9 +767,6 @@ impl Render for Editor {
         }
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
-        self.sync_cached_hit_positions();
-        self.begin_hit_frame(self.last_list_w);
-        self.snapshot_bubble_anchor();
         // Recompute section places only when document content or zoom size changes.
         let font_px = f32::from(self.style.size);
         let settings_rev = crate::settings::revision();
@@ -708,6 +794,11 @@ impl Render for Editor {
         {
             self.restore_nav_anchor(&anchor, window, cx);
         }
+        // The list has this frame's rows now: what was painted is carried on
+        // to them, or forgotten when it belongs to others.
+        self.sync_cached_hit_positions();
+        self.begin_hit_frame(self.last_list_w);
+        self.snapshot_bubble_anchor();
         let this = cx.entity();
         crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());
         let name = self.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1228,9 +1319,15 @@ impl Render for Editor {
                                                 e.begin_hit_frame(width);
                                             });
                                         }
-                                        let ed = pre.read(cx);
-                                        ed.note_list_layout_bounds(bounds);
-                                        ed.begin_media_paint_frame(window, cx);
+                                        let bands_to_bump = {
+                                            let ed = pre.read(cx);
+                                            ed.note_list_layout_bounds(bounds);
+                                            ed.begin_media_paint_frame(window, cx);
+                                            ed.prepare_table_viewport(bounds, window.scale_factor())
+                                        };
+                                        for band in bands_to_bump {
+                                            band.update(cx, |g, _| *g = g.wrapping_add(1));
+                                        }
                                     },
                                     |_, _, _, _| {},
                                 )

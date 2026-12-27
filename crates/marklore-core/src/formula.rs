@@ -319,6 +319,18 @@ mod tests {
     }
 
     #[test]
+    fn a_formula_opened_or_closed_in_a_cell_is_a_writing_of_its_table() {
+        let mut d = doc("| a |\n| --- |\n| $x$ |\n");
+        let cell = TextPath { cell: Some((1, 0)), ..TextPath::top(0) };
+        let written = d.table_writes();
+        let r = d.open_formula(&cell, 0).unwrap();
+        let opened = d.table_writes();
+        assert_ne!(opened, written);
+        assert_eq!(d.close_formulas(&cell, None), vec![(r, ATOM.len_utf8())]);
+        assert_ne!(d.table_writes(), opened);
+    }
+
+    #[test]
     fn set_formula_writes_as_the_source_path_did() {
         // The same edit through the opened source and through `set_formula`.
         let via_source = |src: &str, at: usize, tex: &str| {

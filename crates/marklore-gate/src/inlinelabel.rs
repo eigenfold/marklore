@@ -8,7 +8,7 @@ use gpui::{
 use marklore_core::edit::Flat;
 
 use crate::textblock::{
-    BlockLayout, Formulas, TextStyle, layout, layout_unwrapped_with_footnotes,
+    BlockLayout, Formulas, TextStyle, layout, layout_unwrapped_with_footnotes_at,
 };
 
 /// Read-only inline content drawn as a label (backlink snippets, outline
@@ -64,13 +64,15 @@ impl InlineLabel {
         if self.wrap {
             layout(&self.flat, &self.style, width, &self.formulas, None, None, None, window)
         } else {
-            let lay = layout_unwrapped_with_footnotes(
+            let lay = layout_unwrapped_with_footnotes_at(
                 &self.flat,
                 &self.style,
                 width,
                 &self.formulas,
                 None,
                 None,
+                None,
+                &[],
                 window,
             );
             if width <= px(0.0) || self.flat.text.is_empty() || lay.content_width() <= width {
@@ -102,13 +104,15 @@ impl InlineLabel {
                 return lay;
             };
             let mut trunc = truncate_flat_with_ellipsis(&self.flat, cut);
-            let mut out = layout_unwrapped_with_footnotes(
+            let mut out = layout_unwrapped_with_footnotes_at(
                 &trunc,
                 &self.style,
                 width,
                 &self.formulas,
                 None,
                 None,
+                None,
+                &[],
                 window,
             );
             while cut > 0 && out.content_width() > width {
@@ -117,13 +121,15 @@ impl InlineLabel {
                     .next_back()
                     .map_or(0, |(i, _)| i);
                 trunc = truncate_flat_with_ellipsis(&self.flat, cut);
-                out = layout_unwrapped_with_footnotes(
+                out = layout_unwrapped_with_footnotes_at(
                     &trunc,
                     &self.style,
                     width,
                     &self.formulas,
                     None,
                     None,
+                    None,
+                    &[],
                     window,
                 );
             }

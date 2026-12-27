@@ -438,7 +438,6 @@ impl Editor {
                 if !self.doc.edit_table(&path, row, col, edit) {
                     return false;
                 }
-                let still_sorted = self.sorted_order(&path).is_some();
                 self.cells.press = None;
                 if let Some((new_rows, new_cols)) = self.doc.table_cells(&path) {
                     let (next_sel, next_caret, next_anchor) = remap_after_table_edit(
@@ -451,7 +450,7 @@ impl Editor {
                         prev_sel.as_ref(),
                         &prev_caret,
                         prev_anchor.as_ref(),
-                        was_sorted && !still_sorted,
+                        was_sorted,
                         |r, c| {
                             let cp = TextPath { cell: Some((r, c)), ..path.clone() };
                             self.doc.flat(&cp).map_or(0, |f| f.text.len())
