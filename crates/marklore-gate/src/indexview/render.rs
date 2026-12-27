@@ -415,7 +415,6 @@ pub(super) fn render_new_page_input_row(
     let rails = indexrow::render_ancestor_rails(
         ancestor_rails,
         guide.as_ref(),
-        ui,
         p,
         #[cfg(feature = "shot")]
         None,
@@ -1420,7 +1419,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let rails = indexrow::render_ancestor_rails(
         &row.ancestor_rails,
         guide.as_ref(),
-        ui,
         p,
         #[cfg(feature = "shot")]
         rail_bounds,

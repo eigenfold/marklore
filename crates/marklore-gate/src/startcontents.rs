@@ -1664,7 +1664,6 @@ impl StartContents {
         let rails = indexrow::render_ancestor_rails(
             &row.ancestor_rails,
             guide,
-            ui,
             p,
             #[cfg(feature = "shot")]
             rail_bounds,
