@@ -270,6 +270,12 @@ fn render_footnotes_section_inner(
         .flex_col()
         .gap(px(fn_n * 0.28));
 
+    // A card opened for a definition goes to its footnote, and marks it.
+    let target = ctx
+        .target_path
+        .filter(|tp| tp.steps.is_empty())
+        .and_then(|tp| footnotes.entry_by_def_block(tp.block))
+        .map(|entry| entry.num);
     for entry in &footnotes.entries {
         let mut body_col = div().flex_1().min_w_0().flex().flex_col().gap(px(fn_n * 0.45));
         let backlink_inlines = || -> Vec<marklore_core::Inline> {
@@ -417,11 +423,7 @@ fn render_footnotes_section_inner(
                 .inset_0(),
             );
         }
-        // A card opened for the definition goes to the footnote, and marks it.
-        let is_target = ctx.target_path.is_some_and(|tp| {
-            tp.steps.is_empty() && footnotes.entry_by_def_block(tp.block).is_some_and(|e| e.num == fn_num)
-        });
-        list_col = list_col.child(if is_target {
+        list_col = list_col.child(if target == Some(fn_num) {
             wrap_preview_target(row.into_any_element(), ctx.align_pending, ctx.target_bounds, None)
         } else {
             row.into_any_element()

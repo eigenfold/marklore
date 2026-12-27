@@ -638,6 +638,18 @@ pub fn parse_blocks_with_cjk(text: &str, cjk: bool) -> Vec<Block> {
     with_cjk_emphasis(cjk, || parse_blocks(text))
 }
 
+/// What the Markdown parser gives for `src`, whose formulas are masked, with the
+/// links that the active reference definitions make of it.
+pub(crate) fn parse_events(src: &str) -> Vec<(Event<'_>, Range<usize>)> {
+    if !has_active_ref_defs() {
+        return Parser::new_ext(src, options()).into_offset_iter().collect();
+    }
+    let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
+        lookup_active_ref_def(&broken.reference).map(|(dest, title)| (CowStr::from(dest), CowStr::from(title)))
+    };
+    Parser::new_with_broken_link_callback(src, options(), Some(&mut cb)).into_offset_iter().collect()
+}
+
 pub(crate) fn parse_blocks_depth(text: &str, quote_depth: usize) -> Vec<Block> {
     parse_blocks_depth_inner(text, quote_depth, None)
 }
@@ -695,22 +707,7 @@ fn parse_blocks_depth_inner(
             c.replace(cjk_masked.as_ref().map(|(_, m)| m.clone()).unwrap_or_default())
         }),
     };
-    let has_ref_defs = REF_DEFS.with(|r| r.borrow().as_ref().is_some_and(|d| !d.is_empty()));
-    let events: Vec<(Event, Range<usize>)> = if has_ref_defs {
-        let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
-            REF_DEFS.with(|r| {
-                r.borrow()
-                    .as_ref()
-                    .and_then(|defs| defs.get(&broken.reference))
-                    .map(|(dest, title)| (CowStr::from(dest.to_string()), CowStr::from(title.to_string())))
-            })
-        };
-        Parser::new_with_broken_link_callback(parse_src, options(), Some(&mut cb))
-            .into_offset_iter()
-            .collect()
-    } else {
-        Parser::new_ext(parse_src, options()).into_offset_iter().collect()
-    };
+    let events = parse_events(parse_src);
     let containers = crate::columns::Containers::new(text);
     let cx = BlockCx::new(&containers);
     let mut i = 0;

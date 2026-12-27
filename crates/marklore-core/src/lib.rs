@@ -62,6 +62,7 @@ pub mod select;
 pub mod selfupdate;
 pub mod showcase;
 pub mod slug;
+pub mod srcmap;
 pub mod system_fonts;
 pub mod table;
 pub mod tablesort;

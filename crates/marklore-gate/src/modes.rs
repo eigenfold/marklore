@@ -20,6 +20,7 @@ use gpui::{
 use gpui::{Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput};
 use marklore_core::Document;
 use marklore_core::i18n::t;
+pub use marklore_core::srcmap::slot_offsets;
 
 use crate::editor::Editor;
 use crate::editor::hitmap::PaintRev;
@@ -102,19 +103,6 @@ pub fn rich_ok(doc: &Document, text: &str) -> bool {
 /// matching Electron's `richBlocked`).
 pub fn resolve(want: Mode, _rich_ok: bool) -> Mode {
     want
-}
-
-/// Where each block the file was read into starts in the note's text,
-/// counted back from its end (exact until the note is edited, close after).
-pub fn slot_offsets(doc: &Document, text_len: usize) -> Vec<usize> {
-    let slots = doc.slots();
-    let mut out = vec![0; slots.len()];
-    let mut tail = 0usize;
-    for (k, s) in slots.iter().enumerate().rev() {
-        tail += s.text.as_ref().map_or(0, |t| t.len()) + s.gap.len();
-        out[k] = text_len.saturating_sub(tail);
-    }
-    out
 }
 
 /// Where top-level block `block` starts in the text.

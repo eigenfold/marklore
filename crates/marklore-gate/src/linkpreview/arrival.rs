@@ -202,8 +202,8 @@ impl PreviewLoaded {
     }
 
     /// What to mark of the rows painted, and in sight: each line of the words or
-    /// the link found, the outline of a heading's or a paragraph's text, or else
-    /// the whole block: with no such text laid out (a picture, a formula, a
+    /// the link found, or the outline of a heading's or a paragraph's text; and
+    /// the whole block with no such text laid out (a picture, a formula, a
     /// diagram, code, a list), or with the hit the card was opened for behind
     /// the edge of its box. Worked out again when what it depends on changes.
     pub(super) fn places_to_mark(&self) -> Rc<[Place]> {
@@ -234,7 +234,7 @@ impl PreviewLoaded {
         let whole = self.hit_highlight.is_none();
         let mut out = Vec::new();
         let mut in_text = false;
-        for (path, bounds, lay, shown) in flats.rows.iter().filter(|_| !hidden) {
+        for (path, bounds, lay, shown) in &flats.rows {
             let Some(ranges) = self.hits.get(path) else { continue };
             in_text |= !lay.lines.is_empty();
             let shown = shown.intersect(&view);
@@ -253,7 +253,7 @@ impl PreviewLoaded {
                 whole,
             }));
         }
-        if !in_text && let Some(at) = block {
+        if (hidden || !in_text) && let Some(at) = block {
             out.push(Place { at, shown: view, code: false, whole: true });
         }
         out.retain(|p| p.at.dilate(outside).intersects(&p.shown));
@@ -277,12 +277,12 @@ fn underline_at(at: Bounds<Pixels>, look: Look) -> Bounds<Pixels> {
     }
 }
 
-/// What the underline is drawn below: the place, and of a whole block that goes
-/// on below the card the part in sight.
+/// What the underline is drawn below: the place, and of a whole block in sight
+/// that goes on below the card the part in sight.
 fn underlined(place: &Place) -> Bounds<Pixels> {
     let edge = place.shown.bottom() - px(m::ARRIVAL_LINE_PX);
     let at = place.at;
-    if place.whole && at.bottom() > edge {
+    if place.whole && at.top() < place.shown.bottom() && at.bottom() > edge {
         Bounds { origin: at.origin, size: size(at.size.width, edge - at.top()) }
     } else {
         at
@@ -483,5 +483,15 @@ mod tests {
         // One that ends in sight has it below its end, and so has a line of words.
         assert_eq!(line(bounds(16.0, 100.0), true).top(), px(116.0));
         assert_eq!(line(bounds(290.0, 20.0), false).top(), px(310.0));
+    }
+
+    #[test]
+    fn a_block_just_below_the_card_has_no_line_in_it() {
+        let bounds = |y: f32, h: f32| Bounds { origin: point(px(0.0), px(y)), size: size(px(400.0), px(h)) };
+        let shown = bounds(0.0, 300.0);
+        for (top, drawn) in [(296.0, true), (300.0, false), (304.0, false)] {
+            let place = Place { at: bounds(top, 900.0), shown, code: false, whole: true };
+            assert_eq!(underline_at(underlined(&place), AT_REST).intersects(&shown), drawn, "a block at {top}");
+        }
     }
 }

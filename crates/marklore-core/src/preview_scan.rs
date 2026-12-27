@@ -80,7 +80,7 @@ impl LineStarts {
         Some(&body[start..end])
     }
 
-    /// Returns `true` when 1-based `(line, col)` lies within `source` (`col` <= `chars().count() + 1`).
+    /// Returns `true` when 1-based `(line, col)` lies within `source` (`col` in UTF-16 units, up to the end of the line).
     pub fn line_col_in_range(&self, source: &str, line: usize, col: usize) -> bool {
         if line == 0 || col == 0 {
             return false;
@@ -88,7 +88,7 @@ impl LineStarts {
         let Some(row) = self.line_slice(source, line) else {
             return false;
         };
-        col <= row.chars().count() + 1
+        col <= row.encode_utf16().count() + 1
     }
 
     /// Byte offset inside the BOM-stripped body for 1-based `(line, col)` (UTF-16 units), matching
@@ -803,6 +803,16 @@ mod tests {
         let b10 = ls.line_col_byte(src, 2, 10).unwrap();
         let body = &src[ls.bom_len()..];
         assert!(body[b10..].starts_with(" line"));
+    }
+
+    #[test]
+    fn a_column_after_wide_characters_is_in_its_line() {
+        let src = "😀😀猫\n";
+        let ls = LineStarts::new(src);
+        assert_eq!(ls.line_col_byte(src, 1, 5), src.find('猫'));
+        assert!(ls.line_col_in_range(src, 1, 5));
+        assert!(ls.line_col_in_range(src, 1, 6), "the end of the line");
+        assert!(!ls.line_col_in_range(src, 1, 7));
     }
 
     #[test]

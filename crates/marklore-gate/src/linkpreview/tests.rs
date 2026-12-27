@@ -893,6 +893,29 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_hit_the_fold_hides_leaves_the_others_in_sight_marked() {
+        let lines: String = (0..60).map(|n| if matches!(n, 1 | 50) { "let needle = 1;\n" } else { "let x = 1;\n" }).collect();
+        let text = format!("Before\n\n```\n{lines}```\n\nAfter\n");
+        with_preview("folded-too", &text, true, |path, peek, vcx| {
+            let line = text.lines().count() - text.lines().rev().position(|l| l.contains("needle")).unwrap();
+            show(path, peek, vcx, term_at(line, "let ".len() + 1, "needle"));
+            vcx.update(|_, cx| {
+                let loaded = peek.read(cx).loaded().expect("preview loaded");
+                loaded.sync_flats();
+                let hit = loaded.hit.as_ref().expect("the hit is carried");
+                assert_eq!(Some(hit.range.start), loaded.doc.flat(&hit.path).unwrap().text.rfind("needle"));
+                let block = loaded.target_bounds.get().expect("the box is painted");
+                let places = loaded.places_to_mark();
+                assert_eq!(places.len(), 2, "{places:?}");
+                assert!(places.iter().any(|p| p.at == block && !p.code), "the box: {places:?}");
+                let seen = places.iter().find(|p| p.code).expect("the hit in sight");
+                assert!(block.contains(&seen.at.center()), "{seen:?} in {block:?}");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_hit_in_a_footnotes_definition_marks_the_footnote_at_the_end() {
         let words: String = (0..60).map(|n| format!("Paragraph {n}\n\n")).collect();
         let text = format!("Word[^a] and[^b] here\n\n[^a]: The needle\n\n[^b]: Another\n\n{words}");

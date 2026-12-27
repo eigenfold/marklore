@@ -32,6 +32,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | heading-outline | `crates/marklore-core/src/slug.rs`, `crates/marklore-core/src/outline.rs` | Heading slug generation and document outline extraction |
 | treeops | `crates/marklore-core/src/treeops/mod.rs`, `crates/marklore-core/src/treeops/fs_io.rs` | Core atomic tree create, rename, move, trash, link-rewrite, and undo operations |
 | markdown-rw | `crates/marklore-core/src/model.rs`, `crates/marklore-core/src/read.rs`, `crates/marklore-core/src/write.rs`, `crates/marklore-core/src/cell.rs` | Markdown document model, parser, and byte-round-trip writers |
+| source-map | `crates/marklore-core/src/srcmap.rs` | Where the text a note shows stands in its source: block ranges and the source bytes of each character (`block_source_ranges`, `map_block`) |
 | html-export | `crates/marklore-core/src/export.rs`, `crates/marklore-core/src/export_html.rs` | HTML export pipeline and sanitizer |
 | tree-write-queue | `crates/marklore-gate/src/treedialogs/queue.rs` | Serialized `TreeOpJob` queue for gate note, tree, and asset writes |
 | shell-state | `crates/marklore-gate/src/shell.rs` | Window-level tabs, docks, toasts, and tree-operation undo state (`Shell`) |
