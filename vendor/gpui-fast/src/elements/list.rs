@@ -108,6 +108,9 @@ pub(crate) enum PendingScroll {
     Absolute(Pixels),
     Proportional(f32),
     Reveal { space_above: Pixels },
+    /// marklore: the page's top is `space` above the item's top, past items
+    /// whose height is not known yet.
+    Above { space: Pixels },
 }
 
 enum ScrollAnchorMode {
@@ -650,6 +653,9 @@ impl ListState {
     }
 
     /// Scroll the list by the given offset
+    ///
+    /// marklore: upwards past items of unknown height the next layout measures
+    /// them and goes back by exactly `distance`.
     pub fn scroll_by(&self, distance: Pixels) {
         if distance == px(0.) {
             return;
@@ -661,6 +667,25 @@ impl ListState {
 
         if distance < px(0.) {
             state.follow_state.stop_following();
+        }
+
+        // The way up that an earlier scroll left to a layout still to come.
+        let distance = match state.scroll_anchor.and_then(|anchor| anchor.pending) {
+            Some(PendingScroll::Above { space }) => distance - space,
+            _ => distance,
+        };
+        if let Some((item_ix, space)) = state.above_unmeasured(&current_offset, -distance) {
+            state.set_scroll_anchor(
+                Some(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.),
+                }),
+                crate::fast::layers::lists::Scroll::Continuous,
+            );
+            if let Some(anchor) = &mut state.scroll_anchor {
+                anchor.pending = Some(PendingScroll::Above { space });
+            }
+            return;
         }
 
         let mut cursor = state.items.cursor::<ListItemSummary>(());
@@ -1401,6 +1426,28 @@ impl StateInner {
         self.scroll_anchor.is_some_and(|anchor| anchor.provisional)
     }
 
+    /// marklore: the place `distance` above `from`, when an item of unknown
+    /// height lies on the way: the item below the first such one, and how far
+    /// above its top the place is.
+    fn above_unmeasured(&self, from: &ListOffset, distance: Pixels) -> Option<(usize, Pixels)> {
+        let mut left = distance - from.offset_in_item;
+        if left <= px(0.) || from.item_ix >= self.items.summary().count {
+            return None;
+        }
+        let mut cursor = self.items.cursor::<Count>(());
+        cursor.seek(&Count(from.item_ix), Bias::Right);
+        let mut below = from.item_ix;
+        while left > px(0.) {
+            cursor.prev();
+            let Some(size) = cursor.item()?.size_hint() else {
+                return Some((below, left));
+            };
+            left -= size.height;
+            below = cursor.start().0;
+        }
+        None
+    }
+
     pub(crate) fn set_scroll_anchor(
         &mut self,
         position: Option<ListOffset>,
@@ -1417,7 +1464,7 @@ impl StateInner {
             .and_then(|anchor| anchor.pending)
             .filter(|_| position.item_ix < self.items.summary().count)
             .and_then(|pending| match (pending, self.is_provisional()) {
-                (PendingScroll::Reveal { .. }, _) => None,
+                (PendingScroll::Reveal { .. } | PendingScroll::Above { .. }, _) => None,
                 (PendingScroll::Absolute(_), _) | (PendingScroll::Proportional(_), true) => {
                     Some(PendingScroll::Absolute(position.offset_in_item))
                 }
@@ -1573,7 +1620,10 @@ impl StateInner {
                     && let Some(anchor) = self.scroll_anchor.as_mut()
                     && let Some(pending) = anchor.pending
                     && (available_width.is_some()
-                        || !matches!(pending, PendingScroll::Reveal { .. }))
+                        || !matches!(
+                            pending,
+                            PendingScroll::Reveal { .. } | PendingScroll::Above { .. }
+                        ))
                 {
                     anchor.pending = None;
                     scroll_top.offset_in_item = match pending {
@@ -1584,6 +1634,10 @@ impl StateInner {
                                 reveal_offset(element_size.height, available_height, padding);
                             reveal_space = (-offset).max(px(0.)).min(space_above);
                             offset.max(px(0.))
+                        }
+                        PendingScroll::Above { space } => {
+                            reveal_space = space;
+                            px(0.)
                         }
                     };
                     anchor.position = scroll_top;

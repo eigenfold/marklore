@@ -1518,6 +1518,9 @@ pub(super) fn focus_slot_at(this_ed: &mut Editor, slot_ix: usize, id: String, cx
     if let Some(ix) = &mut this_ed.index_view {
         ix.focused_ix_id = Some(id);
         ix.focused_action = None;
+    }
+    this_ed.stop_scrolling();
+    if let Some(ix) = &this_ed.index_view {
         if ix.hierarchy.len() == ix.slots.len() {
             ix.hierarchy.reveal_index(slot_ix);
         } else {

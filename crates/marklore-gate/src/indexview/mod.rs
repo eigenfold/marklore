@@ -1667,6 +1667,7 @@ impl Editor {
 
     pub(crate) fn scroll_block_to_reveal(&mut self, block_ix: usize) {
         if let Some(ix) = self.block_to_list_item(block_ix) {
+            self.stop_scrolling();
             self.list.scroll_to_reveal_item(ix);
         }
     }

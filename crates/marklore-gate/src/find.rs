@@ -2820,9 +2820,7 @@ impl Editor {
                 self.scroll_to_current_match(window);
             } else {
                 self.reveal_path_for_navigation(&TextPath::top(block));
-                if let Some(ix) = self.block_to_list_item(block) {
-                    self.list.scroll_to_reveal_item(ix);
-                }
+                self.scroll_block_to_reveal(block);
                 window.refresh();
             }
         } else if !term.is_empty() {

@@ -766,8 +766,7 @@ impl Editor {
         self.autoscroll_task = None;
         self.outline_target = None;
         self.outline_dirty = true;
-        self.smooth_scroll.cancel();
-        if self.scrollbar.cancel(&self.list) {
+        if self.stop_scrolling() {
             cx.notify();
         }
         self.stop_source_scrolling(cx);
@@ -789,6 +788,14 @@ impl Editor {
             self.block_gap = None;
         }
         self.block_gap.clone()
+    }
+
+    /// Ends the page's glide and lets go of its scrollbar thumb: either would
+    /// pull the page back from where it is put next. Whether a thumb was held
+    /// ([`crate::scrollbar::Scrollbar::cancel`]).
+    pub(crate) fn stop_scrolling(&self) -> bool {
+        self.smooth_scroll.cancel();
+        self.scrollbar.cancel(&self.list)
     }
 
     /// Ends the glide, the thumb drag and a held selection of the source pane.
@@ -899,8 +906,7 @@ impl Editor {
         self.places_rev = 0;
         self.outline_target = None;
         self.outline_dirty = true;
-        self.smooth_scroll.cancel();
-        self.scrollbar.cancel(&self.list);
+        self.stop_scrolling();
         self.list.remeasure();
         // The source view is cached: it takes the new size only when it draws.
         if let Some(src) = &self.modes.source {
@@ -948,8 +954,7 @@ impl Editor {
             self.places_rev = 0;
             self.outline_target = None;
             self.outline_dirty = true;
-            self.smooth_scroll.cancel();
-            self.scrollbar.cancel(&self.list);
+            self.stop_scrolling();
             self.list.remeasure();
         }
         cx.notify();
@@ -2284,13 +2289,12 @@ impl Editor {
         self.clear_raw_block_open();
         self.outline_target = None;
         self.outline_dirty = true;
-        self.smooth_scroll.cancel();
+        self.stop_scrolling();
         if gap.is_none() {
             self.caret = resolve_reloaded_caret(&self.doc, &self.caret);
         }
         self.block_gap = gap;
         self.list.reset(self.doc.blocks.len());
-        self.scrollbar.cancel(&self.list);
         let font_px = f32::from(self.style.size);
         let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
         let (places_cache, places) = crate::sections::PlacesCache::init(
@@ -2407,8 +2411,7 @@ impl Editor {
         let anchor = converted.as_ref();
         self.outline_target = None;
         self.outline_dirty = true;
-        self.smooth_scroll.cancel();
-        self.scrollbar.cancel(&self.list);
+        self.stop_scrolling();
         if self.modes.is_source()
             && let Some(src) = self.modes.source.clone()
         {
