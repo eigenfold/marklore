@@ -554,24 +554,10 @@ pub(crate) fn validate_captured_source_range(
         && text.is_char_boundary(range.end)
 }
 
-fn source_line_heights(lines: usize, line_h: Pixels, top_inset: Pixels) -> Vec<Pixels> {
-    let mut hints = vec![line_h; lines];
-    if let Some(first) = hints.first_mut() {
-        *first += top_inset;
-    }
-    if let Some(last) = hints.last_mut() {
-        *last += px(PAD_BOTTOM);
-    }
-    hints
-}
-
 impl SourceView {
     pub fn new(editor: WeakEntity<Editor>, text: String, shared: Rc<RefCell<String>>, style: TextStyle, read_only: bool, plain_text: bool, cx: &mut Context<Self>) -> SourceView {
         let buf = Buffer::with_shared(text, shared.clone());
-        let list = crate::scrollbar::with_item_height_hints(
-            ListState::new(buf.lines(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW)),
-            source_line_heights(buf.lines(), look(&style).line_h, px(0.0)),
-        );
+        let list = ListState::new(buf.lines(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW));
         let smooth = Rc::new(crate::smooth_scroll::SmoothScroller::new(list.clone(), editor.clone()));
         SourceView {
             editor,
@@ -641,10 +627,6 @@ impl SourceView {
             self.shaped.borrow_mut().clear();
             self.stop_scrolling();
             crate::scrollbar::forget_heights(&self.list);
-            crate::scrollbar::set_item_height_hints(
-                &self.list,
-                source_line_heights(self.buf.lines(), look(&self.style).line_h, self.top_inset),
-            );
         }
     }
 
@@ -675,10 +657,6 @@ impl SourceView {
         self.shaped.borrow_mut().clear();
         self.stop_scrolling();
         self.list.reset(self.buf.lines());
-        crate::scrollbar::set_item_height_hints(
-            &self.list,
-            source_line_heights(self.buf.lines(), look(&self.style).line_h, self.top_inset),
-        );
         self.scroll_to_offset_quiet(top);
         self.rev += 1;
         self.goal_x = None;
@@ -3376,8 +3354,11 @@ mod tests {
 
     #[test]
     #[cfg(feature = "shot")]
-    fn source_size_change_updates_offscreen_heights_and_keeps_anchor() {
-        let text: String = (0..250).map(|i| format!("source line {i}\n")).collect();
+    fn source_size_change_updates_the_content_height_and_keeps_anchor() {
+        // Every fourth line takes several rows.
+        let text: String = (0..250)
+            .map(|i| format!("source line {i}{}\n", if i % 4 == 1 { " and more of it".repeat(30) } else { String::new() }))
+            .collect();
         let mut cx = gpui::TestAppContext::single();
         let (src, vcx) = source_window(&mut cx, &text);
         let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
@@ -3390,10 +3371,9 @@ mod tests {
         });
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
-        let (content0, top0, far0) = src.read_with(vcx, |s, _| {
+        let (content0, top0) = src.read_with(vcx, |s, _| {
             let (_, content, _) = crate::scrollbar::estimated_metrics(&s.list);
-            let far = s.list.item_span(200).expect("hint for off-screen line").1;
-            (f32::from(content), s.list.logical_scroll_top(), f32::from(far))
+            (f32::from(content), s.list.logical_scroll_top())
         });
         vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(28, cx)));
         vcx.update(|w, cx| {
@@ -3401,13 +3381,11 @@ mod tests {
             w.draw(cx).clear(cx);
         });
         vcx.run_until_parked();
-        let (content1, top1, far1, h1) = src.read_with(vcx, |s, _| {
+        let (content1, top1, h1) = src.read_with(vcx, |s, _| {
             let (_, content, _) = crate::scrollbar::estimated_metrics(&s.list);
-            let far = s.list.item_span(200).expect("updated hint for off-screen line").1;
-            (f32::from(content), s.list.logical_scroll_top(), f32::from(far), f32::from(look(&s.style).line_h))
+            (f32::from(content), s.list.logical_scroll_top(), f32::from(look(&s.style).line_h))
         });
         assert!(content1 > content0, "content={content0} -> {content1}");
-        assert!(far1 > far0, "far={far0} -> {far1}");
         assert_eq!(top1.item_ix, top0.item_ix);
         assert!(top1.offset_in_item > px(0.0));
         let expected_off = f32::from(top0.offset_in_item) * (h1 / h0);

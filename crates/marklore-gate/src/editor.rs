@@ -344,41 +344,16 @@ impl Editor {
             .or_else(|| (0..doc.blocks.len()).find_map(|b| doc.places_in(b).into_iter().next()))
             .unwrap_or(TextPath::top(0));
         let caret = Caret { path: initial_path, at: 0 };
-        let block_refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
         let font_px = f32::from(style.size);
         let places_settings_rev = crate::settings::revision();
         let (places_cache, places) = crate::sections::PlacesCache::init(&doc.blocks, font_px, places_settings_rev);
         let footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&doc));
         let initial_index_view = (diff_offsets.is_none() && crate::indexview::is_index_file(&file))
             .then(crate::indexview::IndexViewState::new);
-        let is_index = initial_index_view.is_some();
-        let is_read = modes.is_read();
-        let last_visible = (0..doc.blocks.len())
-            .rev()
-            .find(|&j| !places.get(j).is_some_and(|p| p.anchor));
-        let bottom_pad = if is_index { 0.0 } else { f32::from(Self::bottom_pad_for_viewport(0.0)) };
-        let col_w = crate::settings::current().column_width_px(font_px);
-        let hints = crate::sections::estimate_block_heights(
-            &block_refs,
-            &places,
-            font_px,
-            style.line_height,
-            col_w,
-            Self::breadcrumb_bar_height(),
-            |ix| if last_visible == Some(ix) { bottom_pad } else { 0.0 },
-            |ix, anchor| {
-                let drawn_at_end = is_read && footnotes.is_def_block(ix);
-                let carries = is_read && !footnotes.is_empty() && last_visible == Some(ix);
-                crate::sections::undrawn_row_height(anchor, false, drawn_at_end, carries)
-            },
-        );
-        let list = crate::scrollbar::with_item_height_hints(
-            ListState::new(doc.blocks.len(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW))
-                // Every block measured soon after opening, as Electron lays out
-                // the whole note: the scrollbar then stays where the page is.
-                .measure_in_idle_frames(),
-            hints,
-        );
+        let list = ListState::new(doc.blocks.len(), ListAlignment::Top, px(crate::scrollbar::OVERDRAW))
+            // Every block measured soon after opening, as Electron lays out
+            // the whole note: the scrollbar then stays where the page is.
+            .measure_in_idle_frames();
         let scrollbar = Rc::new(crate::scrollbar::Scrollbar::default());
         let smooth_scroll = Rc::new(crate::smooth_scroll::SmoothScroller::new(list.clone(), cx.weak_entity()));
         let status = if diff_offsets.is_some() {
@@ -598,6 +573,7 @@ impl Editor {
             drag: Default::default(),
             last_post_img_state: (false, 0),
         };
+        crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights());
         ed.modes_opened(cx);
         #[cfg(feature = "shot")]
         {

@@ -496,6 +496,17 @@ if [[ -s "$TS_LIST" ]]; then
       }
       return ""
     }
+    # Whether a literal size follows `re` anywhere in the statement so far.
+    function gives_size(re,    rest, arg) {
+      rest = seen
+      while (match(rest, re)) {
+        rest = substr(rest, RSTART + RLENGTH)
+        arg = extract_arg(rest, 1)
+        sub(/;.*$/, "", arg)
+        if (is_px_expr(arg) || is_num_expr(arg)) return 1
+      }
+      return 0
+    }
     function check_line(s, raw, lno,    arg, name, rhs, hit, tmp, compact) {
       # Track const definitions (numeric or px).
       tmp = trim(s)
@@ -552,41 +563,8 @@ if [[ -s "$TS_LIST" ]]; then
       if (length(seen) > 600) seen = substr(seen, length(seen) - 600)
 
       hit = 0
-      # 1. .text_size(<px_expr>) — matches on the line where the size token finishes (even across lines).
-      if (match(seen, /\.text_size\(/)) {
-        tmp = substr(seen, RSTART + RLENGTH)
-        if (index(tmp, ")") > 0) {
-          arg = extract_arg(tmp, 1)
-          if (is_px_expr(arg)) hit = 1
-        }
-      }
-      # 2. .size = <px_expr>
-      if (!hit && match(seen, /\.size=([^;,}]+)/)) {
-        tmp = substr(seen, RSTART, RLENGTH)
-        sub(/^\.size=/, "", tmp)
-        if (is_px_expr(tmp)) hit = 1
-      }
-      # 3. font_size: <px_expr> or font_size = <px_expr>
-      if (!hit && match(seen, /font_size[:=]([^;,}]+)/)) {
-        tmp = substr(seen, RSTART, RLENGTH)
-        sub(/^font_size[:=]/, "", tmp)
-        if (is_px_expr(tmp)) hit = 1
-      }
-      # 4. Known text-size struct/enum literals only (avoids geometry types like IconSpec { size: px(16.0) }).
-      if (!hit && match(seen, /(^|[^A-Za-z0-9_])(TextStyle|Look|MathInput|TemplateInput)\{/)) {
-        tmp = substr(seen, RSTART + RLENGTH)
-        if (index(tmp, "}") > 0) {
-          arg = extract_struct_field(tmp, "size")
-          if (arg != "" && is_px_expr(arg)) hit = 1
-        }
-      }
-      if (!hit && match(seen, /(^|[^A-Za-z0-9_])(InputTextSize::Fixed|TypeStep|RowLook)\{/)) {
-        tmp = substr(seen, RSTART + RLENGTH)
-        if (index(tmp, "}") > 0) {
-          arg = extract_struct_field(tmp, "size")
-          if (arg != "" && is_num_expr(arg)) hit = 1
-        }
-      }
+      # 1-4. A size given to `.text_size(..)`, or to a `size` or `font_size` field.
+      if (gives_size("[.]text_size[(]") || gives_size("([.]|(^|[{,(]))(font_)?size[:=]")) hit = 1
       # 5. set_text_style(Some(<num_expr>)) or set_text_style(Some(InputTextSize::Fixed{size:<num_expr>}))
       if (!hit && match(seen, /set_text_style\(Some\(/)) {
         tmp = substr(seen, RSTART + RLENGTH)
