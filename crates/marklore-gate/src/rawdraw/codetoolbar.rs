@@ -32,8 +32,7 @@ use crate::rawdraw::hscroll::{HScrollbar, LANE_H};
 use crate::settings::ReadingStyle;
 use crate::shell_style::{elevation, mono_font, space, ui_font};
 use crate::textblock::{
-    CodeSpan, Formulas, Line, TextBlock, TextStyle, layout_read_only_at,
-    layout_read_only_code_unwrapped,
+    CodeSpan, Formulas, Line, TextBlock, TextStyle, UNWRAPPED_W, layout_read_only_at,
 };
 use crate::tooltip::Tooltip;
 
@@ -349,11 +348,11 @@ fn diff_bg_canvas(
     let size_bits = f32::from(code_style.size).to_bits();
     let lh_bits = code_style.line_height.to_bits();
     canvas(
-        move |bounds, window, _| {
+        move |bounds, window, cx| {
             let inner_w = if wrap {
                 (bounds.size.width - px(2.0 * pad_x)).max(px(1.0))
             } else {
-                px(0.0)
+                UNWRAPPED_W
             };
             let inner_w_bits = f32::from(inner_w).to_bits();
             let mut slot = cache.borrow_mut();
@@ -366,25 +365,20 @@ fn diff_bg_canvas(
                     && c.text_len == text_len
             });
             if !hit {
-                let formulas = Formulas::default();
-                let hl_slice = Some(highlights.as_slice());
-                let lay = if wrap {
-                    layout_read_only_at(
-                        &flat,
-                        None,
-                        &code_style,
-                        inner_w,
-                        &formulas,
-                        None,
-                        hl_slice,
-                        None,
-                        &[],
-                        TextAlign::Left,
-                        window,
-                    )
-                } else {
-                    layout_read_only_code_unwrapped(&flat, &code_style, &formulas, hl_slice, window)
-                };
+                let lay = layout_read_only_at(
+                    &flat,
+                    None,
+                    &code_style,
+                    inner_w,
+                    &Formulas::default(),
+                    None,
+                    Some(&highlights),
+                    None,
+                    &[],
+                    TextAlign::Left,
+                    window,
+                    cx,
+                );
                 let bands = diff_visual_bands(&flat.text, &lay.lines);
                 *slot = Some(DiffBgCache {
                     inner_w_bits,

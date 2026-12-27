@@ -140,6 +140,13 @@ pub struct MathPop {
     pub saw_focus: bool,
 }
 
+impl MathPop {
+    /// The box and the source typed in it so far.
+    pub(crate) fn typed(&self) -> (gpui::EntityId, String) {
+        (self.input.entity_id(), self.draft.borrow().clone())
+    }
+}
+
 /// A structural change either stays under one top-level block or shifts the suffix.
 pub(crate) fn math_press_paths(first: usize, old_len: usize, new_len: usize) -> Range<usize> {
     first..if old_len == new_len { first + 1 } else { old_len }

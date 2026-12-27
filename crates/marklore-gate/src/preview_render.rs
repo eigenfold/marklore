@@ -569,7 +569,10 @@ fn render_preview_block_node(
         Block::Paragraph(_) => render_preview_flat_with(path, style, ctx),
         Block::Heading { level, .. } => render_preview_flat_with(path, &style.heading(*level), ctx),
         Block::List { start, items, .. } => {
-            render_preview_list(items, *start, path, max_width, style, ctx, window)
+            let rows = (0..items.len()).map(|i| {
+                render_preview_list_item(items, i, *start, path, max_width, style, ctx, window)
+            });
+            div().flex().flex_col().children(rows).into_any_element()
         }
         Block::Quote(children) => {
             let p = crate::theme::palette();
@@ -931,8 +934,11 @@ fn preview_task_box(style: &TextStyle, done: bool) -> AnyElement {
     }
 }
 
-fn render_preview_list(
+/// The item `i` of the list at `base` on its own, for a view with a row for each item.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_preview_list_item_with(
     items: &[ListItem],
+    i: usize,
     start: Option<u64>,
     base: &TextPath,
     max_width: Pixels,
@@ -940,6 +946,27 @@ fn render_preview_list(
     ctx: &PreviewRenderCtx<'_>,
     window: &mut Window,
 ) -> AnyElement {
+    crate::rawdraw::with_doc_ctx(
+        Some(Arc::clone(ctx.doc.ref_defs_arc())),
+        ctx.footnotes.map(Arc::clone),
+        true,
+        || render_preview_list_item(items, i, start, base, max_width, style, ctx, window),
+    )
+}
+
+/// The item `i` of `items` with its marker, and the gap to the item before it.
+#[allow(clippy::too_many_arguments)]
+fn render_preview_list_item(
+    items: &[ListItem],
+    i: usize,
+    start: Option<u64>,
+    base: &TextPath,
+    max_width: Pixels,
+    style: &TextStyle,
+    ctx: &PreviewRenderCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    let item = &items[i];
     let n = f32::from(style.size);
     let rs = crate::settings::current().reading_style;
     let nesting = base
@@ -949,60 +976,55 @@ fn render_preview_list(
         .count();
     let child_max_w = (max_width - px(1.6 * n)).max(px(120.0));
     let line = px(n * style.line_height);
-    let mut col = div().flex().flex_col();
-    for (i, item) in items.iter().enumerate() {
-        let marker = match (item.task, start) {
-            (Some(done), _) => preview_task_box(style, done),
-            (None, Some(k)) => format!("{}.", k + i as u64).into_any_element(),
-            (None, None) => ["•", "◦", "▪"][nesting.min(2)].into_any_element(),
+    let marker = match (item.task, start) {
+        (Some(done), _) => preview_task_box(style, done),
+        (None, Some(k)) => format!("{}.", k + i as u64).into_any_element(),
+        (None, None) => ["•", "◦", "▪"][nesting.min(2)].into_any_element(),
+    };
+    let mut body = div().flex_1().min_w(px(0.0)).flex().flex_col();
+    for (c, b) in item.blocks.iter().enumerate() {
+        let mut p = base.clone();
+        p.steps.push(Step::List(i, c));
+        let gap = if c == 0 {
+            0.0
+        } else {
+            crate::sections::list_child_gap(&item.blocks[c - 1], b, rs, n)
         };
-        let mut body = div().flex_1().min_w(px(0.0)).flex().flex_col();
-        for (c, b) in item.blocks.iter().enumerate() {
-            let mut p = base.clone();
-            p.steps.push(Step::List(i, c));
-            let gap = if c == 0 {
-                0.0
-            } else {
-                crate::sections::list_child_gap(&item.blocks[c - 1], b, rs, n)
-            };
-            body = body.child(div().pt(px(gap)).child(render_preview_block_inner(
-                b,
-                &p,
-                child_max_w,
-                style,
-                ctx,
-                window,
-            )));
-        }
-        col = col.child(
-            div()
-                .pt(px(if i == 0 {
-                    0.0
-                } else {
-                    crate::sections::list_item_gap(&items[i - 1], item, rs, n)
-                }))
-                .flex()
-                .flex_row()
-                .items_start()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(1.6 * n))
-                        .h(line)
-                        .pr(px(0.35 * n))
-                        .flex()
-                        .items_center()
-                        .when(item.task.is_none(), |d| d.justify_end())
-                        .when(item.task.is_some(), |d| d.pl(px((0.18 * n).max(2.0))))
-                        .font(style.font.clone())
-                        .text_size(style.size)
-                        .text_color(style.color)
-                        .child(marker),
-                )
-                .child(body),
-        );
+        body = body.child(div().pt(px(gap)).child(render_preview_block_inner(
+            b,
+            &p,
+            child_max_w,
+            style,
+            ctx,
+            window,
+        )));
     }
-    col.into_any_element()
+    div()
+        .pt(px(if i == 0 {
+            0.0
+        } else {
+            crate::sections::list_item_gap(&items[i - 1], item, rs, n)
+        }))
+        .flex()
+        .flex_row()
+        .items_start()
+        .child(
+            div()
+                .flex_none()
+                .w(px(1.6 * n))
+                .h(line)
+                .pr(px(0.35 * n))
+                .flex()
+                .items_center()
+                .when(item.task.is_none(), |d| d.justify_end())
+                .when(item.task.is_some(), |d| d.pl(px((0.18 * n).max(2.0))))
+                .font(style.font.clone())
+                .text_size(style.size)
+                .text_color(style.color)
+                .child(marker),
+        )
+        .child(body)
+        .into_any_element()
 }
 
 fn render_read_only_flat(
@@ -1131,42 +1153,30 @@ impl Element for PreviewFlatElement {
         let align = self.align;
         let cell = self.cell.clone();
         let id = window.request_measured_layout(st, move |known, available, window, cx| {
-            let lay = if no_wrap {
-                Rc::new(crate::textblock::layout_read_only_code_unwrapped(
+            let width = match (known.width, available.width) {
+                _ if no_wrap => crate::textblock::UNWRAPPED_W,
+                (Some(w), _) | (None, gpui::AvailableSpace::Definite(w)) => w,
+                _ => return size(px(0.0), px(0.0)),
+            };
+            let mut do_layout = || {
+                crate::textblock::layout_read_only_at(
                     &flat,
+                    Some(&path),
                     &style,
+                    width,
                     &formulas,
-                    code_hl.as_deref().map(Vec::as_slice),
+                    images.as_ref(),
+                    code_hl.as_ref(),
+                    footnotes.as_deref().map(|f| (f, true)),
+                    &[],
+                    align,
                     window,
-                ))
-            } else {
-                let width = match known.width {
-                    Some(w) => w,
-                    None => match available.width {
-                        gpui::AvailableSpace::Definite(w) => w,
-                        _ => return size(px(0.0), px(0.0)),
-                    },
-                };
-                let fn_ref = footnotes.as_deref().map(|f| (f, true));
-                let mut do_layout = || {
-                    crate::textblock::layout_read_only_at(
-                        &flat,
-                        Some(&path),
-                        &style,
-                        width,
-                        &formulas,
-                        images.as_ref().map(|c| (c, &*cx)),
-                        code_hl.as_deref().map(Vec::as_slice),
-                        fn_ref,
-                        &[],
-                        align,
-                        window,
-                    )
-                };
-                Rc::new(match ref_defs.as_ref() {
-                    Some(r) => marklore_core::read::with_ref_defs_arc(r, do_layout),
-                    None => do_layout(),
-                })
+                    cx,
+                )
+            };
+            let lay = match ref_defs.as_ref() {
+                Some(r) => marklore_core::read::with_ref_defs_arc(r, do_layout),
+                None => do_layout(),
             };
             let h = lay.height;
             let measured_w = if no_wrap {
@@ -1190,36 +1200,30 @@ impl Element for PreviewFlatElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let current = self.cell.borrow().clone();
+        let width = if self.no_wrap { crate::textblock::UNWRAPPED_W } else { bounds.size.width };
         let lay = match current {
-            Some(l) if self.no_wrap || l.width == bounds.size.width => l,
-            _ if self.no_wrap => Rc::new(crate::textblock::layout_read_only_code_unwrapped(
-                &self.flat,
-                &self.style,
-                &self.formulas,
-                self.code_highlights.as_deref().map(Vec::as_slice),
-                window,
-            )),
+            Some(l) if l.width == width => l,
             _ => {
-                let fn_ref = self.footnotes.as_deref().map(|f| (f, true));
                 let mut do_layout = || {
                     crate::textblock::layout_read_only_at(
                         &self.flat,
                         Some(&self.path),
                         &self.style,
-                        bounds.size.width,
+                        width,
                         &self.formulas,
-                        self.images.as_ref().map(|c| (c, &*cx)),
-                        self.code_highlights.as_deref().map(Vec::as_slice),
-                        fn_ref,
+                        self.images.as_ref(),
+                        self.code_highlights.as_ref(),
+                        self.footnotes.as_deref().map(|f| (f, true)),
                         &[],
                         self.align,
                         window,
+                        cx,
                     )
                 };
-                Rc::new(match self.ref_defs.as_ref() {
+                match self.ref_defs.as_ref() {
                     Some(r) => marklore_core::read::with_ref_defs_arc(r, do_layout),
                     None => do_layout(),
-                })
+                }
             }
         };
         let mut cursors = Vec::new();

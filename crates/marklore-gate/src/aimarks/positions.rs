@@ -204,6 +204,30 @@ impl Positions {
         })
     }
 
+    /// Where the items of the list at `block` stand, each from its marker to the next item's.
+    pub fn items(&self, block: usize) -> Vec<Range<usize>> {
+        let Some(span) = self.blocks.get(block).and_then(Clone::clone) else { return Vec::new() };
+        let text = &self.text[span.clone()];
+        let masked = marklore_core::read::mask_formulas(text);
+        let src = masked.as_deref().unwrap_or(text);
+        let mut starts = Vec::new();
+        let mut depth = 0usize;
+        for (event, range) in Parser::new_ext(src, marklore_core::read::options()).into_offset_iter() {
+            match event {
+                Event::Start(tag) => {
+                    if depth == 1 && matches!(tag, Tag::Item) {
+                        starts.push(span.start + range.start);
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+        }
+        let ends: Vec<usize> = starts.iter().skip(1).copied().chain([span.end]).collect();
+        starts.into_iter().zip(ends).map(|(start, end)| start..end).collect()
+    }
+
     pub fn selected(&mut self, doc: &Document, a: &Caret, b: &Caret) -> Option<Range<usize>> {
         let first = self.leaves(doc, a.path.block).iter().find(|l| l.path == a.path)?;
         let start = first.glyphs.iter().find(|(r, _)| r.start >= a.at)
@@ -753,6 +777,15 @@ mod tests {
         let a = Caret { path: path.clone(), at: 14 };
         let b = Caret { path, at: 15 };
         assert_eq!(map.selected(&doc, &a, &b), Some(amp..amp + 5));
+    }
+
+    #[test]
+    fn the_items_of_a_list_are_found_with_their_markers() {
+        let md = "Before.\n\n- [ ] one\n  - inner\n- [x] two\n\n  more\n- three\n\nAfter.\n";
+        let map = Positions::new(&Document::open(md));
+        let items: Vec<&str> = map.items(1).into_iter().map(|r| &md[r]).collect();
+        assert_eq!(items, ["- [ ] one\n  - inner\n", "- [x] two\n\n  more\n", "- three"]);
+        assert!(map.items(0).is_empty());
     }
 
     /// The passage of `md` that selecting `shown` in the block at `path` gives,

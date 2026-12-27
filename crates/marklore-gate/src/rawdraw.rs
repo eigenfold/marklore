@@ -26,7 +26,7 @@ use marklore_core::{Block, Inline, Marks, RawKind};
 use crate::find::{HitSpan, current_match_bg, match_bg};
 use crate::formula::display_formula;
 use crate::images::ImageContext;
-use crate::textblock::{BlockLayout, Formulas, TextStyle, formula, layout_with_footnotes_at};
+use crate::textblock::{BlockLayout, Formulas, ShownNotes, TextStyle, formula, layout_with_notes};
 
 pub(super) const MAX_QUOTE_DEPTH: usize = 8;
 
@@ -133,10 +133,7 @@ struct CachedInline {
     font_style: FontStyle,
     family: SharedString,
     color: Hsla,
-    fn_hash: u64,
-    fn_read: bool,
-    fn_path: Option<TextPath>,
-    fn_occ_offsets: Vec<(String, usize)>,
+    notes: ShownNotes,
     lay: Rc<BlockLayout>,
 }
 
@@ -1597,7 +1594,7 @@ fn build_inline_cached(
     window: &mut Window,
 ) -> Rc<BlockLayout> {
     let dark = crate::theme::current().is_dark();
-    let (fn_hash, fn_read) = footnotes.map_or((0, false), |(f, r)| (f.index_hash(), r));
+    let notes = ShownNotes::of(flat, footnotes, fn_path, fn_occ_offsets);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     flat.text.hash(&mut h);
     flat.marks.hash(&mut h);
@@ -1610,10 +1607,7 @@ fn build_inline_cached(
     style.line_height.to_bits().hash(&mut h);
     style.font.weight.hash(&mut h);
     style.font.family.hash(&mut h);
-    fn_hash.hash(&mut h);
-    fn_read.hash(&mut h);
-    fn_path.hash(&mut h);
-    fn_occ_offsets.hash(&mut h);
+    notes.hash(&mut h);
     let key = h.finish();
     let size_bits = f32::from(style.size).to_bits();
     let lh_bits = style.line_height.to_bits();
@@ -1628,10 +1622,7 @@ fn build_inline_cached(
                 && e.font_style == style.font.style
                 && e.family == style.font.family
                 && e.color == style.color
-                && e.fn_hash == fn_hash
-                && e.fn_read == fn_read
-                && e.fn_path.as_ref() == fn_path
-                && e.fn_occ_offsets == fn_occ_offsets
+                && e.notes == notes
                 && e.flat == *flat)
                 .then(|| Rc::clone(&e.lay))
         })
@@ -1639,16 +1630,7 @@ fn build_inline_cached(
         return hit;
     }
 
-    let lay = Rc::new(layout_with_footnotes_at(
-        flat,
-        style,
-        width,
-        formulas,
-        footnotes,
-        fn_path,
-        fn_occ_offsets,
-        window,
-    ));
+    let lay = Rc::new(layout_with_notes(flat, style, width, formulas, &notes, window));
     INLINE_CACHE.with(|c| {
         let mut map = c.borrow_mut();
         if map.len() >= 512 {
@@ -1666,10 +1648,7 @@ fn build_inline_cached(
                 font_style: style.font.style,
                 family: style.font.family.clone(),
                 color: style.color,
-                fn_hash,
-                fn_read,
-                fn_path: fn_path.cloned(),
-                fn_occ_offsets: fn_occ_offsets.to_vec(),
+                notes,
                 lay: Rc::clone(&lay),
             },
         );
@@ -1749,19 +1728,20 @@ fn layout_math_inline(
 ) -> Rc<BlockLayout> {
     // The image path names the image controls only; footnotes keep theirs.
     if let Some((ctx, _)) = images {
-        return Rc::new(crate::textblock::layout_read_only_at(
+        return crate::textblock::layout_read_only_at(
             flat,
             fn_path,
             style,
             width,
             formulas,
-            Some((ctx, cx)),
+            Some(ctx),
             None,
             footnotes,
             fn_occ_offsets,
             align,
             window,
-        ));
+            cx,
+        );
     }
     build_inline_cached(flat, style, width, formulas, footnotes, fn_path, fn_occ_offsets, window)
 }

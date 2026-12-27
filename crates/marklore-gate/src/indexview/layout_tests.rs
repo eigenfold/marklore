@@ -246,6 +246,30 @@ mod suite {
         assert!(offset < wide && (offset - wide * read / narrow).abs() < 0.5, "{offset} of {wide}");
     }
 
+    /// A title typed on is another text of the note, also before the note takes it.
+    #[test]
+    fn a_title_typed_on_changes_the_text_key() {
+        use gpui::EntityInputHandler as _;
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
+        let input = vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                let id = entry(e, "Note001").ix_id.clone();
+                e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
+                super::super::actions::start_focused_title_edit(e, window, cx);
+                e.index_view.as_ref().unwrap().title_edit.as_ref().expect("a title being typed").input.clone()
+            })
+        });
+        let mut keys = vec![vcx.update(|_, cx| ed.read(cx).text_key(cx))];
+        for text in ["A", "b"] {
+            vcx.update(|window, cx| input.update(cx, |inp, cx| inp.replace_text_in_range(None, text, window, cx)));
+            vcx.run_until_parked();
+            keys.push(vcx.update(|_, cx| ed.read(cx).text_key(cx)));
+        }
+        assert!(keys[0] != keys[1] && keys[1] != keys[2]);
+        vcx.update(|_, cx| assert!(ed.read(cx).text_key(cx) == keys[2], "nothing typed since"));
+    }
+
     #[test]
     fn a_name_being_typed_follows_the_size_of_the_rows() {
         let mut cx = TestAppContext::single();

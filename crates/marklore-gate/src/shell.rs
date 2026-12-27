@@ -2535,7 +2535,10 @@ impl Render for Shell {
         } else {
             chrome_insets
         };
-        let is_split = self.editor().is_some_and(|e| e.read(cx).is_split_shown());
+        // A review takes the whole width, also over a split note.
+        let is_split = self.editor().is_some_and(|e| {
+            e.read(cx).is_split_shown() && !self.is_reviewing(e.entity_id(), cx)
+        });
         let preview_w = if is_split {
             crate::winresize::split_preview_width(
                 chrome_insets.editor_w,
@@ -2658,7 +2661,7 @@ impl Render for Shell {
                 .is_some_and(|ed| ed.read(cx).is_split_shown());
             let content = match active_editor {
                 Some(ed) => {
-                    if let Some(review) = self.proposal_review_pane(&ed, window, cx) {
+                    if let Some(review) = self.proposal_review_pane(&ed, cx) {
                         review
                     } else if is_split {
                         self.render_split_panes(&ed, window, cx)

@@ -241,6 +241,14 @@ impl Default for PropCardState {
     }
 }
 
+impl PropCardState {
+    /// The property being typed: which one, its name and its value so far.
+    pub(crate) fn typed(&self) -> Option<(PropEdit, String, String)> {
+        let edit = self.editing.clone()?;
+        Some((edit, self.draft_key.clone(), self.draft_val.clone()))
+    }
+}
+
 fn prop_icon(kind: PropIcon, color: Hsla, size_px: f32) -> AnyElement {
     let ic = match kind {
         PropIcon::Text => Icon::Text,
