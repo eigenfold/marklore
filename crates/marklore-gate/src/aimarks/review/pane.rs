@@ -19,7 +19,8 @@ use marklore_core::model::{Block, Inline, Marks};
 
 use super::{CachedBody, Proposals, RowLook};
 use super::super::keys::{
-    ReviewScrollDir, action_shell, bar_color_for, click_shell, note_pill, state_pill,
+    ReviewScrollDir, action_shell, bar_color_for, click_shell, note_pill, pill_size_hint, state_label,
+    state_pill,
 };
 use super::super::{
     ProposalAcceptOne, ProposalActivate, ProposalExit, ProposalNext, ProposalPrev,
@@ -263,8 +264,26 @@ impl RowLook {
     }
 }
 
+/// The room after the text of a source line, more where the pill of an answer lies over it.
+fn source_pad(pill: bool) -> f32 {
+    if pill { space::S6 * 2.0 + space::S3 } else { space::S2 }
+}
+
 /// The heights the rows have until they are measured.
 pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
+    (0..body.row_count()).map(|row| estimate_row(body, look, row)).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many rows had their height estimated.
+    pub(super) static ESTIMATES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The height the row `row` has until it is measured.
+pub(super) fn estimate_row(body: &CachedBody, look: RowLook, row: usize) -> Pixels {
+    #[cfg(test)]
+    ESTIMATES.with(|n| n.set(n.get() + 1));
     let ui = crate::shell_style::ui_scale();
     let text = |block: &Block, w: f32| sections::block_height_hint(block, look.font_px, look.line_height, w);
     // Each block with the gap before it.
@@ -276,67 +295,71 @@ pub(super) fn estimate_rows(body: &CachedBody, look: RowLook) -> Vec<Pixels> {
             [before, after].map(|doc| space::S3 * 2.0 + ui.xs.line_height + blocks(doc, w));
         if stacked { before + after } else { before.max(after) }
     };
-    let head = space::S2 * 2.0 + ui.sm.line_height;
-    let line = |row: &SourceRow| {
+    // The width and the height of the pills of an answer and a note side by side.
+    let pills = |state: Option<ChangeState>, note: Option<&str>| {
+        [state.and_then(state_label), note]
+            .into_iter()
+            .flatten()
+            .map(pill_size_hint)
+            .reduce(|(w, h), (next_w, next_h)| (w + space::S2 + next_w, h.max(next_h)))
+    };
+    // What the pills take beside a text, and how tall they make its row.
+    let beside = |pills: Option<(f32, f32)>| pills.map_or((0.0, 0.0), |(w, h)| (space::S2 + w, h));
+    let line = |row: &SourceRow, pill: bool| {
         let content = Inline::Text { text: row.line.clone(), marks: Marks::default() };
         sections::block_height_hint(
             &Block::Paragraph(vec![content]),
             ui.sm.size,
             ui.md.line_height / ui.sm.size,
-            look.col_w - LINE_NO_W * 2.0 - SIGN_W - space::S2,
+            look.col_w - LINE_NO_W * 2.0 - SIGN_W - source_pad(pill),
         )
     };
-    let mut heights: Vec<f32> = match body {
-        CachedBody::Revise { revise, places, .. } => revise
-            .rows
-            .iter()
-            .map(|row| match row {
-                ReviseRow::Block { block_ix, item, kind, .. } => {
-                    let place = places[*block_ix];
-                    if place.anchor && kind.is_none() {
-                        return 0.0;
-                    }
-                    let w = look.col_w - place.indent;
+    let height = match body {
+        CachedBody::Revise { revise, places, .. } => match &revise.rows[row] {
+            ReviseRow::Block { block_ix, item, kind, badge, note, .. } => {
+                let place = places[*block_ix];
+                if place.anchor && kind.is_none() {
+                    0.0
+                } else {
+                    let (pills_w, pills_h) = beside(pills(badge.map(|(_, st)| st), note.as_deref()));
+                    let w = look.col_w - place.indent - pills_w;
                     let above = if item.is_none_or(|i| i == 0) { place.space_above } else { 0.0 };
-                    above
-                        + match (item, &revise.doc.blocks[*block_ix].block) {
-                            (Some(i), Block::List { items, .. }) => {
-                                sections::list_item_height_hint(items, *i, look.font_px, look.line_height, w)
-                            }
-                            (_, block) => text(block, w),
+                    let content = match (item, &revise.doc.blocks[*block_ix].block) {
+                        (Some(i), Block::List { items, .. }) => {
+                            sections::list_item_height_hint(items, *i, look.font_px, look.line_height, w)
                         }
+                        (_, block) => text(block, w),
+                    };
+                    above + content.max(pills_h)
                 }
-                ReviseRow::DeletedBlock { doc, .. } => {
-                    space::S1 * 2.0 + space::S2 + blocks(doc, look.deleted_w())
-                }
-                ReviseRow::ChangedBlock { before_doc, after_doc, prefer_stack, badge, note, .. } => {
-                    let head = if badge.is_some() || note.is_some() { head } else { 0.0 };
-                    space::S2 * 2.0 + head + sides(before_doc, after_doc, *prefer_stack || look.stacked())
-                }
-            })
-            .collect(),
-        CachedBody::Compare(cmp) => cmp
-            .cards
-            .iter()
-            .map(|c| space::S3 + head + sides(&c.before_doc, &c.after_doc, look.stacked()))
-            .collect(),
-        CachedBody::Source(src) => src
-            .items
-            .iter()
-            .map(|item| match item {
-                SourceItem::Context(row) => line(row),
-                SourceItem::Gap => space::S1 * 2.0 + ui.md.line_height,
-                SourceItem::Hunk { rows, .. } => rows.iter().map(&line).sum(),
-            })
-            .collect(),
+            }
+            ReviseRow::DeletedBlock { doc, badge, .. } => {
+                let (pills_w, pills_h) = beside(pills(badge.map(|(_, st)| st), None));
+                space::S1 * 2.0 + space::S2 + blocks(doc, look.deleted_w() - pills_w).max(space::S2 + pills_h)
+            }
+            ReviseRow::ChangedBlock { before_doc, after_doc, prefer_stack, badge, note, .. } => {
+                let head = pills(badge.map(|(_, st)| st), note.as_deref()).map_or(0.0, |(_, h)| space::S2 * 2.0 + h);
+                space::S2 * 2.0 + head + sides(before_doc, after_doc, *prefer_stack || look.stacked())
+            }
+        },
+        CachedBody::Compare(cmp) => {
+            let card = &cmp.cards[row];
+            let (_, pills_h) = beside(pills(Some(card.state), card.note.as_deref()));
+            let head = space::S2 * 2.0 + ui.sm.line_height.max(pills_h);
+            space::S3 + head + sides(&card.before_doc, &card.after_doc, look.stacked())
+        }
+        CachedBody::Source(src) => match &src.items[row] {
+            SourceItem::Context(row) => line(row, false),
+            SourceItem::Gap => space::S1 * 2.0 + ui.md.line_height,
+            SourceItem::Hunk { rows, state, .. } => {
+                let pill = state.and_then(state_label).is_some();
+                rows.iter().enumerate().map(|(i, row)| line(row, pill && i == 0)).sum::<f32>()
+            }
+        },
     };
-    if let Some(first) = heights.first_mut() {
-        *first += space::S5;
-    }
-    if let Some(last) = heights.last_mut() {
-        *last += space::S6;
-    }
-    heights.into_iter().map(px).collect()
+    let above = if row == 0 { space::S5 } else { 0.0 };
+    let below = if row + 1 == body.row_count() { space::S6 } else { 0.0 };
+    px(above + height + below)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -976,7 +999,7 @@ fn render_source_row(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .pr(px(if reserve_pill { space::S6 * 2.0 + space::S3 } else { space::S2 }))
+                    .pr(px(source_pad(reserve_pill)))
                     .child(text_el),
             )
     };

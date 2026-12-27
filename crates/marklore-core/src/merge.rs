@@ -24,6 +24,37 @@ fn items_eq<T: PartialEq>(a: &T, b: &T) -> bool {
     a == b
 }
 
+/// The pairs of `m` and `n` things in order with the highest score together, then as many as can
+/// be, the first ones first. `score` is `None` for two that may not meet.
+pub fn best_pairs(m: usize, n: usize, score: impl Fn(usize, usize) -> Option<usize>) -> Vec<(usize, usize)> {
+    // The score and the number of the pairs made from `r..` and `c..`.
+    let mut best = vec![vec![(0usize, 0usize); n + 1]; m + 1];
+    let paired = |best: &[Vec<(usize, usize)>], r: usize, c: usize| {
+        let (total, pairs) = best[r + 1][c + 1];
+        score(r, c).map(|score| (total + score, pairs + 1))
+    };
+    for r in (0..m).rev() {
+        for c in (0..n).rev() {
+            let both = paired(&best, r, c).unwrap_or_default();
+            best[r][c] = both.max(best[r + 1][c]).max(best[r][c + 1]);
+        }
+    }
+    let mut out = Vec::new();
+    let (mut r, mut c) = (0, 0);
+    while r < m && c < n {
+        if paired(&best, r, c) == Some(best[r][c]) {
+            out.push((r, c));
+            r += 1;
+            c += 1;
+        } else if best[r + 1][c] >= best[r][c + 1] {
+            r += 1;
+        } else {
+            c += 1;
+        }
+    }
+    out
+}
+
 /// Runs of equal text between `a` and `b` as `(a_from, a_to, b_from)`, by
 /// Myers' diff; `None` when they differ by more than `limit` edits.
 fn alignment<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> Option<Vec<(usize, usize, usize)>> {
@@ -1178,35 +1209,7 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
         let weights: Vec<Vec<usize>> = old.iter()
             .map(|&(_, a)| new.iter().map(|&(_, b)| edit_overlap(a, b)).collect())
             .collect();
-        let mut dp = vec![vec![(0usize, 0usize); n + 1]; m + 1];
-        for r in (0..m).rev() {
-            for c in (0..n).rev() {
-                let mut best = dp[r + 1][c].max(dp[r][c + 1]);
-                let w = weights[r][c];
-                if w > 0 {
-                    let take = (dp[r + 1][c + 1].0 + w, dp[r + 1][c + 1].1 + 1);
-                    if take > best {
-                        best = take;
-                    }
-                }
-                dp[r][c] = best;
-            }
-        }
-        let mut pairs = Vec::new();
-        let (mut r, mut c) = (0, 0);
-        while r < m && c < n {
-            let w = weights[r][c];
-            if w > 0 && dp[r][c] == (dp[r + 1][c + 1].0 + w, dp[r + 1][c + 1].1 + 1) {
-                pairs.push((r, c));
-                r += 1;
-                c += 1;
-            } else if dp[r + 1][c] >= dp[r][c + 1] {
-                r += 1;
-            } else {
-                c += 1;
-            }
-        }
-        pairs
+        best_pairs(m, n, |r, c| (weights[r][c] > 0).then_some(weights[r][c]))
     }
     let (mut old, mut new) = (Vec::new(), Vec::new());
     match origin {
@@ -2036,6 +2039,16 @@ mod tests {
         let back = crate::Document::open(&saved);
         let path = crate::edit::TextPath::top(back.blocks.len() - 1);
         assert_eq!(back.flat(&path).unwrap().link_ranges()[0].1.dest, dest);
+    }
+
+    #[test]
+    fn the_best_pairs_have_the_highest_score_then_the_most_then_the_first() {
+        let of = |scores: [[Option<usize>; 2]; 2]| best_pairs(2, 2, |r, c| scores[r][c]);
+        assert_eq!(of([[Some(1), Some(3)], [Some(1), Some(1)]]), [(0, 1)]);
+        assert_eq!(of([[Some(1), Some(2)], [None, Some(1)]]), [(0, 0), (1, 1)]);
+        assert_eq!(of([[Some(0), None], [Some(0), None]]), [(0, 0)]);
+        assert_eq!(of([[None, None], [None, Some(0)]]), [(1, 1)]);
+        assert!(of([[None; 2]; 2]).is_empty());
     }
 
     #[test]

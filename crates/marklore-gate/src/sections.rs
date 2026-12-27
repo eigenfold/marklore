@@ -952,6 +952,15 @@ fn estimate_inlines_height(inlines: &[Inline], fs: f32, line_height: f32, eff_w:
     lines as f32 * fs * line_height
 }
 
+/// The width of one line of `text`, estimated without shaping it.
+pub(crate) fn text_width_hint(text: &str, font_px: f32) -> f32 {
+    text_em(text) * font_px
+}
+
+fn text_em(text: &str) -> f32 {
+    text.chars().map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.52 }).sum()
+}
+
 fn estimate_inlines_walk(
     inlines: &[Inline],
     cap_em: f32,
@@ -974,11 +983,7 @@ fn estimate_inlines_walk(
     for inl in inlines {
         match inl {
             Inline::Text { text, .. } => {
-                let em: f32 = text
-                    .chars()
-                    .map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.52 })
-                    .sum();
-                push_em(em, lines, line_em);
+                push_em(text_em(text), lines, line_em);
             }
             Inline::Code { text, .. } => {
                 let em: f32 = text
