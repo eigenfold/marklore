@@ -206,26 +206,75 @@ impl Positions {
 
     /// Where the items of the list at `block` stand, each from its marker to the next item's.
     pub fn items(&self, block: usize) -> Vec<Range<usize>> {
-        let Some(span) = self.blocks.get(block).and_then(Clone::clone) else { return Vec::new() };
+        self.list_items(block).0
+    }
+
+    /// Where the items of the list at `block` stand, and the text parts of each item: the slices
+    /// between item starts and ends at any depth, with trailing line breaks trimmed so blank lines
+    /// between items belong to no item.
+    pub fn list_items(&self, block: usize) -> (Vec<Range<usize>>, Vec<Vec<Range<usize>>>) {
+        let Some(span) = self.blocks.get(block).and_then(Clone::clone) else {
+            return (Vec::new(), Vec::new());
+        };
         let text = &self.text[span.clone()];
         let masked = marklore_core::read::mask_formulas(text);
         let src = masked.as_deref().unwrap_or(text);
         let mut starts = Vec::new();
+        let mut cuts = Vec::new();
         let mut depth = 0usize;
         for (event, range) in Parser::new_ext(src, marklore_core::read::options()).into_offset_iter() {
             match event {
                 Event::Start(tag) => {
-                    if depth == 1 && matches!(tag, Tag::Item) {
-                        starts.push(span.start + range.start);
+                    if matches!(tag, Tag::Item) {
+                        let abs = span.start + range.start;
+                        if depth == 1 {
+                            starts.push(abs);
+                        }
+                        let line_start = self.text[span.start..abs]
+                            .rfind('\n')
+                            .map_or(span.start, |k| span.start + k + 1);
+                        cuts.push(line_start);
                     }
                     depth += 1;
                 }
-                Event::End(_) => depth -= 1,
+                Event::End(tag) => {
+                    depth -= 1;
+                    if matches!(tag, TagEnd::Item) {
+                        cuts.push((span.start + range.end).min(span.end));
+                    }
+                }
                 _ => {}
             }
         }
+        cuts.push(span.end);
+        cuts.sort_unstable();
+        cuts.dedup();
         let ends: Vec<usize> = starts.iter().skip(1).copied().chain([span.end]).collect();
-        starts.into_iter().zip(ends).map(|(start, end)| start..end).collect()
+        let places: Vec<Range<usize>> = starts.into_iter().zip(ends).map(|(start, end)| start..end).collect();
+        let parts: Vec<Vec<Range<usize>>> = places
+            .iter()
+            .map(|place| {
+                let mut item_cuts: Vec<usize> = cuts
+                    .iter()
+                    .copied()
+                    .filter(|&c| place.start <= c && c <= place.end)
+                    .collect();
+                if item_cuts.first() != Some(&place.start) {
+                    item_cuts.insert(0, place.start);
+                }
+                if item_cuts.last() != Some(&place.end) {
+                    item_cuts.push(place.end);
+                }
+                item_cuts
+                    .windows(2)
+                    .filter_map(|w| {
+                        let end = w[0] + self.text[w[0]..w[1]].trim_end_matches('\n').len();
+                        (w[0] < end).then_some(w[0]..end)
+                    })
+                    .collect()
+            })
+            .collect();
+        (places, parts)
     }
 
     pub fn selected(&mut self, doc: &Document, a: &Caret, b: &Caret) -> Option<Range<usize>> {

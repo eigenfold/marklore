@@ -25,13 +25,14 @@ fn items_eq<T: PartialEq>(a: &T, b: &T) -> bool {
 }
 
 /// The pairs of `m` and `n` things in order with the highest score together, then as many as can
-/// be, the first ones first. `score` is `None` for two that may not meet.
-pub fn best_pairs(m: usize, n: usize, score: impl Fn(usize, usize) -> Option<usize>) -> Vec<(usize, usize)> {
-    // The score and the number of the pairs made from `r..` and `c..`.
-    let mut best = vec![vec![(0usize, 0usize); n + 1]; m + 1];
-    let paired = |best: &[Vec<(usize, usize)>], r: usize, c: usize| {
-        let (total, pairs) = best[r + 1][c + 1];
-        score(r, c).map(|score| (total + score, pairs + 1))
+/// be, then the highest second score, the first ones first. `score` is `None` for two that may
+/// not meet.
+pub fn best_pairs(m: usize, n: usize, score: impl Fn(usize, usize) -> Option<(usize, usize)>) -> Vec<(usize, usize)> {
+    // The score, the number of pairs, and the second score made from `r..` and `c..`.
+    let mut best = vec![vec![(0usize, 0usize, 0usize); n + 1]; m + 1];
+    let paired = |best: &[Vec<(usize, usize, usize)>], r: usize, c: usize| {
+        let (total, pairs, tie) = best[r + 1][c + 1];
+        score(r, c).map(|(score, extra)| (total + score, pairs + 1, tie + extra))
     };
     for r in (0..m).rev() {
         for c in (0..n).rev() {
@@ -53,6 +54,12 @@ pub fn best_pairs(m: usize, n: usize, score: impl Fn(usize, usize) -> Option<usi
         }
     }
     out
+}
+
+/// `shared` when it is at least half of the shorter of `a` and `b`, else `0`.
+pub fn enough_overlap(shared: usize, a: usize, b: usize) -> usize {
+    let min = a.min(b);
+    if min > 0 && shared * 2 >= min { shared } else { 0 }
 }
 
 /// Runs of equal text between `a` and `b` as `(a_from, a_to, b_from)`, by
@@ -1199,7 +1206,7 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
             let kept = kept.into_iter().flat_map(|(from, to, _)| &a[from..to]).map(|w| w.chars().count()).sum();
             shared = shared.max(kept);
         }
-        if shared * 2 >= min { shared } else { 0 }
+        enough_overlap(shared, a.len(), b.len())
     }
     fn match_edited(old: &[(usize, &Block)], new: &[(usize, &Block)]) -> Vec<(usize, usize)> {
         let (m, n) = (old.len(), new.len());
@@ -1209,7 +1216,7 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
         let weights: Vec<Vec<usize>> = old.iter()
             .map(|&(_, a)| new.iter().map(|&(_, b)| edit_overlap(a, b)).collect())
             .collect();
-        best_pairs(m, n, |r, c| (weights[r][c] > 0).then_some(weights[r][c]))
+        best_pairs(m, n, |r, c| (weights[r][c] > 0).then_some((weights[r][c], 0)))
     }
     let (mut old, mut new) = (Vec::new(), Vec::new());
     match origin {
@@ -2043,12 +2050,26 @@ mod tests {
 
     #[test]
     fn the_best_pairs_have_the_highest_score_then_the_most_then_the_first() {
-        let of = |scores: [[Option<usize>; 2]; 2]| best_pairs(2, 2, |r, c| scores[r][c]);
+        let of = |scores: [[Option<usize>; 2]; 2]| best_pairs(2, 2, |r, c| scores[r][c].map(|s| (s, 0)));
         assert_eq!(of([[Some(1), Some(3)], [Some(1), Some(1)]]), [(0, 1)]);
         assert_eq!(of([[Some(1), Some(2)], [None, Some(1)]]), [(0, 0), (1, 1)]);
         assert_eq!(of([[Some(0), None], [Some(0), None]]), [(0, 0)]);
         assert_eq!(of([[None, None], [None, Some(0)]]), [(1, 1)]);
         assert!(of([[None; 2]; 2]).is_empty());
+        // The second score breaks ties only after the primary score and pair count.
+        let tied = |scores: [[Option<(usize, usize)>; 2]; 2]| best_pairs(2, 2, |r, c| scores[r][c]);
+        assert_eq!(tied([[Some((1, 0)), Some((1, 1))], [Some((1, 1)), None]]), [(0, 0)]);
+        assert_eq!(tied([[Some((1, 0)), Some((1, 0))], [None, Some((1, 1))]]), [(0, 0), (1, 1)]);
+        assert_eq!(tied([[Some((1, 0)), None], [Some((1, 1)), None]]), [(1, 0)]);
+    }
+
+    #[test]
+    fn enough_overlap_requires_half_of_the_shorter() {
+        assert_eq!(enough_overlap(0, 0, 3), 0);
+        assert_eq!(enough_overlap(1, 3, 5), 0);
+        assert_eq!(enough_overlap(2, 3, 5), 2);
+        assert_eq!(enough_overlap(1, 2, 5), 1);
+        assert_eq!(enough_overlap(1, 5, 2), 1);
     }
 
     #[test]
