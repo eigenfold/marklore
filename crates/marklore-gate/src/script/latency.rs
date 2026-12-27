@@ -231,21 +231,32 @@ pub(super) async fn measure(
     let count: usize = arg.trim().parse().ok().filter(|&n| n > 0).unwrap_or(SAMPLES_PER_KIND);
     present_stats::set_live_tracking(true);
     let result = match arg.trim() {
-        "drag" => continuous_drag(handle, any, false, cx).await,
-        "drag-source" => continuous_drag(handle, any, true, cx).await,
+        "drag" => continuous_drag(handle, any, DragOver::Text, cx).await,
+        "drag-source" => continuous_drag(handle, any, DragOver::Source, cx).await,
+        "drag-table" => continuous_drag(handle, any, DragOver::Table, cx).await,
         _ => measure_all(root, handle, any, count, cx).await,
     };
     present_stats::set_live_tracking(false);
     result
 }
 
-// Use visible, single-line plain paragraphs so interpolation stays over text
+/// What a measured drag goes over.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragOver {
+    Text,
+    Source,
+    /// The cells of a table: inside one of them, or from the first to the last.
+    Table,
+}
+
+// Use visible, single-line paragraphs or cells so interpolation stays over text
 // and does not exercise edge scrolling. Re-read after each previous release.
 #[cfg(windows)]
-fn drag_span(handle: ActiveWindow, source: bool, across: bool, cx: &App) -> Result<(Point<Pixels>, Point<Pixels>), String> {
+fn drag_span(handle: ActiveWindow, over: DragOver, across: bool, cx: &App) -> Result<(Point<Pixels>, Point<Pixels>), String> {
     let ed = handle.read(cx)?;
     let mut spans = Vec::new();
-    if source {
+    if over == DragOver::Source {
         let src = ed.modes.source.as_ref().ok_or("no Source view")?.read(cx);
         let view = src.list.viewport_bounds();
         let painted = src.painted.get(src.edit_revision()).ok_or("stale Source layout")?;
@@ -255,13 +266,14 @@ fn drag_span(handle: ActiveWindow, source: bool, across: bool, cx: &App) -> Resu
                 && let (Some(a), Some(b)) = (src.point_for_offset(r.start), src.point_for_offset(r.end))
                 && a.y == b.y && view.contains(&a) && view.contains(&b)
             {
-                spans.push((ix, a, b));
+                spans.push(((ix, None), a, b));
             }
         }
     } else {
         let view = ed.effective_drag_viewport();
         for (path, (bounds, lay)) in &ed.painted {
-            if !path.steps.is_empty() || path.cell.is_some() || lay.flat.text.len() < 16 {
+            let in_table = over == DragOver::Table;
+            if !path.steps.is_empty() || path.cell.is_some() != in_table || lay.flat.text.len() < 16 {
                 continue;
             }
             let at = |offset| {
@@ -270,19 +282,19 @@ fn drag_span(handle: ActiveWindow, source: bool, across: bool, cx: &App) -> Resu
             };
             let (a, b) = (at(0), at(lay.flat.text.len()));
             if a.y == b.y && view.contains(&a) && view.contains(&b) {
-                spans.push((path.block, a, b));
+                spans.push(((path.block, path.cell), a, b));
             }
         }
     }
     spans.sort_by_key(|s| s.0);
     if spans.len() < 3 {
-        return Err("need three visible single-line paragraphs of at least 16 bytes".into());
+        return Err("need three visible single-line paragraphs or cells of at least 16 bytes".into());
     }
     Ok((spans[0].1, spans[if across { spans.len() - 1 } else { 0 }].2))
 }
 
 #[cfg(windows)]
-async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, source: bool, cx: &mut AsyncApp) -> Result<String, String> {
+async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, over: DragOver, cx: &mut AsyncApp) -> Result<String, String> {
     use gpui_fast_windows::present_stats::{qpc_now, qpc_to_ms, take_timings};
 
     fn distribution(name: &str, values: &mut [f64]) -> String {
@@ -294,9 +306,9 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, source: boo
     for hz in [125usize, 1000] {
         for across in [false, true] {
             sleep_ms(cx, SETTLE_MS).await;
-            let (a, b) = cx.update(|cx| drag_span(handle, source, across, cx))?;
-            let kind = if across { "blocks" } else { "paragraph" };
-            let label = format!("LATENCY drag {kind} source={source} hz={hz}");
+            let (a, b) = cx.update(|cx| drag_span(handle, over, across, cx))?;
+            let kind = if across { "across" } else { "within" };
+            let label = format!("LATENCY drag {kind} over={over:?} hz={hz}");
             cx.update(|cx| super::send(any, PlatformInput::MouseDown(MouseDownEvent {
                 button: MouseButton::Left, position: a, modifiers: Modifiers::default(),
                 click_count: 1, first_mouse: false,
@@ -327,10 +339,10 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, source: boo
                 sent.push(input);
                 if i % hz == hz / 2 {
                     selected |= cx.update(|cx| handle.read(cx).is_ok_and(|ed| {
-                        if source {
-                            ed.modes.source.as_ref().is_some_and(|s| s.read(cx).buf.has_sel())
-                        } else {
-                            ed.sel().is_some()
+                        match over {
+                            DragOver::Source => ed.modes.source.as_ref().is_some_and(|s| s.read(cx).buf.has_sel()),
+                            DragOver::Text => ed.sel().is_some(),
+                            DragOver::Table => ed.sel().is_some() || ed.live_cell_sel().is_some(),
                         }
                     }));
                 }
