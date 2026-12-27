@@ -402,7 +402,12 @@ impl NotePeek {
                             block_el
                         };
                         if is_target {
-                            content_el = wrap_preview_target(content_el, Some(&align_pending), Some(&target_bounds));
+                            content_el = wrap_preview_target(
+                                content_el,
+                                Some(&align_pending),
+                                Some(&target_bounds),
+                                Some(peek_weak.clone()),
+                            );
                         }
                         let row = div()
                             .w_full()

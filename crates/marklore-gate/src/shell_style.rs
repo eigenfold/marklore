@@ -660,10 +660,12 @@ pub(crate) mod motion {
     /// The mark of that place in a link preview: its frame closes in from
     /// `ARRIVAL_FROM_PX` outside to `ARRIVAL_PAD_PX` (its underline is drawn)
     /// over `ARRIVAL_IN`; the frame thins to `ARRIVAL_REST_LINE_PX` as the
-    /// ground fades.
+    /// ground fades. Around words it stays `ARRIVAL_INSET_OF_LINE` of the line's
+    /// height inside the line.
     pub const ARRIVAL_IN: Duration = SLOW;
     pub const ARRIVAL_FROM_PX: f32 = space::S2;
     pub const ARRIVAL_PAD_PX: f32 = 2.0;
+    pub const ARRIVAL_INSET_OF_LINE: f32 = 0.15;
     pub const ARRIVAL_LINE_PX: f32 = 2.0;
     pub const ARRIVAL_REST_LINE_PX: f32 = 1.0;
     pub const BACKLINKS_OPEN_MS: u64 = 250;

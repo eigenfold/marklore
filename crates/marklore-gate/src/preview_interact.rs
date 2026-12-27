@@ -279,6 +279,9 @@ pub(crate) type PaintedFlat = (TextPath, Bounds<Pixels>, Rc<BlockLayout>, Bounds
 #[derive(Default)]
 pub(crate) struct PaintedFlats {
     pub(crate) rows: Vec<PaintedFlat>,
+    /// The texts being placed, not painted yet: `wrap_preview_target` brings
+    /// the card to the words in one of them.
+    pub(super) laid: Vec<PaintedFlat>,
     /// The rows painted since the last `moved`: their older records are gone.
     fresh: HashSet<usize>,
 }
@@ -296,6 +299,7 @@ impl PaintedFlats {
     /// holds the rows `held`.
     pub(crate) fn moved(&mut self, dy: Option<Pixels>, held: Range<usize>) {
         self.fresh.clear();
+        self.laid.clear();
         self.rows.retain(|(p, ..)| dy.is_some() && held.contains(&p.block));
         for (_, bounds, _, shown) in &mut self.rows {
             bounds.origin.y -= dy.unwrap_or(px(0.0));

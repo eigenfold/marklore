@@ -438,12 +438,14 @@ pub(crate) fn render_preview_block_with(
     )
 }
 
-/// The block a card was opened for: the card brings it to its top while
-/// `align_pending`, and `target_bounds` is where it was painted.
+/// The block a card was opened for: the card brings it, or the words found far
+/// down in it, to its top while `align_pending`, and `target_bounds` is where
+/// it was painted.
 pub(super) fn wrap_preview_target(
     el: AnyElement,
     align_pending: Option<&Rc<Cell<bool>>>,
     target_bounds: Option<&Rc<Cell<Option<Bounds<Pixels>>>>>,
+    peek: Option<WeakEntity<super::NotePeek>>,
 ) -> AnyElement {
     let align_flag = align_pending.cloned();
     let tb = target_bounds.cloned();
@@ -453,14 +455,19 @@ pub(super) fn wrap_preview_target(
         .child(el)
         .child(
             canvas(
-                move |bounds, window, _| {
+                move |bounds, window, cx| {
                     if let Some(flag) = &align_flag
                         && flag.get()
                     {
                         let vb = window.content_mask().bounds;
                         if vb.size.height > px(0.0) {
                             flag.set(false);
-                            let desired_top = bounds.origin.y - px(space::S4);
+                            let peek = peek.as_ref().and_then(WeakEntity::upgrade);
+                            let place_top = peek
+                                .as_ref()
+                                .and_then(|pk| pk.read(cx).loaded())
+                                .map_or(bounds.top(), |loaded| loaded.place_top(bounds.top(), vb));
+                            let desired_top = place_top - px(space::S4);
                             if f32::from(desired_top - vb.origin.y).abs() > 1.0 {
                                 window.request_autoscroll(Bounds {
                                     origin: point(bounds.origin.x, desired_top),
@@ -492,7 +499,8 @@ fn render_preview_block_inner(
 ) -> AnyElement {
     let el = render_preview_block_node(block, path, max_width, style, ctx, window);
     if !path.steps.is_empty() && ctx.target_path == Some(path) {
-        return wrap_preview_target(el, ctx.align_pending, ctx.target_bounds);
+        let peek = current_card_select().and_then(|c| c.peek_weak);
+        return wrap_preview_target(el, ctx.align_pending, ctx.target_bounds, peek);
     }
     el
 }
@@ -1143,6 +1151,9 @@ impl Element for PreviewFlatElement {
                 })
             }
         };
+        if let Some(pf) = &self.painted_flats {
+            pf.borrow_mut().laid.push((self.path.clone(), bounds, lay.clone(), window.content_mask().bounds));
+        }
         let mut cursors = Vec::new();
         if self.selection.is_some() {
             let hb = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);

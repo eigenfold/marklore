@@ -4,9 +4,10 @@
 //!
 //! The place is lit and its line comes in, a frame closing in on it or an
 //! underline drawn below it (`Settings::preview_mark`); then the light goes
-//! and the line stays until the card closes. One small cached view above the
-//! card's list paints it over the rows: an animation frame repaints only that
-//! view, and the rows are laid out no other way for being marked.
+//! and the line stays until the card closes. A small view above the card's
+//! list paints it over the rows, which are laid out no other way for being
+//! marked, and again where they are by then when the list only scrolls. The
+//! card is drawn with it for the frames the mark moves, and for no others.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -22,7 +23,8 @@ use marklore_core::edit::{ATOM, TextPath};
 
 use crate::motion::{EASE_GEOMETRY, EASE_OUT, mix_number};
 use crate::settings::PreviewMark;
-use crate::shell_style::{motion as m, radius};
+use crate::shell_style::{motion as m, radius, space};
+use crate::textblock::BlockLayout;
 
 use super::prep::{PeekHitHighlight, find_inline_hit_ranges};
 use super::render::path_matches_hit;
@@ -127,6 +129,32 @@ impl Arrival {
 pub(super) struct Found {
     ranges: Vec<Range<usize>>,
     code: bool,
+    /// All of the text is the place, marked as one.
+    whole: bool,
+    /// The places in the layout they were last asked for in, from its origin.
+    lines: RefCell<Option<(Rc<BlockLayout>, Rc<[Bounds<Pixels>]>)>>,
+}
+
+impl Found {
+    /// The places in `lay`: each line of the words, or the outline of the whole
+    /// text. Worked out once for a layout, not for each frame.
+    fn lines(&self, lay: &Rc<BlockLayout>) -> Rc<[Bounds<Pixels>]> {
+        let mut kept = self.lines.borrow_mut();
+        if let Some((of, lines)) = kept.as_ref()
+            && Rc::ptr_eq(of, lay)
+        {
+            return Rc::clone(lines);
+        }
+        let rects = self.ranges.iter().flat_map(|r| lay.rects(r.clone()));
+        let place = |r| text_place(r, lay.line_height_px);
+        let lines: Rc<[Bounds<Pixels>]> = if self.whole {
+            rects.reduce(|a, b| a.union(&b)).map(place).into_iter().collect()
+        } else {
+            rects.map(place).collect()
+        };
+        *kept = Some((Rc::clone(lay), Rc::clone(&lines)));
+        lines
+    }
 }
 
 /// A place to mark, where it is in the window and what it shows within.
@@ -134,17 +162,27 @@ pub(super) struct Found {
 pub(super) struct Place {
     pub(super) at: Bounds<Pixels>,
     shown: Bounds<Pixels>,
+    /// Words in a code box, on its dark ground.
     pub(super) code: bool,
 }
 
-/// The place of text on lines at `lines`: the settled frame keeps its distance
-/// from the text beside it, above and below too.
-fn text_place(lines: Bounds<Pixels>) -> Bounds<Pixels> {
-    let inset = px(m::ARRIVAL_PAD_PX * 2.0);
+/// The place of text on lines at `lines`, `line` the height of one: the settled
+/// frame keeps its distance from the text beside it, above and below too.
+fn text_place(lines: Bounds<Pixels>, line: Pixels) -> Bounds<Pixels> {
+    let inset = lines.size.height.min(line) * m::ARRIVAL_INSET_OF_LINE;
     Bounds {
         origin: point(lines.origin.x, lines.origin.y + inset),
         size: size(lines.size.width, lines.size.height - inset * 2.0),
     }
+}
+
+/// Whether a scroll of the card, now showing `view`, can bring `at` in sight:
+/// not where the box it is in (`shown`: a table scrolled sideways, a folded
+/// code box) ends before it.
+fn in_reach(at: &Bounds<Pixels>, shown: &Bounds<Pixels>, view: &Bounds<Pixels>) -> bool {
+    let past_end = at.top() >= shown.bottom() && shown.bottom() < view.bottom();
+    let before_start = at.bottom() <= shown.top() && shown.top() > view.top();
+    at.left() < shown.right() && at.right() > shown.left() && !past_end && !before_start
 }
 
 impl PreviewLoaded {
@@ -167,40 +205,50 @@ impl PreviewLoaded {
             }
             None => Vec::new(),
         });
-        let found = Rc::new(Found { ranges, code });
+        let found = Rc::new(Found { ranges, code, whole: self.hit_highlight.is_none(), lines: RefCell::default() });
         self.found.borrow_mut().insert(path.clone(), Rc::clone(&found));
         found
     }
 
-    /// What to mark of the rows painted: each line of the words or the link
-    /// found, the outline of a heading's or a paragraph's text, or else the
-    /// whole block (a picture, a formula, code, a list).
+    /// What the card, showing `view`, has at its top for the block at `block`:
+    /// the block, or the first words found in it where they would be out of
+    /// sight then (far down in a long table or paragraph).
+    pub(super) fn place_top(&self, block: Pixels, view: Bounds<Pixels>) -> Pixels {
+        let (Some(target), true) = (&self.target_path, self.hit_highlight.is_some()) else { return block };
+        let flats = self.painted_flats.borrow();
+        let first = flats.laid.iter().filter(|(path, ..)| path_matches_hit(path, target)).find_map(
+            |(path, bounds, lay, shown)| {
+                let lines = self.found_in(path).lines(lay);
+                lines.iter().map(|l| *l + bounds.origin).find(|at| in_reach(at, shown, &view))
+            },
+        );
+        first.filter(|at| at.bottom() - block > view.size.height - px(space::S4)).map_or(block, |at| at.top())
+    }
+
+    /// What to mark of the rows painted, and in sight: each line of the words or
+    /// the link found, the outline of a heading's or a paragraph's text, or else,
+    /// with no such text laid out, the whole block (a picture, a formula, a
+    /// diagram, code, a list).
     pub(super) fn places_to_mark(&self) -> Vec<Place> {
         let Some(target) = &self.target_path else { return Vec::new() };
+        let view = self.list.viewport_bounds();
         let mut out = Vec::new();
+        let mut in_text = false;
         for (path, bounds, lay, shown) in &self.painted_flats.borrow().rows {
             if !path_matches_hit(path, target) {
                 continue;
             }
             let found = self.found_in(path);
-            let lines = found
-                .ranges
-                .iter()
-                .flat_map(|r| lay.rects(r.clone()))
-                .map(|r| Bounds { origin: bounds.origin + r.origin, size: r.size });
-            let place = |lines| Place { at: text_place(lines), shown: *shown, code: found.code };
-            if self.hit_highlight.is_some() {
-                out.extend(lines.map(place));
-            } else {
-                out.extend(lines.reduce(|a, b| a.union(&b)).map(place));
-            }
+            let lines = found.lines(lay);
+            in_text |= !lines.is_empty();
+            let shown = shown.intersect(&view);
+            out.extend(lines.iter().map(|l| Place { at: *l + bounds.origin, shown, code: found.code }));
         }
-        let code = self.found_in(target).code;
-        if self.found.borrow().values().all(|f| f.ranges.is_empty())
-            && let Some(at) = self.target_bounds.get()
-        {
-            out.push(Place { at, shown: self.list.viewport_bounds(), code });
+        if !in_text && let Some(at) = self.target_bounds.get() {
+            out.push(Place { at, shown: view, code: false });
         }
+        // The frame comes in from outside its place.
+        out.retain(|p| p.at.dilate(px(m::ARRIVAL_FROM_PX)).intersects(&p.shown));
         out
     }
 }
@@ -253,12 +301,8 @@ fn paint_mark(peek: &Entity<NotePeek>, view: EntityId, window: &mut Window, cx: 
     let (was, generation) = loaded.flats_top.get();
     loaded.list.scroll_delta_from(was, generation);
     loaded.sync_flats();
-    let viewport = loaded.list.viewport_bounds();
-    let mut places = loaded.places_to_mark();
-    for place in &mut places {
-        place.shown = place.shown.intersect(&viewport);
-    }
-    let here = !loaded.align_pending.get() && places.iter().any(|p| !p.at.intersect(&p.shown).is_empty());
+    let places = loaded.places_to_mark();
+    let here = !loaded.align_pending.get() && places.iter().any(|p| p.at.intersects(&p.shown));
     let reduce = !crate::motion::enabled(cx);
     let (look, next) = pk.arrival.step(Instant::now(), here, loaded.user_scrolled.get(), reduce);
     match next {
@@ -405,7 +449,24 @@ mod tests {
     #[test]
     fn the_settled_frame_stays_within_the_line_of_its_words() {
         let line = Bounds { origin: point(px(10.0), px(100.0)), size: size(px(50.0), px(26.0)) };
-        let (frame, _) = frame_at(text_place(line), AT_REST);
+        let (frame, _) = frame_at(text_place(line, line.size.height), AT_REST);
         assert!(frame.top() >= line.top() && frame.bottom() <= line.bottom(), "{frame:?}");
+
+        // The lines of the smallest text still have a place to mark, and lines
+        // marked as one are inset as one line is.
+        let small = Bounds { size: size(px(50.0), px(6.0)), ..line };
+        assert!(text_place(small, small.size.height).size.height > px(0.0));
+        let three = Bounds { size: size(px(50.0), line.size.height * 3.0), ..line };
+        assert_eq!(text_place(three, line.size.height).top(), text_place(line, line.size.height).top());
+    }
+
+    #[test]
+    fn a_place_its_box_hides_is_not_gone_to() {
+        let bounds = |x: f32, y: f32, w: f32, h: f32| Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) };
+        let view = bounds(0.0, 0.0, 400.0, 300.0);
+        let far = bounds(20.0, 900.0, 40.0, 20.0);
+        assert!(in_reach(&far, &view, &view), "further down in the note");
+        assert!(!in_reach(&far, &bounds(0.0, 20.0, 400.0, 200.0), &view), "in the folded part of a box");
+        assert!(!in_reach(&bounds(500.0, 40.0, 40.0, 20.0), &view, &view), "in a column out of sight");
     }
 }
