@@ -506,7 +506,7 @@ impl Editor {
     fn open_prop_value_editor(
         &mut self,
         block: usize,
-        size: Option<f32>,
+        size: Option<crate::find::InputTextSize>,
         bold: bool,
         font: Option<gpui::Font>,
         placeholder: &'static str,
@@ -609,10 +609,11 @@ impl Editor {
         let key = field.key.clone();
         let orig = field.text.clone();
         let title_px = f32::from(self.style.size) * crate::sections::HEAD_SCALE[0];
+        let title_lh = (title_px * 1.3).round();
         let font = self.style.font.clone();
         self.open_prop_value_editor(
             block,
-            Some(title_px),
+            Some(crate::find::InputTextSize::Fixed { size: title_px, line_height: title_lh }),
             true,
             Some(font),
             marklore_core::i18n::t("页面标题"),

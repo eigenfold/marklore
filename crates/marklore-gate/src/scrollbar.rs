@@ -638,6 +638,21 @@ pub(crate) fn set_item_height_hints(
     list.set_item_height_hints(heights);
 }
 
+/// Drops the heights of a list whose rows all get another size, estimates included. The row at
+/// the top is measured before anything is drawn and stays scrolled by the same share of its height.
+pub(crate) fn forget_heights(list: &ListState) {
+    list.remeasure();
+    let count = list.item_count();
+    let above = list.logical_scroll_top().item_ix.min(count);
+    // Replaced around the top row: a list keeps the estimates of the rows it remeasures.
+    if above > 0 {
+        list.splice(0..above, above);
+    }
+    if above + 1 < count {
+        list.splice(above + 1..count, count - above - 1);
+    }
+}
+
 fn scroll_delta_from(
     list: &ListState,
     prev: gpui::ListOffset,

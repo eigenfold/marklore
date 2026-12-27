@@ -1040,6 +1040,26 @@ pub(crate) fn is_capture(phase: DispatchPhase) -> bool {
     phase == DispatchPhase::Capture
 }
 
+/// Captures Ctrl+wheel notches over `hit` before a child list scrolls them.
+pub(crate) fn on_ctrl_wheel_zoom(
+    window: &mut Window,
+    hit: gpui::Hitbox,
+    on_step: impl Fn(i16, &mut Window, &mut App) + 'static,
+) {
+    window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+        if !is_capture(phase)
+            || !crate::keys::primary_or_ctrl(&ev.modifiers)
+            || !hit.should_handle_scroll(window)
+        {
+            return;
+        }
+        cx.stop_propagation();
+        if let Some(step) = ctrl_wheel_zoom(ev.delta) {
+            on_step(step, window, cx);
+        }
+    });
+}
+
 /// Returns whether `motion` should jump immediately given `smooth_scroll` and OS reduced motion.
 pub(crate) fn is_instant(motion: Motion, cx: &App) -> bool {
     let mode = crate::settings::current().smooth_scroll;

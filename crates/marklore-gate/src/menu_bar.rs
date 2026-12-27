@@ -39,7 +39,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn build_menus() -> Vec<gpui::Menu> {
     use gpui::{Menu, MenuItem, OsAction, SystemMenuType};
-    use marklore_core::i18n::t;
+    use marklore_core::i18n::{t, tf};
 
     use crate::appshell::{NewTab, RefreshDisk, SaveAs};
     use crate::editor::{
@@ -102,9 +102,12 @@ pub(crate) fn build_menus() -> Vec<gpui::Menu> {
             MenuItem::action(t("编辑模式"), EditMode),
             MenuItem::action(t("源码模式"), SourceMode),
             MenuItem::separator(),
-            MenuItem::action(t("增大正文字号"), ZoomIn),
-            MenuItem::action(t("减小正文字号"), ZoomOut),
-            MenuItem::action(t("重置正文字号"), ZoomReset),
+            MenuItem::action(t("增大正文字号（+1 px）"), ZoomIn),
+            MenuItem::action(t("减小正文字号（-1 px）"), ZoomOut),
+            MenuItem::action(
+                tf!("重置正文字号（{default} px）", default => crate::settings::BODY_SIZE_DEFAULT),
+                ZoomReset,
+            ),
             MenuItem::separator(),
             MenuItem::action(t("折叠一层"), FoldLevel),
             MenuItem::action(t("展开一层"), UnfoldLevel),

@@ -158,6 +158,7 @@ pub(super) fn on_left_press<D: gpui::InteractiveElement>(
 
 pub(super) struct TreeRowRenderCtx {
     pub(super) palette: &'static Palette,
+    pub(super) ui: crate::shell_style::UiScale,
     pub(super) ui_font: Font,
     pub(super) nav_size: f32,
     pub(super) search_exclude: Vec<String>,
@@ -531,10 +532,12 @@ impl Render for TreeListView {
             self.hovered_ix.set(next_ix);
         }
         let settings = crate::settings::current();
+        let ui = crate::shell_style::ui_scale_for(settings.ui_size);
         let row_ctx = Rc::new(TreeRowRenderCtx {
             palette: crate::theme::palette(),
+            ui,
             ui_font: crate::shell_style::ui_font(cx),
-            nav_size: crate::shell_style::ui_scale().sm.size,
+            nav_size: ui.sm.size,
             search_exclude: settings.search_exclude,
             active_row_path: state.active_path().map(|p| tree_row_path(p).to_path_buf()),
             tree_focused: focus_handle.is_focused(window),

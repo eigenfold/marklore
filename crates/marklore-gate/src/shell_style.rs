@@ -123,28 +123,83 @@ pub(crate) fn tabular_nums() -> gpui::FontFeatures {
     TNUM.clone()
 }
 
-/// The find bar's count, as wide as its longest usual text in the interface font.
-pub(crate) fn find_count_w(ui: &UiScale, window: &Window, cx: &App) -> f32 {
-    chrome_text_width("999/999", ui.sm, window, cx) + space::S1 * 2.0
+/// The find bar's count, as wide as the longer of its usual text and what it shows now,
+/// measured with the same tabular figures used to draw it.
+pub(crate) fn find_count_w_for(count_text: &str, ui: &UiScale, window: &Window, cx: &App) -> f32 {
+    let tnum = tabular_nums();
+    let base = chrome_text_width_with_features("999/999", ui.sm, tnum.clone(), window, cx);
+    let shown = chrome_text_width_with_features(count_text, ui.sm, tnum, window, cx);
+    base.max(shown) + space::S1 * 2.0
 }
 
-/// Width one line of chrome text takes in a row: whole pixels, rounded up as its element does.
-pub(crate) fn chrome_text_width(text: &'static str, step: typography::TypeStep, window: &Window, cx: &App) -> f32 {
+/// Height of the find bar (`find_incremental.rs`), shared by wrapping, placement, and popups.
+pub(crate) fn find_bar_height(ui: &UiScale, replace_open: bool, theme: Theme) -> f32 {
+    let rows = if replace_open { 2.0 * ui.row_h + space::S1 } else { ui.row_h };
+    rows + 2.0 * space::S1 + 2.0 * elevation::depth(elevation::Elevation::L1, theme).border_px
+}
+
+/// Width of the find bar besides its input (`find_incremental.rs`).
+pub(crate) fn find_bar_chrome_w(
+    ui: &UiScale,
+    is_read_bar: bool,
+    can_replace: bool,
+    theme: Theme,
+    count_w: f32,
+    source_btn_text_w: f32,
+) -> f32 {
+    let border = 2.0 * elevation::depth(elevation::Elevation::L1, theme).border_px;
+    let box_w = ui.row_h;
+    let outer_pad = 2.0 * space::S1;
+    if is_read_bar {
+        // input, count, prev, next, source_btn, close => 5 gaps, 3 icon boxes
+        outer_pad + 5.0 * space::S1 + 3.0 * box_w + count_w + 2.0 * space::S2 + source_btn_text_w + border
+    } else {
+        // [expand], input, count, Aa, ab, .*, prev, next, close
+        let expand_w = if can_replace { crate::icons::COMPACT_BOX + space::S1 } else { 0.0 };
+        outer_pad + 7.0 * space::S1 + 6.0 * box_w + expand_w + count_w + border
+    }
+}
+
+/// Width one line of chrome text takes in a row with explicit font features: whole pixels, rounded up.
+pub(crate) fn chrome_text_width_with_features(
+    text: &str,
+    step: typography::TypeStep,
+    features: gpui::FontFeatures,
+    window: &Window,
+    cx: &App,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
     let run = TextRun {
         len: text.len(),
-        font: Font { weight: step.weight, ..ui_font(cx) },
+        font: Font { weight: step.weight, features, ..ui_font(cx) },
         color: crate::theme::palette().ink,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
-    f32::from(window.text_system().shape_line(text.into(), px(step.size), &[run], None).width.ceil())
+    f32::from(window.text_system().shape_line(text.to_owned().into(), px(step.size), &[run], None).width.ceil())
+}
+
+/// Width one line of chrome text takes in a row: whole pixels, rounded up as its element does.
+pub(crate) fn chrome_text_width(text: &str, step: typography::TypeStep, window: &Window, cx: &App) -> f32 {
+    let features = ui_font(cx).features;
+    chrome_text_width_with_features(text, step, features, window, cx)
 }
 
 /// Chrome typography scale (`DESIGN.md` §4).
 #[allow(dead_code)]
 pub(crate) mod typography {
     use gpui::FontWeight;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ScaleStep {
+        Xs,
+        Sm,
+        Md,
+        Lg,
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct TypeStep {
@@ -186,18 +241,22 @@ pub(crate) struct UiScale {
     pub aimark_badge: f32,
     pub prop_row_h: f32,
     pub index_inner_h: f32,
-    pub find_replace_row_offset: f32,
     pub select_row_est_h: f32,
-    pub editing_toolbar_control: f32,
     pub editing_toolbar_source_top: f32,
-    pub editing_toolbar_find_clearance: f32,
     pub style_width_zh: f32,
     pub style_width_en: f32,
     pub image_bar_label_w: f32,
-    /// The find bar besides its input and its count (`find_count_w`).
-    pub find_edit_chrome_w: f32,
-    /// Without its text button (`源码`), which is as wide as its text.
-    pub find_read_chrome_w: f32,
+}
+
+impl UiScale {
+    pub fn step(self, step: typography::ScaleStep) -> typography::TypeStep {
+        match step {
+            typography::ScaleStep::Xs => self.xs,
+            typography::ScaleStep::Sm => self.sm,
+            typography::ScaleStep::Md => self.md,
+            typography::ScaleStep::Lg => self.lg,
+        }
+    }
 }
 
 pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
@@ -264,17 +323,11 @@ pub(crate) fn ui_scale_for(ui_size: u16) -> UiScale {
         aimark_badge: xs.line_height,
         prop_row_h: row_h + space::INSET_HAIR,
         index_inner_h: row_h - 2.0 * index_page::ROW_BORDER,
-        find_replace_row_offset: row_h + space::S1,
         select_row_est_h: row_h + space::INSET_HAIR,
-        editing_toolbar_control: row_h,
         editing_toolbar_source_top: topbar_h + space::S2,
-        // The find bar's top and padding and one row of its fields and icons, less the toolbar's own top.
-        editing_toolbar_find_clearance: space::S2 + 2.0 * space::S1 + row_h.max(crate::icons::STANDARD_BOX) - editing_toolbar::TOP,
         style_width_zh: (76.0 * sm.size / 12.0).ceil(),
         style_width_en: (100.0 * sm.size / 12.0).ceil(),
         image_bar_label_w: (56.0 * xs.size / 11.0).ceil(),
-        find_edit_chrome_w: 232.0,
-        find_read_chrome_w: 112.0,
     }
 }
 
@@ -334,7 +387,6 @@ pub(crate) mod layout {
     /// Find bar sizing (`find.rs`, `DESIGN.md` §11).
     pub const FIND_INPUT_W: f32 = 200.0;
     pub const FIND_INPUT_MIN_W: f32 = 64.0;
-    pub const FIND_MIN_TOTAL_W: f32 = 280.0;
 
     /// Settings & dialog responsive thresholds (`settings_ui.rs`, `dialog.rs`).
     pub const SETTINGS_W: f32 = 640.0;
@@ -385,19 +437,21 @@ pub(crate) struct ChromeInsets {
     pub preview_w: f32,
 }
 
-pub(crate) fn left_toggle_clearance(count: usize) -> f32 {
+pub(crate) fn left_toggle_clearance(count: usize, ui: UiScale) -> f32 {
+    let b = ui.row_h;
     match count {
         0 => 0.0,
-        1 => space::S2 + crate::icons::STANDARD_BOX + space::S2,
-        _ => space::S2 + crate::icons::STANDARD_BOX + space::S1 + crate::icons::STANDARD_BOX + space::S2,
+        1 => space::S2 + b + space::S2,
+        _ => space::S2 + b + space::S1 + b + space::S2,
     }
 }
 
-pub(crate) fn right_toggle_clearance(count: usize) -> f32 {
+pub(crate) fn right_toggle_clearance(count: usize, ui: UiScale) -> f32 {
+    let b = ui.row_h;
     match count {
         0 => 0.0,
-        1 => space::S3 + crate::icons::STANDARD_BOX + space::S2,
-        _ => space::S3 + crate::icons::STANDARD_BOX + space::S1 + crate::icons::STANDARD_BOX + space::S2,
+        1 => space::S3 + b + space::S2,
+        _ => space::S3 + b + space::S1 + b + space::S2,
     }
 }
 
@@ -775,8 +829,7 @@ pub(super) mod tabs {
     pub const RULE_HEIGHT: f32 = space::S4;
     pub const RULE_MARGIN: f32 = space::S1;
     pub const BORDER: f32 = 1.;
-    pub fn nav_width(w: f32) -> f32 { if w <= SMALL_BAR { icons::STANDARD_BOX } else { icons::COMPACT_BOX } }
-    pub const NAV_HEIGHT: f32 = icons::STANDARD_BOX;
+    pub fn nav_width(w: f32, ui: super::UiScale) -> f32 { if w <= SMALL_BAR { ui.row_h } else { icons::COMPACT_BOX } }
     pub const NAV_ICON: f32 = icons::STANDARD_GLYPH;
     pub const DISABLED_OPACITY: f32 = 0.45;
     pub const OVERFLOW_EPSILON: f32 = 1.;
@@ -814,8 +867,6 @@ pub(super) mod tabs {
     pub const GROUP_SWATCH_SIZE: f32 = 24.0;
     pub const GROUP_MENU_SWATCH_SIZE: f32 = 20.0;
     pub const GROUP_DOT_SIZE: f32 = space::S2;
-    #[allow(dead_code)]
-    pub const THEME_BUTTON: f32 = icons::STANDARD_BOX;
     #[allow(dead_code)]
     pub const THEME_ICON: f32 = icons::STANDARD_GLYPH;
 }
@@ -1010,16 +1061,20 @@ mod tests {
         assert_eq!((ui10.xs.size, ui10.sm.size, ui10.md.size, ui10.lg.size), (9.0, 10.0, 11.0, 14.0));
         assert_eq!((ui10.xs.line_height, ui10.sm.line_height, ui10.md.line_height, ui10.lg.line_height), (13.0, 14.0, 16.0, 21.0));
         assert_eq!((ui10.row_h, ui10.control_h, ui10.topbar_h, ui10.peek_footer_h), (24.0, 28.0, 36.0, 25.0));
-        // The find bar's icons keep their size, so the toolbar below it does not come closer.
-        assert_eq!((ui10.editing_toolbar_find_clearance, ui.editing_toolbar_find_clearance), (40.0, 40.0));
+        // The find bar's icons derive from row_h (24/28/30/34 px) and include border in find_bar_height.
+        assert_eq!(find_bar_height(&ui10, false, Theme::Light), 32.0);
+        assert_eq!(find_bar_height(&ui10, false, Theme::Dark), 34.0);
+        assert_eq!(find_bar_height(&ui, false, Theme::Light), 36.0);
+        assert_eq!(find_bar_height(&ui, false, Theme::Dark), 38.0);
+        assert_eq!(find_bar_height(&ui, true, Theme::Light), 68.0);
+        assert_eq!(find_bar_height(&ui, true, Theme::Dark), 70.0);
         // Exact match at ui=12 to every pre-t626 default metric.
         assert_eq!((ui.row_h, ui.control_h, ui.topbar_h), (28.0, 32.0, 40.0));
         assert_eq!((ui.peek_win_top_min, ui.peek_win_top_default, ui.peek_win_top_edit), (48.0, 52.0, 84.0));
         assert_eq!((ui.settings_header_h, ui.card_header_h, ui.peek_footer_h, ui.badge_h), (48.0, 36.0, 28.0, 20.0));
         assert_eq!((ui.detail_row_h, ui.lib_action_h, ui.aimark_badge, ui.prop_row_h), (44.0, 36.0, 16.0, 30.0));
-        assert_eq!((ui.index_inner_h, ui.find_replace_row_offset, ui.select_row_est_h), (26.0, 32.0, 30.0));
+        assert_eq!((ui.index_inner_h, ui.select_row_est_h), (26.0, 30.0));
         assert_eq!((ui.style_width_zh, ui.style_width_en, ui.image_bar_label_w), (76.0, 100.0, 56.0));
-        assert_eq!((ui.find_edit_chrome_w, ui.find_read_chrome_w), (232.0, 112.0));
         let ui14 = ui_scale_for(14);
         assert_eq!((ui14.xs.size, ui14.sm.size, ui14.md.size, ui14.lg.size), (13.0, 14.0, 15.0, 18.0));
         assert_eq!((ui14.row_h, ui14.control_h, ui14.topbar_h), (30.0, 34.0, 42.0));
@@ -1027,6 +1082,8 @@ mod tests {
         assert_eq!((ui16.xs.size, ui16.sm.size, ui16.md.size, ui16.lg.size), (15.0, 16.0, 17.0, 20.0));
         assert_eq!((ui16.xs.line_height, ui16.sm.line_height, ui16.md.line_height, ui16.lg.line_height), (22.0, 22.0, 26.0, 30.0));
         assert_eq!((ui16.row_h, ui16.control_h, ui16.topbar_h, ui16.peek_footer_h), (34.0, 38.0, 46.0, 34.0));
+        assert_eq!(find_bar_height(&ui16, false, Theme::Light), 42.0);
+        assert_eq!(find_bar_height(&ui16, false, Theme::Dark), 44.0);
         assert_eq!((ui16.style_width_zh, ui16.style_width_en, ui16.image_bar_label_w), (102.0, 134.0, 77.0));
         assert_eq!(sidebar::HEADER_WEIGHT, FontWeight::NORMAL);
         assert_eq!(tabs::ACTIVE_WEIGHT, FontWeight::NORMAL);
@@ -1313,6 +1370,24 @@ mod tests {
             "fn a(w: &mut W) { w.set_text_style(Some(14.0)); }\nfn b() -> T { T { font_size: px(13.0) } }\nfn c(w: &W) { w.shape_line(s, px(16.0), &runs, None); }\n",
         )
         .unwrap();
+        std::fs::write(
+            dir.join("bad_const_and_extra.rs"),
+            "const LABEL: f32 = 11.0;\nfn a() { let s = px(LABEL); w.shape_line(t, s, &runs, None); }\nfn b() { let _ = div().text_size(gpui::px(12.0)); }\nfn c() -> T { T { size: gpui::px(14.0) } }\nfn d() { let _ = w.shape_text(t, px(15.0), &runs, None, None); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("standalone_test.rs"),
+            "#[test]\nfn t() {\n    let _ = div().text_size(px(11.0));\n}\nfn prod() { let _ = div().text_size(px(12.0)); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mod.rs"),
+            "#[cfg(test)]\nmod my_tests;\n#[cfg(test)]\n#[path = \"ext_tests.rs\"]\nmod ext;\nmod prod_mod;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("my_tests.rs"), "fn t() { let _ = div().text_size(px(11.0)); }\n").unwrap();
+        std::fs::write(dir.join("ext_tests.rs"), "fn t() { let _ = div().text_size(px(11.0)); }\n").unwrap();
+        std::fs::write(dir.join("prod_mod.rs"), "fn p() { let _ = div().text_size(px(11.0)); }\n").unwrap();
         let ts_fail = Command::new("bash")
             .arg(&script)
             .arg("--dir")
@@ -1332,6 +1407,14 @@ mod tests {
         for n in 1..=3 {
             assert!(ts_err.contains(&format!("bad_forms.rs:{n} [text-size]:")), "{ts_err}");
         }
+        for n in 2..=5 {
+            assert!(ts_err.contains(&format!("bad_const_and_extra.rs:{n} [text-size]:")), "{ts_err}");
+        }
+        assert!(ts_err.contains("standalone_test.rs:5 [text-size]:"), "{ts_err}");
+        assert!(!ts_err.contains("standalone_test.rs:3 "), "{ts_err}");
+        assert!(!ts_err.contains("my_tests.rs"), "{ts_err}");
+        assert!(!ts_err.contains("ext_tests.rs"), "{ts_err}");
+        assert!(ts_err.contains("prod_mod.rs:1 [text-size]:"), "{ts_err}");
         assert!(!ts_err.contains("shell_style.rs"), "{ts_err}");
         assert!(!ts_err.contains("ok_comment_test.rs"), "{ts_err}");
 

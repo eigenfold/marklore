@@ -1,6 +1,32 @@
 use super::*;
 
 impl Editor {
+    /// Recomputes section places and height estimates after body size or layout changes,
+    /// dropping off-screen estimates while keeping the top row's scroll anchor.
+    pub(super) fn reestimate_note_heights(&mut self) {
+        let font_px = f32::from(self.style.size);
+        let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
+        let (places_cache, places) = crate::sections::PlacesCache::init(
+            &self.doc.blocks,
+            font_px,
+            crate::settings::revision(),
+        );
+        self.places_cache = places_cache;
+        self.places = places;
+        self.places_rev = self.doc_rev;
+        let col_w = crate::settings::current().column_width_px(font_px);
+        let hints = crate::sections::estimate_block_heights(
+            &block_refs,
+            &self.places,
+            font_px,
+            self.style.line_height,
+            col_w,
+            self.editable,
+        );
+        crate::scrollbar::forget_heights(&self.list);
+        crate::scrollbar::set_item_height_hints(&self.list, hints);
+    }
+
     /// The places of the blocks and the text size they are for, unless the text
     /// or a setting changed since they were laid out.
     pub(crate) fn places_now(&self) -> Option<(f32, Vec<crate::sections::Place>)> {

@@ -9,7 +9,6 @@ use crate::shell_style::radius;
 
 pub const COMPACT_BOX: f32 = 24.0;
 pub const COMPACT_GLYPH: f32 = 12.0;
-pub const STANDARD_BOX: f32 = 28.0;
 pub const STANDARD_GLYPH: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -374,15 +373,33 @@ pub fn compact_icon_box(id: impl Into<ElementId>, name: Icon, color: Hsla) -> St
     hit_box(id, COMPACT_BOX).child(icon(name, COMPACT_GLYPH, color))
 }
 
-/// Standard `28x28` hit box with a `16 px` glyph (`DESIGN.md` §8).
-#[allow(dead_code)]
-pub fn standard_icon_box(id: impl Into<ElementId>, name: Icon, color: Hsla) -> Stateful<Div> {
-    standard_hit_box(id).child(icon(name, STANDARD_GLYPH, color))
+/// Standard hit box (`ui.row_h`, `28x28` at interface size 12) with a `16 px` glyph.
+pub fn standard_icon_box_for(
+    id: impl Into<ElementId>,
+    name: Icon,
+    color: Hsla,
+    ui: crate::shell_style::UiScale,
+) -> Stateful<Div> {
+    standard_hit_box_for(id, ui).child(icon(name, STANDARD_GLYPH, color))
 }
 
-/// Standard `28x28` hit box for a glyph the caller draws.
+/// Standard hit box (`ui.row_h`, `28x28` at interface size 12) for a glyph the caller draws.
+pub fn standard_hit_box_for(
+    id: impl Into<ElementId>,
+    ui: crate::shell_style::UiScale,
+) -> Stateful<Div> {
+    hit_box(id, ui.row_h)
+}
+
+/// Standard hit box reading the current interface scale (`28x28` at 12, `DESIGN.md` §8).
+#[allow(dead_code)]
+pub fn standard_icon_box(id: impl Into<ElementId>, name: Icon, color: Hsla) -> Stateful<Div> {
+    standard_icon_box_for(id, name, color, crate::shell_style::ui_scale())
+}
+
+/// Standard hit box for a glyph the caller draws, reading the current interface scale.
 pub fn standard_hit_box(id: impl Into<ElementId>) -> Stateful<Div> {
-    hit_box(id, STANDARD_BOX)
+    standard_hit_box_for(id, crate::shell_style::ui_scale())
 }
 
 #[cfg(test)]
@@ -411,7 +428,7 @@ mod tests {
     fn box_glyph_pairs_match_design_spec() {
         assert_eq!(COMPACT_BOX, 24.0);
         assert_eq!(COMPACT_GLYPH, 12.0);
-        assert_eq!(STANDARD_BOX, 28.0);
+        assert_eq!(crate::shell_style::ui_scale_for(12).row_h, 28.0);
         assert_eq!(STANDARD_GLYPH, 16.0);
     }
 

@@ -348,12 +348,14 @@ pub(super) fn render_index_slot(this_ed: &Editor,
     let fold_clip = fold_key.and_then(|key| {
         let children = ix.fold_clips.get(&key)?;
         let vp_h = this_ed.viewport_h.max(crate::motion::FOLD_SHORT_PX);
+        let ui = crate::shell_style::ui_scale();
         indexrow::render_fold_clip(
             owner,
             key,
             children.len(),
             vp_h,
-            |_| crate::shell_style::ui_scale().row_h,
+            ui,
+            |_| ui.row_h,
             |i| render_slot_inner(this_ed, this, ix, slot_ix, &children[i], col_w, true, window, cx),
         )
     });
@@ -413,6 +415,7 @@ pub(super) fn render_new_page_input_row(
     let rails = indexrow::render_ancestor_rails(
         ancestor_rails,
         guide.as_ref(),
+        ui,
         p,
         #[cfg(feature = "shot")]
         None,
@@ -627,6 +630,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
+    let ui = crate::shell_style::ui_scale();
     let layout = this_ed.index_layout();
     let excerpt_size = indexrow::excerpt_size(layout.nav_size);
     let kind = entry_row_kind(row);
@@ -676,6 +680,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         row.closed,
         &row.fold_key,
         guide.as_ref(),
+        ui,
         p,
         move |window, cx| {
             ed_click.update(cx, |e, cx| {
@@ -688,7 +693,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     );
 
     // 2. Folder icon on the title axis
-    let folder_icon_el = row.is_folder.then(|| indexrow::render_folder_icon(p));
+    let folder_icon_el = row.is_folder.then(|| indexrow::render_folder_icon(ui, p));
 
     // 3. Title (or inline title editor) + tooltip
     let is_editing_title = ix
@@ -763,7 +768,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     // 5. Missing tag
     let missing_tag_el = row
         .missing
-        .then(|| indexrow::render_missing_tag(p, cx));
+        .then(|| indexrow::render_missing_tag(ui, p, cx));
 
     // 6. Hover/focus right-side actions: open-folder + Edit-mode `.ix-tools` (incl. unify)
     let mut tool_btns: Vec<AnyElement> = Vec::new();
@@ -942,6 +947,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         indexrow::render_count(
             row.total_count,
             has_tools.then(|| (group_name.clone(), focused)),
+            ui,
             p,
             cx,
         )
@@ -1218,6 +1224,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         border_col,
         bg_col,
         !row.missing,
+        ui,
         p,
     )
     .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
@@ -1413,6 +1420,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let rails = indexrow::render_ancestor_rails(
         &row.ancestor_rails,
         guide.as_ref(),
+        ui,
         p,
         #[cfg(feature = "shot")]
         rail_bounds,
@@ -1654,6 +1662,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
+    let ui = crate::shell_style::ui_scale();
     let is_dir = child.directory;
     let kind = if is_dir { indexrow::RowKind::Folder } else { indexrow::RowKind::Note };
     let look = indexrow::row_look(kind, true, this_ed.index_layout().nav_size, p);
@@ -1670,7 +1679,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let (peek, peek_open) =
         if is_dir { (None, false) } else { peek_row(this_ed, this, &uid, &child.path, cx) };
 
-    let folder_icon_el = is_dir.then(|| indexrow::render_folder_icon(p));
+    let folder_icon_el = is_dir.then(|| indexrow::render_folder_icon(ui, p));
     let allow_link_hover = !ix.mode_is_edit;
     let title_el = indexrow::render_title(
         SharedString::from(format!("ix-unlisted-link:{}", child.name)),
@@ -1759,6 +1768,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         gpui::transparent_black(),
         (row_focused || peek_open).then_some(p.hover),
         true,
+        ui,
         p,
     )
     .pl(px(ix_css::TWISTY_W))

@@ -506,12 +506,14 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                         f32::from(window.text_system().shape_line(text.into(), size, &[run], None).width)
                     };
                     let mut parts = Vec::new();
-                    for (sz_label, sz) in [("16", px(16.0)), ("24", px(24.0))] {
+                    let base = crate::settings::BODY_SIZE_DEFAULT;
+                    for sz_u16 in [base, base + 6] {
+                        let sz = px(f32::from(sz_u16));
                         for sample in ["AVATAR", "To"] {
                             let w_def = shape_w(sample, sz, None);
                             let w_on = shape_w(sample, sz, Some(1));
                             let w_off = shape_w(sample, sz, Some(0));
-                            parts.push(format!("{sample}@{sz_label}:def={w_def:.3},on={w_on:.3},off={w_off:.3}"));
+                            parts.push(format!("{sample}@{sz_u16}:def={w_def:.3},on={w_on:.3},off={w_off:.3}"));
                         }
                     }
                     format!("family={family} {}", parts.join(" "))

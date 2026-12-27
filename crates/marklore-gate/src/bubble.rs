@@ -282,11 +282,12 @@ struct BubbleToggle {
     focused: bool,
     /// The selection has the style: pressing the button takes it off.
     on: bool,
+    box_size: f32,
     bounds_map: Option<(BubbleAction, Rc<RefCell<HashMap<BubbleAction, Bounds<Pixels>>>>)>,
 }
 
 impl BubbleToggle {
-    fn new(action: BubbleAction, glyph: AnyElement) -> Self {
+    fn new(action: BubbleAction, glyph: AnyElement, box_size: f32) -> Self {
         Self {
             action,
             base: div().id(action.id()),
@@ -295,6 +296,7 @@ impl BubbleToggle {
             indicator: None,
             focused: false,
             on: false,
+            box_size,
             bounds_map: None,
         }
     }
@@ -350,7 +352,7 @@ impl RenderOnce for BubbleToggle {
             .base
             .relative()
             .flex_none()
-            .size(px(icons::STANDARD_BOX))
+            .size(px(self.box_size))
             .rounded(px(radius::SM))
             .flex()
             .items_center()
@@ -655,7 +657,10 @@ impl Editor {
             .get(&action)
             .copied()
             .or_else(|| self.bubble.bounds.get())
-            .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(icons::STANDARD_BOX), px(icons::STANDARD_BOX))));
+            .unwrap_or_else(|| {
+                let b = px(crate::shell_style::ui_scale().row_h);
+                Bounds::new(point(px(0.0), px(0.0)), size(b, b))
+            });
         self.bubble.active_idx = None;
         self.open_color_picker(kind, anchor, window, cx);
     }
@@ -728,6 +733,7 @@ impl Editor {
         };
         let dark = crate::theme::current().is_dark();
         let ink = crate::theme::bubble_palette().ink;
+        let box_size = crate::shell_style::ui_scale().row_h;
         let mut row = div().flex().flex_row().items_center().gap(px(space::INSET_HAIR));
 
         for (ix, &action) in actions.iter().enumerate() {
@@ -737,7 +743,7 @@ impl Editor {
             let on = self.bubble_action_on(action);
             let color = if on { crate::theme::palette().accent } else { ink };
             let glyph = icons::icon(icon_for(action), icons::STANDARD_GLYPH, color).into_any_element();
-            let mut btn = BubbleToggle::new(action, glyph)
+            let mut btn = BubbleToggle::new(action, glyph, box_size)
                 .on(on)
                 .focused(focused_idx == Some(ix))
                 .record_bounds(action, self.bubble.buttons.clone())
@@ -766,7 +772,7 @@ impl Editor {
                                 .unwrap_or_else(|| {
                                     Bounds::new(
                                         ev.position,
-                                        size(px(icons::STANDARD_BOX), px(icons::STANDARD_BOX)),
+                                        size(px(box_size), px(box_size)),
                                     )
                                 });
                             e.open_color_picker(kind, anchor, window, cx);

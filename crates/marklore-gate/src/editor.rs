@@ -894,14 +894,18 @@ impl Editor {
         self.body_size = body_size;
         self.style.size = px(body_size as f32);
         self.active = None;
-        self.places.clear();
-        self.places_cache.invalidate();
-        self.places_rev = 0;
         self.outline_target = None;
         self.outline_dirty = true;
         self.smooth_scroll.cancel();
         self.scrollbar.cancel(&self.list);
-        self.list.remeasure();
+        if self.is_index_view() {
+            self.places.clear();
+            self.places_cache.invalidate();
+            self.places_rev = 0;
+            self.list.remeasure();
+        } else {
+            self.reestimate_note_heights();
+        }
         // The source view is cached: it takes the new size only when it draws.
         if let Some(src) = &self.modes.source {
             src.update(cx, |_, cx| cx.notify());
@@ -943,14 +947,18 @@ impl Editor {
             self.reparse_for_cjk_emphasis(cx);
         }
         if layout_changed {
-            self.places.clear();
-            self.places_cache.invalidate();
-            self.places_rev = 0;
             self.outline_target = None;
             self.outline_dirty = true;
             self.smooth_scroll.cancel();
             self.scrollbar.cancel(&self.list);
-            self.list.remeasure();
+            if self.is_index_view() {
+                self.places.clear();
+                self.places_cache.invalidate();
+                self.places_rev = 0;
+                self.list.remeasure();
+            } else {
+                self.reestimate_note_heights();
+            }
         }
         cx.notify();
     }

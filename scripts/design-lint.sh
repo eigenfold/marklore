@@ -182,70 +182,439 @@ done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
 
 # Hard check, outside the ratchet and across ALL modules (including body
 # modules): text size literals belong exclusively in shell_style.rs.
+TEST_ONLY_LIST="$(mktemp)"
+trap 'rm -f "$TEST_ONLY_LIST"' EXIT
+
+LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort | xargs awk -v root="$SRC_DIR" '
+  function norm_path(p,    parts, out, n, k, i, part, res) {
+    n = split(p, parts, "/")
+    k = 0
+    for (i = 1; i <= n; i++) {
+      part = parts[i]
+      if (part == "" || part == ".") continue
+      if (part == "..") {
+        if (k > 0) k--
+      } else {
+        out[++k] = part
+      }
+    }
+    res = ""
+    for (i = 1; i <= k; i++) res = (res == "" ? out[i] : res "/" out[i])
+    return res
+  }
+  function dirname_of(p,    s) {
+    s = p
+    if (sub(/\/[^\/]+$/, "", s)) return s
+    return ""
+  }
+  function basename_of(p,    s) {
+    s = p
+    sub(/^.*\//, "", s)
+    return s
+  }
+  FNR == 1 {
+    rel = FILENAME
+    if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
+    cur_rel = norm_path(rel)
+    cur_dir = dirname_of(cur_rel)
+    cur_stem = basename_of(cur_rel)
+    sub(/\.rs$/, "", cur_stem)
+    in_top = 1
+    in_cfg_test = 0
+    mod_path = ""
+  }
+  {
+    raw = $0
+    sub(/\r$/, "", raw)
+    sub(/\/\/.*$/, "", raw)
+    line = raw
+    sub(/^[ \t]+/, "", line)
+    sub(/[ \t]+$/, "", line)
+    if (line == "") next
+    if (in_top) {
+      if (line ~ /^#!\[cfg\((all\()?test[,)]/) {
+        print cur_rel
+        in_top = 0
+      } else if (line !~ /^#!\[/) {
+        in_top = 0
+      }
+    }
+    if (line ~ /^#\[cfg\((all\()?test[,)]/) {
+      in_cfg_test = 1
+      mod_path = ""
+      next
+    }
+    if (in_cfg_test) {
+      if (line ~ /^#\[path[ \t]*=[ \t]*"[^"]+"\]/) {
+        p = line
+        sub(/^#\[path[ \t]*=[ \t]*"/, "", p)
+        sub(/".*$/, "", p)
+        mod_path = p
+        next
+      }
+      if (line ~ /^#\[/) next
+      if (line ~ /^(pub(\([^)]*\))?[ \t]+)?mod[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*;/) {
+        m = line
+        sub(/^(pub(\([^)]*\))?[ \t]+)?mod[ \t]+/, "", m)
+        sub(/[ \t]*;.*$/, "", m)
+        if (mod_path != "") {
+          target = (cur_dir == "" ? mod_path : cur_dir "/" mod_path)
+          print norm_path(target)
+        } else if (cur_stem == "mod" || cur_stem == "lib" || cur_stem == "main") {
+          base_p = (cur_dir == "" ? m : cur_dir "/" m)
+          print norm_path(base_p ".rs")
+          print norm_path(base_p "/mod.rs")
+        } else {
+          base_p = (cur_dir == "" ? cur_stem "/" m : cur_dir "/" cur_stem "/" m)
+          print norm_path(base_p ".rs")
+          print norm_path(base_p "/mod.rs")
+        }
+      }
+      in_cfg_test = 0
+      mod_path = ""
+    }
+  }
+' | sort -u > "$TEST_ONLY_LIST"
+
 TEXT_SIZE_FAIL=0
-while IFS= read -r file; do
-  base="${file#"$SRC_DIR"/}"
-  [[ "$base" == "shell_style.rs" ]] && continue
-  ts_hits="$(awk -v fname="$base" '
+TS_FILES="$(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort | awk -v root="$SRC_DIR" -v list="$TEST_ONLY_LIST" '
+  function norm_path(p,    parts, out, n, k, i, part, res) {
+    n = split(p, parts, "/")
+    k = 0
+    for (i = 1; i <= n; i++) {
+      part = parts[i]
+      if (part == "" || part == ".") continue
+      if (part == "..") {
+        if (k > 0) k--
+      } else {
+        out[++k] = part
+      }
+    }
+    res = ""
+    for (i = 1; i <= k; i++) res = (res == "" ? out[i] : res "/" out[i])
+    return res
+  }
+  BEGIN {
+    while ((getline t < list) > 0) skip[t] = 1
+    close(list)
+    skip["shell_style.rs"] = 1
+  }
+  {
+    rel = $0
+    if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
+    rel = norm_path(rel)
+    if (!(rel in skip)) print $0
+  }
+')"
+
+if [[ -n "$TS_FILES" ]]; then
+  ts_hits="$(printf '%s\n' "$TS_FILES" | xargs awk -v root="$SRC_DIR" '
     function trim(s) {
       sub(/^[ \t\r\n]+/, "", s)
       sub(/[ \t\r\n]+$/, "", s)
       return s
     }
-    # Items under #[cfg(test)] or #[cfg(all(test, ...))] are passed over, up to
-    # the brace that closes them; the code after them counts again.
-    {
-      raw = $0
-      sub(/\r$/, "", raw)
-      code = raw
-      sub(/\/\/.*$/, "", code)
-      line = trim(code)
-      if (line == "") {
-        next
-      }
-      if (part == "body") {
-        if (index(code, indent "}") == 1) {
-          part = ""
+    function is_num_lit(e) {
+      return (e ~ /^-?[0-9]+(\.[0-9]*)?([fF](32|64))?$/)
+    }
+    function is_num_expr(e,    t, n, i, tok, ok) {
+      e = trim(e)
+      if (e == "") return 0
+      # Strip type casts like `as f32` and parens/operators to inspect terms.
+      gsub(/as[ \t]+(f32|f64|u8|u16|u32|u64|usize|i8|i16|i32|i64|isize)/, "", e)
+      gsub(/[()+\-*\/]/, " ", e)
+      n = split(e, t, /[ \t]+/)
+      ok = 0
+      for (i = 1; i <= n; i++) {
+        tok = t[i]
+        if (tok == "") continue
+        if (is_num_lit(tok) || (tok in num_const) || (tok in num_var)) {
+          ok = 1
+        } else {
+          return 0
         }
-        next
       }
-      if (line ~ /^#\[cfg\((all\()?test[,)]/) {
-        part = "attr"
-        next
+      return ok
+    }
+    function is_px_expr(e,    inner) {
+      e = trim(e)
+      if (e in px_const || e in px_var) return 1
+      if (e ~ /^(gpui::)?px\(.*\)$/) {
+        inner = e
+        sub(/^(gpui::)?px\(/, "", inner)
+        sub(/\)$/, "", inner)
+        return is_num_expr(inner)
       }
-      if (part == "attr") {
-        if (line ~ /^#\[/) {
-          next
+      return 0
+    }
+    function strip_strings_and_comments(s,    n, i, c, c2, prev, k, h, j, ok, out) {
+      out = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        if (in_blk > 0) {
+          c2 = substr(s, i, 2)
+          if (c2 == "/*") { in_blk++; i += 2; continue }
+          if (c2 == "*/") { in_blk--; i += 2; continue }
+          i++; continue
         }
-        match(code, /^[ \t]*/)
-        indent = substr(code, 1, RLENGTH)
-        part = (line ~ /,$/) ? "" : "head"
-      }
-      if (part == "head") {
-        if (line ~ /\{$/) {
-          part = "body"
-        } else if (line ~ /[;}]$/) {
-          part = ""
+        if (in_str) {
+          c = substr(s, i, 1)
+          if (esc) { esc = 0 }
+          else if (c == "\\") { esc = 1 }
+          else if (c == "\"") { in_str = 0 }
+          i++; continue
         }
-        next
+        if (in_raw) {
+          c = substr(s, i, 1)
+          if (c == "\"") {
+            ok = 1
+            for (j = 1; j <= raw_hashes; j++) {
+              if (substr(s, i + j, 1) != "#") { ok = 0; break }
+            }
+            if (ok) { in_raw = 0; i += 1 + raw_hashes; continue }
+          }
+          i++; continue
+        }
+        c2 = substr(s, i, 2)
+        if (c2 == "//") break
+        if (c2 == "/*") { in_blk = 1; i += 2; continue }
+        c = substr(s, i, 1)
+        prev = (i > 1) ? substr(s, i - 1, 1) : ""
+        if (prev !~ /[A-Za-z0-9_]/) {
+          k = 0
+          if (c == "r") k = i + 1
+          else if (c2 == "br" || c2 == "cr") k = i + 2
+          if (k > 0) {
+            h = 0
+            while (substr(s, k + h, 1) == "#") h++
+            if (substr(s, k + h, 1) == "\"") {
+              in_raw = 1; raw_hashes = h; out = out "\"\""; i = k + h + 1; continue
+            }
+          }
+        }
+        if (c == "\"") { in_str = 1; esc = 0; out = out "\"\""; i++; continue }
+        if (c == "\047") {
+          if (substr(s, i, 2) == "\047\\") {
+            i += 2
+            if (i <= n) i++
+            while (i <= n && substr(s, i, 1) != "\047") i++
+            out = out "\047 \047"; i++; continue
+          } else if (i + 2 <= n && substr(s, i + 2, 1) == "\047") {
+            out = out "\047 \047"; i += 3; continue
+          }
+        }
+        out = out c
+        i++
       }
-      # A call may run over several lines: look at it without its white space.
-      gsub(/[ \t]/, "", code)
-      seen = substr(seen, length(seen) - 400) code
-      if (seen ~ /\.text_size\(px\([0-9]/ || seen ~ /\.size=px\([0-9]/ ||
-          seen ~ /font_size[:=]px\([0-9]/ || seen ~ /set_text_style\(Some\([0-9]/ ||
-          seen ~ /shape_(ui_)?line\([^;]*,px\([0-9]/) {
-        printf "%s:%d [text-size]: %s\n", fname, FNR, trim(raw)
+      esc = 0
+      return out
+    }
+    function brace_delta(s,    k, ch, d) {
+      d = 0
+      for (k = 1; k <= length(s); k++) {
+        ch = substr(s, k, 1)
+        if (ch == "{") d++
+        else if (ch == "}") d--
+      }
+      return d
+    }
+    function extract_arg2(args,    k, ch, pd, br, arg_ix, out) {
+      pd = 0; br = 0; arg_ix = 1; out = ""
+      for (k = 1; k <= length(args); k++) {
+        ch = substr(args, k, 1)
+        if (ch == "(") { pd++; if (arg_ix == 2) out = out ch }
+        else if (ch == ")") {
+          if (pd == 0 && br == 0) break
+          pd--; if (arg_ix == 2) out = out ch
+        } else if (ch == "[") { br++; if (arg_ix == 2) out = out ch }
+        else if (ch == "]") { br--; if (arg_ix == 2) out = out ch }
+        else if (ch == "," && pd == 0 && br == 0) {
+          arg_ix++
+          if (arg_ix > 2) break
+        } else if (arg_ix == 2) {
+          out = out ch
+        }
+      }
+      return (arg_ix >= 2) ? out : ""
+    }
+    function check_line(s, raw, lno,    arg, name, rhs, hit, tmp, compact) {
+      # Track const definitions (numeric or px).
+      tmp = trim(s)
+      if (tmp ~ /^(pub(\([^)]*\))?[ \t]+)?const[ \t]+[A-Za-z_][A-Za-z0-9_]*([ \t]*:[^=]+)?[ \t]*=[^;]+;/) {
+        name = tmp
+        sub(/^(pub(\([^)]*\))?[ \t]+)?const[ \t]+/, "", name)
+        sub(/[ \t:=].*$/, "", name)
+        rhs = tmp
+        sub(/^[^=]+=[ \t]*/, "", rhs)
+        sub(/[ \t]*;.*$/, "", rhs)
+        if (is_num_expr(rhs)) {
+          num_const[name] = 1
+          delete px_const[name]
+        } else if (is_px_expr(rhs)) {
+          px_const[name] = 1
+          delete num_const[name]
+        }
+      }
+      # Reset function-local vars at each non-test top-level fn.
+      if (s ~ /^(pub(\([^)]*\))?[ \t]+)?(async[ \t]+)?(unsafe[ \t]+)?fn[ \t]+[A-Za-z_][A-Za-z0-9_]*/) {
+        delete num_var
+        delete px_var
+      }
+      # Track local let definitions anywhere on the line (including after `{` or `;`).
+      let_scan = s
+      while (match(let_scan, /(^|[{;])[ \t]*let[ \t]+(mut[ \t]+)?[A-Za-z_][A-Za-z0-9_]*([ \t]*:[^=;]+)?[ \t]*=[^;]+;/)) {
+        stmt = substr(let_scan, RSTART, RLENGTH)
+        let_scan = substr(let_scan, RSTART + RLENGTH)
+        sub(/^[{;]?[ \t]*let[ \t]+(mut[ \t]+)?/, "", stmt)
+        name = stmt
+        sub(/[ \t:=].*$/, "", name)
+        rhs = stmt
+        sub(/^[^=]+=[ \t]*/, "", rhs)
+        sub(/[ \t]*;.*$/, "", rhs)
+        if (is_num_expr(rhs)) {
+          num_var[name] = 1
+          delete px_var[name]
+        } else if (is_px_expr(rhs)) {
+          px_var[name] = 1
+          delete num_var[name]
+        } else {
+          delete num_var[name]
+          delete px_var[name]
+        }
+      }
+
+      # Accumulate compact statement window for multi-line calls.
+      compact = s
+      gsub(/[ \t]/, "", compact)
+      seen = seen compact
+      if (length(seen) > 600) seen = substr(seen, length(seen) - 600)
+
+      hit = 0
+      # 1. .text_size(<px_expr>) — matches on the line where the size token finishes (even across lines).
+      if (match(seen, /\.text_size\((gpui::)?px\([^;)]*\)/)) {
+        tmp = substr(seen, RSTART, RLENGTH)
+        sub(/^\.text_size\(/, "", tmp)
+        if (is_px_expr(tmp)) hit = 1
+      } else if (match(seen, /\.text_size\([A-Za-z_][A-Za-z0-9_]*,?(\)|$)/)) {
+        tmp = substr(seen, RSTART, RLENGTH)
+        sub(/^\.text_size\(/, "", tmp)
+        sub(/,?\)$/, "", tmp)
+        sub(/,$/, "", tmp)
+        if (is_px_expr(tmp)) hit = 1
+      }
+      # 2. .size = <px_expr>
+      if (!hit && match(seen, /\.size=([^;,}]+)/)) {
+        tmp = substr(seen, RSTART, RLENGTH)
+        sub(/^\.size=/, "", tmp)
+        if (is_px_expr(tmp)) hit = 1
+      }
+      # 3. font_size: <px_expr> or font_size = <px_expr>
+      if (!hit && match(seen, /font_size[:=]([^;,}]+)/)) {
+        tmp = substr(seen, RSTART, RLENGTH)
+        sub(/^font_size[:=]/, "", tmp)
+        if (is_px_expr(tmp)) hit = 1
+      }
+      # 4. struct field `size: <px_expr>`
+      if (!hit && match(seen, /(^|[{,])size:([^;,}]+)/)) {
+        tmp = substr(seen, RSTART, RLENGTH)
+        sub(/^[{,]?size:/, "", tmp)
+        if (is_px_expr(tmp)) hit = 1
+      }
+      # 5. set_text_style(Some(<num_expr>)
+      if (!hit && match(seen, /set_text_style\(Some\(([^;,)]+)/)) {
+        tmp = substr(seen, RSTART, RLENGTH)
+        sub(/^set_text_style\(Some\(/, "", tmp)
+        if (is_num_expr(tmp)) hit = 1
+      }
+      # 6. shape_line(a, <px_expr>, ...), shape_ui_line(a, <px_expr>, ...), shape_text(a, <px_expr>, ...)
+      if (!hit && match(seen, /shape_(ui_)?line\([^;]*,/)) {
+        tmp = substr(seen, RSTART)
+        sub(/^shape_(ui_)?line\(/, "", tmp)
+        arg = extract_arg2(tmp)
+        if (arg != "" && is_px_expr(arg)) hit = 1
+      }
+      if (!hit && match(seen, /shape_text\([^;]*,/)) {
+        tmp = substr(seen, RSTART)
+        sub(/^shape_text\(/, "", tmp)
+        arg = extract_arg2(tmp)
+        if (arg != "" && is_px_expr(arg)) hit = 1
+      }
+
+      if (hit) {
+        printf "%s:%d [text-size]: %s\n", fname, lno, trim(raw)
         seen = ""
       }
       sub(/^.*;/, "", seen)
     }
-  ' "$file")"
+    FNR == 1 {
+      fname = FILENAME
+      if (index(fname, root "/") == 1) fname = substr(fname, length(root) + 2)
+      skip_mode = ""
+      skip_depth = 0
+      skip_opened = 0
+      in_blk = 0
+      in_str = 0
+      in_raw = 0
+      raw_hashes = 0
+      esc = 0
+      seen = ""
+      delete num_const
+      delete px_const
+      delete num_var
+      delete px_var
+    }
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      code = strip_strings_and_comments(raw)
+      line = trim(code)
+      if (line == "") next
+
+      if (skip_mode == "body") {
+        d = brace_delta(code)
+        if (code ~ /\{/) skip_opened = 1
+        skip_depth += d
+        if (skip_opened && skip_depth <= 0) {
+          skip_mode = ""
+          skip_depth = 0
+          skip_opened = 0
+        }
+        next
+      }
+      if (line ~ /^#\[cfg\((all\()?test[,)]/ || line ~ /^#\[test\]$/ || line ~ /^#\[gpui::test([(\]]|$)/) {
+        skip_mode = "attr"
+        next
+      }
+      if (skip_mode == "attr") {
+        if (line ~ /^#\[/) next
+        skip_mode = "head"
+      }
+      if (skip_mode == "head") {
+        if (code ~ /\{/) {
+          skip_opened = 1
+          skip_depth = brace_delta(code)
+          if (skip_depth <= 0) {
+            skip_mode = ""
+            skip_depth = 0
+            skip_opened = 0
+          } else {
+            skip_mode = "body"
+          }
+        } else if (line ~ /;$/) {
+          skip_mode = ""
+        }
+        next
+      }
+
+      check_line(code, raw, FNR)
+    }
+  ')"
   if [[ -n "$ts_hits" ]]; then
     printf '%s\n' "$ts_hits" >&2
     TEXT_SIZE_FAIL=1
   fi
-done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
+fi
 
 echo "--- Per-file chrome lint counts ---"
 printf '%s' "$SUMMARY"

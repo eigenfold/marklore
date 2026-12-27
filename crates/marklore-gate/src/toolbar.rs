@@ -151,6 +151,7 @@ struct ToolbarBounds {
 #[derive(Clone, PartialEq)]
 struct ToolbarAppearance {
     theme: crate::theme::Theme,
+    ui_size: u16,
     enabled: u32,
     /// The enabled tools whose style is on at the caret or over the selection.
     on: u32,
@@ -390,8 +391,7 @@ fn step_enabled_tool_index(enabled: u32, current: usize, forward: bool) -> Optio
 
 /// Width of the block-type trigger: fixed per language so the wrap estimate
 /// below matches what is drawn ("Paragraph" / "Heading 1" need more than 76 px).
-fn style_width() -> f32 {
-    let ui = crate::shell_style::ui_scale();
+fn style_width(ui: crate::shell_style::UiScale) -> f32 {
     if marklore_core::i18n::is_en() {
         ui.style_width_en
     } else {
@@ -399,21 +399,21 @@ fn style_width() -> f32 {
     }
 }
 
-fn tool_width(tool: &Tool) -> f32 {
+fn tool_width(tool: &Tool, ui: crate::shell_style::UiScale) -> f32 {
     if matches!(tool.action, Style) {
-        style_width()
+        style_width(ui)
     } else {
-        crate::shell_style::ui_scale().editing_toolbar_control
+        ui.row_h
     }
 }
 
-fn wrap_clearance(width: f32, history_only: bool) -> f32 {
-    let available = (width - space::S4 - space::INSET_HAIR).max(style_width());
+fn wrap_clearance(width: f32, history_only: bool, ui: crate::shell_style::UiScale) -> f32 {
+    let available = (width - space::S4 - space::INSET_HAIR).max(style_width(ui));
     let mut rows = 1;
     let mut used = 0.0;
     let groups = if history_only { &GROUPS[..1] } else { &GROUPS[..] };
     for (_, tools) in groups {
-        let group = tools.iter().map(tool_width).sum::<f32>()
+        let group = tools.iter().map(|t| tool_width(t, ui)).sum::<f32>()
             + (tools.len() - 1) as f32 * space::INSET_HAIR;
         if used > 0.0 && used + space::S2 + group > available {
             rows += 1;
@@ -427,7 +427,7 @@ fn wrap_clearance(width: f32, history_only: bool) -> f32 {
             };
         } else {
             for tool in *tools {
-                let width = tool_width(tool);
+                let width = tool_width(tool, ui);
                 if used > 0.0 && used + space::INSET_HAIR + width > available {
                     rows += 1;
                     used = 0.0;
@@ -440,23 +440,16 @@ fn wrap_clearance(width: f32, history_only: bool) -> f32 {
             }
         }
     }
-    (rows - 1) as f32 * (crate::shell_style::ui_scale().editing_toolbar_control + space::S1)
+    (rows - 1) as f32 * (ui.row_h + space::S1)
 }
 
 impl Editor {
-    fn toolbar_top(&self) -> f32 {
-        let ui = crate::shell_style::ui_scale();
-        geom::TOP
-            + if self.find.is_some() {
-                ui.editing_toolbar_find_clearance
-                    + if self.find_replace_open() {
-                        ui.find_replace_row_offset
-                    } else {
-                        0.0
-                    }
-            } else {
-                0.0
-            }
+    fn toolbar_top(&self, ui: crate::shell_style::UiScale, theme: crate::theme::Theme) -> f32 {
+        if self.find.is_some() {
+            space::S2 + crate::shell_style::find_bar_height(&ui, self.find_replace_open(), theme)
+        } else {
+            geom::TOP
+        }
     }
 
     fn toolbar_sides(&self) -> (f32, f32) {
@@ -475,14 +468,23 @@ impl Editor {
     }
 
     pub(crate) fn source_toolbar_inset(&self, window: &Window) -> f32 {
-        self.toolbar_note_top(window) + crate::shell_style::ui_scale().editing_toolbar_source_top - geom::TOP - Self::toolbar_row_height()
+        let ui = crate::shell_style::ui_scale();
+        let theme = crate::theme::current();
+        self.toolbar_top(ui, theme) + self.toolbar_wrap_clearance(ui, window) + ui.editing_toolbar_source_top - geom::TOP
     }
 
-    fn toolbar_row_height() -> f32 {
-        crate::shell_style::ui_scale().editing_toolbar_control + 3.0 * space::INSET_HAIR
+    fn toolbar_row_height(ui: crate::shell_style::UiScale) -> f32 {
+        ui.row_h + 3.0 * space::INSET_HAIR
     }
+    #[cfg(test)]
+    pub(crate) fn toolbar_style_button_top(&self) -> Option<f32> {
+        self.toolbar.bounds.style.get().map(|b| f32::from(b.origin.y))
+    }
+
     pub(crate) fn toolbar_note_top(&self, window: &Window) -> f32 {
-        self.toolbar_top() + Self::toolbar_row_height() + self.toolbar_wrap_clearance(window)
+        let ui = crate::shell_style::ui_scale();
+        let theme = crate::theme::current();
+        self.toolbar_top(ui, theme) + Self::toolbar_row_height(ui) + self.toolbar_wrap_clearance(ui, window)
     }
 
     /// The toolbar covers the note only while it is drawn.
@@ -494,7 +496,7 @@ impl Editor {
         }
     }
 
-    fn toolbar_wrap_clearance(&self, window: &Window) -> f32 {
+    fn toolbar_wrap_clearance(&self, ui: crate::shell_style::UiScale, window: &Window) -> f32 {
         let width = self.chrome_insets.get().editor_w;
         let width = if width > 0.0 {
             width
@@ -503,7 +505,7 @@ impl Editor {
         };
         let (left, right) = self.toolbar_sides();
         let history_only = false;
-        wrap_clearance(width - left - right, history_only)
+        wrap_clearance(width - left - right, history_only, ui)
     }
 
     pub(crate) fn render_editing_toolbar(
@@ -547,9 +549,10 @@ impl Editor {
             }
             let bar = e.toolbar.bar.clone()?;
             let appearance = e.toolbar_appearance(cx);
+            let ui = crate::shell_style::ui_scale_for(appearance.ui_size);
             let (left, right) = e.toolbar_sides();
-            let top = e.toolbar_top();
-            let height = Self::toolbar_row_height() + e.toolbar_wrap_clearance(window);
+            let top = e.toolbar_top(ui, appearance.theme);
+            let height = Self::toolbar_row_height(ui) + e.toolbar_wrap_clearance(ui, window);
             (bar, appearance, top, left, right, height)
         };
         if bar.read(cx).appearance != appearance {
@@ -603,6 +606,7 @@ impl Editor {
         };
         ToolbarAppearance {
             theme,
+            ui_size: crate::settings::with_current(|s| s.ui_size),
             enabled,
             on,
             heading,
@@ -663,9 +667,10 @@ impl Editor {
             self.toolbar.bar = Some(bar.clone());
             bar
         };
+        let ui = crate::shell_style::ui_scale_for(appearance.ui_size);
         let (left, right) = self.toolbar_sides();
-        let top = self.toolbar_top();
-        let height = Self::toolbar_row_height() + self.toolbar_wrap_clearance(window);
+        let top = self.toolbar_top(ui, appearance.theme);
+        let height = Self::toolbar_row_height(ui) + self.toolbar_wrap_clearance(ui, window);
         let style_menu = match self.render_style_menu(window, cx) {
             Some(menu) => Some(menu),
             None => self.render_table_picker(cx),
@@ -682,7 +687,10 @@ impl Editor {
             .get()
             .map(|rect| rect.bottom_left())
             .or(fallback)
-            .unwrap_or_else(|| point(px(space::S4), px(self.toolbar_top() + crate::shell_style::ui_scale().editing_toolbar_control)))
+            .unwrap_or_else(|| {
+                let ui = crate::shell_style::ui_scale();
+                point(px(space::S4), px(self.toolbar_top(ui, crate::theme::current()) + ui.row_h))
+            })
     }
 
     fn open_style_menu(
@@ -821,7 +829,10 @@ impl Editor {
         }
         let button = self.toolbar.bounds.table.clone();
         let origin = button.get().map_or_else(
-            || point(px(space::S4), px(self.toolbar_top() + crate::shell_style::ui_scale().editing_toolbar_control + space::S1)),
+            || {
+                let ui = crate::shell_style::ui_scale();
+                point(px(space::S4), px(self.toolbar_top(ui, crate::theme::current()) + ui.row_h + space::S1))
+            },
             |rect| rect.bottom_left() + point(px(0.0), px(space::S1)),
         );
         let close = cx.listener(move |e, ev: &gpui::MouseDownEvent, w, cx| {
@@ -880,8 +891,9 @@ impl Editor {
             PaintKind::Color => self.toolbar.bounds.color.get(),
         }
         .unwrap_or_else(|| {
-            let ctrl = px(crate::shell_style::ui_scale().editing_toolbar_control);
-            Bounds::new(point(px(space::S4), px(self.toolbar_top())), size(ctrl, ctrl))
+            let ui = crate::shell_style::ui_scale();
+            let ctrl = px(ui.row_h);
+            Bounds::new(point(px(space::S4), px(self.toolbar_top(ui, crate::theme::current()))), size(ctrl, ctrl))
         });
         self.open_color_picker(kind, anchor, window, cx);
         if let Some(open) = &mut self.color_picker.open {
@@ -1104,7 +1116,8 @@ impl Render for ToolbarBar {
         }
         #[cfg(feature = "shot")]
         self.bounds.hits.borrow_mut().clear();
-        let sm = crate::shell_style::ui_scale().sm;
+        let ui = crate::shell_style::ui_scale_for(self.appearance.ui_size);
+        let sm = ui.sm;
         let mut index = 0;
         let (fill, border) = crate::theme::chrome_surface(
             "toolbar-theme", |p| p.bg.opacity(0.94), window, cx,
@@ -1153,7 +1166,7 @@ impl Render for ToolbarBar {
                     let tool_ix = index;
                     let enabled = self.appearance.enabled & (1 << tool_ix) != 0;
                     index += 1;
-                    self.render_tool(tool, tool_ix, enabled, window, cx)
+                    self.render_tool(tool, tool_ix, enabled, ui, window, cx)
                 }))
         }));
         div()
@@ -1171,6 +1184,7 @@ impl ToolbarBar {
         tool: &Tool,
         tool_ix: usize,
         enabled: bool,
+        ui: crate::shell_style::UiScale,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1194,7 +1208,8 @@ impl ToolbarBar {
             div()
                 .id(tool.id)
                 .flex_none()
-                .w(px(style_width()))
+                .w(px(style_width(ui)))
+                .h(px(ui.row_h))
                 .px(px(space::S2))
                 .rounded(px(radius::SM))
                 .text_color(fg)
@@ -1206,12 +1221,9 @@ impl ToolbarBar {
                 .child(icons::icon(tool.icon, icons::COMPACT_GLYPH, fg))
                 .when(self.appearance.style_open, |d| d.bg(p.accent_soft))
         } else {
-            let ctrl = crate::shell_style::ui_scale().editing_toolbar_control;
-            icons::standard_icon_box(tool.id, tool.icon, fg).w(px(ctrl))
+            icons::standard_icon_box_for(tool.id, tool.icon, fg, ui)
         };
-        button = self
-            .bounds
-            .record(tool.id, button.h(px(crate::shell_style::ui_scale().editing_toolbar_control)).relative());
+        button = self.bounds.record(tool.id, button.relative());
         let paint = match action {
             Inline(action) => action.paint_kind(),
             _ => None,

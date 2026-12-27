@@ -394,14 +394,15 @@ fn viewer_toolbar_btn(
     let p = crate::theme::palette();
     let on_press = Rc::new(on_press);
     let focused_vis = enabled && focus.is_focused(window) && window.last_input_was_keyboard();
+    let box_sz = crate::shell_style::ui_scale().row_h;
     let mut btn = div()
         .id(id)
         .relative()
         .key_context("DiagramViewerButton")
         .track_focus(&focus)
-        .h(px(crate::icons::STANDARD_BOX))
+        .h(px(box_sz))
         .when_some(min_w, |d, w| d.min_w(w).px(px(crate::shell_style::space::S2)))
-        .when(min_w.is_none(), |d| d.w(px(crate::icons::STANDARD_BOX)))
+        .when(min_w.is_none(), |d| d.w(px(box_sz)))
         .flex_none()
         .rounded(px(crate::shell_style::radius::SM))
         .bg(p.paper)

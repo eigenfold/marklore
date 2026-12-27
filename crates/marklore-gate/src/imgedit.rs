@@ -2039,6 +2039,7 @@ fn image_bar_element(
 
     if has_layout_row || remove_btn.is_some() {
         // The action row: layout buttons, then "remove" at the right end.
+        let box_h = crate::shell_style::ui_scale().row_h;
         let mut row = div().relative().flex().flex_row().flex_wrap().items_center().gap(px(space::S1));
         if alone {
             let current = image.align.clone().unwrap_or_else(|| "center".to_string());
@@ -2053,7 +2054,7 @@ fn image_bar_element(
                     div()
                         .id(name)
                         .flex_none()
-                        .size(px(icons::STANDARD_BOX))
+                        .size(px(box_h))
                         .rounded(px(radius::SM))
                         .flex()
                         .items_center()
@@ -2075,7 +2076,7 @@ fn image_bar_element(
                 div()
                     .id("image-own-size")
                     .flex_none()
-                    .h(px(icons::STANDARD_BOX))
+                    .h(px(box_h))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()
@@ -2100,7 +2101,7 @@ fn image_bar_element(
                     div()
                         .id(id)
                         .flex_none()
-                        .h(px(icons::STANDARD_BOX))
+                        .h(px(box_h))
                         .px(px(space::S2))
                         .rounded(px(radius::SM))
                         .flex()
