@@ -330,8 +330,11 @@ mod outside_presses {
 mod drag {
     use super::*;
     use crate::modes::Mode;
+    use crate::scrollbar::Scrollbar;
+    use crate::smooth_scroll::{Place, SmoothScroller};
     use gpui::{Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, point, px};
     use marklore_core::edit::{Caret, TextPath};
+    use std::rc::Rc;
 
     fn with_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut Window, &mut App)) {
         in_note(text, mode, |ed, vcx| vcx.update(|w, cx| test(ed, w, cx)));
@@ -657,8 +660,12 @@ mod drag {
         }
     }
 
-    /// A list of 200 rows of five heights, none of them known before it is drawn.
-    struct Rows(gpui::ListState);
+    /// A list of 200 rows `height` high, none of them known before it is drawn.
+    struct Rows {
+        list: gpui::ListState,
+        height: fn(usize) -> Pixels,
+        bar: Option<(Rc<Scrollbar>, Rc<SmoothScroller>)>,
+    }
 
     fn row_height(ix: usize) -> Pixels {
         px(20.0 + (ix % 5) as f32 * 10.0)
@@ -667,21 +674,59 @@ mod drag {
     impl gpui::Render for Rows {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
             use gpui::{ParentElement as _, Styled as _};
-            gpui::div().size_full().child(
-                gpui::list(self.0.clone(), |ix, _, _| {
-                    gpui::IntoElement::into_any_element(gpui::div().h(row_height(ix)).w_full())
-                })
-                .size_full(),
-            )
+            let height = self.height;
+            gpui::div()
+                .relative()
+                .size_full()
+                .child(
+                    gpui::list(self.list.clone(), move |ix, _, _| {
+                        gpui::IntoElement::into_any_element(gpui::div().h(height(ix)).w_full())
+                    })
+                    .size_full(),
+                )
+                .children(self.bar.as_ref().map(|(bar, smooth)| bar.render(self.list.clone(), gpui::black(), smooth.clone())))
         }
     }
 
-    fn rows(cx: &mut gpui::TestAppContext) -> (Entity<Rows>, gpui::ListState, &mut gpui::VisualTestContext) {
+    fn rows(
+        cx: &mut gpui::TestAppContext,
+        height: fn(usize) -> Pixels,
+    ) -> (Entity<Rows>, gpui::ListState, &mut gpui::VisualTestContext) {
         let list = gpui::ListState::new(200, gpui::ListAlignment::Top, px(0.0));
-        let (view, vcx) = cx.add_window_view(|_, _| Rows(list.clone()));
+        let (view, vcx) = cx.add_window_view(|_, _| Rows { list: list.clone(), height, bar: None });
         vcx.simulate_resize(gpui::size(px(400.0), px(300.0)));
         vcx.run_until_parked();
         (view, list, vcx)
+    }
+
+    /// Opens the page of `view` at row `ix`, no row above it measured.
+    fn open_at(ix: usize, view: &Entity<Rows>, vcx: &mut gpui::VisualTestContext) {
+        vcx.update(|_, cx| view.update(cx, |v, cx| {
+            v.list.set_overdraw(px(0.0));
+            v.list.reset(200);
+            v.list.scroll_to(gpui::ListOffset { item_ix: ix, offset_in_item: px(0.0) });
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+    }
+
+    /// Gives the page of `view` a scrollbar.
+    fn add_bar(view: &Entity<Rows>, vcx: &mut gpui::VisualTestContext) -> Rc<Scrollbar> {
+        let bar = Rc::new(Scrollbar::default());
+        vcx.update(|_, cx| view.update(cx, |v, cx| {
+            let smooth = Rc::new(SmoothScroller::for_view(v.list.clone(), cx.entity_id()));
+            v.bar = Some((bar.clone(), smooth));
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+        bar
+    }
+
+    /// The last row painted reaches the bottom of the view.
+    fn assert_filled(list: &gpui::ListState) {
+        let last = list.laid_out_item_range().end - 1;
+        let (row, view) = (list.bounds_for_item(last).expect("painted"), list.viewport_bounds());
+        assert!(row.bottom() >= view.bottom(), "row {last} ends at {:?} in {view:?}", row.bottom());
     }
 
     /// After a jump the rows above have no height yet; a scroll up measures
@@ -689,14 +734,14 @@ mod drag {
     #[test]
     fn a_scroll_up_past_unmeasured_rows_goes_back_by_its_distance() {
         let mut cx = gpui::TestAppContext::single();
-        let (view, list, vcx) = rows(&mut cx);
+        let (view, list, vcx) = rows(&mut cx, row_height);
         // How far above row 100 the page's top is.
         let above = |top: gpui::ListOffset| {
             f32::from((top.item_ix..100).map(row_height).fold(px(0.0), |a, b| a + b) - top.offset_in_item)
         };
         let draw = |scrolls: &[f32], vcx: &mut gpui::VisualTestContext| {
             vcx.update(|_, cx| view.update(cx, |v, cx| {
-                scrolls.iter().for_each(|d| v.0.scroll_by(px(*d)));
+                scrolls.iter().for_each(|d| v.list.scroll_by(px(*d)));
                 cx.notify();
             }));
             vcx.run_until_parked();
@@ -710,15 +755,158 @@ mod drag {
         assert_eq!(draw(&[-300.0, 40.0], vcx), 685.0, "back a little before the frame");
         assert_eq!(draw(&[100.0], vcx), 585.0);
         assert_eq!(draw(&[-100_000.0], vcx), above(gpui::ListOffset::default()), "no farther than the top");
+        assert_filled(&list);
+    }
+
+    /// Two rows above the page and a scroll up by ten: the frame that reaches
+    /// the first row is full down to the bottom of the view.
+    #[test]
+    fn a_scroll_up_that_ends_at_the_first_row_fills_the_view() {
+        let mut cx = gpui::TestAppContext::single();
+        let (view, list, vcx) = rows(&mut cx, |_| px(20.0));
+        open_at(2, &view, vcx);
+        vcx.update(|_, cx| view.update(cx, |v, cx| {
+            v.list.scroll_by(px(-200.0));
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+        assert_eq!(list.logical_scroll_top(), gpui::ListOffset::default());
+        assert_filled(&list);
+    }
+
+    /// A row above that has no final height yet holds the page where it is;
+    /// the way up is gone once the row has it.
+    #[test]
+    fn a_scroll_up_waits_for_a_row_that_is_not_ready() {
+        let mut cx = gpui::TestAppContext::single();
+        let (view, list, vcx) = rows(&mut cx, row_height);
+        let ready = Rc::new(std::cell::Cell::new(false));
+        list.set_item_measurement_readiness({
+            let ready = ready.clone();
+            move |ix, _| ix != 99 || ready.get()
+        });
+        open_at(100, &view, vcx);
+        let half = row_height(97) * 0.5;
+        list.scroll_by(-(row_height(99) + row_height(98) + half));
+        for _ in 0..2 {
+            vcx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+            vcx.run_until_parked();
+            assert_eq!(list.logical_scroll_top(), gpui::ListOffset { item_ix: 100, offset_in_item: px(0.0) });
+            assert_filled(&list);
+        }
+        ready.set(true);
+        vcx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+        vcx.run_until_parked();
+        assert_eq!(list.logical_scroll_top(), gpui::ListOffset { item_ix: 97, offset_in_item: half });
+        assert_filled(&list);
+    }
+
+    /// Without animation, two moves of a held thumb before a frame: the page
+    /// goes to the place of the second, not by both.
+    #[test]
+    fn a_held_thumbs_last_place_is_the_one_the_page_goes_to() {
+        let mut cx = gpui::TestAppContext::single();
+        let (view, list, vcx) = rows(&mut cx, row_height);
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        let smooth = Rc::new(SmoothScroller::for_view(list.clone(), view.entity_id()));
+        let start = gpui::ListOffset { item_ix: 100, offset_in_item: px(0.0) };
+        let in_the_row_above = |by: f32| gpui::ListOffset { item_ix: 99, offset_in_item: row_height(99) + px(by) };
+        for (moves, end) in [([-5.0, -10.0], in_the_row_above(-10.0)), ([-5.0, 0.0], start)] {
+            open_at(100, &view, vcx);
+            let pressed = Place::here(&list);
+            vcx.update(|w, cx| {
+                for by in moves {
+                    smooth.scroll_to_drag(pressed.moved(px(by)), w, cx);
+                }
+            });
+            vcx.run_until_parked();
+            assert_eq!(list.logical_scroll_top(), end, "{moves:?} px from the press");
+        }
+    }
+
+    /// Rows measured below while the thumb is held, without moving, make the
+    /// page 2.5 times as long: a pixel up still goes up, a pixel down goes
+    /// down, and back at the pressed point is back at the pressed place.
+    #[test]
+    fn a_held_thumb_goes_the_pointers_way_after_rows_are_measured() {
+        let mut cx = gpui::TestAppContext::single();
+        let height: fn(usize) -> Pixels = |ix| px(if ix < 50 { 20.0 } else { 60.0 });
+        let (view, list, vcx) = rows(&mut cx, height);
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        let bar = add_bar(&view, vcx);
+        open_at(10, &view, vcx);
+        let pressed = list.logical_scroll_top();
+        let (top, h, _, x) = bar.snapshot().expect("the page is long");
+        let at = |dy: f32| point(x, top + h * 0.5 + px(dy));
+        vcx.simulate_mouse_down(at(0.0), MouseButton::Left, Modifiers::default());
+        crate::scrollbar::set_item_height_hints(&list, (0..200).map(height));
+        vcx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+        vcx.run_until_parked();
+        assert_eq!(list.logical_scroll_top(), pressed, "held, not moved");
+        let (start, content, _) = crate::scrollbar::estimated_metrics(&list);
+        assert_eq!((start, content), (px(200.0), px(10_000.0)));
+        let mut go = |dy: f32| {
+            vcx.simulate_mouse_move(at(dy), MouseButton::Left, Modifiers::default());
+            crate::scrollbar::estimated_metrics(&list).0
+        };
+        let up = go(-1.0);
+        assert!(up < start && up > px(100.0), "a pixel up: {up:?}");
+        let down = go(1.0);
+        assert!(down > start && down < px(300.0), "a pixel down: {down:?}");
+        go(0.0);
+        assert_eq!(list.logical_scroll_top(), pressed, "back where it was pressed");
+    }
+
+    /// Ten rows of 30 px above count as 20 px each until they are measured: a
+    /// thumb dragged to the top and let go there ends at the first row, and so
+    /// does one taken hold of again while the page is on its way.
+    #[test]
+    fn a_thumb_let_go_at_the_top_ends_at_the_first_row() {
+        let mut cx = gpui::TestAppContext::single();
+        let (view, list, vcx) = rows(&mut cx, |ix| px(if ix < 10 { 30.0 } else { 20.0 }));
+        let bar = add_bar(&view, vcx);
+        let frames = |n: usize, vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..n {
+                vcx.update(|w, cx| w.simulate_next_frame(cx));
+                vcx.run_until_parked();
+            }
+        };
+        for (reduce, again) in [(true, false), (false, false), (false, true)] {
+            vcx.update(|_, cx| cx.set_reduce_motion(reduce));
+            open_at(10, &view, vcx);
+            assert_eq!(crate::scrollbar::estimated_metrics(&list).0, px(200.0), "ten rows not measured");
+            let drag_to_top = |vcx: &mut gpui::VisualTestContext, before_the_move: &dyn Fn(&mut gpui::VisualTestContext)| {
+                let (top, h, _, x) = bar.snapshot().expect("the page is long");
+                vcx.simulate_mouse_down(point(x, top + h * 0.5), MouseButton::Left, Modifiers::default());
+                before_the_move(vcx);
+                let edge = point(x, list.viewport_bounds().top());
+                vcx.simulate_mouse_move(edge, MouseButton::Left, Modifiers::default());
+                vcx.simulate_mouse_up(edge, MouseButton::Left, Modifiers::default());
+            };
+            drag_to_top(vcx, &|_| ());
+            if again {
+                frames(3, vcx);
+                drag_to_top(vcx, &|vcx| {
+                    let held = list.logical_scroll_top();
+                    frames(3, vcx);
+                    assert_eq!(list.logical_scroll_top(), held, "held, not moved");
+                });
+            }
+            if !reduce {
+                frames(60, vcx);
+            }
+            assert_eq!(list.logical_scroll_top(), gpui::ListOffset::default(), "motion off: {reduce}, again: {again}");
+            assert_filled(&list);
+        }
     }
 
     /// A dialog closed while its page glides: nothing scrolls it any more.
     #[test]
     fn a_glide_ends_with_the_scroller_that_started_it() {
         let mut cx = gpui::TestAppContext::single();
-        let (view, list, vcx) = rows(&mut cx);
+        let (view, list, vcx) = rows(&mut cx, row_height);
         vcx.update(|_, cx| cx.set_reduce_motion(false));
-        let smooth = std::rc::Rc::new(crate::smooth_scroll::SmoothScroller::for_view(list.clone(), view.entity_id()));
+        let smooth = Rc::new(SmoothScroller::for_view(list.clone(), view.entity_id()));
         let frame = |vcx: &mut gpui::VisualTestContext| {
             let asked = vcx.update(|w, cx| w.simulate_next_frame(cx));
             vcx.run_until_parked();

@@ -1550,6 +1550,8 @@ impl StateInner {
         let mut item_layouts = VecDeque::new();
         let mut rendered_height = padding.top;
         let mut reveal_space = px(0.);
+        // marklore: the way up past items of unknown height this layout is to go.
+        let mut above = None;
         let mut max_item_width = px(0.);
         let mut scroll_top = self.logical_scroll_top();
 
@@ -1636,6 +1638,7 @@ impl StateInner {
                             offset.max(px(0.))
                         }
                         PendingScroll::Above { space } => {
+                            above = Some(space);
                             reveal_space = space;
                             px(0.)
                         }
@@ -1746,6 +1749,34 @@ impl StateInner {
         if let Some(anchor) = self.scroll_anchor.as_mut() {
             anchor.provisional = preserve_anchor && provisional;
             anchor.pending_end = !preserve_anchor && provisional;
+        }
+
+        // marklore: the items below were laid out for a view that begins
+        // `space` higher. When the first item came before that, or an item
+        // whose height is not final, fill the view from the place reached
+        // instead; in the second case the way up is left to a later layout.
+        if let Some(space) = above
+            && (provisional || backfill > px(0.))
+        {
+            let waiting = self
+                .scroll_anchor
+                .filter(|_| provisional)
+                .map(|anchor| ScrollAnchor {
+                    pending: Some(PendingScroll::Above { space }),
+                    ..anchor
+                });
+            let layout = self.layout_items(
+                available_width,
+                available_height,
+                padding,
+                render_item,
+                window,
+                cx,
+            );
+            if waiting.is_some() {
+                self.scroll_anchor = waiting;
+            }
+            return layout;
         }
 
         // Measure items in the leading overdraw

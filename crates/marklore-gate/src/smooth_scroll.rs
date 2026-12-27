@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, DispatchPhase, Div, ElementId, EntityId, ListState, Pixels, ScrollHandle,
-    Size, Stateful, WeakEntity, Window, point, px,
+    App, Bounds, DispatchPhase, Div, ElementId, EntityId, ListOffset, ListState, Pixels,
+    ScrollHandle, Size, Stateful, WeakEntity, Window, point, px,
 };
 
 use crate::editor::Editor;
@@ -129,6 +129,56 @@ pub(crate) fn set_first_item_inset(list: &ListState, inset: &mut Pixels, next: P
     if top.item_ix == 0 && top.offset_in_item > px(0.0) {
         top.offset_in_item = (top.offset_in_item + delta).max(px(0.0));
         list.scroll_to(top);
+    }
+}
+
+/// A place a list can be asked for whatever is measured in the meantime:
+/// `by` px below (above, if negative) the place `from`. Asking for it twice
+/// is asking for it once, unlike [`ListState::scroll_by`], which adds up.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Place {
+    from: ListOffset,
+    by: Pixels,
+    /// The rows `from` counts ([`ListState::scroll_delta_from`]).
+    rows: u64,
+}
+
+impl Place {
+    /// Where the page is.
+    pub(crate) fn here(list: &ListState) -> Self {
+        // No list has these rows: only its place and its own rows are asked for.
+        let (_, from, rows) = list.scroll_delta_from(ListOffset::default(), u64::MAX);
+        Self { from, by: px(0.0), rows }
+    }
+
+    pub(crate) fn top(list: &ListState) -> Self {
+        Self { from: ListOffset::default(), ..Self::here(list) }
+    }
+
+    pub(crate) fn end(list: &ListState) -> Self {
+        Self { from: ListOffset { item_ix: list.item_count(), ..Default::default() }, ..Self::here(list) }
+    }
+
+    pub(crate) fn moved(self, by: Pixels) -> Self {
+        Self { by: self.by + by, ..self }
+    }
+
+    /// How far below it the page is, or `None` once the list has other rows.
+    pub(crate) fn passed(&self, list: &ListState) -> Option<Pixels> {
+        list.scroll_delta_from(self.from, self.rows).0.map(|passed| passed - self.by)
+    }
+
+    /// How far the page has to go to it, no farther than the page goes.
+    fn left(&self, list: &ListState) -> Option<f32> {
+        let (offset, content, view) = estimated_metrics(list);
+        let to = (offset - self.passed(list)?).min(content - view).max(px(0.0));
+        Some(f32::from(to - offset))
+    }
+
+    /// Takes the page there, in place of any scroll still waiting for a layout.
+    pub(crate) fn go(&self, list: &ListState) {
+        list.scroll_to(self.from);
+        apply_scroll_step(list, f32::from(self.by));
     }
 }
 
@@ -232,6 +282,9 @@ struct State {
     /// A frame callback is queued (`Window::on_next_frame`).
     scheduled: bool,
     motion: Motion,
+    /// Where a held thumb wants the page, which `target` follows as rows are
+    /// measured on the way.
+    place: Option<Place>,
     current: f64,
     target: f64,
     /// Intermediate target that a `Wheel` notch train tracks at `wheel_rate`.
@@ -270,6 +323,7 @@ impl State {
             epoch: 0,
             scheduled: false,
             motion: Motion::Wheel,
+            place: None,
             current: 0.0,
             target: 0.0,
             aim: 0.0,
@@ -292,6 +346,7 @@ impl State {
         self.pending_reveal = false;
         self.outline = false;
         self.outline_dir = 0.0;
+        self.place = None;
         self.velocity = 0.0;
         self.current = 0.0;
         self.target = 0.0;
@@ -359,6 +414,7 @@ impl State {
     /// list is now), as Electron's `by`: a glide under way keeps its speed.
     fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
         let prev_motion = self.motion;
+        self.place = None;
         // Another motion takes over from a dragged thumb where the page is:
         // what was left of the way to the thumb is not the reader's any more.
         let was_active = self.active && (prev_motion != Motion::Drag || motion == Motion::Drag);
@@ -754,15 +810,19 @@ impl SmoothScroller {
         self.start(delta, Motion::Wheel, true, window, cx);
     }
 
-    /// Moves the page toward a held thumb's place, `delta` pixels from
-    /// where the list is now, with Electron's scrollbar spring. Back where the
-    /// list is, a glide toward an earlier place stops.
-    pub fn scroll_to_drag(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
-        if delta == 0.0 {
+    /// Moves the page to a held thumb's place with Electron's scrollbar
+    /// spring, in place of the one asked for before.
+    pub(crate) fn scroll_to_drag(self: &Rc<Self>, to: Place, window: &mut Window, cx: &mut App) {
+        let left = to.left(&self.list).unwrap_or(0.0);
+        if left == 0.0 || is_instant(Motion::Drag, cx) {
             self.cancel();
+            to.go(&self.list);
+            self.defer_prefetch(left > 0.0, self.generation(), window, cx);
+            self.redraw(window, cx);
             return;
         }
-        self.start(delta, Motion::Drag, false, window, cx);
+        self.start(left, Motion::Drag, false, window, cx);
+        self.inner.borrow_mut().place = Some(to);
     }
 
     /// Follows the caret past the edge of the view by `delta` pixels
@@ -825,11 +885,7 @@ impl SmoothScroller {
                     }
                 }));
             }
-            if let Some(view) = self.scrolled_view_id() {
-                cx.notify(view);
-            } else {
-                window.refresh();
-            }
+            self.redraw(window, cx);
             return;
         }
         let mut s = self.inner.borrow_mut();
@@ -855,6 +911,15 @@ impl SmoothScroller {
             drop(s);
         }
         self.defer_prefetch(clamped > 0.0, epoch, window, cx);
+    }
+
+    /// Draws the page again after it moved without a glide.
+    fn redraw(&self, window: &mut Window, cx: &mut App) {
+        if let Some(view) = self.scrolled_view_id() {
+            cx.notify(view);
+        } else {
+            window.refresh();
+        }
     }
 
     fn schedule(self: &Rc<Self>, window: &mut Window) {
@@ -903,6 +968,16 @@ impl SmoothScroller {
         if let Some((live_rem, _, _)) = live_outline {
             s.retarget_outline(f64::from(live_rem));
         }
+        let place = s.place;
+        if let Some(place) = place {
+            let Some(left) = place.left(&self.list) else {
+                // The rows it was among are gone.
+                s.stop();
+                self.list.pause_idle_measure(false);
+                return;
+            };
+            s.target = s.current + f64::from(left);
+        }
         let now = Instant::now();
         let dt = s.frame_dt(now, refresh_period_ms());
         let prev = s.current;
@@ -943,7 +1018,10 @@ impl SmoothScroller {
         let Some(view) = editor.as_ref().map(|e| e.entity_id()).or(self.view_id) else {
             return;
         };
-        if step_px.abs() >= 400.0 {
+        if let Some(place) = place.filter(|_| !animating) {
+            place.go(&self.list);
+            cx.notify(view);
+        } else if step_px.abs() >= 400.0 {
             if live_outline.is_some() {
                 self.list.scroll_by(px(step_px));
             } else {
