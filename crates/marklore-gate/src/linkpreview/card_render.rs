@@ -11,6 +11,7 @@ use gpui::{
 };
 use marklore_core::edit::TextPath;
 
+use crate::blockdraw::{DrawCtx, render_block, render_footnotes_section};
 use crate::editor::{OpenDisposition, on_open_click};
 use crate::floating::{mount_fading_in_window, mount_in_window, mount_with_margin, record_bounds};
 use crate::icons::{self, Icon};
@@ -20,10 +21,7 @@ use crate::shell_style::{
 
 use super::float_win::ResizeEdge;
 use super::interact;
-use super::render::{
-    PreviewRenderCtx, render_preview_block_selectable,
-    render_preview_footnotes_section, wrap_preview_target,
-};
+use super::render::{PreviewCard, PreviewHost, wrap_preview_target};
 use super::{
     NotePeek, PreviewBack, PreviewClose, PreviewCopy, PreviewForward, PreviewInsertLink,
     PreviewMoveDown, PreviewMoveLeft, PreviewMoveRight, PreviewMoveUp, PreviewOpenNewTab, PreviewOpenNote,
@@ -366,14 +364,14 @@ impl NotePeek {
                             &p_style,
                             on_sec_toggle,
                         );
-                        let render_ctx = PreviewRenderCtx {
+                        let host = PreviewHost {
                             doc: &doc,
                             formulas: &formulas,
                             note_path: &note_path,
                             ed_weak: &invalid_ed,
                             images: img_ctx.as_ref(),
                             footnotes: Some(&footnotes),
-                            details_folds: &details_folds,
+                            details_folds: Some(&details_folds),
                             prop_unfolded,
                             prop_more_open,
                             folds: Some(folds),
@@ -381,17 +379,18 @@ impl NotePeek {
                             target_path: target_path.as_ref(),
                             target_bounds: Some(&target_bounds),
                             align_pending: Some(&align_pending),
+                            card: Some(PreviewCard {
+                                selection: &selection,
+                                painted_flats: &painted_flats,
+                                peek: &peek_weak,
+                            }),
                         };
                         crate::rawdraw::RULE_JOIN.with(|j| j.set(rule_join));
-                        let block_el = render_preview_block_selectable(
+                        let block_el = render_block(
+                            &host,
                             &entry.block,
                             &TextPath::top(ix),
-                            block_w,
-                            &p_style,
-                            &render_ctx,
-                            selection.clone(),
-                            painted_flats.clone(),
-                            Some(peek_weak.clone()),
+                            DrawCtx { style: &p_style, max_width: block_w, wrap: place.wrap_align, room: None },
                             window,
                         );
                         crate::rawdraw::RULE_JOIN.with(|j| j.set(None));
@@ -437,12 +436,7 @@ impl NotePeek {
                                         .w_full()
                                         .px(px(pad_x))
                                         .pb(px(space::S4))
-                                        .child(render_preview_footnotes_section(
-                                            inner_w,
-                                            &p_style,
-                                            &render_ctx,
-                                            window,
-                                        )),
+                                        .child(render_footnotes_section(&host, inner_w, &p_style, None, window)),
                                 );
                             }
                             if target_path.is_some() {

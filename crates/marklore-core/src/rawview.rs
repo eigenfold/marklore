@@ -1485,37 +1485,31 @@ pub fn advance_html_wrapper_stack(source: &str, stack: &mut Vec<(String, WrapAli
     }
 }
 
-/// Computes the inherited HTML wrapper alignment entering each block in `blocks`.
-pub fn block_wrapper_aligns(blocks: &[Block], inherited: WrapAlign) -> Vec<WrapAlign> {
-    if !blocks.iter().any(|b| matches!(b, Block::Raw { kind: RawKind::Html, .. })) {
-        return vec![inherited; blocks.len()];
+/// Computes the inherited HTML wrapper alignment entering each of `blocks`, which follow one another.
+pub fn wrapper_aligns<'a>(blocks: impl Iterator<Item = &'a Block> + Clone, inherited: WrapAlign) -> Vec<WrapAlign> {
+    if !blocks.clone().any(|b| matches!(b, Block::Raw { kind: RawKind::Html, .. })) {
+        return blocks.map(|_| inherited).collect();
     }
     let mut stack: Vec<(String, WrapAlign)> = Vec::new();
-    let mut out = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        out.push(stack.last().map_or(inherited, |(_, a)| *a));
-        if let Block::Raw { kind: RawKind::Html, source } = block {
-            advance_html_wrapper_stack(source, &mut stack, inherited);
-        }
-    }
-    out
+    blocks
+        .map(|block| {
+            let align = stack.last().map_or(inherited, |(_, a)| *a);
+            if let Block::Raw { kind: RawKind::Html, source } = block {
+                advance_html_wrapper_stack(source, &mut stack, inherited);
+            }
+            align
+        })
+        .collect()
 }
 
-/// Computes the inherited HTML wrapper alignment entering each top-level [`crate::doc::Entry`].
+/// [`wrapper_aligns`] of the blocks of a container.
+pub fn block_wrapper_aligns(blocks: &[Block], inherited: WrapAlign) -> Vec<WrapAlign> {
+    wrapper_aligns(blocks.iter(), inherited)
+}
+
+/// [`wrapper_aligns`] of the top-level blocks of a note.
 pub fn entry_wrapper_aligns(entries: &[crate::doc::Entry]) -> Vec<WrapAlign> {
-    let base = WrapAlign::default();
-    if !entries.iter().any(|e| matches!(e.block, Block::Raw { kind: RawKind::Html, .. })) {
-        return vec![base; entries.len()];
-    }
-    let mut stack: Vec<(String, WrapAlign)> = Vec::new();
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        out.push(stack.last().map_or(base, |(_, a)| *a));
-        if let Block::Raw { kind: RawKind::Html, source } = &entry.block {
-            advance_html_wrapper_stack(source, &mut stack, base);
-        }
-    }
-    out
+    wrapper_aligns(entries.iter().map(|e| &e.block), WrapAlign::default())
 }
 
 /// Spaces as the page shows them: none at the start of a line or after

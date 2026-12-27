@@ -1666,18 +1666,17 @@ impl Editor {
         }
     }
 
-    /// A task's box as Chromium draws Electron's checkbox: 0.95 em, a grey
-    /// 1 px border on white; done, filled with the accent and a white tick.
-    pub(crate) fn task_box(
+    /// `face` is a task's box, drawn: a press ticks it off.
+    pub(crate) fn wrap_task_box(
         &self,
         this: &Entity<Editor>,
         list_path: &marklore_core::edit::TextPath,
         item_ix: usize,
         done: bool,
+        face: Div,
         window: &mut Window,
     ) -> AnyElement {
         let n = f32::from(self.style.size);
-        let side = px(0.95 * n);
         let r = (0.15 * n).max(2.0);
         let hits = self.task_hits.clone();
         let hit_path = list_path.clone();
@@ -1728,16 +1727,9 @@ impl Editor {
             );
             (ov.clone(), fk, wk)
         });
-        let b = div()
+        let face = face
             .id(task_id)
-            .flex_none()
             .relative()
-            .size(side)
-            .rounded(px(r))
-            .border_1()
-            .flex()
-            .items_center()
-            .justify_center()
             .when(interactive, |d| {
                 let d = d
                     .cursor(gpui::CursorStyle::PointingHand)
@@ -1775,29 +1767,15 @@ impl Editor {
                 .absolute()
                 .inset_0(),
             );
-        let styled = if done {
-            b.bg(self.style.caret)
-                .border_color(self.style.caret)
-                .font(self.style.font.clone())
-                .text_color(p.task_check_ink)
-                .text_size(side * 0.8)
-                .font_weight(gpui::FontWeight::BOLD)
-                .child("✓")
-                .into_any_element()
-        } else {
-            b.bg(p.task_box_bg)
-                .border_color(p.task_box_border)
-                .into_any_element()
-        };
         if self.task_box_is_selected(list_path, item_ix) {
             div()
                 .rounded(px((0.2 * n).max(2.0)))
                 .bg(self.style.selection)
                 .p(px(1.0))
-                .child(styled)
+                .child(face)
                 .into_any_element()
         } else {
-            styled
+            face.into_any_element()
         }
     }
 }

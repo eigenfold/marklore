@@ -64,8 +64,9 @@ pub struct Place {
     pub wrap_align: marklore_core::rawview::WrapAlign,
 }
 
-fn apply_wrap_aligns(blocks: &[marklore_core::Entry], places: &mut [Place]) {
-    for (place, align) in places.iter_mut().zip(marklore_core::rawview::entry_wrapper_aligns(blocks)) {
+fn apply_wrap_aligns<'a>(blocks: impl Iterator<Item = &'a Block> + Clone, places: &mut [Place]) {
+    let aligns = marklore_core::rawview::wrapper_aligns(blocks, Default::default());
+    for (place, align) in places.iter_mut().zip(aligns) {
         place.wrap_align = align;
     }
 }
@@ -461,7 +462,9 @@ fn compute_from_shapes(shapes: Vec<BlockShape>, n: f32) -> (Vec<BlockShape>, Vec
 /// The place of every top-level block, for body text of `n` px.
 pub fn places(blocks: &[&Block], n: f32) -> Vec<Place> {
     let shapes: Vec<BlockShape> = blocks.iter().map(|b| BlockShape::of(b)).collect();
-    compute_from_shapes(shapes, n).3
+    let mut places = compute_from_shapes(shapes, n).3;
+    apply_wrap_aligns(blocks.iter().copied(), &mut places);
+    places
 }
 
 /// Span of top-level blocks replaced by one edit (`lo..old_hi` -> `lo..new_hi`).
@@ -492,7 +495,7 @@ impl PlacesCache {
     ) -> (Self, Vec<Place>) {
         let shapes: Vec<BlockShape> = blocks.iter().map(|e| BlockShape::of(&e.block)).collect();
         let (shapes, entries, margins, mut places) = compute_from_shapes(shapes, font_px);
-        apply_wrap_aligns(blocks, &mut places);
+        apply_wrap_aligns(blocks.iter().map(|e| &e.block), &mut places);
         (
             Self {
                 shapes,
@@ -663,7 +666,7 @@ impl PlacesCache {
 
         let shapes: Vec<BlockShape> = blocks.iter().map(|e| BlockShape::of(&e.block)).collect();
         let (shapes, entries, margins, mut new_places) = compute_from_shapes(shapes, font_px);
-        apply_wrap_aligns(blocks, &mut new_places);
+        apply_wrap_aligns(blocks.iter().map(|e| &e.block), &mut new_places);
         let mut changed = Vec::new();
         if !places.is_empty() {
             let aligned = touch.filter(|t| {

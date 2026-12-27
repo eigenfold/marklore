@@ -61,12 +61,9 @@ pub(crate) use self::list_peek::{ContentsRow, ContentsSurface, ListPeek, content
 pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, footnotes_now, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
-#[allow(unused_imports)]
-pub(crate) use self::render::{
-    PreviewRenderCtx, render_editor_footnotes_section, render_preview_block,
-    render_preview_block_with, render_preview_footnotes_section,
-    render_preview_footnotes_section_standalone, render_preview_list_item_with,
-};
+pub(crate) use self::render::{PreviewHost, wrap_preview_target};
+#[cfg(all(test, feature = "shot"))]
+pub(crate) use self::{interact::PaintedFlats, render::PreviewCard};
 
 const SELECTION_QUIET: Duration = Duration::from_millis(motion::LINK_PREVIEW_SELECTION_QUIET_MS);
 const SELECTION_NEAR: f32 = 40.0;

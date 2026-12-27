@@ -310,7 +310,7 @@ pub struct RawSegment {
 }
 
 /// Extracts searchable text segments from a `Block::Raw` in the exact slot
-/// order used by `render_with_hits`.
+/// order used by `render_with_marks`.
 pub fn extract_raw_segments(kind: RawKind, source: &str) -> Vec<RawSegment> {
     let mut out = Vec::new();
     let mut slot = 0usize;
@@ -554,7 +554,7 @@ fn extract_html_segments(blocks: &[HtmlBlock], depth: usize, slot: &mut usize, o
 }
 
 /// Extracts flat text segments for AI marks from a `Block::Raw` in the exact
-/// slot order used by `render_with_hits`.
+/// slot order used by `render_with_marks`.
 pub fn extract_raw_mark_segments(kind: RawKind, source: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut slot = 0usize;
@@ -840,32 +840,10 @@ fn register_raw_mark_clicks(
     });
 }
 
-/// Renders a `Block::Raw` block, optionally highlighting matched ranges.
-/// Returns `None` for `RawKind::Other` or HTML outside the supported subset
-/// so `Editor` falls back to `Editor::raw`.
-#[allow(clippy::too_many_arguments)]
-pub fn render_with_hits(
-    max_width: Pixels,
-    path: &TextPath,
-    kind: RawKind,
-    source: &str,
-    style: &TextStyle,
-    formulas: &Formulas,
-    images: Option<&crate::images::ImageContext>,
-    hits: Option<&RawHitMap>,
-    table_hits: Option<&TableHits>,
-    cells: Option<crate::tablecell::CellBox>,
-    code_box: Option<CodeRenderer>,
-    window: &mut Window,
-) -> Option<AnyElement> {
-    render_with_marks(
-        max_width, path, kind, source, style, formulas, images, hits, None,
-        table_hits, cells, None, code_box, None, None, window,
-    )
-}
-
 /// Renders a `Block::Raw` block with optional search hits and AI marks.
 /// `note` is the block as a table of the note, already read.
+/// `None` for a block with no form of its own: it is drawn as its source
+/// (`render_fallback_marks`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_with_marks(
     max_width: Pixels,
@@ -916,7 +894,7 @@ pub fn render_with_marks(
     out
 }
 
-/// Fallback raw block renderer with search hit and AI mark highlights.
+/// A raw block as its source, with search hits and AI marks.
 pub fn render_fallback_marks(
     source: &str,
     color: Hsla,
@@ -941,11 +919,12 @@ pub fn render_fallback_marks(
     mono_style.size = style.size * 0.85;
     mono_style.color = color;
     let mut offset = 0usize;
-    for raw_line in source.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for raw_line in source.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let line_start = offset;
         let line_end = line_start + line.len();
-        offset += raw_line.len() + 1;
+        offset += raw_line.len();
         if line.is_empty() {
             col = col.child(div().child(" "));
             continue;
@@ -1818,7 +1797,7 @@ pub(in crate::rawdraw) fn inline_element(
     }
 }
 
-pub(super) fn align_to_text_align(align: Align) -> TextAlign {
+pub(crate) fn align_to_text_align(align: Align) -> TextAlign {
     match align {
         Align::Center => TextAlign::Center,
         Align::Right => TextAlign::Right,

@@ -17,7 +17,7 @@ use gpui::{
 use marklore_core::edit::{ATOM, Caret, Flat, Landing, Step, TextPath};
 use marklore_core::select::ordered;
 use marklore_core::formula::{has_source, map_offset, picked};
-use marklore_core::{Block, Document, Inline, ListItem, RawKind};
+use marklore_core::{Block, Document, Inline, RawKind};
 
 use crate::textblock::{BlockLayout, Formulas, TextBlock, TextStyle};
 
@@ -32,6 +32,7 @@ mod outline_step;
 pub(crate) use outline_step::*;
 
 mod render;
+pub(crate) use render::EditorHost;
 
 #[path = "editor_savebase.rs"]
 mod savebase;
