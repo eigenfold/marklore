@@ -183,9 +183,13 @@ done < <(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort)
 # Hard check, outside the ratchet and across ALL modules (including body
 # modules): text size literals belong exclusively in shell_style.rs.
 TEST_ONLY_LIST="$(mktemp)"
-trap 'rm -f "$TEST_ONLY_LIST"' EXIT
+RS_LIST="$(mktemp)"
+TS_LIST="$(mktemp)"
+trap 'rm -f "$TEST_ONLY_LIST" "$RS_LIST" "$TS_LIST"' EXIT
 
-LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort | xargs awk -v root="$SRC_DIR" '
+LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' -print0 > "$RS_LIST"
+if [[ -s "$RS_LIST" ]]; then
+  xargs -0 awk -v root="$SRC_DIR" '
   function norm_path(p,    parts, out, n, k, i, part, res) {
     n = split(p, parts, "/")
     k = 0
@@ -274,10 +278,13 @@ LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort | xargs awk -v roo
       mod_path = ""
     }
   }
-' | sort -u > "$TEST_ONLY_LIST"
+' < "$RS_LIST" | sort -u > "$TEST_ONLY_LIST"
+else
+  : > "$TEST_ONLY_LIST"
+fi
 
 TEXT_SIZE_FAIL=0
-TS_FILES="$(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort | awk -v root="$SRC_DIR" -v list="$TEST_ONLY_LIST" '
+LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort | awk -v root="$SRC_DIR" -v list="$TEST_ONLY_LIST" '
   function norm_path(p,    parts, out, n, k, i, part, res) {
     n = split(p, parts, "/")
     k = 0
@@ -303,16 +310,35 @@ TS_FILES="$(LC_ALL=C find "$SRC_DIR" -type f -name '*.rs' | LC_ALL=C sort | awk 
     rel = $0
     if (index(rel, root "/") == 1) rel = substr(rel, length(root) + 2)
     rel = norm_path(rel)
-    if (!(rel in skip)) print $0
+    if (!(rel in skip)) printf "%s\0", $0
   }
-')"
+' > "$TS_LIST"
 
-if [[ -n "$TS_FILES" ]]; then
-  ts_hits="$(printf '%s\n' "$TS_FILES" | xargs awk -v root="$SRC_DIR" '
+if [[ -s "$TS_LIST" ]]; then
+  ts_hits="$(xargs -0 awk -v root="$SRC_DIR" '
     function trim(s) {
       sub(/^[ \t\r\n]+/, "", s)
       sub(/[ \t\r\n]+$/, "", s)
       return s
+    }
+    function is_ident_char(c) {
+      return (c ~ /^[A-Za-z0-9_]$/)
+    }
+    function norm_compact(s,    n, i, ch, prev, nxt, out) {
+      gsub(/[ \t]+/, " ", s)
+      n = length(s)
+      out = ""
+      for (i = 1; i <= n; i++) {
+        ch = substr(s, i, 1)
+        if (ch == " ") {
+          prev = (out == "" ? "" : substr(out, length(out), 1))
+          nxt = (i < n ? substr(s, i + 1, 1) : "")
+          if (is_ident_char(prev) && is_ident_char(nxt)) out = out " "
+        } else {
+          out = out ch
+        }
+      }
+      return out
     }
     function is_num_lit(e) {
       return (e ~ /^-?[0-9]+(\.[0-9]*)?([fF](32|64))?$/)
@@ -320,9 +346,9 @@ if [[ -n "$TS_FILES" ]]; then
     function is_num_expr(e,    t, n, i, tok, ok) {
       e = trim(e)
       if (e == "") return 0
-      # Strip type casts like `as f32` and parens/operators to inspect terms.
-      gsub(/as[ \t]+(f32|f64|u8|u16|u32|u64|usize|i8|i16|i32|i64|isize)/, "", e)
+      # Strip type casts like `as f32` (preserving word boundaries) and parens/operators.
       gsub(/[()+\-*\/]/, " ", e)
+      while (gsub(/(^|[ \t])as[ \t]+(f32|f64|u8|u16|u32|u64|usize|i8|i16|i32|i64|isize)([ \t]|$)/, " ", e)) {}
       n = split(e, t, /[ \t]+/)
       ok = 0
       for (i = 1; i <= n; i++) {
@@ -419,24 +445,56 @@ if [[ -n "$TS_FILES" ]]; then
       }
       return d
     }
-    function extract_arg2(args,    k, ch, pd, br, arg_ix, out) {
-      pd = 0; br = 0; arg_ix = 1; out = ""
+    function extract_arg(args, want_ix,    k, ch, pd, br, bc, arg_ix, out) {
+      pd = 0; br = 0; bc = 0; arg_ix = 1; out = ""
       for (k = 1; k <= length(args); k++) {
         ch = substr(args, k, 1)
-        if (ch == "(") { pd++; if (arg_ix == 2) out = out ch }
+        if (ch == "(") { pd++; if (arg_ix == want_ix) out = out ch }
         else if (ch == ")") {
-          if (pd == 0 && br == 0) break
-          pd--; if (arg_ix == 2) out = out ch
-        } else if (ch == "[") { br++; if (arg_ix == 2) out = out ch }
-        else if (ch == "]") { br--; if (arg_ix == 2) out = out ch }
-        else if (ch == "," && pd == 0 && br == 0) {
+          if (pd == 0 && br == 0 && bc == 0) break
+          pd--; if (arg_ix == want_ix) out = out ch
+        } else if (ch == "[") { br++; if (arg_ix == want_ix) out = out ch }
+        else if (ch == "]") { br--; if (arg_ix == want_ix) out = out ch }
+        else if (ch == "{") { bc++; if (arg_ix == want_ix) out = out ch }
+        else if (ch == "}") {
+          if (pd == 0 && br == 0 && bc == 0) break
+          bc--; if (arg_ix == want_ix) out = out ch
+        } else if (ch == "," && pd == 0 && br == 0 && bc == 0) {
           arg_ix++
-          if (arg_ix > 2) break
-        } else if (arg_ix == 2) {
+          if (arg_ix > want_ix) break
+        } else if (arg_ix == want_ix) {
           out = out ch
         }
       }
-      return (arg_ix >= 2) ? out : ""
+      return (arg_ix >= want_ix) ? out : ""
+    }
+    function extract_struct_field(body, field,    k, ch, pd, br, bc, part, parts, np, i, fval) {
+      pd = 0; br = 0; bc = 0; part = ""; np = 0
+      for (k = 1; k <= length(body); k++) {
+        ch = substr(body, k, 1)
+        if (ch == "(") { pd++; part = part ch }
+        else if (ch == ")") { pd--; part = part ch }
+        else if (ch == "[") { br++; part = part ch }
+        else if (ch == "]") { br--; part = part ch }
+        else if (ch == "{") { bc++; part = part ch }
+        else if (ch == "}") {
+          if (pd == 0 && br == 0 && bc == 0) break
+          bc--; part = part ch
+        } else if (ch == "," && pd == 0 && br == 0 && bc == 0) {
+          parts[++np] = part
+          part = ""
+        } else {
+          part = part ch
+        }
+      }
+      if (part != "") parts[++np] = part
+      for (i = 1; i <= np; i++) {
+        fval = trim(parts[i])
+        if (index(fval, field ":") == 1) {
+          return trim(substr(fval, length(field) + 2))
+        }
+      }
+      return ""
     }
     function check_line(s, raw, lno,    arg, name, rhs, hit, tmp, compact) {
       # Track const definitions (numeric or px).
@@ -484,24 +542,23 @@ if [[ -n "$TS_FILES" ]]; then
         }
       }
 
-      # Accumulate compact statement window for multi-line calls.
-      compact = s
-      gsub(/[ \t]/, "", compact)
-      seen = seen compact
+      # Accumulate compact statement window for multi-line calls, preserving word boundaries.
+      compact = norm_compact(s)
+      if (seen != "" && compact != "" && is_ident_char(substr(seen, length(seen), 1)) && is_ident_char(substr(compact, 1, 1))) {
+        seen = seen " " compact
+      } else {
+        seen = seen compact
+      }
       if (length(seen) > 600) seen = substr(seen, length(seen) - 600)
 
       hit = 0
       # 1. .text_size(<px_expr>) — matches on the line where the size token finishes (even across lines).
-      if (match(seen, /\.text_size\((gpui::)?px\([^;)]*\)/)) {
-        tmp = substr(seen, RSTART, RLENGTH)
-        sub(/^\.text_size\(/, "", tmp)
-        if (is_px_expr(tmp)) hit = 1
-      } else if (match(seen, /\.text_size\([A-Za-z_][A-Za-z0-9_]*,?(\)|$)/)) {
-        tmp = substr(seen, RSTART, RLENGTH)
-        sub(/^\.text_size\(/, "", tmp)
-        sub(/,?\)$/, "", tmp)
-        sub(/,$/, "", tmp)
-        if (is_px_expr(tmp)) hit = 1
+      if (match(seen, /\.text_size\(/)) {
+        tmp = substr(seen, RSTART + RLENGTH)
+        if (index(tmp, ")") > 0) {
+          arg = extract_arg(tmp, 1)
+          if (is_px_expr(arg)) hit = 1
+        }
       }
       # 2. .size = <px_expr>
       if (!hit && match(seen, /\.size=([^;,}]+)/)) {
@@ -515,30 +572,48 @@ if [[ -n "$TS_FILES" ]]; then
         sub(/^font_size[:=]/, "", tmp)
         if (is_px_expr(tmp)) hit = 1
       }
-      # 4. struct field `size: <px_expr>`
-      if (!hit && match(seen, /(^|[{,])size:([^;,}]+)/)) {
-        tmp = substr(seen, RSTART, RLENGTH)
-        sub(/^[{,]?size:/, "", tmp)
-        if (is_px_expr(tmp)) hit = 1
+      # 4. Known text-size struct/enum literals only (avoids geometry types like IconSpec { size: px(16.0) }).
+      if (!hit && match(seen, /(^|[^A-Za-z0-9_])(TextStyle|Look|MathInput|TemplateInput)\{/)) {
+        tmp = substr(seen, RSTART + RLENGTH)
+        if (index(tmp, "}") > 0) {
+          arg = extract_struct_field(tmp, "size")
+          if (arg != "" && is_px_expr(arg)) hit = 1
+        }
       }
-      # 5. set_text_style(Some(<num_expr>)
-      if (!hit && match(seen, /set_text_style\(Some\(([^;,)]+)/)) {
-        tmp = substr(seen, RSTART, RLENGTH)
-        sub(/^set_text_style\(Some\(/, "", tmp)
-        if (is_num_expr(tmp)) hit = 1
+      if (!hit && match(seen, /(^|[^A-Za-z0-9_])(InputTextSize::Fixed|TypeStep|RowLook)\{/)) {
+        tmp = substr(seen, RSTART + RLENGTH)
+        if (index(tmp, "}") > 0) {
+          arg = extract_struct_field(tmp, "size")
+          if (arg != "" && is_num_expr(arg)) hit = 1
+        }
       }
-      # 6. shape_line(a, <px_expr>, ...), shape_ui_line(a, <px_expr>, ...), shape_text(a, <px_expr>, ...)
-      if (!hit && match(seen, /shape_(ui_)?line\([^;]*,/)) {
+      # 5. set_text_style(Some(<num_expr>)) or set_text_style(Some(InputTextSize::Fixed{size:<num_expr>}))
+      if (!hit && match(seen, /set_text_style\(Some\(/)) {
+        tmp = substr(seen, RSTART + RLENGTH)
+        if (index(tmp, ")") > 0) {
+          arg = extract_arg(tmp, 1)
+          if (is_num_expr(arg)) {
+            hit = 1
+          } else if (match(arg, /(InputTextSize::)?Fixed\{/)) {
+            fbody = substr(arg, RSTART + RLENGTH)
+            fval = extract_struct_field(fbody, "size")
+            if (fval != "" && is_num_expr(fval)) hit = 1
+          }
+        }
+      }
+      # 6. shape_line(a, <px_expr>, ...), shape_text(a, <px_expr>, ...), shape_ui_line(w, s, <px_expr>, ...)
+      if (!hit && match(seen, /shape_(line|text)\([^;]*,/)) {
         tmp = substr(seen, RSTART)
-        sub(/^shape_(ui_)?line\(/, "", tmp)
-        arg = extract_arg2(tmp)
+        sub(/^shape_(line|text)\(/, "", tmp)
+        arg = extract_arg(tmp, 2)
         if (arg != "" && is_px_expr(arg)) hit = 1
       }
-      if (!hit && match(seen, /shape_text\([^;]*,/)) {
+      if (!hit && match(seen, /shape_ui_line\([^;]*,/)) {
         tmp = substr(seen, RSTART)
-        sub(/^shape_text\(/, "", tmp)
-        arg = extract_arg2(tmp)
-        if (arg != "" && is_px_expr(arg)) hit = 1
+        sub(/^shape_ui_line\(/, "", tmp)
+        arg2 = extract_arg(tmp, 2)
+        arg3 = extract_arg(tmp, 3)
+        if ((arg2 != "" && is_px_expr(arg2)) || (arg3 != "" && is_px_expr(arg3))) hit = 1
       }
 
       if (hit) {
@@ -609,7 +684,7 @@ if [[ -n "$TS_FILES" ]]; then
 
       check_line(code, raw, FNR)
     }
-  ')"
+  ' < "$TS_LIST")"
   if [[ -n "$ts_hits" ]]; then
     printf '%s\n' "$ts_hits" >&2
     TEXT_SIZE_FAIL=1

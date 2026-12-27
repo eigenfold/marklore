@@ -691,32 +691,50 @@ impl PlacesCache {
     }
 }
 
+/// Height of a row that is not drawn in place: anchor-only blocks, folded rows,
+/// and rows whose content is drawn at the end of the note (footnote definitions
+/// in Read mode or preview) take `0 px`, except when that row itself carries
+/// the end-of-note footnotes section.
+pub(crate) fn undrawn_row_height(
+    anchor: bool,
+    folded: bool,
+    drawn_at_end: bool,
+    carries_end_footnotes: bool,
+) -> Option<Pixels> {
+    if folded || (drawn_at_end && !carries_end_footnotes) || anchor {
+        Some(px(0.0))
+    } else {
+        None
+    }
+}
+
 /// Fast O(1)-per-block initial height estimate for `ListState::with_item_height_hints`
 /// so the scrollbar thumb starts near its true size and position before idle layout
 /// measures every block.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn estimate_block_heights(
     blocks: &[&Block],
     places: &[Place],
     font_px: f32,
     line_height: f32,
     col_w: f32,
-    editable: bool,
+    top_inset: f32,
+    bottom_pad: impl Fn(usize) -> f32,
+    undrawn: impl Fn(usize, bool) -> Option<Pixels>,
 ) -> Vec<Pixels> {
-    let n = blocks.len();
     let scales = head_scale();
     blocks
         .iter()
         .enumerate()
         .map(|(ix, block)| {
             let place = places.get(ix).copied().unwrap_or_default();
-            if place.anchor {
-                return px(0.0);
+            if let Some(h) = undrawn(ix, place.anchor) {
+                return h;
             }
             let eff_w = (col_w - place.indent).max(120.0);
             let body = estimate_block_body(block, None, font_px, line_height, eff_w, &scales, &|_, _| None);
-            let top_inset = if ix == 0 { 28.0 } else { 0.0 };
-            let bottom_pad = if editable && ix + 1 == n { 120.0 } else { 0.0 };
-            px((place.space_above + top_inset + body + bottom_pad).max(0.0))
+            let first_pad = if ix == 0 { top_inset } else { 0.0 };
+            px((place.space_above + first_pad + body + bottom_pad(ix)).max(0.0))
         })
         .collect()
 }
@@ -1038,7 +1056,16 @@ mod tests {
 
         let blocks = [&short_h, &long_p, &code, &table, &math, &list, &folded, &open];
         let p = places(&blocks, 16.0);
-        let h = estimate_block_heights(&blocks, &p, 16.0, 1.7, 680.0, true);
+        let h = estimate_block_heights(
+            &blocks,
+            &p,
+            16.0,
+            1.7,
+            680.0,
+            0.0,
+            |_| 0.0,
+            |_, anchor| super::undrawn_row_height(anchor, false, false, false),
+        );
         assert_eq!(h.len(), blocks.len());
         assert!(h[0] < h[1], "short heading {:?} < long para {:?}", h[0], h[1]);
         assert!(h[2] > h[1], "35-line code {:?} > long para {:?}", h[2], h[1]);
@@ -1046,6 +1073,51 @@ mod tests {
         assert!(h[4] > gpui::px(60.0), "3-row display math {:?}", h[4]);
         assert!(h[5] > gpui::px(90.0), "4-item list {:?}", h[5]);
         assert!(h[7] > h[6], "open details {:?} > folded {:?}", h[7], h[6]);
+    }
+
+    #[test]
+    fn undrawn_row_height_and_estimates_skip_hidden_rows_and_use_page_padding() {
+        use super::undrawn_row_height;
+        use gpui::px;
+
+        assert_eq!(undrawn_row_height(true, false, false, false), Some(px(0.0)));
+        assert_eq!(undrawn_row_height(false, true, false, false), Some(px(0.0)));
+        assert_eq!(undrawn_row_height(false, true, true, true), Some(px(0.0)));
+        assert_eq!(undrawn_row_height(false, false, true, false), Some(px(0.0)));
+        assert_eq!(undrawn_row_height(false, false, true, true), None);
+        assert_eq!(undrawn_row_height(false, false, false, false), None);
+
+        let a = para("First visible paragraph.");
+        let b = para("Folded paragraph.");
+        let c = para("Deferred footnote definition.");
+        let d = para("Trailing footnote carrier.");
+        let blocks = [&a, &b, &c, &d];
+        let p = places(&blocks, 16.0);
+        let h_no_pad = estimate_block_heights(
+            &blocks,
+            &p,
+            16.0,
+            1.7,
+            680.0,
+            0.0,
+            |_| 0.0,
+            |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
+        );
+        let h_padded = estimate_block_heights(
+            &blocks,
+            &p,
+            16.0,
+            1.7,
+            680.0,
+            40.0,
+            |ix| if ix == 3 { 80.0 } else { 0.0 },
+            |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
+        );
+        assert_eq!(h_padded[0] - h_no_pad[0], px(40.0));
+        assert_eq!(h_padded[1], px(0.0));
+        assert_eq!(h_padded[2], px(0.0));
+        assert!(h_no_pad[3] > px(0.0));
+        assert_eq!(h_padded[3] - h_no_pad[3], px(80.0));
     }
 
     #[test]

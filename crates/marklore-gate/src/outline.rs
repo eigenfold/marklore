@@ -648,9 +648,9 @@ pub(super) fn outline_panel_section(
     header_left: f32,
     header_right: f32,
     stacked_second: bool,
+    ui: crate::shell_style::UiScale,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let ui = crate::shell_style::ui_scale();
     let outline_header = marklore_core::i18n::t("大纲");
     #[cfg(feature = "shot")]
     crate::script::i18n::record_chrome("outline:header", outline_header);
@@ -875,10 +875,10 @@ pub(super) fn dock_container(
         .into_any_element()
 }
 
-pub(super) fn toggle_button(visible: bool, cx: &Context<Shell>) -> AnyElement {
+pub(super) fn toggle_button(visible: bool, ui: crate::shell_style::UiScale, cx: &Context<Shell>) -> AnyElement {
     let p = crate::theme::palette();
     let icon_color = if visible { p.accent } else { p.muted };
-    let button = crate::icons::standard_icon_box("outline-toggle", crate::icons::Icon::Outline, icon_color)
+    let button = crate::icons::standard_icon_box_for("outline-toggle", crate::icons::Icon::Outline, icon_color, ui)
         .cursor_pointer()
         .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("切换大纲")))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -2354,19 +2354,20 @@ mod suite {
             r1.input = true;
             let r2 = Row::new(mk_entry(&root, "c.md", "C", false, 1), 1);
             tree.rows = vec![r0, r1, r2];
-            let bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), gpui::size(px(200.0), px(crate::shell_style::ui_scale().row_h * 4.0)));
-            let row_pt = |ix: usize| gpui::point(px(20.0), px((ix as f32 + 0.5) * crate::shell_style::ui_scale().row_h));
+            let rh = crate::shell_style::ui_scale().row_h;
+            let bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), gpui::size(px(200.0), px(rh * 4.0)));
+            let row_pt = |ix: usize| gpui::point(px(20.0), px((ix as f32 + 0.5) * rh));
 
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), false), Some(0));
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(1), false), None);
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), Some(2));
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(3), false), None);
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(-crate::shell_style::ui_scale().row_h), row_pt(0), false), None);
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), gpui::point(px(250.0), row_pt(0).y), false), None);
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), true), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), false, rh), Some(0));
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(1), false, rh), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false, rh), Some(2));
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(3), false, rh), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(-rh), row_pt(0), false, rh), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), gpui::point(px(250.0), row_pt(0).y), false, rh), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), true, rh), None);
 
             tree.editing = Some(TreeEditing::Rename(root.join("c.md")));
-            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false, rh), None);
             Shell::new(None, Default::default(), style, "test-tree-hovered-row", 18, settings_path, window, cx)
         });
     }
@@ -2460,7 +2461,7 @@ mod suite {
             let tree = s.tree.as_ref().unwrap();
             let bounds = s.sidebar_list_bounds().expect("sidebar list bounds");
             let sy = tree.scroll.0.borrow().base_handle.offset().y;
-            let expected = tree_view::row_ix_at(bounds, sy, pos, tree.rows.len());
+            let expected = tree_view::row_ix_at(bounds, sy, pos, tree.rows.len(), crate::shell_style::ui_scale().row_h);
             (sy, expected)
         });
         assert!(scroll_y < px(0.0), "expected wheel scroll to move offset: {scroll_y:?}");
@@ -2492,7 +2493,7 @@ mod suite {
             let tree = s.tree.as_ref().unwrap();
             let bounds = s.sidebar_list_bounds().expect("sidebar list bounds");
             let sy = tree.scroll.0.borrow().base_handle.offset().y;
-            tree_view::row_ix_at(bounds, sy, pos, tree.rows.len())
+            tree_view::row_ix_at(bounds, sy, pos, tree.rows.len(), crate::shell_style::ui_scale().row_h)
         });
         assert!(expected_after_open.is_some());
         assert_eq!(hovered(vcx), expected_after_open, "opening folder lights the row under resting pointer");
@@ -3208,5 +3209,63 @@ mod suite {
         assert!(plain.exists() && !moved_plain.exists());
         assert_eq!(std::fs::read_to_string(&root_idx).unwrap(), root_before);
         assert_eq!(std::fs::read_to_string(&dest_idx).unwrap(), dest_before);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tree_scroll_scales_proportionally_when_ui_size_changes() {
+        let prev_settings = crate::settings::current();
+        let mut s = prev_settings.clone();
+        s.ui_size = 12;
+        crate::settings::set(s.clone());
+        let base = Library::new("tree-ui-scale");
+        let lib = base.path();
+        for i in 0..220 {
+            std::fs::write(lib.join(format!("n{i:03}.md")), "# Note\n").unwrap();
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx) = base.shown(&mut cx);
+        vcx.simulate_resize(gpui::size(px(1200.0), px(600.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            let tree = s.tree.as_ref().unwrap();
+            assert!(tree.rows.len() > 200, "rows={}", tree.rows.len());
+            tree.scroll.0.borrow().base_handle.set_offset(point(px(0.0), px(-2814.0)));
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+
+        let rh12 = crate::shell_style::ui_scale_for(12).row_h;
+        let rh16 = crate::shell_style::ui_scale_for(16).row_h;
+        assert_eq!((rh12, rh16), (28.0, 34.0));
+        let top_before = vcx.update(|_, cx| {
+            let y = -f32::from(shell.read(cx).tree.as_ref().unwrap().scroll.0.borrow().base_handle.offset().y);
+            y / rh12
+        });
+        assert!((top_before - 100.5).abs() < 0.05, "top_before={top_before}");
+
+        s.ui_size = 16;
+        crate::settings::set(s);
+        vcx.update(|w, cx| {
+            shell.update(cx, |sh, cx| {
+                if let Some(tree) = sh.tree.as_mut() {
+                    tree.rows_rev = tree.rows_rev.wrapping_add(1);
+                }
+                cx.notify();
+            });
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let (y_after, top_after) = vcx.update(|_, cx| {
+            let y = -f32::from(shell.read(cx).tree.as_ref().unwrap().scroll.0.borrow().base_handle.offset().y);
+            (y, y / rh16)
+        });
+        assert!((y_after - 3417.0).abs() < 1.0, "expected ~3417.0, got {y_after}");
+        assert!((top_after - top_before).abs() < 0.05, "before={top_before} after={top_after}");
+
+        crate::settings::set(prev_settings);
     }
 }

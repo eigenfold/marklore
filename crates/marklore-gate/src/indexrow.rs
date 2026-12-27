@@ -656,8 +656,7 @@ pub(crate) fn excerpt_size(nav_size: f32) -> f32 {
 }
 
 /// Only a visible excerpt below the title adds to the tree row.
-pub(crate) fn row_height(excerpt_lines: f32) -> f32 {
-    let ui = crate::shell_style::ui_scale();
+pub(crate) fn row_height(excerpt_lines: f32, ui: crate::shell_style::UiScale) -> f32 {
     if excerpt_lines > 0.0 {
         ui.row_h + ix_css::EXCERPT_BELOW_MT + ui.md.line_height * excerpt_lines
     } else {
@@ -792,12 +791,11 @@ pub(crate) struct RowLook {
 }
 
 /// `unlisted`: the index leaves the row out, which only mutes its ink.
-pub(crate) fn row_look(kind: RowKind, unlisted: bool, nav_size: f32, p: &Palette) -> RowLook {
-    let ui = crate::shell_style::ui_scale();
+pub(crate) fn row_look(kind: RowKind, unlisted: bool, ui: crate::shell_style::UiScale, p: &Palette) -> RowLook {
     let (size, line_height, weight, ink) = match kind {
-        RowKind::Folder => (nav_size, ui.md.line_height, FontWeight::SEMIBOLD, p.ink),
-        RowKind::Note => (nav_size, ui.md.line_height, sidebar::ROW_WEIGHT, p.ink),
-        RowKind::Missing => (nav_size, ui.md.line_height, sidebar::ROW_WEIGHT, p.danger),
+        RowKind::Folder => (ui.sm.size, ui.md.line_height, FontWeight::SEMIBOLD, p.ink),
+        RowKind::Note => (ui.sm.size, ui.md.line_height, sidebar::ROW_WEIGHT, p.ink),
+        RowKind::Missing => (ui.sm.size, ui.md.line_height, sidebar::ROW_WEIGHT, p.danger),
         RowKind::UnlistedGroup => {
             let xs = ui.xs;
             (xs.size, xs.line_height, xs.weight, p.muted)
@@ -1054,56 +1052,59 @@ mod tests {
     #[test]
     fn row_look_decides_by_kind_without_level() {
         let p = palette_for(Theme::Light);
-        let folder = row_look(RowKind::Folder, false, 12.0, &p);
+        let ui = crate::shell_style::ui_scale_for(12);
+        let folder = row_look(RowKind::Folder, false, ui, &p);
         assert_eq!(
             (folder.size, folder.line_height, folder.weight, folder.ink),
             (12.0, 20.0, FontWeight::SEMIBOLD, p.ink)
         );
 
-        let note = row_look(RowKind::Note, false, 12.0, &p);
+        let note = row_look(RowKind::Note, false, ui, &p);
         assert_eq!(
             (note.size, note.line_height, note.weight, note.ink),
             (12.0, 20.0, FontWeight::NORMAL, p.ink)
         );
 
-        let miss = row_look(RowKind::Missing, false, 12.0, &p);
+        let miss = row_look(RowKind::Missing, false, ui, &p);
         assert_eq!(
             (miss.size, miss.line_height, miss.weight, miss.ink),
             (12.0, 20.0, FontWeight::NORMAL, p.danger)
         );
 
-        let grp = row_look(RowKind::UnlistedGroup, false, 12.0, &p);
+        let grp = row_look(RowKind::UnlistedGroup, false, ui, &p);
         assert_eq!(
             (grp.size, grp.line_height, grp.weight, grp.ink),
             (11.0, 16.0, FontWeight::NORMAL, p.muted)
         );
 
         // Left out by the index: only the ink tells it, a folder keeps its weight.
-        assert_eq!(row_look(RowKind::Note, true, 12.0, &p), RowLook { ink: p.muted, ..note });
-        assert_eq!(row_look(RowKind::Folder, true, 12.0, &p), RowLook { ink: p.muted, ..folder });
-        assert_eq!(row_look(RowKind::Missing, true, 12.0, &p), miss);
+        assert_eq!(row_look(RowKind::Note, true, ui, &p), RowLook { ink: p.muted, ..note });
+        assert_eq!(row_look(RowKind::Folder, true, ui, &p), RowLook { ink: p.muted, ..folder });
+        assert_eq!(row_look(RowKind::Missing, true, ui, &p), miss);
     }
 
     #[test]
     fn names_follow_the_tree_and_excerpts_are_one_pixel_smaller() {
         let p = palette_for(Theme::Light);
-        for nav in [10.0, 12.0, 14.0] {
+        for nav in [10u16, 12, 14] {
+            let ui = crate::shell_style::ui_scale_for(nav);
             for kind in [RowKind::Folder, RowKind::Note, RowKind::Missing] {
-                let look = row_look(kind, false, nav, &p);
-                assert_eq!((look.size, look.line_height), (nav, 20.0));
+                let look = row_look(kind, false, ui, &p);
+                assert_eq!((look.size, look.line_height), (ui.sm.size, ui.md.line_height));
             }
-            assert_eq!(excerpt_size(nav), nav - 1.0);
-            assert_eq!(row_look(RowKind::UnlistedGroup, false, nav, &p).size, 11.0);
+            assert_eq!(excerpt_size(ui.sm.size), ui.sm.size - 1.0);
+            assert_eq!(row_look(RowKind::UnlistedGroup, false, ui, &p).size, ui.xs.size);
         }
     }
 
     #[test]
     fn a_row_is_as_high_as_its_parts() {
         // The tree row includes the border, the excerpt adds its gap and line boxes.
-        assert_eq!(row_height(0.0), 28.0);
-        assert_eq!(row_height(1.0), 49.0);
-        assert_eq!(row_height(2.0), 69.0);
-        assert_eq!(crate::shell_style::ui_scale().index_inner_h + 2.0 * ix_css::ROW_BORDER, crate::shell_style::ui_scale().row_h);
+        let ui = crate::shell_style::ui_scale_for(12);
+        assert_eq!(row_height(0.0, ui), 28.0);
+        assert_eq!(row_height(1.0, ui), 49.0);
+        assert_eq!(row_height(2.0, ui), 69.0);
+        assert_eq!(ui.index_inner_h + 2.0 * ix_css::ROW_BORDER, ui.row_h);
         assert_eq!(ix_css::TWISTY_W, 21.0);
     }
 

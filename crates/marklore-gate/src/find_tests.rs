@@ -1309,8 +1309,11 @@ mod suite {
     #[cfg(feature = "shot")]
     #[test]
     fn narrow_find_bar_fits_counts_errors_and_source_button_in_zh_and_en() {
-        use crate::shell_style::ChromeInsets;
-        use marklore_core::i18n::{Lang, lang, set_lang};
+        use crate::shell_style::{
+            ChromeInsets, chrome_text_width, find_bar_chrome_w, find_count_w_for, layout,
+            left_toggle_clearance, right_toggle_clearance, space, ui_scale_for,
+        };
+        use marklore_core::i18n::{Lang, lang, set_lang, t};
 
         let prev_lang = lang();
         let prev_settings = crate::settings::current();
@@ -1319,7 +1322,6 @@ mod suite {
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             Editor::from_text("find-narrow.md".into(), text, None, crate::editor::state_tests::test_style(), "test", 18, Default::default(), cx)
         });
-        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         let settle = |vcx: &mut gpui::VisualTestContext| {
             vcx.update(|w, _| w.refresh());
             vcx.run_until_parked();
@@ -1333,17 +1335,22 @@ mod suite {
                 let mut s = prev_settings.clone();
                 s.ui_size = ui_size;
                 crate::settings::set(s);
-                for (mode, query, regex) in [
-                    (crate::modes::Mode::Edit, "needle", false),
-                    (crate::modes::Mode::Edit, "zzzz_none", false),
-                    (crate::modes::Mode::Edit, "[invalid", true),
-                    (crate::modes::Mode::Read, "needle", false),
+                let ui = ui_scale_for(ui_size);
+                let left_clear = left_toggle_clearance(1, ui);
+                let right_clear = right_toggle_clearance(1, ui);
+                let theme = crate::theme::current();
+                for (mode, query, regex, expected_count) in [
+                    (crate::modes::Mode::Edit, "needle", false, "1/5000+"),
+                    (crate::modes::Mode::Edit, "zzzz_none", false, t("无结果")),
+                    (crate::modes::Mode::Edit, "[invalid", true, t("正则有误")),
+                    (crate::modes::Mode::Read, "needle", false, "1/5000+"),
                 ] {
+                    vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
                     vcx.update(|w, cx| {
                         ed.update(cx, |e, cx| {
                             e.chrome_insets.set(ChromeInsets {
-                                left_toggle_clear: crate::shell_style::left_toggle_clearance(1, crate::shell_style::ui_scale_for(ui_size)),
-                                right_toggle_clear: crate::shell_style::right_toggle_clearance(1, crate::shell_style::ui_scale_for(ui_size)),
+                                left_toggle_clear: left_clear,
+                                right_toggle_clear: right_clear,
                                 editor_w: 1000.0,
                                 ..Default::default()
                             });
@@ -1357,12 +1364,91 @@ mod suite {
                         });
                     });
                     settle(vcx);
-                    let bar = vcx.update(|_, cx| ed.read(cx).find_bar_bounds().expect("find bar painted"));
-                    assert!(
-                        f32::from(bar.origin.x) >= 0.0
-                            && f32::from(bar.origin.x + bar.size.width) <= 1000.0 - crate::shell_style::right_toggle_clearance(1, crate::shell_style::ui_scale_for(ui_size)) + 0.5,
-                        "lang={language:?} ui={ui_size} mode={mode:?} q={query}: bar={bar:?}"
-                    );
+
+                    let (count_text, chrome_w) = vcx.update(|w, cx| {
+                        let e = ed.read(cx);
+                        let ct = crate::find::incremental::find_count_text(e, cx);
+                        let is_read_bar = e.modes.is_read();
+                        let can_replace = e.find_can_replace();
+                        let count_w = find_count_w_for(&ct, &ui, w, cx);
+                        let source_text_w = if is_read_bar {
+                            chrome_text_width(t("源码"), ui.sm, w, cx)
+                        } else {
+                            0.0
+                        };
+                        let cw = find_bar_chrome_w(&ui, is_read_bar, can_replace, theme, count_w, source_text_w);
+                        (ct, cw)
+                    });
+                    assert_eq!(count_text, expected_count, "lang={language:?} ui={ui_size} mode={mode:?} q={query}");
+
+                    let mid_w = (left_clear + right_clear + chrome_w + 120.0).ceil();
+                    let crit_w = (left_clear + right_clear + chrome_w + layout::FIND_INPUT_MIN_W).ceil();
+                    let narrow_w = crit_w - 40.0;
+                    for (case, w_px) in [("shrinking", mid_w), ("critical", crit_w), ("narrower", narrow_w)] {
+                        vcx.simulate_resize(gpui::size(px(w_px), px(700.0)));
+                        vcx.update(|_, cx| {
+                            ed.update(cx, |e, _| {
+                                e.chrome_insets.set(ChromeInsets {
+                                    left_toggle_clear: left_clear,
+                                    right_toggle_clear: right_clear,
+                                    editor_w: w_px,
+                                    ..Default::default()
+                                });
+                            });
+                        });
+                        settle(vcx);
+                        let (bar, inp_outer_w) = vcx.update(|_, cx| {
+                            let e = ed.read(cx);
+                            let bar = e.find_bar_bounds().expect("find bar painted");
+                            let inp = e.find_input.read(cx).bounds_for_script().expect("find input painted");
+                            // SearchField::floating_bar has S2 horizontal padding on both sides plus 1 px border each side.
+                            (bar, f32::from(inp.size.width) + 2.0 * space::S2 + 2.0)
+                        });
+                        assert!(
+                            f32::from(bar.origin.x + bar.size.width) <= w_px - right_clear + 0.5,
+                            "{case} lang={language:?} ui={ui_size} mode={mode:?} q={query} w={w_px}: right edge {:?}",
+                            bar.origin.x + bar.size.width
+                        );
+                        match case {
+                            "shrinking" => {
+                                let expected_in = w_px - left_clear - right_clear - chrome_w;
+                                assert!(
+                                    f32::from(bar.origin.x) >= left_clear - 0.5,
+                                    "{case} left overlap: bar={bar:?} left_clear={left_clear}"
+                                );
+                                assert!(
+                                    inp_outer_w > layout::FIND_INPUT_MIN_W && inp_outer_w < layout::FIND_INPUT_W,
+                                    "{case} input width did not shrink: {inp_outer_w}"
+                                );
+                                assert!(
+                                    (inp_outer_w - expected_in).abs() <= 1.5,
+                                    "{case} input={inp_outer_w} expected={expected_in}"
+                                );
+                            }
+                            "critical" => {
+                                assert!(
+                                    f32::from(bar.origin.x) >= left_clear - 0.5,
+                                    "{case} left overlap: bar={bar:?} left_clear={left_clear}"
+                                );
+                                assert!(
+                                    (inp_outer_w - layout::FIND_INPUT_MIN_W).abs() <= 1.5,
+                                    "{case} input={inp_outer_w} expected={}",
+                                    layout::FIND_INPUT_MIN_W
+                                );
+                            }
+                            _ => {
+                                assert!(
+                                    f32::from(bar.origin.x) < left_clear,
+                                    "{case} expected bar to cross left_clear={left_clear}: bar={bar:?}"
+                                );
+                                assert!(
+                                    (inp_outer_w - layout::FIND_INPUT_MIN_W).abs() <= 1.5,
+                                    "{case} input={inp_outer_w} expected={}",
+                                    layout::FIND_INPUT_MIN_W
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -378,10 +378,26 @@ static DARK: LazyLock<Palette> = LazyLock::new(|| {
     p
 });
 
-static CURRENT: AtomicU8 = AtomicU8::new(0);
+/// The active theme: one for the process, or one per thread in this crate's unit tests,
+/// which run in parallel and must not see each other's `theme::set`.
+#[inline]
+fn with_current<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static CURRENT: AtomicU8 = AtomicU8::new(0);
+        f(&CURRENT)
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static CURRENT: AtomicU8 = const { AtomicU8::new(0) };
+        }
+        CURRENT.with(f)
+    }
+}
 
 pub fn current() -> Theme {
-    if CURRENT.load(Ordering::Acquire) == 1 {
+    if with_current(|active| active.load(Ordering::Acquire)) == 1 {
         Theme::Dark
     } else {
         Theme::Light
@@ -389,7 +405,7 @@ pub fn current() -> Theme {
 }
 
 pub fn set(theme: Theme) {
-    CURRENT.store(if theme.is_dark() { 1 } else { 0 }, Ordering::Release);
+    with_current(|active| active.store(if theme.is_dark() { 1 } else { 0 }, Ordering::Release));
 }
 
 pub fn palette() -> &'static Palette {

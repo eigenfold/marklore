@@ -115,6 +115,7 @@ fn render_slot_inner(
     slot_ix: usize,
     slot: &IndexSlot,
     col_w: Pixels,
+    ui: crate::shell_style::UiScale,
     in_fold_clip: bool,
     window: &mut Window,
     cx: &App,
@@ -124,7 +125,7 @@ fn render_slot_inner(
     match slot {
         IndexSlot::Loading => {
             let p = theme::palette();
-            let sm = crate::shell_style::ui_scale().sm;
+            let sm = ui.sm;
             #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
             let mut el = div()
                 .w_full()
@@ -148,7 +149,7 @@ fn render_slot_inner(
         }
         IndexSlot::Empty(msg) => {
             let p = theme::palette();
-            let md = crate::shell_style::ui_scale().md;
+            let md = ui.md;
             div()
                 .w_full()
                 .max_w(col_w)
@@ -202,6 +203,7 @@ fn render_slot_inner(
             *any_open,
             *show_add,
             col_w,
+            ui,
             cx,
         ),
         IndexSlot::Entry(row) => render::render_index_entry_row(
@@ -211,6 +213,7 @@ fn render_slot_inner(
             slot_ix,
             row,
             col_w,
+            ui,
             window.last_input_was_touch(),
             in_fold_clip,
             cx,
@@ -225,17 +228,18 @@ fn render_slot_inner(
             *level,
             ancestor_rails,
             col_w,
+            ui,
             in_fold_clip,
         ),
         IndexSlot::RunFooter { run_idx, .. } => render::render_run_footer(ix, *run_idx, col_w),
         IndexSlot::UnlistedHeader { count, open } => {
-            render::render_unlisted_header(this_ed, this, ix, own_slot, *count, *open, col_w, cx)
+            render::render_unlisted_header(this_ed, this, ix, own_slot, *count, *open, col_w, ui, cx)
         }
         IndexSlot::UnlistedItem {
             child,
             display,
             can_unify,
-        } => render::render_unlisted_item(this_ed, this, ix, own_slot, child, display, *can_unify, col_w, in_fold_clip, cx),
+        } => render::render_unlisted_item(this_ed, this, ix, own_slot, child, display, *can_unify, col_w, ui, in_fold_clip, cx),
     }
 }
 
@@ -248,7 +252,8 @@ pub(super) fn render_clip_non_prose_slot(
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
-    render_slot_inner(this_ed, this, ix, 0, slot, col_w, true, window, cx)
+    let ui = this_ed.index_layout().ui;
+    render_slot_inner(this_ed, this, ix, 0, slot, col_w, ui, true, window, cx)
 }
 
 pub(super) fn slot_bottom_pad(viewport_h: f32, slot_ix: usize, count: usize) -> Pixels {
@@ -273,13 +278,14 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         return div().into_any_element();
     };
     let layout = this_ed.index_layout();
+    let ui = layout.ui;
     let col_w = px(layout.col_w);
     let bc_bar = (slot_ix == 0)
         .then(|| this_ed.render_breadcrumb_bar(this, window, cx))
         .flatten();
     let mut gen_cta = (slot_ix == 0 && ix.generated_folder.is_some()).then(|| {
         let p = theme::palette();
-        let sm = crate::shell_style::ui_scale().sm;
+        let sm = ui.sm;
         let ed_cta = this.clone();
         #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
         let mut btn = div()
@@ -338,7 +344,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
     });
     let cta_after_inner = matches!(slot, IndexSlot::Prose { .. });
 
-    let inner = render_slot_inner(this_ed, this, ix, slot_ix, slot, col_w, false, window, cx);
+    let inner = render_slot_inner(this_ed, this, ix, slot_ix, slot, col_w, ui, false, window, cx);
     let owner = this.entity_id();
     let fold_key = match slot {
         IndexSlot::Entry(row) => Some(crate::motion::FoldKey::IndexGroup(row.fold_key.clone())),
@@ -348,7 +354,6 @@ pub(super) fn render_index_slot(this_ed: &Editor,
     let fold_clip = fold_key.and_then(|key| {
         let children = ix.fold_clips.get(&key)?;
         let vp_h = this_ed.viewport_h.max(crate::motion::FOLD_SHORT_PX);
-        let ui = crate::shell_style::ui_scale();
         indexrow::render_fold_clip(
             owner,
             key,
@@ -356,7 +361,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
             vp_h,
             ui,
             |_| ui.row_h,
-            |i| render_slot_inner(this_ed, this, ix, slot_ix, &children[i], col_w, true, window, cx),
+            |i| render_slot_inner(this_ed, this, ix, slot_ix, &children[i], col_w, ui, true, window, cx),
         )
     });
 
@@ -398,12 +403,14 @@ fn name_box(id: &'static str, after_icon: bool, p: &Palette) -> gpui::Stateful<g
         .on_click(|_, _, cx| cx.stop_propagation())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_new_page_input_row(
     ix: &IndexViewState,
     slot_ix: usize,
     level: usize,
     ancestor_rails: &[(usize, String)],
     col_w: Pixels,
+    ui: crate::shell_style::UiScale,
     in_fold_clip: bool,
 ) -> AnyElement {
     let Some(np) = &ix.new_page else {
@@ -428,7 +435,7 @@ pub(super) fn render_new_page_input_row(
                 .relative()
                 .w_full()
                 .max_w(col_w)
-                .h(px(crate::shell_style::ui_scale().row_h))
+                .h(px(ui.row_h))
                 .pl(px(left_indent))
                 .pr(px(sidebar::NOTE_RIGHT + ix_css::ROW_BORDER))
                 .flex()
@@ -451,10 +458,11 @@ pub(super) fn render_run_header(
     any_open: bool,
     show_add: bool,
     col_w: Pixels,
+    ui: crate::shell_style::UiScale,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let xs = crate::shell_style::ui_scale().xs;
+    let xs = ui.xs;
     let line_h = run_header_line_h();
     let label = marklore_core::i18n::tf!("目录 · {count} 项", count => count);
     let mut tools = div()
@@ -618,22 +626,23 @@ pub(super) fn render_run_footer(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_index_entry_row(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
     slot_ix: usize,
     row: &EntryRowData,
     col_w: Pixels,
+    ui: crate::shell_style::UiScale,
     is_touch: bool,
     in_fold_clip: bool,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let ui = crate::shell_style::ui_scale();
     let layout = this_ed.index_layout();
-    let excerpt_size = indexrow::excerpt_size(layout.nav_size);
+    let excerpt_size = indexrow::excerpt_size(ui.sm.size);
     let kind = entry_row_kind(row);
-    let look = indexrow::row_look(kind, false, layout.nav_size, p);
+    let look = indexrow::row_look(kind, false, ui, p);
     // The excerpt is the note's own text, so it takes the reading font; the names around it stay chrome.
     let excerpt_font = &this_ed.style.font;
     let excerpt_mode = layout.excerpt_mode;
@@ -922,8 +931,8 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         }
     }
     let has_tools = !tool_btns.is_empty();
-    let ui_ih = crate::shell_style::ui_scale().index_inner_h;
-    let ui_lh = crate::shell_style::ui_scale().md.line_height;
+    let ui_ih = ui.index_inner_h;
+    let ui_lh = ui.md.line_height;
     let tools_top = (ui_ih - icons::COMPACT_BOX) * 0.5;
     let tools_cluster = has_tools.then(|| {
         div()
@@ -981,6 +990,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     marklore_core::i18n::t("创建"),
                     false,
                     btn_focused,
+                    ui,
                     p,
                     cx,
                     move |_, window, cx| {
@@ -1016,6 +1026,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 marklore_core::i18n::t("改为指向…"),
                 false,
                 rel_focused,
+                ui,
                 p,
                 cx,
                 move |_, window, cx| {
@@ -1048,6 +1059,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 marklore_core::i18n::t("移出目录"),
                 true,
                 rem_focused,
+                ui,
                 p,
                 cx,
                 move |_, window, cx| {
@@ -1499,12 +1511,13 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
     label: &'static str,
     danger: bool,
     focused: bool,
+    ui: crate::shell_style::UiScale,
     p: &Palette,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] shot_target: Option<(Rc<RefCell<IndexShotBounds>>, String)>,
 ) -> gpui::Stateful<gpui::Div> {
-    let sm = crate::shell_style::ui_scale().sm;
+    let sm = ui.sm;
     let hover_bg = if danger { p.danger_soft } else { p.paper };
     let hover_fg = if danger { p.danger } else { p.accent };
     let btn = div()
@@ -1545,6 +1558,7 @@ pub(super) fn render_ix_text_button(this_ed: &Editor,
     btn
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_unlisted_header(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -1552,10 +1566,11 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
     count: usize,
     open: bool,
     col_w: Pixels,
+    ui: crate::shell_style::UiScale,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let look = indexrow::row_look(indexrow::RowKind::UnlistedGroup, false, this_ed.index_layout().nav_size, p);
+    let look = indexrow::row_look(indexrow::RowKind::UnlistedGroup, false, ui, p);
     let ed_t = this.clone();
     let label = marklore_core::i18n::tf!("未列入目录 · {count}", count => count);
     let focused = ix.focused_ix_id.as_deref() == Some("unlisted:header");
@@ -1565,7 +1580,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .group("ix-unlisted-hdr-grp")
         .relative()
         .w_full()
-        .h(px(crate::shell_style::ui_scale().row_h))
+        .h(px(ui.row_h))
         .rounded(px(radius::SM))
         .flex()
         .flex_row()
@@ -1648,6 +1663,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_unlisted_item(this_ed: &Editor,
     this: &Entity<Editor>,
     ix: &IndexViewState,
@@ -1656,14 +1672,14 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     display: &str,
     can_unify: bool,
     col_w: Pixels,
+    ui: crate::shell_style::UiScale,
     in_fold_clip: bool,
     cx: &App,
 ) -> AnyElement {
     let p = theme::palette();
-    let ui = crate::shell_style::ui_scale();
     let is_dir = child.directory;
     let kind = if is_dir { indexrow::RowKind::Folder } else { indexrow::RowKind::Note };
-    let look = indexrow::row_look(kind, true, this_ed.index_layout().nav_size, p);
+    let look = indexrow::row_look(kind, true, ui, p);
     let tip = if let Some(t) = &child.title {
         format!("{t}\n{}", child.name)
     } else {
@@ -1735,6 +1751,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
             marklore_core::i18n::t("加入目录"),
             false,
             act_idx == Some(usize::from(can_unify)),
+            ui,
             p,
             cx,
             move |_, _, cx| {
@@ -1876,7 +1893,8 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
     let p = theme::palette();
     let current_theme = theme::current();
     let origin = place_relocate_popover(menu.bounds, this_ed.list.viewport_bounds());
-    let sm = crate::shell_style::ui_scale().sm;
+    let ui = this_ed.index_layout().ui;
+    let sm = ui.sm;
 
     let mut list_col = div()
         .id("ix-relocate-list")
@@ -1893,7 +1911,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
             div()
                 .w_full()
                 .flex_none()
-                .h(px(crate::shell_style::ui_scale().row_h))
+                .h(px(ui.row_h))
                 .px(px(space::S2))
                 .flex()
                 .items_center()
@@ -1912,7 +1930,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
                     .id(SharedString::from(format!("ix-rel-choice:{ci}")))
                     .w_full()
                     .flex_none()
-                    .h(px(crate::shell_style::ui_scale().row_h))
+                    .h(px(ui.row_h))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()

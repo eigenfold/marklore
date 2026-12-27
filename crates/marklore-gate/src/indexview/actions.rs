@@ -1141,8 +1141,8 @@ pub(super) fn start_focused_title_edit(this_ed: &mut Editor, window: &mut Window
 }
 
 /// Gives a name being typed the size step and weight its row draws names in.
-pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, nav_size: f32, cx: &mut Context<Editor>) {
-    let look = crate::indexrow::row_look(kind, false, nav_size, theme::palette());
+pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, ui: crate::shell_style::UiScale, cx: &mut Context<Editor>) {
+    let look = crate::indexrow::row_look(kind, false, ui, theme::palette());
     let bold = look.weight >= FontWeight::SEMIBOLD;
     let step = if kind == RowKind::UnlistedGroup {
         crate::shell_style::typography::ScaleStep::Xs
@@ -1152,12 +1152,12 @@ pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, nav_size
     input.update(cx, |inp, cx| inp.set_text_style(Some(crate::find::InputTextSize::Step(step)), bold, cx));
 }
 
-pub(super) fn size_name_inputs(ix: &IndexViewState, nav_size: f32, cx: &mut Context<Editor>) {
+pub(super) fn size_name_inputs(ix: &IndexViewState, ui: crate::shell_style::UiScale, cx: &mut Context<Editor>) {
     if let Some(te) = &ix.title_edit {
-        actions::size_name_input(&te.input, te.kind, nav_size, cx);
+        actions::size_name_input(&te.input, te.kind, ui, cx);
     }
     if let Some(np) = &ix.new_page {
-        actions::size_name_input(&np.input, np.kind.row_kind(), nav_size, cx);
+        actions::size_name_input(&np.input, np.kind.row_kind(), ui, cx);
     }
 }
 
@@ -1227,7 +1227,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
             cx,
         )
     });
-    actions::size_name_input(&input, kind, this_ed.index_layout().nav_size, cx);
+    actions::size_name_input(&input, kind, this_ed.index_layout().ui, cx);
     input.update(cx, |inp, cx| {
         inp.set_text(&start_text, cx);
         inp.select_all_text(cx);

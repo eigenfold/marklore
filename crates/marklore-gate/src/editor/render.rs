@@ -1,11 +1,36 @@
 use super::*;
 
 impl Editor {
+    pub(super) fn estimate_note_heights(&self) -> Vec<Pixels> {
+        let font_px = f32::from(self.style.size);
+        let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
+        let col_w = crate::settings::current().column_width_px(font_px);
+        let top_inset = f32::from(self.note_top_inset).max(Self::breadcrumb_bar_height());
+        let footnotes = crate::preview_prep::footnotes_now(self);
+        let is_read = self.modes.is_read();
+        let last_visible = (0..self.doc.blocks.len())
+            .rev()
+            .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor));
+        crate::sections::estimate_block_heights(
+            &block_refs,
+            &self.places,
+            font_px,
+            self.style.line_height,
+            col_w,
+            top_inset,
+            |ix| f32::from(self.last_visible_bottom_pad(ix)),
+            |ix, anchor| {
+                let drawn_at_end = is_read && footnotes.is_def_block(ix);
+                let carries = is_read && !footnotes.is_empty() && last_visible == Some(ix);
+                crate::sections::undrawn_row_height(anchor, self.folded_away(ix), drawn_at_end, carries)
+            },
+        )
+    }
+
     /// Recomputes section places and height estimates after body size or layout changes,
     /// dropping off-screen estimates while keeping the top row's scroll anchor.
     pub(super) fn reestimate_note_heights(&mut self) {
         let font_px = f32::from(self.style.size);
-        let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
         let (places_cache, places) = crate::sections::PlacesCache::init(
             &self.doc.blocks,
             font_px,
@@ -14,15 +39,7 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
-        let col_w = crate::settings::current().column_width_px(font_px);
-        let hints = crate::sections::estimate_block_heights(
-            &block_refs,
-            &self.places,
-            font_px,
-            self.style.line_height,
-            col_w,
-            self.editable,
-        );
+        let hints = self.estimate_note_heights();
         crate::scrollbar::forget_heights(&self.list);
         crate::scrollbar::set_item_height_hints(&self.list, hints);
     }
@@ -329,15 +346,12 @@ impl Editor {
         #[cfg(feature = "shot")]
         crate::diagram_view::begin_row_render(this.entity_id(), self.doc_rev, ix);
         let Some(e) = self.doc.blocks.get(ix) else { return div().into_any_element() };
-        if self.folded_away(ix) {
-            return div().into_any_element();
-        }
         let is_read_fn_def = self.is_read_footnote_def(ix);
         let last_visible = (0..self.doc.blocks.len())
             .rev()
             .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor));
         let show_footnotes = self.modes.is_read() && !self.footnotes.is_empty() && last_visible == Some(ix);
-        if is_read_fn_def && !show_footnotes {
+        if crate::sections::undrawn_row_height(false, self.folded_away(ix), is_read_fn_def, show_footnotes).is_some() {
             return div().into_any_element();
         }
         let place = self.places.get(ix).copied().unwrap_or_default();

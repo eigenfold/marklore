@@ -2402,6 +2402,7 @@ impl Render for Shell {
             Some(tree) if lib_docked => tree.dock_width(viewport, other_w, column, lib_btn_right),
             _ => out_w,
         };
+        let ui = crate::shell_style::ui_scale();
         let lib_handle = self.tree.as_ref().filter(|_| lib_docked && !lib_slide.sliding)
             .map(|tree| tree::resize_handle(tree, lib_w, window, cx));
         let render_dock = |right_side: bool, window: &Window, cx: &Context<Self>| -> Option<AnyElement> {
@@ -2413,40 +2414,23 @@ impl Render for Shell {
             }
             let overlay = base_overlay[usize::from(right_side)];
             let two_btns = self.tree.is_some() && lib_btn_right == out_btn_right;
+            let toggle_count = if two_btns { 2 } else { 1 };
             if has_lib && !has_out {
                 let search = crate::libsearch::sidebar_parts(self, search_focus, cx);
-                return Some(tree::sidebar(self.tree.as_ref().unwrap(), right_side, overlay, two_btns, search, chrome, window, cx));
+                return Some(tree::sidebar(self.tree.as_ref().unwrap(), right_side, overlay, toggle_count, ui, search, chrome, window, cx));
             }
-            let out_section = if has_lib {
-                outline_panel_section(
-                    self.outline_view.clone(),
-                    crate::shell_style::sidebar::HEADER_RIGHT,
-                    crate::shell_style::sidebar::HEADER_RIGHT,
-                    true,
-                )
-            } else if right_side {
-                outline_panel_section(
-                    self.outline_view.clone(),
-                    crate::shell_style::sidebar::HEADER_RIGHT,
-                    if two_btns {
-                        crate::shell_style::outline::HEADER_RIGHT_TWO
-                    } else {
-                        crate::shell_style::outline::HEADER_RIGHT_ONE
-                    },
-                    false,
-                )
-            } else {
-                outline_panel_section(
-                    self.outline_view.clone(),
-                    if two_btns {
-                        crate::shell_style::outline::HEADER_LEFT_TWO
-                    } else {
-                        crate::shell_style::sidebar::HEADER_LEFT
-                    },
-                    crate::shell_style::sidebar::HEADER_RIGHT,
-                    false,
-                )
-            };
+            let (header_left, header_right) = crate::shell_style::sidebar_header_insets(
+                right_side,
+                if has_lib { 0 } else { toggle_count },
+                ui,
+            );
+            let out_section = outline_panel_section(
+                self.outline_view.clone(),
+                header_left,
+                header_right,
+                has_lib,
+                ui,
+            );
             if !has_lib {
                 return Some(dock_container(viewport, right_side, vec![out_section], chrome, cx));
             }
@@ -2455,7 +2439,7 @@ impl Render for Shell {
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(tree::sidebar(self.tree.as_ref().unwrap(), right_side, false, two_btns,
+                .child(tree::sidebar(self.tree.as_ref().unwrap(), right_side, false, toggle_count, ui,
                     crate::libsearch::sidebar_parts(self, search_focus, cx), chrome, window, cx))
                 .into_any_element();
             Some(dock_container(viewport, right_side, vec![lib_wrap, out_section], chrome, cx))
@@ -2516,7 +2500,6 @@ impl Render for Shell {
         let right_overlay = slides[1].visible && base_overlay[1];
         let left_btns = usize::from(self.tree.is_some() && !lib_btn_right) + usize::from(!out_btn_right);
         let right_btns = usize::from(self.tree.is_some() && lib_btn_right) + usize::from(out_btn_right);
-        let ui = crate::shell_style::ui_scale();
         let chrome_insets = crate::shell_style::ChromeInsets {
             left_toggle_clear: if left_docked { 0.0 } else { crate::shell_style::left_toggle_clearance(left_btns, ui) },
             right_toggle_clear: if right_docked { 0.0 } else { crate::shell_style::right_toggle_clearance(right_btns, ui) },
@@ -2563,63 +2546,51 @@ impl Render for Shell {
             ed.read(cx).chrome_insets.set(editor_insets);
         }
         let (left_toggles, right_toggles) = {
-            use crate::shell_style::{layout, space};
+            use crate::shell_style::layout;
             let mut left_group: Vec<AnyElement> = Vec::new();
             let mut right_group: Vec<AnyElement> = Vec::new();
             if self.tree.is_some() {
-                let btn = tree::toggle_button(show_lib, cx);
+                let btn = tree::toggle_button(show_lib, ui, cx);
                 if lib_btn_right {
                     right_group.push(btn);
                 } else {
                     left_group.push(btn);
                 }
             }
-            let out_btn = outline_toggle_button(show_out, cx);
+            let out_btn = outline_toggle_button(show_out, ui, cx);
             if out_btn_right {
                 // On the right side, outline sits to the left of the library folder icon.
                 right_group.insert(0, out_btn);
             } else {
                 left_group.push(out_btn);
             }
-            let left_el = (!left_group.is_empty()).then(|| {
-                let row = div()
-                    .absolute()
-                    .top(px(layout::PANEL_PAD_Y))
-                    .left(px(space::S2))
-                    .h(px(crate::shell_style::ui_scale().control_h))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(space::S1))
-                    .children(left_group);
-                if left_float.is_some() {
-                    gpui::deferred(row)
-                        .with_priority(crate::shell_style::elevation::z::FLOAT_COMPACT)
-                        .into_any_element()
-                } else {
-                    row.into_any_element()
-                }
-            });
-            let right_el = (!right_group.is_empty()).then(|| {
-                let row = div()
-                    .absolute()
-                    .top(px(layout::PANEL_PAD_Y))
-                    .right(px(space::S3))
-                    .h(px(crate::shell_style::ui_scale().control_h))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(space::S1))
-                    .children(right_group);
-                if right_float.is_some() {
-                    gpui::deferred(row)
-                        .with_priority(crate::shell_style::elevation::z::FLOAT_COMPACT)
-                        .into_any_element()
-                } else {
-                    row.into_any_element()
-                }
-            });
-            (left_el, right_el)
+            let toggle_row = |right_side: bool, group: Vec<AnyElement>, floating: bool| -> Option<AnyElement> {
+                (!group.is_empty()).then(|| {
+                    let edge = px(crate::shell_style::corner_toggle_edge(right_side));
+                    let row = div()
+                        .absolute()
+                        .top(px(layout::PANEL_PAD_Y))
+                        .when(!right_side, |d| d.left(edge))
+                        .when(right_side, |d| d.right(edge))
+                        .h(px(ui.control_h))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(crate::shell_style::CORNER_TOGGLE_GAP))
+                        .children(group);
+                    if floating {
+                        gpui::deferred(row)
+                            .with_priority(crate::shell_style::elevation::z::FLOAT_COMPACT)
+                            .into_any_element()
+                    } else {
+                        row.into_any_element()
+                    }
+                })
+            };
+            (
+                toggle_row(false, left_group, left_float.is_some()),
+                toggle_row(true, right_group, right_float.is_some()),
+            )
         };
         let mount_docks = |mut workspace: gpui::Div, editor_col: gpui::AnyElement| -> gpui::Div {
             if let Some(el) = left_flow {

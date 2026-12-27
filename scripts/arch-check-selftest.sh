@@ -313,6 +313,39 @@ EOF
     bad=1
   fi
 
+  # design-lint.sh: Finding 4 (cast word boundary, InputTextSize::Fixed, IconSpec not flagged) and Finding 5 (spaces in paths).
+  dl_ts="$work/dl ts with spaces"
+  mkdir -p "$dl_ts"
+  cat > "$dl_ts/cases with space.rs" << 'EOF'
+fn a() { let _ = div().text_size(px(12 as f32)); }
+fn b() -> InputTextSize { InputTextSize::Fixed { size: 12.0, line_height: 16.0 } }
+fn ok_icon() -> IconSpec { IconSpec { size: px(16.0) } }
+EOF
+  dl_ts_out="$(bash "$HERE/design-lint.sh" --dir "$dl_ts" --baseline none --quiet 2>&1)"
+  dl_ts_rc=$?
+  if (( dl_ts_rc != 0 )) \
+    && [[ "$dl_ts_out" == *"cases with space.rs:1 [text-size]:"* ]] \
+    && [[ "$dl_ts_out" == *"cases with space.rs:2 [text-size]:"* ]] \
+    && [[ "$dl_ts_out" != *"cases with space.rs:3 "* ]]; then
+    echo "ok   design-lint-text-size-and-spaces"
+  else
+    echo "FAIL design-lint-text-size-and-spaces"
+    echo "  rc=$dl_ts_rc out=$dl_ts_out"
+    bad=1
+  fi
+  dl_sp="$work/dl clean spaces"
+  mkdir -p "$dl_sp"
+  printf 'fn ok() -> IconSpec { IconSpec { size: px(16.0) } }\n' > "$dl_sp/icon ok.rs"
+  dl_sp_out="$(bash "$HERE/design-lint.sh" --dir "$dl_sp" --baseline none --quiet 2>&1)"
+  dl_sp_rc=$?
+  if (( dl_sp_rc == 0 )); then
+    echo "ok   design-lint-clean-spaces"
+  else
+    echo "FAIL design-lint-clean-spaces"
+    echo "  rc=$dl_sp_rc out=$dl_sp_out"
+    bad=1
+  fi
+
   # check.sh baselines_shrink_only: duplicate baseline key must fail naming file and key.
   ck_repo="$work/ck-repo"
   mkdir -p "$ck_repo/scripts"

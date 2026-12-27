@@ -1331,22 +1331,138 @@ mod suite {
         });
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
-        let (content0, top0) = vcx.update(|_, cx| {
-            let pk = peek.read(cx);
-            let loaded = pk.loaded.as_ref().unwrap();
-            let (_, content, _) = crate::scrollbar::estimated_metrics(&loaded.list);
-            (f32::from(content), loaded.list.logical_scroll_top().item_ix)
+        let h0 = vcx.update(|_, cx| {
+            f32::from(peek.read(cx).loaded.as_ref().unwrap().list.item_span(50).expect("row 50 height").1)
         });
-        vcx.update(|_, cx| peek.update(cx, |pk, cx| pk.step_preview_size(10, cx)));
-        let (content1, top1) = vcx.update(|_, cx| {
+        assert!(h0 > 0.0);
+        vcx.update(|_, cx| {
+            let loaded = peek.read(cx).loaded.as_ref().unwrap();
+            loaded.list.scroll_to(gpui::ListOffset { item_ix: 50, offset_in_item: px(h0 * 0.5) });
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let (content0, top0, far0) = vcx.update(|_, cx| {
             let pk = peek.read(cx);
             let loaded = pk.loaded.as_ref().unwrap();
             let (_, content, _) = crate::scrollbar::estimated_metrics(&loaded.list);
-            (f32::from(content), loaded.list.logical_scroll_top().item_ix)
+            let far = loaded.list.item_span(110).expect("far preview row hint").1;
+            (f32::from(content), loaded.list.logical_scroll_top(), f32::from(far))
+        });
+        assert!(top0.offset_in_item > px(0.0));
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| pk.step_preview_size(10, cx)));
+        vcx.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let (content1, top1, h1, far1) = vcx.update(|_, cx| {
+            let pk = peek.read(cx);
+            let loaded = pk.loaded.as_ref().unwrap();
+            let (_, content, _) = crate::scrollbar::estimated_metrics(&loaded.list);
+            let h = loaded.list.item_span(50).expect("row 50 height after zoom").1;
+            let far = loaded.list.item_span(110).expect("far preview row hint after zoom").1;
+            (f32::from(content), loaded.list.logical_scroll_top(), f32::from(h), f32::from(far))
         });
         assert!(content1 > content0, "expected off-screen preview heights to grow: {content0} -> {content1}");
-        assert_eq!(top1, top0, "preview top row anchor must stay put");
+        assert!(far1 > far0, "expected far preview row height to grow: {far0} -> {far1}");
+        assert_eq!(top1.item_ix, top0.item_ix, "preview top row anchor must stay put");
+        assert!(top1.offset_in_item > px(0.0), "preview offset must stay non-zero");
+        let expected_off = f32::from(top0.offset_in_item) * (h1 / h0);
+        assert!(
+            (f32::from(top1.offset_in_item) - expected_off).abs() < 2.0,
+            "offset={:?} expected={expected_off} h0={h0} h1={h1}",
+            top1.offset_in_item
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn preview_size_change_keeps_folded_rows_zero() {
+        let dir = std::env::temp_dir().join(format!("marklore-preview-folded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::from("## First\n\n");
+        for i in 0..30 {
+            text.push_str(&format!("Folded preview paragraph {i} with enough words.\n\n"));
+        }
+        text.push_str("## Second\n\n");
+        for i in 0..30 {
+            text.push_str(&format!("Visible preview paragraph {i} with enough words.\n\n"));
+        }
+        let note = dir.join("folded.md");
+        std::fs::write(&note, text).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let style = crate::initial_text_style(&crate::settings::current());
+        let settings_path = dir.join("settings.cfg");
+        let open = note.clone();
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(open), Default::default(), style, "test-preview-folded", 18, settings_path, w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let peek = vcx.update(|_, cx| shell.read(cx).note_peek().clone());
+        let req = row_preview(&note, peek.entity_id(), PeekLocation::Top);
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| pk.request(req, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            peek.update(cx, |pk, cx| pk.toggle_section(0, cx));
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let second_head = vcx.update(|_, cx| {
+            let pk = peek.read(cx);
+            let loaded = pk.loaded.as_ref().expect("preview loaded");
+            assert!(loaded.sections.hidden(1, &loaded.folded_sections), "first section body should be folded");
+            let s2 = (1..loaded.doc.blocks.len())
+                .find(|&ix| !loaded.sections.hidden(ix, &loaded.folded_sections))
+                .expect("second section head");
+            loaded.list.scroll_to(gpui::ListOffset { item_ix: s2 + 15, offset_in_item: px(0.0) });
+            s2
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| pk.step_preview_size(10, cx)));
+        vcx.update(|_, cx| {
+            let pk = peek.read(cx);
+            let loaded = pk.loaded.as_ref().unwrap();
+            for ix in 1..second_head {
+                assert_eq!(
+                    loaded.list.item_span(ix).expect("folded preview hint").1,
+                    px(0.0),
+                    "folded preview row {ix} should remain zero height after size change"
+                );
+            }
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prepared_preview_at_size_recomputes_hints_when_only_line_height_changes() {
+        let text = "Paragraph text spanning enough words to make multiple lines in the preview card.\n\n".repeat(20);
+        let prepared = super::super::prep::prepare_preview_payload(
+            PathBuf::from("lh.md"),
+            None,
+            text,
+            false,
+            &PeekLocation::Top,
+            18.0,
+            1.8,
+            super::super::prep::PREVIEW_HINT_COL_W,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            false,
+            None,
+        );
+        let sum_before: f32 = prepared.hints.iter().map(|h| f32::from(*h)).sum();
+        let updated = prepared.at_size(18.0, 1.7);
+        let sum_after: f32 = updated.hints.iter().map(|h| f32::from(*h)).sum();
+        assert_eq!(updated.bundle.line_height, 1.7);
+        assert!(sum_after < sum_before, "expected shorter hints for tighter line height: {sum_before} -> {sum_after}");
     }
 
     #[cfg(feature = "shot")]

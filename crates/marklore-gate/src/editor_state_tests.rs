@@ -1135,18 +1135,103 @@ mod drag {
         });
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
-        let (content0, top0) = vcx.update(|_, cx| {
-            let e = ed.read(cx);
-            let (_, content, _) = crate::scrollbar::estimated_metrics(&e.list);
-            (f32::from(content), e.list.logical_scroll_top().item_ix)
+        let h0 = vcx.update(|_, cx| f32::from(ed.read(cx).list.item_span(80).expect("row 80 height").1));
+        assert!(h0 > 0.0);
+        vcx.update(|_, cx| {
+            ed.read(cx).list.scroll_to(gpui::ListOffset { item_ix: 80, offset_in_item: gpui::px(h0 * 0.5) });
         });
-        vcx.update(|_, cx| ed.update(cx, |e, cx| e.take_body_size(28, cx)));
-        let (content1, top1) = vcx.update(|_, cx| {
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let (content0, top0, far0) = vcx.update(|_, cx| {
             let e = ed.read(cx);
             let (_, content, _) = crate::scrollbar::estimated_metrics(&e.list);
-            (f32::from(content), e.list.logical_scroll_top().item_ix)
+            let far = e.list.item_span(150).expect("far row hint").1;
+            (f32::from(content), e.list.logical_scroll_top(), f32::from(far))
+        });
+        assert!(top0.offset_in_item > gpui::px(0.0));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.take_body_size(28, cx)));
+        vcx.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let (content1, top1, h1, far1) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let (_, content, _) = crate::scrollbar::estimated_metrics(&e.list);
+            let h = e.list.item_span(80).expect("row 80 height after zoom").1;
+            let far = e.list.item_span(150).expect("far row hint after zoom").1;
+            (f32::from(content), e.list.logical_scroll_top(), f32::from(h), f32::from(far))
         });
         assert!(content1 > content0, "expected off-screen estimated height to grow: {content0} -> {content1}");
-        assert_eq!(top1, top0, "top row anchor must stay put");
+        assert!(far1 > far0, "expected far row height to grow: {far0} -> {far1}");
+        assert_eq!(top1.item_ix, top0.item_ix, "top row anchor must stay put");
+        assert!(top1.offset_in_item > gpui::px(0.0), "top offset must stay non-zero");
+        let expected_off = f32::from(top0.offset_in_item) * (h1 / h0);
+        assert!(
+            (f32::from(top1.offset_in_item) - expected_off).abs() < 2.0,
+            "offset={:?} expected={expected_off} h0={h0} h1={h1}",
+            top1.offset_in_item
+        );
+    }
+
+    #[test]
+    fn body_size_change_keeps_folded_rows_zero_and_trailing_footnote_carrier_nonzero() {
+        let mut text = String::from("## First\n\n");
+        for i in 0..30 {
+            text.push_str(&format!("Folded paragraph {i} with enough words to take vertical space.\n\n"));
+        }
+        text.push_str("## Second\n\n");
+        for i in 0..30 {
+            text.push_str(&format!("Visible paragraph {i} with reference [^a] and [^b].\n\n"));
+        }
+        text.push_str("[^a]: First footnote definition.\n\n[^b]: Trailing footnote definition.\n");
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let mut style = test_style();
+            style.size = gpui::px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
+            Editor::from_text("folded.md".into(), text, None, style, "test", crate::settings::BODY_SIZE_DEFAULT, PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Read, w, cx);
+                e.toggle_section(0, cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let (second_head, last_ix, first_fn_ix) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.folded_away(1), "first section body should be folded");
+            let n = e.doc.blocks.len();
+            let s2 = (1..n).find(|&ix| !e.folded_away(ix)).expect("second section head");
+            (s2, n - 1, n - 2)
+        });
+        vcx.update(|_, cx| {
+            ed.read(cx).list.scroll_to(gpui::ListOffset { item_ix: second_head + 15, offset_in_item: gpui::px(0.0) });
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.take_body_size(28, cx)));
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            for ix in 1..second_head {
+                assert_eq!(
+                    e.list.item_span(ix).expect("folded hint").1,
+                    gpui::px(0.0),
+                    "folded row {ix} should remain zero height after size change"
+                );
+            }
+            assert_eq!(
+                e.list.item_span(first_fn_ix).expect("non-carrier footnote hint").1,
+                gpui::px(0.0),
+                "non-carrier deferred footnote row should be zero"
+            );
+            assert!(
+                e.list.item_span(last_ix).expect("carrier footnote hint").1 > gpui::px(0.0),
+                "trailing footnote carrier row should keep non-zero height"
+            );
+        });
     }
 }

@@ -1603,14 +1603,14 @@ mod suite {
                 s.typeface = face;
                 settings::set(s.clone());
                 let layout = IndexLayout::read(body_size as f32);
-                let folder = row_look(RowKind::Folder, false, layout.nav_size, p);
-                let note = row_look(RowKind::Note, false, layout.nav_size, p);
+                let folder = row_look(RowKind::Folder, false, layout.ui, p);
+                let note = row_look(RowKind::Note, false, layout.ui, p);
                 let tree = s.ui_size as f32;
                 assert_eq!((folder.size, folder.line_height), (tree, ui.md.line_height));
                 assert_eq!((note.size, note.line_height), (tree, ui.md.line_height));
                 assert_eq!(excerpt_size(layout.nav_size), tree - 1.0);
                 let heights = estimate_slot_heights(
-                    &slots, None, layout.note_px, 1.7, layout.nav_size, layout.col_w, IndexExcerptMode::Hover, None,
+                    &slots, None, layout.note_px, 1.7, layout.ui, layout.col_w, IndexExcerptMode::Hover, None,
                 );
                 let rh = ui.row_h;
                 assert_eq!(
@@ -2401,23 +2401,33 @@ mod suite {
         let note = |rest: &str| make_entry_slot("a", 2, false, false, rest, None);
         let folder = make_entry_slot("sub", 2, true, false, "", None);
         let slots = [note(""), folder, note("short")];
-        let heights = |body: f32, nav: f32, mode: IndexExcerptMode| -> Vec<f32> {
-            estimate_slot_heights(&slots, None, body, 1.7, nav, 680.0, mode, None)
+        let heights = |body: f32, nav: u16, mode: IndexExcerptMode| -> Vec<f32> {
+            let ui = crate::shell_style::ui_scale_for(nav);
+            estimate_slot_heights(&slots, None, body, 1.7, ui, 680.0, mode, None)
                 .into_iter()
                 .map(f32::from)
                 .collect()
         };
-        for (body, nav) in [(8.0, 10.0), (16.0, 12.0), (24.0, 14.0), (32.0, 12.0)] {
+        for (body, nav, hover_h, below_h) in [
+            (8.0, 10u16, 24.0, 41.0),
+            (16.0, 12u16, 28.0, 49.0),
+            (24.0, 14u16, 30.0, 53.0),
+            (32.0, 12u16, 28.0, 49.0),
+        ] {
+            let ui = crate::shell_style::ui_scale_for(nav);
+            assert_eq!(ui.row_h, hover_h);
+            assert_eq!(indexrow::row_height(1.0, ui), below_h);
             // Only a visible excerpt adds its gap and line to the tree row.
-            assert_eq!(heights(body, nav, IndexExcerptMode::Hover), [28.0, 28.0, 28.0]);
-            assert_eq!(heights(body, nav, IndexExcerptMode::Below), [28.0, 28.0, 49.0]);
+            assert_eq!(heights(body, nav, IndexExcerptMode::Hover), [hover_h, hover_h, hover_h]);
+            assert_eq!(heights(body, nav, IndexExcerptMode::Below), [hover_h, hover_h, below_h]);
         }
 
         // At depth one, 142 px leaves 100 px for the excerpt. Ten full-width
         // characters fit on one line at 9 px, but take two at 11 or 13 px.
         let rows = [note("一二三四五六七八九十")];
-        for (nav, height) in [(10.0, 49.0), (12.0, 69.0), (14.0, 69.0)] {
-            let hint = estimate_slot_heights(&rows, None, 16.0, 1.7, nav, 142.0, IndexExcerptMode::Below, None);
+        for (nav, height) in [(10u16, 41.0), (12u16, 69.0), (14u16, 75.0)] {
+            let ui = crate::shell_style::ui_scale_for(nav);
+            let hint = estimate_slot_heights(&rows, None, 16.0, 1.7, ui, 142.0, IndexExcerptMode::Below, None);
             assert_eq!(hint, [px(height)]);
         }
     }
@@ -2462,7 +2472,7 @@ mod suite {
             Some(&doc),
             16.0,
             1.7,
-            12.0,
+            crate::shell_style::ui_scale_for(12),
             320.0,
             IndexExcerptMode::Below,
             Some(&excerpts),
@@ -2472,7 +2482,7 @@ mod suite {
             Some(&doc),
             16.0,
             1.7,
-            12.0,
+            crate::shell_style::ui_scale_for(12),
             760.0,
             IndexExcerptMode::Below,
             Some(&excerpts),
@@ -2482,7 +2492,7 @@ mod suite {
             Some(&doc),
             16.0,
             1.7,
-            12.0,
+            crate::shell_style::ui_scale_for(12),
             320.0,
             IndexExcerptMode::Hover,
             Some(&excerpts),
@@ -2641,18 +2651,19 @@ mod suite {
             is_edit,
             block_ix: None,
         };
-        for (body, nav) in [(12.8, 10.0), (16.0, 12.0), (24.0, 14.0)] {
+        for (body, nav) in [(12.8, 10u16), (16.0, 12u16), (24.0, 14u16)] {
+            let ui = crate::shell_style::ui_scale_for(nav);
             // The line holds a compact icon button in both modes, at every size.
             let line = run_header_line_h();
             assert!(line >= crate::icons::COMPACT_BOX);
-            assert!(line >= crate::shell_style::ui_scale().xs.line_height);
+            assert!(line >= ui.xs.line_height);
             let est = |slots: &[IndexSlot]| {
                 estimate_slot_heights(
                     slots,
                     None,
                     body,
                     1.7,
-                    nav,
+                    ui,
                     42.0 * body,
                     IndexExcerptMode::Hover,
                     None,
