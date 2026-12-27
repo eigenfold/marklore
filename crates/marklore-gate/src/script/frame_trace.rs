@@ -163,7 +163,7 @@ async fn scrollbar_drag_trace(
     let ed_r1 = editor_render_count();
     let drag_ed = ed_r1.saturating_sub(ed_r0);
 
-    // Hold at rest past REST (80 ms) to catch leaked REST timer refreshes.
+    // Hold at rest: a held thumb that does not move asks for no refresh.
     let rest_frames = ((120u64 / step_ms).max(6)) as usize;
     for _ in 0..rest_frames {
         cx.background_executor().timer(step_dur).await;

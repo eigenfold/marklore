@@ -163,7 +163,19 @@ gpui-fast crates goes with them.
   `ListState::estimated_scroll_metrics`, `ListState::scroll_to_estimated_offset`,
   and `StateInner::average_item_height` so a scrollbar can size and drag its
   thumb across lazily measured variable-height items by estimating unrendered
-  items from the mean measured height.
+  items from the mean measured height. marklore: the offset has the way up
+  that `PendingScroll::Above` leaves to the next layout taken off already, and
+  past-the-end positions (`item_ix >= count`) count as `(content - view).max(0)`
+  in `estimated_offset_at`, `scroll_by`, and `scroll_delta_from` (avoiding a
+  spurious `-1` delta when a bottom anchor resolves);
+  `ListState::scroll_place`, `ListState::estimated_offset_of(item_ix, fraction, structure_gen)`,
+  and `ListState::scroll_to_place` keep a place by row and share of its height
+  via the shared `StateInner::item_fraction` helper (reused by
+  `remeasure_items_with_scroll_anchor`, `keep_fraction_until_measured`,
+  `set_scroll_anchor`, and `src/fast/list_measure.rs`'s
+  `defers_width_change`); `scroll_to_estimated_offset` keeps the proportion of
+  an item whose height is not measured (`PendingScroll::Proportional`), so that
+  it never lands past that item.
 - `src/elements/list.rs` (`quiet.md` 0081 `list-set-overdraw`): adds
   `ListState::set_overdraw` so the editor can drop off-screen overdraw to zero
   while dragging the scrollbar thumb and restore it when settled.
@@ -174,7 +186,12 @@ gpui-fast crates goes with them.
 - `src/elements/list.rs` (marklore): `ListState::scroll_by` upwards past items
   of unknown height counted them as 0 px high and so went back over all of
   them at once; it now leaves `PendingScroll::Above` to the next layout, which
-  measures upwards from the last known item until the distance is covered.
+  measures upwards from the last known item until the distance is covered. At
+  the first item, or at one whose height is not final
+  (`set_item_measurement_readiness`), that layout fills the view from the place
+  reached; in the second case the distance waits for the next layout. Downwards
+  it counts items of unknown height at the average, instead of as 0 px. Upwards
+  into an item with a hint only, it keeps the proportion of that item.
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore):
   `ListState::measure_in_idle_frames` measures the items not yet shown in
   later frames, the deferred measurement's budget (4 ms) a frame, unless

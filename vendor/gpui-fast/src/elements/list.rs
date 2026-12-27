@@ -527,31 +527,21 @@ impl ListState {
         crate::fast::dependencies::StateVersion::bump(&state.version);
         state.content_gen = state.content_gen.wrapping_add(1);
 
-        if let Some(anchor) = state.scroll_anchor.as_mut()
+        if let Some(anchor) = state.scroll_anchor
             && range.contains(&anchor.position.item_ix)
         {
-            anchor.pending = match mode {
+            let pending = match mode {
                 ScrollAnchorMode::Absolute => {
                     Some(PendingScroll::Absolute(anchor.position.offset_in_item))
                 }
-                ScrollAnchorMode::Proportional => {
-                    let (_, _, item) = state.items.find::<Count, _>(
-                        (),
-                        &Count(anchor.position.item_ix),
-                        Bias::Right,
-                    );
-                    item.and_then(|item| item.size())
-                        .map(|size| {
-                            let fraction = if size.height > px(0.) {
-                                (anchor.position.offset_in_item / size.height).clamp(0., 1.)
-                            } else {
-                                0.
-                            };
-                            PendingScroll::Proportional(fraction)
-                        })
-                        .or(anchor.pending)
-                }
+                ScrollAnchorMode::Proportional => state
+                    .item_fraction(anchor.position, true, None)
+                    .map(PendingScroll::Proportional)
+                    .or(anchor.pending),
             };
+            if let Some(anchor) = state.scroll_anchor.as_mut() {
+                anchor.pending = pending;
+            }
         }
 
         // Rebuild the tree, replacing items in the range with
@@ -672,7 +662,8 @@ impl ListState {
     /// Scroll the list by the given offset
     ///
     /// marklore: upwards past items of unknown height the next layout measures
-    /// them and goes back by exactly `distance`.
+    /// them and goes back by exactly `distance`; downwards they count at the
+    /// average height.
     pub fn scroll_by(&self, distance: Pixels) {
         if distance == px(0.) {
             return;
@@ -686,11 +677,20 @@ impl ListState {
             state.follow_state.stop_following();
         }
 
-        // The way up that an earlier scroll left to a layout still to come.
-        let distance = match state.scroll_anchor.and_then(|anchor| anchor.pending) {
-            Some(PendingScroll::Above { space }) => distance - space,
-            _ => distance,
-        };
+        let distance = distance - state.space_above();
+        let count = state.items.summary().count;
+        if count > 0 && current_offset.item_ix >= count {
+            if distance < px(0.) {
+                let from = state.estimated_offset_at(&current_offset, state.average_item_height());
+                let scroll_top = state.place_at_estimated((from + distance).max(px(0.)));
+                state.set_scroll_anchor(
+                    Some(scroll_top),
+                    crate::fast::layers::lists::Scroll::Continuous,
+                );
+                state.keep_fraction_until_measured();
+            }
+            return;
+        }
         if let Some((item_ix, space)) = state.above_unmeasured(&current_offset, -distance) {
             state.set_scroll_anchor(
                 Some(ListOffset {
@@ -708,6 +708,7 @@ impl ListState {
         let mut cursor = state.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(current_offset.item_ix), Bias::Right);
 
+        let start_unknown_count = cursor.start().unknown_count;
         let start_pixel_offset = cursor.start().height + current_offset.offset_in_item;
         let new_pixel_offset = (start_pixel_offset + distance).max(px(0.));
         if new_pixel_offset > start_pixel_offset {
@@ -716,15 +717,23 @@ impl ListState {
             cursor.seek(&Height(new_pixel_offset), Bias::Right);
         }
 
-        let scroll_top = ListOffset {
+        let mut scroll_top = ListOffset {
             item_ix: cursor.start().count,
             offset_in_item: new_pixel_offset - cursor.start().height,
         };
+        let passed_unknown = cursor.start().unknown_count > start_unknown_count;
         drop(cursor);
+        if passed_unknown {
+            let from = state.estimated_offset_at(&current_offset, state.average_item_height());
+            scroll_top = state.place_at_estimated(from + distance);
+        }
         state.set_scroll_anchor(
             Some(scroll_top),
             crate::fast::layers::lists::Scroll::Continuous,
         );
+        if distance < px(0.) && scroll_top.item_ix != current_offset.item_ix {
+            state.keep_fraction_until_measured();
+        }
     }
 
     /// Scroll the list to the very end (past the last item).
@@ -1044,19 +1053,63 @@ impl ListState {
 
     /// quiet.md 0007: (scroll offset, content height, viewport height) for a
     /// scrollbar. Only items that have been on screen are measured, so every
-    /// other one counts at the average measured height.
+    /// other one counts at the average measured height. marklore: a way up
+    /// that is left to the next layout is taken off the offset already.
     pub fn estimated_scroll_metrics(&self) -> (Pixels, Pixels, Pixels) {
         let state = self.0.borrow();
         crate::fast::layers::invalidate::note_offset_read(&state.version);
         let bounds = state.last_layout_bounds.unwrap_or_default();
-        let padding = state.last_padding.unwrap_or_default();
-        let total = state.items.summary();
         let avg = state.average_item_height();
         let top = state.logical_scroll_top();
-        let offset = state.estimated_offset_at(&top, avg);
-        let content =
-            total.height + avg * total.unknown_count as f32 + padding.top + padding.bottom;
+        let offset = (state.estimated_offset_at(&top, avg) - state.space_above()).max(px(0.));
+        let content = state.estimated_content_height(avg);
         (offset, content, bounds.size.height)
+    }
+
+    /// marklore: the current scroll place as `(item_ix, fraction_of_height, structure_gen)`.
+    pub fn scroll_place(&self) -> (usize, f32, u64) {
+        let state = self.0.borrow();
+        let top = state.logical_scroll_top();
+        let fraction = match state.scroll_anchor.and_then(|a| a.pending) {
+            Some(PendingScroll::Proportional(f)) => f,
+            _ => state
+                .item_fraction(top, false, Some(state.average_item_height()))
+                .unwrap_or(0.),
+        };
+        (top.item_ix, fraction, state.structure_gen)
+    }
+
+    /// marklore: the scroll offset of `(item_ix, fraction)`, counted as
+    /// `estimated_scroll_metrics` does, or `None` if the list structure was
+    /// spliced or reset since `structure_gen`.
+    pub fn estimated_offset_of(
+        &self,
+        item_ix: usize,
+        fraction: f32,
+        structure_gen: u64,
+    ) -> Option<Pixels> {
+        let state = self.0.borrow();
+        if structure_gen != state.structure_gen {
+            return None;
+        }
+        let avg = state.average_item_height();
+        let place = state.offset_at_fraction(item_ix, fraction, avg);
+        Some(state.estimated_offset_at(&place, avg))
+    }
+
+    /// marklore: scroll so `item_ix` begins at `fraction` of its height above
+    /// the viewport, keeping that proportion until the item is measured.
+    pub fn scroll_to_place(&self, item_ix: usize, fraction: f32) {
+        let place = {
+            let state = self.0.borrow();
+            state.offset_at_fraction(item_ix, fraction, state.average_item_height())
+        };
+        self.scroll_to(place);
+        let mut state = self.0.borrow_mut();
+        if let Some(anchor) = state.scroll_anchor.as_mut() {
+            anchor.pending = None;
+        }
+        state.keep_fraction_until_measured();
     }
 
     /// marklore: returns `(delta_since_prev, current_top, current_gen)`.
@@ -1087,17 +1140,19 @@ impl ListState {
         }
         let avg = state.average_item_height();
         let mut delta = state.estimated_offset_at(&curr, avg) - state.estimated_offset_at(&prev, avg);
-        let ord = (curr.item_ix, curr.offset_in_item)
-            .partial_cmp(&(prev.item_ix, prev.offset_in_item));
-        match ord {
-            Some(std::cmp::Ordering::Greater) if delta <= px(0.) => {
-                delta = curr.offset_in_item.max(px(1.));
+        if prev.item_ix < count && curr.item_ix < count {
+            let ord = (curr.item_ix, curr.offset_in_item)
+                .partial_cmp(&(prev.item_ix, prev.offset_in_item));
+            match ord {
+                Some(std::cmp::Ordering::Greater) if delta <= px(0.) => {
+                    delta = curr.offset_in_item.max(px(1.));
+                }
+                Some(std::cmp::Ordering::Less) if delta >= px(0.) => {
+                    delta = (-prev.offset_in_item).min(px(-1.));
+                }
+                Some(std::cmp::Ordering::Equal) => delta = px(0.),
+                _ => {}
             }
-            Some(std::cmp::Ordering::Less) if delta >= px(0.) => {
-                delta = (-prev.offset_in_item).min(px(-1.));
-            }
-            Some(std::cmp::Ordering::Equal) => delta = px(0.),
-            _ => {}
         }
         (Some(delta), curr, curr_gen)
     }
@@ -1197,50 +1252,7 @@ impl ListState {
     /// quiet.md 0007: scroll so the estimated `offset` (see
     /// `estimated_scroll_metrics`) is at the top of the viewport.
     pub fn scroll_to_estimated_offset(&self, offset: Pixels) {
-        let top = {
-            let state = self.0.borrow();
-            let total = state.items.summary();
-            let count = total.count;
-            if count == 0 || offset <= px(0.) {
-                ListOffset::default()
-            } else if total.unknown_count == 0 {
-                if offset >= total.height {
-                    ListOffset {
-                        item_ix: count,
-                        offset_in_item: px(0.),
-                    }
-                } else {
-                    let mut cursor = state.items.cursor::<ListItemSummary>(());
-                    cursor.seek(&Height(offset), Bias::Right);
-                    let item_ix = cursor.start().count;
-                    let item_top = cursor.start().height;
-                    let h = cursor
-                        .item()
-                        .and_then(|item| item.size_hint())
-                        .map_or(px(0.), |s| s.height);
-                    ListOffset {
-                        item_ix,
-                        offset_in_item: (offset - item_top).max(px(0.)).min(h),
-                    }
-                }
-            } else {
-                let avg = state.average_item_height();
-                let mut y = px(0.);
-                let mut top = ListOffset::default();
-                for (ix, item) in state.items.iter().enumerate() {
-                    let h = item.size_hint().map_or(avg, |s| s.height);
-                    if y + h > offset || ix + 1 == count {
-                        top = ListOffset {
-                            item_ix: ix,
-                            offset_in_item: (offset - y).max(px(0.)).min(h),
-                        };
-                        break;
-                    }
-                    y += h;
-                }
-                top
-            }
-        };
+        let top = self.0.borrow().place_at_estimated(offset);
         // A scrollbar's thumb moves the list a little each frame, so it counts
         // toward drawing the list from a layer, as a wheel's scroll does.
         crate::fast::layers::lists::note_scroll_anchor(
@@ -1249,6 +1261,7 @@ impl ListState {
             crate::fast::layers::lists::Scroll::Continuous,
         );
         self.scroll_to(top);
+        self.0.borrow_mut().keep_fraction_until_measured();
     }
 
     /// Returns whether the item is entirely above the viewport, or `None` if
@@ -1306,7 +1319,52 @@ fn replace_item_range(
 }
 
 impl StateInner {
+    pub(crate) fn item_fraction(
+        &self,
+        pos: ListOffset,
+        measured_only: bool,
+        fallback: Option<Pixels>,
+    ) -> Option<f32> {
+        let (_, _, item) = self.items.find::<Count, _>((), &Count(pos.item_ix), Bias::Right);
+        let item = item?;
+        let height = if measured_only {
+            item.size()?.height
+        } else {
+            item.size_hint().map(|s| s.height).or(fallback)?
+        };
+        (height > px(0.)).then(|| (pos.offset_in_item / height).clamp(0., 1.))
+    }
+
+    fn offset_at_fraction(&self, item_ix: usize, fraction: f32, avg: Pixels) -> ListOffset {
+        let count = self.items.summary().count;
+        if item_ix >= count {
+            return ListOffset {
+                item_ix: count,
+                offset_in_item: px(0.),
+            };
+        }
+        let (_, _, item) = self.items.find::<Count, _>((), &Count(item_ix), Bias::Right);
+        let height = item
+            .and_then(|item| item.size_hint())
+            .map_or(avg, |s| s.height);
+        ListOffset {
+            item_ix,
+            offset_in_item: height * fraction.clamp(0., 1.),
+        }
+    }
+
+    fn estimated_content_height(&self, avg: Pixels) -> Pixels {
+        let total = self.items.summary();
+        let padding = self.last_padding.unwrap_or_default();
+        total.height + avg * total.unknown_count as f32 + padding.top + padding.bottom
+    }
+
     fn estimated_offset_at(&self, pos: &ListOffset, avg: Pixels) -> Pixels {
+        let count = self.items.summary().count;
+        if count > 0 && pos.item_ix >= count {
+            let view = self.last_layout_bounds.unwrap_or_default().size.height;
+            return (self.estimated_content_height(avg) - view).max(px(0.));
+        }
         let mut cursor = self.items.cursor::<ListItemSummary>(());
         let before: ListItemSummary = cursor.summary(&Count(pos.item_ix), Bias::Right);
         // marklore: an item waiting to be measured again keeps its last
@@ -1314,6 +1372,78 @@ impl StateInner {
         // the average (counting every unmeasured one there counted those
         // twice).
         before.height + avg * before.unknown_count as f32 + pos.offset_in_item
+    }
+
+    /// marklore: the place at the estimated `offset`, the reverse of
+    /// `estimated_offset_at`.
+    fn place_at_estimated(&self, offset: Pixels) -> ListOffset {
+        let total = self.items.summary();
+        let count = total.count;
+        if count == 0 || offset <= px(0.) {
+            return ListOffset::default();
+        }
+        if total.unknown_count == 0 {
+            if offset >= total.height {
+                return ListOffset {
+                    item_ix: count,
+                    offset_in_item: px(0.),
+                };
+            }
+            let mut cursor = self.items.cursor::<ListItemSummary>(());
+            cursor.seek(&Height(offset), Bias::Right);
+            let h = cursor
+                .item()
+                .and_then(|item| item.size_hint())
+                .map_or(px(0.), |s| s.height);
+            return ListOffset {
+                item_ix: cursor.start().count,
+                offset_in_item: (offset - cursor.start().height).max(px(0.)).min(h),
+            };
+        }
+        let avg = self.average_item_height();
+        let mut y = px(0.);
+        for (ix, item) in self.items.iter().enumerate() {
+            let h = item.size_hint().map_or(avg, |s| s.height);
+            if y + h > offset || ix + 1 == count {
+                return ListOffset {
+                    item_ix: ix,
+                    offset_in_item: (offset - y).max(px(0.)).min(h),
+                };
+            }
+            y += h;
+        }
+        ListOffset::default()
+    }
+
+    /// marklore: the way up past items of unknown height that a scroll left to
+    /// the next layout.
+    fn space_above(&self) -> Pixels {
+        match self.scroll_anchor.and_then(|anchor| anchor.pending) {
+            Some(PendingScroll::Above { space }) => space,
+            _ => px(0.),
+        }
+    }
+
+    /// marklore: the scroll top was put into an item by a height that is not
+    /// measured: the next layout keeps it as far down that item in proportion,
+    /// as `remeasure` does. The same distance could be past the item's end,
+    /// below the place a scroll up came from.
+    fn keep_fraction_until_measured(&mut self) {
+        let Some(anchor) = self.scroll_anchor.filter(|anchor| anchor.pending.is_none()) else {
+            return;
+        };
+        let (_, _, item) = self
+            .items
+            .find::<Count, _>((), &Count(anchor.position.item_ix), Bias::Right);
+        if item.is_none_or(|item| item.size().is_some()) {
+            return;
+        }
+        let avg = self.average_item_height();
+        if let Some(fraction) = self.item_fraction(anchor.position, false, Some(avg))
+            && let Some(anchor) = self.scroll_anchor.as_mut()
+        {
+            anchor.pending = Some(PendingScroll::Proportional(fraction));
+        }
     }
 
     pub(crate) fn average_item_height(&self) -> Pixels {
@@ -1496,18 +1626,9 @@ impl StateInner {
                 (PendingScroll::Absolute(_), _) | (PendingScroll::Proportional(_), true) => {
                     Some(PendingScroll::Absolute(position.offset_in_item))
                 }
-                (PendingScroll::Proportional(_), false) => {
-                    let (_, _, item) =
-                        self.items
-                            .find::<Count, _>((), &Count(position.item_ix), Bias::Right);
-                    item.and_then(|item| item.size_hint())
-                        .filter(|size| size.height > px(0.))
-                        .map(|size| {
-                            PendingScroll::Proportional(
-                                (position.offset_in_item / size.height).clamp(0., 1.),
-                            )
-                        })
-                }
+                (PendingScroll::Proportional(_), false) => self
+                    .item_fraction(position, false, None)
+                    .map(PendingScroll::Proportional),
             });
         self.scroll_anchor = Some(ScrollAnchor {
             position,
@@ -1578,6 +1699,8 @@ impl StateInner {
         let mut item_layouts = VecDeque::new();
         let mut rendered_height = padding.top;
         let mut reveal_space = px(0.);
+        // marklore: the way up past items of unknown height this layout is to go.
+        let mut above = None;
         let mut max_item_width = px(0.);
         let mut scroll_top = self.logical_scroll_top();
 
@@ -1664,6 +1787,7 @@ impl StateInner {
                             offset.max(px(0.))
                         }
                         PendingScroll::Above { space } => {
+                            above = Some(space);
                             reveal_space = space;
                             px(0.)
                         }
@@ -1774,6 +1898,34 @@ impl StateInner {
         if let Some(anchor) = self.scroll_anchor.as_mut() {
             anchor.provisional = preserve_anchor && provisional;
             anchor.pending_end = !preserve_anchor && provisional;
+        }
+
+        // marklore: the items below were laid out for a view that begins
+        // `space` higher. When the first item came before that, or an item
+        // whose height is not final, fill the view from the place reached
+        // instead; in the second case the way up is left to a later layout.
+        if let Some(space) = above
+            && (provisional || backfill > px(0.))
+        {
+            let waiting = self
+                .scroll_anchor
+                .filter(|_| provisional)
+                .map(|anchor| ScrollAnchor {
+                    pending: Some(PendingScroll::Above { space }),
+                    ..anchor
+                });
+            let layout = self.layout_items(
+                available_width,
+                available_height,
+                padding,
+                render_item,
+                window,
+                cx,
+            );
+            if waiting.is_some() {
+                self.scroll_anchor = waiting;
+            }
+            return layout;
         }
 
         // Measure items in the leading overdraw
