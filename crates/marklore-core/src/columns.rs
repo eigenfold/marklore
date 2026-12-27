@@ -275,16 +275,18 @@ impl<'a> Scan<'a> {
         Some(self.closes[open]).filter(|&close| close != UNCLOSED)
     }
 
-    /// Whether every line after line `n` is blank.
-    fn blank_after(&mut self, n: usize) -> bool {
-        let mut k = n + 1;
+    /// The columns of a container that is the whole text (blank lines after
+    /// its `</div>` aside), as `container` gives them.
+    fn whole(&mut self) -> Option<Vec<(usize, usize, Option<f32>)>> {
+        let (columns, end, _) = self.container(0)?;
+        let mut k = end + 1;
         while self.has(k) {
             if !self.kinds[k].blank {
-                return false;
+                return None;
             }
             k += 1;
         }
-        true
+        Some(columns)
     }
 
     /// The bytes of a column's body, from its open and close lines.
@@ -325,6 +327,14 @@ impl<'a> Containers<'a> {
         Some((columns.into_iter().map(|(open, close, _)| scan.body(open, close)).collect(), end))
     }
 
+    /// The bytes of each column's body in a container that is the whole text,
+    /// as [`parse`] reads one.
+    pub(crate) fn whole(&self) -> Option<Vec<std::ops::Range<usize>>> {
+        let mut scan = self.0.borrow_mut();
+        let columns = scan.whole()?;
+        Some(columns.into_iter().map(|(open, close, _)| scan.body(open, close)).collect())
+    }
+
     /// `container_len(&src[from..])`.
     pub(crate) fn len_at(&self, from: usize) -> Option<usize> {
         self.0.borrow_mut().container(from).map(|(_, _, end)| end - from)
@@ -350,10 +360,7 @@ impl<'a> Containers<'a> {
 /// after its `</div>` aside), else `None`.
 pub fn parse(source: &str) -> Option<Vec<Column>> {
     let mut scan = Scan::new(source);
-    let (columns, end, _) = scan.container(0)?;
-    if !scan.blank_after(end) {
-        return None;
-    }
+    let columns = scan.whole()?;
     Some(scan.extract_columns(columns))
 }
 
@@ -425,10 +432,7 @@ pub fn parse_block(source: &str) -> Option<Block> {
     let _guard = DepthGuard(prev);
 
     let mut scan = Scan::new(source);
-    let (columns, end, _) = scan.container(0)?;
-    if !scan.blank_after(end) {
-        return None;
-    }
+    let columns = scan.whole()?;
     let out = columns
         .into_iter()
         .map(|(open, close, _)| {

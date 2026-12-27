@@ -424,7 +424,7 @@ impl Shell {
         }
         self.sync_open_tab_roots(cx);
         self.follow_disk(cx);
-        crate::ai_settings::sync_access(self);
+        crate::ai_settings::sync_access(self, cx);
         self.schedule_session_save(cx);
     }
 
@@ -1263,6 +1263,10 @@ impl Shell {
             self.open_quit_prompt(crate::session::QuitPrompt::Dirty, window, cx);
             return false;
         }
+        if !crate::ai_settings::access_in_force() {
+            self.open_quit_prompt(crate::session::QuitPrompt::AccessNotInForce, window, cx);
+            return false;
+        }
         self.save_window_bounds(window, cx);
         self.disk.closing = true;
         true
@@ -1522,7 +1526,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        crate::ai_settings::sync_access(self);
+        crate::ai_settings::sync_access(self, cx);
         if other_formats_changed {
             if let Err(e) = self.desktop.set_other_formats(next.other_formats) {
                 self.show_toast(e, false, cx);

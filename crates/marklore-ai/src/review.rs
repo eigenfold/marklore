@@ -1,13 +1,16 @@
 //! Owner-side decisions. MCP exposes proposal creation and withdrawal.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
 use crate::{
     anchors::locate_anchor,
     edits::{self, Edit, EditError, Reason},
-    library::{Access, Content},
+    library::{Access, Content, Note},
     store::{Result, Store, now, persist, string},
 };
 
@@ -28,51 +31,56 @@ pub fn propose_edit(
     if edits.is_empty() || edits.len() > edits::MAX_EDITS {
         return Err(format!("edits must hold 1 to {} edits.", edits::MAX_EDITS).into());
     }
-    let found = Access::load(store)?.locate(note, true)?;
-    let content = Content::read(&found.file)?;
-    let changes = edits::locate(&content.text, edits)?;
-    let mut touched = vec![Vec::new(); edits.len()];
-    if !marks.is_empty() {
-        let here = store.marks_of(&found.file)?;
-        let stray: Vec<_> = marks
-            .iter()
-            .copied()
-            .filter(|id| {
-                !here["marks"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|m| m["id"] == *id)
-            })
-            .collect();
-        if !stray.is_empty() {
-            let what = if stray.len() == 1 {
-                "is not a mark"
-            } else {
-                "are not marks"
-            };
-            return Err(format!(
-                "{} {what} on {}. Nothing was proposed.",
-                stray.join(", "),
-                found.name
-            )
-            .into());
-        }
-        for mark in here["marks"].as_array().into_iter().flatten() {
-            if !marks.contains(&string(&mark["id"])) {
-                continue;
+    // Only this reads the note, so only this is made again: what follows
+    // writes, and tells nothing of it.
+    let (found, version, touched) = Access::by_choice_in_force(store, |access| {
+        let found = access.locate(note, true)?;
+        let content = access.content(&found)?;
+        let changes = edits::locate(&content.text, edits)?;
+        let mut touched = vec![Vec::new(); edits.len()];
+        if !marks.is_empty() {
+            let here = store.marks_of(&found.file)?;
+            let stray: Vec<_> = marks
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !here["marks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|m| m["id"] == *id)
+                })
+                .collect();
+            if !stray.is_empty() {
+                let what = if stray.len() == 1 {
+                    "is not a mark"
+                } else {
+                    "are not marks"
+                };
+                return Err(format!(
+                    "{} {what} on {}. Nothing was proposed.",
+                    stray.join(", "),
+                    found.name
+                )
+                .into());
             }
-            let [quote, prefix, suffix] = ["quote", "prefix", "suffix"].map(|key| string(&mark[key]));
-            let Some(span) = locate_anchor(&content.text, quote, prefix, suffix) else {
-                continue;
-            };
-            for change in &changes {
-                if span.start < change.range.end && change.range.start < span.end {
-                    touched[change.edit].push(mark["id"].clone());
+            for mark in here["marks"].as_array().into_iter().flatten() {
+                if !marks.contains(&string(&mark["id"])) {
+                    continue;
+                }
+                let [quote, prefix, suffix] = ["quote", "prefix", "suffix"].map(|key| string(&mark[key]));
+                let Some(span) = locate_anchor(&content.text, quote, prefix, suffix) else {
+                    continue;
+                };
+                for change in &changes {
+                    if span.start < change.range.end && change.range.start < span.end {
+                        touched[change.edit].push(mark["id"].clone());
+                    }
                 }
             }
         }
-    }
+        Ok((found, content.version(), touched))
+    })?;
     let mut p = json!({"kind": "edit", "client": author.client, "session": author.session});
     if let Some(run) = run {
         p["run"] = json!(run);
@@ -92,7 +100,7 @@ pub fn propose_edit(
     p["summary"] = json!(summary.trim());
     p["note"] = json!(found.name);
     p["file"] = json!(found.file);
-    p["version"] = json!(content.version());
+    p["version"] = json!(version);
     p["edits"] = json!(
         edits
             .iter()
@@ -118,13 +126,16 @@ pub fn propose_edit(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     const PLAN: &str = "# Plan\n\nWrite the draft.\n\nSend it on Friday.\n";
 
     fn fixture() -> Result<(tempfile::TempDir, Store, std::path::PathBuf)> {
         let dir = tempfile::tempdir()?;
-        let notes = dir.path().join("Notes");
+        // Canonical, as Marklore opens a library root.
+        let notes = crate::library::real(dir.path())?.join("Notes");
         fs::create_dir(&notes)?;
         let file = notes.join("Plan.md");
         fs::write(&file, PLAN)?;
@@ -455,7 +466,7 @@ mod tests {
         let (_dir, store, file) = fixture()?;
         let prop = propose(&store)?;
         let pid = string(&prop["id"]).to_owned();
-        check_proposal_access(&store, &pid)?;
+        assert_eq!(check_proposal_access(&store, &pid)?, file);
 
         let notes = file.parent().unwrap().to_path_buf();
         store.write_access(&json!({"libraries": [{"path": notes}], "excluded": [file]}))?;
@@ -467,6 +478,44 @@ mod tests {
         assert!(err_no_lib.contains("has not opened any library"), "unexpected err: {err_no_lib}");
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_is_not_written_where_a_swapped_folder_leads() -> Result<()> {
+        let (_dir, store, file) = fixture()?;
+        let notes = file.parent().unwrap();
+        let (folder, outside) = (notes.join("Sub"), notes.with_file_name("Outside"));
+        for folder in [&folder, &outside] {
+            fs::create_dir(folder)?;
+            fs::write(folder.join("Plan.md"), PLAN)?;
+        }
+        let access = Access::load(&store)?;
+        let found = access.locate("Notes/Sub/Plan.md", true)?;
+        let content = access.content(&found)?;
+        // The note there now reads the same, but it is not the one checked.
+        fs::rename(&folder, notes.join("Moved"))?;
+        std::os::unix::fs::symlink(&outside, &folder)?;
+        assert!(write_note(&found, b"changed\n", Some((&access, &content))).is_err());
+        for note in [outside.join("Plan.md"), notes.join("Moved/Plan.md")] {
+            assert_eq!(fs::read_to_string(note)?, PLAN);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_edit_is_not_written_over_a_note_that_changed() -> Result<()> {
+        let (_dir, store, file) = fixture()?;
+        let access = Access::load(&store)?;
+        let found = access.locate("Notes/Plan.md", true)?;
+        let content = access.content(&found)?;
+        fs::write(&file, "changed meanwhile\n")?;
+        assert!(write_note(&found, b"changed\n", Some((&access, &content))).is_err());
+        assert_eq!(fs::read_to_string(&file)?, "changed meanwhile\n");
+        let content = access.content(&found)?;
+        write_note(&found, b"changed\n", Some((&access, &content)))?;
+        assert_eq!(fs::read_to_string(&file)?, "changed\n");
+        Ok(())
+    }
 }
 
 pub fn propose_note(
@@ -476,7 +525,7 @@ pub fn propose_note(
     summary: &str,
     text: &str,
 ) -> Result<Value> {
-    let found = Access::load(store)?.locate(note, false)?;
+    let found = Access::by_choice_in_force(store, |access| access.locate(note, false))?;
     store.create_proposal(
         json!({
             "kind": "note", "client": author.client, "session": author.session,
@@ -544,35 +593,35 @@ pub fn stale(error: EditError, index: usize) -> String {
     )
 }
 
-fn write_note(file: &Path, bytes: &[u8], baseline: Option<&[u8]>) -> Result<()> {
-    let folder = file.parent().ok_or("The note has no parent folder.")?;
+/// Writes `bytes` as `note`: a new one, or one read before as `base`, which
+/// is read again the same checked way just before it is replaced.
+fn write_note(note: &Note, bytes: &[u8], base: Option<(&Access, &Content)>) -> Result<()> {
+    let folder = note.file.parent().ok_or("The note has no parent folder.")?;
     let mut temp = tempfile::Builder::new()
         .prefix(".marklore-ai-")
         .suffix(".tmp")
         .tempfile_in(folder)?;
     temp.write_all(bytes)?;
-    if let Some(baseline) = baseline {
-        let metadata = fs::symlink_metadata(file)?;
-        if !metadata.is_file()
-            || marklore_core::library::link(&metadata)
-            || metadata.permissions().readonly()
-        {
-            return Err("The note is a link or read-only.".into());
+    if let Some((access, base)) = base {
+        let now = access.content(note)?;
+        if now.permissions.readonly() {
+            return Err("The note is read-only.".into());
         }
-        temp.as_file().set_permissions(metadata.permissions())?;
-        if fs::read(file)? != baseline {
+        if now.bytes != base.bytes {
             return Err("The note changed on disk during review.".into());
         }
-        persist(temp, file)?;
+        temp.as_file().set_permissions(now.permissions)?;
+        persist(temp, &note.file)?;
     } else {
-        temp.persist_noclobber(file).map_err(|e| e.error)?;
+        temp.persist_noclobber(&note.file).map_err(|e| e.error)?;
     }
     Ok(())
 }
 
 /// Verifies that a pending proposal's target note is still permitted by AI
-/// library/exclusion settings before the UI mutates the editor or disk.
-pub fn check_proposal_access(store: &Store, id: &str) -> Result<()> {
+/// library/exclusion settings before the UI mutates the editor or disk, and
+/// returns the note's path as it was checked.
+pub fn check_proposal_access(store: &Store, id: &str) -> Result<PathBuf> {
     let p = store
         .get_proposal(id)?
         .ok_or_else(|| format!("There is no proposal {id}."))?;
@@ -585,8 +634,7 @@ pub fn check_proposal_access(store: &Store, id: &str) -> Result<()> {
         return Err(format!("Proposal {id} is already {status}.").into());
     }
     let is_edit = p["kind"] == "edit";
-    Access::load(store)?.locate(string(&p["file"]), is_edit)?;
-    Ok(())
+    Ok(Access::load(store)?.locate(string(&p["file"]), is_edit)?.file)
 }
 
 /// Decide against current text. A supplied draft receives the edit after
@@ -675,7 +723,8 @@ pub fn decide(
         if !apply.is_empty() && matches!(decision, Decision::Created) {
             p["saved"] = json!(true);
         } else if !apply.is_empty() {
-            let found = match Access::load(store)?.locate(string(&p["file"]), is_edit) {
+            let access = Access::load(store)?;
+            let found = match access.locate(string(&p["file"]), is_edit) {
                 Ok(found) => found,
                 Err(error) => {
                     failure(p, &error.to_string());
@@ -684,7 +733,7 @@ pub fn decide(
             };
             if is_edit {
                 let content = if draft.is_none() {
-                    Some(Content::read(&found.file)?)
+                    Some(access.content(&found)?)
                 } else {
                     None
                 };
@@ -708,12 +757,12 @@ pub fn decide(
                     .collect();
                 let after = edits::apply(&current, &accepted);
                 if let Some(content) = &content {
-                    write_note(&found.file, &content.encode(&after), Some(&content.bytes))?;
+                    write_note(&found, &content.encode(&after), Some((&access, content)))?;
                 } else {
                     revised = Some(after);
                 }
             } else {
-                write_note(&found.file, string(&p["text"]).as_bytes(), None)?;
+                write_note(&found, string(&p["text"]).as_bytes(), None)?;
             }
             p["saved"] =
                 json!((!is_edit || draft.is_none() || feedback.saved) && p["saved"] != false);

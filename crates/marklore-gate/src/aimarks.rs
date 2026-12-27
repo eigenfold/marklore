@@ -2602,16 +2602,11 @@ fn close_button(cx: &mut Context<Shell>) -> Stateful<Div> {
 /// it since the review opened), after checking the proposal may still be
 /// applied there; a refusal is recorded as the proposal's failure.
 fn proposal_file_now(store: &marklore_ai::store::Store, pid: &str) -> Result<PathBuf, String> {
-    if let Err(err) = marklore_ai::review::check_proposal_access(store, pid) {
+    marklore_ai::review::check_proposal_access(store, pid).map_err(|err| {
         let msg = err.to_string();
         fail_proposal_access(store, pid, &msg);
-        return Err(msg);
-    }
-    match store.get_proposal(pid) {
-        Ok(Some(p)) => Ok(PathBuf::from(p["file"].as_str().unwrap_or_default())),
-        Ok(None) => Err(t("不存在").to_string()),
-        Err(e) => Err(e.to_string()),
-    }
+        msg
+    })
 }
 
 /// The library root holding `dest` (the innermost one), as the shell's
@@ -2692,7 +2687,7 @@ mod tests {
 
     #[test]
     fn cancelling_ai_edits_end_accepted_and_unsaved() {
-        let dir = std::env::temp_dir().join(format!("marklore-aimarks-cancel-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("Notes");
         std::fs::create_dir_all(&lib).unwrap();
@@ -2745,7 +2740,7 @@ mod tests {
 
     #[test]
     fn proposal_access_failure_never_writes_note_even_after_toctou() {
-        let dir = std::env::temp_dir().join(format!("marklore-aimarks-toctou-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-toctou-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("Notes");
         std::fs::create_dir_all(&lib).unwrap();

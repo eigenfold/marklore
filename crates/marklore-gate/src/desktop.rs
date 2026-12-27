@@ -2017,7 +2017,8 @@ impl crate::shell::Shell {
         } else {
             None
         };
-        if flush_err.is_some() {
+        // Asks before it quits.
+        if flush_err.is_some() || !crate::ai_settings::access_in_force() {
             self.quit_from_tray(window, cx);
             return;
         }

@@ -384,13 +384,8 @@ pub(crate) fn has_active_ref_defs() -> bool {
     REF_DEFS.with(|r| r.borrow().as_ref().is_some_and(|d| !d.is_empty()))
 }
 
-pub(crate) fn lookup_active_ref_def(label: &str) -> Option<(String, String)> {
-    REF_DEFS.with(|r| {
-        r.borrow()
-            .as_ref()
-            .and_then(|defs| defs.get(label))
-            .map(|(dest, title)| (dest.to_string(), title.to_string()))
-    })
+pub(crate) fn lookup_active_ref_def(label: &str) -> Option<(Arc<str>, Arc<str>)> {
+    REF_DEFS.with(|r| r.borrow().as_ref().and_then(|defs| defs.entry(label)).cloned())
 }
 
 /// Electron's `CJK` character class (`src/markdown.js`): Han, Hiragana,
@@ -644,8 +639,10 @@ pub(crate) fn parse_events(src: &str) -> Vec<(Event<'_>, Range<usize>)> {
     if !has_active_ref_defs() {
         return Parser::new_ext(src, options()).into_offset_iter().collect();
     }
+    // Whether the label is defined is all that counts here: the model keeps
+    // the label, and an image its source.
     let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
-        lookup_active_ref_def(&broken.reference).map(|(dest, title)| (CowStr::from(dest), CowStr::from(title)))
+        lookup_active_ref_def(&broken.reference).map(|_| (CowStr::Borrowed(""), CowStr::Borrowed("")))
     };
     Parser::new_with_broken_link_callback(src, options(), Some(&mut cb)).into_offset_iter().collect()
 }
@@ -674,6 +671,173 @@ fn parse_blocks_depth_inner(
         }
         return vec![cols];
     }
+    with_events(text, |events| {
+        let containers = crate::columns::Containers::new(text);
+        let cx = BlockCx::new(&containers);
+        let mut i = 0;
+        let mut out = Vec::new();
+        while i < events.len() {
+            i = read_block_into(text, events, i, quote_depth, 0, &cx, &mut out, heading_spans.as_deref_mut());
+        }
+        crate::details::fold_blocks(out)
+    })
+}
+
+/// How deep a text stands in others, counted as the reader does: in columns,
+/// and in quotes since the last column or footnote definition.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Nest {
+    quotes: usize,
+    definitions: usize,
+    columns: usize,
+}
+
+impl Nest {
+    /// A quote further in; `None` behind the last one that is read.
+    pub(crate) fn quote(self) -> Option<Self> {
+        (self.quotes < crate::quote::MAX_QUOTE_DEPTH).then(|| Nest { quotes: self.quotes + 1, ..self })
+    }
+
+    /// A footnote definition further in, whose text is read as a note's own.
+    pub(crate) fn definition(self) -> Option<Self> {
+        (self.definitions < crate::quote::MAX_QUOTE_DEPTH)
+            .then(|| Nest { quotes: 0, definitions: self.definitions + 1, ..self })
+    }
+
+    /// A column further in, as [`Self::quote`].
+    pub(crate) fn column(self) -> Option<Self> {
+        (self.columns < crate::columns::MAX_COL_DEPTH).then(|| Nest { quotes: 0, columns: self.columns + 1, ..self })
+    }
+}
+
+/// A part of a text that is read on its own.
+struct Piece<'t> {
+    text: Cow<'t, str>,
+    /// Where each byte stands in the whole text, and the end; `None` for the
+    /// whole text.
+    places: Option<Vec<usize>>,
+    nest: Nest,
+}
+
+impl Piece<'_> {
+    /// `text`, which has the lines of the bytes `range` of this piece, or the
+    /// ends of them.
+    fn part(&self, range: Range<usize>, text: String, nest: Nest) -> Piece<'static> {
+        let places = crate::quote::quote_places(&self.text[range.clone()], &text, range.start)
+            .into_iter()
+            .map(|at| self.place(at))
+            .collect();
+        Piece { text: Cow::Owned(text), places: Some(places), nest }
+    }
+
+    /// Where the byte `at` of this piece stands in the whole text.
+    fn place(&self, at: usize) -> usize {
+        self.places.as_ref().map_or(at, |places| places[at])
+    }
+}
+
+/// Where `text` holds what links lead to and not what they show, front to
+/// back: what follows the text of a link, which is its target and title or the
+/// label it is defined by, and the definitions of labels. What the note reads
+/// on its own is read so here: the columns of a container, in a quote and in a
+/// footnote definition too, an inline footnote and the summary of a fold.
+pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
+    let mut tails = Vec::new();
+    let mut pieces = vec![Piece { text: Cow::Borrowed(text), places: None, nest: Nest::default() }];
+    while let Some(piece) = pieces.pop() {
+        let text: &str = &piece.text;
+        let containers = crate::columns::Containers::new(text);
+        let in_column = piece.nest.column();
+        let columns = |bodies: Vec<Range<usize>>, nest: Nest| -> Vec<Piece<'static>> {
+            bodies.into_iter().map(|body| piece.part(body.clone(), text[body].to_owned(), nest)).collect()
+        };
+        if let Some(nest) = in_column
+            && let Some(bodies) = containers.whole()
+        {
+            pieces.extend(columns(bodies, nest));
+            continue;
+        }
+        tails.extend(crate::refdefs::definition_spans(text).map(|def| piece.place(def.start)..piece.place(def.end)));
+        with_events(text, |events| {
+            let cx = BlockCx::new(&containers);
+            let mut i = 0;
+            // What stands before this byte holds no columns.
+            let mut without = 0;
+            while let Some((event, range)) = events.get(i) {
+                match event {
+                    Event::End(TagEnd::Link) => {
+                        // The last thing in the link, or the link when it has none.
+                        let from = match &events[i - 1] {
+                            (Event::Start(_), link) => link.start,
+                            (_, last) => last.end,
+                        };
+                        tails.push(piece.place(from)..piece.place(range.end));
+                    }
+                    Event::DisplayMath(_) => {
+                        if let Some(body) = crate::footnotes::parse_inline_footnote(&text[range.clone()]) {
+                            let start = range.start + "^[".len();
+                            pieces.push(piece.part(start..start + body.len(), body.to_owned(), piece.nest));
+                        }
+                    }
+                    Event::Start(Tag::HtmlBlock) => {
+                        if let Some(nest) = in_column
+                            && let Some((_, next)) = cx.container_at(text, events, i)
+                            && let Some((bodies, _)) = containers.bodies_at(range.start)
+                        {
+                            pieces.extend(columns(bodies, nest));
+                            i = next;
+                            continue;
+                        }
+                        let html = &text[range.start..trim_breaks(text, range.start, range.end)];
+                        if let Some((head, summary, _)) = crate::details::match_open(html) {
+                            let start = range.start + head.len();
+                            pieces.push(piece.part(start..start + summary.len(), summary, piece.nest));
+                        }
+                    }
+                    Event::Start(Tag::BlockQuote(_) | Tag::FootnoteDefinition(_))
+                        if range.start >= without
+                            && !text.get(range.clone()).is_some_and(|raw| raw.contains("<div class=\"columns\">")) =>
+                    {
+                        without = range.end;
+                    }
+                    // Its columns are whole lines only without the `>` or the
+                    // indentation.
+                    Event::Start(tag @ (Tag::BlockQuote(_) | Tag::FootnoteDefinition(_))) if range.start >= without => {
+                        let quote = matches!(tag, Tag::BlockQuote(_));
+                        let Some(nest) = (if quote { piece.nest.quote() } else { piece.nest.definition() }) else {
+                            // Too deep to be read: source, with no link.
+                            i = skip(events, i);
+                            continue;
+                        };
+                        let end = trim_breaks(text, range.start, range.end);
+                        let raw = &text[range.start..end];
+                        let inner = if quote {
+                            let line = text[..range.start].rfind('\n').map_or(0, |k| k + 1);
+                            Some((range.start, crate::quote::quote_inner(raw, range.start - line)))
+                        } else {
+                            crate::footnotes::split_def_header(raw)
+                                .map(|(_, rest)| (end - rest.len(), crate::footnotes::def_inner(rest)))
+                        };
+                        if let Some((start, inner)) = inner {
+                            pieces.push(piece.part(start..end, inner, nest));
+                            i = skip(events, i);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+        });
+    }
+    tails.sort_by_key(|tail| tail.start);
+    tails
+}
+
+/// Hands `read` what the Markdown parser finds in `text`, each with its byte
+/// range there. The masks that [`cow`] and the formulas ask for are in force
+/// until `read` returns.
+fn with_events<R>(text: &str, read: impl FnOnce(&[(Event, Range<usize>)]) -> R) -> R {
     struct ParseGuard {
         outer_pipe: Option<char>,
         outer_math: Option<HashMap<usize, MathToken>>,
@@ -707,15 +871,7 @@ fn parse_blocks_depth_inner(
             c.replace(cjk_masked.as_ref().map(|(_, m)| m.clone()).unwrap_or_default())
         }),
     };
-    let events = parse_events(parse_src);
-    let containers = crate::columns::Containers::new(text);
-    let cx = BlockCx::new(&containers);
-    let mut i = 0;
-    let mut out = Vec::new();
-    while i < events.len() {
-        i = read_block_into(text, &events, i, quote_depth, 0, &cx, &mut out, heading_spans.as_deref_mut());
-    }
-    crate::details::fold_blocks(out)
+    read(&parse_events(parse_src))
 }
 
 /// Index just after the End matching the Start at `i`.
@@ -801,11 +957,22 @@ impl<'c, 't> BlockCx<'c, 't> {
             return (tops.get(q).copied().unwrap_or(events.len()), events[tops[q - 1]].1.end);
         }
         let (mut j, mut last_end) = (skip(events, i), events[i].1.end);
-        while j < events.len() && events[j].1.start < end {
+        // The end of what holds event `i` is the end of its blocks.
+        while j < events.len() && !matches!(events[j].0, Event::End(_)) && events[j].1.start < end {
             last_end = events[j].1.end;
             j = skip(events, j);
         }
         (j, last_end)
+    }
+
+    /// The container opening at the HTML block of event `i`, when a block
+    /// ends where it does: the byte it ends at, and the index of the event
+    /// after it.
+    fn container_at(&self, text: &str, events: &[(Event, Range<usize>)], i: usize) -> Option<(usize, usize)> {
+        let start = events[i].1.start.min(text.len());
+        let end = start + self.containers.len_at(start)?;
+        let (next, last_end) = self.blocks_before(events, i, end);
+        (trim_breaks(text, start, last_end.min(text.len())) == end).then_some((end, next))
     }
 }
 
@@ -916,18 +1083,14 @@ fn read_block_into(
         }
         Event::Start(Tag::HtmlBlock) => {
             let start = range.start.min(text.len());
-            if let Some(len) = cx.containers.len_at(start) {
-                let end = start + len;
-                let (j, last_end) = cx.blocks_before(events, i, end);
-                if trim_breaks(text, start, last_end.min(text.len())) == end
-                    && let Some(cols) = crate::columns::parse_block(&text[start..end])
-                {
-                    if let Some(spans) = heading_spans {
-                        spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
-                    }
-                    out.push(cols);
-                    return j;
+            if let Some((end, after)) = cx.container_at(text, events, i)
+                && let Some(cols) = crate::columns::parse_block(&text[start..end])
+            {
+                if let Some(spans) = heading_spans {
+                    spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
                 }
+                out.push(cols);
+                return after;
             }
             out.push(Block::Raw {
                 source: html_block_source(text, range, &events[i + 1..next - 1]),
@@ -1652,7 +1815,7 @@ mod tests {
                     let resolved = ref_label
                         .as_ref()
                         .and_then(|lr| crate::read::lookup_active_ref_def(lr.label()));
-                    let href = resolved.as_ref().map_or(dest.as_str(), |(d, _)| d.as_str());
+                    let href = resolved.as_ref().map_or(dest.as_str(), |(d, _)| &**d);
                     out.push_str(&format!("<a href=\"{href}\">{}</a>", render_marks(children)));
                 }
                 Inline::Math { tex, delim } => out.push_str(&delim.wrap(tex)),
@@ -1861,7 +2024,7 @@ mod tests {
         let img_spec = with_ref_defs_arc(doc.ref_defs_arc(), || {
             crate::images::parse_inline_image("![Plot][p]").unwrap()
         });
-        assert_eq!(img_spec.src, "plot.png");
+        assert_eq!(&*img_spec.src, "plot.png");
         assert_eq!(img_spec.title.as_deref(), Some("Diagram"));
 
         // Table cell reference resolution (editable grid).

@@ -49,7 +49,9 @@ pub mod mathblock;
 pub mod mathdelim;
 pub mod merge;
 pub mod model;
+pub mod note_images;
 pub mod outline;
+#[cfg_attr(any(windows, target_os = "macos"), allow(unsafe_code))]
 pub mod paths;
 pub mod preview_scan;
 pub mod properties;

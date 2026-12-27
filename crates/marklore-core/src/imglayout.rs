@@ -687,7 +687,7 @@ fn patch_md_image_attrs(
                 let clean = single_line_title(t);
                 (!clean.is_empty()).then_some(clean)
             }
-            None => spec.title,
+            None => spec.title.as_deref().map(str::to_owned),
         };
         return Some(write_image(&LineImage {
             src: src.to_string(),
@@ -774,8 +774,8 @@ fn line_image_span(line_src: &str, index: usize) -> Option<std::ops::Range<usize
     }
     // Paragraph of inline images (`![...](...)`, `![...][...]`, or inline `<img>`).
     let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
-        crate::read::lookup_active_ref_def(&broken.reference)
-            .map(|(dest, title)| (dest.into(), title.into()))
+        // Only where the images stand is read below.
+        crate::read::lookup_active_ref_def(&broken.reference).map(|_| ("".into(), "".into()))
     };
     let events: Vec<_> = pulldown_cmark::Parser::new_with_broken_link_callback(
         line_src,
@@ -850,7 +850,8 @@ fn line_of_inner(block: &Block, normalize: bool) -> Option<Line> {
                             (len == source.len()).then_some(image)?
                         } else {
                             let spec = parse_inline_image(source)?;
-                            LineImage { src: spec.src, alt: spec.alt, title: spec.title, width: None, align: None }
+                            let title = spec.title.as_deref().map(str::to_owned);
+                            LineImage { src: spec.src.to_string(), alt: spec.alt, title, width: None, align: None }
                         };
                         if !line.images.is_empty() {
                             line.seps.push(std::mem::take(&mut sep));

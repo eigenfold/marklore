@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag};
 
@@ -11,7 +12,9 @@ use crate::model::{Block, Inline, RawKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefDefs {
-    map: HashMap<String, (String, String)>,
+    /// The address and title of each label. An address may be a whole picture
+    /// (a data URI) and a title as long, so the uses share both.
+    map: HashMap<String, (Arc<str>, Arc<str>)>,
     hash: u64,
 }
 
@@ -25,8 +28,11 @@ impl RefDefs {
     }
 
     pub fn get(&self, label: &str) -> Option<(&str, &str)> {
-        let key = normalize_label(label);
-        self.map.get(&key).map(|(d, t)| (d.as_str(), t.as_str()))
+        self.entry(label).map(|(d, t)| (&**d, &**t))
+    }
+
+    pub(crate) fn entry(&self, label: &str) -> Option<&(Arc<str>, Arc<str>)> {
+        self.map.get(&normalize_label(label))
     }
 }
 
@@ -61,15 +67,15 @@ pub fn extract(src: &str) -> RefDefs {
     if defs.iter().next().is_none() {
         return RefDefs::default();
     }
-    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    let mut map: HashMap<String, (Arc<str>, Arc<str>)> = HashMap::new();
     for (label, def) in defs.iter() {
         let key = normalize_label(label);
-        let title = def.title.as_deref().unwrap_or("").to_string();
-        map.entry(key).or_insert_with(|| (def.dest.to_string(), title));
+        let title = def.title.as_deref().unwrap_or("");
+        map.entry(key).or_insert_with(|| (Arc::from(&*def.dest), Arc::from(title)));
     }
     let mut entries: Vec<(&str, &str, &str)> = map
         .iter()
-        .map(|(k, (d, t))| (k.as_str(), d.as_str(), t.as_str()))
+        .map(|(k, (d, t))| (k.as_str(), &**d, &**t))
         .collect();
     entries.sort_unstable();
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -91,61 +97,61 @@ struct Definition {
     span: std::ops::Range<usize>,
 }
 
-/// The resolver only exposes the first definition of each label. Rename
-/// those in a parsing copy to expose shadowed definitions, keeping the list,
-/// quote and code context. Spans always refer to the original source.
+/// The resolver only exposes the first definition of each label. Each label
+/// gets a mark of its own in a parsing copy, so that one reading gives them
+/// all in their list, quote and code context. Spans always refer to the
+/// original source.
 fn definitions(source: &str) -> Vec<Definition> {
-    let mut found: Vec<Definition> = Vec::new();
-    let limit = source.matches("]:").count();
-    let mut text = std::borrow::Cow::Borrowed(source);
-    let mut prefix = String::from("_");
-    while found.len() < limit {
-        let parser = Parser::new_ext(&text, crate::read::options());
-        let defs = parser.reference_definitions();
-        if found.is_empty() {
-            while defs.iter().any(|(label, _)| label.starts_with(&prefix)) {
-                prefix.push('_');
-            }
-        }
-        let mut starts = found.iter().enumerate()
-            .map(|(i, d)| d.span.start + i * prefix.len()).peekable();
-        let mut shift = 0;
-        let mut more = Vec::new();
-        let mut entries: Vec<_> = defs.iter().collect();
-        entries.sort_by_key(|(_, d)| d.span.start);
-        for (label, def) in entries {
-            while starts.next_if(|&s| s < def.span.start).is_some() {
-                shift += prefix.len();
-            }
-            if starts.peek() == Some(&def.span.start) {
-                continue;
-            }
-            more.push(Definition {
-                label: label.to_string(),
-                target: (normalize_label(label), def.dest.to_string(), def.title.as_deref().map(str::to_owned)),
-                span: def.span.start - shift..def.span.end - shift,
-            });
-        }
-        drop(parser);
-        if more.is_empty() {
-            break;
-        }
-        found.extend(more);
-        found.sort_by_key(|d| d.span.start);
-        if found.len() < limit {
-            let mut copy = String::new();
-            let mut from = 0;
-            for d in &found {
-                let at = d.span.start + 1;
-                copy.push_str(&source[from..at]);
-                copy.push_str(&prefix);
-                from = at;
-            }
-            copy.push_str(&source[from..]);
-            text = std::borrow::Cow::Owned(copy);
-        }
+    if !source.contains("]:") {
+        return Vec::new();
     }
+    // A private character the source does not have fences each mark.
+    let fence = ('\u{e000}'..='\u{f8ff}').find(|&c| !source.contains(c)).unwrap_or('\u{e000}');
+    let escaped = |at: usize| crate::backlinks::is_escaped(source.as_bytes(), at);
+    let mut copy = String::new();
+    // Where each mark starts in the copy, and how much longer than the source
+    // the copy is behind it.
+    let mut marks: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0;
+    for (at, _) in source.match_indices("]:") {
+        let label = source[..at].trim_end();
+        // A mark would make a label of an empty one.
+        if escaped(at) || (label.ends_with('[') && !escaped(label.len() - 1)) {
+            continue;
+        }
+        copy.push_str(&source[from..at]);
+        let start = copy.len();
+        copy.push_str(&format!("{fence}{}{fence}", marks.len()));
+        marks.push((start, copy.len() - at));
+        from = at;
+    }
+    copy.push_str(&source[from..]);
+    let place = |at: usize| match marks.partition_point(|&(start, _)| start < at) {
+        0 => at,
+        before => at - marks[before - 1].1,
+    };
+    let unmarked = |text: &str| -> String { text.split(fence).step_by(2).collect() };
+    let parser = Parser::new_ext(&copy, crate::read::options());
+    let mut found: Vec<Definition> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, def)| {
+            let label = unmarked(label);
+            Definition {
+                target: (normalize_label(&label), unmarked(&def.dest), def.title.as_deref().map(unmarked)),
+                span: place(def.span.start)..place(def.span.end),
+                label,
+            }
+        })
+        .collect();
+    found.sort_by_key(|def| def.span.start);
     found
+}
+
+/// Where the reference definitions of `source` stand, shadowed ones too, front
+/// to back.
+pub(crate) fn definition_spans(source: &str) -> impl Iterator<Item = std::ops::Range<usize>> + use<> {
+    definitions(source).into_iter().map(|def| def.span)
 }
 
 fn counts(defs: impl IntoIterator<Item = Definition>) -> HashMap<Target, usize> {
@@ -546,6 +552,51 @@ pub fn is_link_ref_def_source(source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_definition_is_found_with_its_own_text() {
+        let found = |source: &str| -> Vec<(String, String, String, Option<String>)> {
+            definitions(source)
+                .into_iter()
+                .map(|def| {
+                    let text = source[def.span].trim_end_matches(['\r', '\n']).to_owned();
+                    (text, def.label, def.target.1, def.target.2)
+                })
+                .collect()
+        };
+        let def = |text: &str, label: &str, dest: &str, title: Option<&str>| {
+            (text.to_owned(), label.to_owned(), dest.to_owned(), title.map(str::to_owned))
+        };
+        for (source, want) in [
+            ("[r]: /a\n[R]: /b \"\"\n[r]: /c \"x ]: y\"\n", vec![
+                def("[r]: /a", "r", "/a", None),
+                def("[R]: /b \"\"", "R", "/b", Some("")),
+                def("[r]: /c \"x ]: y\"", "r", "/c", Some("x ]: y")),
+            ]),
+            ("> [r]: /a\n>\n> - [r]: /b]:c\n\n    [r]: /code\n", vec![
+                def("[r]: /a", "r", "/a", None),
+                def("[r]: /b]:c", "r", "/b]:c", None),
+            ]),
+            ("[a\\]: b]: /a\n[a\\]: b]: /b\n", vec![
+                def("[a\\]: b]: /a", "a\\]: b", "/a", None),
+                def("[a\\]: b]: /b", "a\\]: b", "/b", None),
+            ]),
+            // No label, so a paragraph, which no definition ends.
+            ("[]: /a\n[r]: /b\n", vec![]),
+            ("[ ]: /a\n[r]: /b\n", vec![]),
+            ("text\n[r]: /a\n", vec![]),
+        ] {
+            assert_eq!(found(source), want, "{source}");
+        }
+    }
+
+    #[test]
+    fn many_definitions_of_one_label_are_read_at_once() {
+        let source = "[r]: /a\n".repeat(20_000);
+        let start = std::time::Instant::now();
+        assert_eq!(definitions(&source).len(), 20_000);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
 
     #[test]
     fn an_unchanged_definition_block_does_not_replace_a_hidden_one() {

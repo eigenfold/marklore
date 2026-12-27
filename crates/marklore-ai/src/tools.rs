@@ -3,24 +3,28 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs,
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 
-use marklore_core::{collate::locale_compare, library::link};
+use marklore_core::{
+    collate::locale_compare,
+    paths::{LocalChild, LocalDir, LocalKind},
+};
 use marklore_index::{js::trim, query::parse_query, search};
 use serde_json::{Value, json};
 
 use crate::{
     anchors::{line_at, locate_anchor},
     edits::{Edit, MAX_EDITS, unix},
-    library::{Access, Content, Library, Note, in_folder, markdown, parts, real, skipped},
+    library::{Access, Content, Found, Library, Note, in_folder, markdown, parts},
+    pictures,
     review::{self, Author},
     store::{Result, Store, is_lapsed, now, string, timestamp},
 };
 
 const MAX_WALK: usize = 5000;
-const MAX_SEARCH: usize = 3000;
+pub(crate) const MAX_SEARCH: usize = 3000;
 const MAX_WRITE: usize = 1024 * 1024;
 
 fn text<'a>(
@@ -104,57 +108,66 @@ fn shown(p: &Value, client: &str) -> Value {
     result
 }
 
-fn walk(access: &Access, roots: &[Library], start: Option<&Path>, limit: usize) -> Vec<Note> {
-    let mut notes = Vec::new();
+/// Gives `visit` the notes of `roots` (of `start` in them when given), breadth
+/// first, each with its folder and its name in it, until it has said of `limit`
+/// notes that they count. Each folder is opened from its library's root handle,
+/// so a folder renamed or swapped for a link while the walk waits leads nowhere
+/// else. Folders wait by path, not by handle, so a wide library does not hold a
+/// handle for each. What is in a folder is told by its listing: no note is
+/// opened, nor anything else unless the file system does not say what it is.
+fn walk(
+    access: &Access,
+    roots: &[Library],
+    start: Option<&Path>,
+    limit: usize,
+    mut visit: impl FnMut(Note, &LocalDir, &OsStr) -> bool,
+) {
+    let mut count = 0;
     for library in roots {
-        let Some(root) = real(start.unwrap_or(&library.path))
-            .ok()
-            .filter(|path| path.starts_with(&library.path) && access.permits(library, path))
-        else {
-            continue;
-        };
-        let mut queue = VecDeque::from([root]);
+        let mut queue = VecDeque::from([start.unwrap_or(&library.path).to_owned()]);
         for _ in 0..MAX_WALK {
             let Some(folder) = queue.pop_front() else {
                 break;
             };
-            let Ok(entries) = fs::read_dir(&folder) else {
+            let Some((_, Found::Folder(dir))) = access.find(&folder, Some(library)) else {
                 continue;
             };
-            let mut entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
-            if folder != library.path
-                && entries
-                    .iter()
-                    .any(|e| matches!(e.file_name().to_str(), Some("conda-meta" | "pyvenv.cfg")))
-            {
+            if access.marked(library, &dir) {
                 continue;
             }
-            entries.sort_by_key(|e| e.file_name());
-            for entry in entries {
-                let file = entry.path();
-                if skipped(&entry.file_name().to_string_lossy()) || !access.permits(library, &file)
-                {
+            let Ok(mut names) = dir.names() else {
+                continue;
+            };
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, kind) in names {
+                let path = dir.path().join(&name);
+                if access.left_out(&path) {
                     continue;
                 }
-                let Ok(meta) = fs::symlink_metadata(&file) else {
-                    continue;
+                let kind = match kind {
+                    LocalKind::Unknown => match dir.child(&name) {
+                        Ok(LocalChild::Folder(_)) => LocalKind::Folder,
+                        Ok(LocalChild::Other(_, meta, _)) if meta.is_file() => LocalKind::File,
+                        _ => LocalKind::Closed,
+                    },
+                    told => told,
                 };
-                if link(&meta) {
-                    continue;
-                }
-                if meta.is_dir() {
-                    queue.push_back(file);
-                } else if meta.is_file() && markdown(&file) {
-                    let name = library.note_name(&file).expect("walk stays inside library");
-                    notes.push(Note { file, name });
-                    if notes.len() == limit {
-                        return notes;
+                match kind {
+                    LocalKind::Folder => queue.push_back(path),
+                    LocalKind::File if markdown(&path) => {
+                        let note = library.note_name(&path).expect("walk stays inside library");
+                        if visit(Note { file: path, name: note }, &dir, &name) {
+                            count += 1;
+                            if count == limit {
+                                return;
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
         }
     }
-    notes
 }
 
 fn limit(value: &Value) -> usize {
@@ -169,8 +182,7 @@ fn limit(value: &Value) -> usize {
         .clamp(1.0, 1000.0) as usize
 }
 
-fn list_notes(store: &Store, args: &Value) -> Result<Value> {
-    let access = Access::load(store)?;
+fn list_notes(access: &Access, args: &Value) -> Result<Value> {
     access.open()?;
     let (roots, inside) = if let Some(folder) = args.get("folder") {
         let folder = text(folder, "folder", 1024, true, false)?;
@@ -184,7 +196,11 @@ fn list_notes(store: &Store, args: &Value) -> Result<Value> {
     } else {
         (access.libraries.as_slice(), None)
     };
-    let mut notes = walk(&access, roots, inside.as_deref(), MAX_WALK + 1);
+    let mut notes = Vec::new();
+    walk(access, roots, inside.as_deref(), MAX_WALK + 1, |note, _, _| {
+        notes.push(note);
+        true
+    });
     let incomplete = notes.len() > MAX_WALK;
     notes.truncate(MAX_WALK);
     notes.sort_by(|a, b| locale_compare(&a.name, &b.name));
@@ -203,9 +219,8 @@ fn list_notes(store: &Store, args: &Value) -> Result<Value> {
     Ok(result)
 }
 
-fn search_notes(store: &Store, args: &Value) -> Result<Value> {
+fn search_notes(access: &Access, args: &Value) -> Result<Value> {
     let terms = parse_query(text(&args["query"], "query", 500, true, false)?);
-    let access = Access::load(store)?;
     access.open()?;
     struct Ranked {
         score: u32,
@@ -216,16 +231,19 @@ fn search_notes(store: &Store, args: &Value) -> Result<Value> {
     }
     let mut ranked: Vec<Ranked> = Vec::new();
     let mut total = 0;
-    for note in walk(&access, &access.libraries, None, MAX_SEARCH) {
-        let Ok(content) = Content::read(&note.file) else {
-            continue;
+    walk(access, &access.libraries, None, MAX_SEARCH, |note, dir, name| {
+        // Read through the handle that was checked: the name is not opened twice.
+        let Ok(LocalChild::Other(file, meta, at)) = dir.child(name) else {
+            return false;
         };
-        let name = note
-            .file
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
+        if !meta.is_file() || access.left_out(&at) {
+            return false;
+        }
+        // The note is open: it counts, whatever is in it.
+        let Ok(content) = Content::from_file(file, &meta) else {
+            return true;
+        };
+        let name = name.to_string_lossy().into_owned();
         let lower = content.text.to_lowercase();
         if let Some(score) = search::rank(&search::bare_name(&name), &lower, &terms) {
             total += 1;
@@ -244,7 +262,8 @@ fn search_notes(store: &Store, args: &Value) -> Result<Value> {
             });
             ranked.truncate(20);
         }
-    }
+        true
+    });
     let results: Vec<_> = ranked
         .into_iter()
         .filter_map(|r| {
@@ -296,6 +315,7 @@ fn workable(store: &Store, run: Option<&str>) -> Result<Vec<(PathBuf, Value)>> {
 }
 
 fn mark_view(
+    access: &Access,
     mark: &Value,
     found: Option<&Note>,
     cache: &mut HashMap<PathBuf, Option<String>>,
@@ -305,7 +325,7 @@ fn mark_view(
     if let Some(found) = found {
         let text = cache
             .entry(found.file.clone())
-            .or_insert_with(|| Content::read(&found.file).ok().map(|c| c.text));
+            .or_insert_with(|| access.content(found).ok().map(|c| c.text));
         value["note"] = json!(found.name);
         value["quote"] = json!(cap(&unix(string(&mark["quote"])), 500));
         if let Some((text, at)) = text
@@ -376,18 +396,17 @@ fn marks_view(
             .entry(file.clone())
             .or_insert_with(|| access.locate(&file.to_string_lossy(), true).ok());
         if only.is_none_or(|only| found.as_ref().is_some_and(|found| found.file == only.file)) {
-            shown.push(mark_view(&mark, found.as_ref(), cache, &pending));
+            shown.push(mark_view(access, &mark, found.as_ref(), cache, &pending));
         }
     }
     Ok(shown)
 }
 
-fn context(store: &Store, run: Option<&str>) -> Result<Value> {
+fn context(access: &Access, store: &Store, run: Option<&str>) -> Result<Value> {
     let context = store.read_context()?.unwrap_or_default();
     if !truthy(&context["file"]) && !truthy(&context["closed"]) {
         return Ok(json!({"open_note": null, "note": "No note is open in Marklore."}));
     }
-    let access = Access::load(store)?;
     let Some(found) = context["file"]
         .as_str()
         .and_then(|file| access.locate(file, true).ok())
@@ -396,7 +415,7 @@ fn context(store: &Store, run: Option<&str>) -> Result<Value> {
             json!({"open_note": null, "note": "The note open in Marklore is not in a library open to AI."}),
         );
     };
-    let content = Content::read(&found.file).ok().map(|c| c.text);
+    let content = access.content(&found).ok().map(|c| c.text);
     let mut selection = Value::Null;
     let chosen = unix(string(&context["selection"]["text"]));
     let chosen = &*chosen;
@@ -421,7 +440,7 @@ fn context(store: &Store, run: Option<&str>) -> Result<Value> {
         }
     }
     let mut cache = HashMap::from([(found.file.clone(), content)]);
-    let marks = marks_view(store, &access, run, Some(&found), &mut cache)?;
+    let marks = marks_view(store, access, run, Some(&found), &mut cache)?;
     Ok(json!({"open_note": found.name, "selection": selection, "marks": marks}))
 }
 
@@ -503,7 +522,85 @@ fn propose_edit(
     Ok(result)
 }
 
+pub(crate) fn text_block(text: String) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+pub(crate) fn open_note(access: &Access, args: &Value) -> Result<(Note, Content)> {
+    access.open()?;
+    let note = access.locate(text(&args["note"], "note", 1024, true, false)?, true)?;
+    let content = access.content(&note)?;
+    Ok((note, content))
+}
+
+/// The content blocks of a tool's answer.
 pub(crate) fn call(
+    name: &str,
+    store: &Store,
+    args: &Value,
+    author: Author<'_>,
+    run: Option<&str>,
+) -> Result<Vec<Value>> {
+    let blocks = |answer: Value| -> Result<Vec<Value>> {
+        Ok(vec![text_block(serde_json::to_string_pretty(&answer)?)])
+    };
+    match name {
+        "list_libraries" | "list_notes" | "search_notes" | "read_note" | "read_images" | "get_marks"
+        | "get_context" => Access::by_choice_in_force(store, |access| {
+            if name == "read_images" {
+                pictures::read_images(access, args)
+            } else {
+                blocks(read(name, access, store, args, run)?)
+            }
+        }),
+        _ => blocks(answer(name, store, args, author, run)?),
+    }
+}
+
+/// The answer of a tool that only reads, by the choice of `access`.
+fn read(name: &str, access: &Access, store: &Store, args: &Value, run: Option<&str>) -> Result<Value> {
+    match name {
+        "list_libraries" => {
+            access.open()?;
+            Ok(json!(
+                access
+                    .libraries
+                    .iter()
+                    .map(|lib| json!({
+                        "library": lib.name, "folder": lib.path
+                    }))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "list_notes" => list_notes(access, args),
+        "search_notes" => search_notes(access, args),
+        "read_note" => {
+            let (note, content) = open_note(access, args)?;
+            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text});
+            pictures::describe(&mut result, access, &note.file, &content.text);
+            Ok(result)
+        }
+        "get_marks" => {
+            let only = if let Some(note) = args.get("note") {
+                access.open()?;
+                Some(access.locate(text(note, "note", 1024, true, false)?, true)?)
+            } else {
+                None
+            };
+            let marks = marks_view(store, access, run, only.as_ref(), &mut HashMap::new())?;
+            if marks.is_empty() {
+                Ok(json!({"marks": [], "note": "The owner has no marks for you now."}))
+            } else {
+                Ok(json!({"marks": marks}))
+            }
+        }
+        "get_context" => context(access, store, run),
+        _ => unreachable!("call names the tools that only read"),
+    }
+}
+
+/// The answer of a tool that writes, or that tells of proposals alone.
+fn answer(
     name: &str,
     store: &Store,
     args: &Value,
@@ -519,30 +616,6 @@ pub(crate) fn call(
         return Err("The owner's Marklore has ended this background run. Nothing was proposed.".into());
     }
     match name {
-        "list_libraries" => {
-            let access = Access::load(store)?;
-            access.open()?;
-            Ok(json!(
-                access
-                    .libraries
-                    .into_iter()
-                    .map(|lib| json!({
-                        "library": lib.name, "folder": lib.path
-                    }))
-                    .collect::<Vec<_>>()
-            ))
-        }
-        "list_notes" => list_notes(store, args),
-        "search_notes" => search_notes(store, args),
-        "read_note" => {
-            let access = Access::load(store)?;
-            access.open()?;
-            let note = access.locate(text(&args["note"], "note", 1024, true, false)?, true)?;
-            let content = Content::read(&note.file)?;
-            Ok(
-                json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text}),
-            )
-        }
         "propose_edit" => propose_edit(store, args, author, run),
         "propose_note" => {
             let summary = text(&args["summary"], "summary", 300, true, false)?;
@@ -605,22 +678,6 @@ pub(crate) fn call(
             })?;
             Ok(shown(&p, client))
         }
-        "get_marks" => {
-            let access = Access::load(store)?;
-            let only = if let Some(note) = args.get("note") {
-                access.open()?;
-                Some(access.locate(text(note, "note", 1024, true, false)?, true)?)
-            } else {
-                None
-            };
-            let marks = marks_view(store, &access, run, only.as_ref(), &mut HashMap::new())?;
-            if marks.is_empty() {
-                Ok(json!({"marks": [], "note": "The owner has no marks for you now."}))
-            } else {
-                Ok(json!({"marks": marks}))
-            }
-        }
-        "get_context" => context(store, run),
         "reply_mark" => {
             let id = text(&args["mark_id"], "mark_id", 100, true, false)?;
             let answer = text(&args["text"], "text", 2000, true, false)?;

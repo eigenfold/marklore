@@ -387,7 +387,7 @@ pub(super) fn render_html_flow(
     }
 
     // Pure-image HTML line: single block image or side-by-side `.image-row`.
-    let mut only_imgs: Vec<(&str, &str, Option<&str>, Option<marklore_core::images::ImageWidth>)> = Vec::new();
+    let mut only_imgs: Vec<(&std::sync::Arc<str>, &str, Option<&str>, Option<marklore_core::images::ImageWidth>)> = Vec::new();
     let mut pure_images = true;
     for node in flow {
         match node {

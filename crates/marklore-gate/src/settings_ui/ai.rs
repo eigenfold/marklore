@@ -169,7 +169,8 @@ fn quiet(text: impl Into<gpui::SharedString>) -> AnyElement {
 }
 
 /// One row per library folder: its name, an info icon with its path (two
-/// folders may share a name), and a switch.
+/// folders may share a name), and a switch; below them a warning while what
+/// the owner chose is not in force.
 fn libraries(
     s: &Settings,
     panel: &SettingsPanelState,
@@ -179,8 +180,13 @@ fn libraries(
     let p = crate::theme::palette();
     let md = crate::shell_style::ui_scale().md;
     let roots = ai_settings::known_roots();
+    let warning = ai_settings::access_warning();
     if roots.is_empty() {
-        return quiet(t("尚未添加笔记库"));
+        return div()
+            .w_full()
+            .child(quiet(t("尚未添加笔记库")))
+            .when_some(warning, |d, msg| d.child(inline_warning(msg)))
+            .into_any_element();
     }
     let chosen: Vec<String> = s.ai_libraries.iter().map(|p| excluded_key(p)).collect();
     let mut list = div()
@@ -251,7 +257,7 @@ fn libraries(
                 )),
         );
     }
-    list.into_any_element()
+    list.when_some(warning, |d, msg| d.child(inline_warning(msg))).into_any_element()
 }
 
 /// One row per assistant: label + info icon (+ inline warning when needed),

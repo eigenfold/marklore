@@ -22,7 +22,7 @@ use crate::export_css::{
 };
 use crate::i18n::{is_en, t, tf};
 use crate::images::{
-    DataMime, ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
+    ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
     image_density, resolve_image_source,
 };
 use crate::properties::split_frontmatter_block;
@@ -623,40 +623,15 @@ fn mime_for_ext(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn data_mime_str(m: DataMime) -> &'static str {
-    match m {
-        DataMime::Png => "image/png",
-        DataMime::Jpeg => "image/jpeg",
-        DataMime::Gif => "image/gif",
-        DataMime::Webp => "image/webp",
-    }
-}
-
+/// The width of a PNG or JPEG, the kinds whose density is read.
 fn image_pixel_width(bytes: &[u8]) -> Option<u32> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) && bytes.len() >= 24 {
-        return Some(u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]));
+    match crate::images::image_header(&mut std::io::Cursor::new(bytes)).ok()? {
+        crate::images::ImageHeader::Raster {
+            mime: crate::images::DataMime::Png | crate::images::DataMime::Jpeg,
+            size: Some((width, _)),
+        } => Some(width),
+        _ => None,
     }
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut at = 2usize;
-        while at + 9 <= bytes.len() {
-            if bytes[at] != 0xff {
-                break;
-            }
-            let marker = bytes[at + 1];
-            if marker == 0xda || marker == 0xd9 {
-                break;
-            }
-            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-                return Some(u16::from_be_bytes([bytes[at + 7], bytes[at + 8]]) as u32);
-            }
-            let len = u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]) as usize;
-            if len < 2 {
-                break;
-            }
-            at += 2 + len;
-        }
-    }
-    None
 }
 
 pub(crate) struct CachedExportImage {
@@ -807,6 +782,8 @@ pub(crate) fn is_unc_target(raw: &str) -> bool {
     if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
         trimmed = trimmed[1..trimmed.len() - 1].trim();
     }
+    let local = crate::paths::strip_verbatim_prefix(trimmed);
+    let trimmed = local.as_str();
     let starts_double_sep = |t: &str| {
         t.starts_with("//") || t.starts_with("\\\\") || t.starts_with("/\\") || t.starts_with("\\/")
     };
@@ -1050,7 +1027,7 @@ impl<'a> ExportContext<'a> {
                 if bytes.len() > MAX_IMAGE_BYTES {
                     return Err(ExportError::new(t("导出图片过大")));
                 }
-                let mime = data_mime_str(mime);
+                let mime = mime.as_str();
                 let b64 = base64_encode(&bytes);
                 let density = image_density(&bytes);
                 let css_w = if density > 1.0 {
@@ -2668,9 +2645,9 @@ fn render_inlines_with(
                 let alt = collect_image_alt(buf, &events[i + 1..end - 1]);
                 let t = unmask(title, marker);
                 let spec = ImageSpec {
-                    src: unmask(dest_url, marker),
+                    src: unmask(dest_url, marker).into(),
                     alt,
-                    title: (!t.is_empty()).then_some(t),
+                    title: (!t.is_empty()).then(|| t.into()),
                     width: None,
                 };
                 out.push_str(&ctx.resolve_and_render_img_with_height(&spec, None)?);

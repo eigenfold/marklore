@@ -1797,10 +1797,11 @@ pub fn copied_slice_pat(p: &str) -> bool {
         let errs = run_arch_audit(&pos.0, false).expect_err("byte-by-byte win-prefix outside owner must fail").join("\n");
         assert!(errs.contains("pat:win-prefix:crates/demo/src/other.rs = 2"), "{errs}");
 
-        // Also verify against the real workspace owner file (`crates/marklore-core/src/paths.rs`) that its production byte-by-byte check counts 1.
+        // Also verify against the real workspace owner file (`crates/marklore-core/src/paths.rs`) that its production byte-by-byte check counts,
+        // beside the literal that `reparse_target` spells a link's target with.
         let real_paths = fs::read_to_string(workspace_root().join("crates/marklore-core/src/paths.rs")).unwrap();
         let sc = scan_file("crates/marklore-core/src/paths.rs", &real_paths, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
-        assert_eq!(sc.win_prefix, 1, "real paths.rs owner byte-by-byte check must register 1 hit");
+        assert_eq!(sc.win_prefix, 2, "real paths.rs owner must register 2 hits: the byte-by-byte check of strip_verbatim_prefix and the literal in reparse_target");
     }
 
     #[test]
@@ -1914,7 +1915,7 @@ pub fn strip_guard_then_pos(p: &str) -> &str {
 
         let real_paths = fs::read_to_string(workspace_root().join("crates/marklore-core/src/paths.rs")).unwrap();
         let sc_paths = scan_file("crates/marklore-core/src/paths.rs", &real_paths, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
-        assert_eq!(sc_paths.win_prefix, 1, "real paths.rs win-prefix owner must still count 1");
+        assert_eq!(sc_paths.win_prefix, 2, "real paths.rs win-prefix owner must still count 2: the byte-by-byte check of strip_verbatim_prefix and the literal in reparse_target");
 
         let real_lib = fs::read_to_string(workspace_root().join("crates/marklore-core/src/library.rs")).unwrap();
         let sc_lib = scan_file("crates/marklore-core/src/library.rs", &real_lib, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();

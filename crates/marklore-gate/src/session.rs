@@ -43,6 +43,8 @@ const MAX_DIAGRAM_SIZES: usize = 256;
 pub(crate) enum QuitPrompt {
     Dirty,
     WriteError { error: String, dirty: bool },
+    /// What the owner chose to open to AI is not in force yet.
+    AccessNotInForce,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +89,13 @@ pub(crate) fn quit_prompt_spec(prompt: &QuitPrompt) -> QuitPromptSpec {
                 danger: true,
             }
         }
+        QuitPrompt::AccessNotInForce => QuitPromptSpec {
+            title: t("新的 AI 读取范围还没有生效"),
+            message: t("现在退出，AI 仍可能按之前的选择读取笔记，直到下次启动 Marklore。建议取消，稍后再退出。").into(),
+            cancel_label: t("取消"),
+            confirm_label: t("仍然退出"),
+            danger: true,
+        },
     }
 }
 
@@ -1956,7 +1965,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(_) = self.disk.quit_prompt.take() else { return };
+        let Some(prompt) = self.disk.quit_prompt.take() else { return };
         self.dialog_focus.sync(false, &self.focus, window, cx);
         if let Some(editor) = self.editor() {
             editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
@@ -1967,6 +1976,10 @@ impl Shell {
                 self.disk.quit_after_close = false;
                 self.restore_focus(window, cx);
                 cx.notify();
+            }
+            // The question before was about the notes alone.
+            QuitChoice::Quit if prompt != QuitPrompt::AccessNotInForce && !crate::ai_settings::access_in_force() => {
+                self.open_quit_prompt(QuitPrompt::AccessNotInForce, window, cx);
             }
             QuitChoice::Quit => {
                 self.save_window_bounds(window, cx);
@@ -2953,6 +2966,12 @@ mod tests {
 
         let err_clean = quit_prompt_spec(&QuitPrompt::WriteError { error: "disk full".into(), dirty: false });
         assert_eq!(err_clean.message, "disk full\n\n下次启动时可能无法恢复标签页和阅读位置。");
+
+        let access = quit_prompt_spec(&QuitPrompt::AccessNotInForce);
+        assert_eq!(access.title, "新的 AI 读取范围还没有生效");
+        assert!(access.message.contains("AI 仍可能按之前的选择读取笔记"));
+        assert_eq!((access.cancel_label, access.confirm_label), ("取消", "仍然退出"));
+        assert!(access.danger);
 
         let long = "中".repeat(600);
         assert_eq!(truncate_error(&long, 500).chars().count(), 500);

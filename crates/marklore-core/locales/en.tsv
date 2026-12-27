@@ -433,6 +433,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 图片	Image
 图片不是普通文件或超过 64 MB	The image is not a regular file or is larger than 64 MB
 图片位于当前授权目录之外。	The image is outside the folders Marklore has access to.
+图片像素太多，无法显示	The image has too many pixels to show
 图片合计超过 64 MB	The images exceed 64 MB in total
 图片地址	Image address
 图片地址：本地路径或网址	Image address: local path or URL
@@ -816,6 +817,9 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 新建这篇笔记	Create this note
 新建页面	New page
 新文件夹名称	New folder name
+新的 AI 读取范围还没有生效	The new limits on what AI may read are not in effect yet
+新的 AI 读取范围还没有生效，AI 仍可能读到已关闭或排除的内容；Marklore 会继续重试	The new limits on what AI may read are not in effect yet, so AI may still read what you turned off or left out; Marklore keeps trying
+新的 AI 读取范围还没有生效，AI 仍按之前的选择读取；Marklore 会继续重试	The new limits on what AI may read are not in effect yet, so AI still reads by your earlier choice; Marklore keeps trying
 新笔记自带属性	New notes start with properties
 新页面名称	New page name
 无序列表	Bulleted list
@@ -1095,6 +1099,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 独立 HTML	Standalone HTML
 玫瑰	Rose
 环境变量	Environment variable
+现在退出，AI 仍可能按之前的选择读取笔记，直到下次启动 Marklore。建议取消，稍后再退出。	If you quit now, AI may still read notes by your earlier choice until Marklore starts again. Cancel and quit a little later.
 理由：{r}	Reason: {r}
 琥珀	Amber
 用“打开文件夹”加入笔记库后，可以搜索笔记内容	Add a folder with Open folder to search inside your notes
