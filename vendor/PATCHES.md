@@ -164,9 +164,16 @@ gpui-fast crates goes with them.
   and `StateInner::average_item_height` so a scrollbar can size and drag its
   thumb across lazily measured variable-height items by estimating unrendered
   items from the mean measured height. marklore: the offset has the way up
-  that `PendingScroll::Above` leaves to the next layout taken off already;
-  `ListState::estimated_offset_of` gives that offset for any place (the place
-  a thumb was pressed at); `scroll_to_estimated_offset` keeps the proportion of
+  that `PendingScroll::Above` leaves to the next layout taken off already, and
+  past-the-end positions (`item_ix >= count`) count as `(content - view).max(0)`
+  in `estimated_offset_at`, `scroll_by`, and `scroll_delta_from` (avoiding a
+  spurious `-1` delta when a bottom anchor resolves);
+  `ListState::scroll_place`, `ListState::estimated_offset_of(item_ix, fraction, structure_gen)`,
+  and `ListState::scroll_to_place` keep a place by row and share of its height
+  via the shared `StateInner::item_fraction` helper (reused by
+  `remeasure_items_with_scroll_anchor`, `keep_fraction_until_measured`,
+  `set_scroll_anchor`, and `src/fast/list_measure.rs`'s
+  `defers_width_change`); `scroll_to_estimated_offset` keeps the proportion of
   an item whose height is not measured (`PendingScroll::Proportional`), so that
   it never lands past that item.
 - `src/elements/list.rs` (`quiet.md` 0081 `list-set-overdraw`): adds

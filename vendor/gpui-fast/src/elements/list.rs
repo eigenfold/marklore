@@ -510,31 +510,21 @@ impl ListState {
         crate::fast::dependencies::StateVersion::bump(&state.version);
         state.content_gen = state.content_gen.wrapping_add(1);
 
-        if let Some(anchor) = state.scroll_anchor.as_mut()
+        if let Some(anchor) = state.scroll_anchor
             && range.contains(&anchor.position.item_ix)
         {
-            anchor.pending = match mode {
+            let pending = match mode {
                 ScrollAnchorMode::Absolute => {
                     Some(PendingScroll::Absolute(anchor.position.offset_in_item))
                 }
-                ScrollAnchorMode::Proportional => {
-                    let (_, _, item) = state.items.find::<Count, _>(
-                        (),
-                        &Count(anchor.position.item_ix),
-                        Bias::Right,
-                    );
-                    item.and_then(|item| item.size())
-                        .map(|size| {
-                            let fraction = if size.height > px(0.) {
-                                (anchor.position.offset_in_item / size.height).clamp(0., 1.)
-                            } else {
-                                0.
-                            };
-                            PendingScroll::Proportional(fraction)
-                        })
-                        .or(anchor.pending)
-                }
+                ScrollAnchorMode::Proportional => state
+                    .item_fraction(anchor.position, true, None)
+                    .map(PendingScroll::Proportional)
+                    .or(anchor.pending),
             };
+            if let Some(anchor) = state.scroll_anchor.as_mut() {
+                anchor.pending = pending;
+            }
         }
 
         // Rebuild the tree, replacing items in the range with
@@ -671,6 +661,19 @@ impl ListState {
         }
 
         let distance = distance - state.space_above();
+        let count = state.items.summary().count;
+        if count > 0 && current_offset.item_ix >= count {
+            if distance < px(0.) {
+                let from = state.estimated_offset_at(&current_offset, state.average_item_height());
+                let scroll_top = state.place_at_estimated((from + distance).max(px(0.)));
+                state.set_scroll_anchor(
+                    Some(scroll_top),
+                    crate::fast::layers::lists::Scroll::Continuous,
+                );
+                state.keep_fraction_until_measured();
+            }
+            return;
+        }
         if let Some((item_ix, space)) = state.above_unmeasured(&current_offset, -distance) {
             state.set_scroll_anchor(
                 Some(ListOffset {
@@ -1028,25 +1031,57 @@ impl ListState {
         let state = self.0.borrow();
         crate::fast::layers::invalidate::note_offset_read(&state.version);
         let bounds = state.last_layout_bounds.unwrap_or_default();
-        let padding = state.last_padding.unwrap_or_default();
-        let total = state.items.summary();
         let avg = state.average_item_height();
         let top = state.logical_scroll_top();
         let offset = (state.estimated_offset_at(&top, avg) - state.space_above()).max(px(0.));
-        let content =
-            total.height + avg * total.unknown_count as f32 + padding.top + padding.bottom;
+        let content = state.estimated_content_height(avg);
         (offset, content, bounds.size.height)
     }
 
-    /// marklore: the scroll offset of `place`, counted as
+    /// marklore: the current scroll place as `(item_ix, fraction_of_height, structure_gen)`.
+    pub fn scroll_place(&self) -> (usize, f32, u64) {
+        let state = self.0.borrow();
+        let top = state.logical_scroll_top();
+        let fraction = match state.scroll_anchor.and_then(|a| a.pending) {
+            Some(PendingScroll::Proportional(f)) => f,
+            _ => state
+                .item_fraction(top, false, Some(state.average_item_height()))
+                .unwrap_or(0.),
+        };
+        (top.item_ix, fraction, state.structure_gen)
+    }
+
+    /// marklore: the scroll offset of `(item_ix, fraction)`, counted as
     /// `estimated_scroll_metrics` does, or `None` if the list structure was
     /// spliced or reset since `structure_gen`.
-    pub fn estimated_offset_of(&self, place: ListOffset, structure_gen: u64) -> Option<Pixels> {
+    pub fn estimated_offset_of(
+        &self,
+        item_ix: usize,
+        fraction: f32,
+        structure_gen: u64,
+    ) -> Option<Pixels> {
         let state = self.0.borrow();
         if structure_gen != state.structure_gen {
             return None;
         }
-        Some(state.estimated_offset_at(&place, state.average_item_height()))
+        let avg = state.average_item_height();
+        let place = state.offset_at_fraction(item_ix, fraction, avg);
+        Some(state.estimated_offset_at(&place, avg))
+    }
+
+    /// marklore: scroll so `item_ix` begins at `fraction` of its height above
+    /// the viewport, keeping that proportion until the item is measured.
+    pub fn scroll_to_place(&self, item_ix: usize, fraction: f32) {
+        let place = {
+            let state = self.0.borrow();
+            state.offset_at_fraction(item_ix, fraction, state.average_item_height())
+        };
+        self.scroll_to(place);
+        let mut state = self.0.borrow_mut();
+        if let Some(anchor) = state.scroll_anchor.as_mut() {
+            anchor.pending = None;
+        }
+        state.keep_fraction_until_measured();
     }
 
     /// marklore: returns `(delta_since_prev, current_top, current_gen)`.
@@ -1077,17 +1112,19 @@ impl ListState {
         }
         let avg = state.average_item_height();
         let mut delta = state.estimated_offset_at(&curr, avg) - state.estimated_offset_at(&prev, avg);
-        let ord = (curr.item_ix, curr.offset_in_item)
-            .partial_cmp(&(prev.item_ix, prev.offset_in_item));
-        match ord {
-            Some(std::cmp::Ordering::Greater) if delta <= px(0.) => {
-                delta = curr.offset_in_item.max(px(1.));
+        if prev.item_ix < count && curr.item_ix < count {
+            let ord = (curr.item_ix, curr.offset_in_item)
+                .partial_cmp(&(prev.item_ix, prev.offset_in_item));
+            match ord {
+                Some(std::cmp::Ordering::Greater) if delta <= px(0.) => {
+                    delta = curr.offset_in_item.max(px(1.));
+                }
+                Some(std::cmp::Ordering::Less) if delta >= px(0.) => {
+                    delta = (-prev.offset_in_item).min(px(-1.));
+                }
+                Some(std::cmp::Ordering::Equal) => delta = px(0.),
+                _ => {}
             }
-            Some(std::cmp::Ordering::Less) if delta >= px(0.) => {
-                delta = (-prev.offset_in_item).min(px(-1.));
-            }
-            Some(std::cmp::Ordering::Equal) => delta = px(0.),
-            _ => {}
         }
         (Some(delta), curr, curr_gen)
     }
@@ -1254,7 +1291,52 @@ fn replace_item_range(
 }
 
 impl StateInner {
+    pub(crate) fn item_fraction(
+        &self,
+        pos: ListOffset,
+        measured_only: bool,
+        fallback: Option<Pixels>,
+    ) -> Option<f32> {
+        let (_, _, item) = self.items.find::<Count, _>((), &Count(pos.item_ix), Bias::Right);
+        let item = item?;
+        let height = if measured_only {
+            item.size()?.height
+        } else {
+            item.size_hint().map(|s| s.height).or(fallback)?
+        };
+        (height > px(0.)).then(|| (pos.offset_in_item / height).clamp(0., 1.))
+    }
+
+    fn offset_at_fraction(&self, item_ix: usize, fraction: f32, avg: Pixels) -> ListOffset {
+        let count = self.items.summary().count;
+        if item_ix >= count {
+            return ListOffset {
+                item_ix: count,
+                offset_in_item: px(0.),
+            };
+        }
+        let (_, _, item) = self.items.find::<Count, _>((), &Count(item_ix), Bias::Right);
+        let height = item
+            .and_then(|item| item.size_hint())
+            .map_or(avg, |s| s.height);
+        ListOffset {
+            item_ix,
+            offset_in_item: height * fraction.clamp(0., 1.),
+        }
+    }
+
+    fn estimated_content_height(&self, avg: Pixels) -> Pixels {
+        let total = self.items.summary();
+        let padding = self.last_padding.unwrap_or_default();
+        total.height + avg * total.unknown_count as f32 + padding.top + padding.bottom
+    }
+
     fn estimated_offset_at(&self, pos: &ListOffset, avg: Pixels) -> Pixels {
+        let count = self.items.summary().count;
+        if count > 0 && pos.item_ix >= count {
+            let view = self.last_layout_bounds.unwrap_or_default().size.height;
+            return (self.estimated_content_height(avg) - view).max(px(0.));
+        }
         let mut cursor = self.items.cursor::<ListItemSummary>(());
         let before: ListItemSummary = cursor.summary(&Count(pos.item_ix), Bias::Right);
         // marklore: an item waiting to be measured again keeps its last
@@ -1319,20 +1401,20 @@ impl StateInner {
     /// as `remeasure` does. The same distance could be past the item's end,
     /// below the place a scroll up came from.
     fn keep_fraction_until_measured(&mut self) {
+        let Some(anchor) = self.scroll_anchor.filter(|anchor| anchor.pending.is_none()) else {
+            return;
+        };
+        let (_, _, item) = self
+            .items
+            .find::<Count, _>((), &Count(anchor.position.item_ix), Bias::Right);
+        if item.is_none_or(|item| item.size().is_some()) {
+            return;
+        }
         let avg = self.average_item_height();
-        let Some(anchor) = self.scroll_anchor.as_mut().filter(|anchor| anchor.pending.is_none()) else {
-            return;
-        };
-        let place = anchor.position;
-        let (_, _, item) = self.items.find::<Count, _>((), &Count(place.item_ix), Bias::Right);
-        let Some(item) = item.filter(|item| item.size().is_none()) else {
-            return;
-        };
-        let height = item.size_hint().map_or(avg, |size| size.height);
-        if height > px(0.) {
-            anchor.pending = Some(PendingScroll::Proportional(
-                (place.offset_in_item / height).clamp(0., 1.),
-            ));
+        if let Some(fraction) = self.item_fraction(anchor.position, false, Some(avg))
+            && let Some(anchor) = self.scroll_anchor.as_mut()
+        {
+            anchor.pending = Some(PendingScroll::Proportional(fraction));
         }
     }
 
@@ -1516,18 +1598,9 @@ impl StateInner {
                 (PendingScroll::Absolute(_), _) | (PendingScroll::Proportional(_), true) => {
                     Some(PendingScroll::Absolute(position.offset_in_item))
                 }
-                (PendingScroll::Proportional(_), false) => {
-                    let (_, _, item) =
-                        self.items
-                            .find::<Count, _>((), &Count(position.item_ix), Bias::Right);
-                    item.and_then(|item| item.size_hint())
-                        .filter(|size| size.height > px(0.))
-                        .map(|size| {
-                            PendingScroll::Proportional(
-                                (position.offset_in_item / size.height).clamp(0., 1.),
-                            )
-                        })
-                }
+                (PendingScroll::Proportional(_), false) => self
+                    .item_fraction(position, false, None)
+                    .map(PendingScroll::Proportional),
             });
         self.scroll_anchor = Some(ScrollAnchor {
             position,

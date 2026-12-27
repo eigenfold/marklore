@@ -175,22 +175,14 @@ pub(crate) fn defers_width_change(state: &mut StateInner) -> bool {
 
     // The item at the scroll top reflows too: keep the same fraction of it
     // above the viewport, as `remeasure` does.
-    if let Some(anchor) = state.scroll_anchor.as_mut()
+    if let Some(anchor) = state.scroll_anchor
         && anchor.pending.is_none()
         && !anchor.provisional
         && !anchor.pending_end
+        && let Some(fraction) = state.item_fraction(anchor.position, false, None)
+        && let Some(anchor) = state.scroll_anchor.as_mut()
     {
-        let mut cursor = old_items.cursor::<Count>(());
-        cursor.seek(&Count(anchor.position.item_ix), Bias::Right);
-        if let Some(item_size) = cursor
-            .item()
-            .and_then(|item| item.size_hint())
-            .filter(|item_size| item_size.height > px(0.))
-        {
-            anchor.pending = Some(PendingScroll::Proportional(
-                (anchor.position.offset_in_item / item_size.height).clamp(0., 1.),
-            ));
-        }
+        anchor.pending = Some(PendingScroll::Proportional(fraction));
     }
 
     state.items = SumTree::from_iter(

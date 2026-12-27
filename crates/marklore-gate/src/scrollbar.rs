@@ -51,6 +51,8 @@ const ALPHA_ACTIVE: f32 = 0.35;
 /// Hover/press tone ease duration.
 const TONE_FADE: Duration = Duration::from_millis(150);
 
+/// Tolerance in pixels for ignoring sub-pixel layout jitter at scroll ends.
+const SCROLL_EPS: f32 = 0.5;
 /// How far beyond the viewport `ListState` lays out items when not dragging the thumb.
 /// The pane now includes the former toolbar band, so reserve less offscreen space.
 pub(crate) const OVERDRAW: f32 = 720.0;
@@ -234,7 +236,7 @@ impl Scrollbar {
     /// The thumb pressed halfway down the track, the page following it.
     pub(crate) fn hold_for_test(&self, list: &ListState, smooth: &SmoothScroller) {
         set_overdraw(list, px(0.0));
-        smooth.hold_thumb(0.5);
+        smooth.hold_thumb(0.5, false);
         self.held.set(Some(Grab {
             dy: px(0.0),
             h: px(40.0),
@@ -273,6 +275,22 @@ impl gpui::Render for ScrollbarView {
                     // From where it was held the thumb follows that scroll.
                     sb.cancel(&list);
                     grab = None;
+                }
+                let max_scroll = (content - view).max(px(0.0));
+                if grab.is_some_and(|g| g.down && g.f >= 1.0)
+                    && !following.is_animating()
+                    && delta.is_some_and(|d| d >= px(-SCROLL_EPS))
+                    && following.drag_same_rows(&list)
+                    && max_scroll - offset > px(SCROLL_EPS)
+                {
+                    list.scroll_to_end();
+                    let scrolled_view = following.scrolled_view_id();
+                    window.on_next_frame(move |_, cx| {
+                        cx.notify(view_id);
+                        if let Some(v) = scrolled_view {
+                            cx.notify(v);
+                        }
+                    });
                 }
                 if grab.is_some_and(|g| !g.down) {
                     if following.is_animating() {
@@ -386,15 +404,18 @@ impl gpui::Render for ScrollbarView {
                             down: true,
                             glide: 0,
                         };
-                        smooth.hold_thumb(if on_thumb {
-                            // As a move back to this point will count it.
-                            g.under(ev.position.y, bounds)
-                        } else {
-                            // The press names a place in the whole page, so the
-                            // page counts from where it is in the whole.
-                            let (offset, content, view) = estimated_metrics(&list);
-                            advance_fraction(None, 0.0, f32::from(offset), f32::from(content), f32::from(view))
-                        });
+                        smooth.hold_thumb(
+                            if on_thumb {
+                                // As a move back to this point will count it.
+                                g.under(ev.position.y, bounds)
+                            } else {
+                                // The press names a place in the whole page, so the
+                                // page counts from where it is in the whole.
+                                let (offset, content, view) = estimated_metrics(&list);
+                                advance_fraction(None, 0.0, f32::from(offset), f32::from(content), f32::from(view))
+                            },
+                            !on_thumb,
+                        );
                         if on_thumb {
                             sb.held.set(Some(Grab { glide: smooth.generation(), ..g }));
                             cx.notify(view_id);
@@ -560,7 +581,9 @@ pub(crate) fn at_an_end(f: f32) -> bool {
 /// end (`None`: the list was filled anew). The page is then theirs, and the
 /// thumb follows it.
 fn scrolled_since(g: &Grab, glide: u64, delta: Option<Pixels>) -> bool {
-    let away = |d: Pixels| if g.f >= 1.0 { d < px(-0.5) } else { d > px(0.5) };
+    let away = |d: Pixels| {
+        if g.f >= 1.0 { d < px(-SCROLL_EPS) } else { d > px(SCROLL_EPS) }
+    };
     glide != g.glide || !g.down && at_an_end(g.f) && delta.is_none_or(away)
 }
 
