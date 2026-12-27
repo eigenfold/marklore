@@ -658,6 +658,12 @@ impl FootnoteIndex {
         num.checked_sub(1).and_then(|idx| self.entries.get(idx))
     }
 
+    /// The footnote whose definition (`[^label]: ...`) is block `block_ix`: that
+    /// block is not shown where it is but at the end of the note.
+    pub fn entry_by_def_block(&self, block_ix: usize) -> Option<&FootnoteEntry> {
+        self.entries.iter().find(|e| e.def_block == block_ix && !e.label.starts_with('^'))
+    }
+
     /// Resolves `"fn1"` or `"fn2"` to its `FootnoteEntry`.
     pub fn entry_by_anchor(&self, anchor: &str) -> Option<&FootnoteEntry> {
         let num: usize = anchor.strip_prefix("fn")?.parse().ok()?;

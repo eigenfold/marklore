@@ -272,6 +272,12 @@ fn render_footnotes_section_inner(
         .flex_col()
         .gap(px(fn_n * 0.28));
 
+    // A card opened for a definition goes to its footnote, and marks it.
+    let target = ctx
+        .target_path
+        .filter(|tp| tp.steps.is_empty())
+        .and_then(|tp| footnotes.entry_by_def_block(tp.block))
+        .map(|entry| entry.num);
     for entry in &footnotes.entries {
         let mut body_col = div().flex_1().min_w_0().flex().flex_col().gap(px(fn_n * 0.45));
         let backlink_inlines = || -> Vec<marklore_core::Inline> {
@@ -391,7 +397,11 @@ fn render_footnotes_section_inner(
                 .inset_0(),
             );
         }
-        list_col = list_col.child(row);
+        list_col = list_col.child(if target == Some(fn_num) {
+            wrap_preview_target(row.into_any_element(), ctx.align_pending, ctx.target_bounds, None)
+        } else {
+            row.into_any_element()
+        });
     }
     list_col.into_any_element()
 }
@@ -412,8 +422,8 @@ pub(crate) fn render_preview_block_with(
     )
 }
 
-/// The block a card was opened for: the card brings it, or the words found far
-/// down in it, to its top while `align_pending`, and `target_bounds` is where
+/// The block a card was opened for: the card brings it, or the hit it was opened
+/// for far down in it, to its top while `align_pending`, and `target_bounds` is where
 /// it was painted.
 pub(super) fn wrap_preview_target(
     el: AnyElement,
@@ -440,7 +450,7 @@ pub(super) fn wrap_preview_target(
                             let place_top = peek
                                 .as_ref()
                                 .and_then(|pk| pk.read(cx).loaded())
-                                .map_or(bounds.top(), |loaded| loaded.place_top(bounds.top(), vb));
+                                .map_or(bounds.top(), |loaded| loaded.place_top(bounds, vb));
                             let desired_top = place_top - px(space::S4);
                             if f32::from(desired_top - vb.origin.y).abs() > 1.0 {
                                 window.request_autoscroll(Bounds {

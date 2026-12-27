@@ -894,6 +894,179 @@ mod suite {
         }
     }
 
+    /// A card for `term` at `line` and `col`, counted from one.
+    #[cfg(feature = "shot")]
+    fn term_at(line: usize, col: usize, term: &str) -> PeekLocation {
+        PeekLocation::LineCol { line, col, terms: vec![term.into()], link_text: None, fallback_heading: None }
+    }
+
+    #[cfg(feature = "shot")]
+    fn show(path: &Path, peek: &gpui::Entity<super::super::NotePeek>, vcx: &mut gpui::VisualTestContext, to: PeekLocation) {
+        vcx.update(|_, cx| {
+            let req = row_preview(path, peek.entity_id(), to);
+            peek.update(cx, |pk, cx| pk.request(req, cx));
+        });
+        paint_preview(vcx);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_frame_of_the_mark_leaves_the_cards_rows_alone() {
+        use super::super::arrival::{Phase, worked};
+        use std::time::{Duration, Instant};
+        with_preview("frames", "# First\n\ntext\n", false, |path, peek, vcx| {
+            show(path, peek, vcx, PeekLocation::Anchor("first".into()));
+            // The card is in, and no longer painted for its own motion.
+            vcx.executor().advance_clock(crate::shell_style::motion::LINK_PREVIEW_CARD_IN * 2);
+            paint_preview(vcx);
+            let past = Instant::now();
+            vcx.update(|_, cx| {
+                peek.read(cx).arrival.phase.set(Phase::Playing(past + Duration::from_secs(60)));
+                peek.update(cx, |_, cx| cx.notify());
+            });
+            vcx.run_until_parked();
+            let count = || (worked::ROWS.with(|n| n.get()), worked::HITS.with(|n| n.get()));
+            let before = count();
+            assert!(before.0 > 0 && before.1 > 0, "{before:?}");
+            // One frame on the way, which asks for the next, and the last one.
+            for phase in [Phase::Playing(past + Duration::from_secs(60)), Phase::Playing(past - Duration::from_secs(2))] {
+                vcx.update(|w, cx| {
+                    let pk = peek.read(cx);
+                    let flats = &pk.loaded().expect("preview loaded").painted_flats;
+                    flats.borrow_mut().rows.clear();
+                    pk.arrival.phase.set(phase);
+                    assert!(w.simulate_next_frame(cx) > 0, "the mark asked for a frame");
+                });
+                vcx.run_until_parked();
+            }
+            vcx.update(|_, cx| {
+                let pk = peek.read(cx);
+                assert_eq!(pk.arrival.phase.get(), Phase::Still, "the mark was painted");
+                assert!(pk.loaded().unwrap().painted_flats.borrow().rows.is_empty(), "the rows were not");
+            });
+            assert_eq!(count(), before, "rows drawn and hits worked out");
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_card_goes_to_the_hit_it_was_opened_for_and_marks_the_others_too() {
+        let word = |r: usize| match r {
+            3 => "needle",
+            150 => "needle or needle",
+            _ => "x",
+        };
+        let rows: String = (0..200).map(|r| format!("| row {r} | {} |\n", word(r))).collect();
+        let text = format!("Before\n\n| a | b |\n|---|---|\n{rows}\nAfter\n");
+        with_preview("carried", &text, true, |path, peek, vcx| {
+            for (row, nth, marked) in [(3, 0, 1), (150, 0, 2), (150, 1, 2)] {
+                let (ix, line) = text.lines().enumerate().find(|(_, l)| l.contains(&format!("| row {row} |"))).unwrap();
+                let col = line.match_indices("needle").nth(nth).unwrap().0 + 1;
+                show(path, peek, vcx, term_at(ix + 1, col, "needle"));
+                vcx.update(|_, cx| {
+                    let loaded = peek.read(cx).loaded().expect("preview loaded");
+                    loaded.sync_flats();
+                    let hit = loaded.hit.as_ref().expect("the hit is carried");
+                    let cell = TextPath { cell: Some((row + 1, 1)), ..TextPath::top(1) };
+                    let from = word(row).match_indices("needle").nth(nth).unwrap().0;
+                    assert_eq!((&hit.path, hit.range.clone()), (&cell, from..from + "needle".len()));
+
+                    let view = loaded.list.viewport_bounds();
+                    let places = loaded.places_to_mark();
+                    assert_eq!(places.len(), marked, "row {row}: {places:?}");
+                    for place in places.iter() {
+                        assert!(place.at.top() >= view.top() && place.at.bottom() <= view.bottom(), "row {row}: {place:?}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_hit_in_the_folded_part_of_a_code_box_marks_the_box() {
+        let lines: String = (0..60)
+            .map(|n| match n {
+                1 => "let early = 1;\n",
+                50 => "let needle = 1;\n",
+                _ => "let x = 1;\n",
+            })
+            .collect();
+        let text = format!("Before\n\n```\n{lines}```\n\nAfter\n");
+        with_preview("folded", &text, true, |path, peek, vcx| {
+            // The largest text: the folded box is taller than the card.
+            crate::settings::set(crate::settings::Settings {
+                preview_size: crate::settings::PREVIEW_SIZE_MAX,
+                ..crate::settings::current()
+            });
+            for (term, hidden) in [("early", false), ("needle", true)] {
+                let line = text.lines().position(|l| l.contains(term)).unwrap() + 1;
+                show(path, peek, vcx, term_at(line, 1, term));
+                vcx.update(|_, cx| {
+                    let loaded = peek.read(cx).loaded().expect("preview loaded");
+                    loaded.sync_flats();
+                    let view = loaded.list.viewport_bounds();
+                    let block = loaded.target_bounds.get().expect("the box is painted");
+                    assert!(block.size.height > view.size.height, "{term}: {block:?} in {view:?}");
+                    let places = loaded.places_to_mark();
+                    assert_eq!(places.len(), 1, "{term}: {places:?}");
+                    assert_eq!(places[0].at == block, hidden, "{term}: {places:?}");
+                    assert_eq!(places[0].code, !hidden, "{term}");
+                    assert!(block.top() >= view.top(), "{term}: the card stands at the top of the box");
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_hit_the_fold_hides_leaves_the_others_in_sight_marked() {
+        let lines: String = (0..60).map(|n| if matches!(n, 1 | 50) { "let needle = 1;\n" } else { "let x = 1;\n" }).collect();
+        let text = format!("Before\n\n```\n{lines}```\n\nAfter\n");
+        with_preview("folded-too", &text, true, |path, peek, vcx| {
+            let line = text.lines().count() - text.lines().rev().position(|l| l.contains("needle")).unwrap();
+            show(path, peek, vcx, term_at(line, "let ".len() + 1, "needle"));
+            vcx.update(|_, cx| {
+                let loaded = peek.read(cx).loaded().expect("preview loaded");
+                loaded.sync_flats();
+                let hit = loaded.hit.as_ref().expect("the hit is carried");
+                assert_eq!(Some(hit.range.start), loaded.doc.flat(&hit.path).unwrap().text.rfind("needle"));
+                let block = loaded.target_bounds.get().expect("the box is painted");
+                let places = loaded.places_to_mark();
+                assert_eq!(places.len(), 2, "{places:?}");
+                assert!(places.iter().any(|p| p.at == block && !p.code), "the box: {places:?}");
+                let seen = places.iter().find(|p| p.code).expect("the hit in sight");
+                assert!(block.contains(&seen.at.center()), "{seen:?} in {block:?}");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_hit_in_a_footnotes_definition_marks_the_footnote_at_the_end() {
+        let words: String = (0..60).map(|n| format!("Paragraph {n}\n\n")).collect();
+        let text = format!("Word[^a] and[^b] here\n\n[^a]: The needle\n\n[^b]: Another\n\n{words}");
+        with_preview("footnote", &text, true, |path, peek, vcx| {
+            show(path, peek, vcx, term_at(3, text.lines().nth(2).unwrap().find("needle").unwrap() + 1, "needle"));
+            vcx.update(|_, cx| {
+                let loaded = peek.read(cx).loaded().expect("preview loaded");
+                loaded.sync_flats();
+                assert_eq!(loaded.target_block, Some(1));
+                let row = loaded.target_row().expect("the footnotes are shown");
+                assert_eq!(Some(row), loaded.last_visible);
+                let view = loaded.list.viewport_bounds();
+                let places = loaded.places_to_mark();
+                assert_eq!(places.len(), 1, "{places:?}");
+                let at = places[0].at;
+                assert_eq!(Some(at), loaded.target_bounds.get());
+                let flats = loaded.painted_flats.borrow();
+                let (_, last, ..) = flats.rows.iter().find(|(p, ..)| p.block == row).expect("the last paragraph is painted");
+                assert!(at.top() >= last.bottom(), "{at:?} below {last:?}");
+                assert!(at.top() >= view.top() && at.bottom() <= view.bottom(), "{at:?} in {view:?}");
+            });
+        });
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn a_block_with_no_text_laid_out_is_marked_whole() {

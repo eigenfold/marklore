@@ -301,6 +301,8 @@ pub(crate) struct PaintedFlats {
     pub(super) laid: Vec<PaintedFlat>,
     /// The rows painted since the last `moved`: their older records are gone.
     fresh: HashSet<usize>,
+    /// Another number whenever `rows` are others, or elsewhere.
+    pub(super) rev: u64,
 }
 
 impl PaintedFlats {
@@ -310,6 +312,14 @@ impl PaintedFlats {
             self.rows.retain(|(p, ..)| p.block != block);
         }
         self.rows.push(flat);
+        self.rev += 1;
+    }
+
+    /// Drops the texts of the blocks that are not `held` any more.
+    pub(super) fn keep(&mut self, held: impl Fn(usize) -> bool) {
+        let before = self.rows.len();
+        self.rows.retain(|(p, ..)| held(p.block));
+        self.rev += u64::from(self.rows.len() != before);
     }
 
     /// The list scrolled down by `dy` (`None`: its rows are others now) and
@@ -317,11 +327,13 @@ impl PaintedFlats {
     pub(crate) fn moved(&mut self, dy: Option<Pixels>, held: Range<usize>) {
         self.fresh.clear();
         self.laid.clear();
-        self.rows.retain(|(p, ..)| dy.is_some() && held.contains(&p.block));
+        self.keep(|block| dy.is_some() && held.contains(&block));
+        let Some(dy) = dy.filter(|dy| *dy != px(0.0)) else { return };
         for (_, bounds, _, shown) in &mut self.rows {
-            bounds.origin.y -= dy.unwrap_or(px(0.0));
-            shown.origin.y -= dy.unwrap_or(px(0.0));
+            bounds.origin.y -= dy;
+            shown.origin.y -= dy;
         }
+        self.rev += 1;
     }
 }
 

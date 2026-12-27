@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod suite {
     use super::super::*;
+    use marklore_core::RawKind;
 
     /// Maps a byte offset in `text` to `(block_ix, fraction_within_block)`.
     pub fn source_to_block(doc: &Document, text: &str, byte: usize) -> (usize, f32) {
@@ -294,7 +295,7 @@ mod suite {
             ("- \n- _b_\n", vec![Step::List(0, 0)], 0, "- ".len()),
             ("- a\n\n  - \n", vec![Step::List(0, 1), Step::List(0, 0)], 0, "- a\n\n  - ".len()),
             ("> - \n> - _b_\n", vec![Step::Quote(0), Step::List(0, 0)], 0, "> - ".len()),
-            // In a column, where the mapping knows no text.
+            // In a column, whose text is mapped on its own.
             (columns, vec![Step::Column(1, 0)], 2, columns.find("right").unwrap() + 2),
         ] {
             for eol in ["\n", "\r\n"] {

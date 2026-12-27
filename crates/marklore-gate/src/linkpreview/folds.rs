@@ -4,8 +4,21 @@
 use gpui::{Context, Window};
 use marklore_core::edit::TextPath;
 
-use super::NotePeek;
+use super::{NotePeek, PreviewLoaded};
 use crate::motion::{self, FoldKey};
+
+impl PreviewLoaded {
+    /// Row `block` shows other texts now. Those folded away paint nothing that would replace them.
+    pub(super) fn row_changed(&self, block: usize) {
+        self.painted_flats.borrow_mut().keep(|b| b != block);
+        if self.target_row() == Some(block) {
+            self.target_bounds.set(None);
+        }
+        if block < self.list.item_count() {
+            self.list.remeasure_items(block..block + 1);
+        }
+    }
+}
 
 impl NotePeek {
     pub(crate) fn toggle_section(&mut self, s: usize, cx: &mut Context<Self>) {
@@ -20,7 +33,7 @@ impl NotePeek {
             loaded.user_scrolled.set(true);
             loaded.align_pending.set(false);
             // Rows folded away paint nothing that would replace their texts.
-            loaded.painted_flats.borrow_mut().rows.clear();
+            loaded.painted_flats.borrow_mut().keep(|_| false);
             loaded.target_bounds.set(None);
             loaded.list.remeasure();
             cx.notify();

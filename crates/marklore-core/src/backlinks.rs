@@ -13,6 +13,7 @@ use crate::doc::Document;
 use crate::edit::TextPath;
 use crate::i18n::t;
 use crate::model::{Block, RawKind};
+use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
     find_destinations, parse_destination, rewrite_destination, splice_byte_edits, unescape_md_punct,
     DestKind, InlineSpan, RewriteResult,
@@ -1231,69 +1232,69 @@ fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
     at + off
 }
 
-/// How many links the reader shows before byte `at` of `source`, the source of
-/// one span (`raw` its kind), of the links `Flat::link_ranges` gives for the
-/// texts of its blocks: the reader is asked with a mark put in at `at`.
-fn links_before(doc: &Document, source: &str, raw: Option<RawKind>, at: usize) -> usize {
-    const MARK: char = '\u{FDD0}';
-    let source = format!("{}{MARK}{}", &source[..at], &source[at..]);
-    let defs = doc.ref_defs_arc();
-    let blocks = match raw {
-        Some(kind) => vec![Block::Raw { source, kind }],
-        None => crate::read::with_ref_defs_arc(defs, || crate::read::parse_blocks(&source)),
-    };
-    let marked = Document::from_blocks_with_refs(blocks, std::sync::Arc::clone(defs));
-    let paths: Vec<TextPath> = (0..marked.blocks.len()).flat_map(|b| marked.places_in(b)).collect();
-    let mut before = 0;
-    for flat in paths.iter().filter_map(|p| marked.flat(p)) {
-        let links = flat.link_ranges();
-        if let Some(mark) = flat.text.find(MARK) {
-            return before + links.iter().filter(|(r, _)| r.start < mark).count();
-        }
-        before += links.len();
-    }
-    // In what is not shown (the address of a link).
-    0
+/// Where a 1-based `(line, col)` source position is in the note as it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineColPlace {
+    /// The top-level block holding it.
+    pub block: usize,
+    /// How many links of that block start before it.
+    pub links: usize,
+    /// The text it stands in and the byte there; `None` where the reader shows
+    /// nothing for it (the address of a link, the sign that starts a heading).
+    pub at: Option<(TextPath, usize)>,
 }
 
 /// The top-level block holding a 1-based `(line, col)` source position, and
 /// how many links of that block start before it, so the caret can be put on
 /// the link a backlink entry points at (Electron's `#L…C…` jump).
 pub fn line_col_target(doc: &Document, source: &str, line: usize, col: usize) -> Option<(usize, usize)> {
+    line_col_place(doc, source, line, col).map(|place| (place.block, place.links))
+}
+
+/// The place of a 1-based `(line, col)` source position, found where the texts of
+/// the note stand in its source (`srcmap`).
+pub fn line_col_place(doc: &Document, source: &str, line: usize, col: usize) -> Option<LineColPlace> {
     if doc.blocks.is_empty() || line == 0 {
         return None;
     }
     let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let byte_at = line_col_byte(text, line, col);
-    let spans = crate::read::split(text);
-    let mut slot_to_block: HashMap<usize, usize> = HashMap::new();
-    for (bix, entry) in doc.blocks.iter().enumerate() {
-        if let Some(orig) = entry.origin {
-            slot_to_block.entry(orig).or_insert(bix);
-        }
-    }
-    // A span the reader splits into several blocks takes several slots
-    // (`Document::open`), so slots are counted, not spans.
-    let mut slot = 0usize;
-    for (six, sp) in spans.iter().enumerate() {
-        let slots_here = match sp.raw {
-            Some(_) => 1,
-            None => crate::read::parse_blocks(&text[sp.from..sp.to]).len().max(1),
-        };
-        if byte_at <= sp.to || six + 1 == spans.len() {
-            let Some(&bix) = slot_to_block.get(&slot) else {
-                slot += slots_here;
-                continue;
+    let byte = source.len() - text.len() + line_col_byte(text, line, col);
+    let ranges = block_source_ranges(doc, source);
+    // Between two blocks it is the next one's, past the last one that one's.
+    let after = ranges.partition_point(|r| r.start <= byte);
+    let near = match after.checked_sub(1) {
+        Some(b) if byte <= ranges[b].end => b,
+        _ => after.min(ranges.len() - 1),
+    };
+    let (leaves, _) = map_block(doc, source, &ranges, near)?;
+    // The character it is in, or else the end of the one before it: at the sign
+    // that starts a link, or the end of a text.
+    let at = leaves
+        .iter()
+        .find_map(|l| l.glyphs.iter().find(|(_, s)| s.contains(&byte)).map(|(shown, _)| (l.path.clone(), shown.start)))
+        .or_else(|| {
+            let ends = |l: &MappedLeaf| l.glyphs.iter().find(|(_, s)| s.end == byte).map(|(shown, _)| shown.end);
+            leaves.iter().find_map(|l| Some((l.path.clone(), ends(l)?)))
+        });
+    let block = match &at {
+        Some((path, _)) => path.block,
+        None => leaves
+            .iter()
+            .find(|l| l.glyphs.last().is_some_and(|(_, s)| s.start >= byte))
+            .map_or(near, |l| l.path.block),
+    };
+    let links = leaves
+        .iter()
+        .filter(|l| l.path.block == block)
+        .map(|l| {
+            let starts_before = |link: &Range<usize>| {
+                let first = l.glyphs.partition_point(|(shown, _)| shown.start < link.start);
+                l.glyphs.get(first).is_some_and(|(_, s)| s.start < byte)
             };
-            let at = byte_at.clamp(sp.from, sp.to) - sp.from;
-            return Some((bix, links_before(doc, &text[sp.from..sp.to], sp.raw, at)));
-        }
-        slot += slots_here;
-    }
-    // Fallback: locate by line offset ratio
-    let total_lines = text.lines().count().max(1);
-    let ix = ((line - 1) * doc.blocks.len()) / total_lines;
-    Some((ix.min(doc.blocks.len() - 1), 0))
+            doc.flat(&l.path).map_or(0, |flat| flat.link_ranges().iter().filter(|(r, _)| starts_before(r)).count())
+        })
+        .sum();
+    Some(LineColPlace { block, links, at })
 }
 
 /// Returns a short display label for any top-level block (`src/backlinks.js::blockLabel`),
@@ -1729,6 +1730,99 @@ mod tests {
         // Past the end of a line clamps to it; past the end of the note, the last block.
         assert_eq!(line_col_target(&doc, src, 3, 500).map(|t| t.0), Some(1));
         assert_eq!(line_col_target(&doc, src, 99, 1).map(|t| t.0), Some(last));
+    }
+
+    /// The first text of `block` holding `word`, and where it is there.
+    fn word_in(doc: &Document, block: usize, word: &str) -> Option<(TextPath, usize)> {
+        doc.texts_in(block).into_iter().find_map(|(path, flat)| flat.text.find(word).map(|at| (path, at)))
+    }
+
+    #[test]
+    fn a_position_in_the_source_is_placed_in_the_text_that_shows_it() {
+        let src = "# One\n\nsee **the** [here](a.md) word\n\n- a\n- b\n  - deep word\n\n| k | v |\n|---|---|\n| word | x |\n| y | **the** word |\n\n```rs\nlet a;\nlet word;\n```\n";
+        let doc = Document::open(src);
+        let place = |line: usize, col: usize| line_col_place(&doc, src, line, col).unwrap();
+        // The word after the marks and the address, which the text has not.
+        assert_eq!(place(3, 26).at, word_in(&doc, 1, "word"));
+        assert_eq!((place(3, 26).block, place(3, 26).links), (1, 1));
+        assert_eq!(place(7, 10).at, word_in(&doc, 2, "word"));
+        // The word of its own row, though an earlier row has it too.
+        let (path, at) = place(12, 15).at.unwrap();
+        assert_eq!((path.block, path.cell, at), (3, Some((2, 1)), 4));
+        assert_eq!(place(16, 5).at, word_in(&doc, 4, "word"));
+        // The address of a link and the sign of a heading are not shown.
+        assert_eq!((place(3, 21).block, place(3, 21).at), (1, None));
+        assert_eq!((place(1, 1).block, place(1, 1).at), (0, None));
+    }
+
+    #[test]
+    fn a_note_that_has_the_mark_itself_is_still_placed() {
+        // The character itself, and an entity that stands for it.
+        for own in ["\u{FDD0}", "&#xFDD0;", "\u{FDD0} &#xFDD1;"] {
+            let src = format!("{own} [a](x.md) and [a](x.md)\n");
+            let doc = Document::open(&src);
+            let second = src.rfind('[').unwrap();
+            let col = src[..second].encode_utf16().count() + 1;
+            let place = line_col_place(&doc, &src, 1, col).unwrap();
+            let text = doc.flat(&TextPath::top(0)).unwrap().text;
+            assert_eq!((place.block, place.links), (0, 1), "{own}");
+            assert_eq!(place.at, Some((TextPath::top(0), text.rfind('a').unwrap())), "{own}");
+        }
+    }
+
+    /// The place of the last `word` in the first text of `src`.
+    fn place_of_last(src: &str, word: &str) -> (LineColPlace, Option<(TextPath, usize)>) {
+        let doc = Document::open(src);
+        let before = &src[..src.rfind(word).unwrap()];
+        let line_start = before.rfind('\n').map_or(0, |k| k + 1);
+        let col = before[line_start..].encode_utf16().count() + 1;
+        let place = line_col_place(&doc, src, before.matches('\n').count() + 1, col).unwrap();
+        let (path, flat) = doc.texts_in(0).into_iter().next().unwrap();
+        (place, flat.text.rfind(word).map(|at| (path, at)))
+    }
+
+    #[test]
+    fn a_word_is_placed_where_the_definitions_of_the_note_make_it_a_link() {
+        // The definition is at the end of the note, out of the paragraph.
+        let text = "needle in words\nand then [needle] in a link";
+        let src = format!("{text}\n\n[needle]: a.md\n");
+        let doc = Document::open(&src);
+        let shown = doc.flat(&TextPath::top(0)).unwrap().text;
+        let second = (TextPath::top(0), shown.rfind("needle").unwrap());
+        assert_ne!(second.1, 0);
+        assert_eq!(line_col_place(&doc, &src, 2, 11).unwrap().at, Some(second));
+        assert_eq!(line_col_place(&doc, &src, 1, 1).unwrap().at, Some((TextPath::top(0), 0)));
+    }
+
+    #[test]
+    fn a_word_after_an_object_or_an_escape_is_placed() {
+        for src in [
+            "word[^1] and word\n\n[^1]: note\n",
+            "word $a|b$ and \\(c\\) and word\n",
+            "word \\*x\\* &amp; `code` and word\n",
+            "word ![word](a.png) and word\n",
+        ] {
+            let (place, shown) = place_of_last(src, "word");
+            assert!(shown.as_ref().is_some_and(|(_, at)| *at > 0), "{src}");
+            assert_eq!(place.at, shown, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_word_in_a_column_is_placed_in_that_column() {
+        let src = "<div class=\"columns\">\n<div class=\"column\">\n\nword\n\n</div>\n<div class=\"column\">\n\na word\n\n</div>\n</div>\n";
+        for src in [src.to_string(), src.replace('\n', "\r\n")] {
+            let place = line_col_place(&Document::open(&src), &src, 9, 3).unwrap();
+            let path = TextPath { block: 0, steps: vec![crate::edit::Step::Column(1, 0)], cell: None };
+            assert_eq!(place.at, Some((path, 2)), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_is_counted_in_a_text_of_any_characters() {
+        let own: String = ('\u{FDD0}'..='\u{FDEF}').collect();
+        let (place, _) = place_of_last(&format!("{own} [a](x.md) and [a](x.md)\n"), "[a]");
+        assert_eq!((place.block, place.links), (0, 1));
     }
 
     #[test]

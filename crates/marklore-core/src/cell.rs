@@ -430,6 +430,26 @@ impl Document {
         out
     }
 
+    /// The text of every place of `places_in(block)`, each table parsed once.
+    pub fn texts_in(&self, block: usize) -> Vec<(TextPath, Flat)> {
+        let mut table: Option<(TextPath, Vec<Vec<Flat>>)> = None;
+        let mut out = Vec::new();
+        for place in self.places_in(block) {
+            let flat = match place.cell {
+                None => self.flat(&place),
+                Some((row, col)) => {
+                    let of = table_of(&place);
+                    if table.as_ref().is_none_or(|(read, _)| *read != of) {
+                        table = self.table_cell_flats(&of).map(|cells| (of, cells));
+                    }
+                    table.as_ref().and_then(|(_, cells)| cells.get(row)?.get(col).cloned())
+                }
+            };
+            out.extend(flat.map(|flat| (place, flat)));
+        }
+        out
+    }
+
     /// The cells of the table at `table` as Electron's tree holds them now.
     fn cells_now(&self, table: &TextPath) -> Option<Vec<Vec<Vec<Inline>>>> {
         let source = self.table_source(table)?;

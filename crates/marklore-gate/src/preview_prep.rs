@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use gpui::{ListOffset, Pixels, px};
-use marklore_core::backlinks::{block_for_line_col, line_col_target, parse_line_col_anchor};
+use marklore_core::backlinks::{block_for_line_col, line_col_place, parse_line_col_anchor};
 use marklore_core::edit::{ATOM, Flat, Step, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::preview_scan::{self, LineStarts, PreviewSlice, ScanResult};
@@ -21,6 +21,7 @@ use crate::sections::{self, Place};
 use crate::shell_style::space;
 
 use super::PeekLocation;
+use super::render::path_matches_hit;
 
 pub(super) const PREVIEW_HINT_COL_W: f32 = 512.0;
 
@@ -72,10 +73,24 @@ pub(crate) enum PeekHitHighlight {
     },
 }
 
+/// Words or a link found: the text they are in, with its cell in a table, and
+/// their place there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeekHit {
+    pub path: TextPath,
+    pub range: Range<usize>,
+}
+
+/// All that is marked in the card's texts, by the text: words, links, or the
+/// whole of one text.
+pub(super) type Hits = HashMap<TextPath, Vec<Range<usize>>>;
+
 #[derive(Clone)]
 pub(super) struct ResolvedLoc {
     pub path: Option<TextPath>,
     pub hit_highlight: Option<Arc<PeekHitHighlight>>,
+    /// Of the hits, the one the card is opened for.
+    pub hit: Option<PeekHit>,
     pub status: String,
 }
 
@@ -106,6 +121,8 @@ pub(super) struct PreparedPreview {
     pub target_path: Option<TextPath>,
     pub target_block: Option<usize>,
     pub hit_highlight: Option<Arc<PeekHitHighlight>>,
+    pub hit: Option<PeekHit>,
+    pub hits: Hits,
     pub status: String,
     pub details_folds: HashMap<TextPath, bool>,
     pub hints: Vec<Pixels>,
@@ -485,6 +502,33 @@ pub(crate) fn find_inline_hit_ranges(flat: &Flat, highlight: &PeekHitHighlight) 
     merge_ranges(out)
 }
 
+/// What a card opened for the block at `target` marks in its texts: the words
+/// or the link of `highlight`, or without them all of the text of that place.
+pub(super) fn hits_in(doc: &Document, target: &TextPath, highlight: Option<&PeekHitHighlight>) -> Vec<PeekHit> {
+    #[cfg(test)]
+    super::arrival::worked::HITS.with(|n| n.set(n.get() + 1));
+    let Some(highlight) = highlight else {
+        let text = doc.flat(target).filter(|_| doc.code_at(target).is_none()).map(|flat| flat.text);
+        return text
+            .filter(|text| text.chars().any(|c| c != ATOM && !c.is_whitespace()))
+            .map(|text| PeekHit { path: target.clone(), range: 0..text.len() })
+            .into_iter()
+            .collect();
+    };
+    let in_cell = match highlight {
+        PeekHitHighlight::Backlink { cell, .. } => *cell,
+        PeekHitHighlight::Terms(_) => None,
+    };
+    let mut out = Vec::new();
+    for (path, flat) in doc.texts_in(target.block) {
+        if path_matches_hit(&path, target) && (in_cell.is_none() || path.cell == in_cell) {
+            let ranges = find_inline_hit_ranges(&flat, highlight);
+            out.extend(ranges.into_iter().map(|range| PeekHit { path: path.clone(), range }));
+        }
+    }
+    out
+}
+
 fn location_cache_key(location: &PeekLocation, draft: bool) -> String {
     match location {
         PeekLocation::Top => format!("{draft}|top"),
@@ -602,6 +646,85 @@ fn find_fallback_heading(doc: &Document, heading: &str) -> Option<TextPath> {
     crate::links::find_anchor_path(doc, leaf).map(|(p, _)| p)
 }
 
+/// The words a card is opened for: the terms searched, or else the link's text.
+fn needles_of<'a>(terms: &'a [String], link_text: Option<&'a str>) -> Vec<&'a str> {
+    if terms.is_empty() {
+        link_text.filter(|s| !s.is_empty()).into_iter().collect()
+    } else {
+        terms.iter().map(String::as_str).filter(|s| !s.is_empty()).collect()
+    }
+}
+
+fn highlight_of(
+    terms: &[String],
+    link_text: Option<&str>,
+    link_ordinal: Option<usize>,
+    cell: Option<(usize, usize)>,
+) -> Option<Arc<PeekHitHighlight>> {
+    if !terms.is_empty() {
+        return Some(Arc::new(PeekHitHighlight::Terms(terms.to_vec())));
+    }
+    (link_text.is_some() || link_ordinal.is_some()).then(|| {
+        Arc::new(PeekHitHighlight::Backlink { link_text: link_text.map(str::to_string), link_ordinal, cell })
+    })
+}
+
+/// The source of the footnote definition that block `block_ix` is.
+fn footnote_def_at(doc: &Document, block_ix: usize) -> Option<&str> {
+    match &doc.blocks.get(block_ix)?.block {
+        Block::Raw { source, .. } if marklore_core::footnotes::parse_footnote_def(source).is_some() => {
+            Some(source.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Where a card goes for `line` and `col` of `src`, the source of `doc`, with
+/// the hit that is there; `None` when the words are not in that block.
+fn resolve_line_col(
+    doc: &Document,
+    src: &str,
+    line: usize,
+    col: usize,
+    terms: &[String],
+    link_text: Option<&str>,
+) -> Option<ResolvedLoc> {
+    let place = line_col_place(doc, src, line, col)?;
+    let needles = needles_of(terms, link_text);
+    let status = String::new();
+    // Shown at the end of the note, and marked there as one.
+    if let Some(def) = footnote_def_at(doc, place.block) {
+        return (needles.is_empty() || flat_contains_any(def, &needles)).then(|| ResolvedLoc {
+            path: Some(TextPath::top(place.block)),
+            hit_highlight: highlight_of(terms, link_text, None, None),
+            hit: None,
+            status,
+        });
+    }
+    if !terms.is_empty()
+        && let Some((path, at)) = &place.at
+        && let Some(flat) = doc.flat(path)
+        && let Some(hit_highlight) = highlight_of(terms, None, None, None)
+        && let Some(range) = find_inline_hit_ranges(&flat, &hit_highlight).into_iter().find(|r| r.end > *at)
+    {
+        return Some(ResolvedLoc {
+            path: Some(strip_cell(path.clone())),
+            hit_highlight: Some(hit_highlight),
+            hit: Some(PeekHit { path: path.clone(), range }),
+            status,
+        });
+    }
+    let (path, link_ordinal) = match block_path_for_needles(doc, place.block, &needles, Some(place.links)) {
+        Some(found) => found,
+        None if needles.is_empty() => (TextPath::top(place.block), Some(place.links)),
+        None => return None,
+    };
+    let hit_highlight = highlight_of(terms, link_text, link_ordinal, path.cell);
+    let path = strip_cell(path);
+    let hit = hits_in(doc, &path, hit_highlight.as_deref()).into_iter().next();
+    Some(ResolvedLoc { path: Some(path), hit_highlight, hit, status })
+}
+
 pub(super) fn resolve_preview_location(
     doc: &Document,
     source: Option<&str>,
@@ -624,7 +747,7 @@ pub(super) fn resolve_preview_location(
         String::new()
     };
     let resolved = match location {
-        PeekLocation::Top => ResolvedLoc { path: None, hit_highlight: None, status },
+        PeekLocation::Top => ResolvedLoc { path: None, hit_highlight: None, hit: None, status },
         PeekLocation::Anchor(anchor) => {
             let (path, st) = resolve_preview_target_inner(
                 doc,
@@ -634,7 +757,7 @@ pub(super) fn resolve_preview_location(
                 draft,
                 anchor_cache,
             );
-            ResolvedLoc { path, hit_highlight: None, status: st }
+            ResolvedLoc { path, hit_highlight: None, hit: None, status: st }
         }
         PeekLocation::LineCol {
             line,
@@ -643,51 +766,22 @@ pub(super) fn resolve_preview_location(
             link_text,
             fallback_heading,
         } => {
-            let needles: Vec<&str> = if !terms.is_empty() {
-                terms.iter().map(String::as_str).filter(|s| !s.is_empty()).collect()
-            } else {
-                link_text.as_deref().filter(|s| !s.is_empty()).into_iter().collect()
-            };
-            let make_hl = |ord: Option<usize>, cell: Option<(usize, usize)>| -> Option<Arc<PeekHitHighlight>> {
-                if !terms.is_empty() {
-                    Some(Arc::new(PeekHitHighlight::Terms(terms.clone())))
-                } else if link_text.is_some() || ord.is_some() {
-                    Some(Arc::new(PeekHitHighlight::Backlink {
-                        link_text: link_text.clone(),
-                        link_ordinal: ord,
-                        cell,
-                    }))
-                } else {
-                    None
-                }
-            };
+            let link_text = link_text.as_deref();
+            let needles = needles_of(terms, link_text);
             let src = source.unwrap_or("");
-            let starts = LineStarts::new(src);
-            let direct = (*line > 0 && starts.line_col_in_range(src, *line, *col))
-                .then(|| line_col_target(doc, src, *line, *col))
+            let there = (*line > 0 && LineStarts::new(src).line_col_in_range(src, *line, *col))
+                .then(|| resolve_line_col(doc, src, *line, *col, terms, link_text))
                 .flatten();
-            if let Some((bix, ord)) = direct {
-                if let Some((tp, local_ord)) = block_path_for_needles(doc, bix, &needles, Some(ord)) {
-                    let hit_highlight = make_hl(local_ord, tp.cell);
-                    ResolvedLoc { path: Some(strip_cell(tp)), hit_highlight, status }
-                } else if needles.is_empty() {
-                    ResolvedLoc { path: Some(TextPath::top(bix)), hit_highlight: make_hl(Some(ord), None), status }
-                } else if let Some(tp) = search_doc_for_needles(doc, &needles) {
-                    append_status(&mut status, marklore_core::i18n::t("文件已变动，已定位到匹配内容"));
-                    ResolvedLoc { path: Some(tp), hit_highlight: make_hl(None, None), status }
-                } else if let Some(tp) = fallback_heading.as_deref().and_then(|h| find_fallback_heading(doc, h)) {
-                    append_status(&mut status, marklore_core::i18n::t("原位置已变动，已定位到最近小节"));
-                    ResolvedLoc { path: Some(tp), hit_highlight: None, status }
-                } else {
-                    append_status(&mut status, marklore_core::i18n::t("原位置已不存在，显示开头"));
-                    ResolvedLoc { path: None, hit_highlight: None, status }
-                }
-            } else if let Some(tp) = search_doc_for_needles(doc, &needles) {
+            if let Some(there) = there {
+                ResolvedLoc { status, ..there }
+            } else if let Some(path) = search_doc_for_needles(doc, &needles) {
                 append_status(&mut status, marklore_core::i18n::t("文件已变动，已定位到匹配内容"));
-                ResolvedLoc { path: Some(tp), hit_highlight: make_hl(None, None), status }
-            } else if let Some(tp) = fallback_heading.as_deref().and_then(|h| find_fallback_heading(doc, h)) {
+                let hit_highlight = highlight_of(terms, link_text, None, None);
+                let hit = hits_in(doc, &path, hit_highlight.as_deref()).into_iter().next();
+                ResolvedLoc { path: Some(path), hit_highlight, hit, status }
+            } else if let Some(path) = fallback_heading.as_deref().and_then(|h| find_fallback_heading(doc, h)) {
                 append_status(&mut status, marklore_core::i18n::t("原位置已变动，已定位到最近小节"));
-                ResolvedLoc { path: Some(tp), hit_highlight: None, status }
+                ResolvedLoc { path: Some(path), hit_highlight: None, hit: None, status }
             } else {
                 let msg = if needles.is_empty() && fallback_heading.is_none() {
                     marklore_core::i18n::t("行列锚点超出文档范围，显示开头")
@@ -695,7 +789,7 @@ pub(super) fn resolve_preview_location(
                     marklore_core::i18n::t("原位置已不存在，显示开头")
                 };
                 append_status(&mut status, msg);
-                ResolvedLoc { path: None, hit_highlight: None, status }
+                ResolvedLoc { path: None, hit_highlight: None, hit: None, status }
             }
         }
     };
@@ -760,13 +854,16 @@ fn finish_prepared_from_bundle(
     path: PathBuf,
     library_root: Option<&Path>,
     bundle: PreviewBundle,
-    target_path: Option<TextPath>,
-    hit_highlight: Option<Arc<PeekHitHighlight>>,
-    status: String,
+    resolved: ResolvedLoc,
     hints: Vec<Pixels>,
     timing: (f64, f64, f64, f64, bool, bool),
 ) -> PreparedPreview {
+    let ResolvedLoc { path: target_path, hit_highlight, hit, status } = resolved;
     let target_block = target_path.as_ref().map(|p| p.block);
+    let mut hits = Hits::new();
+    for hit in target_path.iter().flat_map(|tp| hits_in(&bundle.doc, tp, hit_highlight.as_deref())) {
+        hits.entry(hit.path).or_default().push(hit.range);
+    }
     let mut details_folds = HashMap::new();
     if let Some(tp) = &target_path {
         for fp in crate::links::enclosing_details_paths(tp) {
@@ -791,6 +888,8 @@ fn finish_prepared_from_bundle(
         target_path,
         target_block,
         hit_highlight,
+        hit,
+        hits,
         status,
         details_folds,
         hints,
@@ -929,9 +1028,7 @@ pub(super) fn prepare_preview_payload(
         path,
         library_root,
         bundle,
-        resolved.path,
-        resolved.hit_highlight,
-        resolved.status,
+        resolved,
         hints,
         (
             read_ms,
@@ -1008,9 +1105,7 @@ pub(super) fn prepare_live_preview_payload(
         path,
         library_root,
         bundle,
-        resolved.path,
-        resolved.hit_highlight,
-        resolved.status,
+        resolved,
         hints,
         (0.0, parse_ms.max(0.0), resolve_ms, built_hints_ms, cache_hit, off_ui_thread),
     )
@@ -1061,9 +1156,7 @@ pub(super) fn try_cached_disk_preview(
         path.to_path_buf(),
         library_root,
         cached.clone(),
-        resolved.path,
-        resolved.hit_highlight,
-        resolved.status,
+        resolved,
         hints,
         (0.0, 0.0, resolve_ms, 0.0, true, false),
     ))
@@ -1125,48 +1218,31 @@ fn build_partial_slice_preview(
             _ => ResolvedLoc {
                 path: None,
                 hit_highlight: None,
+                hit: None,
                 status: marklore_core::i18n::t("行列锚点超出文档范围，显示开头").to_string(),
             },
         }
     } else {
         match location {
-            PeekLocation::Top => ResolvedLoc { path: None, hit_highlight: None, status: String::new() },
+            PeekLocation::Top => ResolvedLoc { path: None, hit_highlight: None, hit: None, status: String::new() },
             PeekLocation::LineCol { line, col, terms, link_text, .. } => {
                 let rel_line = line.saturating_sub(slice.start_line) + 1;
-                let (bix, ord) = line_col_target(&bundle.doc, slice.text, rel_line, *col)?;
-                let needles: Vec<&str> = if !terms.is_empty() {
-                    terms.iter().map(String::as_str).filter(|s| !s.is_empty()).collect()
-                } else {
-                    link_text.as_deref().filter(|s| !s.is_empty()).into_iter().collect()
-                };
-                let (tp, local_ord) = if let Some((tp, lo)) = block_path_for_needles(&bundle.doc, bix, &needles, Some(ord)) {
-                    (tp, lo)
-                } else if needles.is_empty() {
-                    (TextPath::top(bix), Some(ord))
-                } else {
+                let found =
+                    resolve_line_col(&bundle.doc, slice.text, rel_line, *col, terms, link_text.as_deref())?;
+                // A footnote is shown at the end of the whole note.
+                if found.path.as_ref().is_some_and(|p| footnote_def_at(&bundle.doc, p.block).is_some()) {
                     return None;
-                };
-                let hit_highlight = if !terms.is_empty() {
-                    Some(Arc::new(PeekHitHighlight::Terms(terms.clone())))
-                } else if link_text.is_some() || local_ord.is_some() {
-                    Some(Arc::new(PeekHitHighlight::Backlink {
-                        link_text: link_text.clone(),
-                        link_ordinal: local_ord,
-                        cell: tp.cell,
-                    }))
-                } else {
-                    None
-                };
-                ResolvedLoc { path: Some(strip_cell(tp)), hit_highlight, status: String::new() }
+                }
+                found
             }
             PeekLocation::Anchor(anchor_str) if anchor_str.is_empty() => {
-                ResolvedLoc { path: None, hit_highlight: None, status: String::new() }
+                ResolvedLoc { path: None, hit_highlight: None, hit: None, status: String::new() }
             }
             PeekLocation::Anchor(anchor_str) => {
                 if let Some((line, col)) = parse_line_col_anchor(anchor_str) {
                     let rel_line = line.saturating_sub(slice.start_line) + 1;
                     let tp = block_for_line_col(&bundle.doc, slice.text, rel_line, col).map(TextPath::top)?;
-                    ResolvedLoc { path: Some(tp), hit_highlight: None, status: String::new() }
+                    ResolvedLoc { path: Some(tp), hit_highlight: None, hit: None, status: String::new() }
                 } else if let Some(tline) = slice.target_line {
                     let rel_line = tline.saturating_sub(slice.start_line) + 1;
                     let tblock = block_for_line_col(&bundle.doc, slice.text, rel_line, 1)?;
@@ -1186,12 +1262,14 @@ fn build_partial_slice_preview(
                     ResolvedLoc {
                         path: Some(advance_past_anchor_only_path(&bundle.doc, &bundle.places, tp)),
                         hit_highlight: None,
+                        hit: None,
                         status: String::new(),
                     }
                 } else if let Some((p, _)) = crate::links::find_anchor_path(&bundle.doc, anchor_str) {
                     ResolvedLoc {
                         path: Some(advance_past_anchor_only_path(&bundle.doc, &bundle.places, p)),
                         hit_highlight: None,
+                        hit: None,
                         status: String::new(),
                     }
                 } else {
@@ -1206,9 +1284,7 @@ fn build_partial_slice_preview(
         path,
         library_root,
         bundle,
-        resolved.path,
-        resolved.hit_highlight,
-        resolved.status,
+        resolved,
         hints,
         (read_ms, parse_ms, resolve_ms, built_hints_ms, false, off_ui_thread),
     ))
