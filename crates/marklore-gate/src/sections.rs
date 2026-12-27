@@ -767,14 +767,15 @@ fn estimate_list_item(
     scales: &[f32; 6],
     code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
 ) -> f32 {
-    let mut total = if i > 0 { 0.25 * font_px } else { 0.0 };
+    let rs = crate::settings::with_current(|s| s.reading_style);
     let item = &items[i];
+    let mut total = if i > 0 { list_item_gap(&items[i - 1], item, rs, font_px) } else { 0.0 };
     if item.blocks.is_empty() {
         total += font_px * line_height;
     }
     for (j, b) in item.blocks.iter().enumerate() {
         if j > 0 {
-            total += 0.35 * font_px;
+            total += list_child_gap(&item.blocks[j - 1], b, rs, font_px);
         }
         if let Some(p) = path.as_deref_mut() {
             p.steps.push(Step::List(i, j));
@@ -987,7 +988,7 @@ fn estimate_inlines_walk(
 
 #[cfg(test)]
 mod tests {
-    use super::{estimate_block_heights, list_child_gap, list_item_gap, places};
+    use super::{estimate_block_heights, list_child_gap, list_item_gap, list_item_height_hint, places};
     use marklore_core::details::Fold;
     use marklore_core::model::{Block, Inline, ListItem, Marks, RawKind};
 
@@ -1208,6 +1209,31 @@ mod tests {
             assert!((list_child_gap(&items[0].blocks[1], &items[0].blocks[2], rs, 16.0) - rs.math_gap_em() * 16.0).abs() < 1e-4);
             assert!((list_item_gap(&items[1], &items[2], rs, 16.0) - rs.math_gap_em() * 16.0).abs() < 1e-4);
         }
+    }
+
+    /// The gaps of an item not yet shown are those it is drawn with.
+    #[test]
+    fn list_item_estimates_have_the_gaps_of_the_drawing() {
+        let n = 16.0;
+        let rs = crate::settings::current().reading_style;
+        let math = Block::MathDisplay { tex: "x=1".into() };
+        let items = vec![
+            ListItem::new(None, vec![para("one")]),
+            ListItem::new(None, vec![para("two")]),
+            ListItem::new(None, vec![para("three"), para("more")]),
+            ListItem::new(None, vec![para("four"), math.clone()]),
+            ListItem::new(None, vec![para("five")]),
+        ];
+        let hint = |i: usize| list_item_height_hint(&items, i, n, 1.7, 680.0);
+        let line = hint(0);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} for {b}");
+        near(hint(1) - line, list_item_gap(&items[0], &items[1], rs, n));
+        near(
+            hint(2) - 2.0 * line,
+            list_item_gap(&items[1], &items[2], rs, n) + list_child_gap(&items[2].blocks[0], &items[2].blocks[1], rs, n),
+        );
+        near(hint(4) - line, list_item_gap(&items[3], &items[4], rs, n));
+        assert!(hint(4) > hint(1), "a formula before it takes more room");
     }
 
     #[test]

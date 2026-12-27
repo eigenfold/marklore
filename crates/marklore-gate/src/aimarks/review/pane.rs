@@ -712,10 +712,17 @@ fn render_revise_row(
                     (render_preview_block_with(block, &path, col_w, style, &render_ctx, window), true, true)
                 }
             };
-            // The rows of a list join: the space above it, and the ends of its bar, are at its ends.
             let space_above = if is_first_row { place.space_above } else { 0.0 };
-            let bar_top = if is_first_row { space_above + space::INSET_HAIR } else { 0.0 };
-            let bar_bottom = if is_last_row { space::INSET_HAIR } else { 0.0 };
+            // The bars of a list's rows join where the same changes go on.
+            let goes_on = |other: Option<&ReviseRow>| {
+                matches!(other, Some(ReviseRow::Block { block_ix: b, changes: c, .. }) if b == block_ix && c == changes)
+            };
+            let bar_top = if goes_on(ix.checked_sub(1).and_then(|above| revise.rows.get(above))) {
+                0.0
+            } else {
+                space_above + space::INSET_HAIR
+            };
+            let bar_bottom = if goes_on(revise.rows.get(ix + 1)) { 0.0 } else { space::INSET_HAIR };
             let pill = badge.and_then(|(_, st)| state_pill(st, cx));
             let note_badge = note.as_deref().map(|n| note_pill(n, cx));
             let content = if pill.is_some() || note_badge.is_some() {

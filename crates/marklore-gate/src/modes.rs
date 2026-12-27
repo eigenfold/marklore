@@ -172,6 +172,10 @@ pub(crate) struct TextKey {
     saved_rev: u64,
     dirty: bool,
     typing: bool,
+    /// What is typed so far and in which field.
+    property: Option<(crate::propcard::PropEdit, String, String)>,
+    formula: Option<(gpui::EntityId, String)>,
+    title: Option<(gpui::EntityId, String)>,
     source: Option<(gpui::EntityId, u64)>,
 }
 
@@ -575,14 +579,21 @@ impl Editor {
         self.doc.save()
     }
 
-    /// Equal keys mean `note_text` and `has_changes` are what they were. A property, formula or
-    /// title still being typed counts once the note takes it.
+    /// Equal keys mean `note_text` and `has_changes` are what they were, a property, formula or
+    /// title still being typed included.
     pub(crate) fn text_key(&self, cx: &App) -> TextKey {
         TextKey {
             doc_rev: self.doc_rev(),
             saved_rev: self.saved_rev(),
             dirty: self.is_dirty(),
             typing: self.has_uncommitted_inline_edit(),
+            property: self.prop_card.typed(),
+            formula: self.math_pop.as_ref().map(|p| p.typed()),
+            title: self
+                .index_view
+                .as_ref()
+                .and_then(|ix| ix.title_edit.as_ref())
+                .map(|te| (te.input.entity_id(), te.draft.clone())),
             source: self.modes.source.as_ref().map(|s| (s.entity_id(), s.read(cx).edit_revision())),
         }
     }

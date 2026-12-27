@@ -45,7 +45,7 @@ use crate::floating::{
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
 use crate::modes::TextKey;
-use crate::scrollbar::{OVERDRAW, Scrollbar, set_item_height_hints};
+use crate::scrollbar::{OVERDRAW, Scrollbar, forget_heights, set_item_height_hints};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
@@ -189,7 +189,8 @@ impl ActiveReview {
                 *places = revise_places(revise, look);
             }
             self.stop_scrolling();
-            self.list.remeasure();
+            forget_heights(&self.list);
+            set_item_height_hints(&self.list, pane::estimate_rows(&cache.body, look));
         }
         if guard.as_ref().is_some_and(|c| c.key == key) {
             return;
@@ -699,7 +700,17 @@ impl Proposals {
                     // A list is told once, with the row of its first item.
                     .filter(|r| !matches!(r, ReviseRow::Block { item: Some(1..), .. }))
                     .map(|r| match r {
-                        ReviseRow::Block { block_ix, kind, note, .. } => {
+                        ReviseRow::Block { block_ix, .. } => {
+                            let mut told: Vec<&String> = Vec::new();
+                            let mut changed = false;
+                            for row in &revise.rows {
+                                if let ReviseRow::Block { block_ix: b, kind, note, .. } = row
+                                    && b == block_ix
+                                {
+                                    changed |= kind.is_some();
+                                    told.extend(note);
+                                }
+                            }
                             let bk = revise.doc.blocks.get(*block_ix).map(|e| block_kind(&e.block));
                             let texts: Vec<String> = revise
                                 .doc
@@ -709,8 +720,8 @@ impl Proposals {
                                 .collect();
                             serde_json::json!({
                                 "kind": "block",
-                                "changed": kind.is_some(),
-                                "note": note,
+                                "changed": changed,
+                                "note": told.first(),
                                 "block_kinds": bk.into_iter().collect::<Vec<_>>(),
                                 "texts": texts,
                             })
@@ -2810,6 +2821,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The bar follows a property and a formula while they are typed, before the note takes them.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_bar_follows_what_is_being_typed() {
+        use crate::propcard::PropEdit;
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::TextPath;
+
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-typing-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "---\nstatus: open\n---\n\nAlpha line.\n\n$$\na\n$$\n",
+            &[&[("status: open", "status: done"), ("$$\na\n$$", "$$\nb\n$$")]],
+        );
+        let editor = vcx.update(|_, cx| shell.read(cx).editor().unwrap().clone());
+        // Whether the proposal is stale and the note changed, as the bar has it.
+        let bar = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let shell = shell.read(cx);
+                let p = shell.ai_marks.proposals.read(cx);
+                let tab = shell.editor().unwrap();
+                let prop = p.chosen_for_tab(tab.entity_id(), Some(&tab.read(cx).file)).expect("a proposal");
+                let (stale, changed) = p.bar_note(tab.entity_id(), prop, tab.read(cx), cx);
+                (stale.is_some(), changed)
+            })
+        };
+        assert_eq!(bar(vcx), (false, false));
+
+        vcx.update(|w, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, w, cx);
+                ed.prop_card.editing =
+                    Some(PropEdit::Value { block: 0, key: "status".into(), orig_edit_text: "open".into() });
+            });
+        });
+        for (value, want) in [("shut", (true, true)), ("open", (false, false)), ("late", (true, true))] {
+            vcx.update(|w, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.prop_value_input.update(cx, |i, cx| i.set_text(value, cx));
+                    ed.on_prop_value_input_event(crate::find::FindInputEvent::Changed, w, cx);
+                });
+            });
+            assert_eq!(bar(vcx), want, "status: {value}");
+        }
+        vcx.update(|_, cx| editor.update(cx, |ed, _| ed.drop_prop_edit()));
+        assert_eq!(bar(vcx), (false, false));
+
+        let input = vcx.update(|_, cx| {
+            editor.update(cx, |ed, cx| {
+                assert!(ed.open_math_display(TextPath::top(2), None, cx));
+                ed.math_pop_input().expect("the box is open")
+            })
+        });
+        for (tex, want) in [("c", (true, true)), ("a", (false, false)), ("d", (true, true))] {
+            vcx.update(|w, cx| input.update(cx, |i, cx| i.replace_text_in_range(Some(0..1), tex, w, cx)));
+            assert_eq!(bar(vcx), want, "{tex}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The three views are as wide as the note's column, full width or not, beside a side panel too.
     #[cfg(feature = "shot")]
     #[test]
@@ -2943,6 +3017,82 @@ mod tests {
         assert!(laid_out.contains(&300) && laid_out.len() < 200, "{laid_out:?}");
         let texts = crate::trace::miss_counts()[2];
         assert!(texts > 0 && texts < 400, "{texts} texts laid out");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rows not yet shown are taken to be as tall as the text size makes them, after it
+    /// changes too, so a change far down is reached at once.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_far_change_is_in_view_after_the_text_size_changes() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-size-{}", std::process::id()));
+        let items: String = (0..600).map(|i| format!("- Item {i}\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &items,
+            &[&[("Item 2\n", "Item two\n"), ("Item 500", "Item changed")]],
+        );
+        let list = enter_review(&shell, vcx, 0);
+        let hint = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let p = shell.read(cx).ai_marks.proposals.read(cx);
+                let cache = p.active.as_ref().unwrap().cache.borrow();
+                let cache = cache.as_ref().unwrap();
+                pane::estimate_rows(&cache.body, cache.look)[500]
+            })
+        };
+        let small = hint(vcx);
+        assert_eq!(list.item_span(500).expect("a height").1, small);
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let mut next = crate::settings::current();
+                next.body_size = crate::settings::BODY_SIZE_MAX;
+                s.apply_settings(next, w, cx);
+            });
+        });
+        draw_again(vcx);
+        let big = hint(vcx);
+        assert!(big > small, "{big:?} after {small:?}");
+        assert_eq!(list.item_span(500).expect("a height").1, big);
+
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.go_proposal_change(1, cx)));
+        vcx.run_until_parked();
+        let row = list.bounds_for_item(500).expect("the row is laid out");
+        let view = list.viewport_bounds();
+        assert!(
+            row.top() >= view.top() && row.bottom() <= view.bottom() + big * 0.5,
+            "{row:?} in {view:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A click on an item of a list goes to the change of that item, and an item without one is
+    /// not a place to go.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_click_on_an_item_goes_to_its_own_change() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-items-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "- one\n- two\n- three\n",
+            &[&[("one", "uno"), ("three", "tres")]],
+        );
+        enter_review(&shell, vcx, 0);
+        let click = |vcx: &mut gpui::VisualTestContext, row: &'static str| {
+            let at = vcx.debug_bounds(row).expect("the row is painted").center();
+            vcx.simulate_click(at, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| shell.read(cx).ai_marks.proposals.read(cx).active.as_ref().expect("a review").at)
+        };
+        assert_eq!(click(vcx, "proposal-row:2"), 1);
+        assert_eq!(click(vcx, "proposal-row:1"), 1);
+        assert_eq!(click(vcx, "proposal-row:0"), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

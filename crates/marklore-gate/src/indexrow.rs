@@ -410,7 +410,7 @@ impl HierarchyList {
                 if let Some(sb) = scrollbar {
                     sb.cancel(list);
                 }
-                forget_heights(list);
+                scrollbar::forget_heights(list);
             }
             let mut lo = 0;
             while lo < prev.len() && lo < total && prev[lo].splice_key == self.rows[lo].splice_key {
@@ -661,19 +661,6 @@ pub(crate) fn row_height(excerpt_lines: f32) -> f32 {
         ui.row_h + ix_css::EXCERPT_BELOW_MT + ui.md.line_height * excerpt_lines
     } else {
         ui.row_h
-    }
-}
-
-/// Drops the heights of a list whose rows all get another size, estimates included. The row at
-/// the top is measured before anything is drawn and stays scrolled by the same share of its height.
-fn forget_heights(list: &ListState) {
-    list.remeasure();
-    let count = list.item_count();
-    let above = list.logical_scroll_top().item_ix.min(count);
-    // Replaced around the top row: a list keeps the estimates of the rows it remeasures.
-    list.splice(0..above, above);
-    if above + 1 < count {
-        list.splice(above + 1..count, count - above - 1);
     }
 }
 

@@ -1,11 +1,12 @@
 //! The layouts of text blocks kept between frames: one cache for the editors and every read-only
 //! drawing (`cached_layout`), which drops the least recently used past its entry and byte limits.
 
-use super::{BlockLayout, CodeSpan, Draw, Line, Piece, TextStyle};
+use super::{BlockLayout, CodeSpan, Draw, Line, Piece, ShownNotes, TextStyle};
 use crate::backlinks::BrokenMarks;
 use gpui::{Font, FontWeight, Hsla, Pixels};
 use marklore_core::Inline;
 use marklore_core::edit::Flat;
+use marklore_core::i18n::Lang;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -29,9 +30,11 @@ pub(super) struct CachedBlockLayout {
     pub(super) read: bool,
     pub(super) img_rev: u64,
     pub(super) img_scope: Option<ImageLayoutScope>,
+    /// Of a text with pictures: the interface size and language.
+    pub(super) img_ui: Option<(u16, Lang)>,
     pub(super) vh_px: u32,
     pub(super) broken: BrokenMarks,
-    pub(super) fn_key: u64,
+    pub(super) notes: ShownNotes,
     pub(super) align: u8,
     pub(super) code_highlights: Option<Rc<Vec<CodeSpan>>>,
     pub(super) lay: Rc<BlockLayout>,
@@ -159,9 +162,10 @@ pub(super) fn layout_cache_key(
     dark: bool,
     img_rev: u64,
     img_scope: Option<&ImageLayoutScope>,
+    img_ui: Option<(u16, Lang)>,
     vh_px: u32,
     broken_key: u64,
-    fn_key: u64,
+    notes: &ShownNotes,
     code_highlights: Option<&[CodeSpan]>,
     strong: FontWeight,
 ) -> u64 {
@@ -191,9 +195,10 @@ pub(super) fn layout_cache_key(
     if let Some(scope) = img_scope {
         scope.hash(&mut h);
     }
+    img_ui.map(|(size, lang)| (size, lang as u8)).hash(&mut h);
     vh_px.hash(&mut h);
     broken_key.hash(&mut h);
-    fn_key.hash(&mut h);
+    notes.hash(&mut h);
     code_highlights.is_some().hash(&mut h);
     if let Some(spans) = code_highlights {
         spans.hash(&mut h);

@@ -267,7 +267,54 @@ fn line_vertical_extents(
     (asc, desc)
 }
 
-/// What an object atom draws as, and its width.
+/// The footnotes a text shows, as `layout_full` draws them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ShownNotes {
+    /// They read as links.
+    links: bool,
+    /// The number of each, by its byte offset.
+    nums: Vec<(usize, usize)>,
+}
+
+impl ShownNotes {
+    /// Looks up the footnotes of `flat` at `path`; `occ_offsets` counts the inline footnotes
+    /// of the same source that come before this text there.
+    pub(crate) fn of(
+        flat: &Flat,
+        footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
+        path: Option<&TextPath>,
+        occ_offsets: &[(String, usize)],
+    ) -> Self {
+        let Some((index, links)) = footnotes.filter(|(index, _)| !index.is_empty()) else {
+            return Self::default();
+        };
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        let mut nums = Vec::new();
+        for (at, atom) in flat.objects() {
+            let Inline::Raw { source } = atom else { continue };
+            let mut occ = 0;
+            if marklore_core::footnotes::parse_inline_footnote(source).is_some() {
+                let next = seen
+                    .entry(source.as_str())
+                    .or_insert_with(|| occ_offsets.iter().find(|(s, _)| s == source).map_or(0, |&(_, n)| n));
+                occ = *next;
+                *next += 1;
+            }
+            if let Some(num) = index.number_for_raw(path, source, occ) {
+                nums.push((at, num));
+            }
+        }
+        Self { links: links && !nums.is_empty(), nums }
+    }
+
+    fn number_at(&self, at: usize) -> Option<usize> {
+        let ix = self.nums.binary_search_by_key(&at, |&(at, _)| at).ok()?;
+        Some(self.nums[ix].1)
+    }
+}
+
+/// What an object atom draws as, and its width. `note`: the number of the footnote it shows
+/// and whether that reads as a link.
 #[allow(clippy::too_many_arguments)]
 fn atom_draw(
     a: &Inline,
@@ -275,9 +322,7 @@ fn atom_draw(
     in_link: bool,
     is_broken: bool,
     html_marks: &[HtmlMark],
-    footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
-    fn_path: Option<&TextPath>,
-    fn_occ: usize,
+    note: Option<(usize, bool)>,
     style: &TextStyle,
     formulas: &Formulas,
     dark: bool,
@@ -418,34 +463,19 @@ fn atom_draw(
             _ => (Draw::Break, px(0.0), px(0.0), px(0.0), px(0.0), None),
         },
         Inline::Raw { source } => {
-            if let Some(label) = marklore_core::footnotes::parse_footnote_ref(source) {
-                if let Some((fn_idx, is_read)) = footnotes {
-                    if let Some(num) = fn_idx.number_for(label) {
-                        let sub_size = style.size * 0.75;
-                        let y_off = -style.size * 0.35;
-                        let (shown, font) = if is_read {
-                            (format!("[{num}]"), style.font.clone())
-                        } else {
-                            (format!("^{label}"), style.mono.clone())
-                        };
-                        return text_piece(window, shown, run(style, 0, font, style.link), sub_size, y_off, None);
-                    }
-                }
-                return text_piece(window, source.clone(), run(style, 0, style.font.clone(), style.color), style.size, px(0.0), None);
+            if let Some((num, links)) = note {
+                let sub_size = style.size * 0.75;
+                let y_off = -style.size * 0.35;
+                let (shown, font) = if links {
+                    (format!("[{num}]"), style.font.clone())
+                } else if let Some(label) = marklore_core::footnotes::parse_footnote_ref(source) {
+                    (format!("^{label}"), style.mono.clone())
+                } else {
+                    (format!("^{num}"), style.mono.clone())
+                };
+                return text_piece(window, shown, run(style, 0, font, style.link), sub_size, y_off, None);
             }
-            if marklore_core::footnotes::parse_inline_footnote(source).is_some() {
-                if let Some((fn_idx, is_read)) = footnotes {
-                    if let Some(num) = fn_idx.number_for_inline(fn_path, source, fn_occ) {
-                        let sub_size = style.size * 0.75;
-                        let y_off = -style.size * 0.35;
-                        let (shown, font) = if is_read {
-                            (format!("[{num}]"), style.font.clone())
-                        } else {
-                            (format!("^{num}"), style.mono.clone())
-                        };
-                        return text_piece(window, shown, run(style, 0, font, style.link), sub_size, y_off, None);
-                    }
-                }
+            if marklore_core::footnotes::is_any_footnote_ref(source) {
                 return text_piece(window, source.clone(), run(style, 0, style.font.clone(), style.color), style.size, px(0.0), None);
             }
             text_piece(window, source.replace('\n', " "), run(style, 0, style.mono.clone(), style.muted), style.size, px(0.0), None)
@@ -704,7 +734,7 @@ pub fn layout_with_broken(
     broken_links: Option<&HashSet<String>>,
     window: &mut Window,
 ) -> BlockLayout {
-    layout_full(flat, style, width, true, true, formulas, marked, img_ctx, code_highlights, broken_links, None, None, &[], window)
+    layout_full(flat, style, width, true, true, formulas, marked, img_ctx, code_highlights, broken_links, &ShownNotes::default(), window)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -716,36 +746,18 @@ pub(crate) fn layout_with_footnotes(
     footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
     window: &mut Window,
 ) -> BlockLayout {
-    layout_with_footnotes_at(flat, style, width, formulas, footnotes, None, &[], window)
+    layout_with_notes(flat, style, width, formulas, &ShownNotes::of(flat, footnotes, None, &[]), window)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn layout_with_footnotes_at(
+pub(crate) fn layout_with_notes(
     flat: &Flat,
     style: &TextStyle,
     width: Pixels,
     formulas: &Formulas,
-    footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
-    fn_path: Option<&TextPath>,
-    fn_occ_offsets: &[(String, usize)],
+    notes: &ShownNotes,
     window: &mut Window,
 ) -> BlockLayout {
-    layout_full(
-        flat,
-        style,
-        width,
-        true,
-        true,
-        formulas,
-        None,
-        None,
-        None,
-        None,
-        footnotes.filter(|(idx, _)| !idx.is_empty()),
-        fn_path,
-        fn_occ_offsets,
-        window,
-    )
+    layout_full(flat, style, width, true, true, formulas, None, None, None, None, notes, window)
 }
 
 /// Measure unwrapped text and image boxes capped to the available room.
@@ -769,15 +781,13 @@ pub(crate) fn layout_unwrapped_with_footnotes(
         img_ctx,
         None,
         None,
-        footnotes.filter(|(idx, _)| !idx.is_empty()),
-        None,
-        &[],
+        &ShownNotes::of(flat, footnotes, None, &[]),
         window,
     )
 }
 
 /// The width of a block that does not wrap (`no_wrap`, code without line wrapping).
-pub(crate) const UNWRAPPED_W: Pixels = px(1_000_000.0);
+pub(crate) const UNWRAPPED_W: Pixels = Pixels::MAX;
 
 /// Lays out a read-only block (`preview_render.rs`, image-holding inline text in
 /// `rawdraw.rs`, a diff's bands) with optional images, code highlighting, footnotes
@@ -821,9 +831,7 @@ fn layout_full(
     img_ctx: Option<(&crate::images::ImageContext, &App)>,
     code_highlights: Option<&[CodeSpan]>,
     broken_links: Option<&HashSet<String>>,
-    footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
-    fn_path: Option<&TextPath>,
-    fn_occ_offsets: &[(String, usize)],
+    notes: &ShownNotes,
     window: &mut Window,
 ) -> BlockLayout {
     let t_lay = crate::trace::begin();
@@ -847,11 +855,10 @@ fn layout_full(
     let mut img_specs: Vec<(usize, marklore_core::images::ImageSpec)> = Vec::new();
     let mut footnote_offsets: HashSet<usize> = HashSet::new();
     let mut extra_links: Vec<(Range<usize>, LinkMeta)> = Vec::new();
-    let mut inline_fn_occ: HashMap<&str, usize> = HashMap::new();
     let mut only_images_and_ws = true;
     for (i, c) in text.char_indices() {
         if let Some((_, a)) = objects.next_if(|&(at, _)| at == i) {
-            let mut fn_occ = 0usize;
+            let note = notes.number_at(i);
             if matches!(a, Inline::HardBreak) {
                 breaks.push(i);
             } else if let Inline::Raw { source } = a {
@@ -867,28 +874,17 @@ fn layout_full(
                     }
                     _ => {}
                 }
-                if marklore_core::footnotes::parse_inline_footnote(source).is_some() {
-                    let base = fn_occ_offsets
-                        .iter()
-                        .find(|(s, _)| s == source)
-                        .map_or(0, |&(_, n)| n);
-                    let slot = inline_fn_occ.entry(source.as_str()).or_insert(base);
-                    fn_occ = *slot;
-                    *slot += 1;
-                }
-                if let Some((fn_idx, is_read)) = footnotes {
-                    if let Some(num) = fn_idx.number_for_raw(fn_path, source, fn_occ) {
-                        footnote_offsets.insert(i);
-                        if is_read {
-                            extra_links.push((
-                                i..i + ATOM.len_utf8(),
-                                LinkMeta {
-                                    dest: format!("#fn{num}"),
-                                    title: String::new(),
-                                    ref_label: None,
-                                },
-                            ));
-                        }
+                if let Some(num) = note {
+                    footnote_offsets.insert(i);
+                    if notes.links {
+                        extra_links.push((
+                            i..i + ATOM.len_utf8(),
+                            LinkMeta {
+                                dest: format!("#fn{num}"),
+                                title: String::new(),
+                                ref_label: None,
+                            },
+                        ));
                     }
                 }
                 only_images_and_ws = false;
@@ -905,9 +901,7 @@ fn layout_full(
                     link_meta.is_some(),
                     is_broken,
                     flat.html_marks_at_byte(i),
-                    footnotes,
-                    fn_path,
-                    fn_occ,
+                    note.map(|num| (num, notes.links)),
                     style,
                     formulas,
                     dark,
@@ -2315,23 +2309,9 @@ fn cached_layout(
         0
     };
     let vh_px = images.map_or(0, |ctx| ctx.viewport_h.round().max(0.0) as u32);
-    let footnotes = footnotes.filter(|(idx, _)| !idx.is_empty());
-    let raw_atom = |is: fn(&str) -> bool| flat.atoms.iter().any(|a| matches!(a, Inline::Raw { source } if is(source)));
-    let fn_key = match footnotes {
-        Some((idx, links)) if raw_atom(marklore_core::footnotes::is_any_footnote_ref) => {
-            use std::hash::{Hash, Hasher};
-            let mut base = (idx.index_hash() << 1) | u64::from(links);
-            if raw_atom(|source| marklore_core::footnotes::parse_inline_footnote(source).is_some()) {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                base.hash(&mut h);
-                path.hash(&mut h);
-                fn_occ_offsets.hash(&mut h);
-                base = h.finish();
-            }
-            base
-        }
-        _ => 0,
-    };
+    // A picture that cannot be shown says so in the interface's size and language.
+    let img_ui = has_img.then(|| (crate::settings::with_current(|s| s.ui_size), marklore_core::i18n::lang()));
+    let notes = ShownNotes::of(flat, footnotes, path, fn_occ_offsets);
     let align_tag = (align as u8) | (image_align.map_or(0, |a| a as u8 + 1) << 4);
     let dark = crate::theme::current().is_dark();
     // The layout contains editor-bound image actions and paths resolved from
@@ -2347,9 +2327,9 @@ fn cached_layout(
     // Bold runs take their weight from the settings (`font_for`), not `style`.
     let strong = crate::settings::with_current(|s| s.emphasis_font_weight(style.dpr));
     // Read draws raw inline HTML rendered, Edit as source: keep both layouts apart.
-    let read = read && raw_atom(|_| true);
+    let read = read && flat.atoms.iter().any(|a| matches!(a, Inline::Raw { .. }));
     let read_salt = if read { 0x9e37_79b9_7f4a_7c15 } else { 0 };
-    let key = layout_cache_key(flat, style, width, &marked, dark, img_rev, img_scope.as_ref(), vh_px, broken.key(), fn_key, code_highlights.map(|c| c.as_slice()), strong) ^ u64::from(align_tag) ^ read_salt;
+    let key = layout_cache_key(flat, style, width, &marked, dark, img_rev, img_scope.as_ref(), img_ui, vh_px, broken.key(), &notes, code_highlights.map(|c| c.as_slice()), strong) ^ u64::from(align_tag) ^ read_salt;
     #[cfg(all(test, feature = "shot"))] let key = shared_cache::FORCED_KEY.with(|k| k.get()).unwrap_or(key);
     let size_bits = f32::from(style.size).to_bits();
     let lh_bits = style.line_height.to_bits();
@@ -2373,9 +2353,10 @@ fn cached_layout(
                 && e.read == read
                 && e.img_rev == img_rev
                 && e.img_scope == img_scope
+                && e.img_ui == img_ui
                 && e.vh_px == vh_px
                 && e.broken.same(&broken)
-                && e.fn_key == fn_key
+                && e.notes == notes
                 && e.align == align_tag
                 && e.marked == marked
                 && e.lay.flat == *flat
@@ -2398,9 +2379,7 @@ fn cached_layout(
         images.map(|ctx| (ctx, cx)),
         code_highlights.map(|c| c.as_slice()),
         broken.dests().map(|d| &**d),
-        footnotes,
-        path,
-        fn_occ_offsets,
+        &notes,
         window,
     );
     lay.align_lines(width, align);
@@ -2427,9 +2406,10 @@ fn cached_layout(
                 read,
                 img_rev,
                 img_scope,
+                img_ui,
                 vh_px,
                 broken,
-                fn_key,
+                notes,
                 align: align_tag,
                 code_highlights: code_highlights.cloned(),
                 lay: Rc::clone(&lay),
@@ -3089,7 +3069,7 @@ mod tests {
         };
         style.font.weight = auto.body_font_weight_px(2.0);
         let flat = Flat::from_inlines(&[Inline::Text { text: "bold".into(), marks: marklore_core::Marks { strong: true, ..Default::default() } }]);
-        let key = |strong| super::layout_cache_key(&flat, &style, px(600.0), &None, true, 0, None, 0, 0, 0, None, strong);
+        let key = |strong| super::layout_cache_key(&flat, &style, px(600.0), &None, true, 0, None, None, 0, 0, &Default::default(), None, strong);
         assert_ne!(key(strong_auto), key(strong_fixed));
     }
 
@@ -3129,9 +3109,10 @@ mod tests {
                 read: true,
                 img_rev: 0,
                 img_scope: None,
+                img_ui: None,
                 vh_px: 0,
                 broken: super::BrokenMarks::default(),
-                fn_key: 0,
+                notes: Default::default(),
                 align: 0,
                 code_highlights: None,
                 lay,
@@ -3261,6 +3242,116 @@ mod tests {
         assert_eq!(run.closest_index_for_x(px(15.0)), 1);
         assert_eq!(run.closest_index_for_x(px(17.0)), 4);
         assert_eq!(run.closest_index_for_x(px(25.0)), 4);
+    }
+
+    /// A footnote whose number changes is laid out again, though neither its text nor its place
+    /// does; one whose number stays is not, whatever else becomes of the footnotes.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_layout_is_kept_for_as_long_as_its_footnotes_have_their_numbers() {
+        use super::{Formulas, layout_read_only_at, shared_cache};
+        use gpui::TextAlign;
+        use marklore_core::Document;
+        use marklore_core::edit::{Step, TextPath};
+        use marklore_core::footnotes::FootnoteIndex;
+        use std::rc::Rc;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let style = crate::editor::state_tests::test_style();
+            let mut path = TextPath::top(0);
+            path.steps.push(Step::List(1, 0));
+            let mut lay = |text: &str| {
+                let doc = Document::open(text);
+                let flat = doc.flat(&path).expect("the second item");
+                assert_eq!(flat.atoms.len(), 1, "{text}");
+                let index = FootnoteIndex::build(&doc);
+                layout_read_only_at(
+                    &flat, Some(&path), &style, px(300.0), &Formulas::default(), None, None, Some((&index, true)), &[],
+                    TextAlign::Left, window, cx,
+                )
+            };
+            shared_cache::clear();
+            for key in [None, Some(7)] {
+                shared_cache::force_key(key);
+                let first = lay("- one\n- two^[b]\n- three^[c]\n");
+                assert_eq!(first.links[0].1.dest, "#fn1");
+                let second = lay("- one^[c]\n- two^[b]\n- three\n");
+                assert_eq!(second.links[0].1.dest, "#fn2", "with the key {key:?}");
+                assert!(Rc::ptr_eq(&second, &lay("- one^[d]\n- two^[b]\n- three^[c]\n")));
+            }
+            shared_cache::force_key(None);
+        });
+    }
+
+    /// The box in place of a picture is laid out again when the interface changes its size.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_picture_that_cannot_be_shown_follows_the_interface_size() {
+        use super::{Formulas, layout_read_only_at, shared_cache};
+        use gpui::TextAlign;
+        use std::rc::Rc;
+        let settings = crate::settings::current();
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let style = crate::editor::state_tests::test_style();
+            let mut lay = |inline: Inline, ui_size: u16| {
+                let mut next = settings.clone();
+                next.ui_size = ui_size;
+                crate::settings::set(next);
+                let flat = Flat::from_inlines(&[inline]);
+                layout_read_only_at(
+                    &flat, None, &style, px(600.0), &Formulas::default(), None, None, None, &[], TextAlign::Left, window, cx,
+                )
+            };
+            let picture = || Inline::Raw { source: "![Map](https://example.com/map.png)".into() };
+            let words = || Inline::Text { text: "Map".into(), marks: Default::default() };
+            shared_cache::clear();
+            for key in [None, Some(7)] {
+                shared_cache::force_key(key);
+                let small = lay(picture(), 14);
+                assert!(Rc::ptr_eq(&small, &lay(picture(), 14)));
+                let big = lay(picture(), 20);
+                assert!(big.height > small.height, "{:?} after {:?} with the key {key:?}", big.height, small.height);
+                assert!(Rc::ptr_eq(&lay(words(), 14), &lay(words(), 20)), "text has a size of its own");
+            }
+            shared_cache::force_key(None);
+        });
+        crate::settings::set(settings);
+    }
+
+    #[test]
+    fn the_layout_key_tells_the_languages_of_a_picture_apart() {
+        use marklore_core::i18n::Lang;
+        let style = crate::editor::state_tests::test_style();
+        let flat = Flat::from_inlines(&[Inline::Raw { source: "![](https://example.com/map.png)".into() }]);
+        let key = |img_ui| {
+            super::layout_cache_key(
+                &flat, &style, px(600.0), &None, true, 0, None, img_ui, 0, 0, &Default::default(), None, gpui::FontWeight::BOLD,
+            )
+        };
+        assert_ne!(key(Some((14, Lang::Zh))), key(Some((14, Lang::En))));
+        assert_ne!(key(Some((14, Lang::Zh))), key(Some((15, Lang::Zh))));
+    }
+
+    /// A line of code that does not wrap stays one line, however long.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_line_that_does_not_wrap_has_no_limit() {
+        use super::{Formulas, UNWRAPPED_W, layout_read_only_at};
+        use std::rc::Rc;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let mut style = crate::editor::state_tests::test_style();
+            style.size = px(20_000.0);
+            let flat = Flat::from_inlines(&[Inline::Text { text: "word ".repeat(60), marks: Default::default() }]);
+            let lay = layout_read_only_at(
+                &flat, None, &style, UNWRAPPED_W, &Formulas::default(), None, Some(&Rc::new(Vec::new())), None, &[],
+                gpui::TextAlign::Left, window, cx,
+            );
+            let wide = lay.lines.iter().flat_map(|l| &l.pieces).map(|p| p.width).fold(px(0.0), |a, b| a + b);
+            assert!(wide > px(1_000_000.0), "{wide:?}");
+            assert_eq!(lay.lines.len(), 1);
+        });
     }
 
     /// Read-only drawings take a layout from the cache only when it is the one they would make,
