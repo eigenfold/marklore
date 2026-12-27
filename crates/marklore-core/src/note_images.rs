@@ -609,11 +609,12 @@ $![x](a.png)$
     #[test]
     fn columns_and_quotes_are_read_as_deep_as_the_note_reads_them() {
         let link = "[词](u \"![甲](a.png)\")\n![甲](a.png)\n";
-        let columns = |depth: usize| {
-            (0..depth).fold(link.to_owned(), |body, _| {
+        let within = |depth: usize, body: String| {
+            (0..depth).fold(body, |body, _| {
                 format!("<div class=\"columns\">\n<div class=\"column\">\n{body}</div>\n</div>\n")
             })
         };
+        let columns = |depth: usize| within(depth, link.to_owned());
         let quotes = |depth: usize| -> String {
             columns(1).lines().map(|line| format!("{}{line}\n", "> ".repeat(depth))).collect()
         };
@@ -621,8 +622,15 @@ $![x](a.png)$
         assert_eq!(found(&columns(most_columns)), [image(2 * most_columns + 2, "a.png", "甲")]);
         assert_eq!(found(&quotes(most_quotes)), [image(4, "a.png", "甲")]);
         // A footnote definition is read as a note of its own.
-        let noted: String = quotes(most_quotes).lines().map(|line| format!("    {line}\n")).collect();
-        assert_eq!(found(&format!("Text[^1]\n\n[^1]: Note\n\n{noted}")), [image(8, "a.png", "甲")]);
+        let noted = |body: String| -> String {
+            let lines: String = body.lines().map(|line| format!("    {line}\n")).collect();
+            format!("Text[^1]\n\n[^1]: Note\n\n{lines}")
+        };
+        assert_eq!(found(&noted(quotes(most_quotes))), [image(8, "a.png", "甲")]);
+        assert_eq!(
+            found(&within(most_columns, noted(columns(1)))),
+            [image(2 * most_columns + 8, "a.png", "甲")]
+        );
         // One deeper stays source, and what follows it has its own line.
         for deeper in [columns(most_columns + 1), quotes(most_quotes + 1), columns(200), quotes(200)] {
             let line = deeper.lines().count() + 2;

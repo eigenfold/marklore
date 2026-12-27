@@ -683,8 +683,8 @@ fn parse_blocks_depth_inner(
     })
 }
 
-/// How deep a text stands in others, counted as the reader does: in columns,
-/// and in quotes since the last column or footnote definition.
+/// How deep a text stands in others, counted as the reader does: in columns
+/// since the last footnote definition, and in quotes since the last of either.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Nest {
     quotes: usize,
@@ -701,7 +701,7 @@ impl Nest {
     /// A footnote definition further in, whose text is read as a note's own.
     pub(crate) fn definition(self) -> Option<Self> {
         (self.definitions < crate::quote::MAX_QUOTE_DEPTH)
-            .then(|| Nest { quotes: 0, definitions: self.definitions + 1, ..self })
+            .then(|| Nest { definitions: self.definitions + 1, ..Nest::default() })
     }
 
     /// A column further in, as [`Self::quote`].
