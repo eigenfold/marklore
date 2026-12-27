@@ -144,11 +144,12 @@ pub(crate) struct DragState {
     pub(crate) before_draw: Option<DragMove>,
     pub(crate) gap_origin: Option<(PointerTarget, gpui::Point<Pixels>)>,
     pub(crate) hit_epoch: Option<HitEpoch>,
-    /// Where the items of the note's list were when they were last painted, and
-    /// those painted in this frame: by the list's item, which on an index page
-    /// is not the block.
+    /// Where the items of the note's list were when they were last painted: by
+    /// the list's item, which on an index page is not the block.
     pub(crate) row_ys: std::collections::HashMap<usize, Pixels>,
-    pub(crate) fresh_items: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<usize>>>,
+    /// The blocks painted in this frame. The list is busy laying them out when
+    /// they are noted, so their items are looked up once the frame is painted.
+    pub(crate) fresh_blocks: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<usize>>>,
     pub(crate) last_scale_factor: f32,
     pub(crate) pending_drag_sample: Option<gpui::Point<Pixels>>,
     pub(crate) pending_pin: Option<ReadingPin>,
@@ -2718,7 +2719,7 @@ impl Editor {
         d.code_clips.borrow_mut().clear();
         d.diagram_bodies.borrow_mut().clear();
         d.row_ys.clear();
-        d.fresh_items.borrow_mut().clear();
+        d.fresh_blocks.borrow_mut().clear();
     }
 
     pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
@@ -2735,7 +2736,7 @@ impl Editor {
             index_rows: self.index_view.as_ref().filter(|_| self.is_index_view()).map(|ix| ix.list_rev),
         };
         let d = self.drag_state_mut();
-        d.fresh_items.borrow_mut().clear();
+        d.fresh_blocks.borrow_mut().clear();
         if d.hit_epoch != Some(epoch) {
             // The same text laid out anew (a resize, a zoom) under a held drag:
             // its end is looked up again once this frame is painted.
@@ -2749,7 +2750,7 @@ impl Editor {
     }
 
     pub(crate) fn begin_block_paint(&mut self, ix: usize) {
-        self.drag_state().fresh_items.borrow_mut().extend(self.block_to_list_item(ix));
+        self.drag_state().fresh_blocks.borrow_mut().insert(ix);
         self.painted.retain(|p, _| p.block != ix);
         if self.caret.path.block == ix {
             self.active = None;
@@ -2792,7 +2793,9 @@ impl Editor {
         let mut deltas: std::collections::HashMap<usize, Pixels> = std::collections::HashMap::new();
         if after_paint {
             let visible = self.list.laid_out_item_range();
-            let fresh = std::mem::take(&mut *self.drag_state().fresh_items.borrow_mut());
+            let fresh = std::mem::take(&mut *self.drag_state().fresh_blocks.borrow_mut());
+            let fresh: std::collections::HashSet<usize> =
+                fresh.into_iter().filter_map(|block| self.block_to_list_item(block)).collect();
             let (next_ys, next_deltas) = compute_after_paint_row_sync(
                 visible,
                 self.list.retained_item_range(),
@@ -3071,8 +3074,10 @@ mod tests {
             note_top_inset: px(0.0),
             settings_rev: 2,
             editable: true,
+            index_rows: None,
         };
         assert_eq!(base, base);
+        assert_ne!(base, HitEpoch { index_rows: Some(1), ..base });
         assert_ne!(base, HitEpoch { dpr_bits: 1.5f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { list_w_bits: 860.0f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { editable: false, ..base });

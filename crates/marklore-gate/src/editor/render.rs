@@ -561,7 +561,7 @@ impl Editor {
 
     fn needs_post_paint_core(&self, window: &Window) -> bool {
         if !self.paint_shows_doc()
-            || !self.drag.fresh_items.borrow().is_empty()
+            || !self.drag.fresh_blocks.borrow().is_empty()
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
             || self.drag.pending_drag_sample.is_some()
