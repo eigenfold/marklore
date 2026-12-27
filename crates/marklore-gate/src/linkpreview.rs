@@ -490,7 +490,7 @@ pub struct NotePeek {
     #[cfg(feature = "shot")]
     pub(crate) timing: PreviewTiming,
     #[cfg(feature = "shot")]
-    pub(crate) zoom_buttons: Rc<RefCell<Vec<(&'static str, String, &'static str, bool, Option<Bounds<Pixels>>)>>>,
+    pub(crate) zoom_buttons: Rc<RefCell<Vec<(&'static str, String, String, bool, Option<Bounds<Pixels>>)>>>,
     #[cfg(feature = "shot")]
     pub(crate) header_buttons: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     #[cfg(feature = "shot")]
@@ -776,7 +776,7 @@ impl NotePeek {
     #[cfg(feature = "shot")]
     pub(crate) fn zoom_buttons_snapshot(
         &self,
-    ) -> Vec<(&'static str, String, &'static str, bool, Option<Bounds<Pixels>>)> {
+    ) -> Vec<(&'static str, String, String, bool, Option<Bounds<Pixels>>)> {
         self.zoom_buttons.borrow().clone()
     }
 
@@ -923,13 +923,24 @@ impl NotePeek {
         if (preview_changed || non_size_changed)
             && let Some(loaded) = &mut self.loaded
         {
+            let sz = preview_size as f32;
             let blocks: Vec<&Block> = loaded.doc.blocks.iter().map(|e| &e.block).collect();
-            loaded.places = Arc::new(sections::places(&blocks, preview_size as f32));
+            loaded.places = Arc::new(sections::places(&blocks, sz));
+            let hints = preview_height_hints(
+                &loaded.doc,
+                &loaded.places,
+                &loaded.footnotes,
+                sz,
+                self.style.line_height,
+                PREVIEW_HINT_COL_W,
+                loaded.is_footnote_preview,
+            );
             if preview_changed {
                 loaded.user_scrolled.set(true);
                 loaded.align_pending.set(false);
             }
-            loaded.list.remeasure();
+            crate::scrollbar::forget_heights(&loaded.list);
+            crate::scrollbar::set_item_height_hints(&loaded.list, hints);
         }
         cx.notify();
     }
@@ -2113,12 +2124,12 @@ impl NotePeek {
     fn scroll_card(peek: &Entity<Self>, dir: PreviewScrollDir, cx: &mut App) {
         let notify_id = {
             let pk = peek.read(cx);
-            let view_h = pk
+            let measured = pk
                 .loaded
                 .as_ref()
                 .map(|l| f32::from(l.list.viewport_bounds().size.height))
-                .unwrap_or(0.0)
-                .max(pk.card_viewport_h.get());
+                .unwrap_or(0.0);
+            let view_h = if measured > 0.0 { measured } else { pk.card_viewport_h.get() };
             let Some(loaded) = &pk.loaded else {
                 return;
             };
@@ -2909,8 +2920,12 @@ fn hover_key(hit: &HoveredLink) -> HoverKey {
 }
 
 pub(super) const ZOOM_OUT_TIP: &str = "减小预览字号（-1 px）"; // i18n-key
-pub(super) const ZOOM_RESET_TIP: &str = "重置预览字号"; // i18n-key
+pub(super) const ZOOM_RESET_TIP: &str = "重置预览字号（{default} px）"; // i18n-key
 pub(super) const ZOOM_IN_TIP: &str = "增大预览字号（+1 px）"; // i18n-key
+
+pub(super) fn zoom_reset_tip() -> String {
+    marklore_core::i18n::tf!(ZOOM_RESET_TIP, default => crate::settings::PREVIEW_SIZE_DEFAULT)
+}
 
 fn render_peek_card_body(
     peek: &Entity<NotePeek>,

@@ -937,7 +937,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             let vp = cx
                 .update_window(any, |_, w, _| f32::from(w.viewport_size().width))
                 .map_err(|e| e.to_string())?;
-            let nav = crate::shell_style::tabs::nav_width(vp);
+            let nav = crate::shell_style::tabs::nav_width(vp, crate::shell_style::ui_scale());
             let strip = handle
                 .0
                 .read(cx)

@@ -155,7 +155,7 @@ pub(super) fn select_widget(
         .relative()
         .w(px(crate::shell_style::layout::SETTINGS_CONTROL_W))
         .max_w_full()
-        .h(px(crate::shell_style::ui_scale().control_h))
+        .h(px(ui.control_h))
         .px(px(crate::shell_style::space::S2))
         .rounded(px(crate::shell_style::radius::SM))
         .border_1()
@@ -165,8 +165,8 @@ pub(super) fn select_widget(
         .items_center()
         .justify_between()
         .gap(px(crate::shell_style::space::S1))
-        .text_size(px(crate::shell_style::ui_scale().md.size))
-        .line_height(px(crate::shell_style::ui_scale().md.line_height))
+        .text_size(px(ui.md.size))
+        .line_height(px(ui.md.line_height))
         .text_color(p.ink)
         .when(disabled, |d| d.opacity(0.45))
         .when(!disabled, |d| {
@@ -215,6 +215,7 @@ pub(super) fn px_stepper_widget(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
+    let ui = crate::shell_style::ui_scale();
     let can_out = value > min;
     let can_in = value < max;
     let act_out: ActivateFn = Rc::new(move |shell, window, cx| {
@@ -239,7 +240,7 @@ pub(super) fn px_stepper_widget(
     div()
         .w(px(crate::shell_style::layout::SETTINGS_CONTROL_W))
         .max_w_full()
-        .h(px(crate::shell_style::ui_scale().control_h))
+        .h(px(ui.control_h))
         .bg(p.bg)
         .border_1()
         .border_color(p.line)
@@ -253,7 +254,7 @@ pub(super) fn px_stepper_widget(
                 .id((ElementId::from("settings-stepper-out"), key))
                 .relative()
                 .w(px(32.0))
-                .h(px(crate::shell_style::ui_scale().control_h - crate::shell_style::space::S1))
+                .h(px(ui.control_h - crate::shell_style::space::S1))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()
                 .items_center()
@@ -278,14 +279,14 @@ pub(super) fn px_stepper_widget(
                 .id((ElementId::from("settings-stepper-reset"), key))
                 .relative()
                 .flex_1()
-                .h(px(crate::shell_style::ui_scale().control_h - crate::shell_style::space::S1))
+                .h(px(ui.control_h - crate::shell_style::space::S1))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(crate::shell_style::ui_scale().md.size))
-                .line_height(px(crate::shell_style::ui_scale().md.line_height))
+                .text_size(px(ui.md.size))
+                .line_height(px(ui.md.line_height))
                 .font_features(crate::shell_style::tabular_nums())
                 .text_color(p.ink)
                 .tooltip(crate::tooltip::Tooltip::text(reset_tip))
@@ -305,7 +306,7 @@ pub(super) fn px_stepper_widget(
                 .id((ElementId::from("settings-stepper-in"), key))
                 .relative()
                 .w(px(32.0))
-                .h(px(crate::shell_style::ui_scale().control_h - crate::shell_style::space::S1))
+                .h(px(ui.control_h - crate::shell_style::space::S1))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()
                 .items_center()
@@ -363,11 +364,12 @@ pub(super) fn action_button(
             row_key,
             Some(act.clone()),
         );
+    let ui = crate::shell_style::ui_scale();
     let el = div()
         .id(id)
         .relative()
         .max_w_full()
-        .h(px(crate::shell_style::ui_scale().control_h))
+        .h(px(ui.control_h))
         .px(px(crate::shell_style::space::S3))
         .rounded(px(crate::shell_style::radius::SM))
         .border_1()
@@ -376,8 +378,8 @@ pub(super) fn action_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(crate::shell_style::ui_scale().md.size))
-        .line_height(px(crate::shell_style::ui_scale().md.line_height))
+        .text_size(px(ui.md.size))
+        .line_height(px(ui.md.line_height))
         .text_color(p.ink)
         .whitespace_nowrap()
         .when(disabled, |d| d.opacity(0.45))
@@ -520,7 +522,8 @@ pub(super) fn render_label_with_info(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::ui_scale().md;
+    let ui = crate::shell_style::ui_scale();
+    let md = ui.md;
     let note = super::dynamic_note(row, s);
     let key = row.key;
 
@@ -553,14 +556,24 @@ pub(super) fn render_label_with_info(
                 .line_height(px(md.line_height))
                 .text_color(if row.implemented { p.ink } else { p.muted })
                 .when(disabled && row.implemented, |d| d.opacity(0.45))
-                .child(marklore_core::i18n::t(row.name)),
+                .child(match key {
+                    "keys-zoom-reset" => marklore_core::i18n::tf!(
+                        row.name,
+                        default => crate::settings::BODY_SIZE_DEFAULT
+                    ),
+                    "keys-preview-zoom-reset" => marklore_core::i18n::tf!(
+                        row.name,
+                        default => crate::settings::PREVIEW_SIZE_DEFAULT
+                    ),
+                    _ => marklore_core::i18n::t(row.name).to_string(),
+                }),
         )
         .when(!note.is_empty(), |d| {
             d.child(info_icon_button(key, Some(key), panel, focus, cx))
         });
 
     let subtitle = row_subtitle(key, assoc);
-    let xs = crate::shell_style::ui_scale().xs;
+    let xs = ui.xs;
 
     div()
         .flex_1()

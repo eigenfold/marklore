@@ -2236,21 +2236,12 @@ impl Render for SourceView {
                     move |bounds, hit, window, cx| {
                         // Asked while capturing, as the editor does, before the list scrolls.
                         let zoomer = post.read(cx).editor.clone();
-                        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
-                            if !crate::smooth_scroll::is_capture(phase)
-                                || !crate::keys::primary_or_ctrl(&ev.modifiers)
-                                || !hit.should_handle_scroll(window)
-                            {
-                                return;
-                            }
-                            cx.stop_propagation();
-                            if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
-                                let _ = zoomer.update(cx, |e, cx| {
-                                    e.dismiss_link_preview(false, cx);
-                                    e.close_ctx_menu(true, window, cx);
-                                    e.step_body_size(step, cx);
-                                });
-                            }
+                        crate::smooth_scroll::on_ctrl_wheel_zoom(window, hit, move |step, window, cx| {
+                            let _ = zoomer.update(cx, |e, cx| {
+                                e.dismiss_link_preview(false, cx);
+                                e.close_ctx_menu(true, window, cx);
+                                e.step_body_size(step, cx);
+                            });
                         });
                         let focus = post.read(cx).focus.clone();
                         if focus.is_focused(window) {
@@ -3133,7 +3124,9 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let text = text.to_string();
         let (ed, vcx) = cx.add_window_view(move |_, cx| {
-            Editor::from_text("a.md".into(), text, None, crate::editor::state_tests::test_style(), "test", crate::settings::BODY_SIZE_DEFAULT, Default::default(), cx)
+            let mut style = crate::editor::state_tests::test_style();
+            style.size = px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
+            Editor::from_text("a.md".into(), text, None, style, "test", crate::settings::BODY_SIZE_DEFAULT, Default::default(), cx)
         });
         vcx.simulate_resize(size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
@@ -3191,7 +3184,10 @@ mod tests {
         });
         frame(vcx);
         // Both at once: a failure shows whether the wheel scrolled instead.
-        assert_eq!((ed.read_with(vcx, |e, _| e.body_size), place(vcx)), (before - 1, top));
+        assert_eq!(
+            (ed.read_with(vcx, |e, _| e.body_size), src.read_with(vcx, |s, _| s.style.size), place(vcx)),
+            (before - 1, px(f32::from(before - 1)), top),
+        );
     }
 
     /// Presses in the view, then holds the button 200 px below its bottom edge.

@@ -626,13 +626,14 @@ pub(crate) fn render_fold_clip(
     key: FoldKey,
     child_count: usize,
     viewport_h: f32,
+    ui: crate::shell_style::UiScale,
     row_step_h: impl Fn(usize) -> f32,
     mut render_child: impl FnMut(usize) -> AnyElement,
 ) -> Option<AnyElement> {
     let frame = motion::fold_state(owner, &key)?;
     let build = frame.need_measure || (frame.cur_h > 0.5 && frame.cur_opacity > 0.001);
     let content = if build && child_count > 0 {
-        let rh = crate::shell_style::ui_scale().row_h;
+        let rh = ui.row_h;
         let max_b = viewport_h + rh * 2.0;
         let budget = if frame.need_measure { max_b } else { (frame.cur_h + rh * 2.0).min(max_b) };
         let (mut col, mut est_h) = (div().w_full().flex().flex_col(), 0.0f32);
@@ -818,6 +819,7 @@ pub(crate) fn render_twisty(
     closed: bool,
     fold_key: &str,
     guide: Option<&SlotGuide>,
+    ui: crate::shell_style::UiScale,
     p: &Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     #[cfg(feature = "shot")] on_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>>,
@@ -830,7 +832,7 @@ pub(crate) fn render_twisty(
             .relative()
             .flex_none()
             .w(px(ix_css::TWISTY_W))
-            .h(px(crate::shell_style::ui_scale().index_inner_h))
+            .h(px(ui.index_inner_h))
             .pl(px(sidebar::ROW_LEFT))
             .pr(px(sidebar::ARROW_GAP))
             .rounded(px(radius::SM))
@@ -863,15 +865,15 @@ pub(crate) fn render_twisty(
         div()
             .flex_none()
             .w(px(ix_css::TWISTY_W))
-            .h(px(crate::shell_style::ui_scale().index_inner_h))
+            .h(px(ui.index_inner_h))
             .into_any_element()
     }
 }
 
-pub(crate) fn render_folder_icon(p: &Palette) -> AnyElement {
+pub(crate) fn render_folder_icon(ui: crate::shell_style::UiScale, p: &Palette) -> AnyElement {
     div()
         .flex_none()
-        .h(px(crate::shell_style::ui_scale().index_inner_h))
+        .h(px(ui.index_inner_h))
         .mr(px(sidebar::ARROW_GAP))
         .flex()
         .items_center()
@@ -912,8 +914,8 @@ pub(crate) fn render_title(
         .into_any_element()
 }
 
-pub(crate) fn render_missing_tag(p: &Palette, cx: &App) -> AnyElement {
-    let xs = crate::shell_style::ui_scale().xs;
+pub(crate) fn render_missing_tag(ui: crate::shell_style::UiScale, p: &Palette, cx: &App) -> AnyElement {
+    let xs = ui.xs;
     div()
         .flex_none()
         .px(px(space::S1))
@@ -931,10 +933,11 @@ pub(crate) fn render_missing_tag(p: &Palette, cx: &App) -> AnyElement {
 pub(crate) fn render_count(
     count: usize,
     hide_on_group_hover: Option<(SharedString, bool)>,
+    ui: crate::shell_style::UiScale,
     p: &Palette,
     cx: &App,
 ) -> AnyElement {
-    let xs = crate::shell_style::ui_scale().xs;
+    let xs = ui.xs;
     let label = marklore_core::i18n::t_plural(count, "{n} 页", "{n} page", "{n} pages");
     let cnt = div()
         .flex_none()
@@ -949,7 +952,7 @@ pub(crate) fn render_count(
                 .when(focused, |f| f.opacity(0.0))
         })
         .child(label);
-    div().flex_none().ml_auto().h(px(crate::shell_style::ui_scale().index_inner_h)).flex().items_center().child(cnt).into_any_element()
+    div().flex_none().ml_auto().h(px(ui.index_inner_h)).flex().items_center().child(cnt).into_any_element()
 }
 
 /// The row's piece of the line of each folder it is in, at rest. `guide` gets
@@ -1002,6 +1005,7 @@ pub(crate) fn row_shell(
     border_color: Hsla,
     bg_color: Option<Hsla>,
     clickable: bool,
+    ui: crate::shell_style::UiScale,
     p: &Palette,
 ) -> gpui::Stateful<gpui::Div> {
     let hover_bg = p.hover;
@@ -1019,7 +1023,7 @@ pub(crate) fn row_shell(
         .flex()
         .flex_row()
         .when(below, |d| d.items_start())
-        .when(!below, |d| d.h(px(crate::shell_style::ui_scale().row_h)).items_center())
+        .when(!below, |d| d.h(px(ui.row_h)).items_center())
         .when(clickable, |d| d.cursor_pointer())
 }
 

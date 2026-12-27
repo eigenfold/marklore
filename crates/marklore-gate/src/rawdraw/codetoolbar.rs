@@ -668,7 +668,7 @@ fn open_picker(
         let mut inp = FindInput::new_search("code-lang-input", "LinkInput", "text", false, on_event, cx);
         inp.set_text(&orig_params, cx);
         inp.select_all_text(cx);
-        inp.set_text_style(Some(crate::shell_style::ui_scale().xs.size), false, cx);
+        inp.set_text_style(Some(crate::find::InputTextSize::Step(crate::shell_style::typography::ScaleStep::Xs)), false, cx);
         inp.set_text_color(Some(p.code_toolbar_lang_hover_fg), cx);
         inp
     });

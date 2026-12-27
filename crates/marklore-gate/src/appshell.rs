@@ -1250,12 +1250,8 @@ impl Shell {
     ) -> AnyElement {
         use crate::startcontents::{StartAction, StartFocus};
         let p = crate::theme::palette();
-        let (md, sm, xs, lg) = (
-            crate::shell_style::ui_scale().md,
-            crate::shell_style::ui_scale().sm,
-            crate::shell_style::ui_scale().xs,
-            crate::shell_style::ui_scale().lg,
-        );
+        let ui = crate::shell_style::ui_scale();
+        let (md, sm, xs, lg) = (ui.md, ui.sm, ui.xs, ui.lg);
         let action = |id: &'static str,
                       target: StartAction,
                       icon: Icon,
@@ -1268,7 +1264,7 @@ impl Shell {
             div()
                 .id(id)
                 .relative()
-                .h(px(if library { crate::shell_style::ui_scale().lib_action_h } else { crate::shell_style::ui_scale().control_h }))
+                .h(px(if library { ui.lib_action_h } else { ui.control_h }))
                 .px(px(if library { css::LIB_ACTION_PAD_X } else { css::ROW_PAD_X }))
                 .flex()
                 .items_center()
@@ -1341,7 +1337,7 @@ impl Shell {
             let sh_clear = shell.clone();
             let clear_focused = focused == Some(&StartFocus::ClearRecent);
             let header = div()
-                .h(px(crate::shell_style::ui_scale().row_h))
+                .h(px(ui.row_h))
                 .px(px(css::ROW_PAD_X))
                 .flex()
                 .items_center()
@@ -1390,7 +1386,7 @@ impl Shell {
                 div()
                     .id(("recent-item", i))
                     .relative()
-                    .h(px(crate::shell_style::ui_scale().row_h))
+                    .h(px(ui.row_h))
                     .px(px(css::ROW_PAD_X))
                     .flex()
                     .items_center()
@@ -1487,11 +1483,11 @@ impl Shell {
                             .flex()
                             .items_center()
                             .gap(px(css::BRAND_GAP))
-                            .child(icons::brand_logo(crate::shell_style::ui_scale().control_h))
+                            .child(icons::brand_logo(ui.control_h))
                             .child(
                                 div()
-                                    .text_size(px(crate::shell_style::ui_scale().brand_title_size))
-                                    .line_height(px(crate::shell_style::ui_scale().brand_title_lh))
+                                    .text_size(px(ui.brand_title_size))
+                                    .line_height(px(ui.brand_title_lh))
                                     .font_weight(lg.weight_strong)
                                     .text_color(p.ink)
                                     .child("Marklore"),
@@ -2451,7 +2447,7 @@ mod tests {
                 let style = crate::initial_text_style(&crate::settings::current());
                 let (shell, vcx) = cx.add_window_view(move |w, cx| {
                     w.set_scroll_layers(false);
-                    let mut s = Shell::new(None, Default::default(), style, "test-opening", 100, settings, w, cx);
+                    let mut s = Shell::new(None, Default::default(), style, "test-opening", 18, settings, w, cx);
                     s.sidebar_visible = true;
                     let mut roots = crate::settings::LibraryRoots::default();
                     roots.add(lib);

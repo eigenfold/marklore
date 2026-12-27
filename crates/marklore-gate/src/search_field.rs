@@ -118,6 +118,10 @@ impl SearchField {
         Self { id: id.into(), input, focused, height: Some(crate::shell_style::ui_scale().row_h), tone: Tone::Recessed { hover_border: false }, clear: None }
     }
 
+    pub(crate) fn new_with_ui(id: impl Into<ElementId>, input: Entity<FindInput>, focused: bool, ui: crate::shell_style::UiScale) -> Self {
+        Self { id: id.into(), input, focused, height: Some(ui.row_h), tone: Tone::Recessed { hover_border: false }, clear: None }
+    }
+
     pub(crate) fn control_height(mut self) -> Self { self.height = Some(crate::shell_style::ui_scale().control_h); self }
     pub(crate) fn hover_border(mut self) -> Self { self.tone = Tone::Recessed { hover_border: true }; self }
     pub(crate) fn floating_bar(mut self) -> Self { self.tone = Tone::FloatingBar; self }

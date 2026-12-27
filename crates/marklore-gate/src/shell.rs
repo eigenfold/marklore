@@ -2220,15 +2220,16 @@ impl Shell {
         use crate::shell_style::{space, ui_font};
 
         let p = crate::theme::palette();
-        let xs = crate::shell_style::ui_scale().xs;
-        let sm = crate::shell_style::ui_scale().sm;
+        let ui = crate::shell_style::ui_scale();
+        let xs = ui.xs;
+        let sm = ui.sm;
         let surface = |label: &'static str, bg: gpui::Hsla| {
             let mut cells = Vec::with_capacity(Icon::ALL.len());
             for (ix, ic) in Icon::ALL.iter().copied().enumerate() {
                 cells.push(
                     div()
                         .w(px(136.0))
-                        .h(px(crate::icons::STANDARD_BOX))
+                        .h(px(ui.row_h))
                         .flex()
                         .items_center()
                         .child(compact_icon_box(("sheet-12", ix), ic, p.ink))
@@ -2515,9 +2516,10 @@ impl Render for Shell {
         let right_overlay = slides[1].visible && base_overlay[1];
         let left_btns = usize::from(self.tree.is_some() && !lib_btn_right) + usize::from(!out_btn_right);
         let right_btns = usize::from(self.tree.is_some() && lib_btn_right) + usize::from(out_btn_right);
+        let ui = crate::shell_style::ui_scale();
         let chrome_insets = crate::shell_style::ChromeInsets {
-            left_toggle_clear: if left_docked { 0.0 } else { crate::shell_style::left_toggle_clearance(left_btns) },
-            right_toggle_clear: if right_docked { 0.0 } else { crate::shell_style::right_toggle_clearance(right_btns) },
+            left_toggle_clear: if left_docked { 0.0 } else { crate::shell_style::left_toggle_clearance(left_btns, ui) },
+            right_toggle_clear: if right_docked { 0.0 } else { crate::shell_style::right_toggle_clearance(right_btns, ui) },
             left_overlay_w: if left_overlay { dock_w_at(false) } else { 0.0 },
             right_overlay_w: if right_overlay { dock_w_at(true) } else { 0.0 },
             editor_w: (viewport - if left_docked { dock_w_at(false) } else { 0.0 } - if right_docked { dock_w_at(true) } else { 0.0 }).max(0.0),

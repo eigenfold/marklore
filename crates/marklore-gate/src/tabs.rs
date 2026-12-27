@@ -1485,7 +1485,7 @@ fn browse_button(
                     let delta = if back { -step } else { step };
                     glide.browse(delta, true, &scroll, shell_id, window, cx);
                 }))
-    }).w(px(width)).h(px(css::NAV_HEIGHT)).flex_none().into_any_element()
+    }).w(px(width)).h(px(crate::shell_style::ui_scale().row_h)).flex_none().into_any_element()
 }
 
 fn topbar_kb_wrap_with(
@@ -1570,12 +1570,12 @@ fn topbar_kb_wrap(
     )
 }
 
-fn history_controls(shell: &mut Shell, window: &Window, cx: &mut Context<Shell>) -> AnyElement {
+fn history_controls(shell: &mut Shell, ui: crate::shell_style::UiScale, window: &Window, cx: &mut Context<Shell>) -> AnyElement {
     let p = crate::theme::palette();
     let can_back = shell.can_navigate(-1, cx);
     let can_fwd = shell.can_navigate(1, cx);
     let mut btn = |id: &'static str, ic: Icon, tip: SharedString, enabled: bool, dir: i32| {
-        let mut b = icons::standard_icon_box(id, ic, p.ink)
+        let mut b = icons::standard_icon_box_for(id, ic, p.ink, ui)
             .tooltip(crate::tooltip::Tooltip::text(tip));
         if !enabled {
             b = b.opacity(css::DISABLED_OPACITY);
@@ -2039,11 +2039,12 @@ impl Render for TabStripView {
             Rc::new(move |w, cx| sh_esc.update(cx, |s, cx| s.restore_focus(w, cx))),
             window,
         );
-        let new_w = crate::icons::STANDARD_BOX + css::GAP;
+        let ui = crate::shell_style::ui_scale();
+        let new_w = ui.row_h + css::GAP;
         container_query(move |size, _, _| {
             // Measure the strip without navigation buttons, so they disappear again on resize.
             let overflow = minimum > f32::from(size.width) - css::SPACER_MIN - new_w + css::OVERFLOW_EPSILON;
-            let nav = css::nav_width(viewport);
+            let nav = css::nav_width(viewport, ui);
             div().relative().size_full().flex().items_center()
                 .when(overflow, |d| d.pl(px(nav)))
                 .child(div().relative().min_w_0().h_full().flex().items_center()
@@ -2087,13 +2088,13 @@ impl Render for TabStripView {
 }
 
 /// The label of a window started by opening a file: its tabs are not kept.
-fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
+fn temporary_button(viewport: f32, ui: crate::shell_style::UiScale, cx: &Context<Shell>) -> AnyElement {
     use crate::shell_style::space;
     let p = crate::theme::palette();
-    let sm = crate::shell_style::ui_scale().sm;
+    let sm = ui.sm;
     let label = t("临时窗口");
     let wide = viewport > css::TEMPORARY_ICON_ONLY;
-    icons::standard_icon_box("temporary-window", Icon::Clock, p.accent)
+    icons::standard_icon_box_for("temporary-window", Icon::Clock, p.accent, ui)
         .when(wide, |d| {
             d.w(gpui::auto())
                 .px(px(space::S2))
@@ -2116,12 +2117,12 @@ fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
 }
 
 /// Width of `temporary_button` at this window width.
-fn temporary_width(viewport: f32, window: &Window, cx: &App) -> f32 {
+fn temporary_width(viewport: f32, ui: crate::shell_style::UiScale, window: &Window, cx: &App) -> f32 {
     use crate::shell_style::chrome_text_width;
     if viewport <= css::TEMPORARY_ICON_ONLY {
-        return icons::STANDARD_BOX;
+        return ui.row_h;
     }
-    let label = chrome_text_width(t("临时窗口"), crate::shell_style::ui_scale().sm, window, cx);
+    let label = chrome_text_width(t("临时窗口"), ui.sm, window, cx);
     2.0 * space::S2 + icons::STANDARD_GLYPH + space::S1 + label
 }
 
@@ -2177,14 +2178,15 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
     let inset = crate::winchrome::topbar_left_inset(fullscreen);
     // What the row needs, in its order, comes from the window's width and from
     // what is shown alone, so a window of one width always shows the same.
-    let button = icons::STANDARD_BOX;
+    let ui = crate::shell_style::ui_scale_for(cfg.ui_size);
+    let button = ui.row_h;
     let note_tools = if has_note { 2.0 * (css::GAP + button) } else { 0.0 };
-    let tabs_need = strip_minimum(&shell.strip_entries(), shell.active, viewport).min(2.0 * css::nav_width(viewport));
+    let tabs_need = strip_minimum(&shell.strip_entries(), shell.active, viewport).min(2.0 * css::nav_width(viewport, ui));
     let row = [
         cfg.show_history_buttons.then_some(2.0 * button),
         Some(button + note_tools),
         Some(tabs_need + button + css::GAP + css::SPACER_MIN),
-        temporary.then(|| temporary_width(viewport, window, cx)),
+        temporary.then(|| temporary_width(viewport, ui, window, cx)),
         shell.editor().map(|ed| crate::modes::mode_switch_width(ed, window, cx)),
         has_note.then_some(css::BORDER + 2.0 * css::RULE_MARGIN),
         marks_el.is_some().then_some(button),
@@ -2252,7 +2254,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         .children(save_el)
         .children(export_el);
     let history_el = (cfg.show_history_buttons && show_history)
-        .then(|| history_controls(shell, window, cx));
+        .then(|| history_controls(shell, ui, window, cx));
     let width_el = show_width.then(|| {
         topbar_kb_wrap(
             shell,
@@ -2289,7 +2291,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
             shell,
             "temporary-window",
             true,
-            temporary_button(viewport, cx),
+            temporary_button(viewport, ui, cx),
             |s, w, cx| s.ask_keep_window(w, cx),
             window,
             cx,

@@ -1216,4 +1216,37 @@ mod drag {
             assert_eq!(run(false, w, cx), reference);
         });
     }
+
+    #[test]
+    fn body_size_change_updates_offscreen_heights_and_keeps_anchor() {
+        let text = "Paragraph text that spans enough words to make a long scrollable note.\n\n".repeat(160);
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let mut style = test_style();
+            style.size = gpui::px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
+            Editor::from_text("long.md".into(), text, None, style, "test", crate::settings::BODY_SIZE_DEFAULT, PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            e.list.scroll_to(gpui::ListOffset { item_ix: 80, offset_in_item: gpui::px(0.0) });
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let (content0, top0) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let (_, content, _) = crate::scrollbar::estimated_metrics(&e.list);
+            (f32::from(content), e.list.logical_scroll_top().item_ix)
+        });
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.take_body_size(28, cx)));
+        let (content1, top1) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let (_, content, _) = crate::scrollbar::estimated_metrics(&e.list);
+            (f32::from(content), e.list.logical_scroll_top().item_ix)
+        });
+        assert!(content1 > content0, "expected off-screen estimated height to grow: {content0} -> {content1}");
+        assert_eq!(top1, top0, "top row anchor must stay put");
+    }
 }

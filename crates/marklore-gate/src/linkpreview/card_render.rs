@@ -29,7 +29,7 @@ use super::{
     PreviewMoveDown, PreviewMoveLeft, PreviewMoveRight, PreviewMoveUp, PreviewOpenNewTab, PreviewOpenNote,
     PreviewPageDown, PreviewPageUp, PreviewResetWindow, PreviewScrollDir, PreviewScrollDown,
     PreviewScrollEnd, PreviewScrollHome, PreviewScrollUp, PreviewSelectAll, PreviewTogglePin,
-    PreviewZoomIn, PreviewZoomOut, PreviewZoomReset, ZOOM_IN_TIP, ZOOM_OUT_TIP, ZOOM_RESET_TIP,
+    PreviewZoomIn, PreviewZoomOut, PreviewZoomReset, ZOOM_IN_TIP, ZOOM_OUT_TIP,
 };
 
 enum PreviewSizeBtnFace {
@@ -44,14 +44,16 @@ fn preview_zoom_btn(
     delta: i16,
     disabled: bool,
     tabular: bool,
-    tip: &'static str,
+    tip: impl Into<SharedString>,
+    ui: crate::shell_style::UiScale,
     p: &crate::theme::Palette,
     #[cfg(feature = "shot")] zoom_btns: Rc<
-        RefCell<Vec<(&'static str, String, &'static str, bool, Option<Bounds<Pixels>>)>>,
+        RefCell<Vec<(&'static str, String, String, bool, Option<Bounds<Pixels>>)>>,
     >,
     peek: &WeakEntity<NotePeek>,
 ) -> AnyElement {
-    let xs = crate::shell_style::ui_scale().xs;
+    let tip: SharedString = tip.into();
+    let xs = ui.xs;
     let color = if disabled { p.muted.opacity(0.45) } else { p.ink };
     let mut b = div()
         .id(id)
@@ -67,7 +69,7 @@ fn preview_zoom_btn(
         .line_height(px(xs.line_height))
         .when(tabular, |d| d.font_features(tabular_nums()))
         .text_color(color)
-        .tooltip(crate::tooltip::Tooltip::text(tip));
+        .tooltip(crate::tooltip::Tooltip::text(tip.clone()));
     if !disabled {
         let pk = peek.clone();
         b = b
@@ -94,7 +96,7 @@ fn preview_zoom_btn(
         let idx = {
             let mut v = zoom_btns.borrow_mut();
             let idx = v.len();
-            v.push((id, shot_label, tip, disabled, None));
+            v.push((id, shot_label, tip.to_string(), disabled, None));
             idx
         };
         b.child(
@@ -499,9 +501,10 @@ impl NotePeek {
         let outer_bounds_cell = self.outer_bounds.clone();
         let body_bounds_cell = self.body_bounds.clone();
         let font = ui_font(cx);
-        let md = crate::shell_style::ui_scale().md;
-        let sm = crate::shell_style::ui_scale().sm;
-        let xs = crate::shell_style::ui_scale().xs;
+        let ui = crate::shell_style::ui_scale();
+        let md = ui.md;
+        let sm = ui.sm;
+        let xs = ui.xs;
         let pre_peek = peek.downgrade();
         let post_peek = peek.downgrade();
         let pinned = self.pinned;
@@ -535,16 +538,7 @@ impl NotePeek {
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_scroll(peek_entity_listener(&peek_weak, |ent, ev: &ScrollEvent, _, cx| {
-            if ev.modifiers.control || ev.modifiers.platform {
-                let dy = f32::from(ev.delta.pixel_delta(px(1.0)).y);
-                if dy.abs() > 0.01 {
-                    let delta = if dy > 0.0 { 1 } else { -1 };
-                    ent.update(cx, |pk, cx| pk.step_preview_size(delta, cx));
-                }
-                cx.stop_propagation();
-                return;
-            }
+        .on_scroll(peek_entity_listener(&peek_weak, |ent, _: &ScrollEvent, _, cx| {
             if let Some(loaded) = &ent.read(cx).loaded {
                 loaded.user_scrolled.set(true);
                 loaded.align_pending.set(false);
@@ -558,23 +552,32 @@ impl NotePeek {
             #[cfg(not(feature = "shot"))]
             d
         })
-        .child(
+        .child({
+            let zoom_peek = peek_weak.clone();
             canvas(
-                move |_, window, cx| {
+                move |bounds, window, cx| {
                     if let Some(pk) = pre_peek.upgrade() {
                         pk.read(cx).begin_paint_frame(window, cx);
                     }
+                    window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
                 },
-                |_, _, _, _| {},
+                move |_, hit, window, _| {
+                    let zoom_peek = zoom_peek.clone();
+                    crate::smooth_scroll::on_ctrl_wheel_zoom(window, hit, move |step, _, cx| {
+                        let _ = zoom_peek.update(cx, |pk, cx| pk.step_preview_size(step, cx));
+                    });
+                },
             )
             .absolute()
-            .size_full(),
-        )
+            .top_0()
+            .left_0()
+            .size_full()
+        })
         .child(
             div()
                 .id("preview-header")
                 .flex_none()
-                .h(px(crate::shell_style::ui_scale().card_header_h))
+                .h(px(ui.card_header_h))
                 .pl(px(space::S3))
                 .pr(px(space::S2))
                 .bg(chrome_bg)
@@ -1061,7 +1064,7 @@ impl NotePeek {
             .child(
                 div()
                     .flex_none()
-                    .h(px(crate::shell_style::ui_scale().peek_footer_h))
+                    .h(px(ui.peek_footer_h))
                     .pl(px(space::S3))
                     .pr(px(space::S2))
                     .bg(chrome_bg)
@@ -1105,6 +1108,7 @@ impl NotePeek {
                                 preview_size <= crate::settings::PREVIEW_SIZE_MIN,
                                 false,
                                 marklore_core::i18n::t(ZOOM_OUT_TIP),
+                                ui,
                                 p,
                                 #[cfg(feature = "shot")]
                                 self.zoom_buttons.clone(),
@@ -1116,7 +1120,8 @@ impl NotePeek {
                                 0,
                                 false,
                                 true,
-                                marklore_core::i18n::t(ZOOM_RESET_TIP),
+                                super::zoom_reset_tip(),
+                                ui,
                                 p,
                                 #[cfg(feature = "shot")]
                                 self.zoom_buttons.clone(),
@@ -1129,6 +1134,7 @@ impl NotePeek {
                                 preview_size >= crate::settings::PREVIEW_SIZE_MAX,
                                 false,
                                 marklore_core::i18n::t(ZOOM_IN_TIP),
+                                ui,
                                 p,
                                 #[cfg(feature = "shot")]
                                 self.zoom_buttons.clone(),
@@ -1171,7 +1177,7 @@ impl NotePeek {
                         .top_0()
                         .left_0()
                         .right_0()
-                        .h(px(crate::shell_style::ui_scale().card_header_h))
+                        .h(px(ui.card_header_h))
                         .child(crate::shell_style::focus::ring(0.0, crate::shell_style::focus::Kind::Line)),
                 )
             })

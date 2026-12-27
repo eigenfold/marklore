@@ -1140,11 +1140,16 @@ pub(super) fn start_focused_title_edit(this_ed: &mut Editor, window: &mut Window
     actions::start_index_title_edit(this_ed, target, kind, window, cx);
 }
 
-/// Gives a name being typed the size and weight its row draws names in.
+/// Gives a name being typed the size step and weight its row draws names in.
 pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, nav_size: f32, cx: &mut Context<Editor>) {
     let look = crate::indexrow::row_look(kind, false, nav_size, theme::palette());
     let bold = look.weight >= FontWeight::SEMIBOLD;
-    input.update(cx, |inp, cx| inp.set_text_style(Some(look.size), bold, cx));
+    let step = if kind == RowKind::UnlistedGroup {
+        crate::shell_style::typography::ScaleStep::Xs
+    } else {
+        crate::shell_style::typography::ScaleStep::Sm
+    };
+    input.update(cx, |inp, cx| inp.set_text_style(Some(crate::find::InputTextSize::Step(step)), bold, cx));
 }
 
 pub(super) fn size_name_inputs(ix: &IndexViewState, nav_size: f32, cx: &mut Context<Editor>) {

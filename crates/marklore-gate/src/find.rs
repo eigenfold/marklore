@@ -426,11 +426,35 @@ pub enum FindInputEvent {
     Tab,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputTextSize {
+    Step(crate::shell_style::typography::ScaleStep),
+    Fixed { size: f32, line_height: f32 },
+}
+
+fn resolve_input_size(
+    text_size: Option<InputTextSize>,
+    use_mono: bool,
+    ui: &crate::shell_style::UiScale,
+) -> (f32, f32) {
+    match text_size {
+        Some(InputTextSize::Step(step)) => {
+            let t = ui.step(step);
+            (t.size, t.line_height)
+        }
+        Some(InputTextSize::Fixed { size, line_height }) => (size, line_height),
+        None => {
+            let t = if use_mono { ui.sm } else { ui.md };
+            (t.size, t.line_height)
+        }
+    }
+}
+
 pub struct FindInput {
     id: SharedString,
     key_ctx: &'static str,
     use_mono: bool,
-    custom_size_px: Option<f32>,
+    text_size: Option<InputTextSize>,
     custom_bold: bool,
     custom_font: Option<gpui::Font>,
     custom_color: Option<Hsla>,
@@ -476,7 +500,7 @@ impl FindInput {
             id,
             key_ctx,
             use_mono,
-            custom_size_px: None,
+            text_size: None,
             custom_bold: false,
             custom_font: None,
             custom_color: None,
@@ -545,15 +569,20 @@ impl FindInput {
         cx.notify();
     }
 
-    pub fn set_text_style(&mut self, size_px: Option<f32>, bold: bool, cx: &mut Context<Self>) {
-        self.custom_size_px = size_px;
+    pub fn set_text_style(&mut self, size: Option<InputTextSize>, bold: bool, cx: &mut Context<Self>) {
+        self.text_size = size;
         self.custom_bold = bold;
         cx.notify();
     }
 
     #[cfg(all(test, feature = "shot"))]
     pub(crate) fn name_style(&self) -> (Option<f32>, bool) {
-        (self.custom_size_px, self.custom_bold)
+        let ui = crate::shell_style::ui_scale();
+        let size = self.text_size.map(|s| match s {
+            InputTextSize::Step(step) => ui.step(step).size,
+            InputTextSize::Fixed { size, .. } => size,
+        });
+        (size, self.custom_bold)
     }
 
     /// Puts the caret at the other end of the selection.
@@ -1286,7 +1315,8 @@ struct FindInputElement {
     marked: Option<Range<usize>>,
     focused: bool,
     use_mono: bool,
-    custom_size_px: Option<f32>,
+    ui: crate::shell_style::UiScale,
+    text_size: Option<InputTextSize>,
     custom_bold: bool,
     custom_font: Option<gpui::Font>,
     custom_color: Option<Hsla>,
@@ -1315,8 +1345,7 @@ impl Element for FindInputElement {
     ) -> (LayoutId, ()) {
         let mut s = Style::default();
         s.size.width = gpui::relative(1.).into();
-        let ui = crate::shell_style::ui_scale();
-        let h = self.custom_size_px.map(|sz| (sz * 1.35).round()).unwrap_or(ui.md.line_height);
+        let (_, h) = resolve_input_size(self.text_size, self.use_mono, &self.ui);
         s.size.height = px(h).into();
         let id = window.request_layout(s, [], cx);
         (id, ())
@@ -1331,10 +1360,8 @@ impl Element for FindInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> ShapedLine {
-        let ui_scale = crate::shell_style::ui_scale();
-        let font_size = px(self
-            .custom_size_px
-            .unwrap_or(if self.use_mono { ui_scale.sm.size } else { ui_scale.md.size }));
+        let (size_px, _) = resolve_input_size(self.text_size, self.use_mono, &self.ui);
+        let font_size = px(size_px);
         let ui = crate::shell_style::ui_font(cx);
         let mut font = if self.use_mono {
             crate::shell_style::mono_font(cx)
@@ -1472,7 +1499,7 @@ impl Render for FindInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
         let ui = crate::shell_style::ui_scale();
-        let h = self.custom_size_px.map(|sz| (sz * 1.35).round()).unwrap_or(ui.md.line_height);
+        let (_, h) = resolve_input_size(self.text_size, self.use_mono, &ui);
         let el = FindInputElement {
             id: self.id.clone(),
             text: self.text.clone(),
@@ -1482,7 +1509,8 @@ impl Render for FindInput {
             marked: self.marked.clone(),
             focused,
             use_mono: self.use_mono,
-            custom_size_px: self.custom_size_px,
+            ui,
+            text_size: self.text_size,
             custom_bold: self.custom_bold,
             custom_font: self.custom_font.clone(),
             custom_color: self.custom_color,
@@ -2923,11 +2951,12 @@ pub(crate) fn find_bar_layout_with_chrome(
     chrome_w: f32,
 ) -> (f32, f32) {
     use crate::shell_style::{layout, space};
+    let min_total_w = chrome_w + layout::FIND_INPUT_MIN_W;
     let base_left = insets.left_toggle_clear.max(space::S2);
     let base_right = insets.right_toggle_clear.max(space::S3);
     let right_overlay = insets.right_overlay_w + space::S2;
     let right = if insets.right_overlay_w > 0.0
-        && insets.editor_w - right_overlay - base_left >= layout::FIND_MIN_TOTAL_W
+        && insets.editor_w - right_overlay - base_left >= min_total_w
     {
         right_overlay
     } else {
@@ -2935,7 +2964,7 @@ pub(crate) fn find_bar_layout_with_chrome(
     };
     let left_overlay = insets.left_overlay_w + space::S2;
     let left_clear = if insets.left_overlay_w > 0.0
-        && insets.editor_w - right - left_overlay >= layout::FIND_MIN_TOTAL_W
+        && insets.editor_w - right - left_overlay >= min_total_w
     {
         left_overlay.max(base_left)
     } else {

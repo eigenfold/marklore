@@ -1992,8 +1992,9 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: 
     let ed_r = ed.read(cx);
     let current = ed_r.modes.mode;
     let (visible, widths) = switch_segments(ed_r, window, cx);
+    let ui = crate::shell_style::ui_scale();
     let p = crate::theme::palette();
-    let sm = crate::shell_style::ui_scale().sm;
+    let sm = ui.sm;
     let animate = crate::motion::enabled(cx);
     let indicator = visible.iter().position(|&m| m == current);
     let segment = |(m, width): (Mode, f32)| {
@@ -2026,7 +2027,7 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: 
             .id("mode-switch")
             .relative()
             .flex_none()
-            .h(px(crate::icons::STANDARD_BOX))
+            .h(px(ui.row_h))
             .p(px(space::INSET_HAIR))
             .flex()
             .items_center()

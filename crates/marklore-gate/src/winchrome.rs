@@ -497,24 +497,25 @@ mod tests {
 
     #[test]
     fn floating_zones_and_narrow_topbar_budget_stay_intact() {
-        use crate::icons::STANDARD_BOX;
         use crate::shell_style::{
             layout, left_toggle_clearance, right_toggle_clearance, space, tabs,
         };
 
-        assert_eq!(crate::shell_style::ui_scale().topbar_h, 40.0);
-        assert_eq!(left_toggle_clearance(1), space::S2 + STANDARD_BOX + space::S2);
-        assert_eq!(right_toggle_clearance(1), space::S3 + STANDARD_BOX + space::S2);
+        let ui = crate::shell_style::ui_scale_for(12);
+        let box_sz = ui.row_h;
+        assert_eq!(ui.topbar_h, 40.0);
+        assert_eq!(left_toggle_clearance(1, ui), space::S2 + box_sz + space::S2);
+        assert_eq!(right_toggle_clearance(1, ui), space::S3 + box_sz + space::S2);
 
         // At 760 px viewport, right-side controls + mode switch + new button + drag spacer
         // must leave positive room so tabs shrink instead of colliding.
         let controls_w =
             css::GROUP_ML + css::GROUP_PL + css::GROUP_BORDER + 4.0 * css::CONTROL_W;
-        let right_tools_w = 3.0 * STANDARD_BOX + 2.0 * tabs::GAP + space::S2 + 1.0;
+        let right_tools_w = 3.0 * box_sz + 2.0 * tabs::GAP + space::S2 + 1.0;
         let mode_w = 3.0 * 48.0 + space::S1;
         let fixed_w = layout::TOPBAR_PAD_X
             + tabs::SPACER_MIN
-            + STANDARD_BOX
+            + box_sz
             + mode_w
             + right_tools_w
             + controls_w

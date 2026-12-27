@@ -109,32 +109,40 @@ mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn body_size_stays_independent_of_window_width_and_typeface() {
-        use crate::settings::{BODY_SIZE_DEFAULT, Typeface};
+        use crate::settings::Typeface;
         let dir = std::env::temp_dir().join(format!("marklore-size-width-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.md");
         std::fs::write(&path, "# A\n\nText.\n").unwrap();
+        let chosen: u16 = 23;
+        let mut s = crate::settings::current();
+        s.body_size = chosen;
+        s.typeface = Typeface::Yahei;
+        crate::settings::set(s.clone());
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let style = crate::initial_text_style(&s);
+        let settings = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-width", chosen, settings, w, cx)
+        });
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
         for tf in [Typeface::Yahei, Typeface::Serif, Typeface::SerifLiterata, Typeface::Kai] {
-            let mut s = crate::settings::current();
-            s.body_size = BODY_SIZE_DEFAULT;
-            s.typeface = tf;
-            crate::settings::set(s);
-            let mut cx = gpui::TestAppContext::single();
-            cx.update(|cx| cx.set_reduce_motion(true));
-            let style = crate::initial_text_style(&crate::settings::current());
-            let (open, settings) = (path.clone(), dir.join("settings.cfg"));
-            let (shell, vcx) = cx.add_window_view(move |w, cx| {
-                w.set_scroll_layers(false);
-                crate::shell::Shell::new(Some(open), Default::default(), style, "test-width", BODY_SIZE_DEFAULT, settings, w, cx)
+            let mut next = s.clone();
+            next.typeface = tf;
+            vcx.update(|w, cx| {
+                shell.update(cx, |sh, cx| sh.apply_settings(next, w, cx));
             });
-            let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
             for width in [1000.0, 2560.0] {
                 vcx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.0)));
                 vcx.update(|w, cx| w.draw(cx).clear(cx));
+                vcx.executor().advance_clock(crate::shell_style::motion::RESIZE_SETTLE);
                 vcx.run_until_parked();
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
                 let (body, size) = vcx.update(|_, cx| (ed.read(cx).body_size, f32::from(ed.read(cx).style.size)));
-                assert_eq!((body, size), (BODY_SIZE_DEFAULT, f32::from(BODY_SIZE_DEFAULT)), "{tf:?} at {width}");
+                assert_eq!((body, size), (chosen, f32::from(chosen)), "{tf:?} at {width}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

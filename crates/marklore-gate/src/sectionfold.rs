@@ -68,8 +68,7 @@ const DASH_STEP: f32 = 5.0;
 /// `.prose .fold::before`: the hover wash, 3 px inside the hit box, 5 px corners.
 const WASH_INSET: f32 = 3.0;
 const WASH_RADIUS: f32 = 5.0;
-/// `.section-summary`: 11 px UI text, `margin-left: 0.85em` of the heading.
-const SUMMARY_PX: f32 = 11.0;
+/// `.section-summary`: `xs` UI text, `margin-left: 0.85em` of the heading.
 const SUMMARY_GAP_EM: f32 = 0.85;
 /// `--section-node-center: 0.65em` of the heading.
 const NODE_EM: f32 = 0.65;
@@ -2583,7 +2582,8 @@ fn summary_canvas(ed: Entity<Editor>, s: usize, head: usize, count: usize, lit: 
             let font = crate::shell_style::ui_font(cx);
             #[cfg(feature = "shot")]
             crate::chromefont::record("section-summary", font.family.as_ref(), false);
-            let size = px(SUMMARY_PX);
+            let xs = crate::shell_style::ui_scale().xs;
+            let size = px(xs.size);
             let text: gpui::SharedString = summary(count).into();
             let run = gpui::TextRun {
                 len: text.len(),
@@ -2595,7 +2595,7 @@ fn summary_canvas(ed: Entity<Editor>, s: usize, head: usize, count: usize, lit: 
             };
             let shaped = window.text_system().shape_line(text, size, &[run], None);
             let end = lay.caret_rect(lay.len(), false);
-            let line_h = px(SUMMARY_PX * 1.5);
+            let line_h = px(xs.line_height);
             let x = bounds.origin.x + end.origin.x + px(SUMMARY_GAP_EM * heading_px);
             let y = bounds.origin.y + end.origin.y + (end.size.height - line_h) / 2.0;
             let _ = shaped.paint(point(x, y), line_h, gpui::TextAlign::Left, None, window, cx);

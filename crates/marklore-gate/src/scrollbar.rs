@@ -675,7 +675,9 @@ pub(crate) fn forget_heights(list: &ListState) {
     let count = list.item_count();
     let above = list.logical_scroll_top().item_ix.min(count);
     // Replaced around the top row: a list keeps the estimates of the rows it remeasures.
-    list.splice(0..above, above);
+    if above > 0 {
+        list.splice(0..above, above);
+    }
     if above + 1 < count {
         list.splice(above + 1..count, count - above - 1);
     }

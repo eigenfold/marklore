@@ -67,55 +67,58 @@ mod suite {
         assert_eq!(placeholder_x_offset(false, false), 0.0);
     }
 
-    /// The plain find bar besides its input at interface size 12: its fields, icons and a 52 px count.
-    const PLAIN_FIND_CHROME_W: f32 = 192.0;
-
     #[test]
     fn find_bar_layout_clears_toggles_and_overlay_docks() {
-        use crate::shell_style::{ChromeInsets, left_toggle_clearance, right_toggle_clearance};
+        use crate::shell_style::{ChromeInsets, find_bar_chrome_w, left_toggle_clearance, right_toggle_clearance, ui_scale_for};
+        use crate::theme::Theme;
+
+        let ui = ui_scale_for(12);
+        let plain_chrome_w = find_bar_chrome_w(&ui, false, false, Theme::Light, 52.0, 0.0);
+        // At ui=12 Light: pad 8 + 7*4 gaps + 6*28 boxes + 52 count = 256.
+        assert_eq!(plain_chrome_w, 256.0);
 
         // 1000 px docked right outline: sits at 12 px right margin with full 200 px input.
         assert_eq!(
-            find_bar_layout_with_chrome(ChromeInsets { editor_w: 624.0, ..Default::default() }, PLAIN_FIND_CHROME_W),
+            find_bar_layout_with_chrome(ChromeInsets { editor_w: 624.0, ..Default::default() }, plain_chrome_w),
             (12.0, 200.0)
         );
         // 1000 px hidden right outline (1 button): shifts left of the toggle (48 px).
         assert_eq!(
             find_bar_layout_with_chrome(ChromeInsets {
-                right_toggle_clear: right_toggle_clearance(1),
+                right_toggle_clear: right_toggle_clearance(1, ui),
                 editor_w: 812.0,
                 ..Default::default()
-            }, PLAIN_FIND_CHROME_W),
+            }, plain_chrome_w),
             (48.0, 200.0)
         );
         // 1000 px both hidden on right (2 buttons): clears both toggles (80 px).
         assert_eq!(
             find_bar_layout_with_chrome(ChromeInsets {
-                right_toggle_clear: right_toggle_clearance(2),
+                right_toggle_clear: right_toggle_clearance(2, ui),
                 editor_w: 1000.0,
                 ..Default::default()
-            }, PLAIN_FIND_CHROME_W),
+            }, plain_chrome_w),
             (80.0, 200.0)
         );
-        // 760 px both overlay docks open: shrinks input to stay clear between overlays.
+        // Narrow overlay docks: keeps input >= 64 px and avoids overlapping when editor is wide enough.
         assert_eq!(
             find_bar_layout_with_chrome(ChromeInsets {
                 left_overlay_w: 212.0,
                 right_overlay_w: 212.0,
                 editor_w: 760.0,
                 ..Default::default()
-            }, PLAIN_FIND_CHROME_W),
-            (220.0, 128.0)
+            }, plain_chrome_w),
+            (220.0, 64.0)
         );
         // 480 px toggles on both sides (2 left, 1 right): shrinks input to clear left toggles.
         assert_eq!(
             find_bar_layout_with_chrome(ChromeInsets {
-                left_toggle_clear: left_toggle_clearance(2),
-                right_toggle_clear: right_toggle_clearance(1),
+                left_toggle_clear: left_toggle_clearance(2, ui),
+                right_toggle_clear: right_toggle_clearance(1, ui),
                 editor_w: 480.0,
                 ..Default::default()
-            }, PLAIN_FIND_CHROME_W),
-            (48.0, 164.0)
+            }, plain_chrome_w),
+            (48.0, 100.0)
         );
     }
 
@@ -1291,5 +1294,142 @@ mod suite {
             f32::from(input.bounds_for_script().unwrap().size.height)
         });
         assert_eq!(h16, crate::shell_style::ui_scale_for(16).md.line_height);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn narrow_find_bar_fits_counts_errors_and_source_button_in_zh_and_en() {
+        use crate::shell_style::ChromeInsets;
+        use marklore_core::i18n::{Lang, lang, set_lang};
+
+        let prev_lang = lang();
+        let prev_settings = crate::settings::current();
+        let text = "needle ".repeat(5010);
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("find-narrow.md".into(), text, None, crate::editor::state_tests::test_style(), "test", 18, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        };
+
+        for language in [Lang::Zh, Lang::En] {
+            set_lang(language);
+            for ui_size in [10u16, 12, 16] {
+                let mut s = prev_settings.clone();
+                s.ui_size = ui_size;
+                crate::settings::set(s);
+                for (mode, query, regex) in [
+                    (crate::modes::Mode::Edit, "needle", false),
+                    (crate::modes::Mode::Edit, "zzzz_none", false),
+                    (crate::modes::Mode::Edit, "[invalid", true),
+                    (crate::modes::Mode::Read, "needle", false),
+                ] {
+                    vcx.update(|w, cx| {
+                        ed.update(cx, |e, cx| {
+                            e.chrome_insets.set(ChromeInsets {
+                                left_toggle_clear: crate::shell_style::left_toggle_clearance(1, crate::shell_style::ui_scale_for(ui_size)),
+                                right_toggle_clear: crate::shell_style::right_toggle_clearance(1, crate::shell_style::ui_scale_for(ui_size)),
+                                editor_w: 1000.0,
+                                ..Default::default()
+                            });
+                            e.set_mode(mode, w, cx);
+                            e.open_find(w, cx);
+                            if let Some(f) = &mut e.find {
+                                f.regex = regex;
+                            }
+                            e.find_input.update(cx, |inp, cx| inp.set_text(query, cx));
+                            e.refresh_find(true, cx);
+                        });
+                    });
+                    settle(vcx);
+                    let bar = vcx.update(|_, cx| ed.read(cx).find_bar_bounds().expect("find bar painted"));
+                    assert!(
+                        f32::from(bar.origin.x) >= 0.0
+                            && f32::from(bar.origin.x + bar.size.width) <= 1000.0 - crate::shell_style::right_toggle_clearance(1, crate::shell_style::ui_scale_for(ui_size)) + 0.5,
+                        "lang={language:?} ui={ui_size} mode={mode:?} q={query}: bar={bar:?}"
+                    );
+                }
+            }
+        }
+        set_lang(prev_lang);
+        crate::settings::set(prev_settings);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn editing_toolbar_clears_find_bar_in_light_and_dark_at_all_ui_sizes() {
+        use crate::shell_style::ChromeInsets;
+        use crate::theme::Theme;
+        let prev_settings = crate::settings::current();
+        let prev_theme = crate::theme::current();
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("tb-find.md".into(), "alpha beta\n".into(), None, crate::editor::state_tests::test_style(), "test", 18, Default::default(), cx)
+        });
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        };
+
+        for theme in [Theme::Light, Theme::Dark] {
+            crate::theme::set(theme);
+            for ui_size in [10u16, 12, 16] {
+                let mut s = prev_settings.clone();
+                s.ui_size = ui_size;
+                crate::settings::set(s);
+                for replace in [false, true] {
+                    for width in [1200.0f32, 520.0] {
+                        vcx.simulate_resize(gpui::size(px(width), px(700.0)));
+                        vcx.update(|w, cx| {
+                            ed.update(cx, |e, cx| {
+                                e.chrome_insets.set(ChromeInsets { editor_w: width, ..Default::default() });
+                                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                                if replace {
+                                    e.open_find_replace(w, cx);
+                                } else {
+                                    e.open_find(w, cx);
+                                    if e.find_replace_open() {
+                                        e.toggle_find_replace(w, cx);
+                                    }
+                                }
+                            });
+                        });
+                        settle(vcx);
+                        let (bar, tb_top, painted_top) = vcx.update(|w, cx| {
+                            let e = ed.read(cx);
+                            let ui = crate::shell_style::ui_scale_for(ui_size);
+                            let bar = e.find_bar_bounds().expect("find bar painted");
+                            let tb_top = f32::from(bar.origin.y) + crate::shell_style::find_bar_height(&ui, replace, theme);
+                            assert!(
+                                e.toolbar_note_top(w) > tb_top,
+                                "theme={theme:?} ui={ui_size} replace={replace} w={width}: note_top={} <= {tb_top}",
+                                e.toolbar_note_top(w)
+                            );
+                            (bar, tb_top, e.toolbar_style_button_top())
+                        });
+                        assert!(
+                            tb_top >= f32::from(bar.bottom()) - 0.5,
+                            "theme={theme:?} ui={ui_size} replace={replace} w={width}: tb_top={tb_top} < bar_bottom={:?}",
+                            bar.bottom()
+                        );
+                        let painted_top = painted_top.expect("toolbar style button painted");
+                        assert!(
+                            painted_top >= f32::from(bar.bottom()),
+                            "theme={theme:?} ui={ui_size} replace={replace} w={width}: painted_top={painted_top} < bar_bottom={:?}",
+                            bar.bottom()
+                        );
+                    }
+                }
+            }
+        }
+        crate::theme::set(prev_theme);
+        crate::settings::set(prev_settings);
     }
 }

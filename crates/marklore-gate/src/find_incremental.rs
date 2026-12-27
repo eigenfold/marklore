@@ -428,6 +428,7 @@ pub(super) fn compute_bar_render_sig(ed: &Editor, window: &Window, cx: &App) -> 
     };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (crate::theme::current() as u8).hash(&mut h);
+    crate::settings::revision().hash(&mut h);
     let insets = ed.chrome_insets.get();
     insets.editor_w.to_bits().hash(&mut h);
     insets.left_toggle_clear.to_bits().hash(&mut h);
@@ -502,11 +503,14 @@ fn render_find_bar_in_editor(
     };
 
     let ed_prev = ed_entity.clone();
+    let ui = crate::shell_style::ui_scale();
+    let sm = ui.sm;
     let prev_btn = add_ring(
-        crate::icons::standard_icon_box(
+        crate::icons::standard_icon_box_for(
             "find-prev",
             crate::icons::Icon::ChevronUp,
             ink,
+            ui,
         )
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
@@ -525,10 +529,11 @@ fn render_find_bar_in_editor(
     );
     let ed_next = ed_entity.clone();
     let next_btn = add_ring(
-        crate::icons::standard_icon_box(
+        crate::icons::standard_icon_box_for(
             "find-next",
             crate::icons::Icon::ChevronDown,
             ink,
+            ui,
         )
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
@@ -547,10 +552,11 @@ fn render_find_bar_in_editor(
     );
     let ed_close = ed_entity.clone();
     let close_btn = add_ring(
-        crate::icons::standard_icon_box(
+        crate::icons::standard_icon_box_for(
             "find-close",
             crate::icons::Icon::Close,
             ink,
+            ui,
         )
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
@@ -562,7 +568,6 @@ fn render_find_bar_in_editor(
     );
 
     let theme = crate::theme::current();
-    let sm = crate::shell_style::ui_scale().sm;
     let mono = crate::shell_style::mono_font(cx);
 
     let toggle_btn = |id: &'static str,
@@ -575,8 +580,8 @@ fn render_find_bar_in_editor(
             div()
                 .id(id)
                 .flex_none()
-                .min_w(px(crate::icons::STANDARD_BOX))
-                .h(px(crate::icons::STANDARD_BOX))
+                .min_w(px(ui.row_h))
+                .h(px(ui.row_h))
                 .px(px(crate::shell_style::space::S1))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()
@@ -664,7 +669,7 @@ fn render_find_bar_in_editor(
             div()
                 .id("find-source")
                 .flex_none()
-                .h(px(crate::icons::STANDARD_BOX))
+                .h(px(ui.row_h))
                 .px(px(crate::shell_style::space::S2))
                 .rounded(px(crate::shell_style::radius::SM))
                 .flex()
@@ -687,15 +692,13 @@ fn render_find_bar_in_editor(
     });
 
     let insets = ed.chrome_insets.get();
-    let ui = crate::shell_style::ui_scale();
-    let count_w = crate::shell_style::find_count_w(&ui, window, cx);
-    let chrome_w = count_w + if is_read_bar {
-        ui.find_read_chrome_w
-            + crate::shell_style::space::S2 * 2.0
-            + crate::shell_style::chrome_text_width(marklore_core::i18n::t("源码"), ui.sm, window, cx)
+    let count_w = crate::shell_style::find_count_w_for(&count_text, &ui, window, cx);
+    let source_text_w = if is_read_bar {
+        crate::shell_style::chrome_text_width(marklore_core::i18n::t("源码"), ui.sm, window, cx)
     } else {
-        ui.find_edit_chrome_w
+        0.0
     };
+    let chrome_w = crate::shell_style::find_bar_chrome_w(&ui, is_read_bar, can_replace, theme, count_w, source_text_w);
     let (bar_right, input_w) = find_bar_layout_with_chrome(insets, chrome_w);
 
     let row1 = div()
@@ -705,7 +708,7 @@ fn render_find_bar_in_editor(
         .gap(px(crate::shell_style::space::S1))
         .children(expand_btn)
         .child(
-            SearchField::new("find-query-field", ed.find_input.clone(), input_focused)
+            SearchField::new_with_ui("find-query-field", ed.find_input.clone(), input_focused, ui)
                 .floating_bar()
                 .render(cx)
                 .w(px(input_w))
@@ -741,7 +744,7 @@ fn render_find_bar_in_editor(
                 div()
                     .id(id)
                     .flex_none()
-                    .h(px(crate::shell_style::ui_scale().row_h))
+                    .h(px(ui.row_h))
                     .px(px(crate::shell_style::space::S2))
                     .rounded(px(crate::shell_style::radius::SM))
                     .border_1()
@@ -794,9 +797,9 @@ fn render_find_bar_in_editor(
             .flex_row()
             .items_center()
             .gap(px(crate::shell_style::space::S1))
-            .pl(px(crate::icons::STANDARD_BOX))
+            .pl(px(crate::icons::COMPACT_BOX + crate::shell_style::space::S1))
             .child(
-                SearchField::new("find-replace-field", f.replace_input.clone(), replace_focused)
+                SearchField::new_with_ui("find-replace-field", f.replace_input.clone(), replace_focused, ui)
                     .floating_bar()
                     .render(cx)
                     .w(px(input_w)),

@@ -1344,7 +1344,12 @@ impl StartContents {
         out
     }
 
-    fn sync_list(&mut self, resized: bool, cx: &mut Context<Self>) {
+    fn sync_list(
+        &mut self,
+        resized: bool,
+        ui: crate::shell_style::UiScale,
+        cx: &mut Context<Self>,
+    ) {
         let library = !self.roots.is_empty();
         if !self.rows_dirty && self.list_initialized {
             if self.stale && library {
@@ -1426,26 +1431,25 @@ impl StartContents {
                 let recent_h = if recent_len == 0 {
                     space::S0
                 } else {
-                    css::SECTION_GAP
-                        + crate::shell_style::ui_scale().row_h
-                        + (recent_len as f32) * (crate::shell_style::ui_scale().row_h + css::LIST_GAP)
+                    css::SECTION_GAP + ui.row_h + (recent_len as f32) * (ui.row_h + css::LIST_GAP)
                 };
+                let brand_h = ui.brand_title_lh.max(ui.control_h);
                 let slot0_h = if library {
                     css::LIB_TOP
-                        + crate::shell_style::ui_scale().brand_title_lh.max(crate::shell_style::ui_scale().control_h)
+                        + brand_h
                         + css::SECTION_GAP
-                        + crate::shell_style::ui_scale().lib_action_h
+                        + ui.lib_action_h
                         + recent_h
                         + css::SECTION_GAP
-                        + crate::shell_style::ui_scale().sm.line_height
+                        + ui.sm.line_height
                         + css::CONTENTS_HEAD_GAP
                 } else {
                     css::TOP
-                        + crate::shell_style::ui_scale().brand_title_lh.max(crate::shell_style::ui_scale().control_h)
+                        + brand_h
                         + css::BRAND_SUBTITLE_GAP
-                        + crate::shell_style::ui_scale().md.line_height
+                        + ui.md.line_height
                         + css::SECTION_GAP
-                        + (crate::shell_style::ui_scale().control_h * 4.0)
+                        + (ui.control_h * 4.0)
                         + (css::LIST_GAP * 3.0)
                         + recent_h
                         + css::SECTION_GAP
@@ -1478,7 +1482,7 @@ impl StartContents {
     }
 
     /// `guide`: where the row notes its fold guide lines; `None` for a row in a moving fold.
-    fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, guide: Option<&SlotGuide>, cx: &App) -> AnyElement {
+    fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, guide: Option<&SlotGuide>, ui: crate::shell_style::UiScale, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
         let is_group = row.kind == Kind::Group;
         let is_missing = row.kind == Kind::Missing;
@@ -1514,6 +1518,7 @@ impl StartContents {
             closed,
             &row.fold_key,
             guide,
+            ui,
             p,
             move |_, cx| {
                 let _ = tw_click.update(cx, |s, cx| {
@@ -1525,7 +1530,7 @@ impl StartContents {
             twisty_bounds,
         );
 
-        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(p));
+        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(ui, p));
 
         let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
         let (peek, peek_open) = match &row.kind {
@@ -1554,9 +1559,9 @@ impl StartContents {
             p,
             cx,
         );
-        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(p, cx));
+        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(ui, p, cx));
         let count_el = (!is_missing && row.expandable && row.closed && row.count > 0)
-            .then(|| indexrow::render_count(row.count, None, p, cx));
+            .then(|| indexrow::render_count(row.count, None, ui, p, cx));
         let center_line = div()
             .flex_1()
             .min_w_0()
@@ -1589,6 +1594,7 @@ impl StartContents {
             gpui::transparent_black(),
             (focused || peek_open).then_some(p.hover),
             clickable || (is_group && expandable),
+            ui,
             p,
         )
         .when_some(peek, |d, row| row.follow(d))
@@ -1665,6 +1671,7 @@ impl StartContents {
         let rails = indexrow::render_ancestor_rails(
             &row.ancestor_rails,
             guide,
+            ui,
             p,
             #[cfg(feature = "shot")]
             rail_bounds,
@@ -1812,14 +1819,15 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
-        let nav_size = crate::shell_style::ui_scale().sm.size;
+        let ui = crate::shell_style::ui_scale();
+        let nav_size = ui.sm.size;
         let resized = self.nav_size != nav_size;
         if resized {
             self.nav_size = nav_size;
             self.rows_dirty = true;
         }
         if self.rows_dirty || self.stale || !self.list_initialized {
-            self.sync_list(resized, cx);
+            self.sync_list(resized, ui, cx);
         }
         self.stale = false;
         #[cfg(feature = "shot")]
@@ -1910,7 +1918,7 @@ impl Render for StartContents {
                     };
                     let is_last = row_ix + 1 == sc.flat_rows.len();
                     let guide = sc.guides.slot(ix);
-                    let row_el = sc.render_flat_row(&weak, row, Some(&guide), cx);
+                    let row_el = sc.render_flat_row(&weak, row, Some(&guide), ui, cx);
                     let key = crate::motion::FoldKey::StartGroup(row.fold_key.clone());
                     let fold_clip = sc.fold_clips.get(&key).and_then(|children| {
                         indexrow::render_fold_clip(
@@ -1918,8 +1926,9 @@ impl Render for StartContents {
                             key,
                             children.len(),
                             sc.cached_vp_h,
+                            ui,
                             |i| row_step(&children[i]),
-                            |i| sc.render_flat_row(&weak, &children[i], None, cx),
+                            |i| sc.render_flat_row(&weak, &children[i], None, ui, cx),
                         )
                     });
                     div()
