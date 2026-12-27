@@ -2416,7 +2416,7 @@ mod suite {
         ] {
             let ui = crate::shell_style::ui_scale_for(nav);
             assert_eq!(ui.row_h, hover_h);
-            assert_eq!(indexrow::row_height(1.0, ui), below_h);
+            assert_eq!(crate::indexrow::row_height(1.0, ui), below_h);
             // Only a visible excerpt adds its gap and line to the tree row.
             assert_eq!(heights(body, nav, IndexExcerptMode::Hover), [hover_h, hover_h, hover_h]);
             assert_eq!(heights(body, nav, IndexExcerptMode::Below), [hover_h, hover_h, below_h]);

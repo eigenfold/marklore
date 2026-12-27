@@ -3232,7 +3232,7 @@ mod suite {
             let s = shell.read(cx);
             let tree = s.tree.as_ref().unwrap();
             assert!(tree.rows.len() > 200, "rows={}", tree.rows.len());
-            tree.scroll.0.borrow().base_handle.set_offset(point(px(0.0), px(-2814.0)));
+            tree.scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.0), px(-2814.0)));
         });
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
