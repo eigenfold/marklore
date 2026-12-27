@@ -788,7 +788,7 @@ mod suite {
         with_preview("frames", "# First\n\ntext\n", false, |path, peek, vcx| {
             show(path, peek, vcx, PeekLocation::Anchor("first".into()));
             // The card is in, and no longer painted for its own motion.
-            std::thread::sleep(crate::shell_style::motion::LINK_PREVIEW_CARD_IN);
+            vcx.executor().advance_clock(crate::shell_style::motion::LINK_PREVIEW_CARD_IN * 2);
             paint_preview(vcx);
             let past = Instant::now();
             vcx.update(|_, cx| {
@@ -866,11 +866,9 @@ mod suite {
         let text = format!("Before\n\n```\n{lines}```\n\nAfter\n");
         with_preview("folded", &text, true, |path, peek, vcx| {
             // The largest text: the folded box is taller than the card.
-            vcx.update(|_, cx| {
-                peek.update(cx, |pk, cx| {
-                    let style = pk.style.clone();
-                    pk.apply_settings(style, crate::settings::PREVIEW_SIZE_MAX, cx);
-                });
+            crate::settings::set(crate::settings::Settings {
+                preview_size: crate::settings::PREVIEW_SIZE_MAX,
+                ..crate::settings::current()
             });
             for (term, hidden) in [("early", false), ("needle", true)] {
                 let line = text.lines().position(|l| l.contains(term)).unwrap() + 1;
