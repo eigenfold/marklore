@@ -110,6 +110,16 @@ mod suite {
             }, plain_chrome_w),
             (220.0, 64.0)
         );
+        // A bar too wide to go between the docks reaches under the left one as little as it can.
+        assert_eq!(
+            find_bar_layout_with_chrome(ChromeInsets {
+                left_overlay_w: 212.0,
+                right_overlay_w: 212.0,
+                editor_w: 760.0,
+                ..Default::default()
+            }, plain_chrome_w + 28.0),
+            (220.0, 64.0)
+        );
         // 480 px toggles on both sides (2 left, 1 right): shrinks input to clear left toggles.
         assert_eq!(
             find_bar_layout_with_chrome(ChromeInsets {

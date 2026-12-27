@@ -2953,22 +2953,20 @@ pub(crate) fn find_bar_layout_with_chrome(
     chrome_w: f32,
 ) -> (f32, f32) {
     use crate::shell_style::{layout, space};
-    let min_total_w = chrome_w + layout::FIND_INPUT_MIN_W;
     let base_left = insets.left_toggle_clear.max(space::S2);
     let base_right = insets.right_toggle_clear.max(space::S3);
     let right_overlay = insets.right_overlay_w + space::S2;
     let right = if insets.right_overlay_w > 0.0
-        && insets.editor_w - right_overlay - base_left >= min_total_w
+        && insets.editor_w - right_overlay - base_left >= chrome_w + layout::FIND_INPUT_MIN_W
     {
         right_overlay
     } else {
         base_right
     };
-    let left_overlay = insets.left_overlay_w + space::S2;
-    let left_clear = if insets.left_overlay_w > 0.0
-        && insets.editor_w - right - left_overlay >= min_total_w
-    {
-        left_overlay.max(base_left)
+    // Too narrow for both, the field gives way: a wider one would only reach
+    // further under the left dock.
+    let left_clear = if insets.left_overlay_w > 0.0 {
+        (insets.left_overlay_w + space::S2).max(base_left)
     } else {
         base_left
     };
