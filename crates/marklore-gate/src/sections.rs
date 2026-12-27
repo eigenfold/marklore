@@ -1147,11 +1147,12 @@ mod tests {
             |ix| if ix == 3 { 80.0 } else { 0.0 },
             |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
         );
-        assert_eq!(h_padded[0] - h_no_pad[0], px(40.0));
+        let added = |ix: usize| f32::from(h_padded[ix] - h_no_pad[ix]);
+        assert!((added(0) - 40.0).abs() < 0.001, "{}", added(0));
         assert_eq!(h_padded[1], px(0.0));
         assert_eq!(h_padded[2], px(0.0));
         assert!(h_no_pad[3] > px(0.0));
-        assert_eq!(h_padded[3] - h_no_pad[3], px(80.0));
+        assert!((added(3) - 80.0).abs() < 0.001, "{}", added(3));
     }
 
     #[test]
