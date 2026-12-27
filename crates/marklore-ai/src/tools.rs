@@ -182,8 +182,7 @@ fn limit(value: &Value) -> usize {
         .clamp(1.0, 1000.0) as usize
 }
 
-fn list_notes(store: &Store, args: &Value) -> Result<Value> {
-    let access = Access::load(store)?;
+fn list_notes(access: &Access, args: &Value) -> Result<Value> {
     access.open()?;
     let (roots, inside) = if let Some(folder) = args.get("folder") {
         let folder = text(folder, "folder", 1024, true, false)?;
@@ -198,7 +197,7 @@ fn list_notes(store: &Store, args: &Value) -> Result<Value> {
         (access.libraries.as_slice(), None)
     };
     let mut notes = Vec::new();
-    walk(&access, roots, inside.as_deref(), MAX_WALK + 1, |note, _, _| {
+    walk(access, roots, inside.as_deref(), MAX_WALK + 1, |note, _, _| {
         notes.push(note);
         true
     });
@@ -220,9 +219,8 @@ fn list_notes(store: &Store, args: &Value) -> Result<Value> {
     Ok(result)
 }
 
-fn search_notes(store: &Store, args: &Value) -> Result<Value> {
+fn search_notes(access: &Access, args: &Value) -> Result<Value> {
     let terms = parse_query(text(&args["query"], "query", 500, true, false)?);
-    let access = Access::load(store)?;
     access.open()?;
     struct Ranked {
         score: u32,
@@ -233,7 +231,7 @@ fn search_notes(store: &Store, args: &Value) -> Result<Value> {
     }
     let mut ranked: Vec<Ranked> = Vec::new();
     let mut total = 0;
-    walk(&access, &access.libraries, None, MAX_SEARCH, |note, dir, name| {
+    walk(access, &access.libraries, None, MAX_SEARCH, |note, dir, name| {
         // Read through the handle that was checked: the name is not opened twice.
         let Ok(LocalChild::Other(file, meta, at)) = dir.child(name) else {
             return false;
@@ -404,12 +402,11 @@ fn marks_view(
     Ok(shown)
 }
 
-fn context(store: &Store, run: Option<&str>) -> Result<Value> {
+fn context(access: &Access, store: &Store, run: Option<&str>) -> Result<Value> {
     let context = store.read_context()?.unwrap_or_default();
     if !truthy(&context["file"]) && !truthy(&context["closed"]) {
         return Ok(json!({"open_note": null, "note": "No note is open in Marklore."}));
     }
-    let access = Access::load(store)?;
     let Some(found) = context["file"]
         .as_str()
         .and_then(|file| access.locate(file, true).ok())
@@ -443,7 +440,7 @@ fn context(store: &Store, run: Option<&str>) -> Result<Value> {
         }
     }
     let mut cache = HashMap::from([(found.file.clone(), content)]);
-    let marks = marks_view(store, &access, run, Some(&found), &mut cache)?;
+    let marks = marks_view(store, access, run, Some(&found), &mut cache)?;
     Ok(json!({"open_note": found.name, "selection": selection, "marks": marks}))
 }
 
@@ -529,12 +526,11 @@ pub(crate) fn text_block(text: String) -> Value {
     json!({"type": "text", "text": text})
 }
 
-pub(crate) fn open_note(store: &Store, args: &Value) -> Result<(Access, Note, Content)> {
-    let access = Access::load(store)?;
+pub(crate) fn open_note(access: &Access, args: &Value) -> Result<(Note, Content)> {
     access.open()?;
     let note = access.locate(text(&args["note"], "note", 1024, true, false)?, true)?;
     let content = access.content(&note)?;
-    Ok((access, note, content))
+    Ok((note, content))
 }
 
 /// The content blocks of a tool's answer.
@@ -545,13 +541,65 @@ pub(crate) fn call(
     author: Author<'_>,
     run: Option<&str>,
 ) -> Result<Vec<Value>> {
-    if name == "read_images" {
-        return pictures::read_images(store, args);
+    let blocks = |answer: Value| -> Result<Vec<Value>> {
+        Ok(vec![text_block(serde_json::to_string_pretty(&answer)?)])
+    };
+    match name {
+        "list_libraries" | "list_notes" | "search_notes" | "read_note" | "read_images" | "get_marks"
+        | "get_context" => Access::by_choice_in_force(store, |access| {
+            if name == "read_images" {
+                pictures::read_images(access, args)
+            } else {
+                blocks(read(name, access, store, args, run)?)
+            }
+        }),
+        _ => blocks(answer(name, store, args, author, run)?),
     }
-    let answer = answer(name, store, args, author, run)?;
-    Ok(vec![text_block(serde_json::to_string_pretty(&answer)?)])
 }
 
+/// The answer of a tool that only reads, by the choice of `access`.
+fn read(name: &str, access: &Access, store: &Store, args: &Value, run: Option<&str>) -> Result<Value> {
+    match name {
+        "list_libraries" => {
+            access.open()?;
+            Ok(json!(
+                access
+                    .libraries
+                    .iter()
+                    .map(|lib| json!({
+                        "library": lib.name, "folder": lib.path
+                    }))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "list_notes" => list_notes(access, args),
+        "search_notes" => search_notes(access, args),
+        "read_note" => {
+            let (note, content) = open_note(access, args)?;
+            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text});
+            pictures::describe(&mut result, access, &note.file, &content.text);
+            Ok(result)
+        }
+        "get_marks" => {
+            let only = if let Some(note) = args.get("note") {
+                access.open()?;
+                Some(access.locate(text(note, "note", 1024, true, false)?, true)?)
+            } else {
+                None
+            };
+            let marks = marks_view(store, access, run, only.as_ref(), &mut HashMap::new())?;
+            if marks.is_empty() {
+                Ok(json!({"marks": [], "note": "The owner has no marks for you now."}))
+            } else {
+                Ok(json!({"marks": marks}))
+            }
+        }
+        "get_context" => context(access, store, run),
+        _ => unreachable!("call names the tools that only read"),
+    }
+}
+
+/// The answer of a tool that writes, or that tells of proposals alone.
 fn answer(
     name: &str,
     store: &Store,
@@ -568,27 +616,6 @@ fn answer(
         return Err("The owner's Marklore has ended this background run. Nothing was proposed.".into());
     }
     match name {
-        "list_libraries" => {
-            let access = Access::load(store)?;
-            access.open()?;
-            Ok(json!(
-                access
-                    .libraries
-                    .into_iter()
-                    .map(|lib| json!({
-                        "library": lib.name, "folder": lib.path
-                    }))
-                    .collect::<Vec<_>>()
-            ))
-        }
-        "list_notes" => list_notes(store, args),
-        "search_notes" => search_notes(store, args),
-        "read_note" => {
-            let (access, note, content) = open_note(store, args)?;
-            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text});
-            pictures::describe(&mut result, &access, &note.file, &content.text);
-            Ok(result)
-        }
         "propose_edit" => propose_edit(store, args, author, run),
         "propose_note" => {
             let summary = text(&args["summary"], "summary", 300, true, false)?;
@@ -651,22 +678,6 @@ fn answer(
             })?;
             Ok(shown(&p, client))
         }
-        "get_marks" => {
-            let access = Access::load(store)?;
-            let only = if let Some(note) = args.get("note") {
-                access.open()?;
-                Some(access.locate(text(note, "note", 1024, true, false)?, true)?)
-            } else {
-                None
-            };
-            let marks = marks_view(store, &access, run, only.as_ref(), &mut HashMap::new())?;
-            if marks.is_empty() {
-                Ok(json!({"marks": [], "note": "The owner has no marks for you now."}))
-            } else {
-                Ok(json!({"marks": marks}))
-            }
-        }
-        "get_context" => context(store, run),
         "reply_mark" => {
             let id = text(&args["mark_id"], "mark_id", 100, true, false)?;
             let answer = text(&args["text"], "text", 2000, true, false)?;

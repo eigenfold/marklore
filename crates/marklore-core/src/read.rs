@@ -669,62 +669,76 @@ fn parse_blocks_depth_inner(
     })
 }
 
+/// How deep a text stands in others, counted as the reader does: in columns,
+/// and in quotes since the last column. A footnote definition counts as a
+/// quote, as where the note is drawn.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Nest {
+    quotes: usize,
+    columns: usize,
+}
+
+impl Nest {
+    /// A quote or a footnote definition further in; `None` behind the last one
+    /// that is read.
+    pub(crate) fn quote(self) -> Option<Self> {
+        (self.quotes < crate::quote::MAX_QUOTE_DEPTH).then(|| Nest { quotes: self.quotes + 1, ..self })
+    }
+
+    /// A column further in, as [`Self::quote`].
+    pub(crate) fn column(self) -> Option<Self> {
+        (self.columns < crate::columns::MAX_COL_DEPTH).then(|| Nest { quotes: 0, columns: self.columns + 1 })
+    }
+}
+
 /// A part of a text that is read on its own.
 struct Piece<'t> {
     text: Cow<'t, str>,
-    /// Where each line ends here and in the whole text. What a quote leaves
-    /// out stands at the start of a line, so every byte is told by the end.
-    ends: Vec<(usize, usize)>,
+    /// Where each byte stands in the whole text, and the end; `None` for the
+    /// whole text.
+    places: Option<Vec<usize>>,
+    nest: Nest,
 }
 
-impl<'t> Piece<'t> {
-    fn whole(text: &'t str) -> Self {
-        Piece { text: Cow::Borrowed(text), ends: line_ends(text).map(|end| (end, end)).collect() }
-    }
-
-    /// `text`, which has the lines of the bytes `range` of this piece.
-    fn part(&self, range: Range<usize>, text: String) -> Piece<'static> {
-        let ends = line_ends(&text)
-            .zip(line_ends(&self.text[range.clone()]))
-            .map(|(end, outer)| (end, self.place(range.start + outer)))
+impl Piece<'_> {
+    /// `text`, which has the lines of the bytes `range` of this piece, or the
+    /// ends of them.
+    fn part(&self, range: Range<usize>, text: String, nest: Nest) -> Piece<'static> {
+        let places = crate::quote::quote_places(&self.text[range.clone()], &text, range.start)
+            .into_iter()
+            .map(|at| self.place(at))
             .collect();
-        Piece { text: Cow::Owned(text), ends }
+        Piece { text: Cow::Owned(text), places: Some(places), nest }
     }
 
     /// Where the byte `at` of this piece stands in the whole text.
     fn place(&self, at: usize) -> usize {
-        let line = self.ends.partition_point(|&(end, _)| end < at);
-        self.ends.get(line).map_or(at, |&(end, place)| place - (end - at))
+        self.places.as_ref().map_or(at, |places| places[at])
     }
 }
 
-/// Where each line of `text` ends, its line break left out.
-fn line_ends(text: &str) -> impl Iterator<Item = usize> + '_ {
-    let mut start = 0;
-    text.split('\n').map(move |line| {
-        let end = start + line.strip_suffix('\r').unwrap_or(line).len();
-        start += line.len() + 1;
-        end
-    })
-}
-
-/// Where in `text` the links have what follows their text, front to back: the
-/// target and title of one, or the label it is defined by. What the note reads
-/// on its own is read so here: the columns of a container, an inline footnote
-/// and the summary of a fold.
+/// Where `text` holds what links lead to and not what they show, front to
+/// back: what follows the text of a link, which is its target and title or the
+/// label it is defined by, and the definitions of labels. What the note reads
+/// on its own is read so here: the columns of a container, in a quote and in a
+/// footnote definition too, an inline footnote and the summary of a fold.
 pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
     let mut tails = Vec::new();
-    let mut pieces = vec![Piece::whole(text)];
+    let mut pieces = vec![Piece { text: Cow::Borrowed(text), places: None, nest: Nest::default() }];
     while let Some(piece) = pieces.pop() {
         let text: &str = &piece.text;
         let containers = crate::columns::Containers::new(text);
-        let columns = |bodies: Vec<Range<usize>>| -> Vec<Piece<'static>> {
-            bodies.into_iter().map(|body| piece.part(body.clone(), text[body].to_owned())).collect()
+        let in_column = piece.nest.column();
+        let columns = |bodies: Vec<Range<usize>>, nest: Nest| -> Vec<Piece<'static>> {
+            bodies.into_iter().map(|body| piece.part(body.clone(), text[body].to_owned(), nest)).collect()
         };
-        if let Some(bodies) = containers.whole() {
-            pieces.extend(columns(bodies));
+        if let Some(nest) = in_column
+            && let Some(bodies) = containers.whole()
+        {
+            pieces.extend(columns(bodies, nest));
             continue;
         }
+        tails.extend(crate::refdefs::definition_spans(text).map(|def| piece.place(def.start)..piece.place(def.end)));
         with_events(text, |events| {
             let cx = BlockCx::new(&containers);
             let mut i = 0;
@@ -741,33 +755,45 @@ pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
                     Event::DisplayMath(_) => {
                         if let Some(body) = crate::footnotes::parse_inline_footnote(&text[range.clone()]) {
                             let start = range.start + "^[".len();
-                            pieces.push(piece.part(start..start + body.len(), body.to_owned()));
+                            pieces.push(piece.part(start..start + body.len(), body.to_owned(), piece.nest));
                         }
                     }
                     Event::Start(Tag::HtmlBlock) => {
-                        if let Some((_, next)) = cx.container_at(text, events, i)
+                        if let Some(nest) = in_column
+                            && let Some((_, next)) = cx.container_at(text, events, i)
                             && let Some((bodies, _)) = containers.bodies_at(range.start)
                         {
-                            pieces.extend(columns(bodies));
+                            pieces.extend(columns(bodies, nest));
                             i = next;
                             continue;
                         }
                         let html = &text[range.start..trim_breaks(text, range.start, range.end)];
                         if let Some((head, summary, _)) = crate::details::match_open(html) {
                             let start = range.start + head.len();
-                            pieces.push(piece.part(start..start + summary.len(), summary));
+                            pieces.push(piece.part(start..start + summary.len(), summary, piece.nest));
                         }
                     }
-                    // Its columns are whole lines only without the `>`.
-                    Event::Start(Tag::BlockQuote(_))
+                    // Its columns are whole lines only without the `>` or the
+                    // indentation.
+                    Event::Start(tag @ (Tag::BlockQuote(_) | Tag::FootnoteDefinition(_)))
                         if text.get(range.clone()).is_some_and(|raw| raw.contains("<div class=\"columns\">")) =>
                     {
-                        let line = text[..range.start].rfind('\n').map_or(0, |k| k + 1);
-                        let raw = range.start..trim_breaks(text, range.start, range.end);
-                        let inner = crate::quote::quote_inner(&text[raw.clone()], range.start - line);
-                        pieces.push(piece.part(raw, inner));
-                        i = skip(events, i);
-                        continue;
+                        let end = trim_breaks(text, range.start, range.end);
+                        let raw = &text[range.start..end];
+                        let inner = if matches!(tag, Tag::BlockQuote(_)) {
+                            let line = text[..range.start].rfind('\n').map_or(0, |k| k + 1);
+                            Some((range.start, crate::quote::quote_inner(raw, range.start - line)))
+                        } else {
+                            crate::footnotes::split_def_header(raw)
+                                .map(|(_, rest)| (end - rest.len(), crate::footnotes::def_inner(rest)))
+                        };
+                        if let Some(nest) = piece.nest.quote()
+                            && let Some((start, inner)) = inner
+                        {
+                            pieces.push(piece.part(start..end, inner, nest));
+                            i = skip(events, i);
+                            continue;
+                        }
                     }
                     _ => {}
                 }

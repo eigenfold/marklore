@@ -31,52 +31,56 @@ pub fn propose_edit(
     if edits.is_empty() || edits.len() > edits::MAX_EDITS {
         return Err(format!("edits must hold 1 to {} edits.", edits::MAX_EDITS).into());
     }
-    let access = Access::load(store)?;
-    let found = access.locate(note, true)?;
-    let content = access.content(&found)?;
-    let changes = edits::locate(&content.text, edits)?;
-    let mut touched = vec![Vec::new(); edits.len()];
-    if !marks.is_empty() {
-        let here = store.marks_of(&found.file)?;
-        let stray: Vec<_> = marks
-            .iter()
-            .copied()
-            .filter(|id| {
-                !here["marks"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|m| m["id"] == *id)
-            })
-            .collect();
-        if !stray.is_empty() {
-            let what = if stray.len() == 1 {
-                "is not a mark"
-            } else {
-                "are not marks"
-            };
-            return Err(format!(
-                "{} {what} on {}. Nothing was proposed.",
-                stray.join(", "),
-                found.name
-            )
-            .into());
-        }
-        for mark in here["marks"].as_array().into_iter().flatten() {
-            if !marks.contains(&string(&mark["id"])) {
-                continue;
+    // Only this reads the note, so only this is made again: what follows
+    // writes, and tells nothing of it.
+    let (found, version, touched) = Access::by_choice_in_force(store, |access| {
+        let found = access.locate(note, true)?;
+        let content = access.content(&found)?;
+        let changes = edits::locate(&content.text, edits)?;
+        let mut touched = vec![Vec::new(); edits.len()];
+        if !marks.is_empty() {
+            let here = store.marks_of(&found.file)?;
+            let stray: Vec<_> = marks
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !here["marks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|m| m["id"] == *id)
+                })
+                .collect();
+            if !stray.is_empty() {
+                let what = if stray.len() == 1 {
+                    "is not a mark"
+                } else {
+                    "are not marks"
+                };
+                return Err(format!(
+                    "{} {what} on {}. Nothing was proposed.",
+                    stray.join(", "),
+                    found.name
+                )
+                .into());
             }
-            let [quote, prefix, suffix] = ["quote", "prefix", "suffix"].map(|key| string(&mark[key]));
-            let Some(span) = locate_anchor(&content.text, quote, prefix, suffix) else {
-                continue;
-            };
-            for change in &changes {
-                if span.start < change.range.end && change.range.start < span.end {
-                    touched[change.edit].push(mark["id"].clone());
+            for mark in here["marks"].as_array().into_iter().flatten() {
+                if !marks.contains(&string(&mark["id"])) {
+                    continue;
+                }
+                let [quote, prefix, suffix] = ["quote", "prefix", "suffix"].map(|key| string(&mark[key]));
+                let Some(span) = locate_anchor(&content.text, quote, prefix, suffix) else {
+                    continue;
+                };
+                for change in &changes {
+                    if span.start < change.range.end && change.range.start < span.end {
+                        touched[change.edit].push(mark["id"].clone());
+                    }
                 }
             }
         }
-    }
+        Ok((found, content.version(), touched))
+    })?;
     let mut p = json!({"kind": "edit", "client": author.client, "session": author.session});
     if let Some(run) = run {
         p["run"] = json!(run);
@@ -96,7 +100,7 @@ pub fn propose_edit(
     p["summary"] = json!(summary.trim());
     p["note"] = json!(found.name);
     p["file"] = json!(found.file);
-    p["version"] = json!(content.version());
+    p["version"] = json!(version);
     p["edits"] = json!(
         edits
             .iter()
@@ -521,7 +525,7 @@ pub fn propose_note(
     summary: &str,
     text: &str,
 ) -> Result<Value> {
-    let found = Access::load(store)?.locate(note, false)?;
+    let found = Access::by_choice_in_force(store, |access| access.locate(note, false))?;
     store.create_proposal(
         json!({
             "kind": "note", "client": author.client, "session": author.session,

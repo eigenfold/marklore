@@ -1165,6 +1165,39 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_made_while_its_note_is_withdrawn_does_not_hold_it() -> Result<()> {
+        let fixture = setup()?;
+        let alpha = json!({"note": "Notes/Projects/Alpha.md"});
+        let mut texts = Vec::new();
+        let answer = crate::library::Access::by_choice_in_force(&fixture.store, |access| {
+            let read = tools::open_note(access, &alpha).map(|(_, content)| content.text);
+            texts.push(read.as_ref().ok().cloned());
+            if texts.len() == 1 {
+                // The owner leaves the folder out after the note was read.
+                fixture.store.write_access(&json!({
+                    "libraries": [{"path": fixture.notes}],
+                    "excluded": [fixture.notes.join("Data"), fixture.notes.join("Projects")],
+                }))?;
+            }
+            read
+        });
+        assert_eq!(texts, [Some("Alpha notes\n".to_owned()), None]);
+        assert!(answer.unwrap_err().to_string().contains("is not open to AI"));
+        // One that failed by the choice before is made again as well.
+        let mut rounds = 0;
+        let answer = crate::library::Access::by_choice_in_force(&fixture.store, |access| {
+            rounds += 1;
+            let read = tools::open_note(access, &alpha).map(|(_, content)| content.text);
+            if rounds == 1 {
+                fixture.store.write_access(&json!({"libraries": [{"path": fixture.notes}]}))?;
+            }
+            read
+        })?;
+        assert_eq!((rounds, answer.as_str()), (2, "Alpha notes\n"));
+        Ok(())
+    }
+
+    #[test]
     fn a_library_moved_away_tells_a_missing_name_from_no_other() -> Result<()> {
         let fixture = setup()?;
         let access = crate::library::Access::load(&fixture.store)?;

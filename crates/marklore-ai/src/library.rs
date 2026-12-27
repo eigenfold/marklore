@@ -12,6 +12,7 @@ use std::{
 use marklore_core::excluded::{excluded_keys, is_excluded_by_keys};
 use marklore_core::i18n::t;
 use marklore_core::paths::{LocalChild, LocalDir, LocalRefusal, resolve_spelling, strip_verbatim_path};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -40,6 +41,8 @@ pub(crate) struct Access {
     /// An excluded path cannot be found and where it led is not known: it may
     /// have been a link to any folder, so none opens.
     lost: bool,
+    /// What `Store::access` gave, which all this was made of.
+    choice: Value,
 }
 
 pub(crate) struct Note {
@@ -232,7 +235,21 @@ impl Access {
             libraries,
             excluded: excluded_keys(&excluded),
             lost,
+            choice: access,
         })
+    }
+
+    /// What `make` reads by the choice in force when it is done. When what is
+    /// open to AI changed meanwhile, all of it is thrown away, an error too,
+    /// and made again by the new choice: `make` must write nothing.
+    pub fn by_choice_in_force<T>(store: &Store, mut make: impl FnMut(&Self) -> Result<T>) -> Result<T> {
+        loop {
+            let access = Self::load(store)?;
+            let made = make(&access);
+            if store.in_force(&access.choice)? {
+                return made;
+            }
+        }
     }
 
     pub fn open(&self) -> Result<()> {

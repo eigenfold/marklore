@@ -37,7 +37,7 @@ pub fn is_any_footnote_ref(source: &str) -> bool {
     parse_footnote_ref(source).is_some() || parse_inline_footnote(source).is_some()
 }
 
-fn split_def_header(source: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_def_header(source: &str) -> Option<(&str, &str)> {
     let lead_spaces = source.bytes().take(4).take_while(|&b| b == b' ').count();
     if lead_spaces > 3 {
         return None;
@@ -169,27 +169,26 @@ pub(crate) fn indented_def(source: &str) -> Option<String> {
     (out != source).then_some(out)
 }
 
+/// The Markdown inside a definition, `rest` being all of it behind its label,
+/// line for line: each line ends as the line of `rest` does.
+pub(crate) fn def_inner(rest: &str) -> String {
+    let mut lines = rest.split('\n').map(|line| line.trim_end_matches('\r'));
+    let mut inner = lines.next().unwrap_or("").trim_start_matches([' ', '\t']).to_owned();
+    for line in lines {
+        inner.push('\n');
+        // Blank lines stay inside a definition of several paragraphs.
+        if !line.trim().is_empty() {
+            inner.push_str(strip_def_continuation(line));
+        }
+    }
+    inner
+}
+
 /// Parses a footnote definition block `[^label]: ...` into `(label, body_blocks)`.
 pub fn parse_footnote_def(source: &str) -> Option<(String, Vec<Block>)> {
     let (label, rest) = split_def_header(source)?;
-    let mut lines = rest.split('\n');
-    let first_line = lines.next().unwrap_or("").trim_start_matches([' ', '\t']);
-    let mut body = String::new();
-    if !first_line.is_empty() {
-        body.push_str(first_line.trim_end_matches('\r'));
-    }
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        if clean.trim().is_empty() {
-            // Preserve blank lines inside multi-paragraph definitions.
-            continue;
-        }
-        body.push_str(strip_def_continuation(clean));
-    }
-    let trimmed = body
+    let inner = def_inner(rest);
+    let trimmed = inner
         .trim_end_matches([' ', '\t', '\r', '\n'])
         .trim_start_matches(['\r', '\n']);
     let blocks = if trimmed.trim().is_empty() {

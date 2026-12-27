@@ -36,8 +36,7 @@ pub(crate) fn roots(shell: &Shell) -> Vec<PathBuf> {
     shell.roots().iter().map(|path| PathBuf::from(plain(path))).collect()
 }
 
-/// The rules of one choice, or of the same one with places of its excluded
-/// folders that access.json does not hold yet.
+/// The rules of one choice.
 #[derive(Clone)]
 struct Version {
     /// Counts up from 1; 0 before the first choice of this run.
@@ -58,8 +57,9 @@ struct AccessState {
     /// Whether a writer is at work: there is one at a time, for as long as
     /// `written` is not `chosen`.
     writing: bool,
-    /// The owner was told that the choice is not in force yet.
-    told: bool,
+    /// The choice of which the owner was told last that it is not in force
+    /// yet; None once one is.
+    told: Option<u64>,
     /// The shell that tells the owner, woken when one of the versions changes.
     teller: Option<(EntityId, Signal)>,
     /// Closed once the choice is in force.
@@ -107,7 +107,7 @@ impl AccessWrites {
                 chosen: Version::NONE,
                 written: Version::NONE,
                 writing: false,
-                told: false,
+                told: None,
                 teller: None,
                 waiting: Vec::new(),
             }),
@@ -127,28 +127,14 @@ impl AccessWrites {
             return;
         }
         std::thread::spawn(move || {
-            loop {
-                let wrote = self.write(&store, |pause| {
-                    drop(self.woken.wait_timeout(self.state(), pause));
-                });
-                if !wrote {
-                    return;
-                }
-                // Where the excluded folders lead is asked of the disk, which
-                // can be slow: with the choice in force, so that no newer one
-                // waits for it.
-                match store.find_places() {
-                    Ok(true) => {
-                        let mut state = self.state();
-                        let rules = state.chosen.rules.clone();
-                        state.choose(rules);
-                    }
-                    Ok(false) => return,
-                    Err(e) => return crate::log(&format!("ai access: {e}")),
-                }
-                if !self.start_writing() {
-                    return;
-                }
+            let wrote = self.write(&store, |pause| {
+                drop(self.woken.wait_timeout(self.state(), pause));
+            });
+            // Where the excluded folders lead is asked of the disk, which can
+            // be slow: with the choice in force, so that no newer one waits
+            // for it. A load by AI that finds a place missing records it too.
+            if wrote && let Err(e) = store.access() {
+                crate::log(&format!("ai access: {e}"));
             }
         });
     }
@@ -228,7 +214,7 @@ impl AccessWrites {
         let mut state = self.state();
         state.written = version;
         if state.in_force() {
-            state.told = false;
+            state.told = None;
             for signal in state.waiting.drain(..) {
                 signal.close();
             }
@@ -273,17 +259,17 @@ impl AccessWrites {
         self.state().written.number >= number
     }
 
-    /// Whether the owner has to be told that the choice is not in force yet;
-    /// from then on the settings page says so until it is.
-    fn tell(&self) -> bool {
+    /// The newest choice while it is not in force, of which the owner has to
+    /// be told; from then on the settings page says so until one is.
+    fn tell(&self) -> Option<u64> {
         let mut state = self.state();
-        state.told = !state.in_force();
+        state.told = (!state.in_force()).then_some(state.chosen.number);
         state.told
     }
 
     fn warning(&self) -> Option<&'static str> {
         let state = self.state();
-        if !state.told || state.in_force() {
+        if state.told.is_none() || state.in_force() {
             None
         } else if state.written.number == 0 || withdraws(&state.written.rules, &state.chosen.rules) {
             Some(withdrawal_text())
@@ -349,9 +335,11 @@ pub(crate) fn sync_access(shell: &Shell, cx: &mut Context<Shell>) {
     ACCESS.sync(store(), access_for(&roots, &crate::settings::current()));
     let Some(news) = ACCESS.listen(cx.entity_id()) else { return };
     cx.spawn(async move |this, cx| {
-        let mut told = false;
+        let mut told = None;
         while news.next().await {
-            if !told && let Some(number) = ACCESS.waits() {
+            if let Some(number) = ACCESS.waits()
+                && told != Some(number)
+            {
                 cx.background_executor().timer(ORDINARY_WRITE).await;
                 if ACCESS.wrote(number) {
                     continue;
@@ -758,17 +746,47 @@ mod tests {
         let mut pauses = 0;
         assert!(writes.write(&store, |_| {
             pauses += 1;
-            assert!(writes.tell());
+            assert!(writes.tell().is_some());
             assert_eq!(writes.warning(), Some(withdrawal_text()));
             if pauses == 2 {
                 std::fs::remove_dir(&file).unwrap();
             }
         }));
         assert_eq!(pauses, 2);
-        assert!(!writes.tell());
+        assert!(writes.tell().is_none());
         assert_eq!(writes.warning(), None);
         assert!(writes.unwritten().is_none());
         assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/a"], &[])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_withdrawal_while_writes_fail_is_told_again() {
+        let (dir, store, file) = access_store("again");
+        let writes = AccessWrites::new();
+        assert!(writes.choose(rules(&["/lib/a"], &[])));
+        assert!(writes.write(&store, |_| panic!("nothing stands in the way")));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(writes.choose(rules(&["/lib/a"], &["/lib/a/x"])));
+        let mut told = Vec::new();
+        assert!(writes.write(&store, |_| {
+            // Told once for one choice, however often its write fails.
+            let choice = writes.tell();
+            assert_eq!(choice, writes.waits());
+            assert_eq!(writes.tell(), choice);
+            assert_eq!(writes.warning(), Some(withdrawal_text()));
+            told.push(choice.unwrap());
+            match told.len() {
+                2 => assert!(writes.choose(rules(&["/lib/a"], &["/lib/a/x", "/lib/a/y"]))),
+                3 => std::fs::remove_dir(&file).unwrap(),
+                _ => {}
+            }
+        }));
+        assert_eq!(told.len(), 3);
+        assert!(told[0] == told[1] && told[1] != told[2], "{told:?}");
+        assert_eq!(writes.tell(), None);
+        assert_eq!(writes.warning(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -779,7 +797,7 @@ mod tests {
         let writes = AccessWrites::new();
         assert!(writes.choose(rules(&[], &[])));
         // What the file opens is not known yet.
-        assert!(writes.tell());
+        assert!(writes.tell().is_some());
         assert!(writes.write(&store, |_| panic!("nothing stands in the way")));
         assert_eq!(writes.warning(), None);
         assert!(libraries(&store.written_access().unwrap()).is_empty());
@@ -827,7 +845,7 @@ mod tests {
         let mut pauses = 0;
         assert!(writes.write(&store, |_| {
             pauses += 1;
-            assert!(writes.tell());
+            assert!(writes.tell().is_some());
             assert_eq!(writes.warning(), Some(withdrawal_text()));
             std::fs::remove_dir(&file).unwrap();
         }));

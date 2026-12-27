@@ -6,7 +6,6 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
     thread,
     time::{Duration, SystemTime},
 };
@@ -30,17 +29,6 @@ const KEEP: i64 = 30 * DAY;
 /// path found last. Not there while none is known; other writers of the file
 /// need not know it.
 const PLACES: &str = "excludedPlaces";
-
-type Places = BTreeMap<String, String>;
-
-/// For each access.json, the places found that it does not hold yet. This
-/// process goes by them until they are written: a write that failed must not
-/// bring back the place an excluded link led to before.
-static UNWRITTEN_PLACES: Mutex<BTreeMap<PathBuf, Places>> = Mutex::new(BTreeMap::new());
-
-fn unwritten_places() -> MutexGuard<'static, BTreeMap<PathBuf, Places>> {
-    UNWRITTEN_PLACES.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 pub fn now() -> i64 {
     DateTime::<Utc>::from(SystemTime::now()).timestamp_millis()
@@ -289,6 +277,18 @@ fn with_places(access: &Value, place: impl Fn(&str, Option<&str>) -> Option<Stri
         }
     }
     access
+}
+
+/// What `access` opens to AI and leaves out, with the places it has.
+fn choice(access: &Value) -> Value {
+    let mut choice = json!({
+        "libraries": access["libraries"].as_array().map(Vec::as_slice).unwrap_or_default(),
+        "excluded": access["excluded"].as_array().map(Vec::as_slice).unwrap_or_default(),
+    });
+    if let Some(places) = access.get(PLACES).filter(|places| places.is_object()) {
+        choice[PLACES] = places.clone();
+    }
+    choice
 }
 
 fn plain_str(path: &Path) -> String {
@@ -570,64 +570,43 @@ impl Store {
         Ok(read_json(&self.access_file())?.unwrap_or_default())
     }
 
-    /// access.json as it was read, and with the places its excluded paths lead
-    /// to now ([`exclusion_place`]). Those the file does not hold are kept in
-    /// [`UNWRITTEN_PLACES`].
-    fn placed_access(&self) -> Result<(Value, Value)> {
-        let read = self.written_access()?;
-        let file = self.access_file();
-        let unwritten = unwritten_places().get(&file).cloned().unwrap_or_default();
-        let found = with_places(&read, |chosen, held| {
-            exclusion_place(chosen, unwritten.get(chosen).map(String::as_str).or(held))
-        });
-        let mut all = unwritten_places();
-        let places = all.entry(file).or_default();
-        for ((chosen, held), (_, place)) in exclusions(&read).zip(exclusions(&found)) {
-            match place {
-                Some(place) if held != Some(place) => places.insert(chosen.to_owned(), place.to_owned()),
-                _ => places.remove(chosen),
+    /// access.json with the places that `place` gives for its excluded paths,
+    /// as `with_places` asks for them. The file holds them by then, and has
+    /// not changed since it was read.
+    fn placed_access(&self, place: impl Fn(&str, Option<&str>) -> Option<String>) -> Result<Value> {
+        loop {
+            let read = self.written_access()?;
+            let found = with_places(&read, &place);
+            let kept = if found == read {
+                self.written_access()? == read
+            } else {
+                self.keep_places(&read, &found).map_err(|e| {
+                    format!(
+                        "Marklore cannot save where the folders the owner left out lead to, so nothing is open to AI. {} could not be written ({e}). Make sure that this file and its folder can be written, then try again.",
+                        self.access_file().display()
+                    )
+                })?
             };
+            if kept {
+                return Ok(found);
+            }
         }
-        Ok((read, found))
-    }
-
-    /// Takes the places that access.json holds now, or whose path it no longer
-    /// excludes, off the unwritten ones.
-    fn settle_places(&self, access: &Value) {
-        if let Some(places) = unwritten_places().get_mut(&self.access_file()) {
-            places.retain(|chosen, place| {
-                exclusions(access).any(|(path, held)| path == chosen.as_str() && held != Some(place.as_str()))
-            });
-        }
-    }
-
-    /// Looks for the places of the excluded paths as [`Self::access`] does,
-    /// and leaves the file alone. Whether there are some that it does not
-    /// hold: the next [`Self::write_newest_access`] takes them along.
-    pub fn find_places(&self) -> Result<bool> {
-        let (read, found) = self.placed_access()?;
-        Ok(found != read)
     }
 
     /// What is open to AI, each excluded path with the place it leads to now
     /// ([`exclusion_place`]): every load looks for all of them, whatever is
-    /// recorded. Places that changed are kept in the file for a later load
-    /// that cannot find them; while that fails, this process has them all the
-    /// same and every load tries again.
+    /// recorded, and records those that changed for a later load that cannot
+    /// find them. Fails when it cannot: AI reads nothing by places that are
+    /// not in the file.
     /// Asks the disk for every folder on the way, so never on the UI thread.
     pub fn access(&self) -> Result<Value> {
-        let (read, value) = self.placed_access()?;
-        if value != read {
-            let _ = self.keep_places(&read, &value);
-        }
-        let mut access = json!({
-            "libraries": value["libraries"].as_array().map(Vec::as_slice).unwrap_or_default(),
-            "excluded": value["excluded"].as_array().map(Vec::as_slice).unwrap_or_default(),
-        });
-        if let Some(places) = value.get(PLACES).filter(|places| places.is_object()) {
-            access[PLACES] = places.clone();
-        }
-        Ok(access)
+        Ok(choice(&self.placed_access(exclusion_place)?))
+    }
+
+    /// Whether access.json still says what `access`, given by [`Self::access`],
+    /// does.
+    pub(crate) fn in_force(&self, access: &Value) -> Result<bool> {
+        Ok(choice(&self.written_access()?) == *access)
     }
 
     /// Writes what is open to AI. A library root is the canonical path the
@@ -647,31 +626,25 @@ impl Store {
             let (value, with) = newest();
             // Without the old file the places are looked for again.
             let before = read_json(&file).ok().flatten().unwrap_or_default();
-            let unwritten = unwritten_places().get(&file).cloned().unwrap_or_default();
             let access = with_places(&value, |chosen, _| {
-                let held = before[PLACES].get(chosen).and_then(Value::as_str);
-                unwritten.get(chosen).map(String::as_str).or(held).map(str::to_owned)
+                before[PLACES].get(chosen).and_then(Value::as_str).map(str::to_owned)
             });
             write_json(self, &file, &access)?;
-            self.settle_places(&access);
             Ok(with)
         })
     }
 
     /// Writes `found`, which is access.json as it was `read` with the places
-    /// found since. Not when the file is another by now: the owner chose anew,
-    /// and the next load looks for the places of that choice.
-    fn keep_places(&self, read: &Value, found: &Value) -> Result<()> {
+    /// found since. Not when the file is another by now, which is told: the
+    /// owner chose anew.
+    fn keep_places(&self, read: &Value, found: &Value) -> Result<bool> {
         let file = self.access_file();
         locked(self, &file, || {
-            let held = read_json(&file)?.unwrap_or_default();
-            if held == *read {
+            let kept = read_json(&file)?.unwrap_or_default() == *read;
+            if kept {
                 write_json(self, &file, found)?;
-                self.settle_places(found);
-            } else {
-                self.settle_places(&held);
             }
-            Ok(())
+            Ok(kept)
         })
     }
 
@@ -1219,12 +1192,12 @@ mod tests {
         // The owner closes the library while the places are looked for.
         store.write_access(&json!({"libraries": [], "excluded": [data]}))?;
         let newer = read_json(&file)?;
-        store.keep_places(&read, &found)?;
+        assert!(!store.keep_places(&read, &found)?);
         assert_eq!(read_json(&file)?, newer);
         // Nothing chosen since: kept.
         let read = newer.unwrap();
         let found = with_places(&read, |chosen, _| Some(chosen.to_owned()));
-        store.keep_places(&read, &found)?;
+        assert!(store.keep_places(&read, &found)?);
         assert_eq!(read_json(&file)?, Some(found));
         Ok(())
     }
@@ -1251,11 +1224,37 @@ mod tests {
         Ok(())
     }
 
-    /// Neither the place found first nor the one a link was led to since is
-    /// lost when it cannot be written.
+    #[test]
+    fn a_choice_made_while_the_places_are_looked_for_is_in_force_at_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = crate::library::real(tmp.path())?;
+        let store = Store::new(base.join("store"));
+        let (notes, data) = (base.join("Notes"), base.join("Data"));
+        let open = json!({"libraries": [{"path": notes}], "excluded": [data]});
+        let withdrawn = json!({"libraries": [], "excluded": [data]});
+        // First with places to write, then with nothing to write.
+        for places_known in [false, true] {
+            store.write_access(&open)?;
+            assert_eq!(store.written_access()?.get(PLACES).is_some(), places_known);
+            let looks = std::cell::Cell::new(0);
+            let access = store.placed_access(|chosen, _| {
+                looks.set(looks.get() + 1);
+                if looks.get() == 1 {
+                    store.write_access(&withdrawn).unwrap();
+                }
+                Some(chosen.to_owned())
+            })?;
+            assert_eq!(looks.get(), 2);
+            assert_eq!(libraries(&access).count(), 0);
+            assert_eq!(exclusions(&access).collect::<Vec<_>>(), [(data.to_str().unwrap(), data.to_str())]);
+            assert_eq!(store.written_access()?, access);
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_place_that_cannot_be_written_is_known_until_it_is() -> Result<()> {
+    fn a_place_that_cannot_be_written_closes_everything_until_it_can() -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let tmp = tempfile::tempdir()?;
         let base = crate::library::real(tmp.path())?;
@@ -1264,45 +1263,72 @@ mod tests {
         fs::create_dir(&first)?;
         fs::create_dir(&second)?;
         symlink(&first, &link)?;
-        let rules = json!({"libraries": [], "excluded": [link]});
-        store.write_access(&rules)?;
+        store.write_access(&json!({"libraries": [], "excluded": [link]}))?;
         let writable = |mode| fs::set_permissions(&store.folder, fs::Permissions::from_mode(mode));
         let place = |access: Value| exclusions(&access).next().unwrap().1.map(PathBuf::from);
+        let closed = |store: &Store| {
+            let error = store.access().unwrap_err().to_string();
+            assert!(error.contains("nothing is open to AI"), "{error}");
+            assert!(error.contains(&store.access_file().display().to_string()), "{error}");
+        };
+        writable(0o555)?;
+        closed(&store);
+        writable(0o755)?;
+        assert_eq!(place(store.access()?), Some(first.clone()));
+        // A place that is written needs no write.
         writable(0o555)?;
         assert_eq!(place(store.access()?), Some(first.clone()));
+        // Led elsewhere meanwhile: closed for every store of the folder, and
+        // the place found is not gone by.
         fs::remove_file(&link)?;
-        assert_eq!(place(store.access()?), Some(first));
         symlink(&second, &link)?;
-        assert_eq!(place(store.access()?), Some(second.clone()));
-        fs::remove_file(&link)?;
-        // Another store of the same folder, as every call of the app makes one.
-        assert_eq!(place(Store::new(base.join("data")).access()?), Some(second.clone()));
+        closed(&store);
+        closed(&Store::new(base.join("data")));
+        assert_eq!(place(store.written_access()?), Some(first));
         writable(0o755)?;
-        store.write_access(&rules)?;
-        assert_eq!(place(store.written_access()?), Some(second.clone()));
-        assert_eq!(place(store.access()?), Some(second));
+        assert_eq!(place(store.access()?), Some(second.clone()));
+        assert_eq!(place(store.written_access()?), Some(second));
         Ok(())
     }
 
     #[test]
-    fn places_looked_for_are_written_with_the_choice() -> Result<()> {
+    fn two_stores_of_one_folder_never_bring_back_an_old_place() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let base = crate::library::real(tmp.path())?;
-        let store = Store::new(base.join("data"));
+        let (one, other) = (Store::new(base.join("store")), Store::new(base.join("store")));
+        let rules = json!({"libraries": [], "excluded": [base.join("Link")]});
+        let place = |access: Value| exclusions(&access).next().unwrap().1.map(str::to_owned);
+        one.write_access(&rules)?;
+        assert_eq!(place(one.placed_access(|_, _| Some("First".into()))?).as_deref(), Some("First"));
+        assert_eq!(place(other.placed_access(|_, _| Some("Second".into()))?).as_deref(), Some("Second"));
+        // Gone: what is known is what the file says, whoever found it.
+        let gone = |_: &str, known: Option<&str>| known.map(str::to_owned);
+        assert_eq!(place(one.placed_access(gone)?).as_deref(), Some("Second"));
+        one.write_access(&rules)?;
+        assert_eq!(place(one.written_access()?).as_deref(), Some("Second"));
+        assert_eq!(place(other.placed_access(gone)?).as_deref(), Some("Second"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_found_is_written_with_the_choices_after_it() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = crate::library::real(tmp.path())?;
+        // Not "data" beside "Data", which are one folder on Windows.
+        let store = Store::new(base.join("store"));
         let data = base.join("Data");
         fs::create_dir(&data)?;
-        assert!(!store.find_places()?);
-        assert!(!base.join("data").exists());
+        store.access()?;
+        assert!(!base.join("store").exists());
         let rules = json!({"libraries": [], "excluded": [data]});
         store.write_access(&rules)?;
-        assert!(store.find_places()?);
         assert_eq!(store.written_access()?, rules);
-        // Gone before they are written.
+        store.access()?;
         fs::remove_dir(&data)?;
         assert_eq!(store.write_newest_access(|| (rules.clone(), 7))?, 7);
         let written = store.written_access()?;
         assert_eq!(exclusions(&written).collect::<Vec<_>>(), [(data.to_str().unwrap(), data.to_str())]);
-        assert!(!store.find_places()?);
+        assert_eq!(store.access()?, written);
         Ok(())
     }
 

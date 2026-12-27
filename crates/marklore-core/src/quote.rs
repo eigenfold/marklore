@@ -73,6 +73,23 @@ pub fn quote_inner(raw: &str, col_indent: usize) -> String {
     strip_quote_layer(&strip_col_indent(raw, col_indent))
 }
 
+/// For every byte of `inner`, and for its end, the byte it stands at when `raw`
+/// stands at `start`. Each line of `inner` is the end of that line of `raw`,
+/// with its `\r` or without, as [`quote_inner`] gives them.
+pub fn quote_places(raw: &str, inner: &str, start: usize) -> Vec<usize> {
+    let mut places = Vec::with_capacity(inner.len() + 1);
+    let mut line_start = start;
+    for (outer, line) in raw.split('\n').zip(inner.split('\n')) {
+        let kept = if line.ends_with('\r') { outer } else { outer.strip_suffix('\r').unwrap_or(outer) };
+        let end = line_start + kept.len();
+        // Only the start of a line was taken away, so both end together.
+        places.extend((0..line.len()).map(|i| (end + i).saturating_sub(line.len()).max(line_start)));
+        line_start += outer.len() + 1;
+        places.push(line_start - 1);
+    }
+    places
+}
+
 /// Parses a blockquote's raw Markdown slice into its inner `Block` children.
 pub fn parse_quote_children(raw: &str, col_indent: usize, next_depth: usize) -> Vec<Block> {
     let inner = quote_inner(raw, col_indent);

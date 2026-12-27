@@ -154,6 +154,12 @@ fn definitions(source: &str) -> Vec<Definition> {
     found
 }
 
+/// Where the reference definitions of `source` stand, shadowed ones too, front
+/// to back.
+pub(crate) fn definition_spans(source: &str) -> impl Iterator<Item = std::ops::Range<usize>> + use<> {
+    definitions(source).into_iter().map(|def| def.span)
+}
+
 fn counts(defs: impl IntoIterator<Item = Definition>) -> HashMap<Target, usize> {
     let mut counts = HashMap::new();
     for def in defs {

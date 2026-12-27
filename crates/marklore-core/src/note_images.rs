@@ -10,7 +10,7 @@ use crate::htmlmark::{parse_close_tag, parse_open_tag};
 use crate::images::{ImageSpec, parse_inline_image};
 use crate::model::{Block, Inline, RawKind};
 use crate::rawview::{self, RawView, html_images};
-use crate::read::{link_tails, parse_blocks, with_ref_defs_arc};
+use crate::read::{Nest, link_tails, parse_blocks, with_ref_defs_arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteImage {
@@ -34,6 +34,7 @@ pub fn note_images(text: &str) -> Vec<NoteImage> {
             line: 1,
             counted: 0,
             pre: Pre::default(),
+            nest: Nest::default(),
             images: Vec::new(),
         };
         for slot in doc.slots() {
@@ -55,6 +56,8 @@ enum Part {
     Inline(Inline),
     /// Where the line of text read next stands.
     Pre(Pre),
+    /// How deep the block read next stands.
+    Nest(Nest),
 }
 
 /// How a paragraph, heading or cell stands to `<pre>`, whose tags are nodes of
@@ -133,13 +136,14 @@ struct Finder<'t> {
     text: &'t str,
     at: usize,
     end: usize,
-    /// What the links of the current block have behind their text, front to
-    /// back. A target or a title is no piece of the model, whatever it says.
+    /// Where the current block holds what links lead to, front to back. A
+    /// target or a title is no piece of the model, whatever it says.
     tails: Vec<Range<usize>>,
     /// The line of the byte `counted`.
     line: usize,
     counted: usize,
     pre: Pre,
+    nest: Nest,
     images: Vec<NoteImage>,
 }
 
@@ -154,17 +158,31 @@ impl Finder<'_> {
                     self.pre = pre;
                     continue;
                 }
+                Part::Nest(nest) => {
+                    self.nest = nest;
+                    continue;
+                }
             };
             parts.extend(inside.into_iter().rev());
         }
+    }
+
+    /// `parts`, which stand as deep as `nest`; what follows them does not.
+    fn within(&mut self, nest: Nest, mut parts: Vec<Part>) -> Vec<Part> {
+        parts.push(Part::Nest(std::mem::replace(&mut self.nest, nest)));
+        parts
     }
 
     fn block(&mut self, block: Block) -> Vec<Part> {
         match block {
             Block::Paragraph(content) | Block::Heading { content, .. } => line(content),
             Block::List { items, .. } => blocks(items.into_iter().flat_map(|item| item.blocks)),
-            Block::Quote(children) | Block::Details { children, .. } => blocks(children),
-            Block::Columns(columns) => blocks(columns.into_iter().flat_map(|column| column.blocks)),
+            Block::Details { children, .. } => blocks(children),
+            Block::Quote(children) => self.within(self.nest.quote().unwrap_or(self.nest), blocks(children)),
+            Block::Columns(columns) => self.within(
+                self.nest.column().unwrap_or(self.nest),
+                blocks(columns.into_iter().flat_map(|column| column.blocks)),
+            ),
             Block::MathDisplay { tex } => {
                 self.place(&tex);
                 Vec::new()
@@ -173,26 +191,37 @@ impl Finder<'_> {
         }
     }
 
+    /// What stands deeper than the note is read stays source, with no picture.
     fn raw(&mut self, source: &str, kind: RawKind) -> Vec<Part> {
         match kind {
             RawKind::Html => {
                 if let Some(columns) = columns::parse(source) {
-                    return blocks(columns.iter().flat_map(columns::blocks));
+                    if let Some(nest) = self.nest.column() {
+                        return self.within(nest, blocks(columns.iter().flat_map(columns::blocks)));
+                    }
+                } else {
+                    let start = self.place(source);
+                    self.html(source, start);
+                    return Vec::new();
                 }
-                let start = self.place(source);
-                self.html(source, start);
-                return Vec::new();
             }
-            RawKind::Table | RawKind::Quote => match rawview::parse(kind, source) {
-                RawView::Table(table) => {
+            RawKind::Table => {
+                if let RawView::Table(table) = rawview::parse(kind, source) {
                     return table.header.into_iter().chain(table.rows.into_iter().flatten()).flat_map(line).collect();
                 }
-                RawView::Quote(children) => return blocks(children),
-                _ => {}
-            },
+            }
+            RawKind::Quote => {
+                if let Some(nest) = self.nest.quote()
+                    && let RawView::Quote(children) = rawview::parse(kind, source)
+                {
+                    return self.within(nest, blocks(children));
+                }
+            }
             RawKind::Other => {
-                if let Some((_, children)) = parse_footnote_def(source) {
-                    return blocks(children);
+                if let Some(nest) = self.nest.quote()
+                    && let Some((_, children)) = parse_footnote_def(source)
+                {
+                    return self.within(nest, blocks(children));
                 }
             }
             RawKind::FrontMatter | RawKind::Code | RawKind::Rule | RawKind::IndexRun => {}
@@ -550,11 +579,53 @@ $![x](a.png)$
         }
         let windows = columns(link, link).replace('\n', "\r\n");
         assert_eq!(found(&windows), [image(4, "a.png", "甲"), image(8, "a.png", "甲")]);
+        // In a footnote definition, whose lines are indented.
+        let noted = |body: &str| -> String {
+            let lines: String = columns(body, body).lines().map(|line| format!("    {line}\n")).collect();
+            format!("Text[^1]\n\n[^1]: Note\n\n{lines}")
+        };
+        for note in [noted(link), noted(link).replace('\n', "\r\n")] {
+            assert_eq!(found(&note), [image(8, "a.png", "甲"), image(12, "a.png", "甲")], "{note}");
+        }
+        // The title of a definition is no picture either.
+        let defined = "[词]: u \"![甲](a.png)\"\n![甲](a.png)\n";
+        for (note, first) in [
+            (defined.to_owned(), 2),
+            (format!("<div class=\"columns\">\n<div class=\"column\">\n{defined}</div>\n</div>\n"), 4),
+            (format!("> <div class=\"columns\">\n> <div class=\"column\">\n> {}\n> </div>\n> </div>\n", defined.trim_end().replace('\n', "\n> ")), 4),
+        ] {
+            assert_eq!(found(&note), [image(first, "a.png", "甲")], "{note}");
+            assert_eq!(found(&note.replace('\n', "\r\n")), [image(first, "a.png", "甲")], "{note}");
+        }
+        for note in [noted(defined), noted(defined).replace('\n', "\r\n")] {
+            assert_eq!(found(&note), [image(8, "a.png", "甲"), image(12, "a.png", "甲")], "{note}");
+        }
         // A picture that is the text of a link is one.
         assert_eq!(
             found("[![x](a.png)](u \"![x](a.png)\")\n![x](a.png)\n"),
             [image(1, "a.png", "x"), image(2, "a.png", "x")]
         );
+    }
+
+    #[test]
+    fn columns_and_quotes_are_read_as_deep_as_the_note_reads_them() {
+        let link = "[词](u \"![甲](a.png)\")\n![甲](a.png)\n";
+        let columns = |depth: usize| {
+            (0..depth).fold(link.to_owned(), |body, _| {
+                format!("<div class=\"columns\">\n<div class=\"column\">\n{body}</div>\n</div>\n")
+            })
+        };
+        let quotes = |depth: usize| -> String {
+            columns(1).lines().map(|line| format!("{}{line}\n", "> ".repeat(depth))).collect()
+        };
+        let (most_columns, most_quotes) = (crate::columns::MAX_COL_DEPTH, crate::quote::MAX_QUOTE_DEPTH);
+        assert_eq!(found(&columns(most_columns)), [image(2 * most_columns + 2, "a.png", "甲")]);
+        assert_eq!(found(&quotes(most_quotes)), [image(4, "a.png", "甲")]);
+        // One deeper stays source, and what follows it has its own line.
+        for deeper in [columns(most_columns + 1), quotes(most_quotes + 1), columns(200), quotes(200)] {
+            let line = deeper.lines().count() + 2;
+            assert_eq!(found(&format!("{deeper}\n![乙](b.png)\n")), [image(line, "b.png", "乙")]);
+        }
     }
 
     #[test]

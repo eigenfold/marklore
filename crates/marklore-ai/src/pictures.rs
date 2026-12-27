@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     library::{Access, Refused},
-    store::{Result, Store},
+    store::Result,
     tools::{open_note, text_block},
 };
 
@@ -216,8 +216,8 @@ fn wanted(images: Option<&Value>, note: &str, count: usize) -> Result<Vec<usize>
     Ok(wanted)
 }
 
-pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
-    let (access, note, content) = open_note(store, args)?;
+pub(crate) fn read_images(access: &Access, args: &Value) -> Result<Vec<Value>> {
+    let (note, content) = open_note(access, args)?;
     let images = note_images(&content.text);
     let wanted = wanted(args.get("images"), &note.name, images.len())?;
     let mut shown = Vec::new();
@@ -246,7 +246,7 @@ pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
         } else {
             opening
                 .get_or_insert_with(|| {
-                    let mut picture = Picture::open(&access, &note.file, src)?;
+                    let mut picture = Picture::open(access, &note.file, src)?;
                     let data = picture.read()?;
                     let first = *sent.entry(Sha256::digest(&data).into()).or_insert(index);
                     if first == index {
@@ -323,6 +323,7 @@ pub(crate) fn read_images(store: &Store, args: &Value) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Store;
 
     #[test]
     fn a_long_address_is_told_by_its_size() {
@@ -356,7 +357,7 @@ mod tests {
         assert!(format!("{answer:#}").len() < MAX_NAMED_BYTES + 100);
 
         let read = |args: Value| -> Result<Value> {
-            let blocks = read_images(&store, &args)?;
+            let blocks = read_images(&access, &args)?;
             assert_eq!(blocks.len(), 1);
             let text = blocks[0]["text"].as_str().unwrap();
             assert!(text.len() < MAX_NAMED_BYTES + 1000, "{}", text.len());
