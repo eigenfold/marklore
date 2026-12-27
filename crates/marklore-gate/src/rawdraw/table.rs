@@ -1971,7 +1971,7 @@ mod tests {
     #[cfg(feature = "shot")]
     fn an_edit_of_a_cell_measures_its_row_alone() {
         // The headings are the widest cells: a letter elsewhere changes no width.
-        let mut md = String::from("| HeadingLongerThanAnyKey | HeadingLongerThanAnyValue |\n| --- | --- |\n");
+        let mut md = String::from("| HeadingOfKeys | HeadingOfValues |\n| --- | --- |\n");
         for r in 1..=1000 {
             md.push_str(&format!("| {r:04} | row-{r:04} |\n"));
         }
@@ -1981,9 +1981,10 @@ mod tests {
             assert_eq!((work.cells_measured, work.rows_measured), (2, 1), "{work:?}");
             // Its two cells, once to measure them and once to place them.
             assert_eq!(work.cells_laid_out, 4, "{work:?}");
-            // A wider column: still only the cells of that row are measured
-            // for the widths, and each row's height at the new width.
-            let work = typed_work(&ed, vcx, "text that makes this column wider than its heading");
+            // A wider column in a table that still fits the page, so that the
+            // other column keeps its width: still only the cells of that row
+            // are measured for the widths, and each row's height at the new one.
+            let work = typed_work(&ed, vcx, "wider than its heading ");
             assert_eq!((work.cells_measured, work.rows_measured), (2, 1001), "{work:?}");
             // The other rows' cells are laid out in the wider column alone.
             assert_eq!(work.cells_laid_out, 4 + 1000, "{work:?}");
