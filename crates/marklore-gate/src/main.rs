@@ -1113,6 +1113,7 @@ fn main() {
             }
         })
         .detach();
+        cx.on_app_quit(|_| ai_settings::access_written()).detach();
         cx.set_text_rendering_mode(initial_settings.text_rendering.to_gpui_mode());
         theme::apply_window_theme(initial_theme, cx);
         let font_errors = formula::load_katex_fonts(cx);
@@ -1243,7 +1244,7 @@ fn main() {
                 let _ = handle.update(cx, |_, window, _| startup::watch_first_frame(window));
             }
             cx.update(|cx| {
-                let _ = handle.update(cx, |shell, _, _| ai_settings::sync_access(shell));
+                let _ = handle.update(cx, |shell, _, cx| ai_settings::sync_access(shell, cx));
                 if !pending_paths.is_empty() || pending_action.is_some() {
                     let _ = handle.update(cx, |shell, window, cx| {
                         if !pending_paths.is_empty() {
@@ -1527,7 +1528,7 @@ pub(crate) fn open_or_activate_shell_window(
                         cx.global_mut::<AppHost>().active_window = Some(handle);
                     }
                     let _ = handle.update(cx, |shell, window, cx| {
-                        ai_settings::sync_access(shell);
+                        ai_settings::sync_access(shell, cx);
                         shell.start_session_services(window, cx);
                         if !pending_paths.is_empty() {
                             shell.handle_second_instance(pending_paths, false, window, cx);

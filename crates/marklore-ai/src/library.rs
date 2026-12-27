@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     edits::unix,
-    store::{Result, Store, absolute, exclusions, timestamp},
+    store::{Result, Store, absolute, exclusions, libraries, timestamp},
 };
 
 const MAX_READ: usize = 4 * 1024 * 1024;
@@ -218,14 +218,7 @@ pub(crate) fn libraries_from_paths<'a>(
 impl Access {
     pub fn load(store: &Store) -> Result<Self> {
         let access = store.access()?;
-        let libraries = libraries_from_paths(
-            access["libraries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry["path"].as_str().map(Path::new)),
-            false,
-        );
+        let libraries = libraries_from_paths(libraries(&access).map(Path::new), false);
         let mut excluded = Vec::new();
         let mut lost = false;
         for (chosen, place) in exclusions(&access) {

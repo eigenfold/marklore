@@ -1033,7 +1033,7 @@ impl Shell {
             tree.order_changed();
             self.save_library_roots(cx);
             self.schedule_session_save(cx);
-            crate::ai_settings::sync_access(self);
+            crate::ai_settings::sync_access(self, cx);
             cx.notify();
         }
     }

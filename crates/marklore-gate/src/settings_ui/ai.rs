@@ -170,7 +170,7 @@ fn quiet(text: impl Into<gpui::SharedString>) -> AnyElement {
 
 /// One row per library folder: its name, an info icon with its path (two
 /// folders may share a name), and a switch; below them a warning while what
-/// was turned off can still be read.
+/// the owner chose is not in force.
 fn libraries(
     s: &Settings,
     panel: &SettingsPanelState,
@@ -180,7 +180,7 @@ fn libraries(
     let p = crate::theme::palette();
     let md = crate::shell_style::ui_scale().md;
     let roots = ai_settings::known_roots();
-    let warning = ai_settings::withdrawal_warning();
+    let warning = ai_settings::access_warning();
     if roots.is_empty() {
         return div()
             .w_full()

@@ -166,7 +166,7 @@ pub fn resolve_spelling(path: &Path) -> Option<PathBuf> {
 /// folder renamed, or replaced by a link, after it was opened leads nowhere
 /// else, and nothing on the network is touched before a path is refused. A
 /// share, a device path and a mapped network drive are refused before any
-/// part is opened, and so is, before it is entered, a folder another file
+/// part is opened, and so is, before anything in it is, a folder another file
 /// system that is not on this computer is mounted on; `\\?\C:\` stands for
 /// `C:\`. The folders above the one asked for are only passed through, so they
 /// need not be readable.
@@ -281,9 +281,10 @@ impl LocalDir {
     /// Where the absolute `path` leads, a file or a folder: opened like
     /// [`Self::open`], but a link on the way is read and its target gone
     /// through the same way, so a target off this computer is told by its
-    /// name. A `..` leads out of the folder a link before it led to; only
-    /// Windows takes that of a path it is given as written. What is there is
-    /// not read. None when there is nothing or it cannot be told.
+    /// name. A `..` leads out of the folder a link before it led to, or to the
+    /// folder another file system is mounted in; only Windows takes that of a
+    /// path it is given as written. What is there is not read. None when there
+    /// is nothing or it cannot be told.
     pub fn place(path: &Path) -> Option<LocalPlace> {
         Self::followed(path, &network_mounts().ok()?.into())
     }
@@ -315,10 +316,9 @@ impl LocalDir {
                 continue;
             };
             let dir = way.last()?;
-            if dir.mounted(&name) {
-                return Some(LocalPlace::Elsewhere);
-            }
-            if let Some(target) = link_at(&dir.handle, &name).ok()? {
+            let named = dir.names_mount(&name);
+            let link = if named { None } else { link_at(&dir.handle, &name).ok()? };
+            if let Some(target) = link {
                 links += 1;
                 if links > MAX_LINKS {
                     return None;
@@ -335,10 +335,22 @@ impl LocalDir {
                 ahead.extend(steps(&target));
                 continue;
             }
+            if named || dir.mounted(&name).ok()? {
+                match ahead.last() {
+                    // Straight out again, to the folder it is mounted in.
+                    Some(None) => {
+                        ahead.pop();
+                        continue;
+                    }
+                    // Only what is mounted there tells where its folders lie.
+                    _ if ahead.contains(&None) => return None,
+                    _ => return Some(LocalPlace::Elsewhere),
+                }
+            }
             if ahead.is_empty() {
                 let last = open_at(&dir.handle, &name, Rights::Look).ok()?;
                 let place = plain_opened(&last)?;
-                let still = !last.metadata().ok()?.is_symlink() && place.parent() == Some(dir.path());
+                let still = !last.metadata().ok()?.is_symlink() && dir.holds(&place);
                 return still.then_some(LocalPlace::Found(place));
             }
             let next = dir.folder(&name, Rights::Pass)?;
@@ -394,10 +406,10 @@ impl LocalDir {
         if !one || (cfg!(windows) && name.to_string_lossy().contains(':')) {
             return Err(LocalRefusal::Refused);
         }
-        if self.mounted(name) {
-            return Err(LocalRefusal::Refused);
-        }
-        let file = match open_at(&self.handle, name, rights) {
+        let opened = self.mounted(name).and_then(|mounted| {
+            if mounted { Err(LocalRefusal::Refused) } else { open_at(&self.handle, name, rights) }
+        });
+        let file = match opened {
             Err(LocalRefusal::Missing) if !self.in_place() => return Err(LocalRefusal::Refused),
             opened => opened?,
         };
@@ -406,7 +418,7 @@ impl LocalDir {
             return Err(LocalRefusal::Refused);
         }
         let path = plain_opened(&file).ok_or(LocalRefusal::Refused)?;
-        if path.parent() != Some(self.path.as_path()) {
+        if !self.holds(&path) {
             return Err(LocalRefusal::Refused);
         }
         Ok(if meta.is_dir() {
@@ -421,26 +433,33 @@ impl LocalDir {
         })
     }
 
-    /// Whether a file system that is not on this computer is mounted on `name`
-    /// in this folder, told before anything of it is opened. A volume may
-    /// ignore letter case and how an accent is written, as macOS does, so a
-    /// name that differs from the mount's in these alone is the mount too,
-    /// unless this folder lists both: then its volume tells them apart.
-    fn mounted(&self, name: &std::ffi::OsStr) -> bool {
-        self.elsewhere
-            .iter()
-            .filter(|at| at.parent() == Some(self.path.as_path()))
-            .filter_map(|at| at.file_name())
-            .any(|at| at == name || (folded(at) == folded(name) && !self.lists(&[at, name])))
+    /// Whether `name`, spelled just so, is where a file system that is not on
+    /// this computer is mounted in this folder. Nothing is opened to tell.
+    fn names_mount(&self, name: &std::ffi::OsStr) -> bool {
+        self.elsewhere.contains(&self.path.join(name))
     }
 
-    /// Whether this folder surely has every one of `names`, spelled just so.
-    fn lists(&self, names: &[&std::ffi::OsStr]) -> bool {
-        // Opened anew: a folder passed through has no right to be read.
-        open_at(&self.handle, std::ffi::OsStr::new("."), Rights::Read)
-            .ok()
-            .and_then(|dir| names_in(&dir).ok())
-            .is_some_and(|listed| names.iter().all(|name| listed.iter().any(|(at, _)| at.as_os_str() == *name)))
+    /// Whether a file system that is not on this computer is mounted on `name`
+    /// in this folder. Which names are one folder is for its volume to say (it
+    /// may ignore letter case, or how an accent is written), so beside such a
+    /// mount any other name is opened, as its place alone where the system has
+    /// that, and asked for its real path. An error when it cannot be told.
+    fn mounted(&self, name: &std::ffi::OsStr) -> Result<bool, LocalRefusal> {
+        if self.names_mount(name) {
+            return Ok(true);
+        }
+        if !self.elsewhere.iter().any(|at| at.parent() == Some(self.path.as_path())) {
+            return Ok(false);
+        }
+        let looked = open_at(&self.handle, name, Rights::Look)?;
+        let at = plain_opened(&looked).ok_or(LocalRefusal::Refused)?;
+        Ok(self.elsewhere.contains(&at))
+    }
+
+    /// Whether `opened`, the real path of a name opened in this folder, is in
+    /// it still and on this computer.
+    fn holds(&self, opened: &Path) -> bool {
+        opened.parent() == Some(self.path.as_path()) && !self.elsewhere.iter().any(|at| at == opened)
     }
 
     /// Whether the folder is still where it was opened.
@@ -464,24 +483,6 @@ impl LocalDir {
         let names = names_in(&self.handle)?;
         if self.in_place() { Ok(names) } else { Err(std::io::ErrorKind::NotFound.into()) }
     }
-}
-
-/// `name` with everything dropped that a volume may not tell names apart by:
-/// letter case, how an accent is written, and the characters without a shape
-/// that HFS+ skips (Apple TN1150).
-fn folded(name: &std::ffi::OsStr) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    let name = name.to_string_lossy();
-    let name: &str = &name;
-    name.nfd()
-        .filter(|c| {
-            !matches!(c, '\u{200C}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}')
-        })
-        // To upper case first: ß and ſ have a lower case of their own.
-        .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase)
-        .nfd()
-        .collect()
 }
 
 /// The path `file` was opened as, without a verbatim prefix.
@@ -1354,11 +1355,26 @@ mod tests {
         let root = real.ancestors().last().unwrap().to_owned();
         assert!(LocalDir::root(&root, Rights::Pass, &vec![root.clone()].into()).is_none());
         // Spelled otherwise than the mount it is that folder where the volume
-        // says so, and is refused by its name, before it is opened.
-        assert_eq!(lib.child(OsStr::new("share")).err(), Some(LocalRefusal::Refused));
+        // says so, and there is no such name where it does not.
+        let one = real.join("Lib").join("share").exists();
+        let refusal = if one { LocalRefusal::Refused } else { LocalRefusal::Missing };
+        assert_eq!(lib.child(OsStr::new("share")).err(), Some(refusal));
         assert!(lib.pass(OsStr::new("SHARE")).is_none());
-        assert_eq!(place(&["Lib", "share"]), Some(LocalPlace::Elsewhere));
-        assert_eq!(place(&["Lib", "SHARE", "Sub"]), Some(LocalPlace::Elsewhere));
+        assert_eq!(place(&["Lib", "share"]), one.then_some(LocalPlace::Elsewhere));
+        assert_eq!(place(&["Lib", "SHARE", "Sub"]), one.then_some(LocalPlace::Elsewhere));
+        // A `..` straight out of the mount leads to the folder it is in.
+        assert_eq!(place(&["Lib", "Share", ".."]), Some(LocalPlace::Found(real.join("Lib"))));
+        assert_eq!(place(&["Lib", "Share", "..", "Sub"]), Some(LocalPlace::Found(real.join("Lib").join("Sub"))));
+        assert_eq!(place(&["Lib", "Share", "..", "Share"]), Some(LocalPlace::Elsewhere));
+        #[cfg(unix)]
+        {
+            // Out of a folder in it, only the server could tell.
+            assert_eq!(place(&["Lib", "Share", "Sub", "..", "..", "Sub"]), None);
+            std::os::unix::fs::symlink("Share/../Sub", real.join("Lib").join("Out")).unwrap();
+            std::os::unix::fs::symlink("Share/Sub", real.join("Lib").join("In")).unwrap();
+            assert_eq!(place(&["Lib", "Out"]), Some(LocalPlace::Found(real.join("Lib").join("Sub"))));
+            assert_eq!(place(&["Lib", "In"]), Some(LocalPlace::Elsewhere));
+        }
         // Another name that is not there is just missing.
         assert_eq!(lib.child(OsStr::new("Shared")).err(), Some(LocalRefusal::Missing));
         // Where the folder has both, they are two.
@@ -1374,22 +1390,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whichever names the volume of the test takes for one, the mount is not
+    /// opened by any of them, and every other name is just missing.
     #[test]
-    fn a_name_is_folded_as_a_volume_may_fold_it() {
-        let same = |a: &str, b: &str| folded(a.as_ref()) == folded(b.as_ref());
-        for (a, b) in [
-            ("Share", "sHARE"),
-            ("Caf\u{e9}", "CAFE\u{301}"),
-            ("Stra\u{df}e", "STRASSE"),
-            ("\u{17f}hare", "share"),
-            ("sha\u{200d}re", "share"),
-            ("笔记", "笔记"),
-        ] {
-            assert!(same(a, b), "{a} {b}");
+    fn a_name_is_the_mount_where_its_volume_says_so() {
+        let dir = canonical_temp_dir().join(format!("marklore-paths-spelled-{}", std::process::id()));
+        for (n, (mount, name, maybe)) in [
+            ("Share", "sHARE", true),
+            ("Caf\u{e9}", "CAFE\u{301}", true),
+            ("Stra\u{df}e", "STRASSE", true),
+            ("Stra\u{df}e", "Stra\u{1e9e}e", true),
+            ("\u{17f}hare", "share", true),
+            ("sha\u{200d}re", "share", true),
+            ("笔记", "笔记", true),
+            ("Share", "Shared", false),
+            ("Cafe", "Caf\u{e9}", false),
+            ("笔记", "筆記", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lib = dir.join(n.to_string());
+            let _ = std::fs::remove_dir_all(&lib);
+            std::fs::create_dir_all(lib.join(mount).join("Sub")).unwrap();
+            let elsewhere: Arc<[PathBuf]> = vec![LocalDir::open(&lib.join(mount)).unwrap().path().to_owned()].into();
+            let one = lib.join(name).exists();
+            assert!(maybe || !one, "{mount} {name}");
+            let opened = LocalDir { elsewhere: elsewhere.clone(), ..LocalDir::open(&lib).unwrap() };
+            let refusal = if one { LocalRefusal::Refused } else { LocalRefusal::Missing };
+            assert_eq!(opened.child(name.as_ref()).err(), Some(refusal), "{mount} {name}");
+            assert!(opened.pass(name.as_ref()).is_none(), "{mount} {name}");
+            for path in [lib.join(name), lib.join(name).join("Sub")] {
+                assert_eq!(LocalDir::followed(&path, &elsewhere), one.then_some(LocalPlace::Elsewhere), "{mount} {name}");
+            }
         }
-        for (a, b) in [("Share", "Shared"), ("Cafe", "Caf\u{e9}"), ("笔记", "筆記")] {
-            assert!(!same(a, b), "{a} {b}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mount is told from its neighbour also where nobody may list them,
+    /// and a link beside it is still followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_is_told_from_its_neighbours_in_a_folder_that_cannot_be_listed() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = canonical_temp_dir().join(format!("marklore-paths-neighbours-{}", std::process::id()));
+        let closed = dir.join("p");
+        let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+        let _ = mode(0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+        for folder in ["p/Share", "p/share", "private"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
         }
+        std::os::unix::fs::symlink("../private", closed.join("SHARE")).unwrap();
+        let elsewhere: Arc<[PathBuf]> = vec![closed.join("Share")].into();
+        mode(0o311).unwrap();
+        let passed = LocalDir::open(&dir).unwrap().pass(OsStr::new("p")).unwrap();
+        let passed = LocalDir { elsewhere: elsewhere.clone(), ..passed };
+        let share = passed.child(OsStr::new("share"));
+        let mount = passed.child(OsStr::new("Share"));
+        let places = ["Share", "share", "SHARE", "shARE"].map(|name| LocalDir::followed(&closed.join(name), &elsewhere));
+        mode(0o755).unwrap();
+        assert!(matches!(&share, Ok(LocalChild::Folder(dir)) if dir.path() == closed.join("share")), "{share:?}");
+        assert_eq!(mount.err(), Some(LocalRefusal::Refused));
+        assert_eq!(
+            places,
+            [
+                Some(LocalPlace::Elsewhere),
+                Some(LocalPlace::Found(closed.join("share"))),
+                Some(LocalPlace::Found(dir.join("private"))),
+                None,
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

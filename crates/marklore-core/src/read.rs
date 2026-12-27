@@ -669,16 +669,66 @@ fn parse_blocks_depth_inner(
     })
 }
 
+/// A part of a text that is read on its own.
+struct Piece<'t> {
+    text: Cow<'t, str>,
+    /// Where each line ends here and in the whole text. What a quote leaves
+    /// out stands at the start of a line, so every byte is told by the end.
+    ends: Vec<(usize, usize)>,
+}
+
+impl<'t> Piece<'t> {
+    fn whole(text: &'t str) -> Self {
+        Piece { text: Cow::Borrowed(text), ends: line_ends(text).map(|end| (end, end)).collect() }
+    }
+
+    /// `text`, which has the lines of the bytes `range` of this piece.
+    fn part(&self, range: Range<usize>, text: String) -> Piece<'static> {
+        let ends = line_ends(&text)
+            .zip(line_ends(&self.text[range.clone()]))
+            .map(|(end, outer)| (end, self.place(range.start + outer)))
+            .collect();
+        Piece { text: Cow::Owned(text), ends }
+    }
+
+    /// Where the byte `at` of this piece stands in the whole text.
+    fn place(&self, at: usize) -> usize {
+        let line = self.ends.partition_point(|&(end, _)| end < at);
+        self.ends.get(line).map_or(at, |&(end, place)| place - (end - at))
+    }
+}
+
+/// Where each line of `text` ends, its line break left out.
+fn line_ends(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut start = 0;
+    text.split('\n').map(move |line| {
+        let end = start + line.strip_suffix('\r').unwrap_or(line).len();
+        start += line.len() + 1;
+        end
+    })
+}
+
 /// Where in `text` the links have what follows their text, front to back: the
-/// target and title of one, or the label it is defined by. Those in an inline
-/// footnote and in the summary of a fold, which are read on their own, too.
+/// target and title of one, or the label it is defined by. What the note reads
+/// on its own is read so here: the columns of a container, an inline footnote
+/// and the summary of a fold.
 pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
     let mut tails = Vec::new();
-    // The texts still to read, each with its place in `text`.
-    let mut texts = vec![(0, Cow::Borrowed(text))];
-    while let Some((at, text)) = texts.pop() {
-        with_events(&text, |events| {
-            for (i, (event, range)) in events.iter().enumerate() {
+    let mut pieces = vec![Piece::whole(text)];
+    while let Some(piece) = pieces.pop() {
+        let text: &str = &piece.text;
+        let containers = crate::columns::Containers::new(text);
+        let columns = |bodies: Vec<Range<usize>>| -> Vec<Piece<'static>> {
+            bodies.into_iter().map(|body| piece.part(body.clone(), text[body].to_owned())).collect()
+        };
+        if let Some(bodies) = containers.whole() {
+            pieces.extend(columns(bodies));
+            continue;
+        }
+        with_events(text, |events| {
+            let cx = BlockCx::new(&containers);
+            let mut i = 0;
+            while let Some((event, range)) = events.get(i) {
                 match event {
                     Event::End(TagEnd::Link) => {
                         // The last thing in the link, or the link when it has none.
@@ -686,21 +736,42 @@ pub(crate) fn link_tails(text: &str) -> Vec<Range<usize>> {
                             (Event::Start(_), link) => link.start,
                             (_, last) => last.end,
                         };
-                        tails.push(at + from..at + range.end);
+                        tails.push(piece.place(from)..piece.place(range.end));
                     }
                     Event::DisplayMath(_) => {
                         if let Some(body) = crate::footnotes::parse_inline_footnote(&text[range.clone()]) {
-                            texts.push((at + range.start + "^[".len(), Cow::Owned(body.to_owned())));
+                            let start = range.start + "^[".len();
+                            pieces.push(piece.part(start..start + body.len(), body.to_owned()));
                         }
                     }
                     Event::Start(Tag::HtmlBlock) => {
-                        let html = &text[range.start..trim_breaks(&text, range.start, range.end)];
-                        if let Some((head, summary, _)) = crate::details::match_open(html) {
-                            texts.push((at + range.start + head.len(), Cow::Owned(summary)));
+                        if let Some((_, next)) = cx.container_at(text, events, i)
+                            && let Some((bodies, _)) = containers.bodies_at(range.start)
+                        {
+                            pieces.extend(columns(bodies));
+                            i = next;
+                            continue;
                         }
+                        let html = &text[range.start..trim_breaks(text, range.start, range.end)];
+                        if let Some((head, summary, _)) = crate::details::match_open(html) {
+                            let start = range.start + head.len();
+                            pieces.push(piece.part(start..start + summary.len(), summary));
+                        }
+                    }
+                    // Its columns are whole lines only without the `>`.
+                    Event::Start(Tag::BlockQuote(_))
+                        if text.get(range.clone()).is_some_and(|raw| raw.contains("<div class=\"columns\">")) =>
+                    {
+                        let line = text[..range.start].rfind('\n').map_or(0, |k| k + 1);
+                        let raw = range.start..trim_breaks(text, range.start, range.end);
+                        let inner = crate::quote::quote_inner(&text[raw.clone()], range.start - line);
+                        pieces.push(piece.part(raw, inner));
+                        i = skip(events, i);
+                        continue;
                     }
                     _ => {}
                 }
+                i += 1;
             }
         });
     }
@@ -849,11 +920,22 @@ impl<'c, 't> BlockCx<'c, 't> {
             return (tops.get(q).copied().unwrap_or(events.len()), events[tops[q - 1]].1.end);
         }
         let (mut j, mut last_end) = (skip(events, i), events[i].1.end);
-        while j < events.len() && events[j].1.start < end {
+        // The end of what holds event `i` is the end of its blocks.
+        while j < events.len() && !matches!(events[j].0, Event::End(_)) && events[j].1.start < end {
             last_end = events[j].1.end;
             j = skip(events, j);
         }
         (j, last_end)
+    }
+
+    /// The container opening at the HTML block of event `i`, when a block
+    /// ends where it does: the byte it ends at, and the index of the event
+    /// after it.
+    fn container_at(&self, text: &str, events: &[(Event, Range<usize>)], i: usize) -> Option<(usize, usize)> {
+        let start = events[i].1.start.min(text.len());
+        let end = start + self.containers.len_at(start)?;
+        let (next, last_end) = self.blocks_before(events, i, end);
+        (trim_breaks(text, start, last_end.min(text.len())) == end).then_some((end, next))
     }
 }
 
@@ -964,18 +1046,14 @@ fn read_block_into(
         }
         Event::Start(Tag::HtmlBlock) => {
             let start = range.start.min(text.len());
-            if let Some(len) = cx.containers.len_at(start) {
-                let end = start + len;
-                let (j, last_end) = cx.blocks_before(events, i, end);
-                if trim_breaks(text, start, last_end.min(text.len())) == end
-                    && let Some(cols) = crate::columns::parse_block(&text[start..end])
-                {
-                    if let Some(spans) = heading_spans {
-                        spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
-                    }
-                    out.push(cols);
-                    return j;
+            if let Some((end, after)) = cx.container_at(text, events, i)
+                && let Some(cols) = crate::columns::parse_block(&text[start..end])
+            {
+                if let Some(spans) = heading_spans {
+                    spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
                 }
+                out.push(cols);
+                return after;
             }
             out.push(Block::Raw {
                 source: html_block_source(text, range, &events[i + 1..next - 1]),

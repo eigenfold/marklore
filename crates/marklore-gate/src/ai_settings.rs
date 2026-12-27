@@ -6,12 +6,12 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Context};
+use gpui::{Context, EntityId};
 use marklore_ai::connect::{Connections, Kind, Setup, State, Status};
-use marklore_ai::store::{Store, now};
+use marklore_ai::store::{Store, exclusions, now};
 use marklore_core::excluded::excluded_key;
 use marklore_core::i18n::{t, tf};
 use marklore_core::paths::strip_verbatim_prefix;
@@ -36,36 +36,62 @@ pub(crate) fn roots(shell: &Shell) -> Vec<PathBuf> {
     shell.roots().iter().map(|path| PathBuf::from(plain(path))).collect()
 }
 
+/// The rules of one choice, or of the same one with places of its excluded
+/// folders that access.json does not hold yet.
+#[derive(Clone)]
+struct Version {
+    /// Counts up from 1; 0 before the first choice of this run.
+    number: u64,
+    rules: Value,
+}
+
+impl Version {
+    const NONE: Version = Version { number: 0, rules: Value::Null };
+}
+
 /// What the owner chose to open to AI, and what access.json opens so far.
 struct AccessState {
-    chosen: Option<Value>,
-    /// How many choices there were: a write is for one of them.
-    serial: u64,
-    /// None: the file was not read yet this run.
-    written: Option<Value>,
-    /// The owner was told that a withdrawal is not in effect yet.
+    chosen: Version,
+    /// What this run wrote last: until it wrote anything, the file may open
+    /// anything.
+    written: Version,
+    /// Whether a writer is at work: there is one at a time, for as long as
+    /// `written` is not `chosen`.
+    writing: bool,
+    /// The owner was told that the choice is not in force yet.
     told: bool,
-    /// Closed once the newest choice is written.
+    /// The shell that tells the owner, woken when one of the versions changes.
+    teller: Option<(EntityId, Signal)>,
+    /// Closed once the choice is in force.
     waiting: Vec<Signal>,
 }
 
 impl AccessState {
-    /// Whether AI may still read what the newest choice takes away. A file
-    /// that was not read yet may open anything.
-    fn withdrawal_waits(&self) -> bool {
-        self.chosen != self.written
-            && self.chosen.as_ref().is_some_and(|chosen| {
-                self.written.as_ref().is_none_or(|written| withdraws(written, chosen))
-            })
+    /// Whether AI reads by what the owner chose: the one thing that the
+    /// notice, the settings page and the question at quit go by.
+    fn in_force(&self) -> bool {
+        self.written.number == self.chosen.number
+    }
+
+    fn choose(&mut self, rules: Value) {
+        self.chosen = Version { number: self.chosen.number + 1, rules };
+        self.changed();
+    }
+
+    fn changed(&self) {
+        if let Some((_, news)) = &self.teller {
+            news.wake();
+        }
     }
 }
 
 /// The writes of access.json, off the UI thread: its lock can take seconds.
-/// Guarded as those of the session (`session.rs`): one at a time, and only
-/// for the newest choice.
+/// A choice only sets the chosen version and wakes the writer, which takes the
+/// newest one there is once it has the lock of the file.
 struct AccessWrites {
     state: Mutex<AccessState>,
-    writing: Mutex<()>,
+    /// Wakes the writer from its pause after a failure.
+    woken: Condvar,
 }
 
 static ACCESS: AccessWrites = AccessWrites::new();
@@ -78,13 +104,14 @@ impl AccessWrites {
     const fn new() -> Self {
         Self {
             state: Mutex::new(AccessState {
-                chosen: None,
-                serial: 0,
-                written: None,
+                chosen: Version::NONE,
+                written: Version::NONE,
+                writing: false,
                 told: false,
+                teller: None,
                 waiting: Vec::new(),
             }),
-            writing: Mutex::new(()),
+            woken: Condvar::new(),
         }
     }
 
@@ -92,77 +119,127 @@ impl AccessWrites {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes `value` in the background, unless it is the newest choice already.
-    fn sync(&'static self, store: Store, value: Value) {
-        let Some(serial) = self.choose(value) else { return };
+    /// Writes `rules` in the background, unless they are the newest choice
+    /// already; a writer that waits after a failure tries again at once.
+    fn sync(&'static self, store: Store, rules: Value) {
+        self.choose(rules);
+        if !self.start_writing() {
+            return;
+        }
         std::thread::spawn(move || {
-            // Where the excluded folders lead is asked of the disk, which can
-            // be slow: after the write, so no newer choice waits for it.
-            if self.write(&store, serial, std::thread::sleep)
-                && let Err(e) = store.access()
-            {
-                crate::log(&format!("ai access: {e}"));
+            loop {
+                let wrote = self.write(&store, |pause| {
+                    drop(self.woken.wait_timeout(self.state(), pause));
+                });
+                if !wrote {
+                    return;
+                }
+                // Where the excluded folders lead is asked of the disk, which
+                // can be slow: with the choice in force, so that no newer one
+                // waits for it.
+                match store.find_places() {
+                    Ok(true) => {
+                        let mut state = self.state();
+                        let rules = state.chosen.rules.clone();
+                        state.choose(rules);
+                    }
+                    Ok(false) => return,
+                    Err(e) => return crate::log(&format!("ai access: {e}")),
+                }
+                if !self.start_writing() {
+                    return;
+                }
             }
         });
     }
 
-    fn choose(&self, value: Value) -> Option<u64> {
+    /// Whether `rules` are another choice than the newest one.
+    fn choose(&self, rules: Value) -> bool {
         let mut state = self.state();
-        if state.chosen.as_ref() == Some(&value) {
-            return None;
+        let new = state.chosen.rules != rules;
+        if new {
+            state.choose(rules);
         }
-        state.chosen = Some(value);
-        state.serial += 1;
-        Some(state.serial)
+        self.woken.notify_all();
+        new
     }
 
-    /// Writes choice `serial`, again after a growing pause while that fails
-    /// and no newer one took its place. Whether the file was written.
-    fn write(&self, store: &Store, serial: u64, mut pause: impl FnMut(Duration)) -> bool {
-        let mut wait = ORDINARY_WRITE;
-        loop {
-            match self.try_write(store, serial) {
-                Ok(written) => return written,
-                Err(e) => crate::log(&format!("ai access: {e}")),
+    /// Whether the caller is to write: something is to be written, and no one
+    /// does yet.
+    fn start_writing(&self) -> bool {
+        let mut state = self.state();
+        let start = !state.writing && !state.in_force();
+        state.writing |= start;
+        start
+    }
+
+    /// Whether the writer is done, which it is for good: a choice made after
+    /// this has to start one.
+    fn stop_writing(&self) -> bool {
+        let mut state = self.state();
+        state.writing = !state.in_force();
+        !state.writing
+    }
+
+    /// Writes the newest choice until it is in force, again after `pause`
+    /// while that fails. Whether the file was written.
+    fn write(&self, store: &Store, mut pause: impl FnMut(Duration)) -> bool {
+        let mut wrote = false;
+        let mut failure = String::new();
+        while !self.stop_writing() {
+            match self.write_newest(store) {
+                Ok(written) => wrote |= written,
+                Err(e) => {
+                    // One that lasts is logged once.
+                    let e = e.to_string();
+                    if e != failure {
+                        crate::log(&format!("ai access: {e}"));
+                        failure = e;
+                    }
+                    pause(ORDINARY_WRITE);
+                }
             }
-            pause(wait);
-            wait *= 2;
         }
+        wrote
     }
 
-    fn try_write(&self, store: &Store, serial: u64) -> marklore_ai::store::Result<bool> {
-        let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
-        let (value, known) = {
+    fn write_newest(&self, store: &Store) -> marklore_ai::store::Result<bool> {
+        let (chosen, first) = {
             let state = self.state();
-            match &state.chosen {
-                Some(value) if state.serial == serial => (value.clone(), state.written.is_some()),
-                _ => return Ok(false),
-            }
+            (state.chosen.clone(), state.written.number == 0)
         };
-        let mut untouched = false;
-        if !known && let Ok(before) = store.written_access() {
-            // Nothing opened and nothing written before: leave the profile as it is.
-            untouched = libraries(&before).is_empty() && libraries(&value).is_empty();
-            self.state().written = Some(before);
+        // Nothing opened and nothing written before: leave the profile as it is.
+        if first
+            && libraries(&chosen.rules).is_empty()
+            && store.written_access().is_ok_and(|before| libraries(&before).is_empty())
+        {
+            self.note_written(chosen);
+            return Ok(false);
         }
-        if !untouched {
-            store.write_access(&value)?;
-        }
+        let written = store.write_newest_access(|| {
+            let newest = self.state().chosen.clone();
+            (newest.rules.clone(), newest)
+        })?;
+        self.note_written(written);
+        Ok(true)
+    }
+
+    fn note_written(&self, version: Version) {
         let mut state = self.state();
-        state.written = Some(value);
-        if state.serial == serial {
+        state.written = version;
+        if state.in_force() {
             state.told = false;
             for signal in state.waiting.drain(..) {
                 signal.close();
             }
         }
-        Ok(!untouched)
+        state.changed();
     }
 
-    /// Closes when the newest choice is written; None when it is.
+    /// Closes when the newest choice is in force; None when it is.
     fn unwritten(&self) -> Option<Signal> {
         let mut state = self.state();
-        if state.chosen == state.written {
+        if state.in_force() {
             return None;
         }
         let signal = Signal::default();
@@ -170,32 +247,61 @@ impl AccessWrites {
         Some(signal)
     }
 
-    /// Whether the owner has to be told that a withdrawal is not in effect
-    /// yet; from then on the settings page says so until it is.
+    /// What wakes `shell` to tell the owner, in place of the shell that did so
+    /// before; None when it is that shell already.
+    fn listen(&self, shell: EntityId) -> Option<Signal> {
+        let mut state = self.state();
+        if state.teller.as_ref().is_some_and(|(teller, _)| *teller == shell) {
+            return None;
+        }
+        let news = Signal::default();
+        news.wake();
+        if let Some((_, before)) = state.teller.replace((shell, news.clone())) {
+            before.close();
+        }
+        Some(news)
+    }
+
+    /// The newest choice while it is not in force.
+    fn waits(&self) -> Option<u64> {
+        let state = self.state();
+        (!state.in_force()).then_some(state.chosen.number)
+    }
+
+    /// Whether the choice `number` was written, or a newer one.
+    fn wrote(&self, number: u64) -> bool {
+        self.state().written.number >= number
+    }
+
+    /// Whether the owner has to be told that the choice is not in force yet;
+    /// from then on the settings page says so until it is.
     fn tell(&self) -> bool {
         let mut state = self.state();
-        let waits = state.withdrawal_waits();
-        state.told |= waits;
-        waits
+        state.told = !state.in_force();
+        state.told
     }
 
     fn warning(&self) -> Option<&'static str> {
         let state = self.state();
-        (state.told && state.withdrawal_waits()).then(withdrawal_text)
+        if !state.told || state.in_force() {
+            None
+        } else if state.written.number == 0 || withdraws(&state.written.rules, &state.chosen.rules) {
+            Some(withdrawal_text())
+        } else {
+            Some(t("新的 AI 读取范围还没有生效，AI 仍按之前的选择读取；Marklore 会继续重试"))
+        }
     }
 }
 
 /// The keys of the libraries that rules in access.json open.
 fn libraries(access: &Value) -> Vec<String> {
-    let list = access["libraries"].as_array().map(Vec::as_slice).unwrap_or_default();
-    list.iter().filter_map(|l| l["path"].as_str()).map(excluded_key).collect()
+    marklore_ai::store::libraries(access).map(excluded_key).collect()
 }
 
 /// Whether AI may read less by the rules `next` than by the rules `before`.
 fn withdraws(before: &Value, next: &Value) -> bool {
     let excluded = |access: &Value| -> Vec<String> {
-        let list = access["excluded"].as_array().map(Vec::as_slice).unwrap_or_default();
-        list.iter().filter_map(Value::as_str).map(excluded_key).collect()
+        exclusions(access).map(|(chosen, _)| excluded_key(chosen)).collect()
     };
     let (open, left_out) = (libraries(before), excluded(before));
     let still_open = libraries(next);
@@ -208,60 +314,67 @@ fn withdrawal_text() -> &'static str {
     t("新的 AI 读取范围还没有生效，AI 仍可能读到已关闭或排除的内容；Marklore 会继续重试")
 }
 
-/// What the settings page says while AI may still read what was turned off.
-pub(crate) fn withdrawal_warning() -> Option<&'static str> {
+/// What the settings page says while what the owner chose is not in force.
+pub(crate) fn access_warning() -> Option<&'static str> {
     ACCESS.warning()
 }
 
-/// Brings access.json in step with the library folder and the settings, in
-/// the background. Cheap when nothing changed; called at start, when the
-/// library changes and when settings are applied.
-pub(crate) fn sync_access(shell: &Shell) {
-    let roots = roots(shell);
-    ROOTS.with(|r| *r.borrow_mut() = roots.clone());
-    // A test run must not change what the app installed on the same computer opens to AI.
-    if !cfg!(test) {
-        ACCESS.sync(store(), access_for(&roots, &crate::settings::current()));
+/// Whether AI reads by what the owner chose last.
+pub(crate) fn access_in_force() -> bool {
+    ACCESS.state().in_force()
+}
+
+/// Done when AI reads by what the owner chose last: the app waits for it at
+/// quit as long as it waits for anything.
+pub(crate) fn access_written() -> impl Future<Output = ()> {
+    let unwritten = ACCESS.unwritten();
+    async move {
+        if let Some(unwritten) = unwritten {
+            while unwritten.next().await {}
+        }
     }
 }
 
-/// [`sync_access`], and tells the owner when something turned off can still be
-/// read because the write takes long or fails. Quitting waits for the write.
-pub(crate) fn sync_access_and_tell(shell: &Shell, cx: &mut Context<Shell>) {
-    sync_access(shell);
-    let Some(written) = ACCESS.unwritten() else { return };
-    let quit = App::on_app_quit(cx, |_| {
-        let written = ACCESS.unwritten();
-        async move {
-            if let Some(written) = written {
-                while written.next().await {}
-            }
-        }
-    });
+/// Brings access.json in step with the library folder and the settings, in
+/// the background, and has `shell` tell the owner when that takes long or
+/// fails. Cheap when nothing changed; called at start, when the library
+/// changes and when settings are applied.
+pub(crate) fn sync_access(shell: &Shell, cx: &mut Context<Shell>) {
+    let roots = roots(shell);
+    ROOTS.with(|r| *r.borrow_mut() = roots.clone());
+    // A test run must not change what the app installed on the same computer opens to AI.
+    if cfg!(test) {
+        return;
+    }
+    ACCESS.sync(store(), access_for(&roots, &crate::settings::current()));
+    let Some(news) = ACCESS.listen(cx.entity_id()) else { return };
     cx.spawn(async move |this, cx| {
-        let _quit = quit;
-        cx.background_executor().timer(ORDINARY_WRITE).await;
-        let told = this
-            .update(cx, |shell, cx| {
-                let waits = ACCESS.tell();
-                if waits {
-                    shell.show_toast(withdrawal_text(), false, cx);
-                    redraw_settings(shell, cx);
+        let mut told = false;
+        while news.next().await {
+            if !told && let Some(number) = ACCESS.waits() {
+                cx.background_executor().timer(ORDINARY_WRITE).await;
+                if ACCESS.wrote(number) {
+                    continue;
                 }
-                waits
-            })
-            .unwrap_or(false);
-        while written.next().await {}
-        if told {
-            let _ = this.update(cx, redraw_settings);
+            }
+            let waits = ACCESS.tell();
+            if waits == told {
+                continue;
+            }
+            told = waits;
+            let shown = this.update(cx, |shell, cx| {
+                if let Some(text) = ACCESS.warning() {
+                    shell.show_toast(text, false, cx);
+                }
+                shell.settings_search.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+            if shown.is_err() {
+                return;
+            }
         }
     })
     .detach();
-}
-
-fn redraw_settings(shell: &mut Shell, cx: &mut Context<Shell>) {
-    shell.settings_search.update(cx, |_, cx| cx.notify());
-    cx.notify();
 }
 
 thread_local! {
@@ -631,19 +744,19 @@ mod tests {
     fn a_withdrawal_that_cannot_be_written_is_tried_again_and_told_until_it_is() {
         let (dir, store, file) = access_store("retry");
         let writes = AccessWrites::new();
-        let open = writes.choose(rules(&["/lib/a", "/lib/b"], &[])).unwrap();
-        assert!(writes.write(&store, open, |_| panic!("nothing stands in the way")));
+        assert!(writes.choose(rules(&["/lib/a", "/lib/b"], &[])));
+        assert!(writes.write(&store, |_| panic!("nothing stands in the way")));
         assert_eq!(writes.warning(), None);
 
         // No file can take the place of a folder.
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        let closed = writes.choose(rules(&["/lib/a"], &[])).unwrap();
+        assert!(writes.choose(rules(&["/lib/a"], &[])));
         assert!(writes.unwritten().is_some());
         // Nothing is said of a write that has only begun.
         assert_eq!(writes.warning(), None);
         let mut pauses = 0;
-        assert!(writes.write(&store, closed, |_| {
+        assert!(writes.write(&store, |_| {
             pauses += 1;
             assert!(writes.tell());
             assert_eq!(writes.warning(), Some(withdrawal_text()));
@@ -664,10 +777,10 @@ mod tests {
         let (dir, store, file) = access_store("left");
         store.write_access(&rules(&["/lib/a"], &[])).unwrap();
         let writes = AccessWrites::new();
-        let serial = writes.choose(rules(&[], &[])).unwrap();
+        assert!(writes.choose(rules(&[], &[])));
         // What the file opens is not known yet.
         assert!(writes.tell());
-        assert!(writes.write(&store, serial, |_| panic!("nothing stands in the way")));
+        assert!(writes.write(&store, |_| panic!("nothing stands in the way")));
         assert_eq!(writes.warning(), None);
         assert!(libraries(&store.written_access().unwrap()).is_empty());
         assert!(file.is_file());
@@ -678,21 +791,98 @@ mod tests {
     fn an_older_choice_never_replaces_a_newer_one() {
         let (dir, store, _) = access_store("order");
         let writes = AccessWrites::new();
-        let older = writes.choose(rules(&["/lib/a"], &[])).unwrap();
-        let newer = writes.choose(rules(&["/lib/b"], &[])).unwrap();
-        assert_eq!(writes.choose(rules(&["/lib/b"], &[])), None);
-        assert!(writes.write(&store, newer, |_| panic!("nothing stands in the way")));
-        assert!(!writes.write(&store, older, |_| panic!("nothing stands in the way")));
+        assert!(writes.choose(rules(&["/lib/a"], &[])));
+        assert!(writes.choose(rules(&["/lib/b"], &[])));
+        assert!(!writes.choose(rules(&["/lib/b"], &[])));
+        assert!(writes.write(&store, |_| panic!("nothing stands in the way")));
+        assert!(!writes.write(&store, |_| panic!("nothing stands in the way")));
         assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/b"], &[])));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closed again while the opening is on its way into the file: the choice
+    /// is what the file held before, and yet not what it holds then.
+    #[test]
+    fn a_library_closed_while_its_opening_is_written_is_closed_or_told() {
+        let (dir, store, file) = access_store("closed");
+        let writes = AccessWrites::new();
+        store.write_access(&rules(&["/lib/a"], &[])).unwrap();
+        assert!(writes.choose(rules(&["/lib/a"], &[])));
+        assert!(writes.write(&store, |_| panic!("nothing stands in the way")));
+
+        assert!(writes.choose(rules(&["/lib/a", "/lib/b"], &[])));
+        let opening = store
+            .write_newest_access(|| {
+                let opening = writes.state().chosen.clone();
+                assert!(writes.choose(rules(&["/lib/a"], &[])));
+                (opening.rules.clone(), opening)
+            })
+            .unwrap();
+        writes.note_written(opening);
+        assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/a", "/lib/b"], &[])));
+        assert!(writes.unwritten().is_some());
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let mut pauses = 0;
+        assert!(writes.write(&store, |_| {
+            pauses += 1;
+            assert!(writes.tell());
+            assert_eq!(writes.warning(), Some(withdrawal_text()));
+            std::fs::remove_dir(&file).unwrap();
+        }));
+        assert_eq!(pauses, 1);
+        assert_eq!(writes.warning(), None);
+        assert!(writes.unwritten().is_none());
+        assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/a"], &[])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_that_failed_many_times_waits_no_longer_for_the_next() {
+        let (dir, store, file) = access_store("many");
+        std::fs::create_dir(&file).unwrap();
+        let writes = AccessWrites::new();
+        assert!(writes.choose(rules(&["/lib/a"], &[])));
+        assert!(writes.start_writing());
+        let waits = writes.waits();
+        let mut pauses = Vec::new();
+        assert!(writes.write(&store, |pause| {
+            pauses.push(pause);
+            // The same choice again is no other one, and needs no other writer.
+            assert!(!writes.choose(rules(&["/lib/a"], &[])));
+            assert!(!writes.start_writing());
+            assert_eq!(writes.waits(), waits);
+            if pauses.len() == 16 {
+                std::fs::remove_dir(&file).unwrap();
+            }
+        }));
+        assert_eq!(pauses, [ORDINARY_WRITE; 16]);
+        assert_eq!(writes.waits(), None);
+        assert!(!writes.start_writing());
+        assert_eq!(libraries(&store.written_access().unwrap()), libraries(&rules(&["/lib/a"], &[])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_wakes_the_writer_from_its_pause() {
+        let writes: &'static AccessWrites = Box::leak(Box::new(AccessWrites::new()));
+        assert!(writes.choose(rules(&["/lib/a"], &[])));
+        let state = writes.state();
+        // It has the lock only once the pause below has begun.
+        let choice = std::thread::spawn(move || writes.choose(rules(&["/lib/a"], &[])));
+        let (state, timeout) = writes.woken.wait_timeout(state, Duration::from_secs(30)).unwrap();
+        assert!(!timeout.timed_out());
+        drop(state);
+        assert!(!choice.join().unwrap());
     }
 
     #[test]
     fn a_profile_that_never_opened_anything_is_left_as_it_is() {
         let (dir, store, file) = access_store("none");
         let writes = AccessWrites::new();
-        let serial = writes.choose(rules(&[], &["/lib/a/private"])).unwrap();
-        assert!(!writes.write(&store, serial, |_| panic!("nothing stands in the way")));
+        assert!(writes.choose(rules(&[], &["/lib/a/private"])));
+        assert!(!writes.write(&store, |_| panic!("nothing stands in the way")));
         assert!(!file.exists());
         assert!(writes.unwritten().is_none());
         let _ = std::fs::remove_dir_all(&dir);

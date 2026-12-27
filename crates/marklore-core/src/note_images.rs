@@ -523,6 +523,33 @@ $![x](a.png)$
             found("<details><summary>[a](u \"![x](a.png)\")</summary>\n\n![x](a.png)\n\n</details>\n"),
             [image(3, "a.png", "x")]
         );
+        // In a column, with or without a blank line behind its tag, however
+        // the container is held.
+        let link = "[词](u \"![甲](a.png)\")\n![甲](a.png)\n";
+        let columns = |first: &str, second: &str| {
+            format!("<div class=\"columns\">\n<div class=\"column\">\n{first}</div>\n<div class=\"column\">\n{second}</div>\n</div>\n")
+        };
+        assert_eq!(
+            found(&format!("<div class=\"columns\">\n<div class=\"column\">\n{link}</div>\n</div>\n")),
+            [image(4, "a.png", "甲")]
+        );
+        assert_eq!(found(&columns(link, link)), [image(4, "a.png", "甲"), image(8, "a.png", "甲")]);
+        assert_eq!(
+            found(&columns(&format!("\n{link}\n"), link)),
+            [image(5, "a.png", "甲"), image(10, "a.png", "甲")]
+        );
+        assert_eq!(
+            found(&columns(&columns(link, "b\n"), link)),
+            [image(6, "a.png", "甲"), image(15, "a.png", "甲")]
+        );
+        let lines = |first: &str, next: &str| -> String {
+            columns(link, link).lines().enumerate().map(|(n, line)| format!("{}{line}\n", if n == 0 { first } else { next })).collect()
+        };
+        for held in [lines("> ", "> "), lines("- ", "  "), lines("- > ", "  > "), lines("> - ", ">   "), lines(">", ">")] {
+            assert_eq!(found(&held), [image(4, "a.png", "甲"), image(8, "a.png", "甲")], "{held}");
+        }
+        let windows = columns(link, link).replace('\n', "\r\n");
+        assert_eq!(found(&windows), [image(4, "a.png", "甲"), image(8, "a.png", "甲")]);
         // A picture that is the text of a link is one.
         assert_eq!(
             found("[![x](a.png)](u \"![x](a.png)\")\n![x](a.png)\n"),
