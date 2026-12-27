@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::doc::Document;
-use crate::edit::TextPath;
+use crate::edit::{Flat, TextPath};
 use crate::i18n::t;
 use crate::model::{Block, RawKind};
 use crate::treeops::{
@@ -1231,35 +1231,29 @@ fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
     at + off
 }
 
-/// How many links the reader shows before byte `at` of `source`, the source of
-/// one span (`raw` its kind), of the links `Flat::link_ranges` gives for the
-/// texts of its blocks: the reader is asked with a mark put in at `at`.
-fn links_before(doc: &Document, source: &str, raw: Option<RawKind>, at: usize) -> usize {
-    const MARK: char = '\u{FDD0}';
-    let source = format!("{}{MARK}{}", &source[..at], &source[at..]);
-    let defs = doc.ref_defs_arc();
-    let blocks = match raw {
-        Some(kind) => vec![Block::Raw { source, kind }],
-        None => crate::read::with_ref_defs_arc(defs, || crate::read::parse_blocks(&source)),
-    };
-    let marked = Document::from_blocks_with_refs(blocks, std::sync::Arc::clone(defs));
-    let paths: Vec<TextPath> = (0..marked.blocks.len()).flat_map(|b| marked.places_in(b)).collect();
-    let mut before = 0;
-    for flat in paths.iter().filter_map(|p| marked.flat(p)) {
-        let links = flat.link_ranges();
-        if let Some(mark) = flat.text.find(MARK) {
-            return before + links.iter().filter(|(r, _)| r.start < mark).count();
-        }
-        before += links.len();
-    }
-    // In what is not shown (the address of a link).
-    0
+/// Where a 1-based `(line, col)` source position is in the note as it is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineColPlace {
+    /// The top-level block holding it.
+    pub block: usize,
+    /// How many links of that block start before it.
+    pub links: usize,
+    /// The text it stands in and the byte there; `None` where the reader shows
+    /// nothing for it (the address of a link, the sign that starts a heading).
+    pub at: Option<(TextPath, usize)>,
 }
 
 /// The top-level block holding a 1-based `(line, col)` source position, and
 /// how many links of that block start before it, so the caret can be put on
 /// the link a backlink entry points at (Electron's `#L…C…` jump).
 pub fn line_col_target(doc: &Document, source: &str, line: usize, col: usize) -> Option<(usize, usize)> {
+    line_col_place(doc, source, line, col).map(|place| (place.block, place.links))
+}
+
+/// The place of a 1-based `(line, col)` source position. The reader keeps no
+/// source position for what is inside a block, so it is asked again with a
+/// mark put in at the position, and the mark is looked for in what it shows.
+pub fn line_col_place(doc: &Document, source: &str, line: usize, col: usize) -> Option<LineColPlace> {
     if doc.blocks.is_empty() || line == 0 {
         return None;
     }
@@ -1281,19 +1275,73 @@ pub fn line_col_target(doc: &Document, source: &str, line: usize, col: usize) ->
             None => crate::read::parse_blocks(&text[sp.from..sp.to]).len().max(1),
         };
         if byte_at <= sp.to || six + 1 == spans.len() {
-            let Some(&bix) = slot_to_block.get(&slot) else {
+            let Some(&first) = slot_to_block.get(&slot) else {
                 slot += slots_here;
                 continue;
             };
+            let blocks: Vec<Option<usize>> =
+                (slot..slot + slots_here).map(|s| slot_to_block.get(&s).copied()).collect();
             let at = byte_at.clamp(sp.from, sp.to) - sp.from;
-            return Some((bix, links_before(doc, &text[sp.from..sp.to], sp.raw, at)));
+            let (links, at) = place_in_span(doc, &blocks, &text[sp.from..sp.to], sp.raw, at);
+            let block = at.as_ref().map_or(first, |(path, _)| path.block);
+            return Some(LineColPlace { block, links, at });
         }
         slot += slots_here;
     }
     // Fallback: locate by line offset ratio
     let total_lines = text.lines().count().max(1);
     let ix = ((line - 1) * doc.blocks.len()) / total_lines;
-    Some((ix.min(doc.blocks.len() - 1), 0))
+    Some(LineColPlace { block: ix.min(doc.blocks.len() - 1), links: 0, at: None })
+}
+
+/// Where byte `at` of `source` is, the source of one span (`raw` its kind)
+/// whose blocks are `blocks` of `doc`: how many of the links that
+/// `Flat::link_ranges` gives start before it, and its place in the text.
+/// They are counted in the block of that place, or without one in the span.
+fn place_in_span(
+    doc: &Document,
+    blocks: &[Option<usize>],
+    source: &str,
+    raw: Option<RawKind>,
+    at: usize,
+) -> (usize, Option<(TextPath, usize)>) {
+    // The mark is a character that neither the source nor its text has (an
+    // entity in the source may stand for one).
+    let shown: Vec<(TextPath, Flat)> = blocks.iter().flatten().flat_map(|&b| doc.texts_in(b)).collect();
+    let absent = |c: &char| !source.contains(*c) && shown.iter().all(|(_, flat)| !flat.text.contains(*c));
+    let Some(mark) = ('\u{FDD0}'..='\u{FDEF}').find(absent) else {
+        return (0, None);
+    };
+    let source = format!("{}{mark}{}", &source[..at], &source[at..]);
+    let defs = doc.ref_defs_arc();
+    let read = match raw {
+        Some(kind) => vec![Block::Raw { source, kind }],
+        None => crate::read::with_ref_defs_arc(defs, || crate::read::parse_blocks(&source)),
+    };
+    let marked = Document::from_blocks_with_refs(read, std::sync::Arc::clone(defs));
+    let mut before = 0;
+    for b in 0..marked.blocks.len() {
+        let mut in_block = 0;
+        for (path, flat) in marked.texts_in(b) {
+            let links = flat.link_ranges();
+            let Some(mark_at) = flat.text.find(mark) else {
+                in_block += links.len();
+                continue;
+            };
+            in_block += links.iter().filter(|(r, _)| r.start < mark_at).count();
+            // The mark can change how the text around it is read (put in
+            // before the `#` of a heading): then the place is not known.
+            let place = blocks.get(b).copied().flatten().map(|block| TextPath { block, ..path });
+            let text = flat.text.replace(mark, "");
+            return match place.filter(|p| shown.iter().any(|(q, own)| q == p && own.text == text)) {
+                Some(place) => (in_block, Some((place, mark_at))),
+                None => (before + in_block, None),
+            };
+        }
+        before += in_block;
+    }
+    // In what is not shown (the address of a link).
+    (0, None)
 }
 
 /// Returns a short display label for any top-level block (`src/backlinks.js::blockLabel`),
@@ -1729,6 +1777,44 @@ mod tests {
         // Past the end of a line clamps to it; past the end of the note, the last block.
         assert_eq!(line_col_target(&doc, src, 3, 500).map(|t| t.0), Some(1));
         assert_eq!(line_col_target(&doc, src, 99, 1).map(|t| t.0), Some(last));
+    }
+
+    /// The first text of `block` holding `word`, and where it is there.
+    fn word_in(doc: &Document, block: usize, word: &str) -> Option<(TextPath, usize)> {
+        doc.texts_in(block).into_iter().find_map(|(path, flat)| flat.text.find(word).map(|at| (path, at)))
+    }
+
+    #[test]
+    fn a_position_in_the_source_is_placed_in_the_text_that_shows_it() {
+        let src = "# One\n\nsee **the** [here](a.md) word\n\n- a\n- b\n  - deep word\n\n| k | v |\n|---|---|\n| word | x |\n| y | **the** word |\n\n```rs\nlet a;\nlet word;\n```\n";
+        let doc = Document::open(src);
+        let place = |line: usize, col: usize| line_col_place(&doc, src, line, col).unwrap();
+        // The word after the marks and the address, which the text has not.
+        assert_eq!(place(3, 26).at, word_in(&doc, 1, "word"));
+        assert_eq!((place(3, 26).block, place(3, 26).links), (1, 1));
+        assert_eq!(place(7, 10).at, word_in(&doc, 2, "word"));
+        // The word of its own row, though an earlier row has it too.
+        let (path, at) = place(12, 15).at.unwrap();
+        assert_eq!((path.block, path.cell, at), (3, Some((2, 1)), 4));
+        assert_eq!(place(16, 5).at, word_in(&doc, 4, "word"));
+        // The address of a link and the sign of a heading are not shown.
+        assert_eq!((place(3, 21).block, place(3, 21).at), (1, None));
+        assert_eq!((place(1, 1).block, place(1, 1).at), (0, None));
+    }
+
+    #[test]
+    fn a_note_that_has_the_mark_itself_is_still_placed() {
+        // The character itself, and an entity that stands for it.
+        for own in ["\u{FDD0}", "&#xFDD0;", "\u{FDD0} &#xFDD1;"] {
+            let src = format!("{own} [a](x.md) and [a](x.md)\n");
+            let doc = Document::open(&src);
+            let second = src.rfind('[').unwrap();
+            let col = src[..second].encode_utf16().count() + 1;
+            let place = line_col_place(&doc, &src, 1, col).unwrap();
+            let text = doc.flat(&TextPath::top(0)).unwrap().text;
+            assert_eq!((place.block, place.links), (0, 1), "{own}");
+            assert_eq!(place.at, Some((TextPath::top(0), text.rfind('a').unwrap())), "{own}");
+        }
     }
 
     #[test]

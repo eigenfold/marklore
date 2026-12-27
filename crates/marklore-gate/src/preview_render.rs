@@ -417,7 +417,15 @@ fn render_footnotes_section_inner(
                 .inset_0(),
             );
         }
-        list_col = list_col.child(row);
+        // A card opened for the definition goes to the footnote, and marks it.
+        let is_target = ctx.target_path.is_some_and(|tp| {
+            tp.steps.is_empty() && footnotes.entry_by_def_block(tp.block).is_some_and(|e| e.num == fn_num)
+        });
+        list_col = list_col.child(if is_target {
+            wrap_preview_target(row.into_any_element(), ctx.align_pending, ctx.target_bounds, None)
+        } else {
+            row.into_any_element()
+        });
     }
     list_col.into_any_element()
 }
@@ -438,8 +446,8 @@ pub(crate) fn render_preview_block_with(
     )
 }
 
-/// The block a card was opened for: the card brings it, or the words found far
-/// down in it, to its top while `align_pending`, and `target_bounds` is where
+/// The block a card was opened for: the card brings it, or the hit it was opened
+/// for far down in it, to its top while `align_pending`, and `target_bounds` is where
 /// it was painted.
 pub(super) fn wrap_preview_target(
     el: AnyElement,
@@ -466,7 +474,7 @@ pub(super) fn wrap_preview_target(
                             let place_top = peek
                                 .as_ref()
                                 .and_then(|pk| pk.read(cx).loaded())
-                                .map_or(bounds.top(), |loaded| loaded.place_top(bounds.top(), vb));
+                                .map_or(bounds.top(), |loaded| loaded.place_top(bounds, vb));
                             let desired_top = place_top - px(space::S4);
                             if f32::from(desired_top - vb.origin.y).abs() > 1.0 {
                                 window.request_autoscroll(Bounds {

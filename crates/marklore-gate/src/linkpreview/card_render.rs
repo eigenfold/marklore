@@ -146,7 +146,7 @@ impl super::PreviewLoaded {
         let (dy, top, now) = self.list.scroll_delta_from_untracked(was, generation);
         self.flats_top.set((top, now));
         let held = self.list.retained_item_range();
-        let target = dy.zip(self.target_bounds.get()).filter(|_| self.target_block.is_some_and(|b| held.contains(&b)));
+        let target = dy.zip(self.target_bounds.get()).filter(|_| self.target_row().is_some_and(|row| held.contains(&row)));
         self.target_bounds.set(target.map(|(dy, b)| Bounds { origin: point(b.origin.x, b.origin.y - dy), ..b }));
         self.painted_flats.borrow_mut().moved(dy, held);
     }
@@ -318,6 +318,8 @@ impl NotePeek {
                 .text_size(base_style.size)
                 .child(
                     list(loaded.list.clone(), move |ix, window, _cx| {
+                        #[cfg(test)]
+                        super::arrival::worked::ROWS.with(|n| n.set(n.get() + 1));
                         let Some(entry) = doc.blocks.get(ix) else {
                             return div().into_any_element();
                         };
@@ -459,7 +461,6 @@ impl NotePeek {
                     },
                     |_, _, _, _| {},
                 ).absolute().size_0())
-                .child(super::arrival::overlay(peek))
                 .child(crate::smooth_scroll::wheel_for_list(
                     "link-preview-smooth",
                     preview_list.clone(),
@@ -1217,11 +1218,7 @@ impl NotePeek {
                 .size_full(),
             );
 
-        let priority = if self.above_modal && !self.has_modal() {
-            elevation::z::MODAL_SELECT
-        } else {
-            elevation::z::FLOAT_CARD
-        };
+        let priority = self.card_priority();
         let card_el = if pinned {
             let pad = layout::PEEK_WIN_OUTER_PAD;
             let edge_t = layout::PEEK_WIN_EDGE_HIT;

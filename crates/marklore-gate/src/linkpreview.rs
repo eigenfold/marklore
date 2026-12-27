@@ -28,7 +28,7 @@ use crate::floating::{Align, FloatSpec, Side, place_floating};
 use crate::links::{HoveredLink, ResolvedLink, resolve_link, split_link};
 use crate::sections::{self, Place};
 use crate::settings::LinkPreviewMode;
-use crate::shell_style::{layout, motion, space};
+use crate::shell_style::{elevation, layout, motion, space};
 use crate::textblock::{Formulas, TextStyle};
 use crate::textblock::linkhover::{HoverKey, LinkHover};
 use crate::tooltip::{CTRL_DELAY, DEFAULT_DELAY, REST_SLOP};
@@ -183,7 +183,10 @@ pub struct PreviewLoaded {
     pub target_block: Option<usize>,
     pub(crate) target_path: Option<TextPath>,
     pub(crate) hit_highlight: Option<Arc<PeekHitHighlight>>,
-    found: RefCell<HashMap<TextPath, Rc<arrival::Found>>>,
+    /// The hit the card is opened for, which decides where it stands.
+    hit: Option<self::prep::PeekHit>,
+    hits: self::prep::Hits,
+    marked: RefCell<Option<arrival::Marked>>,
     pub(crate) target_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     align_pending: Rc<Cell<bool>>,
     last_visible: Option<usize>,
@@ -431,6 +434,7 @@ impl gpui::Render for NotePeekCardView {
 
 pub struct NotePeek {
     card_view: Entity<NotePeekCardView>,
+    arrival_view: Entity<arrival::ArrivalView>,
     visible: bool,
     loading: bool,
     pinned: bool,
@@ -513,6 +517,36 @@ impl PreviewLoaded {
                 && !(!fn_preview && self.footnotes.is_def_block(j))
         });
     }
+
+    /// The row of the list that shows the block the card was opened for: the
+    /// last one for the definition of a footnote.
+    fn target_row(&self) -> Option<usize> {
+        let block = self.target_block?;
+        if !self.is_footnote_preview && self.footnotes.entry_by_def_block(block).is_some() {
+            self.last_visible
+        } else {
+            Some(block)
+        }
+    }
+
+    fn target_offset(&self) -> Option<ListOffset> {
+        let item_ix = self.target_row()?;
+        if self.target_block == Some(item_ix) {
+            initial_target_offset(&self.places, self.target_path.as_ref())
+        } else {
+            Some(ListOffset { item_ix, offset_in_item: px(0.0) })
+        }
+    }
+
+    /// A card just loaded goes to the row of the footnote it was opened for.
+    fn go_to_footnote(&self) {
+        if !self.user_scrolled.get()
+            && self.target_row() != self.target_block
+            && let Some(offset) = self.target_offset()
+        {
+            self.list.scroll_to(offset);
+        }
+    }
 }
 
 /// The header names the note by its file name (`link-preview.js`: `doc.name`).
@@ -529,8 +563,10 @@ impl NotePeek {
                 peek: peek_entity.downgrade(),
             }
         });
+        let arrival_view = cx.new(|cx| arrival::ArrivalView::new(peek_entity.downgrade(), &card_view, cx));
         Self {
             card_view,
+            arrival_view,
             visible: false,
             loading: false,
             pinned: false,
@@ -730,6 +766,15 @@ impl NotePeek {
 
     pub(crate) fn has_modal(&self) -> bool {
         self.modal_dialog.is_some()
+    }
+
+    /// How high the card is drawn, and the mark on it.
+    fn card_priority(&self) -> usize {
+        if self.above_modal && !self.has_modal() {
+            elevation::z::MODAL_SELECT
+        } else {
+            elevation::z::FLOAT_CARD
+        }
     }
 
     pub(crate) fn render_modal(&self) -> Option<AnyElement> {
@@ -980,15 +1025,13 @@ impl NotePeek {
     pub(crate) fn realign_if_needed(&mut self) {
         if let Some(loaded) = &self.loaded
             && !loaded.user_scrolled.get()
-            && let Some(ix) = loaded.target_block
+            && let Some(ix) = loaded.target_row()
         {
             loaded.align_pending.set(true);
             if loaded.list.logical_scroll_top().item_ix < ix
                 || loaded.list.bounds_for_item(ix).is_none()
             {
-                if let Some(offset) =
-                    initial_target_offset(&loaded.places, loaded.target_path.as_ref())
-                {
+                if let Some(offset) = loaded.target_offset() {
                     loaded.list.scroll_to(offset);
                 }
             }
@@ -1508,7 +1551,9 @@ impl NotePeek {
                 target_block: None,
                 target_path: None,
                 hit_highlight: None,
-                found: RefCell::default(),
+                hit: None,
+                hits: Default::default(),
+                marked: RefCell::default(),
                 target_bounds: Rc::new(Cell::new(None)),
                 align_pending: Rc::new(Cell::new(false)),
                 last_visible: None,
@@ -1785,7 +1830,9 @@ impl NotePeek {
             target_block: prepared.target_block,
             target_path: prepared.target_path,
             hit_highlight: prepared.hit_highlight,
-            found: RefCell::default(),
+            hit: prepared.hit,
+            hits: prepared.hits,
+            marked: RefCell::default(),
             target_bounds: Rc::new(Cell::new(None)),
             align_pending: Rc::new(Cell::new(false)),
             last_visible: None,
@@ -1806,6 +1853,7 @@ impl NotePeek {
         }
         loaded.align_pending.set(!user_scrolled_initial && loaded.target_path.is_some());
         loaded.refresh_last_visible();
+        loaded.go_to_footnote();
         self.loaded = Some(loaded);
         self.sync_preview_images(cx);
         #[cfg(feature = "shot")]
@@ -1931,7 +1979,9 @@ impl NotePeek {
             target_block: full.target_block,
             target_path: full.target_path,
             hit_highlight: full.hit_highlight,
-            found: RefCell::default(),
+            hit: full.hit,
+            hits: full.hits,
+            marked: RefCell::default(),
             target_bounds: Rc::new(Cell::new(None)),
             align_pending: Rc::new(Cell::new(!prev_user_scrolled && old.target_path.is_some())),
             last_visible: None,
@@ -1947,6 +1997,7 @@ impl NotePeek {
             loaded.align_pending.set(true);
         }
         loaded.refresh_last_visible();
+        loaded.go_to_footnote();
         self.loaded = Some(loaded);
         self.sync_preview_images(cx);
         cx.notify();
@@ -2253,7 +2304,7 @@ impl NotePeek {
             loaded.user_scrolled.set(true);
             loaded.align_pending.set(false);
             // Rows folded away paint nothing that would replace their texts.
-            loaded.painted_flats.borrow_mut().rows.clear();
+            loaded.painted_flats.borrow_mut().keep(|_| false);
             loaded.target_bounds.set(None);
             loaded.list.remeasure();
             cx.notify();
@@ -2264,8 +2315,8 @@ impl NotePeek {
         if let Some(loaded) = &mut self.loaded {
             let next = !loaded.details_folds.get(path).copied().unwrap_or(default_folded);
             loaded.details_folds.insert(path.clone(), next);
-            loaded.painted_flats.borrow_mut().rows.retain(|(p, ..)| p.block != path.block);
-            if loaded.target_block == Some(path.block) {
+            loaded.painted_flats.borrow_mut().keep(|block| block != path.block);
+            if loaded.target_row() == Some(path.block) {
                 loaded.target_bounds.set(None);
             }
             if path.block < loaded.list.item_count() {
@@ -2934,9 +2985,14 @@ pub(crate) fn render_peek_card(
 ) -> Option<AnyElement> {
     let pk = peek.read(cx);
     pk.visible.then(|| {
-        pk.card_view
-            .clone()
-            .cached(gpui::StyleRefinement::default().absolute().size_0())
+        // Beside the card's view, not in it: a view drawn again has those it is in
+        // drawn again too.
+        let place = || gpui::StyleRefinement::default().absolute().size_0();
+        div()
+            .absolute()
+            .size_0()
+            .child(pk.card_view.clone().cached(place()))
+            .child(pk.arrival_view.clone().cached(place()))
             .into_any_element()
     })
 }
