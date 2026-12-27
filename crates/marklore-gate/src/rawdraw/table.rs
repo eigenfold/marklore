@@ -81,6 +81,16 @@ impl PreparedTable {
         row.checked_sub(1).map_or(0, |r| self.row_slots[r])
     }
 
+    /// The same table with `header` and `rows` as its cells.
+    fn with_cells(&self, header: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]) -> Self {
+        let view = TableView { align: self.align.clone(), header: header.to_vec(), rows: rows.to_vec() };
+        Self {
+            header_is_blank: self.header_is_blank,
+            first_col_row_header: self.first_col_row_header,
+            ..Self::new(Rc::new(view), None)
+        }
+    }
+
     /// The cells of row `row` (0: the header).
     fn row(&self, row: usize) -> &[Vec<Inline>] {
         match row.checked_sub(1) {
@@ -120,18 +130,27 @@ pub(crate) struct NoteTable {
 }
 
 impl NoteTable {
+    /// Cells that read otherwise than `source` are laid out as they are
+    /// drawn, from `cells`.
     pub(crate) fn new(source: &str, cells: Option<CaretCells>, sorted: Option<Rc<SortedTable>>) -> Self {
-        Self { view: cached_view(RawKind::Table, source), cells, sorted }
+        let read = cached_view(RawKind::Table, source);
+        let view = match (&*read, cells.as_ref().and_then(|cells| cells.texts.live())) {
+            (PreparedView::Table(table), Some([header, rows @ ..])) => {
+                Rc::new(PreparedView::Table(Rc::new(table.with_cells(header, rows))))
+            }
+            _ => Rc::clone(&read),
+        };
+        Self { view, cells, sorted }
     }
 }
 
 /// What a note's tables depend on: the note's revision, the writings of its
-/// cells, the clicks on sort buttons, and how emphasis is read.
+/// cells, how the tables are sorted, and how emphasis is read.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct NoteVersion {
     pub doc_rev: u64,
     pub table_writes: u64,
-    pub sort_clicks: u64,
+    pub sorts: u64,
     pub cjk_emphasis: bool,
 }
 
@@ -252,6 +271,8 @@ struct TableLayout {
     total_w: Pixels,
     /// Empty when the cells take a caret (they draw themselves).
     prepared: Vec<Rc<Vec<PreparedCell>>>,
+    /// The height of each cell, row by row.
+    cell_heights: Vec<Pixels>,
     /// Without the divider under a body row, which the last one shown lacks.
     heights: Vec<Pixels>,
     divider_h: Pixels,
@@ -260,10 +281,6 @@ struct TableLayout {
 }
 
 impl TableLayout {
-    fn prepared_row(&self, row: usize) -> &[PreparedCell] {
-        self.prepared.get(row).map_or(&[][..], |cells| cells.as_slice())
-    }
-
     /// The tops of the rows shown in `order`, the header's first when there
     /// is one, and the end of the last.
     fn row_ys(&self, order: &Rc<RowOrder>) -> Rc<Vec<Pixels>> {
@@ -328,6 +345,8 @@ pub(crate) mod table_work {
         pub tables_read: usize,
         pub orders_placed: usize,
         pub cells_measured: usize,
+        /// Each layout of a cell's text, to measure it or to place it.
+        pub cells_laid_out: usize,
         pub rows_measured: usize,
         pub rows_drawn: usize,
     }
@@ -479,83 +498,6 @@ fn render_prepared_cell(
     el.into_any_element()
 }
 
-/// The cells of row `row` (0: the header), whose first has slot `first_slot`.
-#[allow(clippy::too_many_arguments)]
-fn build_row_cells(
-    row: usize,
-    table: &PreparedTable,
-    path: &TextPath,
-    prepared: &[PreparedCell],
-    look: &TableLook,
-    first_slot: usize,
-    columns: &Columns,
-    order: &[usize],
-    formulas: &Formulas,
-    hits: Option<&RawHitMap>,
-    marks: Option<&OwnedTableMarks>,
-    cells: Option<&crate::tablecell::CellBox>,
-    cell_images: Option<&ImageContext>,
-    fn_occ_map: Option<&FnOccMap>,
-) -> Vec<AnyElement> {
-    let ncols = table.align.len();
-    let raw_cells = table.row(row);
-    let cstyle = look.style_of(row);
-    let (pad_x, pad_y) = (columns.pad_x, columns.pad_y);
-    // A header cell keeps room at its end for the sort button.
-    let end = if row == 0 { columns.pad_end } else { pad_x };
-    let mut slot = first_slot;
-    (0..ncols)
-        .map(|j| {
-            let align = html::table_cell_align(row, table.align.get(j).copied().unwrap_or(Align::None));
-            let mut cell_div = div()
-                .flex_none()
-                .w(columns.boxes[j])
-                .min_w_0()
-                .pl(pad_x)
-                .pr(end)
-                .py(pad_y)
-                .overflow_hidden();
-            if look.is_grid() && j + 1 < ncols {
-                cell_div = cell_div.border_r_1().border_color(look.line_color);
-            }
-            cell_div = look.head.body_cell(cell_div, row, j, order);
-            if j < raw_cells.len() {
-                let cur_slot = slot;
-                slot += 1;
-                cell_div = cell_div.child(match cells {
-                    Some(f) => f(row, j, cstyle, align_to_text_align(align), (pad_x, pad_y, end)),
-                    None => {
-                        let cell_hits = hits.and_then(|m| m.get(&cur_slot)).map(Vec::as_slice);
-                        let cell_marks = marks.and_then(|m| m.for_slot(cur_slot));
-                        let cell_path = TextPath { cell: Some((row, j)), ..path.clone() };
-                        let occ = match fn_occ_map {
-                            Some(m) => m.get(&(row, j)).cloned().unwrap_or_default(),
-                            None if table.footnotes.contains_key(&(row, j)) => (Some(cell_path.clone()), Vec::new()),
-                            None => Default::default(),
-                        };
-                        match prepared.get(j) {
-                            Some(cell) => render_prepared_cell(
-                                cell,
-                                raw_cells.get(j).map(Vec::as_slice),
-                                &cell_path,
-                                occ,
-                                cstyle,
-                                formulas,
-                                align,
-                                cell_hits,
-                                cell_marks,
-                                cell_images,
-                            ),
-                            None => div().into_any_element(),
-                        }
-                    }
-                });
-            }
-            cell_div.into_any_element()
-        })
-        .collect()
-}
-
 /// The numbers the footnote references of `table` show, each counted as its
 /// cell's drawing counts it (`textblock.rs`).
 fn footnote_numbers(
@@ -640,6 +582,66 @@ struct TableElement {
 }
 
 impl TableElement {
+    /// The cell in column `col` of row `row` (0: the header). `place` is as
+    /// in `HeadLook::body_cell`; a cell that is only measured has none, and
+    /// shows no find hits or AI marks.
+    fn cell(
+        &self,
+        row: usize,
+        col: usize,
+        place: Option<(usize, usize)>,
+        look: &TableLook,
+        columns: &Columns,
+        prepared: &[Rc<Vec<PreparedCell>>],
+    ) -> AnyElement {
+        let table = &self.table;
+        let ncols = table.align.len();
+        let cstyle = look.style_of(row);
+        let (pad_x, pad_y) = (columns.pad_x, columns.pad_y);
+        // A header cell keeps room at its end for the sort button.
+        let end = if row == 0 { columns.pad_end } else { pad_x };
+        let align = html::table_cell_align(row, table.align[col]);
+        let mut cell_div = div()
+            .flex_none()
+            .w(columns.boxes[col])
+            .min_w_0()
+            .pl(pad_x)
+            .pr(end)
+            .py(pad_y)
+            .overflow_hidden();
+        if look.is_grid() && col + 1 < ncols {
+            cell_div = cell_div.border_r_1().border_color(look.line_color);
+        }
+        cell_div = look.head.body_cell(cell_div, row, col, place);
+        let Some(inlines) = table.row(row).get(col) else { return cell_div.into_any_element() };
+        if let Some(f) = &self.cells {
+            return cell_div.child(f(row, col, cstyle, align_to_text_align(align), (pad_x, pad_y, end))).into_any_element();
+        }
+        let slot = self.first_slot + table.row_slot(row) + col;
+        let hits = self.hits.as_ref().filter(|_| place.is_some()).and_then(|m| m.get(&slot)).map(Vec::as_slice);
+        let marks = self.marks.as_ref().filter(|_| place.is_some()).and_then(|m| m.for_slot(slot));
+        let cell_path = TextPath { cell: Some((row, col)), ..self.path.clone() };
+        let occ = match &self.fn_occ_map {
+            Some(m) => m.get(&(row, col)).cloned().unwrap_or_default(),
+            None if table.footnotes.contains_key(&(row, col)) => (Some(cell_path.clone()), Vec::new()),
+            None => Default::default(),
+        };
+        cell_div
+            .child(render_prepared_cell(
+                &prepared[row][col],
+                Some(inlines.as_slice()),
+                &cell_path,
+                occ,
+                cstyle,
+                &self.formulas,
+                align,
+                hits,
+                marks,
+                self.cell_images.as_ref(),
+            ))
+            .into_any_element()
+    }
+
     /// The table laid out in columns that may take `max_table_w`: as it was
     /// last at its place, or with the rows that changed since measured again.
     fn layout(
@@ -761,42 +763,41 @@ impl TableElement {
                 })
                 .collect()
         };
-        let same_boxes = last.as_ref().is_some_and(|last| last.columns.same_boxes(&columns));
         let has_body = !table.rows.is_empty();
+        let ncols = table.align.len();
+        let mut cell_heights = vec![px(0.0); nrows * ncols];
         let mut heights = Vec::with_capacity(nrows);
         for row in 0..nrows {
             if row == 0 && (table.header.is_empty() || look.head.hides_header()) {
                 heights.push(px(0.0));
                 continue;
             }
-            let known = kept(row).filter(|(last, was)| {
-                same_boxes
-                    && preview_of(last.preview_row, *was) == preview_of(preview_row, row)
-                    && (row > 0 || last.table.rows.is_empty() != has_body)
-            });
+            let same = kept(row)
+                .filter(|(last, was)| preview_of(last.preview_row, *was) == preview_of(preview_row, row));
+            let mut tallest = px(0.0);
+            let mut laid_out = false;
+            for col in 0..ncols {
+                let height = match same.filter(|(last, _)| last.columns.same_box(&columns, col)) {
+                    Some((last, was)) => last.cell_heights[was * ncols + col],
+                    None => {
+                        #[cfg(test)]
+                        table_work::count(|w| w.cells_laid_out += 1);
+                        laid_out = true;
+                        let room = gpui::size(AvailableSpace::Definite(columns.boxes[col]), AvailableSpace::MinContent);
+                        self.cell(row, col, None, look, &columns, &prepared).layout_as_root(room, window, cx).height
+                    }
+                };
+                cell_heights[row * ncols + col] = height;
+                tallest = tallest.max(height);
+            }
+            let known = same.filter(|(last, _)| !laid_out && (row > 0 || last.table.rows.is_empty() != has_body));
             if let Some((last, was)) = known {
                 heights.push(last.heights[was]);
                 continue;
             }
             #[cfg(test)]
             table_work::count(|w| w.rows_measured += 1);
-            let cells = build_row_cells(
-                row,
-                table,
-                &self.path,
-                prepared.get(row).map_or(&[][..], |cells| cells.as_slice()),
-                look,
-                self.first_slot + table.row_slot(row),
-                &columns,
-                &[],
-                &self.formulas,
-                None,
-                None,
-                self.cells.as_ref(),
-                self.cell_images.as_ref(),
-                self.fn_occ_map.as_deref(),
-            );
-            let mut frame = look.row_frame(row, total_w, has_body).children(cells).into_any_element();
+            let mut frame = look.row_frame(row, total_w, has_body).child(div().h(tallest)).into_any_element();
             heights.push(frame.layout_as_root(row_space, window, cx).height);
         }
         crate::trace::end(t, "table_measure", "");
@@ -809,6 +810,7 @@ impl TableElement {
             columns,
             total_w,
             prepared,
+            cell_heights,
             heights,
             divider_h,
             row_ys: RefCell::default(),
@@ -985,7 +987,7 @@ impl Element for TableBody {
         cx: &mut App,
     ) -> Vec<AnyElement> {
         let Self { table: drawn, look, layout, row_ys, motion_id } = &*self;
-        let TableElement { table, path, order, record, pins, first_slot, .. } = drawn;
+        let TableElement { table, order, record, pins, .. } = drawn;
         in_doc_ctx(&drawn.doc_ctx, drawn.wrap, || {
             let total_w = layout.total_w;
             let header_h = layout.heights[0];
@@ -1060,30 +1062,19 @@ impl Element for TableBody {
             let overlay = motion_id.as_ref().and_then(|_| crate::motion::current_hover_overlay(window));
             let row_space = gpui::size(AvailableSpace::Definite(total_w), AvailableSpace::MinContent);
             let last_row = total_body.saturating_sub(1);
-            let row_cells = |row: usize| {
-                build_row_cells(
-                    row,
-                    table,
-                    path,
-                    layout.prepared_row(row),
-                    look,
-                    first_slot + table.row_slot(row),
-                    &layout.columns,
-                    order,
-                    &drawn.formulas,
-                    drawn.hits.as_ref(),
-                    drawn.marks.as_ref(),
-                    drawn.cells.as_ref(),
-                    drawn.cell_images.as_ref(),
-                    drawn.fn_occ_map.as_deref(),
-                )
+            // The cells of row `row` as written, drawn as row `shown`.
+            let row_cells = |row: usize, shown: usize| -> Vec<AnyElement> {
+                let place = Some((shown, total_body + 1));
+                (0..table.align.len())
+                    .map(|col| drawn.cell(row, col, place, look, &layout.columns, &layout.prepared))
+                    .collect()
             };
             let mut drawn_rows = Vec::with_capacity(usize::from(draw_header) + vis_body.len() + extra_shown.len());
             #[cfg(test)]
             let mut drawn_bounds = Vec::new();
 
             if draw_header {
-                let mut el = look.row_frame(0, total_w, total_body > 0).children(row_cells(0)).into_any_element();
+                let mut el = look.row_frame(0, total_w, total_body > 0).children(row_cells(0, 0)).into_any_element();
                 let _size = el.layout_as_root(row_space, window, cx);
                 el.prepaint_at(bounds.origin, window, cx);
                 #[cfg(test)]
@@ -1092,12 +1083,13 @@ impl Element for TableBody {
             }
 
             for shown in vis_body.clone().chain(extra_shown) {
-                let r_ix = order[shown];
-                let mut rdiv = look.row_frame(r_ix + 1, total_w, true);
+                let row = crate::tablesort::written_row(order, shown + 1);
+                let r_ix = row - 1;
+                let mut rdiv = look.row_frame(row, total_w, true);
                 if shown < last_row {
                     rdiv = rdiv.border_b_1().border_color(look.row_divider);
                 }
-                let rdiv = rdiv.children(row_cells(r_ix + 1));
+                let rdiv = rdiv.children(row_cells(row, shown + 1));
                 let mut el: AnyElement = if let Some(id) = motion_id {
                     let row_id: ElementId = ("table-row", r_ix).into();
                     if let Some(overlay) = &overlay {
@@ -1177,7 +1169,7 @@ impl Element for TableBody {
 fn compute_fn_occ_map(
     table: &PreparedTable,
     path: &TextPath,
-    order: &[usize],
+    order: &RowOrder,
     fn_occ: &mut HashMap<(TextPath, String), usize>,
 ) -> (FnOccMap, u64) {
     let ncols = table.align.len();
@@ -1202,7 +1194,7 @@ fn compute_fn_occ_map(
             }
         }
     }
-    for &r_ix in order {
+    for &r_ix in order.iter() {
         for j in 0..ncols {
             if let Some(cell) = table.rows[r_ix].get(j) {
                 record_cell_occ(r_ix + 1, j, cell);
@@ -1786,6 +1778,43 @@ mod tests {
         list.scroll_by_as_wheel(px(dy), ed.entity_id(), w, cx);
     }
 
+    /// The caret at byte `at` of a cell of the note's first block, with the
+    /// text from byte `from` on selected if there is one.
+    #[cfg(feature = "shot")]
+    fn put_caret(
+        ed: &gpui::Entity<crate::editor::Editor>,
+        vcx: &mut gpui::VisualTestContext,
+        cell: (usize, usize),
+        at: usize,
+        from: Option<usize>,
+    ) {
+        let path = TextPath { cell: Some(cell), ..TextPath::top(0) };
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                w.focus(&e.focus, cx);
+                e.anchor = from.map(|at| marklore_core::edit::Caret { path: path.clone(), at });
+                e.caret = marklore_core::edit::Caret { path, at };
+                cx.notify();
+            });
+        });
+        settle_frames(vcx);
+    }
+
+    /// The work of the frames after `text` was typed at the caret, a cell's.
+    #[cfg(feature = "shot")]
+    fn typed_work(ed: &gpui::Entity<crate::editor::Editor>, vcx: &mut gpui::VisualTestContext, text: &str) -> table_work::Work {
+        table_work::take();
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(e, None, text, w, cx);
+                let now = e.doc.flat(&e.caret.path).expect("the cell").text;
+                assert!(now.contains(text), "{text:?} was not typed: {now:?}");
+            });
+        });
+        settle_frames(vcx);
+        table_work::take()
+    }
+
     #[test]
     #[cfg(feature = "shot")]
     fn thousand_row_table_virtualizes_and_keeps_exact_height() {
@@ -1946,35 +1975,96 @@ mod tests {
         for r in 1..=1000 {
             md.push_str(&format!("| {r:04} | row-{r:04} |\n"));
         }
-        let cell = TextPath { cell: Some((5, 1)), ..TextPath::top(0) };
         with_table_window(md, 1000.0, 700.0, crate::modes::Mode::Edit, |ed, vcx| {
-            vcx.update(|w, cx| {
-                ed.update(cx, |e, cx| {
-                    w.focus(&e.focus, cx);
-                    e.caret = marklore_core::edit::Caret { path: cell.clone(), at: 0 };
-                    cx.notify();
-                });
-            });
-            settle_frames(vcx);
-            let type_in = |vcx: &mut gpui::VisualTestContext, text: &str| {
-                table_work::take();
-                vcx.update(|w, cx| {
-                    ed.update(cx, |e, cx| {
-                        gpui::EntityInputHandler::replace_text_in_range(e, None, text, w, cx);
-                        let now = e.doc.flat(&cell).expect("the cell").text;
-                        assert!(now.contains(text), "{text:?} was not typed: {now:?}");
-                    });
-                });
-                settle_frames(vcx);
-                table_work::take()
-            };
-            let work = type_in(vcx, "a");
+            put_caret(&ed, vcx, (5, 1), 0, None);
+            let work = typed_work(&ed, vcx, "a");
             assert_eq!((work.cells_measured, work.rows_measured), (2, 1), "{work:?}");
+            // Its two cells, once to measure them and once to place them.
+            assert_eq!(work.cells_laid_out, 4, "{work:?}");
             // A wider column: still only the cells of that row are measured
             // for the widths, and each row's height at the new width.
-            let work = type_in(vcx, "text that makes this column wider than its heading");
+            let work = typed_work(&ed, vcx, "text that makes this column wider than its heading");
             assert_eq!((work.cells_measured, work.rows_measured), (2, 1001), "{work:?}");
+            // The other rows' cells are laid out in the wider column alone.
+            assert_eq!(work.cells_laid_out, 4 + 1000, "{work:?}");
         });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn an_edit_lays_no_cell_out_for_widths_its_column_does_not_get() {
+        // Too wide for the page: the reading widths are chosen among many,
+        // each judged by the heights the rows would have.
+        let mut md = String::from("| HeadingOfTheKeys | Left | Right |\n| --- | --- | --- |\n");
+        for r in 1..=1000 {
+            let words = |n: usize| "word ".repeat(20 + (r * n) % 13);
+            md.push_str(&format!("| {r:04} | {}| {}|\n", words(3), words(5)));
+        }
+        with_table_window(md, 1000.0, 700.0, crate::modes::Mode::Edit, |ed, vcx| {
+            let widths = |vcx: &mut gpui::VisualTestContext| {
+                vcx.update(|_, cx| {
+                    let tables = ed.read(cx).table_hits.tables();
+                    let (_, boxes) = tables.into_iter().find(|(path, _)| *path == TextPath::top(0)).expect("the table is drawn");
+                    boxes.cols.to_vec()
+                })
+            };
+            for (cell, text) in [((5, 0), "a"), ((5, 1), "more words in a long cell that make it longer still ")] {
+                put_caret(&ed, vcx, cell, 0, None);
+                let before = widths(vcx);
+                let work = typed_work(&ed, vcx, text);
+                let changed = before.iter().zip(&widths(vcx)).filter(|(was, now)| was != now).count();
+                // The three cells of the row, to measure and to place them,
+                // and of the other rows those whose column has a new width.
+                assert_eq!(work.cells_laid_out, 3 + 3 + 1000 * changed, "{cell:?}: {work:?}");
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn two_line_breaks_at_a_cells_end_make_its_row_taller() {
+        let md = String::from("| Key | Value |\n| --- | --- |\n| a | one |\n| b | two |\n");
+        with_table_window(md, 1000.0, 700.0, crate::modes::Mode::Edit, |ed, vcx| {
+            put_caret(&ed, vcx, (1, 1), "one".len(), None);
+            for _ in 0..2 {
+                vcx.simulate_keystrokes("shift-enter");
+                settle_frames(vcx);
+            }
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.caret.path.cell, Some((1, 1)));
+                let text = e.doc.flat(&e.caret.path).expect("the cell").text;
+                assert_eq!(text.chars().count(), "one".len() + 2, "{text:?}");
+                assert_eq!(e.caret.at, text.len());
+                let (bounds, layout) = e.painted.get(&e.caret.path).expect("the caret's cell is drawn");
+                let line_end = bounds.top() + layout.caret_rect(e.caret.at, e.upstream).bottom();
+                let rows = e.table_hits.drawn_rows(&TextPath::top(0));
+                let (_, next) = rows.iter().find(|(row, _)| *row == 2).expect("the next row is drawn");
+                assert!(next.top() >= line_end, "the next row starts at {:?}, over the caret's line to {line_end:?}", next.top());
+            });
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn scrolling_with_letters_of_a_cell_selected_reads_the_table_no_more() {
+        use marklore_core::cell::table_reads;
+
+        let reads = |from: Option<usize>| {
+            let mut reads = 0;
+            with_table_window(big_table_markdown(300), 1000.0, 700.0, crate::modes::Mode::Edit, |ed, vcx| {
+                put_caret(&ed, vcx, (5, 1), 3, from);
+                assert_eq!(vcx.update(|_, cx| ed.read(cx).sel().is_some()), from.is_some());
+                table_reads::take();
+                for dy in [20.0, 300.0, 2000.0, -2200.0] {
+                    vcx.update(|w, cx| scroll_by(&ed, dy, w, cx));
+                    settle_frames(vcx);
+                }
+                reads = table_reads::take();
+            });
+            reads
+        };
+        assert_eq!(reads(Some(0)), reads(None));
     }
 
     #[test]
@@ -2127,17 +2217,7 @@ mod tests {
     fn caret_down_moves_past_window_edge_and_reveals_row() {
         let md = big_table_markdown(1000);
         with_table_window(md, 1000.0, 700.0, crate::modes::Mode::Edit, |ed, vcx| {
-            vcx.update(|w, cx| {
-                ed.update(cx, |e, cx| {
-                    w.focus(&e.focus, cx);
-                    e.caret = marklore_core::edit::Caret {
-                        path: TextPath { cell: Some((1, 0)), ..TextPath::top(0) },
-                        at: 0,
-                    };
-                    cx.notify();
-                });
-            });
-            settle_frames(vcx);
+            put_caret(&ed, vcx, (1, 0), 0, None);
             for _ in 0..40 {
                 vcx.simulate_keystrokes("down");
                 settle_frames(vcx);
@@ -2228,7 +2308,7 @@ mod tests {
         let PreparedView::Table(prepared) = &*table_view else {
             panic!("expected table");
         };
-        let order: Vec<usize> = (0..prepared.rows.len()).collect();
+        let order = RowOrder::written(prepared.rows.len());
         let mut tracker = HashMap::new();
         let (occ_map, _) = compute_fn_occ_map(prepared, &TextPath::top(0), &order, &mut tracker);
         let row900_path = TextPath { cell: Some((900, 1)), ..TextPath::top(0) };

@@ -185,7 +185,7 @@ impl Editor {
         let version = crate::rawdraw::NoteVersion {
             doc_rev: self.doc_rev(),
             table_writes: self.doc.table_writes(),
-            sort_clicks: self.table_sorts.clicks(),
+            sorts: self.table_sorts.version(),
             cjk_emphasis: marklore_core::read::cjk_emphasis(),
         };
         Some(crate::rawdraw::note_table(&self.table_hits, table, version, || {
@@ -1000,19 +1000,20 @@ impl HeadLook {
         }
     }
 
-    /// A body cell (`row` as written, 0 the header): a row-header cell takes
+    /// A body cell (`row` as written, 0 the header) of a row drawn as row
+    /// `place.0` of `place.1` (the header included): a row-header cell takes
     /// the header background, rounded where it meets the frame's corners.
-    pub(crate) fn body_cell(&self, cell: gpui::Div, row: usize, col: usize, order: &[usize]) -> gpui::Div {
+    pub(crate) fn body_cell(&self, cell: gpui::Div, row: usize, col: usize, place: Option<(usize, usize)>) -> gpui::Div {
         use crate::settings::TableStyle;
         if row == 0 || col != 0 || !self.row_header || matches!(self.style, TableStyle::Plain) {
             return cell;
         }
         let mut cell = cell.bg(crate::theme::palette().table_header_bg);
         if matches!(self.style, TableStyle::Soft) {
-            if self.hide && order.first() == Some(&(row - 1)) {
+            if self.hide && place.is_some_and(|(shown, _)| shown == 1) {
                 cell = cell.rounded_tl(px(7.0));
             }
-            if order.last() == Some(&(row - 1)) {
+            if place.is_some_and(|(shown, rows)| shown + 1 == rows) {
                 cell = cell.rounded_bl(px(7.0));
             }
         }

@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Counts for the tests of the crates above. Not in release builds.
+test-support = []
+
 [dependencies]
 flate2 = "1"
 pulldown-cmark.workspace = true

@@ -438,6 +438,7 @@ impl Editor {
                 if !self.doc.edit_table(&path, row, col, edit) {
                     return false;
                 }
+                self.table_sorts.follow(&self.doc);
                 let still_sorted = self.sorted_order(&path).is_some();
                 self.cells.press = None;
                 if let Some((new_rows, new_cols)) = self.doc.table_cells(&path) {

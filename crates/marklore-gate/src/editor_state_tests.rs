@@ -1102,7 +1102,7 @@ mod drag {
                     let text = e.doc.flat(&cell).expect("the cell").text;
                     let (at, _) = text.match_indices(marklore_core::edit::ATOM).nth(nth).expect("a formula");
                     assert!(e.open_math_inline(cell, at, None, cx));
-                    let (row, content) = e.table_pins_for(&table, None).preview_row.expect("the row of the formula");
+                    let (row, content) = e.table_pins_for(&table).preview_row.expect("the row of the formula");
                     assert_eq!(row, 1);
                     e.finish_math_pop(false, cx);
                     content

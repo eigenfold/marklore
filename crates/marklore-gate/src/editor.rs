@@ -1492,8 +1492,7 @@ impl Editor {
     /// The inline formula selected whole, if that is the selection.
     pub(crate) fn formula_selected(&self) -> Option<Caret> {
         let r = self.sel_in_block()?;
-        let f = self.flat();
-        (r.end == f.next(r.start) && matches!(f.atom_at(r.start), Some(Inline::Math { .. }))).then(|| Caret { path: self.caret.path.clone(), at: r.start })
+        is_one_formula(&self.flat(), &r).then(|| Caret { path: self.caret.path.clone(), at: r.start })
     }
 
     fn raw_inline_selected(&self) -> Option<Caret> {
@@ -1502,6 +1501,11 @@ impl Editor {
         (r.end == f.next(r.start) && matches!(f.atom_at(r.start), Some(Inline::Raw { source }) if marklore_core::footnotes::is_any_footnote_ref(source)))
             .then(|| Caret { path: self.caret.path.clone(), at: r.start })
     }
+}
+
+/// Whether `range` of a block's text `flat` is one inline formula.
+pub(crate) fn is_one_formula(flat: &Flat, range: &Range<usize>) -> bool {
+    range.end == flat.next(range.start) && matches!(flat.atom_at(range.start), Some(Inline::Math { .. }))
 }
 
 pub(crate) fn clamp_char_boundary(text: &str, mut at: usize) -> usize {
@@ -2149,7 +2153,10 @@ impl Editor {
     /// `dirty` from whether `live` (the note as it stands) differs from the baseline.
     pub(crate) fn refresh_dirty(&mut self, live: &str) { self.dirty = self.baseline.differs(live); }
     /// Next `doc_rev`, returning the previous one; undo and redo do not follow (see `bump_rev_keep_redo`).
-    pub(crate) fn bump_rev(&mut self) -> u64 { let prev = self.doc_rev; self.doc_rev = prev.wrapping_add(1); prev }
+    pub(crate) fn bump_rev(&mut self) -> u64 {
+        self.table_sorts.follow(&self.doc);
+        let prev = self.doc_rev; self.doc_rev = prev.wrapping_add(1); prev
+    }
     /// `bump_rev` with the undo shadow following the new revision.
     pub(crate) fn bump_rev_follow_shadow(&mut self) { let prev = self.bump_rev(); self.undo.follow_shadow_rev(prev, self.doc_rev); }
     /// Session draft restore: the draft's `base` becomes the baseline (file id kept), then `dirty` against the note.

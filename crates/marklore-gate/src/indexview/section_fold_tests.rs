@@ -297,41 +297,49 @@ fn nested_section_fold_keeps_index_row_width_equal_to_rest() {
     });
 }
 
+/// Pages named `names` in the folder `Folder`.
 #[cfg(feature = "shot")]
-#[test]
-fn a_long_table_after_a_list_of_pages_is_drawn_where_it_is_scrolled_to() {
+fn pages_in_folder(names: &[String]) -> Vec<super::FolderChild> {
+    names
+        .iter()
+        .map(|name| super::FolderChild {
+            name: name.as_str().into(),
+            path: PathBuf::from("Folder").join(name),
+            directory: false,
+            title: None,
+            heading: None,
+            excerpt: None,
+            page_count: None,
+        })
+        .collect()
+}
+
+/// The contents page of `Folder` in a window: a heading, a list of `pages`
+/// and, as block 2, a table of `rows` rows.
+#[cfg(feature = "shot")]
+fn open_pages_and_table<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    pages: &[String],
+    rows: usize,
+    mode: crate::modes::Mode,
+) -> (gpui::Entity<crate::editor::Editor>, &'a mut gpui::VisualTestContext) {
     let folder = PathBuf::from("Folder");
-    let pages: Vec<String> = (1..=8).map(|n| format!("p{n}.md")).collect();
     let mut src = String::from("# Folder\n\n");
-    for page in &pages {
+    for page in pages {
         src.push_str(&format!("- [Page {page}]({page})\n"));
     }
     src.push_str("\n| Key | Value |\n| --- | --- |\n");
-    for r in 1..=1000 {
+    for r in 1..=rows {
         src.push_str(&format!("| {r:04} | row-{r:04} |\n"));
     }
-    let table = marklore_core::edit::TextPath::top(2);
-    let mut cx = gpui::TestAppContext::single();
+    let children = pages_in_folder(pages);
     cx.update(|cx| cx.set_reduce_motion(true));
     let (ed, vcx) = cx.add_window_view(move |_, cx| {
         let mut info = super::FolderInfo::new(folder.clone());
         info.status = super::LoadStatus::Ready;
         info.has_presented = true;
         info.unlisted_meta_loaded = true;
-        info.set_children(
-            pages
-                .iter()
-                .map(|name| super::FolderChild {
-                    name: name.as_str().into(),
-                    path: folder.join(name),
-                    directory: false,
-                    title: None,
-                    heading: None,
-                    excerpt: None,
-                    page_count: None,
-                })
-                .collect(),
-        );
+        info.set_children(children);
         let mut view = super::IndexViewState::new();
         view.folder = Some(info);
         let style = crate::editor::state_tests::test_style();
@@ -341,8 +349,68 @@ fn a_long_table_after_a_list_of_pages_is_drawn_where_it_is_scrolled_to() {
         ed
     });
     vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
-    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
     vcx.run_until_parked();
+    (ed, vcx)
+}
+
+#[cfg(feature = "shot")]
+#[test]
+fn a_table_pushed_down_by_new_entries_takes_a_click_after_a_scroll() {
+    use marklore_core::edit::TextPath;
+
+    let table = TextPath::top(2);
+    let listed: Vec<String> = (1..=3).map(|n| format!("p{n}.md")).collect();
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = open_pages_and_table(&mut cx, &listed, 100, crate::modes::Mode::Edit);
+    vcx.update(|w, cx| {
+        let before = ed.read(cx).block_to_list_item(table.block).expect("the table's row");
+        ed.update(cx, |e, cx| {
+            // Three pages the note does not list: a row each above the table,
+            // while the note itself stays as it is.
+            let names: Vec<String> = listed.iter().cloned().chain((1..=3).map(|n| format!("new{n}.md"))).collect();
+            let ix = e.index_view.as_mut().unwrap();
+            ix.folder.as_mut().unwrap().set_children(pages_in_folder(&names));
+            ix.tray_open = true;
+            ix.mark_dirty();
+            cx.notify();
+        });
+        w.draw(cx).clear(cx);
+        ed.update(cx, |e, _| {
+            let after = e.block_to_list_item(table.block).expect("the table's row");
+            assert!(after >= before + 3, "the new pages are listed above the table: {before} to {after}");
+            // The next frame may show what this one painted as it is, so its
+            // start leaves that alone.
+            e.begin_hit_frame(e.live_list_width(None));
+            assert!(e.paint_shows_doc());
+            assert!(e.visible_tables().iter().any(|(path, _)| *path == table), "the table's cells are forgotten");
+        });
+    });
+    let (cell, at) = vcx.update(|w, cx| {
+        let list = ed.read(cx).list.clone();
+        list.scroll_by_as_wheel(px(60.0), ed.entity_id(), w, cx);
+        w.draw(cx).clear(cx);
+        let e = ed.read(cx);
+        let middle = e.list.viewport_bounds().center().y;
+        let (_, boxes) = e.visible_tables().into_iter().find(|(path, _)| *path == table).expect("the table is on screen");
+        (1..=100)
+            .find_map(|row| {
+                let at = crate::rawdraw::table_cell_center(&boxes, row, 1).filter(|at| at.y > middle)?;
+                Some((TextPath { cell: Some((row, 1)), ..table.clone() }, at))
+            })
+            .expect("a row below the middle of the page")
+    });
+    vcx.simulate_click(at, gpui::Modifiers::default());
+    vcx.update(|_, cx| assert_eq!(ed.read(cx).caret.path, cell));
+}
+
+#[cfg(feature = "shot")]
+#[test]
+fn a_long_table_after_a_list_of_pages_is_drawn_where_it_is_scrolled_to() {
+    let table = marklore_core::edit::TextPath::top(2);
+    let pages: Vec<String> = (1..=8).map(|n| format!("p{n}.md")).collect();
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = open_pages_and_table(&mut cx, &pages, 1000, crate::modes::Mode::Read);
     vcx.update(|_, cx| {
         let e = ed.read(cx);
         assert!(e.is_index_view());

@@ -185,6 +185,8 @@ thread_local! {
 /// The table `source` reads as (cached by its text and active ref defs: a table is read once,
 /// not once per cell).
 pub fn grid(source: &str) -> Option<Rc<Grid>> {
+    #[cfg(any(test, feature = "test-support"))]
+    table_reads::count();
     let key = (crate::read::active_ref_defs_hash(), crate::read::cjk_emphasis(), source.to_string());
     if let Some(hit) = GRIDS.with(|g| g.borrow().get(&key).cloned()) {
         return hit;
@@ -206,6 +208,26 @@ pub fn grid(source: &str) -> Option<Rc<Grid>> {
         map.insert(key, made.clone());
     });
     made
+}
+
+/// For tests: how often a table was looked up by its text. Each look-up
+/// hashes the whole of it.
+#[cfg(any(test, feature = "test-support"))]
+pub mod table_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count() {
+        COUNT.set(COUNT.get() + 1);
+    }
+
+    /// The look-ups on this thread since it was last asked.
+    pub fn take() -> usize {
+        COUNT.take()
+    }
 }
 
 /// A table as Electron's tree holds it: each cell's inline content, its
@@ -427,6 +449,14 @@ impl CellTexts {
         };
         Some(Flat::from_inlines_with_refs(cells.get(row)?.get(col)?, &self.ref_defs))
     }
+
+    /// The cells, when they read otherwise than the table's text.
+    pub fn live(&self) -> Option<&[Vec<Vec<Inline>>]> {
+        match &self.cells {
+            LiveCells::Grid(_) => None,
+            LiveCells::Tree(tree) => Some(tree),
+        }
+    }
 }
 
 impl Document {
@@ -435,6 +465,14 @@ impl Document {
             Some(Block::Raw { source, kind: RawKind::Table }) => Some(source),
             _ => None,
         }
+    }
+
+    /// The cells kept for the table written as `source`, when that text
+    /// reads otherwise.
+    fn cell_tree(&self, source: &str) -> Option<&Vec<Vec<Vec<Inline>>>> {
+        #[cfg(any(test, feature = "test-support"))]
+        table_reads::count();
+        self.cell_trees.get(source)
     }
 
     /// Rows and columns of the table at `p` (its `cell` aside) when its
@@ -458,7 +496,7 @@ impl Document {
     /// The cells of the table at `table` as Electron's tree holds them now.
     fn cells_now(&self, table: &TextPath) -> Option<Vec<Vec<Vec<Inline>>>> {
         let source = self.table_source(table)?;
-        if let Some(t) = self.cell_trees.get(source) {
+        if let Some(t) = self.cell_tree(source) {
             return Some(t.clone());
         }
         let g = crate::read::with_ref_defs_arc(self.ref_defs_arc(), || grid(source)).filter(|g| g.editable)?;
@@ -476,7 +514,7 @@ impl Document {
     /// is looked up once, not once per cell.
     pub fn cell_texts(&self, table: &TextPath) -> Option<CellTexts> {
         let source = self.table_source(table)?;
-        let cells = match self.cell_trees.get(source) {
+        let cells = match self.cell_tree(source) {
             Some(tree) => LiveCells::Tree(tree.clone()),
             None => LiveCells::Grid(
                 crate::read::with_ref_defs_arc(self.ref_defs_arc(), || grid(source)).filter(|g| g.editable)?,
@@ -489,7 +527,7 @@ impl Document {
     pub(crate) fn cell_flat(&self, p: &TextPath) -> Option<Flat> {
         let (r, c) = p.cell?;
         let source = self.table_source(&table_of(p))?;
-        if let Some(t) = self.cell_trees.get(source) {
+        if let Some(t) = self.cell_tree(source) {
             return Some(Flat::from_inlines_with_refs(t.get(r)?.get(c)?, self.ref_defs()));
         }
         let g = crate::read::with_ref_defs_arc(self.ref_defs_arc(), || grid(source)).filter(|g| g.editable)?;
@@ -497,20 +535,24 @@ impl Document {
     }
 
     /// The cells of top-level block `block` holding a formula open for
-    /// editing (they close as text blocks do once the caret leaves).
+    /// editing (they close as text blocks do once the caret leaves). Each
+    /// table is looked up once.
     pub fn open_cells(&self, block: usize) -> Vec<TextPath> {
         if !self.blocks.get(block).is_some_and(|e| has_tables(&e.block)) {
             return Vec::new();
         }
-        self.places_in(block)
-            .into_iter()
-            .filter(|p| p.cell.is_some())
-            .filter(|p| {
-                self.table_source(&table_of(p)).and_then(|s| self.cell_trees.get(s)).is_some_and(|t| {
-                    let (r, c) = p.cell.unwrap();
-                    t.get(r).and_then(|row| row.get(c)).is_some_and(|i| i.iter().any(|x| matches!(x, Inline::Text { marks, .. } if marks.src)))
+        let places: Vec<TextPath> = self.places_in(block).into_iter().filter(|p| p.cell.is_some()).collect();
+        places
+            .chunk_by(|a, b| a.steps == b.steps)
+            .filter_map(|table| Some((table, self.cell_tree(self.table_source(&table_of(table.first()?))?)?)))
+            .flat_map(|(table, tree)| {
+                table.iter().filter(move |p| {
+                    p.cell
+                        .and_then(|(r, c)| tree.get(r)?.get(c))
+                        .is_some_and(|i| i.iter().any(|x| matches!(x, Inline::Text { marks, .. } if marks.src)))
                 })
             })
+            .cloned()
             .collect()
     }
 
@@ -1244,6 +1286,26 @@ mod tests {
         assert!(doc.open_cells(0).is_empty());
         assert_eq!(doc.flat(&p).unwrap().atoms, vec![Inline::math("p|q|r")]);
         assert_eq!(doc.save(), "| a | b |\n| - | - |\n| $p|q|r$ xz | y |\n");
+    }
+
+    #[test]
+    fn open_formulas_are_looked_up_once_a_table() {
+        // Two tables in one quote, each with a formula open in its last row.
+        let looked_up = |rows: usize| {
+            let table = format!("> | a | b |\n> | - | - |\n{}> | $x$ | y |\n", "> | 1 | 2 |\n".repeat(rows));
+            let mut doc = Document::open(&format!("{table}>\n> between\n>\n{}", table.replace("$x$", "$z$")));
+            let formulas: Vec<TextPath> = doc.places_in(0).into_iter().filter(|p| p.cell == Some((rows + 1, 0))).collect();
+            assert_eq!(formulas.len(), 2);
+            for p in &formulas {
+                doc.open_formula(p, 0).unwrap();
+            }
+            table_reads::take();
+            assert_eq!(doc.open_cells(0), formulas);
+            table_reads::take()
+        };
+        let few = looked_up(1);
+        assert!(few > 0);
+        assert_eq!(looked_up(200), few);
     }
 
     #[test]

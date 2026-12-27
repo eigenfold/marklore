@@ -26,9 +26,7 @@ use marklore_core::tablewidths::{
 
 use crate::images::ImageContext;
 use crate::rawdraw::FnOccMap;
-use crate::textblock::{
-    Formulas, TextStyle, layout_unwrapped_with_footnotes_at, layout_with_footnotes_at,
-};
+use crate::textblock::{Formulas, TextStyle, TextWraps, layout_unwrapped_with_footnotes_at};
 
 /// A table's cell padding and column widths, and what its rows measured on
 /// the way to them (the header first).
@@ -42,12 +40,12 @@ pub(crate) struct Columns {
 }
 
 impl Columns {
-    /// Whether a cell has the same box in both.
-    pub(crate) fn same_boxes(&self, other: &Columns) -> bool {
+    /// Whether a cell in column `col` has the same box in both.
+    pub(crate) fn same_box(&self, other: &Columns, col: usize) -> bool {
         self.pad_x == other.pad_x
             && self.pad_y == other.pad_y
             && self.pad_end == other.pad_end
-            && self.boxes == other.boxes
+            && self.boxes[col] == other.boxes[col]
     }
 }
 
@@ -66,12 +64,14 @@ pub(crate) fn header_end_pad(style: &TextStyle) -> Pixels {
 }
 
 /// What one cell measures: its natural width (no wrapping), its narrowest
-/// (its longest unbreakable piece), its widest inline object, and its text length.
+/// (its longest unbreakable piece), its widest inline object, its text length,
+/// and its lines at any width (`None` for a cell drawn as runs or empty).
 struct Measure {
     natural: f32,
     narrowest: f32,
     atomic: f32,
     length: usize,
+    wraps: Option<TextWraps>,
 }
 
 /// What the cells of one row measure. The next layout of the table takes it
@@ -120,13 +120,16 @@ fn measure(
     window: &mut Window,
 ) -> Measure {
     #[cfg(test)]
-    crate::rawdraw::table_work::count(|w| w.cells_measured += 1);
+    crate::rawdraw::table_work::count(|w| {
+        w.cells_measured += 1;
+        w.cells_laid_out += 1;
+    });
     let length = cell_text(inlines).encode_utf16().count();
     match content {
-        Content::Empty => Measure { natural: 0.0, narrowest: 0.0, atomic: 0.0, length },
+        Content::Empty => Measure { natural: 0.0, narrowest: 0.0, atomic: 0.0, length, wraps: None },
         Content::Runs(text, runs) => {
             let Ok(lines) = window.text_system().shape_text(text.clone(), style.size, runs, None, None) else {
-                return Measure { natural: 0.0, narrowest: 0.0, atomic: 0.0, length };
+                return Measure { natural: 0.0, narrowest: 0.0, atomic: 0.0, length, wraps: None };
             };
             let (mut natural, mut narrowest) = (0.0f32, 0.0f32);
             for line in &lines {
@@ -151,46 +154,42 @@ fn measure(
                     }
                 });
             }
-            Measure { natural, narrowest, atomic: 0.0, length }
+            Measure { natural, narrowest, atomic: 0.0, length, wraps: None }
         }
         Content::Rich(flat) => {
             let layout = crate::rawdraw::with_active_footnotes(|fns| {
                 layout_unwrapped_with_footnotes_at(flat, style, image_room, formulas, images, fns, Some(at.path), at.before, window)
             });
             let (natural, narrowest, atomic) = layout.intrinsic_widths(flat);
-            Measure { natural: f32::from(natural), narrowest: f32::from(narrowest), atomic: f32::from(atomic), length }
-        }
-    }
-}
-
-/// The lines a cell has before any wrapping.
-fn own_lines(content: &Content) -> usize {
-    1 + match content {
-        Content::Empty => 0,
-        Content::Runs(text, _) => text.matches('\n').count(),
-        Content::Rich(flat) => flat.objects().filter(|(_, a)| matches!(a, Inline::HardBreak)).count(),
-    }
-}
-
-/// The height of a cell's text laid out `width` wide.
-fn height(content: &Content, at: CellAt, style: &TextStyle, width: f32, formulas: &Formulas, window: &mut Window) -> f32 {
-    let line = f32::from(style.size) * style.line_height;
-    match content {
-        Content::Empty => line,
-        Content::Runs(text, runs) => {
-            let wrap = (width > 0.0).then(|| px(width.max(1.0)));
-            match window.text_system().shape_text(text.clone(), style.size, runs, wrap, None) {
-                Ok(lines) => lines.iter().map(|l| l.wrap_boundaries.len() + 1).sum::<usize>() as f32 * line,
-                Err(_) => line,
+            Measure {
+                natural: f32::from(natural),
+                narrowest: f32::from(narrowest),
+                atomic: f32::from(atomic),
+                length,
+                wraps: Some(layout.wraps(flat, style, window)),
             }
         }
-        Content::Rich(flat) => {
-            let width = if width > 0.0 { px(width.max(1.0)) } else { Pixels::MAX };
-            let h = crate::rawdraw::with_active_footnotes(|fns| {
-                layout_with_footnotes_at(flat, style, width, formulas, fns, Some(at.path), at.before, window).height
-            });
-            f32::from(h).max(line)
-        }
+    }
+}
+
+/// The lines a cell drawn as runs or empty has before any wrapping.
+fn own_lines(content: &Content) -> usize {
+    match content {
+        Content::Runs(text, _) => 1 + text.matches('\n').count(),
+        Content::Empty | Content::Rich(_) => 1,
+    }
+}
+
+/// The height of a cell's runs laid out `width` wide.
+fn runs_height(content: &Content, style: &TextStyle, width: f32, window: &mut Window) -> f32 {
+    let line = f32::from(style.size) * style.line_height;
+    let Content::Runs(text, runs) = content else { return line };
+    #[cfg(test)]
+    crate::rawdraw::table_work::count(|w| w.cells_laid_out += 1);
+    let wrap = (width > 0.0).then(|| px(width.max(1.0)));
+    match window.text_system().shape_text(text.clone(), style.size, runs, wrap, None) {
+        Ok(lines) => lines.iter().map(|l| l.wrap_boundaries.len() + 1).sum::<usize>() as f32 * line,
+        Err(_) => line,
     }
 }
 
@@ -276,15 +275,19 @@ pub(crate) fn columns(
         })
         .collect();
     let measures: Vec<Rc<Vec<Measure>>> = rows_measured.iter().map(|row| Rc::clone(&row.cells)).collect();
+    let line = |r: usize| f32::from(style_of(r).size) * style_of(r).line_height;
     // The height of a cell's text laid out `width` wide, as the last layout
     // of the row found it if it asked for the same width.
     let height_at = |r: usize, c: usize, width: f32, window: &mut Window| -> f32 {
         let key = (c, width.to_bits());
         let now = rows_measured[r].heights.borrow().get(&key).copied();
         let known = now.or_else(|| kept[r].and_then(|row| row.heights.borrow().get(&key).copied()));
-        let h = known.unwrap_or_else(|| {
-            let at = CellAt { path: &cell_path(r, c), before: before(r, c) };
-            height(content_of(r, c), at, style_of(r), width, formulas, window)
+        let h = known.unwrap_or_else(|| match &measures[r][c].wraps {
+            Some(wraps) => {
+                let width = if width > 0.0 { px(width) } else { Pixels::MAX };
+                f32::from(wraps.height(width)).max(line(r))
+            }
+            None => runs_height(content_of(r, c), style_of(r), width, window),
         });
         rows_measured[r].heights.borrow_mut().insert(key, h);
         h
@@ -369,18 +372,17 @@ pub(crate) fn columns(
         }
         let step = reading_step(available);
         let choices = width_choices(&minimum, &natural, &to_f64(&native), available, step);
-        let line = |r: usize| f32::from(style_of(r).size) * style_of(r).line_height;
         let mut options: Vec<Vec<WidthOption>> = Vec::with_capacity(ncols);
         for c in 0..ncols {
             let mut list: Vec<WidthOption> = choices[c].iter().map(|&width| WidthOption { width, cost: 0 }).collect();
             for &r in &samples[c] {
-                // Laying a cell out is what costs here (key caps, formulas).
                 let unwrapped = |w: f64| w as f32 - pads(r, c) > measures[r][c].natural + 1.0;
                 if choices[c].iter().all(|&w| unwrapped(w)) {
                     continue;
                 }
                 let base = height_at(r, c, 0.0, window);
-                let tall = base > own_lines(content_of(r, c)) as f32 * line(r) + 1.0;
+                let own_lines = measures[r][c].wraps.as_ref().map_or_else(|| own_lines(content_of(r, c)), TextWraps::own_lines);
+                let tall = base > own_lines as f32 * line(r) + 1.0;
                 let cost = |w: f64| {
                     if unwrapped(w) {
                         return 0;

@@ -219,7 +219,7 @@ impl Editor {
                     has_dialog: self.shell_modal_open || self.modal_dialog.is_some(),
                 });
                 let note_table = self.note_table(path);
-                let table_pins = (*kind == RawKind::Table).then(|| self.table_pins_for(path, note_table.as_deref()));
+                let table_pins = (*kind == RawKind::Table).then(|| self.table_pins_for(path));
                 let el = crate::rawdraw::render_with_marks(
                     max_width,
                     path,
@@ -475,8 +475,8 @@ impl Editor {
     }
 
     /// The rows of `table` drawn wherever they are, and what the row whose
-    /// cell shows something still being typed depends on beside the text.
-    pub(super) fn table_pins_for(&self, table: &TextPath, note: Option<&crate::rawdraw::NoteTable>) -> crate::rawdraw::TablePins {
+    /// cell shows something still being typed depends on beside its cells.
+    pub(super) fn table_pins_for(&self, table: &TextPath) -> crate::rawdraw::TablePins {
         use std::hash::{Hash, Hasher};
         let mut pins = crate::rawdraw::TablePins::default();
         let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
@@ -492,12 +492,11 @@ impl Editor {
         pin(&self.caret.path, row_of(&self.caret.path));
         if same_table(&self.caret.path)
             && let Some((r, c)) = self.caret.path.cell
-            && (self.marked.is_some() || self.open_block == Some(self.caret.path.block))
+            && self.marked.is_some()
         {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             c.hash(&mut h);
             self.marked.hash(&mut h);
-            note.and_then(|note| note.cells.as_ref()?.texts.flat(r, c)).map(|f| f.text).hash(&mut h);
             pins.preview_row = Some((r, h.finish()));
         }
         if let Some(f) = &self.find
@@ -719,9 +718,6 @@ impl Render for Editor {
         }
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
-        self.sync_cached_hit_positions();
-        self.begin_hit_frame(self.last_list_w);
-        self.snapshot_bubble_anchor();
         // Recompute section places only when document content or zoom size changes.
         let font_px = f32::from(self.style.size);
         let settings_rev = crate::settings::revision();
@@ -749,6 +745,11 @@ impl Render for Editor {
         {
             self.restore_nav_anchor(&anchor, window, cx);
         }
+        // The list has this frame's rows now: what was painted is carried on
+        // to them, or forgotten when it belongs to others.
+        self.sync_cached_hit_positions();
+        self.begin_hit_frame(self.last_list_w);
+        self.snapshot_bubble_anchor();
         let this = cx.entity();
         crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());
         let name = self.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

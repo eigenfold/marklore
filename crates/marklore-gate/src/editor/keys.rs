@@ -675,10 +675,11 @@ impl Editor {
         true
     }
 
-    pub(crate) fn inline_code_ring(&self) -> Option<Range<usize>> {
-        let flat = self.flat();
+    /// The inline code whose edge the caret stands at, in `flat`, the text
+    /// drawn for the caret's block.
+    pub(crate) fn inline_code_ring(&self, flat: &Flat) -> Option<Range<usize>> {
         let at = self.caret.at;
-        let (before, after) = marklore_core::rules::inline_code_sides(&flat, at);
+        let (before, after) = marklore_core::rules::inline_code_sides(flat, at);
         if before.code == after.code || !self.stored_marks.unwrap_or(before).code {
             return None;
         }
@@ -1045,10 +1046,10 @@ impl Editor {
                 Some(self.doc.copy_read_all_rendered(
                     self.prop_card.unfolded,
                     self.prop_card.more_open,
-                    &|path| self.sorted_order(path).map(|o| o.to_vec()),
+                    &|path| self.sorted_order(path).map(|o| o.iter().copied().collect()),
                 ))
             } else {
-                Some(self.doc.copy_node_rendered(p, &|path| self.sorted_order(path).map(|o| o.to_vec())))
+                Some(self.doc.copy_node_rendered(p, &|path| self.sorted_order(path).map(|o| o.iter().copied().collect())))
             }
         } else {
             self.selection_range().map(|r| {
@@ -1056,7 +1057,7 @@ impl Editor {
                     &r,
                     self.prop_card.unfolded,
                     self.prop_card.more_open,
-                    &|p| self.sorted_order(p).map(|o| o.to_vec()),
+                    &|p| self.sorted_order(p).map(|o| o.iter().copied().collect()),
                 )
             })
         }

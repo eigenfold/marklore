@@ -16,7 +16,7 @@ path = "src/main.rs"
 [features]
 # Tests drive the window from a script and read frames back without ever
 # showing it (src/script.rs). Not in release builds.
-shot = ["gpui_fast/test-support", "gpui_fast_platform/test-support"]
+shot = ["gpui_fast/test-support", "gpui_fast_platform/test-support", "marklore-core/test-support"]
 
 [dependencies]
 marklore-ai = { path = "../marklore-ai" }
