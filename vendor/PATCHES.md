@@ -163,7 +163,12 @@ gpui-fast crates goes with them.
   `ListState::estimated_scroll_metrics`, `ListState::scroll_to_estimated_offset`,
   and `StateInner::average_item_height` so a scrollbar can size and drag its
   thumb across lazily measured variable-height items by estimating unrendered
-  items from the mean measured height.
+  items from the mean measured height. marklore: the offset has the way up
+  that `PendingScroll::Above` leaves to the next layout taken off already;
+  `ListState::estimated_offset_of` gives that offset for any place (the place
+  a thumb was pressed at); `scroll_to_estimated_offset` keeps the proportion of
+  an item whose height is not measured (`PendingScroll::Proportional`), so that
+  it never lands past that item.
 - `src/elements/list.rs` (`quiet.md` 0081 `list-set-overdraw`): adds
   `ListState::set_overdraw` so the editor can drop off-screen overdraw to zero
   while dragging the scrollbar thumb and restore it when settled.
@@ -177,7 +182,9 @@ gpui-fast crates goes with them.
   measures upwards from the last known item until the distance is covered. At
   the first item, or at one whose height is not final
   (`set_item_measurement_readiness`), that layout fills the view from the place
-  reached; in the second case the distance waits for the next layout.
+  reached; in the second case the distance waits for the next layout. Downwards
+  it counts items of unknown height at the average, instead of as 0 px. Upwards
+  into an item with a hint only, it keeps the proportion of that item.
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore):
   `ListState::measure_in_idle_frames` measures the items not yet shown in
   later frames, the deferred measurement's budget (4 ms) a frame, unless

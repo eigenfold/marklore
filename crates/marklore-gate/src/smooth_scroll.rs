@@ -44,7 +44,7 @@ use gpui::{
 };
 
 use crate::editor::Editor;
-use crate::scrollbar::{estimated_metrics, scroll_to_estimated};
+use crate::scrollbar::{at_an_end, estimated_metrics, scroll_to_estimated};
 
 /// How a glide follows its target, as Electron's `MOTION` table.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,54 +132,100 @@ pub(crate) fn set_first_item_inset(list: &ListState, inset: &mut Pixels, next: P
     }
 }
 
-/// A place a list can be asked for whatever is measured in the meantime:
-/// `by` px below (above, if negative) the place `from`. Asking for it twice
-/// is asking for it once, unlike [`ListState::scroll_by`], which adds up.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Place {
-    from: ListOffset,
-    by: Pixels,
-    /// The rows `from` counts ([`ListState::scroll_delta_from`]).
+/// A page that follows a held scrollbar thumb; thumb positions are 0 (top) to
+/// 1 (end). Three places stay the same while the thumb is held: the top, the
+/// end, and where the page was at the press. The way between them is measured
+/// anew at each move, because rows get their height as they come on screen:
+/// each move goes from where the page is toward the next of the three
+/// ([`way`]), so the page goes the thumb's way and reaches all three exactly.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    /// The thumb and the page at the press.
+    press: (f32, ListOffset),
+    /// The rows that place counts ([`ListState::estimated_offset_of`]).
     rows: u64,
+    /// The thumb's position that belongs to where the page is.
+    page: f32,
+    /// Where the thumb is.
+    to: f32,
 }
 
-impl Place {
-    /// Where the page is.
-    pub(crate) fn here(list: &ListState) -> Self {
+impl Drag {
+    /// A press that finds the page where it is now, the thumb's `thumb`.
+    fn at(thumb: f32, list: &ListState) -> Self {
         // No list has these rows: only its place and its own rows are asked for.
-        let (_, from, rows) = list.scroll_delta_from(ListOffset::default(), u64::MAX);
-        Self { from, by: px(0.0), rows }
+        let (_, here, rows) = list.scroll_delta_from(ListOffset::default(), u64::MAX);
+        Self { press: (thumb, here), rows, page: thumb, to: thumb }
     }
 
-    pub(crate) fn top(list: &ListState) -> Self {
-        Self { from: ListOffset::default(), ..Self::here(list) }
+    /// The page's scroll offset and that of the press, and how far the page
+    /// goes; `None` once the list has other rows than at the press.
+    fn offsets(&self, list: &ListState) -> Option<(Pixels, Pixels, Pixels)> {
+        let press = list.estimated_offset_of(self.press.1, self.rows)?;
+        let (here, content, view) = estimated_metrics(list);
+        Some((here, press, (content - view).max(px(0.0))))
     }
 
-    pub(crate) fn end(list: &ListState) -> Self {
-        Self { from: ListOffset { item_ix: list.item_count(), ..Default::default() }, ..Self::here(list) }
-    }
-
-    pub(crate) fn moved(self, by: Pixels) -> Self {
-        Self { by: self.by + by, ..self }
-    }
-
-    /// How far below it the page is, or `None` once the list has other rows.
-    pub(crate) fn passed(&self, list: &ListState) -> Option<Pixels> {
-        list.scroll_delta_from(self.from, self.rows).0.map(|passed| passed - self.by)
-    }
-
-    /// How far the page has to go to it, no farther than the page goes.
+    /// How far the page has to go to where the thumb is.
     fn left(&self, list: &ListState) -> Option<f32> {
-        let (offset, content, view) = estimated_metrics(list);
-        let to = (offset - self.passed(list)?).min(content - view).max(px(0.0));
-        Some(f32::from(to - offset))
+        let (here, press, end) = self.offsets(list)?;
+        let (from, step) = way(self.to, (self.page, here), (self.press.0, press), end);
+        Some(f32::from(from - here + step))
     }
 
-    /// Takes the page there, in place of any scroll still waiting for a layout.
-    pub(crate) fn go(&self, list: &ListState) {
-        list.scroll_to(self.from);
-        apply_scroll_step(list, f32::from(self.by));
+    /// Takes the page to the place that belongs to `thumb`. A distance that is
+    /// all there is to scroll is returned instead, for the caller to scroll.
+    fn go(&mut self, thumb: f32, list: &ListState) -> Option<f32> {
+        let (here, press, end) = self.offsets(list)?;
+        let page = std::mem::replace(&mut self.page, thumb);
+        if thumb <= 0.0 {
+            list.scroll_to(ListOffset::default());
+            return None;
+        }
+        if thumb >= 1.0 {
+            list.scroll_to_end();
+            return None;
+        }
+        let (_, step) = way(thumb, (page, here), (self.press.0, press), end);
+        if passes(thumb, page, self.press.0) {
+            list.scroll_to(self.press.1);
+            apply_scroll_step(list, f32::from(step));
+            return None;
+        }
+        if (self.press.0 - page) * (thumb - page) > 0.0 {
+            // Toward the press, which is still to come: a distance in pixels
+            // could go past it over rows lower than estimated.
+            scroll_to_estimated(list, here + step);
+            return None;
+        }
+        Some(f32::from(step))
     }
+}
+
+/// Whether a thumb brought from `page` to `thumb` comes by the `press`.
+fn passes(thumb: f32, page: f32, press: f32) -> bool {
+    thumb == press || (thumb - press) * (page - press) < 0.0
+}
+
+/// The way of a page that follows a thumb to `thumb`, from the scroll offset
+/// it starts at: from the `page`, or from the `press` if the thumb passes it,
+/// toward the next of the top, the press and the `end` by the share of the
+/// thumb's way there. Positions are the thumb's with the offset that belongs
+/// to it.
+fn way(thumb: f32, page: (f32, Pixels), press: (f32, Pixels), end: Pixels) -> (Pixels, Pixels) {
+    let from = if passes(thumb, page.0, press.0) { press } else { page };
+    if thumb == from.0 {
+        return (from.1, px(0.0));
+    }
+    let up = thumb < from.0;
+    let next = if up && press.0 < from.0 || !up && press.0 > from.0 {
+        press
+    } else if up {
+        (0.0, px(0.0))
+    } else {
+        (1.0, end)
+    };
+    (from.1, (next.1 - from.1) * ((thumb - from.0) / (next.0 - from.0)))
 }
 
 /// Why the frame carrying a smooth-scroll tick ran.
@@ -282,9 +328,11 @@ struct State {
     /// A frame callback is queued (`Window::on_next_frame`).
     scheduled: bool,
     motion: Motion,
-    /// Where a held thumb wants the page, which `target` follows as rows are
-    /// measured on the way.
-    place: Option<Place>,
+    /// The thumb the page follows, from its press until something else
+    /// scrolls the page.
+    drag: Option<Drag>,
+    /// Where the list was before the last frame that moved it.
+    before: Option<ListOffset>,
     current: f64,
     target: f64,
     /// Intermediate target that a `Wheel` notch train tracks at `wheel_rate`.
@@ -323,7 +371,8 @@ impl State {
             epoch: 0,
             scheduled: false,
             motion: Motion::Wheel,
-            place: None,
+            drag: None,
+            before: None,
             current: 0.0,
             target: 0.0,
             aim: 0.0,
@@ -346,7 +395,7 @@ impl State {
         self.pending_reveal = false;
         self.outline = false;
         self.outline_dir = 0.0;
-        self.place = None;
+        self.before = None;
         self.velocity = 0.0;
         self.current = 0.0;
         self.target = 0.0;
@@ -414,7 +463,7 @@ impl State {
     /// list is now), as Electron's `by`: a glide under way keeps its speed.
     fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
         let prev_motion = self.motion;
-        self.place = None;
+        self.drag = None;
         // Another motion takes over from a dragged thumb where the page is:
         // what was left of the way to the thumb is not the reader's any more.
         let was_active = self.active && (prev_motion != Motion::Drag || motion == Motion::Drag);
@@ -773,6 +822,7 @@ impl SmoothScroller {
         let mut s = self.inner.borrow_mut();
         s.epoch = s.epoch.wrapping_add(1);
         s.stop();
+        s.drag = None;
         drop(s);
         self.prefetch.borrow_mut().cancel();
         self.list.pause_idle_measure(false);
@@ -810,19 +860,39 @@ impl SmoothScroller {
         self.start(delta, Motion::Wheel, true, window, cx);
     }
 
-    /// Moves the page to a held thumb's place with Electron's scrollbar
-    /// spring, in place of the one asked for before.
-    pub(crate) fn scroll_to_drag(self: &Rc<Self>, to: Place, window: &mut Window, cx: &mut App) {
-        let left = to.left(&self.list).unwrap_or(0.0);
+    /// The scrollbar's thumb is taken hold of: `thumb` is the position, 0 (top)
+    /// to 1 (end), that belongs to where the page is.
+    pub(crate) fn hold_thumb(&self, thumb: f32) {
+        self.cancel();
+        self.inner.borrow_mut().drag = Some(Drag::at(thumb, &self.list));
+    }
+
+    /// The held thumb goes to `thumb`, and the page after it with Electron's
+    /// scrollbar spring.
+    pub(crate) fn drag_thumb(self: &Rc<Self>, thumb: f32, window: &mut Window, cx: &mut App) {
+        let Some(drag) = self.inner.borrow().drag.filter(|d| d.to != thumb || at_an_end(thumb)) else {
+            return;
+        };
+        let aimed = |drag: Drag| {
+            let drag = Drag { to: thumb, ..drag };
+            drag.left(&self.list).map(|left| (drag, left))
+        };
+        // In a list with other rows than at the press, the place at the press
+        // is where the page is now.
+        let Some((mut drag, left)) = aimed(drag).or_else(|| aimed(Drag::at(drag.to, &self.list))) else {
+            return;
+        };
         if left == 0.0 || is_instant(Motion::Drag, cx) {
             self.cancel();
-            to.go(&self.list);
+            if let Some(step) = drag.go(thumb, &self.list) {
+                apply_scroll_step(&self.list, step);
+            }
             self.defer_prefetch(left > 0.0, self.generation(), window, cx);
             self.redraw(window, cx);
-            return;
+        } else {
+            self.start(left, Motion::Drag, false, window, cx);
         }
-        self.start(left, Motion::Drag, false, window, cx);
-        self.inner.borrow_mut().place = Some(to);
+        self.inner.borrow_mut().drag = Some(drag);
     }
 
     /// Follows the caret past the edge of the view by `delta` pixels
@@ -968,23 +1038,28 @@ impl SmoothScroller {
         if let Some((live_rem, _, _)) = live_outline {
             s.retarget_outline(f64::from(live_rem));
         }
-        let place = s.place;
-        if let Some(place) = place {
-            let Some(left) = place.left(&self.list) else {
-                // The rows it was among are gone.
-                s.stop();
-                self.list.pause_idle_measure(false);
-                return;
-            };
-            s.target = s.current + f64::from(left);
+        if s.drag.is_some_and(|drag| drag.offsets(&self.list).is_none()) {
+            // The rows the thumb was pressed among are gone.
+            s.stop();
+            self.list.pause_idle_measure(false);
+            return;
         }
+        let here = self.list.logical_scroll_top();
+        // The last frame did not move the list: it is at an end, or the step
+        // was less than an offset so large can tell. What is left goes at once.
+        let stuck = s.before == Some(here);
         let now = Instant::now();
         let dt = s.frame_dt(now, refresh_period_ms());
         let prev = s.current;
-        let mut animating = s.step(dt);
+        let left = s.target - prev;
+        let mut animating = s.step(dt) && !stuck;
+        if stuck {
+            s.current = s.target;
+        }
         let mut step_px = (s.current - prev) as f32;
         if let Some((live_rem, target_measured, view_h)) = live_outline
             && !target_measured
+            && !stuck
         {
             let margin = (view_h * 0.6).clamp(200.0, 450.0);
             if live_rem.abs() > margin + 1.0 && step_px.abs() > live_rem.abs() - margin {
@@ -993,6 +1068,23 @@ impl SmoothScroller {
                 animating = true;
             }
         }
+        // A page after a thumb goes the same share of the way there, never back
+        // from it nor beyond, whatever speed a turn of the thumb finds it at.
+        let mut placed = false;
+        if let Some(mut drag) = s.drag {
+            let share = if animating { (f64::from(step_px) / left).clamp(0.0, 1.0) as f32 } else { 1.0 };
+            let next = if share < 1.0 { drag.page + (drag.to - drag.page) * share } else { drag.to };
+            step_px = if animating && next == drag.page {
+                0.0
+            } else if let Some(step) = drag.go(next, &self.list) {
+                step
+            } else {
+                placed = true;
+                step_px
+            };
+            s.drag = Some(drag);
+        }
+        s.before = (placed || step_px != 0.0).then_some(here);
         let detailed = frame_log_enabled();
         s.record_frame(
             now,
@@ -1018,8 +1110,7 @@ impl SmoothScroller {
         let Some(view) = editor.as_ref().map(|e| e.entity_id()).or(self.view_id) else {
             return;
         };
-        if let Some(place) = place.filter(|_| !animating) {
-            place.go(&self.list);
+        if placed {
             cx.notify(view);
         } else if step_px.abs() >= 400.0 {
             if live_outline.is_some() {
@@ -1086,7 +1177,7 @@ fn apply_scroll_step(list: &ListState, step_px: f32) {
         let max_scroll = (est_content - view).max(px(0.0));
         let next = (est_offset + px(step_px)).max(px(0.0));
         if step_px > 0.0 && next >= max_scroll {
-            scroll_to_estimated(list, px(f32::MAX));
+            list.scroll_to_end();
         } else {
             scroll_to_estimated(list, next);
         }
@@ -1516,9 +1607,9 @@ pub(crate) fn smooth_div(id: impl Into<ElementId>, inner: Stateful<Div>) -> Smoo
 mod tests {
     use super::{
         FrameInputs, FrameReason, FrameRecord, InputKind, InputTag, Motion, State,
-        bring_into_view_shift, ctrl_wheel_zoom, format_frame_record, wheel_dy,
+        bring_into_view_shift, ctrl_wheel_zoom, format_frame_record, way, wheel_dy,
     };
-    use gpui::{ScrollDelta, point, px, size};
+    use gpui::{Pixels, ScrollDelta, point, px, size};
 
     #[test]
     fn ctrl_wheel_zooms_on_notches_only() {
@@ -1940,6 +2031,57 @@ mod tests {
             frames += 1;
         }
         assert!(frames < 20, "{frames} frames");
+    }
+
+    /// The scroll offset [`way`] leads to.
+    fn offset_at(thumb: f32, page: (f32, Pixels), press: (f32, Pixels), end: Pixels) -> Pixels {
+        let (from, step) = way(thumb, page, press, end);
+        from + step
+    }
+
+    #[test]
+    fn a_held_thumb_takes_the_page_with_it() {
+        let (top, end) = ((0.0, px(0.0)), px(10_000.0));
+        assert_eq!(offset_at(1.0, top, top, end), end);
+        assert_eq!(offset_at(0.5, top, top, end), px(5_000.0));
+    }
+
+    /// Rows measured since have set the thumb and the page apart.
+    #[test]
+    fn a_thumb_taken_hold_of_moves_the_page_from_where_it_is() {
+        let (press, end) = ((0.25, px(5_000.0)), px(10_000.0));
+        let at = |thumb: f32| offset_at(thumb, press, press, end);
+        assert_eq!(at(0.25), px(5_000.0), "not moved yet");
+        assert_eq!(at(0.125), px(2_500.0));
+        assert_eq!(at(0.0), px(0.0), "the top");
+        assert_eq!(at(0.625), px(7_500.0));
+        assert_eq!(at(1.0), end, "the end");
+    }
+
+    /// Pressed 20000 px down a page of 80000; until it moves, idle frames find
+    /// 2000 px more above it and 28000 below.
+    #[test]
+    fn a_small_move_goes_its_way_whatever_was_measured_since_the_press() {
+        let (view, start) = (px(600.0), px(22_000.0));
+        let pressed = px(20_000.0) / (px(80_000.0) - view);
+        let press = (pressed, start);
+        let at = |thumb: f32| offset_at(thumb, press, press, px(110_000.0) - view);
+        assert_eq!(at(pressed), start, "back where it was pressed");
+        assert!(at(pressed - 0.001) < start && at(pressed - 0.001) > start - px(200.0), "{:?}", at(pressed - 0.001));
+        assert!(at(pressed + 0.001) > start && at(pressed + 0.001) < start + px(200.0), "{:?}", at(pressed + 0.001));
+    }
+
+    /// The page is at 2000 px with the thumb at 0.125, pressed at 0.5 and
+    /// 6000 px: a move goes on from the page up to the press, beyond it from
+    /// the press.
+    #[test]
+    fn a_move_goes_toward_the_next_fixed_place() {
+        let (page, press, end) = ((0.125, px(2_000.0)), (0.5, px(6_000.0)), px(10_000.0));
+        assert_eq!(offset_at(0.0625, page, press, end), px(1_000.0), "toward the top");
+        assert_eq!(offset_at(0.3125, page, press, end), px(4_000.0), "toward the press");
+        assert_eq!(way(0.5, page, press, end), (px(6_000.0), px(0.0)), "at the press");
+        assert_eq!(offset_at(0.75, page, press, end), px(8_000.0), "past the press");
+        assert_eq!(offset_at(1.0, page, press, end), end);
     }
 
     #[test]
