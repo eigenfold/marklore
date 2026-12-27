@@ -135,20 +135,24 @@ impl TableSorts {
     /// Called with each new revision of the note (`Editor::bump_rev`): a sort
     /// stays with its table while that has the text that was sorted. As many
     /// tables of that text as before are the same ones, in the same order.
-    /// With more or fewer it is the one at the old place; when that is
-    /// another table now, the sort ends, and an undo does not bring it back
-    /// (Electron draws a changed table anew).
+    /// With more or fewer nothing tells which of them was sorted, and their
+    /// sorts end; an undo does not bring them back (Electron draws a changed
+    /// table anew).
     pub(crate) fn follow(&mut self, doc: &Document) {
+        if self.sorted.is_empty() {
+            return;
+        }
+        let sorted: Vec<_> = std::mem::take(&mut self.sorted).into_iter().collect();
+        let tables = tables_of(doc, sorted.iter().map(|(_, sort)| sort.text.as_str()));
         let mut changed = false;
-        for (path, sort) in std::mem::take(&mut self.sorted) {
-            let tables = tables_of(doc, &sort.text);
-            let nth = if tables.len() == sort.of { Some(sort.nth) } else { tables.iter().position(|at| *at == path) };
-            let Some(nth) = nth else {
+        for ((path, sort), mut tables) in sorted.into_iter().zip(tables) {
+            if tables.len() != sort.of {
                 changed = true;
                 continue;
-            };
-            changed |= tables[nth] != path;
-            self.sorted.insert(tables[nth].clone(), Sort { nth, of: tables.len(), ..sort });
+            }
+            let now = tables.swap_remove(sort.nth);
+            changed |= now != path;
+            self.sorted.insert(now, sort);
         }
         if changed {
             self.version += 1;
@@ -160,7 +164,7 @@ impl TableSorts {
     fn set(&mut self, doc: &Document, path: &TextPath, text: String, rows: Option<SortedTable>) {
         self.sorted.remove(path);
         if let Some(rows) = rows {
-            let tables = tables_of(doc, &text);
+            let tables = tables_of(doc, [text.as_str()].into_iter()).remove(0);
             if let Some(nth) = tables.iter().position(|at| at == path) {
                 self.sorted.insert(path.clone(), Sort { text, nth, of: tables.len(), rows: Rc::new(rows) });
             }
@@ -169,16 +173,27 @@ impl TableSorts {
     }
 }
 
-/// Where the tables written as `text` are, in the order of the note.
-fn tables_of(doc: &Document, text: &str) -> Vec<TextPath> {
-    let mut tables = Vec::new();
+#[cfg(test)]
+thread_local! {
+    /// The blocks `tables_of` looked at.
+    static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the tables written as each of `texts` are, in the order of the note,
+/// from going through it once.
+fn tables_of<'a>(doc: &Document, texts: impl Iterator<Item = &'a str>) -> Vec<Vec<TextPath>> {
+    let mut tables: Vec<_> = texts.map(|text| (text, Vec::new())).collect();
     walk_blocks(doc, |path, block, _| {
-        if matches!(block, Block::Raw { kind: RawKind::Table, source } if source == text) {
-            tables.push(path.clone());
+        #[cfg(test)]
+        LOOKED_AT.set(LOOKED_AT.get() + 1);
+        if let Block::Raw { kind: RawKind::Table, source } = block {
+            for (_, at) in tables.iter_mut().filter(|(text, _)| source == text) {
+                at.push(path.clone());
+            }
         }
         None::<()>
     });
-    tables
+    tables.into_iter().map(|(_, at)| at).collect()
 }
 
 pub(crate) fn source_of<'a>(doc: &'a Document, table: &TextPath) -> Option<&'a str> {
@@ -348,7 +363,7 @@ mod tests {
     const NAMES: &str = "| N |\n| --- |\n| c |\n| a |\n| b |\n";
     const OTHER: &str = "| M |\n| --- |\n| z |\n| x |\n| y |\n";
 
-    /// Shows the table `NAMES` at block `at` sorted.
+    /// Shows the table at block `at` sorted.
     fn sort_names(sorts: &mut TableSorts, doc: &Document, at: usize) {
         let path = TextPath::top(at);
         let text = source_of(doc, &path).expect("the table").to_string();
@@ -388,23 +403,46 @@ mod tests {
     #[test]
     fn a_sort_does_not_go_to_a_table_of_the_same_text() {
         let both = Document::open(&format!("{NAMES}\n{NAMES}"));
-        for (at, other) in [(0, 1), (1, 0)] {
+        for at in [0, 1] {
             let mut sorts = TableSorts::default();
             sort_names(&mut sorts, &both, at);
             // With a paragraph before them both have another place.
             assert_eq!(sorted(&Document::open(&format!("Text\n\n{NAMES}\n{NAMES}")), &mut sorts), [TextPath::top(at + 1)]);
             assert_eq!(sorted(&both, &mut sorts), [TextPath::top(at)]);
-            // A letter in the other one, and back again.
-            let mut tables = [NAMES; 2];
-            tables[other] = OTHER;
-            assert_eq!(sorted(&Document::open(&tables.join("\n")), &mut sorts), [TextPath::top(at)]);
-            assert_eq!(sorted(&both, &mut sorts), [TextPath::top(at)]);
-            // A letter in the sorted one: neither is sorted then.
-            let mut tables = [NAMES; 2];
-            tables[at] = OTHER;
-            assert!(sorted(&Document::open(&tables.join("\n")), &mut sorts).is_empty());
-            assert!(sorted(&both, &mut sorts).is_empty());
+            // A letter in either, either deleted or a copy pasted: which one
+            // was sorted is not known then, and neither is, nor after an undo.
+            for changed in [
+                format!("{OTHER}\n{NAMES}"),
+                format!("{NAMES}\n{OTHER}"),
+                NAMES.to_string(),
+                format!("{NAMES}\n{NAMES}\n{NAMES}"),
+            ] {
+                sort_names(&mut sorts, &both, at);
+                assert_eq!(sorted(&both, &mut sorts), [TextPath::top(at)]);
+                let version = sorts.version();
+                assert!(sorted(&Document::open(&changed), &mut sorts).is_empty(), "{changed}");
+                assert_eq!(sorts.version(), version + 1);
+                assert!(sorted(&both, &mut sorts).is_empty(), "{changed}");
+            }
         }
+    }
+
+    /// Two tables of one text both sorted, and one of another text: each
+    /// keeps its own sort, and following them goes through the note once.
+    #[test]
+    fn all_sorts_follow_in_one_pass() {
+        let mut sorts = TableSorts::default();
+        LOOKED_AT.set(0);
+        assert!(sorted(&Document::open(NAMES), &mut sorts).is_empty());
+        assert_eq!(LOOKED_AT.get(), 0);
+        let doc = Document::open(&format!("{NAMES}\n{NAMES}\n{OTHER}"));
+        for at in 0..3 {
+            sort_names(&mut sorts, &doc, at);
+        }
+        let moved = Document::open(&format!("Text\n\n{NAMES}\n{NAMES}\n{OTHER}"));
+        LOOKED_AT.set(0);
+        assert_eq!(sorted(&moved, &mut sorts), [1, 2, 3].map(TextPath::top));
+        assert_eq!(LOOKED_AT.get(), moved.blocks.len());
     }
 
     /// A sorted table moves up and another takes its place: what is drawn is

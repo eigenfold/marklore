@@ -131,7 +131,7 @@ struct Segment {
     width: Pixels,
     wrap: Wrap,
     /// The pieces that can make their line taller, as `line_vertical_extents`
-    /// takes them, by their place in the text.
+    /// takes them, by their place in the text and in its order.
     tall: Vec<(Range<usize>, (Pixels, Pixels, Pixels, bool))>,
 }
 
@@ -155,9 +155,11 @@ impl TextWraps {
         let mut y = px(0.0);
         for segment in &self.segments {
             let lines = if segment.width <= width { vec![Range { start: 0, end: segment.wrap.len }] } else { segment.wrap.lines(width) };
+            let mut tall = &segment.tall[..];
             for line in lines {
-                let tall = segment.tall.iter().filter(|(r, _)| r.start < line.end && line.start < r.end);
-                let (asc, desc) = line_vertical_extents(base_a, base_d, half, tall.map(|&(_, piece)| piece));
+                tall = &tall[tall.partition_point(|(r, _)| r.end <= line.start)..];
+                let on_line = tall.iter().take_while(|(r, _)| r.start < line.end);
+                let (asc, desc) = line_vertical_extents(base_a, base_d, half, on_line.map(|&(_, piece)| piece));
                 y = y + asc + desc;
             }
         }
