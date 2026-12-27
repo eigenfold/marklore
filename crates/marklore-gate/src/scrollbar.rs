@@ -175,10 +175,19 @@ impl Scrollbar {
     /// drawn again, or the thumb keeps its held look.
     pub fn cancel(&self, list: &ListState) -> bool {
         self.track.set(None);
+        let held = self.release(list);
+        if held {
+            self.cancels.set(self.cancels.get().wrapping_add(1));
+        }
+        held
+    }
+
+    /// The thumb is held no more, nor the list for it. Whether it was.
+    fn release(&self, list: &ListState) -> bool {
         let held = self.held.take().is_some();
         if held {
+            list.release_place();
             set_overdraw(list, px(OVERDRAW));
-            self.cancels.set(self.cancels.get().wrapping_add(1));
         }
         held
     }
@@ -207,8 +216,7 @@ impl Scrollbar {
         if smooth.is_animating() {
             self.held.set(Some(Grab { down: false, ..g }));
         } else {
-            self.held.set(None);
-            set_overdraw(list, px(OVERDRAW));
+            self.release(list);
         }
     }
 
@@ -236,7 +244,7 @@ impl Scrollbar {
     /// The thumb pressed halfway down the track, the page following it.
     pub(crate) fn hold_for_test(&self, list: &ListState, smooth: &SmoothScroller) {
         set_overdraw(list, px(0.0));
-        smooth.hold_thumb(0.5, false);
+        smooth.hold_thumb(0.5);
         self.held.set(Some(Grab {
             dy: px(0.0),
             h: px(40.0),
@@ -276,30 +284,13 @@ impl gpui::Render for ScrollbarView {
                     sb.cancel(&list);
                     grab = None;
                 }
-                let max_scroll = (content - view).max(px(0.0));
-                if grab.is_some_and(|g| g.down && g.f >= 1.0)
-                    && !following.is_animating()
-                    && delta.is_some_and(|d| d >= px(-SCROLL_EPS))
-                    && following.drag_same_rows(&list)
-                    && max_scroll - offset > px(SCROLL_EPS)
-                {
-                    list.scroll_to_end();
-                    let scrolled_view = following.scrolled_view_id();
-                    window.on_next_frame(move |_, cx| {
-                        cx.notify(view_id);
-                        if let Some(v) = scrolled_view {
-                            cx.notify(v);
-                        }
-                    });
-                }
                 if grab.is_some_and(|g| !g.down) {
                     if following.is_animating() {
                         // The glide may end without a scroll that draws this again.
                         window.on_next_frame(move |_, cx| cx.notify(view_id));
                     } else {
                         // Let go and settled: the estimate has the thumb again.
-                        sb.held.set(None);
-                        set_overdraw(&list, px(OVERDRAW));
+                        sb.release(&list);
                         grab = None;
                     }
                 }
@@ -338,9 +329,7 @@ impl gpui::Render for ScrollbarView {
             move |bounds, state, window, cx| {
                 let sb = sb2;
                 let Some((top, h, f, hitbox)) = state else {
-                    if sb.held.take().is_some() {
-                        set_overdraw(&list2, px(OVERDRAW));
-                    }
+                    sb.release(&list2);
                     return;
                 };
                 window.set_cursor_style(gpui::CursorStyle::Arrow, &hitbox);
@@ -404,22 +393,20 @@ impl gpui::Render for ScrollbarView {
                             down: true,
                             glide: 0,
                         };
-                        smooth.hold_thumb(
-                            if on_thumb {
-                                // As a move back to this point will count it.
-                                g.under(ev.position.y, bounds)
-                            } else {
-                                // The press names a place in the whole page, so the
-                                // page counts from where it is in the whole.
-                                let (offset, content, view) = estimated_metrics(&list);
-                                advance_fraction(None, 0.0, f32::from(offset), f32::from(content), f32::from(view))
-                            },
-                            !on_thumb,
-                        );
+                        // As a move back to this point will count it.
+                        let thumb = g.under(ev.position.y, bounds);
                         if on_thumb {
+                            smooth.hold_thumb(thumb);
                             sb.held.set(Some(Grab { glide: smooth.generation(), ..g }));
                             cx.notify(view_id);
                         } else {
+                            // The press names a place in the whole page, so the
+                            // page counts from where it is in the whole.
+                            let (offset, content, view) = estimated_metrics(&list);
+                            smooth.hold_track(
+                                thumb,
+                                advance_fraction(None, 0.0, f32::from(offset), f32::from(content), f32::from(view)),
+                            );
                             sb.follow(g, ev.position.y, bounds, &smooth, view_id, window, cx);
                         }
                     }
