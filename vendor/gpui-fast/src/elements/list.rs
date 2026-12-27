@@ -74,6 +74,9 @@ pub(crate) struct StateInner {
     pub(crate) last_padding: Option<Edges<Pixels>>,
     pub(crate) items: SumTree<ListItem>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
+    /// marklore: the place a scrollbar was pressed at. Every rule that keeps
+    /// `scroll_anchor` where it is while items are measured anew keeps this too.
+    pub(crate) held: Option<ScrollAnchor>,
     pub(crate) alignment: ListAlignment,
     overdraw: Pixels,
     reset: bool,
@@ -103,6 +106,26 @@ pub(crate) struct ScrollAnchor {
     pub(crate) pending_end: bool,
 }
 
+impl ScrollAnchor {
+    fn at(position: ListOffset) -> Self {
+        Self {
+            position,
+            pending: None,
+            provisional: false,
+            pending_end: false,
+        }
+    }
+
+    /// marklore: the way up past items of unknown height that a scroll left to
+    /// the next layout.
+    fn space_above(&self) -> Pixels {
+        match self.pending {
+            Some(PendingScroll::Above { space }) => space,
+            _ => px(0.),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PendingScroll {
     Absolute(Pixels),
@@ -113,6 +136,18 @@ pub(crate) enum PendingScroll {
     Above { space: Pixels },
 }
 
+impl PendingScroll {
+    /// marklore: how far down an item `height` tall the place is.
+    fn offset_in(self, height: Pixels) -> Pixels {
+        match self {
+            PendingScroll::Absolute(offset) => offset.min(height),
+            PendingScroll::Proportional(fraction) => height * fraction,
+            PendingScroll::Reveal { .. } | PendingScroll::Above { .. } => px(0.),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum ScrollAnchorMode {
     Absolute,
     Proportional,
@@ -135,11 +170,17 @@ pub(crate) enum FollowState {
     Tail {
         is_following: bool,
     },
+    /// marklore: a scrollbar's thumb holds a list that does not follow its
+    /// tail at its end ([`ListState::hold_end`]).
+    HeldEnd,
 }
 
 impl FollowState {
     fn is_following(&self) -> bool {
-        matches!(self, FollowState::Tail { is_following: true })
+        matches!(
+            self,
+            FollowState::Tail { is_following: true } | FollowState::HeldEnd
+        )
     }
 
     fn has_stopped_following(&self) -> bool {
@@ -161,10 +202,24 @@ impl FollowState {
     }
 
     fn stop_following(&mut self) {
-        if let FollowState::Tail { is_following: true } = self {
-            *self = FollowState::Tail {
-                is_following: false,
-            };
+        match self {
+            FollowState::Tail { is_following } => *is_following = false,
+            FollowState::HeldEnd => *self = FollowState::Normal,
+            FollowState::Normal => {}
+        }
+    }
+
+    fn hold_end(&mut self) {
+        match self {
+            FollowState::Normal => *self = FollowState::HeldEnd,
+            FollowState::Tail { is_following } => *is_following = true,
+            FollowState::HeldEnd => {}
+        }
+    }
+
+    fn release_end(&mut self) {
+        if *self == FollowState::HeldEnd {
+            *self = FollowState::Normal;
         }
     }
 }
@@ -343,6 +398,7 @@ impl ListState {
             last_padding: None,
             items: Self::unmeasured_items(item_count, None),
             scroll_anchor: None,
+            held: None,
             alignment,
             overdraw,
             scroll_handler: None,
@@ -449,6 +505,7 @@ impl ListState {
         state.last_laid_out_range = 0..0;
         state.last_retained_range = 0..0;
         state.set_scroll_anchor(None, crate::fast::layers::lists::Scroll::Jump);
+        state.hold(None);
         state.scrollbar_drag_start_height = None;
         state.items = Self::unmeasured_items(count, size_hint);
     }
@@ -510,22 +567,10 @@ impl ListState {
         crate::fast::dependencies::StateVersion::bump(&state.version);
         state.content_gen = state.content_gen.wrapping_add(1);
 
-        if let Some(anchor) = state.scroll_anchor
-            && range.contains(&anchor.position.item_ix)
-        {
-            let pending = match mode {
-                ScrollAnchorMode::Absolute => {
-                    Some(PendingScroll::Absolute(anchor.position.offset_in_item))
-                }
-                ScrollAnchorMode::Proportional => state
-                    .item_fraction(anchor.position, true, None)
-                    .map(PendingScroll::Proportional)
-                    .or(anchor.pending),
-            };
-            if let Some(anchor) = state.scroll_anchor.as_mut() {
-                anchor.pending = pending;
-            }
-        }
+        state.scroll_anchor = state
+            .scroll_anchor
+            .map(|anchor| state.remeasured(anchor, &range, mode));
+        state.held = state.held.map(|held| state.remeasured(held, &range, mode));
 
         // Rebuild the tree, replacing items in the range with
         // Unmeasured copies that keep their focus handles.
@@ -600,6 +645,7 @@ impl ListState {
         state.last_laid_out_range = 0..0;
         state.last_retained_range = 0..0;
         crate::fast::list_measure::forget_reveal(state);
+        state.hold(None);
 
         let mut spliced_count = 0;
         let replacements = focus_handles.into_iter().map(|focus_handle| {
@@ -1038,50 +1084,62 @@ impl ListState {
         (offset, content, bounds.size.height)
     }
 
-    /// marklore: the current scroll place as `(item_ix, fraction_of_height, structure_gen)`.
-    pub fn scroll_place(&self) -> (usize, f32, u64) {
-        let state = self.0.borrow();
-        let top = state.logical_scroll_top();
-        let fraction = match state.scroll_anchor.and_then(|a| a.pending) {
-            Some(PendingScroll::Proportional(f)) => f,
-            _ => state
-                .item_fraction(top, false, Some(state.average_item_height()))
-                .unwrap_or(0.),
+    /// marklore: holds the current scroll place for a scrollbar's thumb, kept
+    /// as the scroll place itself is while items are measured anew, until
+    /// [`Self::release_place`], or until items are spliced or reset.
+    pub fn hold_place(&self) {
+        let state = &mut *self.0.borrow_mut();
+        let place = ScrollAnchor {
+            pending: state.scroll_anchor.and_then(|anchor| anchor.pending),
+            ..ScrollAnchor::at(state.logical_scroll_top())
         };
-        (top.item_ix, fraction, state.structure_gen)
+        state.hold(Some(place));
     }
 
-    /// marklore: the scroll offset of `(item_ix, fraction)`, counted as
-    /// `estimated_scroll_metrics` does, or `None` if the list structure was
-    /// spliced or reset since `structure_gen`.
-    pub fn estimated_offset_of(
-        &self,
-        item_ix: usize,
-        fraction: f32,
-        structure_gen: u64,
-    ) -> Option<Pixels> {
-        let state = self.0.borrow();
-        if structure_gen != state.structure_gen {
-            return None;
-        }
-        let avg = state.average_item_height();
-        let place = state.offset_at_fraction(item_ix, fraction, avg);
-        Some(state.estimated_offset_at(&place, avg))
+    /// marklore: holds the place that is at the estimated `offset` now (see
+    /// `estimated_scroll_metrics`), as [`Self::hold_place`] does.
+    pub fn hold_place_at(&self, offset: Pixels) {
+        let state = &mut *self.0.borrow_mut();
+        let place = ScrollAnchor::at(state.place_at_estimated(offset));
+        let place = state.share_until_measured(place);
+        state.hold(Some(place));
     }
 
-    /// marklore: scroll so `item_ix` begins at `fraction` of its height above
-    /// the viewport, keeping that proportion until the item is measured.
-    pub fn scroll_to_place(&self, item_ix: usize, fraction: f32) {
-        let place = {
-            let state = self.0.borrow();
-            state.offset_at_fraction(item_ix, fraction, state.average_item_height())
+    /// marklore: the scroll offset of the held place, counted as
+    /// `estimated_scroll_metrics` does, or `None` if no place is held.
+    pub fn held_offset(&self) -> Option<Pixels> {
+        let state = self.0.borrow();
+        let held = state.held?;
+        let offset =
+            state.estimated_offset_at(&state.position_of(held), state.average_item_height());
+        Some((offset - held.space_above()).max(px(0.)))
+    }
+
+    /// marklore: scrolls to the held place, if there is one.
+    pub fn scroll_to_held_place(&self) {
+        let state = self.0.borrow();
+        let Some(held) = state.held else {
+            return;
         };
-        self.scroll_to(place);
+        let position = state.position_of(held);
+        drop(state);
+        self.scroll_to(position);
         let mut state = self.0.borrow_mut();
         if let Some(anchor) = state.scroll_anchor.as_mut() {
-            anchor.pending = None;
+            anchor.pending = held.pending;
         }
-        state.keep_fraction_until_measured();
+    }
+
+    /// marklore: keeps the list at its end while items are measured anew, as a
+    /// list that follows its tail is, until it is scrolled away, the place is
+    /// released, or items are spliced or reset.
+    pub fn hold_end(&self) {
+        self.0.borrow_mut().follow_state.hold_end();
+    }
+
+    /// marklore: ends what [`Self::hold_place`] and [`Self::hold_end`] began.
+    pub fn release_place(&self) {
+        self.0.borrow_mut().hold(None);
     }
 
     /// marklore: returns `(delta_since_prev, current_top, current_gen)`.
@@ -1307,21 +1365,91 @@ impl StateInner {
         (height > px(0.)).then(|| (pos.offset_in_item / height).clamp(0., 1.))
     }
 
-    fn offset_at_fraction(&self, item_ix: usize, fraction: f32, avg: Pixels) -> ListOffset {
-        let count = self.items.summary().count;
-        if item_ix >= count {
-            return ListOffset {
-                item_ix: count,
-                offset_in_item: px(0.),
-            };
-        }
-        let (_, _, item) = self.items.find::<Count, _>((), &Count(item_ix), Bias::Right);
+    /// marklore: holds `place` instead of the one held, which ends a hold at
+    /// the end too.
+    fn hold(&mut self, place: Option<ScrollAnchor>) {
+        self.held = place;
+        self.follow_state.release_end();
+    }
+
+    /// marklore: where `anchor` is by the heights known now: an item that
+    /// waits to be measured counts at its last height, or at the average.
+    fn position_of(&self, anchor: ScrollAnchor) -> ListOffset {
+        let ListOffset { item_ix, .. } = anchor.position;
+        let Some(pending) = anchor.pending else {
+            return anchor.position;
+        };
+        let (_, _, item) = self
+            .items
+            .find::<Count, _>((), &Count(item_ix), Bias::Right);
         let height = item
-            .and_then(|item| item.size_hint())
-            .map_or(avg, |s| s.height);
+            .and_then(ListItem::size_hint)
+            .map_or_else(|| self.average_item_height(), |size| size.height);
         ListOffset {
             item_ix,
-            offset_in_item: height * fraction.clamp(0., 1.),
+            offset_in_item: pending.offset_in(height),
+        }
+    }
+
+    /// marklore: `anchor` with nothing pending once its item is measured and
+    /// has a height, as a layout that begins at the item leaves it.
+    fn settled(&self, anchor: ScrollAnchor) -> ScrollAnchor {
+        let position = self.position_of(anchor);
+        match anchor.pending {
+            Some(PendingScroll::Absolute(_) | PendingScroll::Proportional(_))
+                if self.item_fraction(position, true, None).is_some() =>
+            {
+                ScrollAnchor {
+                    position,
+                    pending: None,
+                    ..anchor
+                }
+            }
+            _ => anchor,
+        }
+    }
+
+    /// marklore: `anchor` as the items in `range` are to be measured anew. In
+    /// an item that is not measured yet it keeps the share it was given.
+    fn remeasured(
+        &self,
+        anchor: ScrollAnchor,
+        range: &Range<usize>,
+        mode: ScrollAnchorMode,
+    ) -> ScrollAnchor {
+        if !range.contains(&anchor.position.item_ix) {
+            return anchor;
+        }
+        let anchor = self.settled(anchor);
+        let pending = match (mode, anchor.pending) {
+            (
+                ScrollAnchorMode::Absolute,
+                Some(PendingScroll::Absolute(_) | PendingScroll::Proportional(_)),
+            ) => anchor.pending,
+            (ScrollAnchorMode::Absolute, _) => {
+                Some(PendingScroll::Absolute(anchor.position.offset_in_item))
+            }
+            (ScrollAnchorMode::Proportional, _) => self
+                .item_fraction(anchor.position, true, None)
+                .map(PendingScroll::Proportional)
+                .or(anchor.pending),
+        };
+        ScrollAnchor { pending, ..anchor }
+    }
+
+    /// marklore: `anchor` as every item is to reflow at another width while
+    /// its height stays as an estimate: it keeps the same fraction of its item
+    /// above the viewport, as `remeasure` does.
+    pub(crate) fn reflowed(&self, anchor: ScrollAnchor) -> ScrollAnchor {
+        let anchor = self.settled(anchor);
+        if anchor.pending.is_some() || anchor.provisional || anchor.pending_end {
+            return anchor;
+        }
+        ScrollAnchor {
+            pending: self
+                .item_fraction(anchor.position, false, None)
+                .map(PendingScroll::Proportional),
+            ..anchor
         }
     }
 
@@ -1390,31 +1518,33 @@ impl StateInner {
     /// marklore: the way up past items of unknown height that a scroll left to
     /// the next layout.
     fn space_above(&self) -> Pixels {
-        match self.scroll_anchor.and_then(|anchor| anchor.pending) {
-            Some(PendingScroll::Above { space }) => space,
-            _ => px(0.),
-        }
+        self.scroll_anchor
+            .map_or(px(0.), |anchor| anchor.space_above())
     }
 
-    /// marklore: the scroll top was put into an item by a height that is not
+    fn keep_fraction_until_measured(&mut self) {
+        self.scroll_anchor = self
+            .scroll_anchor
+            .map(|anchor| self.share_until_measured(anchor));
+    }
+
+    /// marklore: `anchor` was put into an item by a height that is not
     /// measured: the next layout keeps it as far down that item in proportion,
     /// as `remeasure` does. The same distance could be past the item's end,
     /// below the place a scroll up came from.
-    fn keep_fraction_until_measured(&mut self) {
-        let Some(anchor) = self.scroll_anchor.filter(|anchor| anchor.pending.is_none()) else {
-            return;
-        };
+    fn share_until_measured(&self, anchor: ScrollAnchor) -> ScrollAnchor {
         let (_, _, item) = self
             .items
             .find::<Count, _>((), &Count(anchor.position.item_ix), Bias::Right);
-        if item.is_none_or(|item| item.size().is_some()) {
-            return;
+        if anchor.pending.is_some() || item.is_none_or(|item| item.size().is_some()) {
+            return anchor;
         }
         let avg = self.average_item_height();
-        if let Some(fraction) = self.item_fraction(anchor.position, false, Some(avg))
-            && let Some(anchor) = self.scroll_anchor.as_mut()
-        {
-            anchor.pending = Some(PendingScroll::Proportional(fraction));
+        ScrollAnchor {
+            pending: self
+                .item_fraction(anchor.position, false, Some(avg))
+                .map(PendingScroll::Proportional),
+            ..anchor
         }
     }
 
@@ -1603,10 +1733,8 @@ impl StateInner {
                     .map(PendingScroll::Proportional),
             });
         self.scroll_anchor = Some(ScrollAnchor {
-            position,
             pending,
-            provisional: false,
-            pending_end: false,
+            ..ScrollAnchor::at(position)
         });
     }
 
@@ -1750,8 +1878,9 @@ impl StateInner {
                 {
                     anchor.pending = None;
                     scroll_top.offset_in_item = match pending {
-                        PendingScroll::Absolute(offset) => offset.min(element_size.height),
-                        PendingScroll::Proportional(fraction) => element_size.height * fraction,
+                        PendingScroll::Absolute(_) | PendingScroll::Proportional(_) => {
+                            pending.offset_in(element_size.height)
+                        }
                         PendingScroll::Reveal { space_above } => {
                             let offset =
                                 reveal_offset(element_size.height, available_height, padding);
