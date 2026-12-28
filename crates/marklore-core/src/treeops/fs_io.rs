@@ -2922,9 +2922,9 @@ pub(super) fn create_entry_in(
     let full = if is_folder {
         safe_base(trimmed, 120)
     } else {
-        let ext = note_extension(trimmed).unwrap_or(".md");
-        let title = base_name(trimmed);
-        safe_file_name(title, ext, 120)
+        let ext = note_extension(trimmed);
+        let title = &trimmed[..trimmed.len() - ext.map_or(0, str::len)];
+        safe_file_name(title, ext.unwrap_or(".md"), 120)
     };
     if full.is_empty() {
         return Err(t("名称不能为空").to_string());

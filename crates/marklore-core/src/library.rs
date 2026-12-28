@@ -8,7 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::i18n::{t, tf};
-use crate::treeops::{FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with};
+use crate::treeops::{
+    FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, is_markdown_path,
+};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -96,11 +98,6 @@ fn note(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
-pub fn is_note_path(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| crate::index_list::is_note_name(&name.to_string_lossy()))
-}
-
 pub fn link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -160,7 +157,7 @@ pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String>
 pub fn read_note(root: &Path, path: &Path) -> io::Result<String> {
     let relative = relative_to_root(root, path).map_err(io::Error::other)?;
     let path = resolve(root, &relative)?;
-    if !is_note_path(&path) || !path.is_file() {
+    if !is_markdown_path(&path) || !path.is_file() {
         return Err(io::Error::other("expected a Markdown note"));
     }
     read_text_capped(&path)
@@ -1144,7 +1141,7 @@ fn folder_item_count(folder: &Path) -> Option<usize> {
         if link(&meta) {
             continue;
         }
-        if meta.is_dir() || (meta.is_file() && crate::index_list::is_note_name(&name)) {
+        if meta.is_dir() || (meta.is_file() && is_markdown_path(&name)) {
             count += 1;
         }
     }
@@ -1203,7 +1200,7 @@ fn list_with_diffs_and_extras_with_meta(
         let is_file = meta.is_file();
         let is_md = is_file && note(&path);
         let diff = is_file && other_formats && crate::diffview::is_diff_name(&name);
-        let is_extra_note = is_file && !is_md && !diff && crate::index_list::is_note_name(&name);
+        let is_extra_note = is_file && !is_md && !diff && is_markdown_path(&name);
         if link(&meta) || !(is_dir || is_md || diff || is_extra_note) {
             continue;
         }
@@ -2489,10 +2486,10 @@ mod tests {
             "alt.mdown",
             "short.mkd",
         ] {
-            assert!(is_note_path(Path::new(name)), "expected note: {name}");
+            assert!(is_markdown_path(name), "expected note: {name}");
         }
         for name in ["pic.png", "main.rs", "data.json", "fix.diff", "fix.patch", "README", "a.md.bak"] {
-            assert!(!is_note_path(Path::new(name)), "expected non-note: {name}");
+            assert!(!is_markdown_path(name), "expected non-note: {name}");
         }
 
         let dir = std::env::temp_dir().join(format!("marklore-lib-nonmd-read-{}", std::process::id()));

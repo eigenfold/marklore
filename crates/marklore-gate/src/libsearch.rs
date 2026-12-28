@@ -121,17 +121,6 @@ fn bare(name: &str) -> &str {
     name
 }
 
-/// Bare filename for outside-folder matching (`desktop/name-walk.mjs`).
-fn bare_note_name(name: &str) -> &str {
-    let lower = name.to_ascii_lowercase();
-    for ext in [".md", ".markdown", ".mdown", ".mkd"] {
-        if lower.ends_with(ext) {
-            return &name[..name.len() - ext.len()];
-        }
-    }
-    name
-}
-
 /// Filename hits outside the library (`library.js` `outsideLibrary` + `name-walk.mjs`).
 pub(crate) fn match_outside_files(
     files: &[PathBuf],
@@ -147,7 +136,7 @@ pub(crate) fn match_outside_files(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let bare_lower = bare_note_name(name).to_lowercase();
+        let bare_lower = marklore_core::treeops::base_name(name).to_lowercase();
         if !terms.iter().all(|t| bare_lower.contains(t.as_str())) {
             continue;
         }

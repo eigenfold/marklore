@@ -45,17 +45,6 @@ pub(super) fn is_skipped_dir_name(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "node_modules" | "__pycache__" | "site-packages")
 }
 
-pub(super) fn is_unify_note_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            ["md", "markdown", "mdown", "mkd"]
-                .iter()
-                .any(|k| ext.eq_ignore_ascii_case(k))
-        })
-}
-
 pub(super) fn is_numbered_form(item_name: &str, base: &str, ext: &str) -> bool {
     let lower_item = item_name.to_lowercase();
     let lower_base = base.to_lowercase();
@@ -162,7 +151,7 @@ pub fn plan_unify(
             if library::link(meta)
                 || !meta.is_file()
                 || name.starts_with('.')
-                || !is_unify_note_name(name)
+                || !is_note_file(name)
                 || is_index_name(name)
             {
                 continue;

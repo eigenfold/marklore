@@ -1081,7 +1081,7 @@ pub fn pasted_link(text: &str, current_path: &Path) -> Option<String> {
         [b'/', d, b':', ..] if d.is_ascii_alphabetic() => &decoded[1..],
         _ => decoded.as_str(),
     };
-    if !crate::imginsert::is_markdown_path(Path::new(target)) {
+    if !crate::treeops::is_markdown_path(target) {
         return None;
     }
     let same = target.replace('\\', "/").to_lowercase() == current.replace('\\', "/").to_lowercase();

@@ -663,7 +663,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 child
                     .title
                     .clone()
-                    .unwrap_or_else(|| index_list::title_for(&child.name).to_string())
+                    .unwrap_or_else(|| treeops::base_name(&child.name).to_string())
             };
             let href = index_list::href_for(&child.name, is_folder);
             let ix_id = if scope.is_empty() {

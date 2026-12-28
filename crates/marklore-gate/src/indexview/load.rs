@@ -359,7 +359,7 @@ pub(super) fn list_folder_sync(
                 excerpt: None,
                 page_count,
             });
-        } else if meta.is_file() && index_list::is_note_name(&name) {
+        } else if meta.is_file() && treeops::is_markdown_path(&name) {
             let lower = name.to_lowercase();
             let need_meta = read_meta_names.is_none_or(|set| set.contains(&lower));
             let need_excerpt = need_meta

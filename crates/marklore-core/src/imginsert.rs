@@ -27,8 +27,6 @@ pub const MAX_DROPPED_FILES: usize = 100;
 
 /// Allowed image extensions (lowercase, without leading dot).
 pub const ALLOWED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
-/// Allowed Markdown / text extensions for non-image drops (`desktop/files.mjs` `markdownPath`).
-pub const MARKDOWN_EXTS: &[&str] = &["md", "markdown", "mdown", "mkd", "txt"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedImage {
@@ -39,13 +37,6 @@ pub struct ImportedImage {
 /// Whether `path` has a supported image extension (case-insensitive).
 pub fn is_image_path(path: &Path) -> bool {
     normalized_image_ext(path).is_some()
-}
-
-/// Whether `path` has a supported Markdown / text extension (case-insensitive).
-pub fn is_markdown_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| MARKDOWN_EXTS.iter().any(|allowed| allowed.eq_ignore_ascii_case(e)))
 }
 
 /// Returns the normalized lowercase `.ext` if `path` has an allowed image extension.
@@ -432,6 +423,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::treeops::is_markdown_path;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("marklore-imgins-{tag}-{}", generate_uuid_v4()));

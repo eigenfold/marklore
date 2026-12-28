@@ -679,14 +679,7 @@ fn title(name: &str, dirty: bool, width: f32) -> String {
         initial.extend(name.trim().chars().take(1));
         return initial;
     }
-    let mut shown = name;
-    if width <= css::NARROW {
-        if let Some((stem, ext)) = name.rsplit_once('.') {
-            if ["md", "markdown", "mdown", "mkd", "txt"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
-                shown = stem;
-            }
-        }
-    }
+    let shown = if width <= css::NARROW { marklore_core::treeops::base_name(name) } else { name };
     format!("{}{shown}", if dirty { "● " } else { "" })
 }
 

@@ -11,6 +11,7 @@ use std::sync::RwLock;
 use crate::doc::Document;
 use crate::library;
 use crate::model::{Block, RawKind};
+use crate::treeops::{base_name, is_markdown_path};
 
 const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 
@@ -89,17 +90,6 @@ pub struct IndexEntry {
 
 fn is_index_name(name: &str) -> bool {
     INDEX_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
-}
-
-fn base_name(name: &str) -> &str {
-    for ext in [".markdown", ".mdown", ".mkd", ".md", ".txt"] {
-        if let Some(end) = name.len().checked_sub(ext.len()) {
-            if end > 0 && name.get(end..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext)) {
-                return &name[..end];
-            }
-        }
-    }
-    name
 }
 
 fn unescape_title(text: &str) -> String {
@@ -1181,11 +1171,7 @@ fn read_folder_input(root: &Path, folder: &Path) -> Option<FolderInput> {
             continue;
         }
         let is_dir = meta.is_dir();
-        let is_note = meta.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd" | "txt"));
+        let is_note = meta.is_file() && is_markdown_path(&path);
         if !is_dir && !is_note {
             continue;
         }

@@ -492,7 +492,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
         && resolved
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(index_list::is_note_name)
+            .is_some_and(treeops::is_markdown_path)
     {
         let display = resolved
             .file_name()
@@ -1582,14 +1582,6 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
     cx.notify();
 }
 
-pub(super) fn note_ext_for(typed: &str) -> Option<&'static str> {
-    let lower = typed.trim().to_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd", ".txt"]
-        .into_iter()
-        .find(|ext| lower.ends_with(ext))
-}
-
-
 pub(super) fn remap_byte_offset(offset: usize, change: &index_list::TextChange) -> Option<usize> {
     if offset < change.from {
         Some(offset)
@@ -1800,7 +1792,7 @@ pub(super) fn parse_missing_create_target(href: &str) -> Option<MissingCreateTar
     match (parts.next(), parts.next()) {
         (None, None) => {
             treeops::validate_single_child_name(first).ok()?;
-            if index_list::is_note_name(first) {
+            if treeops::is_markdown_path(first) {
                 Some(MissingCreateTarget::Note {
                     name: first.to_string(),
                 })
@@ -2386,7 +2378,7 @@ fn menu_path(ix: &IndexViewState, slot: usize) -> Option<(PathBuf, bool)> {
         }
         _ => return None,
     };
-    (is_dir || index_list::is_note_name(path.file_name()?.to_str()?)).then(|| (path.clone(), is_dir))
+    (is_dir || treeops::is_markdown_path(&path)).then(|| (path.clone(), is_dir))
 }
 
 fn open_row_menu(

@@ -851,7 +851,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                                         c.title.clone().unwrap_or_else(|| c.name.clone())
                                     } else {
                                         c.title.clone().unwrap_or_else(|| {
-                                            marklore_core::index_list::title_for(&c.name).to_string()
+                                            marklore_core::treeops::base_name(&c.name).to_string()
                                         })
                                     }
                                 })

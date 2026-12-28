@@ -9,8 +9,6 @@
 
 use crate::treeops;
 
-const NOTE_EXTENSIONS: [&str; 5] = [".md", ".markdown", ".mdown", ".mkd", ".txt"];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexLine {
     pub text: String,
@@ -384,23 +382,8 @@ pub fn escape_label(title: &str) -> String {
     out
 }
 
-pub fn title_for(name: &str) -> &str {
-    for ext in NOTE_EXTENSIONS {
-        let end = name.len().saturating_sub(ext.len());
-        if end > 0 && name.get(end..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext)) {
-            return &name[..end];
-        }
-    }
-    name
-}
-
 pub fn href_for(name: &str, folder: bool) -> String {
     treeops::href_for(name, folder)
-}
-
-pub fn is_note_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    NOTE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 pub fn has_short_extension(name: &str) -> bool {
@@ -415,7 +398,7 @@ pub fn has_short_extension(name: &str) -> bool {
 }
 
 pub fn is_attachment(name: &str) -> bool {
-    has_short_extension(name) && !is_note_name(name)
+    has_short_extension(name) && !treeops::is_markdown_path(name)
 }
 
 pub fn link_target(href: &str) -> String {
@@ -530,7 +513,7 @@ pub fn link_folder(href: &str) -> Option<LinkFolder> {
     if parts.last().is_some_and(|p| treeops::is_index_name(p)) {
         parts.pop();
         explicit = true;
-    } else if !explicit && parts.last().is_some_and(|p| is_note_name(p) || is_attachment(p)) {
+    } else if !explicit && parts.last().is_some_and(|p| treeops::is_markdown_path(p) || is_attachment(p)) {
         return None;
     }
     (!parts.is_empty()).then_some(LinkFolder { parts, explicit })

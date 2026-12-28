@@ -18,8 +18,8 @@ use crate::treeops::{
     find_destinations, parse_destination, rewrite_destination, splice_byte_edits, unescape_md_punct,
     DestKind, InlineSpan, RewriteResult,
 };
-// Link targets (`.txt` included) and folder index names, as `treeops` decides them.
-pub use crate::treeops::{is_index_name, is_markdown_path};
+// Which names are notes and folder indexes, as `treeops` decides them.
+pub use crate::treeops::{is_index_name, is_markdown_path, is_note_file};
 
 pub const MAX_FILES: usize = 5000;
 pub const MAX_DIRS: usize = 20000;
@@ -29,18 +29,6 @@ pub const SCAN_BATCH: usize = 200;
 // ---------------------------------------------------------------------------
 // Path, scan rules, and encoding helpers
 // ---------------------------------------------------------------------------
-
-/// Notes read during a library walk (`desktop/scan-rules.mjs::NOTE`: excludes `.txt`).
-pub fn is_note_file(name: &str) -> bool {
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "md" | "markdown" | "mdown" | "mkd"
-    )
-}
 
 fn within_unskipped_root(roots: &[PathBuf], path: &Path) -> bool {
     let p_split = split_str_path(&path.to_string_lossy());
@@ -62,7 +50,7 @@ pub fn is_admitted_note_path(roots: &[PathBuf], excluded: &[String], path: &Path
     let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
         return false;
     };
-    if !is_note_file(&name) || crate::excluded::is_excluded_path(excluded, path) {
+    if !is_note_file(&*name) || crate::excluded::is_excluded_path(excluded, path) {
         return false;
     }
     within_unskipped_root(roots, path)
@@ -263,13 +251,7 @@ pub(crate) fn has_uri_scheme(s: &str) -> bool {
 }
 
 pub fn note_stem(name: &str) -> String {
-    for ext in [".markdown", ".mdown", ".mkd", ".md", ".txt"] {
-        let cut = name.len().wrapping_sub(ext.len());
-        if name.len() >= ext.len() && name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(ext) {
-            return name[..cut].to_string();
-        }
-    }
-    name.to_string()
+    crate::treeops::base_name(name).to_string()
 }
 
 /// Case-insensitive substring match (adapted from Quiet.md `src/search.rs`).

@@ -364,6 +364,32 @@ mod tests {
         }
     }
 
+    /// The names of `marklore-core`'s table of notes, as the AI's library lists and opens them.
+    #[test]
+    fn note_names() -> Result<()> {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        let fixture = setup()?;
+        fs::create_dir(fixture.notes.join("Names"))?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        let mut walked = Vec::new();
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            fs::write(fixture.notes.join("Names").join(row[0]), "x\n")?;
+            let note = format!("Notes/Names/{}", row[0]);
+            let read = call(&mut ai, "read_note", json!({"note": note}));
+            assert_eq!(read["text"] == "x\n", row[2] == "yes", "{note}: {read}");
+            if row[2] == "yes" {
+                walked.push(note);
+            }
+        }
+        let listed = call(&mut ai, "list_notes", json!({"folder": "Notes/Names"}));
+        let mut listed: Vec<_> = listed["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        listed.sort_unstable();
+        walked.sort_unstable();
+        assert_eq!(listed, walked);
+        Ok(())
+    }
+
     #[test]
     fn missing_data_keeps_the_protocol_available_without_starting_a_session() {
         let mut ai = Server::from_store(None, "1", None);

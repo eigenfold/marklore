@@ -547,7 +547,7 @@ impl Shell {
         let mut children: Vec<crate::indexview::FolderChild> = entries
             .iter()
             .chain(extra_notes.iter())
-            .filter(|e| e.directory || marklore_core::index_list::is_note_name(&e.name))
+            .filter(|e| e.directory || marklore_core::treeops::is_markdown_path(&e.name))
             .map(|e| {
                 let heading = (!e.directory && e.label != e.name).then(|| e.label.clone());
                 // A folder's label is its own index's heading (its display name).

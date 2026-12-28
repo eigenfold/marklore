@@ -23,8 +23,9 @@ use marklore_core::edit::{Caret, TextPath};
 use marklore_core::i18n::{t, tf};
 use marklore_core::imginsert::{
     ImportedImage, MAX_CLIPBOARD_PIXELS, MAX_DROPPED_FILES, MAX_IMAGE_BYTES, import_image_bytes,
-    import_image_files, is_image_path, is_markdown_path,
+    import_image_files, is_image_path,
 };
+use marklore_core::treeops::is_markdown_path;
 
 use crate::ctxmenu::{CtxAction, MenuEntry};
 use crate::editor::Editor;

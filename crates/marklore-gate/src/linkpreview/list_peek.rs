@@ -231,7 +231,7 @@ impl ContentsRow {
         library_root: Option<PathBuf>,
         cx: &App,
     ) -> Option<Self> {
-        if !crate::links::is_note_path(path) {
+        if !marklore_core::treeops::is_markdown_path(path) {
             return None;
         }
         let source = PeekSourceKind::ContentsRow { list, key: key.to_string() };

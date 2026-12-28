@@ -12,6 +12,7 @@ use std::{
 use marklore_core::excluded::{excluded_keys, is_excluded_by_keys};
 use marklore_core::i18n::t;
 use marklore_core::paths::{LocalChild, LocalDir, LocalRefusal, resolve_spelling, strip_verbatim_path};
+use marklore_core::treeops::is_note_file;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -88,17 +89,6 @@ const MARKERS: [&str; 2] = ["conda-meta", "pyvenv.cfg"];
 
 pub(crate) fn skipped(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "node_modules" | "__pycache__" | "site-packages")
-}
-
-pub(crate) fn markdown(file: &Path) -> bool {
-    file.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "mdown" | "mkd"
-            )
-        })
 }
 
 /// `file` relative to the library `root`. On Windows letter case is ignored.
@@ -405,7 +395,7 @@ impl Access {
             (Some(library), file)
         };
         // Told by the name alone, before the disk is asked.
-        if !markdown(&file) {
+        if !is_note_file(&file) {
             return Err(format!("{value} is not a Markdown note (.md, .markdown).").into());
         }
         let note = |library: &Library, file: PathBuf| -> Result<Note> {

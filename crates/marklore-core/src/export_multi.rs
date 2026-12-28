@@ -32,9 +32,9 @@ pub use export_folder::{
 use crate::i18n::{t, tf};
 use crate::images::ImageGrants;
 use crate::index_list::scan_index;
-use crate::library::{is_note_path, link, name_order, read_text_capped, read_text_capped_limit};
+use crate::library::{link, name_order, read_text_capped, read_text_capped_limit};
 use crate::properties::{PropKind, read_properties, split_frontmatter_block};
-use crate::treeops::{find_index_file, is_index_name, parse_destination};
+use crate::treeops::{find_index_file, is_index_name, is_markdown_path, parse_destination};
 
 pub const MULTI_WARN_NOTES: usize = 50;
 pub const MULTI_MAX_NOTES: usize = 200;
@@ -382,7 +382,7 @@ fn read_folder_children(folder: &Path, is_root: bool, excluded_keys: &[String]) 
                 path,
                 is_dir: true,
             });
-        } else if meta.is_file() && is_note_path(&path) {
+        } else if meta.is_file() && is_markdown_path(&path) {
             items.push(DirEntryItem {
                 name,
                 path,

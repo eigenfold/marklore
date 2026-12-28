@@ -1338,6 +1338,29 @@ mod suite {
         assert!(ix.folder.as_ref().unwrap().stale);
     }
 
+    /// The names of `marklore-core`'s table of notes, as the index page's listing takes them.
+    #[test]
+    fn note_names() {
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        let base = std::env::temp_dir().join(format!("mlix_names_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let mut notes = Vec::new();
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            fs::write(base.join(row[0]), "x\n").unwrap();
+            if row[1] == "yes" {
+                notes.push(row[0].to_string());
+            }
+        }
+        let listed = list_folder_sync(Some(&base), &base, false, None, None, None).unwrap();
+        let mut listed: Vec<String> = listed.items.into_iter().map(|c| c.name).collect();
+        listed.sort();
+        notes.sort();
+        assert_eq!(listed, notes);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn cold_listing_accepts_existing_long_and_spaced_filenames_without_write_rules() {
         let base = std::env::temp_dir().join(format!("mlix3_{}", std::process::id()));

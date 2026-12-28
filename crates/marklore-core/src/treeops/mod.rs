@@ -54,8 +54,9 @@ pub use move_undo::{
     undo_last_move_recoverable,
 };
 pub use naming::{
-    FrontTitle, INDEX_NAMES, LeadingHeading, MIN_NAME, base_name, check_name, file_matches,
-    front_title, heading_anchor, heading_text, is_markdown_path, leading_heading,
+    FrontTitle, INDEX_NAMES, LeadingHeading, MIN_NAME, NOTE_EXTENSIONS, base_name, check_name,
+    file_matches, front_title, heading_anchor, heading_text, is_markdown_path, is_note_file,
+    leading_heading,
     note_extension, numbered_name, openable_extension, plain_title, safe_base, safe_file_name,
     set_note_name, validate_single_child_name,
 };

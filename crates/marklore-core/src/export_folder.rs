@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::backlinks::{MAX_DIRS, has_uri_scheme, note_stem, path_key};
+use crate::backlinks::{MAX_DIRS, has_uri_scheme, is_note_file, note_stem, path_key};
 use crate::backups::sha256_hex;
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportDestination,
@@ -42,13 +42,6 @@ pub struct FolderExportResult {
     pub warnings: Vec<String>,
     pub total_bytes: u64,
     pub output_dir: PathBuf,
-}
-
-fn is_markdown_note_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
 }
 
 /// Returns `true` if `dir` exists and contains any `.md`/`.markdown`/`.mdown`/`.mkd`
@@ -89,8 +82,7 @@ pub fn dir_contains_markdown_notes(dir: &Path) -> Result<bool, ExportError> {
             if emeta.is_dir() {
                 stack.push(path);
             } else if emeta.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if is_markdown_note_name(&name) {
+                if is_note_file(entry.file_name()) {
                     return Ok(true);
                 }
             }

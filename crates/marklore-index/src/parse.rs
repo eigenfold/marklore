@@ -8,6 +8,7 @@ use crate::paths;
 use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
 use marklore_core::slug::Slugger;
+use marklore_core::treeops::is_markdown_path;
 use std::sync::LazyLock;
 
 const SNIPPET_BEFORE: i64 = 90;
@@ -61,11 +62,6 @@ pub struct Anchor {
     /// Explicit anchors: the section they are in, and the heading they mark.
     pub section: String,
     pub heading: Option<String>,
-}
-
-pub fn markdown_path(p: &str) -> bool {
-    let l = p.to_ascii_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd", ".txt"].iter().any(|e| l.ends_with(e))
 }
 
 /// Inline code keeps its width but cannot hold links.
@@ -349,7 +345,7 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             else {
                 continue;
             };
-            if !target.is_empty() && !markdown_path(&target) {
+            if !target.is_empty() && !is_markdown_path(&target) {
                 continue;
             }
             if target.is_empty() && fragment.is_empty() {
@@ -461,6 +457,17 @@ mod tests {
         let lemma = p.anchors.iter().find(|a| a.id == "hoeffding-lemma").unwrap();
         assert_eq!(lemma.heading.as_deref(), Some("lemma-b7-hoeffdings-lemma"));
         assert!(p.anchors.iter().any(|a| a.id == "setext-heading" && a.level == 2));
+    }
+
+    /// The names of `marklore-core`'s table of notes, as links the index keeps.
+    #[test]
+    fn note_names() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let links = parse_note(&format!("[x]({})\n", row[0]), "note.md").links;
+            assert_eq!(!links.is_empty(), row[1] == "yes", "{}", row[0]);
+        }
     }
 
     #[test]

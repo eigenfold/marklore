@@ -347,16 +347,7 @@ pub(super) fn unescape_index_title(text: &str) -> String {
 }
 
 pub fn title_for(name: &str, folder: bool) -> &str {
-    if folder {
-        return name;
-    }
-    for ext in [".md", ".markdown", ".txt"] {
-        let end = name.len().saturating_sub(ext.len());
-        if end > 0 && name.get(end..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext)) {
-            return &name[..end];
-        }
-    }
-    name
+    if folder { name } else { base_name(name) }
 }
 
 pub(super) fn marker_beside(entry: &IndexEntry, step: usize) -> String {

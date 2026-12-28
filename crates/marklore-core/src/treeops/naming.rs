@@ -5,17 +5,31 @@ use crate::i18n::t;
 
 pub const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 pub const MIN_NAME: usize = 20;
-pub(super) const NOTE_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "txt"];
+/// The extensions of a note, in any letter case: the only such list.
+pub const NOTE_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "txt"];
 
 // ---- Extensions, validation, and note naming (`files.mjs` & `note-names.mjs`) ----
 
-pub fn is_markdown_path(name: &str) -> bool {
-    Path::new(name)
-        .extension()
+fn listed_extension(path: &Path) -> Option<&str> {
+    path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| NOTE_EXTENSIONS.iter().any(|k| ext.eq_ignore_ascii_case(k)))
+        .filter(|ext| NOTE_EXTENSIONS.iter().any(|k| ext.eq_ignore_ascii_case(k)))
 }
 
+/// Whether a file of this name (or at this path) is a note. A file named only
+/// `.md` has no extension, so it is none.
+pub fn is_markdown_path(path: impl AsRef<Path>) -> bool {
+    listed_extension(path.as_ref()).is_some()
+}
+
+/// Notes that a walk of a library reads (`desktop/scan-rules.mjs::NOTE`):
+/// every note but plain text, which opens but is not searched.
+pub fn is_note_file(path: impl AsRef<Path>) -> bool {
+    listed_extension(path.as_ref()).is_some_and(|ext| !ext.eq_ignore_ascii_case("txt"))
+}
+
+/// The note extension a typed or existing name ends in, dot included. Of a
+/// name that is only an extension it leaves nothing: an empty title.
 pub fn note_extension(name: &str) -> Option<&str> {
     let dot = name.rfind('.')?;
     let ext = &name[dot..];
@@ -36,10 +50,11 @@ pub fn openable_extension(name: &str) -> Option<&str> {
     .then_some(ext)
 }
 
+/// A note's name without its extension.
 pub fn base_name(name: &str) -> &str {
     match note_extension(name) {
-        Some(ext) => &name[..name.len() - ext.len()],
-        None => name,
+        Some(ext) if ext.len() < name.len() => &name[..name.len() - ext.len()],
+        _ => name,
     }
 }
 

@@ -84,20 +84,6 @@ fn lower(p: &Path) -> String {
     crate::ai_settings::plain(p).replace('\\', "/").to_lowercase()
 }
 
-fn note_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd", ".txt"].iter().any(|e| lower.ends_with(e))
-}
-
-fn title_for(name: &str) -> String {
-    for ext in [".md", ".markdown", ".mdown", ".mkd", ".txt"] {
-        if name.len() > ext.len() && name.to_lowercase().ends_with(ext) {
-            return name[..name.len() - ext.len()].to_string();
-        }
-    }
-    name.to_string()
-}
-
 /// A link of an index that goes deeper than a direct child ("a/b.md"):
 /// its path under the folder; None for a site, an anchor or a way out.
 fn deeper_path(folder: &Path, href: &str) -> Option<PathBuf> {
@@ -120,7 +106,7 @@ fn deeper_path(folder: &Path, href: &str) -> Option<PathBuf> {
     }
     let decoded = treeops::percent_decode(target).unwrap_or_else(|| target.to_string());
     let parts: Vec<&str> = decoded.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    if parts.is_empty() || parts.contains(&"..") || !note_name(parts[parts.len() - 1]) {
+    if parts.is_empty() || parts.contains(&"..") || !treeops::is_markdown_path(parts[parts.len() - 1]) {
         return None;
     }
     Some(parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
@@ -137,7 +123,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     let entries = library::list(folder, folder)?;
     let items: Vec<&library::Entry> = entries
         .iter()
-        .filter(|e| !treeops::is_index_name(&e.name) && (e.directory || note_name(&e.name)))
+        .filter(|e| !treeops::is_index_name(&e.name) && (e.directory || treeops::is_markdown_path(&e.name)))
         .collect();
     let as_node = |e: &library::Entry, title: Option<&str>| {
         let title = title.filter(|t| !t.trim().is_empty()).map(str::to_string);
@@ -146,7 +132,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             // never by the entry text that lists it.
             Node { kind: Kind::Folder(e.path.clone()), title: e.label.clone(), children: Vec::new(), page_count: e.page_count }
         } else {
-            let own = if e.label != e.name { e.label.clone() } else { title_for(&e.name) };
+            let own = if e.label != e.name { e.label.clone() } else { treeops::base_name(&e.name).to_string() };
             Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new(), page_count: None }
         }
     };
@@ -1994,6 +1980,22 @@ mod tests {
         std::fs::create_dir(root.join("Part2")).unwrap();
         std::fs::write(root.join("Part2").join("Series.md"), "# Series\n").unwrap();
         dir
+    }
+
+    /// The names of `marklore-core`'s table of notes, linked below the folder.
+    #[test]
+    fn note_names() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-names-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            std::fs::write(dir.path().join("a").join(row[0]), "x\n").unwrap();
+            std::fs::write(dir.path().join("_目录.md"), format!("- [x](a/{})\n", row[0])).unwrap();
+            let rows = folder_data(dir.path()).unwrap().rows;
+            assert_eq!(matches!(rows[0].kind, Kind::Note(_)), row[1] == "yes", "{}", row[0]);
+        }
     }
 
     #[test]

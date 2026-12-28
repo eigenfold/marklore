@@ -10,6 +10,7 @@ use std::{
 use marklore_core::{
     collate::locale_compare,
     paths::{LocalChild, LocalDir, LocalKind},
+    treeops::is_note_file,
 };
 use marklore_index::{js::trim, query::parse_query, search};
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     anchors::{line_at, locate_anchor},
     edits::{Edit, MAX_EDITS, unix},
-    library::{Access, Content, Found, Library, Note, in_folder, markdown, parts},
+    library::{Access, Content, Found, Library, Note, in_folder, parts},
     pictures,
     review::{self, Author},
     store::{Result, Store, is_lapsed, now, string, timestamp},
@@ -154,7 +155,7 @@ fn walk(
                 };
                 match kind {
                     LocalKind::Folder => queue.push_back(path),
-                    LocalKind::File if markdown(&path) => {
+                    LocalKind::File if is_note_file(&path) => {
                         let note = library.note_name(&path).expect("walk stays inside library");
                         if visit(Note { file: path, name: note }, &dir, &name) {
                             count += 1;

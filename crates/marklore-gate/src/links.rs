@@ -17,6 +17,7 @@ use marklore_core::edit::{Step, TextPath, block_at};
 use marklore_core::i18n::{t, tf};
 use marklore_core::model::plain;
 use marklore_core::slug::{Slugger, for_each_heading, heading_text, legacy_heading_slug, walk_blocks};
+use marklore_core::treeops::is_markdown_path;
 use marklore_core::{Block, Document, Inline, RawKind};
 
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
@@ -345,15 +346,6 @@ pub fn is_web_url(href: &str) -> bool {
     low.starts_with("http://") || low.starts_with("https://")
 }
 
-pub fn is_note_path(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "md" | "markdown" | "mdown" | "mkd" | "txt"
-        )
-    })
-}
-
 fn has_uri_scheme(s: &str) -> bool {
     let Some((scheme, _)) = s.split_once(':') else {
         return false;
@@ -430,7 +422,7 @@ pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Optio
     }
     let (target, anchor) = split_link(trimmed);
     if target.is_empty() {
-        return (anchor.is_some() && !base_file.as_os_str().is_empty() && is_note_path(base_file))
+        return (anchor.is_some() && !base_file.as_os_str().is_empty() && is_markdown_path(base_file))
             .then(|| (base_file.to_path_buf(), anchor));
     }
     let local = strip_file_drive_prefix(&target);
@@ -439,7 +431,7 @@ pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Optio
     }
     let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
     let path = normalize_path(base_dir, local);
-    is_note_path(&path).then_some((path, anchor))
+    is_markdown_path(&path).then_some((path, anchor))
 }
 
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
@@ -471,7 +463,7 @@ pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
         Some(a) => format!("{target}#{a}"),
         None => target,
     };
-    if !is_note_path(&path) {
+    if !is_markdown_path(&path) {
         if is_blocked_executable(&path) {
             return ResolvedLink::BlockedExecutable { path, display };
         }
@@ -1749,6 +1741,22 @@ pub fn external_link_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names of `marklore-core`'s table of notes, clicked.
+    #[test]
+    fn note_names() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        let dir = std::env::temp_dir().join(format!("marklore-link-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            std::fs::write(dir.join(row[0]), "x\n").unwrap();
+            let opened = resolve_link(&dir.join("main.md"), row[0]);
+            assert_eq!(matches!(opened, ResolvedLink::Note { .. }), row[1] == "yes", "{}: {opened:?}", row[0]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn resolves_web_heading_and_unsupported_links() {
