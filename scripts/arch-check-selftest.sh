@@ -381,6 +381,7 @@ EOF
   cat > "$dl_text/ok comment test.rs" << 'EOF'
 // div().text_size(px(12.0))
 fn from_a_style(s: &TextStyle) -> TextStyle { TextStyle { size: s.size * 0.85, ..s.clone() } }
+fn share(s: &TextStyle) -> Div { let font_size = 0.85; div().text_size(s.size * font_size) }
 fn bytes(note: &mut Note) -> IconData { note.size = 0; IconData { width: 1, size: 4 } }
 fn title(ui: &UiScale) -> InputTextSize {
     InputTextSize::Fixed {
@@ -411,9 +412,13 @@ fn m() { let _ = (div().text_size(style.size), div().text_size(px(12.0))); }
 fn n() -> T { let size = px(12.0); T { font_size: size.into(), ..T::default() } }
 fn o() -> T { let font_size = px(12.0); T { font_size, ..T::default() } }
 fn p() { w.set_text_style(Some(InputTextSize::Fixed { line_height: 16.0, size: 12.0 })); }
+fn q() -> RowLook { RowLook { size: 12.0, line_height, weight, ink } }
+fn r() -> RowLook { let size = 12.0; RowLook { ink, size, line_height } }
+fn s() -> T { let font_size = 12.0; T { font_size, ..T::default() } }
+fn t() -> T { T { font_size: 12.0, ..T::default() } }
 EOF
   dl_lines=()
-  for n in {2..17}; do dl_lines+=("bad forms.rs:$n [text-size]:"); done
+  for n in {2..21}; do dl_lines+=("bad forms.rs:$n [text-size]:"); done
   dl_check design-lint-text-size-forms bad none "$dl_text" "${dl_lines[@]}" '!shell_style.rs:' '!ok comment test.rs:'
 
   # design-lint.sh: a call over several lines, the code after a test item, and files that are tests.

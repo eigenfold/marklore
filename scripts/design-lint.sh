@@ -481,6 +481,19 @@ if [[ -s "$TS_LIST" ]]; then
       }
       return 0
     }
+    # Whether a literal `size` stands beside a `line_height` in one pair of
+    # braces: every type that carries a text size as a number has the two.
+    function sizes_text(    rest, group) {
+      rest = seen
+      while (match(rest, /[{][^{}]*[}]?/)) {
+        group = substr(rest, RSTART + 1, RLENGTH - 1)
+        rest = substr(rest, RSTART + RLENGTH)
+        if (group !~ /(^|,)line_height[:,}]/) continue
+        if (match(group, /(^|,)size:/) && is_num_expr(extract_arg(substr(group, RSTART + RLENGTH), 1))) return 1
+        if (("size" in num_var) && group ~ /(^|,)size[,}]/) return 1
+      }
+      return 0
+    }
     function check_line(s, raw, lno,    arg, name, rhs, hit, tmp, compact) {
       # Track const definitions (numeric or px).
       tmp = trim(s)
@@ -537,13 +550,16 @@ if [[ -s "$TS_LIST" ]]; then
       if (length(seen) > 600) seen = substr(seen, length(seen) - 600)
 
       hit = 0
-      # 1-5. A size given to `.text_size(..)`, to a `font_size`, to a `size`
-      # in pixels (a number alone can be that of a file), or to an input field.
+      # 1-5. A size given to `.text_size(..)`, to a `font_size` (a number in a
+      # variable of that name can be a share), to a `size` in pixels (a number
+      # alone can be that of a file), with a line height, or to an input field.
       if (gives_size("[.]text_size[(]", 1) ||
-          gives_size("(^|[^A-Za-z0-9_])font_size[:=]", 1) ||
+          gives_size("(^|[^A-Za-z0-9_])font_size[:=]", 0) ||
+          gives_size("([{,]font_size:|[.]font_size=)", 1) ||
+          (("font_size" in num_var) && seen ~ /[{,]font_size[,}]/) ||
           gives_size("([.]|(^|[{,(]))size[:=]", 0) ||
           gives_size("set_text_style[(]Some[(]", 1) ||
-          gives_size("InputTextSize::Fixed[{]([^{}]*,)?size:", 1)) hit = 1
+          sizes_text()) hit = 1
       # 6. shape_line(a, <px_expr>, ...), shape_text(a, <px_expr>, ...), shape_ui_line(w, s, <px_expr>, ...)
       if (!hit && match(seen, /shape_(line|text)\([^;]*,/)) {
         tmp = substr(seen, RSTART)
