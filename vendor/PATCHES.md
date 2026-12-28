@@ -217,8 +217,9 @@ gpui-fast crates goes with them.
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore): adds
   `ListState::with_item_height_hints`, `ListState::set_item_height_hints`,
   `ListState::set_live_resize`, `ListState::retained_item_range`, and
-  `ListState::scroll_delta_from` (plus `O(log N)` seek in
-  `scroll_to_estimated_offset` when all items have hints/measurements);
+  `ListState::scroll_delta_from` (plus an `O(log N)` seek in
+  `scroll_to_estimated_offset` by the sum `estimated_offset_at` reads, so that
+  the two agree however many items there are);
   idle measurement walks `fast_unrendered.0` up to `IDLE_HINT_REFINE_LIMIT`
   (256) items so small hinted lists still refine to exact layout heights while
   larger lists only idle-measure items with unknown height (`unknown_count`),

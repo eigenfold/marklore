@@ -654,6 +654,20 @@ mod tests {
         assert_eq!(thumb(px(0.0), px(9_000.0), view, track, held(0.5)).unwrap().0, px(280.0));
     }
 
+    /// However many rows are still counted at the average height.
+    #[test]
+    fn a_place_far_down_unmeasured_rows_is_as_far_down_as_asked() {
+        let list = gpui::ListState::new(50_000, gpui::ListAlignment::Top, px(0.0));
+        super::set_item_height_hints(&list, vec![px(20.09375); 32]);
+        for offset in [px(100.0), px(600_000.0), px(1_000_000.0)] {
+            super::scroll_to_estimated(&list, offset);
+            let (place, ..) = super::estimated_metrics(&list);
+            assert!((place - offset).abs() <= px(0.5), "{place:?}, not {offset:?}");
+        }
+        super::scroll_to_estimated(&list, px(2_000_000.0));
+        assert_eq!(list.logical_scroll_top().item_ix, 50_000);
+    }
+
     #[test]
     fn a_thumb_let_go_gives_the_page_up_to_whatever_scrolls_it_next() {
         let down = held(1.0).unwrap();

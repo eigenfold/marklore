@@ -385,6 +385,12 @@ pub(crate) struct Count(pub(crate) usize);
 #[derive(Clone, Debug, Default)]
 struct Height(Pixels);
 
+/// marklore: an estimated offset, where items of unknown height count at `avg`.
+struct EstimatedHeight {
+    offset: Pixels,
+    avg: Pixels,
+}
+
 impl ListState {
     /// Construct a new list state, for storage on a view.
     ///
@@ -1484,7 +1490,7 @@ impl StateInner {
     fn estimated_content_height(&self, avg: Pixels) -> Pixels {
         let total = self.items.summary();
         let padding = self.last_padding.unwrap_or_default();
-        total.height + avg * total.unknown_count as f32 + padding.top + padding.bottom
+        total.estimated_height(avg) + padding.top + padding.bottom
     }
 
     fn estimated_offset_at(&self, pos: &ListOffset, avg: Pixels) -> Pixels {
@@ -1495,52 +1501,26 @@ impl StateInner {
         }
         let mut cursor = self.items.cursor::<ListItemSummary>(());
         let before: ListItemSummary = cursor.summary(&Count(pos.item_ix), Bias::Right);
-        // marklore: an item waiting to be measured again keeps its last
-        // height in `height` already; only items of unknown height count at
-        // the average (counting every unmeasured one there counted those
-        // twice).
-        before.height + avg * before.unknown_count as f32 + pos.offset_in_item
+        before.estimated_height(avg) + pos.offset_in_item
     }
 
     /// marklore: the place at the estimated `offset`, the reverse of
     /// `estimated_offset_at`.
     fn place_at_estimated(&self, offset: Pixels) -> ListOffset {
-        let total = self.items.summary();
-        let count = total.count;
-        if count == 0 || offset <= px(0.) {
+        if offset <= px(0.) {
             return ListOffset::default();
         }
-        if total.unknown_count == 0 {
-            if offset >= total.height {
-                return ListOffset {
-                    item_ix: count,
-                    offset_in_item: px(0.),
-                };
-            }
-            let mut cursor = self.items.cursor::<ListItemSummary>(());
-            cursor.seek(&Height(offset), Bias::Right);
-            let h = cursor
-                .item()
-                .and_then(|item| item.size_hint())
-                .map_or(px(0.), |s| s.height);
-            return ListOffset {
-                item_ix: cursor.start().count,
-                offset_in_item: (offset - cursor.start().height).max(px(0.)).min(h),
-            };
-        }
         let avg = self.average_item_height();
-        let mut y = px(0.);
-        for (ix, item) in self.items.iter().enumerate() {
-            let h = item.size_hint().map_or(avg, |s| s.height);
-            if y + h > offset || ix + 1 == count {
-                return ListOffset {
-                    item_ix: ix,
-                    offset_in_item: (offset - y).max(px(0.)).min(h),
-                };
-            }
-            y += h;
+        let mut cursor = self.items.cursor::<ListItemSummary>(());
+        cursor.seek(&EstimatedHeight { offset, avg }, Bias::Right);
+        let before = cursor.start();
+        ListOffset {
+            item_ix: before.count,
+            offset_in_item: match cursor.item() {
+                Some(_) => offset - before.estimated_height(avg),
+                None => px(0.),
+            },
         }
-        ListOffset::default()
     }
 
     /// marklore: the way up past items of unknown height that a scroll left to
@@ -2685,6 +2665,15 @@ impl sum_tree::ContextLessSummary for ListItemSummary {
     }
 }
 
+impl ListItemSummary {
+    /// marklore: the height of these items with those of unknown height at
+    /// `avg`. An item waiting to be measured again counts at its last height,
+    /// which `height` holds.
+    fn estimated_height(&self, avg: Pixels) -> Pixels {
+        self.height + avg * self.unknown_count as f32
+    }
+}
+
 impl<'a> sum_tree::Dimension<'a, ListItemSummary> for Count {
     fn zero(_cx: ()) -> Self {
         Default::default()
@@ -2704,6 +2693,12 @@ impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Count {
 impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Height {
     fn cmp(&self, other: &ListItemSummary, _: ()) -> std::cmp::Ordering {
         Ord::cmp(&self.0, &other.height)
+    }
+}
+
+impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for EstimatedHeight {
+    fn cmp(&self, other: &ListItemSummary, _: ()) -> std::cmp::Ordering {
+        Ord::cmp(&self.offset, &other.estimated_height(self.avg))
     }
 }
 
