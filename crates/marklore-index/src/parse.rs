@@ -467,8 +467,10 @@ mod tests {
         for row in table.lines().skip(1) {
             let row: Vec<&str> = row.split('\t').collect();
             let links = parse_note(&format!("[x]({})\n", row[0]), file).links;
-            // `C:/a.md` counts as a path of the note's folder where there are no drives.
-            let inside = links.iter().find(|l| l.target.starts_with(&dir) && !l.target.contains("C:/"));
+            // Only Windows has drives and `\` between folders; elsewhere `C:/a.md` and `\a.md`
+            // name files of the note's folder.
+            let own_name = |target: &str| cfg!(windows) || !target.contains(['\\', ':']);
+            let inside = links.iter().find(|l| l.target.starts_with(&dir) && own_name(&l.target));
             let found = inside.map(|l| (l.target.clone(), l.fragment.clone()));
             let want = (!row[1].is_empty()).then(|| (paths::resolve(&[&dir, row[1]]), row[2].to_string()));
             assert_eq!(found, want, "{}", row[0]);
