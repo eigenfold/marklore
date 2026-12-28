@@ -2585,8 +2585,14 @@ impl Editor {
     /// patches an open draft (Ctrl+Z takes it back); a note with no unsaved
     /// changes is rewritten on disk through the shell's queue, backed up, and
     /// remembered for 撤销上次改名/移动 (note-repair.mjs `apply`).
+    /// `note_path` and `target` are those of the place the note had when the
+    /// dialog was opened: a note that moved since has other links.
     fn repair_links(&mut self, dlg: RepairDialogState, action: RepairAction, cx: &mut Context<Self>) {
         self.commit_pending_source(cx);
+        if self.file != dlg.note_path {
+            self.report_repair_feedback(marklore_core::i18n::t("无效链接"), cx);
+            return;
+        }
         let message = if let RepairAction::Relocate { to } = &action {
             let name = to
                 .file_name()
@@ -2607,7 +2613,7 @@ impl Editor {
             return;
         }
         // The rewriting lists the target's folder, so it runs off the UI
-        // thread; a draft typed in meanwhile is repaired anew as it is then.
+        // thread; a draft typed in or moved meanwhile is asked about anew.
         let doc_rev = self.doc_rev();
         let draft = self.doc.save();
         let (note_path, href, asked) = (dlg.note_path.clone(), dlg.href.clone(), action.clone());
@@ -2618,7 +2624,7 @@ impl Editor {
             let repaired = repair.await;
             let _ = this.update(cx, |ed, cx| {
                 ed.commit_pending_source(cx);
-                if ed.doc_rev() != doc_rev {
+                if ed.file != dlg.note_path || ed.doc_rev() != doc_rev {
                     ed.repair_links(dlg, action, cx);
                     return;
                 }

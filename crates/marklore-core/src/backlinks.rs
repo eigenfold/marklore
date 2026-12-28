@@ -370,7 +370,7 @@ pub fn tidy_snippet(text: &str) -> String {
 /// Returns `None` for a link that points to no note on this computer.
 pub fn resolve_note_link(from: &Path, href: &str) -> Option<(PathBuf, String)> {
     let link = LinkTarget::read(href);
-    let file = link.file(from).filter(|_| link.place == Place::Own || is_markdown_path(&link.path))?;
+    let file = link.file(from).filter(|_| link.names_a_note())?;
     Some((file, link.anchor.unwrap_or_default()))
 }
 
@@ -696,9 +696,10 @@ pub(crate) fn is_escaped(bytes: &[u8], i: usize) -> bool {
 
 /// Removes inline links & images pointing to `target`, keeping link label text
 /// (`desktop/link-rewrite.mjs::unlinkTarget`); None as for `try_rewrite_links`.
-pub fn unlink_target(text: &str, file: &Path, target: &Path) -> Option<RewriteResult> {
+/// `twins`, those of `target`, say as for a relocation which links name it.
+pub fn unlink_target(text: &str, file: &Path, target: &Path, twins: &CaseTwins) -> Option<RewriteResult> {
     let note = split_str_path(&file.to_string_lossy());
-    let want = path_key(target);
+    let want = split_str_path(&target.to_string_lossy());
 
     let mut count = 0;
     let text = edit_lines(text, |text| {
@@ -708,7 +709,7 @@ pub fn unlink_target(text: &str, file: &Path, target: &Path) -> Option<RewriteRe
             .filter(|d| {
                 LinkTarget::found(&text[d.from..d.to], d.kind)
                     .split(&note)
-                    .is_some_and(|to| join_split(&to).to_lowercase() == want)
+                    .is_some_and(|to| twins.names(&to, &want))
             })
             .filter_map(|d| d.inline)
             .collect();
@@ -1005,18 +1006,18 @@ pub fn repair_apply_text(
     action: &RepairAction,
 ) -> Result<RewriteResult, String> {
     let target = repair_link_target(note, href).ok_or_else(|| t("无效链接").to_string())?;
+    // The link names a file that is gone, whatever stands beside it.
+    let twins = CaseTwins::read([&target]);
     let rewritten = match action {
         RepairAction::Relocate { to } => {
             if !to.exists() {
                 return Err(t("目标不在笔记库中，或已不存在").to_string());
             }
-            // The link names a file that is gone, whatever stands beside it.
-            let twins = CaseTwins::read([&target]);
             let moves = [(target.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
             let note = note.to_string_lossy();
             try_rewrite_links(note_text, &note, &note, &moves, &twins, &[])
         }
-        RepairAction::Remove => unlink_target(note_text, note, &target),
+        RepairAction::Remove => unlink_target(note_text, note, &target, &twins),
         RepairAction::Create => return Err("use repair_create_note for create".to_string()),
     };
     rewritten.ok_or_else(|| t("链接相互重叠，未修复").to_string())
@@ -1488,9 +1489,30 @@ mod tests {
         assert_eq!(rw.count, 1);
         assert_eq!(rw.text, "See [Old](./sub/old.md#sec) and `<a href=\"old.md\">` `[x](old.md)`.\n");
 
-        let un = unlink_target(src, &hub, &old).unwrap();
+        let un = unlink_target(src, &hub, &old, &CaseTwins::read([&old])).unwrap();
         assert_eq!(un.count, 1);
         assert_eq!(un.text, "See Old and `<a href=\"old.md\">` `[x](old.md)`.\n");
+    }
+
+    /// A note beside the missing one that is called alike up to letter case is
+    /// another one, for a removal as for a relocation.
+    #[test]
+    fn a_removed_link_is_the_one_a_relocation_would_change() {
+        let (hub, old) = ("/lib/hub.md", "/lib/Old.md");
+        let src = "[a](Old.md) [b](old.md) [c](OLD.md#x) [d](Old.md/x.md)\n";
+        let moves = [(old.to_string(), "/lib/new.md".to_string())];
+        let alone = CaseTwins::read::<&Path>([]);
+        for (twins, moved, removed) in [
+            (alone.clone(), "[a](new.md) [b](new.md) [c](new.md#x) [d](new.md/x.md)\n", "a b c [d](Old.md/x.md)\n"),
+            (
+                alone.with(Path::new("/lib"), "old.md"),
+                "[a](new.md) [b](old.md) [c](new.md#x) [d](new.md/x.md)\n",
+                "a [b](old.md) c [d](Old.md/x.md)\n",
+            ),
+        ] {
+            assert_eq!(try_rewrite_links(src, hub, hub, &moves, &twins, &[]).unwrap().text, moved);
+            assert_eq!(unlink_target(src, Path::new(hub), Path::new(old), &twins).unwrap().text, removed);
+        }
     }
 
     #[test]

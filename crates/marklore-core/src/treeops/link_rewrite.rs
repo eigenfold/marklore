@@ -7,7 +7,8 @@ use crate::backlinks::{
     is_list_item_prefix as is_list_item, join_split, relative_split,
     split_str_path as split_path, SplitPath,
 };
-use crate::linktarget::{LinkTarget, Place, has_drive, in_form_of, path_end};
+use crate::linktarget::{LinkTarget, Place, ends_destination, has_drive, in_form_of, path_and_anchor};
+use crate::properties::front_blanked;
 use super::*;
 
 // ---- Link rewriting (`desktop/link-rewrite.mjs`) ----
@@ -27,7 +28,8 @@ pub fn is_under(p: &str, folder: &str) -> bool {
 }
 
 /// What folders hold, each listed once however many of its entries are asked
-/// about: its names by their lowercase.
+/// about: its names by their lowercase. An operation makes one before it
+/// moves anything and hands it on, so that it asks about one state of the disk.
 #[derive(Default)]
 pub(super) struct Listings(HashMap<PathBuf, HashMap<String, Vec<OsString>>>);
 
@@ -86,18 +88,22 @@ impl CaseTwins {
     /// `read` for entries that are still there: one named with other letter
     /// case than its folder lists is no twin of itself.
     pub fn read_present<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>) -> Self {
-        let mut folders = Listings::default();
+        Self::present(&mut Listings::default(), entries)
+    }
+
+    /// `read_present` from what the operation listed before.
+    pub(super) fn present<P: AsRef<Path>>(folders: &mut Listings, entries: impl IntoIterator<Item = P>) -> Self {
         let spelled: Vec<PathBuf> = entries.into_iter().map(|entry| folders.spelling(entry.as_ref())).collect();
-        Self::listed(spelled, folders)
+        Self::listed(folders, spelled)
     }
 
     /// The twins of `entries` that are gone from their places: moved,
     /// trashed or missing.
     pub fn read<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>) -> Self {
-        Self::listed(entries, Listings::default())
+        Self::listed(&mut Listings::default(), entries)
     }
 
-    fn listed<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>, mut folders: Listings) -> Self {
+    fn listed<P: AsRef<Path>>(folders: &mut Listings, entries: impl IntoIterator<Item = P>) -> Self {
         let mut twins = Vec::new();
         let mut asked = HashSet::new();
         for entry in entries {
@@ -127,6 +133,11 @@ impl CaseTwins {
     /// These twins and those of other moves.
     pub fn extend(&mut self, other: &Self) {
         self.0.extend_from_slice(&other.0);
+    }
+
+    /// Whether `p` names `entry` itself on disk, not something inside it.
+    pub(crate) fn names(&self, p: &SplitPath, entry: &SplitPath) -> bool {
+        p.parts.len() == entry.parts.len() && self.reaches(p, entry)
     }
 
     /// Whether `p` names something at or inside `folder` on disk.
@@ -177,10 +188,10 @@ impl CaseTwins {
 
 /// Whether `a` and `b`, both still there, name one entry: spelled alike, or
 /// with other letter case where the folder does not list both.
-pub(super) fn same_entry(a: &Path, b: &Path) -> bool {
+pub(super) fn same_entry(folders: &mut Listings, a: &Path, b: &Path) -> bool {
     a == b
         || crate::backlinks::same_path(a, b)
-            && CaseTwins::read_present([a]).under(&b.to_string_lossy(), &a.to_string_lossy())
+            && CaseTwins::present(folders, [a]).under(&b.to_string_lossy(), &a.to_string_lossy())
 }
 
 /// Whether the source text of a link would read the mark at `at` in `name` as
@@ -254,11 +265,14 @@ pub struct AnchorMove {
     pub to: String,
 }
 
-fn parse_destination(raw: &str, kind: DestKind) -> (bool, &str, &str) {
+/// Whether `raw` stands in angle brackets, its path, what is behind the path,
+/// and the byte of that where the anchor's name starts.
+fn parse_destination(raw: &str, kind: DestKind) -> (bool, &str, &str, Option<usize>) {
     let angle = raw.starts_with('<') && raw.ends_with('>') && raw.len() >= 2;
     let inner = if angle { &raw[1..raw.len() - 1] } else { raw };
-    let (target, suffix) = inner.split_at(path_end(inner, kind));
-    (angle, target, suffix)
+    let (end, anchor) = path_and_anchor(inner, kind);
+    let (target, suffix) = inner.split_at(end);
+    (angle, target, suffix, anchor.map(|at| at - end))
 }
 
 pub(super) fn strip_quote_prefix(line: &str) -> &str {
@@ -475,7 +489,7 @@ pub(super) fn inline_destination(buf: &[u8], k: usize) -> Option<(usize, usize, 
                 i += 2;
                 continue;
             }
-            if b <= 32 || matches!(b, b'\t' | b'\n' | b'\r') {
+            if ends_destination(char::from(b)) {
                 break;
             }
             if b == b'(' {
@@ -533,8 +547,11 @@ pub(super) fn inline_destination(buf: &[u8], k: usize) -> Option<(usize, usize, 
     Some((from, to, j + 1))
 }
 
+/// Every destination in the text of a note, by its place there. This is the
+/// one search for links to rewrite, repair or compare; the front matter is
+/// text of the properties and holds none.
 pub(crate) fn find_destinations(text: &str) -> Vec<DestMatch> {
-    let buf = mask_code(text);
+    let buf = mask_code(&front_blanked(text));
     let mut found = Vec::new();
     let mut seen = HashSet::new();
 
@@ -642,7 +659,7 @@ pub(crate) fn find_destinations(text: &str) -> Vec<DestMatch> {
                         }
                     } else {
                         let mut e = k;
-                        while e < buf.len() && !buf[e].is_ascii_whitespace() && buf[e] != b'<' {
+                        while e < buf.len() && !ends_destination(char::from(buf[e])) && buf[e] != b'<' {
                             e += 1;
                         }
                         e
@@ -762,14 +779,14 @@ fn rewrite_destination(
     anchors: &HashMap<String, &AnchorMove>,
     self_key: &str,
 ) -> Option<String> {
-    let (angle, target, suffix) = parse_destination(raw, kind);
+    let (angle, target, suffix, anchor_at) = parse_destination(raw, kind);
     let link = LinkTarget::found(raw, kind);
     let new_suffix = |key: Option<&str>| -> String {
         let Some(anchor) = key.and_then(|k| anchors.get(k)) else {
             return suffix.to_string();
         };
         let names = |fragment: &String| fragment.to_lowercase() == anchor.from.to_lowercase();
-        let Some((query, _)) = suffix.split_once('#').filter(|_| link.anchor.as_ref().is_some_and(names)) else {
+        let Some(at) = anchor_at.filter(|_| link.anchor.as_ref().is_some_and(names)) else {
             return suffix.to_string();
         };
         let enc = encode_segment(
@@ -782,7 +799,7 @@ fn rewrite_destination(
                 non_ascii: has_percent_non_ascii(suffix),
             },
         );
-        format!("{query}#{enc}")
+        format!("{}{enc}", &suffix[..at])
     };
 
     if link.place == Place::Own {

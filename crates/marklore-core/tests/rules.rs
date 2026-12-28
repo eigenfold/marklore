@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops::CaseTwins;
-use marklore_core::{backlinks, breadcrumb, export_multi, library, treeops};
+use marklore_core::{backlinks, breadcrumb, export, export_multi, images, library, treeops};
 
 fn no_twins() -> CaseTwins {
     CaseTwins::read::<&Path>([])
@@ -161,6 +162,61 @@ fn a_renamed_heading_is_found_behind_a_query() {
     assert_eq!(done.text, "[x](a.md?v=1#new)");
 }
 
+/// The anchor is found where the link reads as having one: behind a `#`
+/// written as an entity or an escape, and not at the `#` of another entity.
+#[test]
+fn a_renamed_heading_changes_its_anchor_alone() {
+    let anchor = treeops::AnchorMove { file: "/lib/a.md".into(), from: "old".into(), to: "new".into() };
+    for (text, after) in [
+        ("[x](a.md&#35;Old)", "[x](a.md&#35;new)"),
+        ("[x](a.md?b=&#38;c#Old)", "[x](a.md?b=&#38;c#new)"),
+        ("[x](a.md\\#Old)", "[x](a.md\\#new)"),
+        ("[x](<a.md&num;Old>)", "[x](<a.md&num;new>)"),
+        ("<a href=\"a.md&#35;Old\">x</a>", "<a href=\"a.md&#35;new\">x</a>"),
+        ("[x](%61.md%23Old)", "[x](%61.md%23Old)"),
+    ] {
+        let done = treeops::rewrite_links(text, "/lib/main.md", "/lib/main.md", &[], &no_twins(), &[anchor.clone()]);
+        assert_eq!(done.text, after);
+    }
+}
+
+/// Front matter is data: what looks like a link there is none for a rename,
+/// for the removal of a link, and for the repair of one.
+#[test]
+fn front_matter_holds_no_links() {
+    let step = [("/lib/A.md".to_string(), "/lib/B.md".to_string())];
+    let note = "/lib/main.md";
+    for end in ["\n", "\r\n", "\r"] {
+        let text = |body: &str| ["---", "up: \"[x](A.md)\"", "[r]: A.md", "---", "", body, ""].join(end);
+        let done = treeops::rewrite_links(&text("See [x](A.md)."), note, note, &step, &no_twins(), &[]);
+        assert_eq!((done.text, done.count), (text("See [x](B.md)."), 1));
+        let removed = backlinks::unlink_target(&text("See [x](A.md)."), Path::new(note), Path::new("/lib/A.md"), &no_twins());
+        let removed = removed.unwrap();
+        assert_eq!((removed.text, removed.count), (text("See x."), 1));
+    }
+    // An unclosed fence is a line of the body.
+    let done = treeops::rewrite_links("---\n[x](A.md)\n", note, note, &step, &no_twins(), &[]);
+    assert_eq!(done.text, "---\n[x](B.md)\n");
+}
+
+/// A space of another script is part of a name: a link written with one is
+/// found again by the next rename.
+#[test]
+fn a_name_with_an_ideographic_space_is_renamed_twice() {
+    let note = "/lib/main.md";
+    let names = ["A.md", "项目　计划.md", "a\u{a0}b.md", "B.md"].map(|name| format!("/lib/{name}"));
+    for (text, last) in [("[x](A.md)", "[x](B.md)"), ("[x]: A.md", "[x]: B.md"), ("![x](A.md \"t\")", "![x](B.md \"t\")")] {
+        let mut now = text.to_string();
+        for step in names.windows(2) {
+            let step = [(step[0].clone(), step[1].clone())];
+            let done = treeops::rewrite_links(&now, note, note, &step, &no_twins(), &[]);
+            assert_eq!(done.count, 1, "{now}");
+            now = done.text;
+        }
+        assert_eq!(now, last);
+    }
+}
+
 /// Which file or folder of an index's own folder an entry stands for.
 #[test]
 fn index_children() {
@@ -193,6 +249,48 @@ fn index_children() {
     }
 }
 
+/// The entry of `places`, all in `/lib`, that the export of all of them with
+/// the note `/lib/main.md` leads its link `x` to.
+fn exported_link(main: &str, places: &[&str]) -> Option<usize> {
+    let note = |path: &str, text: &str| {
+        export_multi::PlanItem::Note(export_multi::PlannedNote {
+            path: Some(PathBuf::from(format!("/lib/{path}"))),
+            title: path.to_string(),
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: Some(text.to_string()),
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        })
+    };
+    let entries = places.iter().map(|&path| note(path, "text\n"));
+    let items: Vec<_> = std::iter::once(note("main.md", main)).chain(entries).collect();
+    let plan = export_multi::MultiExportPlan { note_count: items.len(), items, ..Default::default() };
+    let opts = export_multi::MultiExportOptions {
+        title: "x".to_string(),
+        page_breaks: false,
+        paged: false,
+        library_roots: Vec::new(),
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    let html = export_multi::export_multi_html_document_with_assets(
+        &plan,
+        &HashMap::new(),
+        &opts,
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .html;
+    // `main.md` is the note `n1`.
+    (0..places.len()).find(|ix| html.contains(&format!("<a href=\"#n{}\" rel=\"noreferrer\">x</a>", ix + 2)))
+}
+
 /// Where a path is after `A.md`, `Box` and `Long.md` moved into `Done`, out of
 /// a folder that also holds `a.md` and `box`.
 #[test]
@@ -210,7 +308,18 @@ fn moved_paths() {
         // A link to it.
         let text = format!("[x]({path})");
         let note = "/lib/main.md";
-        assert_eq!(treeops::rewrite_links(&text, note, note, &steps, &twins, &[]).text, format!("[x]({after})"));
+        let moved = treeops::rewrite_links(&text, note, note, &steps, &twins, &[]).text;
+        assert_eq!(moved, format!("[x]({after})"));
+        // What reads the link afterwards finds the entry at its new place: a
+        // click, a picture and the export of several notes (the index has the
+        // same table in its own tests).
+        let href = moved.strip_prefix("[x](").and_then(|s| s.strip_suffix(')')).unwrap();
+        assert_eq!(LinkTarget::written(href).file(Path::new(note)), Some(PathBuf::from(&new)), "{moved}");
+        let picture = images::resolve_editor_image_source(Path::new(note), href);
+        assert_eq!(picture, images::ImageSource::Local(PathBuf::from(&new)), "{moved}");
+        // The old place comes first, so that a link still leading there shows.
+        let places = if new == old { vec![after] } else { vec![path, after] };
+        assert_eq!(exported_link(&moved, &places), Some(places.len() - 1), "{moved}");
         // The repair of a broken link to it.
         assert_eq!(renames.lookup(Path::new(&old)), (new != old).then(|| PathBuf::from(&new)), "{path}");
     }

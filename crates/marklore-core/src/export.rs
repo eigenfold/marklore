@@ -25,6 +25,7 @@ use crate::images::{
     ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
     image_density, resolve_image_source,
 };
+use crate::linktarget::has_drive;
 use crate::properties::{behind_front, split_front};
 use crate::slug::Slugger;
 
@@ -724,9 +725,8 @@ pub(crate) struct HeadingEntry {
 /// the way are nobody else's business.
 fn page_src(src: &str) -> String {
     let path = crate::images::percent_decode(src.trim().trim_start_matches('<').trim_end_matches('>'));
-    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
     let file = path.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("file:"));
-    if drive || file || path.starts_with(['/', '\\']) {
+    if has_drive(&path) || file || path.starts_with(['/', '\\']) {
         path.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
     } else {
         src.to_string()
@@ -772,10 +772,7 @@ pub(crate) fn is_unc_target(raw: &str) -> bool {
         {
             after = &after["//localhost".len()..];
         } else if let Some(rest) = after.strip_prefix("//") {
-            let has_drive = rest.len() >= 2
-                && rest.as_bytes()[0].is_ascii_alphabetic()
-                && rest.as_bytes()[1] == b':';
-            if !rest.starts_with('/') && !has_drive {
+            if !rest.starts_with('/') && !has_drive(rest) {
                 return true;
             }
             after = rest;

@@ -17,10 +17,10 @@ use gpui::{
     ListState, MouseMoveEvent, Pixels, Point, Size, Task, WeakEntity,
     Window, actions, div, point, px, size,
 };
-use marklore_core::backlinks::{is_markdown_path, note_stem, parse_line_col_anchor};
+use marklore_core::backlinks::{note_stem, parse_line_col_anchor};
 use marklore_core::edit::TextPath;
 use marklore_core::footnotes::FootnoteIndex;
-use marklore_core::linktarget::{self, LinkTarget};
+use marklore_core::linktarget::LinkTarget;
 use marklore_core::{Block, Document};
 
 use crate::dialog::{DialogFocus, ModalDialog};
@@ -149,11 +149,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 /// Whether a link shows a preview: it leads to a note, or to a part of its own.
 pub fn is_preview_eligible(href: &str) -> bool {
     let link = LinkTarget::read(href);
-    match link.place {
-        linktarget::Place::Own => link.anchor.is_some(),
-        linktarget::Place::Relative | linktarget::Place::Absolute => is_markdown_path(&link.path),
-        linktarget::Place::Share | linktarget::Place::NoFile => false,
-    }
+    link.names_a_note() && !(link.path.is_empty() && link.anchor.is_none())
 }
 
 pub struct PreviewLoaded {

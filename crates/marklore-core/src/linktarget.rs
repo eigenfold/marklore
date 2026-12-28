@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf, is_separator};
 use crate::backlinks::{SplitPath, is_escaped, join_split, split_str_path};
 use crate::images::percent_decode;
 use crate::rawview::entity_at;
-use crate::treeops::{DestKind, index_target_path, is_md_punct};
+use crate::treeops::{DestKind, index_target_path, is_markdown_path, is_md_punct};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -36,18 +36,18 @@ impl LinkTarget {
     /// `dest` as the Markdown parser or an HTML attribute gives it: already
     /// free of entities and of backslash escapes.
     pub fn read(dest: &str) -> Self {
-        let dest = dest.trim();
+        let dest = dest.trim_matches(ends_destination);
         Self::of(dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest))
     }
 
     /// `raw` as it stands in the Markdown source, perhaps with a title after it.
     pub fn written(raw: &str) -> Self {
-        let raw = raw.trim();
+        let raw = raw.trim_matches(ends_destination);
         let angle = raw.strip_prefix('<').and_then(|rest| {
             let (end, _) = rest.match_indices('>').find(|&(i, _)| !is_escaped(rest.as_bytes(), i))?;
             Some(&rest[..end])
         });
-        let source = angle.unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
+        let source = angle.unwrap_or_else(|| raw.split(ends_destination).next().unwrap_or(""));
         Self::of(&decoded(source, DestKind::Inline))
     }
 
@@ -59,7 +59,8 @@ impl LinkTarget {
     fn of(text: &str) -> Self {
         let (path, suffix) = text.split_at(text.find(['#', '?']).unwrap_or(text.len()));
         let anchor = suffix.split_once('#').map(|(_, a)| percent_decode(a)).filter(|a| !a.is_empty());
-        let mut path = percent_decode(path);
+        // `\\?\C:\` is the disk `C:`, not a share.
+        let mut path = crate::paths::strip_verbatim_prefix(&percent_decode(path));
         if let Some(file) = split_file_url(&path).map(|(_, file)| file.to_string()) {
             path = file;
         }
@@ -133,6 +134,23 @@ impl LinkTarget {
         let inside = !parts.iter().any(|p| *p == ".." || p.contains('\\'));
         (self.place == Place::Relative && inside).then_some(parts)
     }
+
+    /// Whether the link names a note, by its name alone. Without a path it
+    /// names the note it stands in, with an anchor or not.
+    pub fn names_a_note(&self) -> bool {
+        match self.place {
+            Place::Own => true,
+            Place::Relative | Place::Absolute => is_markdown_path(&self.path),
+            Place::Share | Place::NoFile => false,
+        }
+    }
+}
+
+/// Whether a link's target without angle brackets ends at `c`: at a space or a
+/// control character of ASCII, as CommonMark has it. An ideographic space is
+/// part of a name.
+pub(crate) fn ends_destination(c: char) -> bool {
+    c == ' ' || c.is_ascii_control()
 }
 
 /// Reads `source`, a target as the text of a note writes it, piece by piece:
@@ -163,16 +181,20 @@ fn decoded(source: &str, kind: DestKind) -> String {
     text
 }
 
-/// Where the path of the target `source` ends in the text of a note: at the
-/// query or the anchor.
-pub(crate) fn path_end(source: &str, kind: DestKind) -> usize {
-    let mut end = None;
+/// Where the path of the target `source` ends in the text of a note, at the
+/// query or the anchor's mark, and where the name behind that mark starts.
+pub(crate) fn path_and_anchor(source: &str, kind: DestKind) -> (usize, Option<usize>) {
+    let (mut end, mut anchor, mut marked) = (None, None, false);
     read_source(source, kind, |at, piece| {
+        if marked && anchor.is_none() {
+            anchor = Some(at);
+        }
         if end.is_none() && piece.contains(['#', '?']) {
             end = Some(at);
         }
+        marked |= piece.contains('#');
     });
-    end.unwrap_or(source.len())
+    (end.unwrap_or(source.len()), anchor.or(marked.then_some(source.len())))
 }
 
 /// The absolute path `path`, encoded for a target, in the form of `source`:
@@ -227,6 +249,36 @@ mod tests {
         }
         assert_eq!(LinkTarget::found("a&amp;b.md", DestKind::Html).path, "a&b.md");
         assert_eq!(LinkTarget::read("a&amp;b.md").path, "a&amp;b.md");
+    }
+
+    /// Only a space or a control character of ASCII ends a target; a space of
+    /// another script is part of the name.
+    #[test]
+    fn an_ideographic_space_is_part_of_a_name() {
+        for (raw, path) in [
+            ("项目　计划.md", "项目　计划.md"),
+            (" 项目　计划.md \"title\"", "项目　计划.md"),
+            ("a\u{a0}b.md\t'title'", "a\u{a0}b.md"),
+            ("　a.md", "　a.md"),
+        ] {
+            assert_eq!(LinkTarget::written(raw).path, path, "{raw}");
+        }
+        assert_eq!(LinkTarget::read(" 　a.md ").path, "　a.md");
+    }
+
+    #[test]
+    fn where_the_anchor_stands_in_the_text() {
+        for (raw, path, anchor) in [
+            ("a.md", 4, None),
+            ("a.md#", 4, Some(5)),
+            ("a.md#x#y", 4, Some(5)),
+            ("a.md?v=1#x", 4, Some(9)),
+            ("a.md&#35;x", 4, Some(9)),
+            (r"a.md\#x", 4, Some(6)),
+            ("a&amp;b.md?c=&#38;d#x", 10, Some(20)),
+        ] {
+            assert_eq!(path_and_anchor(raw, DestKind::Inline), (path, anchor), "{raw}");
+        }
     }
 
     #[test]

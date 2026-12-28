@@ -3866,6 +3866,64 @@ mod suite {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Two names in other letter case are told apart by what their folder
+    /// lists, and however often that is asked, the folder is listed once.
+    #[test]
+    fn a_folder_is_listed_once_to_tell_its_entries_apart() {
+        let dir = temp_dir("same-entry-one-listing");
+        let (upper, lower) = (dir.join("A.md"), dir.join("a.md"));
+        fs::write(&upper, "x\n").unwrap();
+        let two = create_file_atomic_no_replace(&lower, b"y\n").is_ok();
+        let mut folders = Listings::default();
+        let before = FOLDER_READS.with(Cell::get);
+        assert_eq!(same_entry(&mut folders, &upper, &lower), !two);
+        let once = FOLDER_READS.with(Cell::get);
+        assert!(once > before);
+        for _ in 0..3 {
+            assert_eq!(same_entry(&mut folders, &upper, &lower), !two);
+            assert_eq!(same_entry(&mut folders, &lower, &upper), !two);
+        }
+        assert_eq!(FOLDER_READS.with(Cell::get), once);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A move and a rename list a folder no more often when many of its notes
+    /// with a link to change differ in letter case only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_operation_lists_a_folder_once_for_all_its_notes() {
+        let none = HashMap::new();
+        let reads = |notes: &[&str], rename: bool| {
+            let dir = temp_dir("operation-one-listing");
+            let root = dir.join("lib");
+            let backups = dir.join("backups");
+            fs::create_dir_all(root.join("Done")).unwrap();
+            fs::write(root.join("T.md"), "x\n").unwrap();
+            for note in notes {
+                fs::write(root.join(note), "[t](T.md)\n").unwrap();
+            }
+            let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+            let (listed, out) = if rename {
+                let plan = test_plan_rename(&root, &root, "T.md", "U", &none).unwrap();
+                let before = FOLDER_READS.with(Cell::get);
+                let out = test_exec_rename(&root, &plan, true, &none, &backups).unwrap();
+                (FOLDER_READS.with(Cell::get) - before, out)
+            } else {
+                let plan = plan_library_move(&root, &root.join("T.md"), &root.join("Done"), &none, scope).unwrap();
+                let before = FOLDER_READS.with(Cell::get);
+                let out = execute_library_move_with_undo(scope, &plan, false, true, &none, &backups, None).unwrap();
+                (FOLDER_READS.with(Cell::get) - before, out)
+            };
+            assert_eq!(out.rewritten_count, notes.len());
+            let _ = fs::remove_dir_all(&dir);
+            listed
+        };
+        for rename in [false, true] {
+            let pairs = ["ab.md", "Ab.md", "aB.md", "AB.md", "cd.md", "Cd.md"];
+            assert_eq!(reads(&pairs, rename), reads(&pairs[..1], rename), "{rename}");
+        }
+    }
+
     /// An index the disk spells `_目录.MD`, reached as `_目录.md` (as
     /// `find_index_file` gives it where case is ignored), is no twin of
     /// itself; a distinct `_目录.md` on a case-sensitive disk still is.

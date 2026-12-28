@@ -2,6 +2,7 @@
 //! parsing, date formatting, quoting, and line-by-line YAML updates ported
 //! from Electron (`src/properties.js` and `src/rich/properties.js`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::doc::Document;
@@ -57,32 +58,24 @@ pub struct FrontMatterParts<'a> {
 /// Splits a front-matter block source (`---\n...\n---`) into opening line,
 /// YAML body, and closing delimiter, matching Electron `src/rich/properties.js::SPLIT`.
 pub fn split_frontmatter_block(source: &str) -> FrontMatterParts<'_> {
-    if let Some(rest) = source.strip_prefix("---") {
-        if let Some(nl) = rest.find('\n') {
-            let lead_end = 3 + nl + 1;
-            let lead = &source[..lead_end];
-            let body_and_tail = &source[lead_end..];
-            if let Some(last_nl) = body_and_tail.rfind('\n') {
-                let tail = &body_and_tail[last_nl + 1..];
-                if is_closing_fence(tail.trim_end()) {
-                    let yaml_end = if last_nl > 0 && body_and_tail.as_bytes()[last_nl - 1] == b'\r' {
-                        last_nl - 1
-                    } else {
-                        last_nl
-                    };
-                    return FrontMatterParts {
-                        lead,
-                        yaml: &body_and_tail[..yaml_end],
-                        tail,
-                    };
-                }
-            } else if is_closing_fence(body_and_tail.trim_end()) {
+    let (open, from) = line_at(source, 0);
+    if open.starts_with("---") && from > open.len() {
+        // The end of the YAML, and the start of the last line.
+        let (mut to, mut last) = (from, from);
+        loop {
+            let (line, next) = line_at(source, last);
+            if next > last + line.len() {
+                (to, last) = (last + line.len(), next);
+                continue;
+            }
+            if is_closing_fence(line.trim_end()) {
                 return FrontMatterParts {
-                    lead,
-                    yaml: "",
-                    tail: body_and_tail,
+                    lead: &source[..from],
+                    yaml: &source[from..to],
+                    tail: line,
                 };
             }
+            break;
         }
     }
     FrontMatterParts {
@@ -99,24 +92,41 @@ fn is_closing_fence(line: &str) -> bool {
 /// Whether a front-matter source holds nothing but blank lines and fences, one
 /// or both of them gone too.
 pub fn frontmatter_is_blank(source: &str) -> bool {
-    source.lines().all(|l| l.trim().is_empty() || is_closing_fence(l.trim_end()))
+    split_lines(source).iter().all(|l| l.trim().is_empty() || is_closing_fence(l.trim_end()))
 }
 
 /// Joins front-matter parts back into a raw block source (`PropertiesView.write`).
 pub fn join_frontmatter_block(lead: &str, yaml: &str, tail: &str) -> String {
-    let eol = if lead.ends_with("\r\n") { "\r\n" } else { "\n" };
-    let body = yaml.trim_end_matches(['\r', '\n']);
+    let body = yaml.trim_end_matches(LINE_BREAKS);
     if body.is_empty() {
         format!("{lead}{tail}")
     } else {
-        format!("{lead}{}{eol}{tail}", crate::match_crlf(eol, body))
+        format!("{lead}{}{}{tail}", with_line_end_of(lead, body), line_end(lead))
     }
 }
 
+/// The line break an opening line ends with.
+fn line_end(lead: &str) -> &str {
+    &lead[lead.trim_end_matches(LINE_BREAKS).len()..]
+}
+
+/// `yaml` with the line ends of the front matter that opens with `lead`.
+fn with_line_end_of(lead: &str, yaml: &str) -> String {
+    split_lines(yaml).join(line_end(lead))
+}
+
+/// The lines of `yaml`, by the same line ends as the fences around it
+/// (`line_at`).
 pub(crate) fn split_lines(yaml: &str) -> Vec<&str> {
-    yaml.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect()
+    let (mut lines, mut at) = (Vec::new(), 0);
+    loop {
+        let (line, next) = line_at(yaml, at);
+        lines.push(line);
+        if next == at + line.len() {
+            return lines;
+        }
+        at = next;
+    }
 }
 
 fn is_ws(c: char) -> bool {
@@ -991,6 +1001,19 @@ pub(crate) fn behind_front(text: &str) -> &str {
     split_front(text).map_or_else(|| text.strip_prefix('\u{feff}').unwrap_or(text), |front| &text[front.body..])
 }
 
+/// `text` with spaces in place of its front matter, line breaks kept: what is
+/// searched for links and headings, every one of them at the byte and in the
+/// line it has in the note.
+pub fn front_blanked(text: &str) -> Cow<'_, str> {
+    let Some(front) = split_front(text) else {
+        return Cow::Borrowed(text);
+    };
+    let blank = |b: u8| if LINE_BREAKS.contains(&char::from(b)) { char::from(b) } else { ' ' };
+    let mut out: String = text[..front.body].bytes().map(blank).collect();
+    out.push_str(&text[front.body..]);
+    Cow::Owned(out)
+}
+
 /// How many lines of a note its front matter takes.
 pub(crate) fn front_lines(text: &str) -> usize {
     split_front(text).map_or(0, |front| text[..front.body].lines().count())
@@ -1004,11 +1027,8 @@ pub(crate) fn has_unclosed_front(text: &str) -> bool {
 /// Replaces the note's front-matter YAML, preserving the note's line endings
 /// (`src/properties.js::withFront`).
 fn replace_front(text: &str, front: NoteFront<'_>, yaml: &str) -> String {
-    let probe_end = (front.to + 2).min(text.len());
-    let has_crlf = text.as_bytes()[..probe_end].windows(2).any(|w| w == b"\r\n");
-    let eol = if has_crlf { "\r\n" } else { "\n" };
-    let body = yaml.replace("\r\n", "\n").replace('\n', eol);
-    format!("{}{body}{}", &text[..front.from], &text[front.to..])
+    let lead = &text[..front.from];
+    format!("{lead}{}{}", with_line_end_of(lead, yaml), &text[front.to..])
 }
 
 pub fn is_modified_key(key: &str) -> bool {
@@ -1494,6 +1514,53 @@ mod tests {
             doc.save(),
             "---\ntitle: \"Renamed: Note\"\ndate: 2026-03-14\ntags: [a, b]\n---\n\nBody.\n"
         );
+    }
+
+    /// Every line end the fences know divides the properties too, and the ones
+    /// a note has are written again.
+    #[test]
+    fn a_property_edited_leaves_the_others_whatever_ends_the_lines() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let note = |a: &str| ["---", a, "b: 2", "---", "Text.", ""].join(eol);
+            let mut doc = Document::open(&note("a: 1"));
+            let parts = split_frontmatter_block(doc.frontmatter_source(&TextPath::top(0)).unwrap());
+            let keys: Vec<String> = read_properties(parts.yaml).into_iter().map(|f| f.key).collect();
+            assert_eq!(keys, ["a", "b"], "{eol:?}");
+            let next = set_property(parts.yaml, "a", "3");
+            assert!(doc.set_frontmatter_yaml(0, &next));
+            assert_eq!(doc.save(), note("a: 3"), "{eol:?}");
+
+            let stamped = |day: &str| note(&format!("modified: {day}"));
+            let now = LocalTime {
+                year: 2026,
+                month: 3,
+                day: 14,
+                hour: 9,
+                minute: 5,
+                second: 7,
+                millisecond: 250,
+                offset_minutes: 0,
+            };
+            let base = stamped("2020-01-02");
+            let typed = |text: &str| text.replace("Text.", "More.");
+            assert_eq!(restamp_note(&typed(&base), &base, now), typed(&stamped("2026-03-14")), "{eol:?}");
+        }
+        // An opening line alone, and a last line that is no fence.
+        for source in ["---\r", "---\ra: 1\r"] {
+            assert_eq!(split_frontmatter_block(source).lead, "---\n", "{source:?}");
+        }
+    }
+
+    /// What is searched for links and headings keeps the places of the note.
+    #[test]
+    fn blanked_front_matter_keeps_bytes_and_lines() {
+        for (note, end, _) in front_samples() {
+            let seen = front_blanked(&note);
+            assert_eq!(seen.len(), note.len(), "{note:?}");
+            assert_eq!(seen[end..], note[end..], "{note:?}");
+            assert!(seen[..end].trim().is_empty(), "{note:?}");
+            assert_eq!(seen.lines().count(), note.lines().count(), "{note:?}");
+        }
     }
 
     /// Where front matter begins and ends is asked in one place, and the

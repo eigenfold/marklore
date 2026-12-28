@@ -1,7 +1,9 @@
 //! Writing a block of the tree as Markdown. Used only for blocks that were
 //! edited or are new (ARCHITECTURE.md L2); untouched blocks keep their own bytes.
 
+use crate::linktarget::ends_destination;
 use crate::model::{Block, HtmlMark, Inline, LinkRef, ListItem, Marks};
+use crate::rawview::entity_at;
 use crate::read::parse_blocks;
 use crate::refdefs::normalize_label;
 
@@ -22,37 +24,8 @@ fn escape(text: &str, escaping: bool) -> String {
     out
 }
 
-/// True when `rest` (starting with `&`) would be decoded by CommonMark as
-/// an HTML named or numeric character reference on re-read.
-fn starts_with_md_entity(rest: &str) -> bool {
-    let Some(semi) = rest.as_bytes().iter().take(34).position(|&b| b == b';') else {
-        return false;
-    };
-    let body = &rest[1..semi];
-    let syntax_ok = if let Some(num) = body.strip_prefix('#') {
-        if let Some(hex) = num.strip_prefix(['x', 'X']) {
-            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        } else {
-            !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
-        }
-    } else {
-        !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric())
-    };
-    if !syntax_ok {
-        return false;
-    }
-    let candidate = &rest[..=semi];
-    let mut text = String::new();
-    for event in pulldown_cmark::Parser::new(candidate) {
-        if let pulldown_cmark::Event::Text(t) = event {
-            text.push_str(&t);
-        }
-    }
-    text != candidate
-}
-
 pub(crate) fn write_link_target(out: &mut String, dest: &str, title: &str) {
-    if dest.is_empty() || dest.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '(' | ')')) {
+    if dest.is_empty() || dest.chars().any(|c| ends_destination(c) || matches!(c, '<' | '>' | '(' | ')')) {
         out.push('<');
         for (i, c) in dest.char_indices() {
             match c {
@@ -61,7 +34,7 @@ pub(crate) fn write_link_target(out: &mut String, dest: &str, title: &str) {
                     out.push('\\');
                     out.push(c);
                 }
-                '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
+                '&' if entity_at(&dest[i..]).is_some() => out.push_str("&amp;"),
                 _ => out.push(c),
             }
         }
@@ -70,7 +43,7 @@ pub(crate) fn write_link_target(out: &mut String, dest: &str, title: &str) {
         for (i, c) in dest.char_indices() {
             match c {
                 '\\' => out.push_str("\\\\"),
-                '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
+                '&' if entity_at(&dest[i..]).is_some() => out.push_str("&amp;"),
                 _ => out.push(c),
             }
         }
@@ -81,7 +54,7 @@ pub(crate) fn write_link_target(out: &mut String, dest: &str, title: &str) {
             match c {
                 '\\' => out.push_str("\\\\"),
                 '"' => out.push_str("\\\""),
-                '&' if starts_with_md_entity(&title[i..]) => out.push_str("&amp;"),
+                '&' if entity_at(&title[i..]).is_some() => out.push_str("&amp;"),
                 _ => out.push(c),
             }
         }

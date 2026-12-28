@@ -8,6 +8,7 @@ use std::sync::Arc;
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::i18n::t;
+use crate::linktarget::{LinkTarget, Place, ends_destination, has_drive};
 use crate::model::Inline;
 use crate::read::options;
 
@@ -539,19 +540,11 @@ fn has_prefix_ci(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn has_windows_drive_prefix(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
-}
-
 fn supported_image_ext(path: &str) -> bool {
     let Some(dot) = path.rfind('.') else {
         return false;
     };
-    let ext = &path[dot + 1..];
-    // Strip query/fragment if any remained.
-    let ext = ext.split(['?', '#']).next().unwrap_or(ext);
-    allowed_extension(ext)
+    allowed_extension(&path[dot + 1..])
 }
 
 fn allowed_extension(ext: &str) -> bool {
@@ -587,16 +580,16 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 fn image_src_inner(raw_src: &str) -> &str {
-    let trimmed = raw_src.trim();
+    let trimmed = raw_src.trim_matches(ends_destination);
     trimmed
         .strip_prefix('<')
         .and_then(|s| s.strip_suffix('>'))
         .unwrap_or(trimmed)
-        .trim()
+        .trim_matches(ends_destination)
 }
 
-/// Resolves an image `src` relative to `note_path`, matching Electron's
-/// `desktop/files.mjs` (`resolve` + `imageInfo`) and `src/markdown.js` rules.
+/// The picture the address `raw_src` in the note `note_path` names: a local
+/// one as a link with that target is read (`LinkTarget`).
 pub fn resolve_image_source(note_path: &Path, raw_src: &str) -> ImageSource {
     resolve_image_source_inner(note_path, raw_src, true)
 }
@@ -628,61 +621,30 @@ fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: 
         };
     }
 
-    let mut decoded = percent_decode(inner);
-    if decoded.starts_with('<') && decoded.ends_with('>') && decoded.len() >= 2 {
-        decoded = decoded[1..decoded.len() - 1].to_string();
-    }
-
-    if has_prefix_ci(&decoded, "file:") {
-        let mut after = &decoded[5..];
-        if has_prefix_ci(after, "//localhost/") {
-            after = &after["//localhost".len()..];
-        } else if let Some(rest) = after.strip_prefix("//") {
-            if !rest.starts_with('/') && !has_windows_drive_prefix(rest) {
-                return ImageSource::Invalid {
-                    reason: t("暂不支持网络共享路径，请使用本机磁盘文件"),
-                };
-            }
-            after = rest;
+    // The `?` of a `\\?\C:\` is no query.
+    let link = LinkTarget::read(&crate::paths::strip_verbatim_prefix(inner));
+    let invalid = match link.place {
+        Place::Own => Some(t("无效图片路径")),
+        Place::Share => Some(t("暂不支持网络共享路径，请使用本机磁盘文件")),
+        Place::NoFile if crate::export::is_unc_target(inner) => Some(t("暂不支持网络共享路径，请使用本机磁盘文件")),
+        Place::NoFile => Some(t("不支持此链接协议")),
+        Place::Relative | Place::Absolute => {
+            (check_extension && !supported_image_ext(&link.path)).then(|| t("不支持的图片类型"))
         }
-        let stripped_slashes = after.trim_start_matches('/');
-        if has_windows_drive_prefix(stripped_slashes) {
-            decoded = stripped_slashes.to_string();
-        } else {
-            decoded = after.to_string();
-        }
+    };
+    if let Some(reason) = invalid {
+        return ImageSource::Invalid { reason };
     }
 
-    // `\\?\C:\` is the disk `C:`, not a share.
-    decoded = crate::paths::strip_verbatim_prefix(&decoded);
-    // Windows reads any two leading slashes, `/\server` too, as a share.
-    if decoded.starts_with(['\\', '/']) && decoded[1..].starts_with(['\\', '/']) {
-        return ImageSource::Invalid {
-            reason: t("暂不支持网络共享路径，请使用本机磁盘文件"),
-        };
-    }
-
-    if crate::linktarget::has_scheme(&decoded) && !has_windows_drive_prefix(&decoded) {
-        return ImageSource::Invalid {
-            reason: t("不支持此链接协议"),
-        };
-    }
-
-    if check_extension && !supported_image_ext(&decoded) {
-        return ImageSource::Invalid {
-            reason: t("不支持的图片类型"),
-        };
-    }
-
-    let is_abs = has_windows_drive_prefix(&decoded) || decoded.starts_with('/');
-    let joined = if is_abs {
-        PathBuf::from(&decoded)
+    // A drive is one on every system, also where `join` takes it for a folder.
+    let joined = if has_drive(&link.path) {
+        PathBuf::from(&link.path)
     } else {
         let base = note_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        base.join(&decoded)
+        base.join(&link.path)
     };
 
     ImageSource::Local(normalize_lexical(&joined))
@@ -1360,6 +1322,31 @@ mod tests {
             resolve_image_source(note, data_url),
             ImageSource::DataUri { mime: DataMime::Png, .. }
         ));
+    }
+
+    /// A query and an anchor are no part of a picture's file name, as they are
+    /// none of a linked file's; a name with their marks has them encoded.
+    #[test]
+    fn a_picture_is_found_as_a_link_to_it_is() {
+        let note = Path::new("/vault/notes/doc.md");
+        for (src, path) in [
+            ("pic.png?v=1#part", "/vault/notes/pic.png"),
+            ("pic.png#part", "/vault/notes/pic.png"),
+            ("pic%231%3F.png?v=1", "/vault/notes/pic#1?.png"),
+            ("<../项目　图/a%20b.png?raw=true>", "/vault/项目　图/a b.png"),
+            ("/pics/a.png?v=1", "/pics/a.png"),
+            ("file:///pics/a.png#x", "/pics/a.png"),
+        ] {
+            let local = ImageSource::Local(PathBuf::from(path));
+            assert_eq!(resolve_image_source(note, src), local, "{src}");
+            assert_eq!(resolve_editor_image_source(note, src), local, "{src}");
+            assert_eq!(LinkTarget::read(src).file(note).as_deref(), Some(Path::new(path)), "{src}");
+        }
+        for src in ["?v=1", "#part", "note.md#a.png"] {
+            assert!(matches!(resolve_image_source(note, src), ImageSource::Invalid { .. }), "{src}");
+        }
+        let web = "https://example.com/pic.png?v=1#part";
+        assert_eq!(resolve_image_source(note, web), ImageSource::RemoteDisabled { url: web.into() });
     }
 
     #[test]

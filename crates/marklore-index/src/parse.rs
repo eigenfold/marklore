@@ -7,9 +7,9 @@ use crate::js::{self, len16, trim, Offsets};
 use crate::paths;
 use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
-use marklore_core::linktarget::{LinkTarget, Place};
+use marklore_core::linktarget::LinkTarget;
+use marklore_core::properties::front_blanked;
 use marklore_core::slug::Slugger;
-use marklore_core::treeops::is_markdown_path;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -17,7 +17,7 @@ const SNIPPET_BEFORE: i64 = 90;
 const SNIPPET_AFTER: i64 = 150;
 
 pub const LINK_SRC: &str =
-    r#"(!?)\[((?:\\[^\n]|[^[\]\\\n]|\[(?:\\[^\n]|[^\]\\\n])*\])*)\]\(\s*(<[^>\n]*>|[^\s)]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)"#;
+    r#"(!?)\[((?:\\[^\n]|[^[\]\\\n]|\[(?:\\[^\n]|[^\]\\\n])*\])*)\]\([ \t]*(?:(<[^>\n]*>|[^\x00-\x20\x7f)]+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*)?\)"#;
 pub const ATX_SRC: &str = r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$";
 pub const FENCE_SRC: &str = r"^ {0,3}(`{3,}|~{3,})";
 
@@ -212,7 +212,8 @@ pub struct Parsed {
 }
 
 pub fn parse_note(text: &str, file: &str) -> Parsed {
-    let lines = js::split_lines(text);
+    let body = front_blanked(text);
+    let lines = js::split_lines(&body);
     let n = lines.len();
     let mut links = Vec::new();
     let mut anchors: Vec<Anchor> = Vec::new();
@@ -329,13 +330,9 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             if !c[1].is_empty() {
                 continue;
             }
-            let link = LinkTarget::written(&c[3]);
-            let kept = match link.place {
-                Place::Own => link.anchor.is_some(),
-                Place::Relative | Place::Absolute => is_markdown_path(&link.path),
-                Place::Share | Place::NoFile => false,
-            };
-            let Some(target) = link.file(Path::new(file)).filter(|_| kept) else {
+            // `[x]()` has no target to match.
+            let link = LinkTarget::written(c.get(3).map_or("", |target| target.as_str()));
+            let Some(target) = link.file(Path::new(file)).filter(|_| link.names_a_note()) else {
                 continue;
             };
             let fragment = link.anchor.unwrap_or_default();
@@ -475,7 +472,72 @@ mod tests {
         let note = "[x](<)\n\n[x](<a)\n\n[x](<>)\n\n[x](<a.md)\n\n[x](<a.md>)\n";
         let parsed = parse_note(note, "note.md");
         let targets: Vec<_> = parsed.links.iter().map(|l| paths::basename(&l.target)).collect();
-        assert_eq!(targets, ["<a.md", "a.md"]);
+        // `<>` names the note itself.
+        assert_eq!(targets, ["note.md", "<a.md", "a.md"]);
+    }
+
+    /// A link without a path is one of the note to itself, as `[x](#part)` is.
+    #[test]
+    fn a_link_without_a_path_is_one_to_the_note_itself() {
+        let file = if cfg!(windows) { "C:\\kb\\Note.md" } else { "/kb/Note.md" };
+        for text in ["[x]()", "[x]( )", "[x](<>)", "[x](#)", "[x](?v=1)", "[x](#part)", "[x](Note.md)"] {
+            let links = parse_note(text, file).links;
+            let targets: Vec<_> = links.iter().map(|l| l.target.as_str()).collect();
+            assert_eq!(targets, [file], "{text}");
+        }
+    }
+
+    /// Links, anchors and the text around a link come from the body alone, at
+    /// their places in the whole file.
+    #[test]
+    fn front_matter_holds_no_links_and_no_anchors() {
+        for end in ["\n", "\r\n"] {
+            let note = [
+                "---",
+                "# In front",
+                "related: [In](In.md)",
+                "id: <a id=\"front\"></a>",
+                "---",
+                "See [Out](Out.md).",
+                "",
+                "# Body",
+            ]
+            .join(end);
+            let parsed = parse_note(&note, "note.md");
+            let links: Vec<_> = parsed.links.iter().map(|l| (l.text.as_str(), l.line, l.column)).collect();
+            assert_eq!(links, [("Out", 6, 5)]);
+            let snippet = String::from_utf16(&parsed.links[0].snippet).unwrap();
+            assert_eq!(snippet, "See <mark class=\"backlink-hit\">Out</mark>.");
+            let anchors: Vec<_> = parsed.anchors.iter().map(|a| (a.id.as_str(), a.line)).collect();
+            assert_eq!(anchors, [("body", 8)]);
+        }
+    }
+
+    /// `marklore-core`'s table of moved entries: a link the rewriter wrote is
+    /// one to the new place for the index.
+    #[test]
+    fn moved_paths() {
+        use marklore_core::treeops::{CaseTwins, rewrite_links};
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/moved-paths.tsv");
+        let lib = Path::new("/lib");
+        let twins = CaseTwins::read::<&Path>([]).with(lib, "a.md").with(lib, "box");
+        let steps = ["A.md", "Box", "Long.md"].map(|name| (format!("/lib/{name}"), format!("/lib/Done/{name}")));
+        let file = if cfg!(windows) { "C:\\lib\\main.md" } else { "/lib/main.md" };
+        let root = if cfg!(windows) { "C:\\lib" } else { "/lib" };
+        for row in table.lines().skip(1) {
+            let (path, after) = row.split_once('\t').unwrap();
+            let text = format!("[x]({path})\n");
+            let moved = rewrite_links(&text, "/lib/main.md", "/lib/main.md", &steps, &twins, &[]).text;
+            let targets: Vec<_> = parse_note(&moved, file).links.into_iter().map(|l| l.target).collect();
+            // The index keeps links to notes only.
+            let want = marklore_core::treeops::is_markdown_path(after).then(|| paths::resolve(&[root, after]));
+            assert_eq!(targets, Vec::from_iter(want), "{path}");
+        }
+        // The same for a name with a space of another script.
+        let step = [("/lib/A.md".to_string(), "/lib/项目　计划.md".to_string())];
+        let renamed = rewrite_links("[x](A.md)", "/lib/main.md", "/lib/main.md", &step, &twins, &[]).text;
+        let targets: Vec<_> = parse_note(&renamed, file).links.into_iter().map(|l| l.target).collect();
+        assert_eq!(targets, [paths::resolve(&[root, "项目　计划.md"])], "{renamed}");
     }
 
     #[test]

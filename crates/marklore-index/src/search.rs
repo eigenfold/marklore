@@ -18,7 +18,7 @@ static LIST_MARK: LazyLock<Regex> =
     LazyLock::new(|| js::re(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?"));
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| js::re(r"!\[([^\]\n]*)\]\([^)\n]*\)"));
 static LINK: LazyLock<Regex> =
-    LazyLock::new(|| js::re(r#"\[([^\]\n]*)\]\((<[^>\n]*>|[^)\s]*)(?:\s+"[^"\n]*")?\)"#));
+    LazyLock::new(|| js::re(r#"\[([^\]\n]*)\]\((<[^>\n]*>|[^)\x00-\x20\x7f]*)(?:[ \t]+"[^"\n]*")?\)"#));
 static TAG: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<\/?[a-z][^>\n]*>"));
 static TICKS: LazyLock<Regex> = LazyLock::new(|| js::re(r"`+"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| js::re(r"\s+"));

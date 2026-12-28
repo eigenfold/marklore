@@ -25,7 +25,22 @@ pub(super) fn finalize_draft_patches(
     draft_patches
 }
 
+/// `prepare_link_rewrites` for an operation without a listing of its own.
 pub(super) fn prepare_move_link_rewrites(
+    all_notes: Vec<PathBuf>,
+    moves_str: &[(String, String)],
+    twins: &CaseTwins,
+    drafts: &HashMap<String, String>,
+    draft_map: &mut HashMap<String, (PathBuf, String, String)>,
+    disk_writes: &mut Vec<PreparedDiskWrite>,
+) -> Result<HashSet<String>, String> {
+    prepare_link_rewrites(&mut Listings::default(), all_notes, moves_str, twins, drafts, draft_map, disk_writes)
+}
+
+/// Plans the new links of `all_notes` after `moves_str`: of a draft in
+/// `draft_map`, of a saved note in `disk_writes`. Gives the drafts changed.
+fn prepare_link_rewrites(
+    folders: &mut Listings,
     all_notes: Vec<PathBuf>,
     moves_str: &[(String, String)],
     twins: &CaseTwins,
@@ -55,7 +70,7 @@ pub(super) fn prepare_move_link_rewrites(
                 }
             }
         } else {
-            upsert_prepared_disk_write(disk_writes, &note, now_path, None, true, |t| {
+            upsert_disk_write(folders, disk_writes, &note, now_path, None, true, |t| {
                 let res = rewrite_links(t, &now_str, &orig_str, moves_str, twins, &[]);
                 (res.count > 0).then_some(res.text)
             })?;
@@ -482,10 +497,11 @@ pub fn plan_library_move(
     drafts: &HashMap<String, String>,
     scope: LinkScope<'_>,
 ) -> Result<MovePlan, String> {
-    plan_move_inner(root, source_path, dest_dir, drafts, Some(scope))
+    plan_move_inner(&mut Listings::default(), root, source_path, dest_dir, drafts, Some(scope))
 }
 
-pub(super) fn plan_move_inner(
+fn plan_move_inner(
+    folders: &mut Listings,
     root: &Path,
     source_path: &Path,
     dest_dir: &Path,
@@ -573,8 +589,9 @@ pub(super) fn plan_move_inner(
     let skip_from = find_index_file(&from_dir).map(|p| path_key(&p.to_string_lossy()));
     let skip_to = find_index_file(&to_dir).map(|p| path_key(&p.to_string_lossy()));
     let notes = scope.map_or_else(Vec::new, LinkScope::notes);
-    let filter_affected = |moves: Vec<(String, String)>| -> Vec<AffectedNote> {
-        compute_affected_notes(&notes, &moves, &[], None, drafts)
+    let mut filter_affected = |moves: Vec<(String, String)>| -> Vec<AffectedNote> {
+        let twins = CaseTwins::present(folders, moves.iter().map(|(from, _)| from));
+        compute_affected_notes(&notes, &moves, &twins, &[], None, drafts)
             .0
             .into_iter()
             .filter(|n| {
@@ -626,10 +643,25 @@ pub fn execute_library_move_with_undo(
     )
 }
 
+/// `upsert_disk_write` for an operation without a listing of its own.
+pub(super) fn upsert_prepared_disk_write(
+    disk_writes: &mut Vec<PreparedDiskWrite>,
+    orig_path: &Path,
+    now_path: PathBuf,
+    required_id: Option<&FileIdentity>,
+    counts_as_link_rewrite: bool,
+    transform: impl FnOnce(&str) -> Option<String>,
+) -> Result<(), String> {
+    let folders = &mut Listings::default();
+    upsert_disk_write(folders, disk_writes, orig_path, now_path, required_id, counts_as_link_rewrite, transform)
+}
+
 /// Plans the write of `orig_path` that `transform` makes, on top of the one
 /// already planned for it. `transform` gets the text with its own line ends:
-/// one that does not keep them itself goes through `change_lines`.
-pub(super) fn upsert_prepared_disk_write(
+/// one that does not keep them itself goes through `change_lines`. `folders`
+/// is the operation's listing, made before it moves anything.
+pub(super) fn upsert_disk_write(
+    folders: &mut Listings,
     disk_writes: &mut Vec<PreparedDiskWrite>,
     orig_path: &Path,
     now_path: PathBuf,
@@ -639,7 +671,7 @@ pub(super) fn upsert_prepared_disk_write(
 ) -> Result<(), String> {
     if let Some(existing) = disk_writes
         .iter_mut()
-        .find(|w| same_entry(&w.orig_path, orig_path))
+        .find(|w| same_entry(folders, &w.orig_path, orig_path))
     {
         if let Some(req) = required_id
             && existing.expected_id.as_ref() != Some(req)
@@ -741,7 +773,8 @@ pub(super) fn execute_library_move_inner(
     last_move_path: Option<&Path>,
     before_write: impl FnMut(usize, &Path),
 ) -> Result<OpOutcome, BatchError> {
-    let latest = plan_move_inner(&plan.root, &plan.source, &plan.to_dir, drafts, None)?;
+    let mut folders = Listings::default();
+    let latest = plan_move_inner(&mut folders, &plan.root, &plan.source, &plan.to_dir, drafts, None)?;
     if with_children && (latest.children != plan.children || latest.children_error.is_some()) {
         return Err(t("子页刚被修改，请重试").into());
     }
@@ -761,7 +794,7 @@ pub(super) fn execute_library_move_inner(
         .iter()
         .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
         .collect();
-    let twins = CaseTwins::read_present(moves.iter().map(|(from, _)| from));
+    let twins = CaseTwins::present(&mut folders, moves.iter().map(|(from, _)| from));
 
     let all_notes = if update_links {
         scope.notes()
@@ -808,7 +841,8 @@ pub(super) fn execute_library_move_inner(
                 draft_map.insert(from_key, (from_idx.clone(), dtext.clone(), next));
             }
         } else {
-            upsert_prepared_disk_write(
+            upsert_disk_write(
+                &mut folders,
                 &mut disk_writes,
                 from_idx,
                 from_idx.clone(),
@@ -825,7 +859,8 @@ pub(super) fn execute_library_move_inner(
                 draft_map.insert(to_key, (to_idx.clone(), dtext.clone(), next));
             }
         } else {
-            upsert_prepared_disk_write(
+            upsert_disk_write(
+                &mut folders,
                 &mut disk_writes,
                 to_idx,
                 to_idx.clone(),
@@ -836,8 +871,9 @@ pub(super) fn execute_library_move_inner(
         }
     }
 
-    let rewritten_drafts =
-        prepare_move_link_rewrites(all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes)?;
+    let rewritten_drafts = prepare_link_rewrites(
+        &mut folders, all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes,
+    )?;
     let mut draft_patches = finalize_draft_patches(draft_map);
     for patch in &mut draft_patches {
         // Adding or removing an index entry also changes destinations, but rewrites no reference.

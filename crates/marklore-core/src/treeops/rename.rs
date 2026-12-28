@@ -236,7 +236,10 @@ pub(super) fn plan_rename_with(
         .filter(|_| !moves.is_empty() || !anchors.is_empty())
         .map_or_else(
             || (Vec::new(), Vec::new()),
-            |scope| compute_affected_notes(&scope.notes(), &moves, &anchors, own_index.as_deref(), drafts),
+            |scope| {
+                let twins = CaseTwins::read_present(moves.iter().map(|(from, _)| from));
+                compute_affected_notes(&scope.notes(), &moves, &twins, &anchors, own_index.as_deref(), drafts)
+            },
         );
 
     Ok(RenamePlan {
@@ -375,11 +378,11 @@ fn disk_link_update(
 pub(super) fn compute_affected_notes(
     notes: &[PathBuf],
     moves: &[(String, String)],
+    twins: &CaseTwins,
     anchors: &[AnchorMove],
     skip_index: Option<&str>,
     drafts: &HashMap<String, String>,
 ) -> (Vec<AffectedNote>, Vec<PlannedLinkCheck>) {
-    let twins = CaseTwins::read_present(moves.iter().map(|(from, _)| from));
     let mut affected = Vec::new();
     let mut checks = Vec::new();
     for file in notes {
@@ -387,7 +390,7 @@ pub(super) fn compute_affected_notes(
         if skip_index == Some(key.as_str()) {
             continue;
         }
-        let Some(prep) = prepare_note_link_update(file, moves, &twins, anchors, drafts) else {
+        let Some(prep) = prepare_note_link_update(file, moves, twins, anchors, drafts) else {
             continue;
         };
         let (links, check) = match prep {
@@ -1088,7 +1091,8 @@ pub(super) fn execute_library_rename_with_hooks(
     } else {
         Vec::new()
     };
-    let twins = CaseTwins::read_present([&plan.source]);
+    let mut folders = Listings::default();
+    let twins = CaseTwins::present(&mut folders, [&plan.source]);
 
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
@@ -1175,7 +1179,8 @@ pub(super) fn execute_library_rename_with_hooks(
                 draft_map.insert(dst_key, (plan.target.clone(), dtext.clone(), next));
             }
         } else {
-            upsert_prepared_disk_write(
+            upsert_disk_write(
+                &mut folders,
                 &mut disk_writes,
                 &plan.source,
                 plan.target.clone(),
@@ -1199,7 +1204,7 @@ pub(super) fn execute_library_rename_with_hooks(
             // Compute a saved note's edit from a held read if this is its
             // first planned rewrite.
             let prep = if drafts.contains_key(&key)
-                || disk_writes.iter().any(|w| same_entry(&w.orig_path, &note))
+                || disk_writes.iter().any(|w| same_entry(&mut folders, &w.orig_path, &note))
             {
                 prepare_note_link_update(&note, &moves_str, &twins, &plan.anchors, drafts)
             } else {
@@ -1253,9 +1258,9 @@ pub(super) fn execute_library_rename_with_hooks(
                     current_checks.push(check);
                     if let Some(existing) = disk_writes
                         .iter_mut()
-                        .find(|w| same_entry(&w.orig_path, &orig_path))
+                        .find(|w| same_entry(&mut folders, &w.orig_path, &orig_path))
                     {
-                        if same_entry(&orig_path, &plan.source)
+                        if same_entry(&mut folders, &orig_path, &plan.source)
                             && let Some(src_id) = &plan.source_id
                             && existing.expected_id.as_ref() != Some(src_id)
                         {
@@ -1283,7 +1288,7 @@ pub(super) fn execute_library_rename_with_hooks(
                         let Some((read_id, held)) = read else {
                             return Err(t("关联文件刚被修改，请重试").into());
                         };
-                        let expected_id = if same_entry(&orig_path, &plan.source)
+                        let expected_id = if same_entry(&mut folders, &orig_path, &plan.source)
                             && plan.source_id.is_some()
                         {
                             if Some(&read_id) != plan.source_id.as_ref() {
@@ -1403,6 +1408,8 @@ pub(super) fn execute_library_rename_with_hooks(
         let (_, rechecked) = compute_affected_notes(
             &scope.notes(),
             &moves_str,
+            // Asked anew: this looks for what changed since the first listing.
+            &CaseTwins::read_present(moves_str.iter().map(|(from, _)| from)),
             &plan.anchors,
             skip_idx,
             drafts,

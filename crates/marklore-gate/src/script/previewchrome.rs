@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
@@ -34,6 +35,12 @@ fn click_point(any: AnyWindowHandle, position: Point<Pixels>, cx: &mut App) -> R
         cx,
     )?;
     Ok(())
+}
+
+/// The note the preview shows.
+fn shown_note(handle: &ActiveWindow, cx: &App) -> Result<Option<PathBuf>, String> {
+    let shell = handle.0.read(cx).map_err(|e| e.to_string())?;
+    Ok(shell.note_peek().read(cx).active_path().map(Path::to_path_buf))
 }
 
 pub(super) fn try_step(
@@ -687,12 +694,13 @@ pub(super) fn try_step(
             Ok(format!("menu={mb_s} clip={clip:?}"))
         },
         "peek-sim-delete" => {
+            let path = shown_note(handle, cx)?;
+            // Read from the disk before the window is held.
+            let twins = marklore_core::treeops::CaseTwins::read(&path);
             let deleted = handle
                 .0
                 .update(cx, |s, _, cx| {
-                    let path = s.note_peek().read(cx).active_path().map(std::path::Path::to_path_buf);
                     if let Some(p) = path {
-                        let twins = marklore_core::treeops::CaseTwins::read([&p]);
                         s.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(&p, &twins, cx));
                     }
                     s.note_peek().read(cx).is_source_deleted()
@@ -706,13 +714,13 @@ pub(super) fn try_step(
             if new_name.is_empty() {
                 return Err("peek-sim-rename needs <new_filename>".into());
             }
+            let old = shown_note(handle, cx)?;
+            let twins = marklore_core::treeops::CaseTwins::read(&old);
             let out = handle
                 .0
                 .update(cx, |s, _, cx| {
-                    let old = s.note_peek().read(cx).active_path().map(std::path::Path::to_path_buf);
                     if let Some(old_p) = old {
                         let new_p = old_p.with_file_name(new_name);
-                        let twins = marklore_core::treeops::CaseTwins::read([&old_p]);
                         s.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&[(old_p, new_p)], &twins, cx));
                     }
                     let pk = s.note_peek().read(cx);
