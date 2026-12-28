@@ -2029,7 +2029,6 @@ impl Shell {
     ) {
         if let Some(panel) = &mut self.settings_panel {
             panel.open_select = None;
-            panel.note_setting_key(key);
         }
         let mut next = crate::settings::current();
         if apply_setting_kv(&mut next, key, value).is_ok() {
@@ -2890,6 +2889,7 @@ impl Render for Shell {
                 &self.settings_focus,
                 &self.settings_search,
                 &self.desktop.status,
+                &self.style,
                 window,
                 cx,
             ));

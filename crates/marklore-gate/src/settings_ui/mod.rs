@@ -485,12 +485,6 @@ impl SettingsPanelState {
         }
     }
 
-    pub(crate) fn note_setting_key(&mut self, key: &str) {
-        if let Some(target) = preview::target_for_key(key) {
-            self.reading_preview = target;
-        }
-    }
-
     pub(crate) fn note_settings_diff(&mut self, prev: &Settings, next: &Settings) {
         if let Some(target) = preview::target_for_diff(prev, next) {
             self.reading_preview = target;
@@ -997,6 +991,7 @@ pub fn render_modal(
     focus: &DialogFocus,
     search: &Entity<FindInput>,
     assoc: &crate::desktop::AssociationStatus,
+    note_style: &crate::textblock::TextStyle,
     window: &mut Window,
     cx: &Context<Shell>,
 ) -> AnyElement {
@@ -1182,6 +1177,7 @@ pub fn render_modal(
                             panel.active_page,
                             panel.reading_preview,
                             &s,
+                            note_style,
                             pic_w,
                             panel.pane_scroll.clone(),
                             hide_info_hook.clone(),

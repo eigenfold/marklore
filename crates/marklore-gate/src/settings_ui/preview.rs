@@ -63,17 +63,10 @@ struct PreviewSample {
     tab_titles: [String; 2],
 }
 
-#[cfg(all(test, feature = "shot"))]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LastDraw {
-    text_size: f32,
-    is_corner: bool,
-}
-
 thread_local! {
     static SAMPLES: RefCell<[Option<Rc<PreviewSample>>; 2]> = const { RefCell::new([None, None]) };
     #[cfg(all(test, feature = "shot"))]
-    static LAST_DRAW: std::cell::Cell<Option<LastDraw>> = const { std::cell::Cell::new(None) };
+    static LAST_TEXT_SIZE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn has_preview(page: PageId) -> bool {
@@ -93,22 +86,7 @@ pub(super) fn preview_fits(modal_h: f32, ui: UiScale) -> bool {
     modal_h - header_chrome - pic_h >= pic_h
 }
 
-pub(super) fn target_for_key(key: &str) -> Option<ReadingPreviewTarget> {
-    match key.trim().to_ascii_lowercase().as_str() {
-        "code-font" | "code_font" | "code-family" | "code_family" => {
-            Some(ReadingPreviewTarget::Code)
-        }
-        "table-style" | "table_style" | "table-width" | "table_width" => {
-            Some(ReadingPreviewTarget::Table)
-        }
-        "column-width" | "column_width" => Some(ReadingPreviewTarget::ColumnWidth),
-        "typeface" | "reading-cjk" | "reading_cjk" | "reading-latin" | "reading_latin"
-        | "body-size" | "body_size" | "text-weight" | "weight" | "reading-style"
-        | "reading_style" | "reset-typography" => Some(ReadingPreviewTarget::Prose),
-        _ => None,
-    }
-}
-
+/// What the change from `prev` to `next` shows best.
 pub(super) fn target_for_diff(prev: &Settings, next: &Settings) -> Option<ReadingPreviewTarget> {
     if prev.code_font != next.code_font || prev.code_family != next.code_family {
         return Some(ReadingPreviewTarget::Code);
@@ -319,47 +297,15 @@ fn sample_for(ui_lang: Lang) -> Rc<PreviewSample> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_note_blocks(
     sample: &PreviewSample,
     indices: &[usize],
-    s: &Settings,
-    scale: f32,
+    style: &TextStyle,
     col_w: f32,
-    is_corner: bool,
     window: &mut Window,
-    cx: &App,
 ) -> AnyElement {
-    let p = crate::theme::palette();
-    let dpr = window.scale_factor();
-    let mut mono = crate::shell_style::mono_font(cx);
-    mono.features = crate::shell_style::font_features(&[(*b"kern", 0), (*b"liga", 0), (*b"calt", 0)]);
-    let mut style = TextStyle {
-        font: ui_font(cx),
-        mono,
-        size: px(s.body_size as f32),
-        color: p.reading_ink,
-        muted: p.muted,
-        link: p.accent,
-        code_bg: p.inline_code_bg,
-        caret: p.accent,
-        selection: p.selection,
-        line_height: s.prose_line_height(),
-        cjk: "".into(),
-        dpr,
-    };
-    crate::theme::apply_to_text_style(&mut style, p);
-    crate::settings::apply_to_text_style(&mut style, s, dpr, cx);
-    style.size = style.size * scale;
-
     #[cfg(all(test, feature = "shot"))]
-    LAST_DRAW.with(|cell| {
-        cell.set(Some(LastDraw {
-            text_size: f32::from(style.size),
-            is_corner,
-        }));
-    });
-    let _ = is_corner;
+    LAST_TEXT_SIZE.with(|cell| cell.set(Some(f32::from(style.size))));
 
     let ed_weak = gpui::WeakEntity::<Editor>::new_invalid();
     let host = PreviewHost::new(
@@ -382,7 +328,7 @@ fn render_note_blocks(
             continue;
         };
         let ctx = DrawCtx {
-            style: &style,
+            style,
             max_width: px(col_w),
             wrap: places[slot].wrap_align,
             room: None,
@@ -404,6 +350,7 @@ fn render_note_blocks(
 fn render_scaled_window(
     sample: &PreviewSample,
     s: &Settings,
+    style: &TextStyle,
     pic_w: f32,
     virtual_w: f32,
     window: &mut Window,
@@ -411,6 +358,7 @@ fn render_scaled_window(
 ) -> AnyElement {
     let k = (pic_w / virtual_w.max(1.0)).max(0.01);
     let sc = |v: f32| px(v * k);
+    let note_style = TextStyle { size: style.size * k, ..style.clone() };
     let ui = ui_scale_for(s.ui_size);
     let p = crate::theme::palette();
     let nc = crate::theme::nav_chrome();
@@ -798,12 +746,9 @@ fn render_scaled_window(
                 .child(render_note_blocks(
                     sample,
                     &sample.prose_blocks,
-                    s,
-                    k,
+                    &note_style,
                     scaled_col_w,
-                    false,
                     window,
-                    cx,
                 )),
         );
 
@@ -833,10 +778,9 @@ fn render_scaled_window(
 fn render_corner(
     sample: &PreviewSample,
     target: ReadingPreviewTarget,
-    s: &Settings,
+    style: &TextStyle,
     pic_w: f32,
     window: &mut Window,
-    cx: &App,
 ) -> AnyElement {
     let p = crate::theme::palette();
     let indices = match target {
@@ -854,9 +798,7 @@ fn render_corner(
         .pt(px(space::S3))
         .flex()
         .flex_col()
-        .child(render_note_blocks(
-            sample, indices, s, 1.0, col_w, true, window, cx,
-        ))
+        .child(render_note_blocks(sample, indices, style, col_w, window))
         .into_any_element()
 }
 
@@ -865,6 +807,7 @@ pub(super) fn render_preview(
     page: PageId,
     target: ReadingPreviewTarget,
     s: &Settings,
+    style: &TextStyle,
     pic_w: f32,
     pane_scroll: ScrollHandle,
     hide_info_hook: OnScrollHook,
@@ -878,15 +821,16 @@ pub(super) fn render_preview(
             ReadingPreviewTarget::ColumnWidth => render_scaled_window(
                 &sample,
                 s,
+                style,
                 pic_w,
                 column_width_virtual_w(s),
                 window,
                 cx,
             ),
-            _ => render_corner(&sample, target, s, pic_w, window, cx),
+            _ => render_corner(&sample, target, style, pic_w, window),
         }
     } else {
-        render_scaled_window(&sample, s, pic_w, layout::SIDEBAR_BREAK_WIDE, window, cx)
+        render_scaled_window(&sample, s, style, pic_w, layout::SIDEBAR_BREAK_WIDE, window, cx)
     };
 
     div()
@@ -1074,14 +1018,6 @@ mod tests {
 
     #[test]
     fn reading_target_tracks_code_table_column_width_and_prose_changes() {
-        assert_eq!(target_for_key("code-font"), Some(ReadingPreviewTarget::Code));
-        assert_eq!(target_for_key("table-style"), Some(ReadingPreviewTarget::Table));
-        assert_eq!(target_for_key("table-width"), Some(ReadingPreviewTarget::Table));
-        assert_eq!(target_for_key("column-width"), Some(ReadingPreviewTarget::ColumnWidth));
-        assert_eq!(target_for_key("body-size"), Some(ReadingPreviewTarget::Prose));
-        assert_eq!(target_for_key("reset-typography"), Some(ReadingPreviewTarget::Prose));
-        assert_eq!(target_for_key("smooth-scroll"), None);
-
         let base = Settings::default();
         let mut s = base.clone();
         s.code_font = crate::settings::CodeFont::Maple;
@@ -1100,6 +1036,10 @@ mod tests {
         reset_from.column_width = ColumnWidth::Window;
         reset_from.body_size = 24;
         assert_eq!(target_for_diff(&reset_from, &base), Some(ReadingPreviewTarget::Prose));
+
+        let mut s = base.clone();
+        s.ui_size = 16;
+        assert_eq!(target_for_diff(&base, &s), None);
     }
 
     #[cfg(feature = "shot")]
@@ -1352,9 +1292,8 @@ mod tests {
                     });
                 });
                 settle(vcx);
-                let last = LAST_DRAW.with(|c| c.get()).expect("drawn");
-                assert!(last.is_corner);
-                assert_eq!(last.text_size, sz as f32);
+                assert!(vcx.debug_bounds("settings-preview-corner").is_some());
+                assert_eq!(LAST_TEXT_SIZE.with(|c| c.get()), Some(sz as f32));
             }
 
             // Changing code font puts the code block in view.
