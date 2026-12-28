@@ -17,8 +17,8 @@ use marklore_core::showcase::ShowcaseLang;
 use crate::blockdraw::{DrawCtx, render_block};
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
+use crate::linkpreview::PreviewHost;
 use crate::modes::Mode;
-use crate::preview_render::PreviewHost;
 use crate::settings::{ColumnWidth, Settings};
 use crate::shell_style::{
     UiScale, breadcrumb, layout, outline, radius, sidebar, space, tabs, ui_font, ui_scale_for,
@@ -155,8 +155,8 @@ fn sample_paths(sl: ShowcaseLang) -> (&'static str, &'static str, &'static str) 
     match sl {
         ShowcaseLang::Zh => (
             "_目录.md",
-            "02-理工与排版/_目录.md",
-            "02-理工与排版/傅里叶分析.md",
+            "02-理工与排版/_目录.md", // i18n-ignore
+            "02-理工与排版/傅里叶分析.md", // i18n-ignore
         ),
         ShowcaseLang::En => (
             "_目录.md",
@@ -525,7 +525,7 @@ fn render_scaled_window(
 
         // Library stands above outline when both share one dock (`shell.rs::render_dock`).
         if side.library {
-            let mut lib = div()
+            let lib = div()
                 .debug_selector(|| "settings-preview-library".into())
                 .flex_1()
                 .min_h_0()
@@ -603,7 +603,7 @@ fn render_scaled_window(
         }
 
         if side.outline {
-            let mut out = div()
+            let out = div()
                 .debug_selector(|| "settings-preview-outline".into())
                 .flex_1()
                 .min_h_0()
