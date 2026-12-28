@@ -390,7 +390,19 @@ pub(super) fn apply_prepared_disk_writes(
     Ok(out)
 }
 
+/// `draft_undos_in` for an operation without a listing of its own.
 pub(super) fn build_draft_undos(
+    draft_patches: &[DraftPatch],
+    moves: &[(PathBuf, PathBuf)],
+    backups: &Path,
+) -> Result<Vec<DraftUndoRecord>, String> {
+    draft_undos_in(&mut Listings::default(), draft_patches, moves, backups)
+}
+
+/// The undo records of the changes to unsaved notes. `folders` is the
+/// operation's listing, made before it moves anything.
+pub(super) fn draft_undos_in(
+    folders: &mut Listings,
     draft_patches: &[DraftPatch],
     moves: &[(PathBuf, PathBuf)],
     backups: &Path,
@@ -401,7 +413,7 @@ pub(super) fn build_draft_undos(
         .map(|(f, t)| (t.to_string_lossy().into_owned(), f.to_string_lossy().into_owned()))
         .collect();
     // Nothing has moved yet: what stands at a new place now is another file.
-    let twins = CaseTwins::read(back_str.iter().map(|(to, _)| to));
+    let twins = CaseTwins::listed(folders, back_str.iter().map(|(to, _)| to));
     let mut out = Vec::with_capacity(draft_patches.len());
     for patch in draft_patches {
         let before_bytes = patch.base_text.as_bytes();
@@ -886,7 +898,7 @@ pub(super) fn execute_library_move_inner(
         .unwrap_or(plan.to_dir.as_os_str())
         .to_string_lossy()
         .into_owned();
-    let mut draft_undos = build_draft_undos(&draft_patches, &moves, backups)?;
+    let mut draft_undos = draft_undos_in(&mut folders, &draft_patches, &moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
     let pre_move_ids: Vec<Option<FileIdentity>> = moves.iter().map(|(s, _)| path_identity(s)).collect();
     let pre_undo = UndoBatch {

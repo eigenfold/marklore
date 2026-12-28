@@ -2731,8 +2731,9 @@ pub fn create_index(root: &Path, folder: &Path) -> Result<PathBuf, String> {
 }
 
 /// `Listings::spelling` of one path.
+#[cfg(test)]
 pub(super) fn disk_spelling(path: &Path) -> PathBuf {
-    super::link_rewrite::Listings::default().spelling(path)
+    Listings::default().spelling(path)
 }
 
 /// The index selected by lookup, with its file open so its identity cannot
@@ -2740,19 +2741,27 @@ pub(super) fn disk_spelling(path: &Path) -> PathBuf {
 /// is a regular file through that same handle (`open_rewrite_file`).
 pub(super) struct SelectedIndex {
     pub(super) path: PathBuf,
-    /// The entry selected, as its folder spells it (`lookup_spelling`).
+    /// The entry selected, as its folder spells it (`lookup_spelling_with`).
     entry: PathBuf,
+    /// The twins of `entry` when it was selected.
+    twins: CaseTwins,
     file: Result<(File, FileIdentity), String>,
 }
 
 impl SelectedIndex {
     pub(super) fn open(path: PathBuf) -> Self {
+        Self::open_in(&mut Listings::default(), path)
+    }
+
+    /// `open` with what the operation lists its folders to hold.
+    pub(super) fn open_in(folders: &mut Listings, path: PathBuf) -> Self {
         let file = open_rewrite_file(&path);
         let entry = match &file {
-            Ok((f, id)) => lookup_spelling_with(&path, f, id, disk_spelling),
+            Ok((f, id)) => lookup_spelling_with(&path, f, id, |path| folders.spelling(path)),
             Err(_) => path.clone(),
         };
-        Self { path, entry, file }
+        let twins = CaseTwins::present(folders, [&entry]);
+        Self { path, entry, twins, file }
     }
 
     pub(super) fn read_at(self, path: &Path) -> Result<(Vec<u8>, FileIdentity, HeldFile), String> {
@@ -2826,13 +2835,10 @@ pub(super) fn rewrite_selected_index(
     change: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<ParentIndexChange>, String> {
     // Only the entry selected is written, never a twin that took its place.
-    let on_disk = index.entry.clone();
+    let (on_disk, twins) = (index.entry.clone(), index.twins.clone());
     let read = index.read_at(&on_disk)?;
     let written = rewrite_file_from_read(&on_disk, backups, read, change)?;
-    Ok(written.map(|_| ParentIndexChange {
-        draft: None,
-        rewritten: Some((on_disk.clone(), CaseTwins::read_present([&on_disk]))),
-    }))
+    Ok(written.map(|_| ParentIndexChange { draft: None, rewritten: Some((on_disk, twins)) }))
 }
 
 pub fn create_entry_with_template(

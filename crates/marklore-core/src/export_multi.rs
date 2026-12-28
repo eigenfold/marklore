@@ -1203,12 +1203,8 @@ pub(crate) fn prescan_note(
     })
 }
 
-pub(crate) fn is_web_or_contact_href(href: &str) -> bool {
-    let h = href.trim_start();
-    h.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("http:"))
-        || h.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("https:"))
-        || h.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
-        || h.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
+pub(crate) fn is_web_or_contact(link: &LinkTarget) -> bool {
+    matches!(link.scheme.as_deref(), Some("http" | "https" | "mailto" | "tel"))
 }
 
 pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) -> String {
@@ -1424,11 +1420,10 @@ pub fn export_multi_html_document_with_assets(
                 let cur_note_path = n.path.as_deref();
                 let cur_note_pre = &notes[note_idx];
                 let mut link_fn = |raw_href: &str| -> LinkAction {
-                    let trimmed = raw_href.trim();
-                    if is_web_or_contact_href(trimmed) {
+                    let link = LinkTarget::read(raw_href);
+                    if is_web_or_contact(&link) {
                         return LinkAction::Keep(raw_href.to_string());
                     }
-                    let link = LinkTarget::read(trimmed);
                     let anchor = link.anchor.as_deref();
                     if link.place == Place::Own {
                         return LinkAction::Keep(format!("#{}", resolve_fragment(cur_note_pre, anchor)));

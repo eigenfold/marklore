@@ -1079,7 +1079,9 @@ pub(super) fn execute_library_rename_with_hooks(
 
     let moved = plan.target != plan.source;
     let folder = plan.source.parent().ok_or_else(|| t("无效路径"))?;
-    let own_index = find_index_for_rewrite(folder);
+    // What the folders held before anything moves, asked by every step below.
+    let mut folders = Listings::default();
+    let own_index = index_text::find_index_with(folder, |path| SelectedIndex::open_in(&mut folders, path));
     let is_own_index = own_index.as_ref().is_some_and(|i| same_path_ci(&i.path, &plan.source));
     let own_index_key = own_index.as_ref().map(|i| path_key(&i.path.to_string_lossy()));
 
@@ -1091,7 +1093,6 @@ pub(super) fn execute_library_rename_with_hooks(
     } else {
         Vec::new()
     };
-    let mut folders = Listings::default();
     let twins = CaseTwins::present(&mut folders, [&plan.source]);
 
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
@@ -1362,7 +1363,7 @@ pub(super) fn execute_library_rename_with_hooks(
         Vec::new()
     };
 
-    let mut draft_undos = build_draft_undos(&draft_patches, &moves, backups)?;
+    let mut draft_undos = draft_undos_in(&mut folders, &draft_patches, &moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
 
     let pre_undo = (!moves.is_empty() || !pre_writes.is_empty() || !draft_undos.is_empty())

@@ -14,6 +14,8 @@ sub%5Cb.md		/lib/notes/sub\b.md	/lib/notes/sub/b.md
 %5Ca.md		/lib/notes/\a.md	/a.md
 C%3A/a.md		C:/a.md
 C:/a.md#x	x	C:/a.md
+C:a.md		C:/a.md
+//?/C:/a.md?v=1#x	x	C:/a.md
 file:///C:/a.md		C:/a.md
 file:///a%20b.md		/a b.md
 %2F%2Fserver/a.md		none

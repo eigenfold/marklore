@@ -103,7 +103,8 @@ impl CaseTwins {
         Self::listed(&mut Listings::default(), entries)
     }
 
-    fn listed<P: AsRef<Path>>(folders: &mut Listings, entries: impl IntoIterator<Item = P>) -> Self {
+    /// `read` from what the operation listed before.
+    pub(super) fn listed<P: AsRef<Path>>(folders: &mut Listings, entries: impl IntoIterator<Item = P>) -> Self {
         let mut twins = Vec::new();
         let mut asked = HashSet::new();
         for entry in entries {
@@ -223,18 +224,15 @@ pub(super) fn encode_segment(segment: &str, style: &LinkStyle) -> String {
         }
     };
     for (at, c) in segment.char_indices() {
-        let code = c as u32;
         if reads_as_escape(segment, at) || (style.html && matches!(c, '"' | '\'')) {
             push_hex(c, &mut out);
-        } else if c == '%' || c == '#' || c == '?' || code < 32 || code == 127 {
-            push_hex(c, &mut out);
-        } else if c == ' ' {
-            out.push_str(if style.angle && !style.space { " " } else { "%20" });
-        } else if c == '<' || c == '>' {
+        } else if c == ' ' && style.angle && !style.space {
+            out.push(c);
+        } else if matches!(c, '%' | '#' | '?' | '<' | '>') || ends_destination(c) {
             push_hex(c, &mut out);
         } else if (c == '(' || c == ')') && style.bare {
             push_hex(c, &mut out);
-        } else if code > 127 && style.non_ascii {
+        } else if !c.is_ascii() && style.non_ascii {
             push_hex(c, &mut out);
         } else {
             out.push(c);

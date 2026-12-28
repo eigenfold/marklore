@@ -91,7 +91,7 @@ use index_text::{
 };
 use link_rewrite::{Listings, change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{
-    apply_prepared_disk_writes, build_draft_undos, drift_error,
+    apply_prepared_disk_writes, build_draft_undos, draft_undos_in, drift_error,
     finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,
     prepare_backups_for_writes, prepare_move_link_rewrites, refresh_draft_undo_ids,
     relocate_batch_or_rollback, restore_previous_last_move, upsert_disk_write, upsert_prepared_disk_write,

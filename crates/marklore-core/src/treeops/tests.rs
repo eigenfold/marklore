@@ -3887,8 +3887,10 @@ mod suite {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A move and a rename list a folder no more often when many of its notes
-    /// with a link to change differ in letter case only.
+    /// A move and a rename list each folder once, also when many notes with a
+    /// link to change differ in letter case only: the folder of the moved note
+    /// and those above it, and the one a note moves to. A rename lists the
+    /// first ones again right before it writes, to see changes made meanwhile.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_operation_lists_a_folder_once_for_all_its_notes() {
@@ -3899,28 +3901,33 @@ mod suite {
             let backups = dir.join("backups");
             fs::create_dir_all(root.join("Done")).unwrap();
             fs::write(root.join("T.md"), "x\n").unwrap();
+            fs::write(root.join("_目录.md"), "- [T](T.md)\n").unwrap();
             for note in notes {
                 fs::write(root.join(note), "[t](T.md)\n").unwrap();
             }
             let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
-            let (listed, out) = if rename {
+            let above = |source: &Path| source.ancestors().count() - 1;
+            let (listed, folders, out) = if rename {
                 let plan = test_plan_rename(&root, &root, "T.md", "U", &none).unwrap();
                 let before = FOLDER_READS.with(Cell::get);
                 let out = test_exec_rename(&root, &plan, true, &none, &backups).unwrap();
-                (FOLDER_READS.with(Cell::get) - before, out)
+                (FOLDER_READS.with(Cell::get) - before, 2 * above(&plan.source), out)
             } else {
                 let plan = plan_library_move(&root, &root.join("T.md"), &root.join("Done"), &none, scope).unwrap();
                 let before = FOLDER_READS.with(Cell::get);
                 let out = execute_library_move_with_undo(scope, &plan, false, true, &none, &backups, None).unwrap();
-                (FOLDER_READS.with(Cell::get) - before, out)
+                (FOLDER_READS.with(Cell::get) - before, above(&plan.source) + 1, out)
             };
             assert_eq!(out.rewritten_count, notes.len());
             let _ = fs::remove_dir_all(&dir);
-            listed
+            (listed, folders)
         };
         for rename in [false, true] {
             let pairs = ["ab.md", "Ab.md", "aB.md", "AB.md", "cd.md", "Cd.md"];
-            assert_eq!(reads(&pairs, rename), reads(&pairs[..1], rename), "{rename}");
+            for notes in [&pairs[..1], &pairs[..]] {
+                let (listed, folders) = reads(notes, rename);
+                assert_eq!(listed, folders, "rename: {rename}, {notes:?}");
+            }
         }
     }
 
