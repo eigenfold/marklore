@@ -1027,7 +1027,7 @@ impl Editor {
                     }),
             )
             .child(
-                crate::rawdraw::codetoolbar::code_padding(div().w_full()).child(text).on_mouse_down(
+                crate::rawdraw::codetoolbar::code_padding(div().w_full(), &self.style).child(text).on_mouse_down(
                     MouseButton::Left,
                     move |ev: &MouseDownEvent, window, cx| {
                         ed_click.update(cx, |e, cx| {

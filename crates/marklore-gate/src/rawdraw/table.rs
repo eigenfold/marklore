@@ -212,7 +212,6 @@ struct TableImageScope {
     store: gpui::EntityId,
     revision: u64,
     viewport_height: u32,
-    page_scale: u32,
     note: std::path::PathBuf,
     library: Option<std::path::PathBuf>,
 }
@@ -237,6 +236,7 @@ struct TableLayoutContext {
     mono: Font,
     strong_weight_bits: u32,
     dpr_bits: u32,
+    page_scale_bits: u32,
     image_scope: Option<TableImageScope>,
     fn_occ_hash: u64,
 }
@@ -663,11 +663,11 @@ impl TableElement {
             mono: cell_style.mono.clone(),
             strong_weight_bits: cfg.emphasis_font_weight(cell_style.dpr).0.to_bits(),
             dpr_bits: cell_style.dpr.to_bits(),
+            page_scale_bits: cell_style.page_scale.to_bits(),
             image_scope: self.cell_images.as_ref().map(|images| TableImageScope {
                 store: images.store.entity_id(),
                 revision: images.store.read(cx).rev(),
                 viewport_height: images.viewport_h.to_bits(),
-                page_scale: images.page_scale.to_bits(),
                 note: images.note_path.clone(),
                 library: images.library_root.clone(),
             }),
@@ -814,7 +814,9 @@ impl RenderOnce for TableElement {
             let is_grid = matches!(table_style, crate::settings::TableStyle::Grid);
             let border_extra = if is_plain { px(0.0) } else { px(2.0) };
             let max_width = self.max_width;
-            let max_table_w = (max_width - border_extra).max(px(120.0));
+            let k = self.style.page_scale;
+            let max_table_w = (max_width - border_extra).max(px(120.0 * k));
+            let radius = 8.0 * k;
             let p = crate::theme::palette();
             let look = TableLook {
                 cell_style,
@@ -847,7 +849,7 @@ impl RenderOnce for TableElement {
             frame = match table_style {
                 _ if shows_nothing => frame,
                 crate::settings::TableStyle::Soft => frame
-                    .rounded(px(8.0))
+                    .rounded(px(radius))
                     .border_1()
                     .border_color(table_border_color())
                     .bg(table_paper_bg()),
@@ -897,7 +899,7 @@ impl RenderOnce for TableElement {
                         crate::motion::HoverVisual::Frame {
                             idle_border: p.table_border,
                             hover_border: p.table_hover_border,
-                            radius: if soft { 8.0 } else { 0.0 },
+                            radius: if soft { radius } else { 0.0 },
                             plain_tb,
                             soft_shadow: soft,
                             details_shadow: false,

@@ -60,7 +60,7 @@ fn cell_padding() -> (f32, f32) {
 /// The room a header cell keeps at its end for the sort button
 /// (`padding-inline-end: calc(max(18px, 1.15em) + 8px)`).
 pub(crate) fn header_end_pad(style: &TextStyle) -> Pixels {
-    px((1.15 * f32::from(style.size)).max(18.0) + 8.0)
+    px((1.15 * f32::from(style.size)).max(18.0 * style.page_scale) + 8.0 * style.page_scale)
 }
 
 /// What one cell measures: its natural width (no wrapping), its narrowest

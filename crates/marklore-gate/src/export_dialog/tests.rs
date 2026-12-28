@@ -860,6 +860,7 @@ fn characterize_export_dialog_frame_scrim_popups_focus_and_keys() {
         line_height: 1.7,
         cjk: "".into(),
         dpr: 1.0,
+        page_scale: 1.0,
     };
     let settings_path = std::env::temp_dir().join(format!(
         "marklore-export-frame-test-{}.cfg",

@@ -50,6 +50,7 @@ pub(crate) fn test_style() -> crate::textblock::TextStyle {
         line_height: 1.7,
         cjk: "".into(),
         dpr: 1.0,
+        page_scale: 1.0,
     }
 }
 

@@ -1931,6 +1931,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-settings-frame-test-{}.cfg",
@@ -2196,6 +2197,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings = std::env::temp_dir().join(format!("marklore-settings-keys-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -2367,6 +2369,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-settings-search-pin-{}.cfg",

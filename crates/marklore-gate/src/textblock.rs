@@ -55,6 +55,9 @@ pub struct TextStyle {
     pub cjk: SharedString,
     /// Display scale factor used when resolving `auto` optical weights.
     pub dpr: f32,
+    /// How much smaller than itself the page is drawn: 1, except in the picture on a
+    /// settings page (`settings_ui/preview.rs`). `size` is scaled already; sizes in pixels take it from here.
+    pub page_scale: f32,
 }
 
 impl TextStyle {
@@ -2347,7 +2350,7 @@ fn cached_layout(
         note: ctx.note_path.clone(),
         library: ctx.library_root.clone(),
         row: ctx.block_ix,
-        page_scale: ctx.page_scale.to_bits(),
+        page_scale: style.page_scale.to_bits(),
         preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(&ctx.layout.as_ref()?.line))
             .map(|(left, pair)| (left, pair.map(f32::to_bits))),
     });
@@ -2904,6 +2907,7 @@ mod tests {
             line_height: 1.8,
             cjk: SharedString::from("Microsoft YaHei"),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (sz, px_pad, py_pad) = inline_code_metrics(&style);
         assert!((f32::from(sz) - 16.0 * 0.88).abs() < 1e-4);
@@ -2928,6 +2932,7 @@ mod tests {
             line_height: 1.8,
             cjk: SharedString::from("Microsoft YaHei"),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         assert_eq!(style.heading_for_cfg(1, &cfg).font.weight, gpui::FontWeight(650.0));
         style.dpr = 1.5;
@@ -3030,6 +3035,7 @@ mod tests {
             line_height: 1.7,
             cjk: SharedString::from(crate::fonts::SERIF_LATIN),
             dpr: 2.0,
+            page_scale: 1.0,
         };
         style.font.weight = auto.body_font_weight_px(2.0);
         let flat = Flat::from_inlines(&[Inline::Text { text: "bold".into(), marks: marklore_core::Marks { strong: true, ..Default::default() } }]);

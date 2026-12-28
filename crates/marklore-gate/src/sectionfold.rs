@@ -3276,6 +3276,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 
@@ -3955,6 +3956,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let mut cx = gpui::TestAppContext::single();
         let (host, vcx) = cx.add_window_view(move |_, cx| {

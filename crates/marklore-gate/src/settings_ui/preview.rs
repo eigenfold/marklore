@@ -316,7 +316,6 @@ fn render_note_blocks(
     indices: &[usize],
     style: &TextStyle,
     images: Option<&Entity<ImageStore>>,
-    page_scale: f32,
     col_w: f32,
     window: &mut Window,
 ) -> AnyElement {
@@ -336,9 +335,8 @@ fn render_note_blocks(
         let Some(entry) = sample.doc.blocks.get(block_ix) else {
             continue;
         };
-        let images = images.map(|store| ImageContext {
-            page_scale,
-            ..ImageContext::for_note(store.clone(), note_path.into(), None, block_ix, layout::SETTINGS_PREVIEW_H)
+        let images = images.map(|store| {
+            ImageContext::for_note(store.clone(), note_path.into(), None, block_ix, layout::SETTINGS_PREVIEW_H)
         });
         let host = PreviewHost::new(
             &sample.doc,
@@ -380,7 +378,7 @@ fn render_scaled_window(
 ) -> AnyElement {
     let k = (pic_w / virtual_w.max(1.0)).max(0.01);
     let sc = |v: f32| px(v * k);
-    let note_style = TextStyle { size: style.size * k, ..style.clone() };
+    let note_style = TextStyle { size: style.size * k, page_scale: k, ..style.clone() };
     let ui = ui_scale_for(s.ui_size);
     let p = crate::theme::palette();
     let nc = crate::theme::nav_chrome();
@@ -770,7 +768,6 @@ fn render_scaled_window(
                     &sample.prose_blocks,
                     &note_style,
                     images,
-                    k,
                     scaled_col_w,
                     window,
                 )),
@@ -823,7 +820,7 @@ fn render_corner(
         .pt(px(space::S3))
         .flex()
         .flex_col()
-        .child(render_note_blocks(sample, indices, style, images, 1.0, col_w, window))
+        .child(render_note_blocks(sample, indices, style, images, col_w, window))
         .into_any_element()
 }
 

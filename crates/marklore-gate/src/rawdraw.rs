@@ -1450,6 +1450,7 @@ mod tests {
             line_height: 1.8,
             cjk: "Microsoft YaHei".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let inlines = vec![
             Inline::Text {
@@ -1596,6 +1597,7 @@ mod tests {
             line_height: 1.8,
             cjk: "Microsoft YaHei".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let mut yahei = crate::settings::Settings::default();
         yahei.typeface = crate::settings::Typeface::Yahei;

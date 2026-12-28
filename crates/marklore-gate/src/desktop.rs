@@ -2831,6 +2831,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path =
             std::env::temp_dir().join(format!("marklore-tray-close-test-{}.cfg", std::process::id()));
@@ -3294,6 +3295,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path =
             std::env::temp_dir().join(format!("marklore-quit-after-close-test-{}.cfg", std::process::id()));

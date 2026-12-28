@@ -2661,6 +2661,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-group-dlg-test-{}.cfg",
@@ -2914,6 +2915,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-tab-close-group-test-{}.cfg",

@@ -334,6 +334,7 @@ pub(crate) mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let shell = cx.add_window(move |window, cx| {
             Shell::new(None, Default::default(), style, "test", 18, settings, window, cx)

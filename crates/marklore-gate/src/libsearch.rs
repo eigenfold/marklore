@@ -2471,6 +2471,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = dir.join("settings.cfg");
         let open_dir = dir.clone();
@@ -3051,6 +3052,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = dir.0.join("settings.cfg");
         let open_dir = dir.0.clone();

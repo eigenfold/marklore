@@ -76,7 +76,7 @@ pub(crate) fn code_drawn_height_cap(
     }
     code_fold_lines(&cb.text)?;
     let is_collapsed = !ed.is_code_open(path);
-    let m = toolbar_metrics(crate::settings::current().reading_style);
+    let m = toolbar_metrics(&ed.style);
     let chrome_h = m.min_h.max(m.btn_min_h + m.pad_t + m.pad_b) + 2.0;
     let fold_key = crate::motion::FoldKey::Code(path.clone());
     if let Some(frame) = crate::motion::fold_state(ed_id, &fold_key)
@@ -412,6 +412,7 @@ fn diff_bg_canvas(
     .into_any_element()
 }
 
+/// The sizes of a code card, in pixels.
 #[derive(Clone, Copy)]
 struct ToolbarMetrics {
     min_h: f32,
@@ -426,44 +427,46 @@ struct ToolbarMetrics {
     pre_pad_t: f32,
     pre_pad_x: f32,
     pre_pad_b: f32,
+    text: f32,
+    gap: f32,
+    btn_gap: f32,
+    btn_radius: f32,
+    icon: f32,
+    icon_gap: f32,
+    card_radius: f32,
 }
 
-fn toolbar_metrics(style: ReadingStyle) -> ToolbarMetrics {
-    match style {
-        ReadingStyle::Compact => ToolbarMetrics {
-            min_h: 27.0,
-            pad_t: 2.0,
-            pad_r: 8.0,
-            pad_b: 2.0,
-            pad_l: 14.0,
-            line_h: 1.4,
-            btn_min_h: 22.0,
-            btn_pad_y: 2.0,
-            btn_pad_x: 6.0,
-            pre_pad_t: 12.0,
-            pre_pad_x: 16.0,
-            pre_pad_b: 14.0,
-        },
-        ReadingStyle::Standard | ReadingStyle::Relaxed => ToolbarMetrics {
-            min_h: 0.0,
-            pad_t: 4.0,
-            pad_r: 10.0,
-            pad_b: 4.0,
-            pad_l: 16.0,
-            line_h: 1.5,
-            btn_min_h: 26.0,
-            btn_pad_y: 3.0,
-            btn_pad_x: 6.0,
-            pre_pad_t: 14.0,
-            pre_pad_x: 16.0,
-            pre_pad_b: 16.0,
-        },
+/// The sizes in the reading style that is set, on a page drawn as `style` says.
+fn toolbar_metrics(style: &TextStyle) -> ToolbarMetrics {
+    let k = style.page_scale;
+    let compact = matches!(crate::settings::current().reading_style, ReadingStyle::Compact);
+    let by_style = |tight: f32, wide: f32| if compact { tight } else { wide };
+    ToolbarMetrics {
+        min_h: by_style(27.0, 0.0) * k,
+        pad_t: by_style(2.0, 4.0) * k,
+        pad_r: by_style(8.0, 10.0) * k,
+        pad_b: by_style(2.0, 4.0) * k,
+        pad_l: by_style(14.0, 16.0) * k,
+        line_h: by_style(1.4, 1.5),
+        btn_min_h: by_style(22.0, 26.0) * k,
+        btn_pad_y: by_style(2.0, 3.0) * k,
+        btn_pad_x: 6.0 * k,
+        pre_pad_t: by_style(12.0, 14.0) * k,
+        pre_pad_x: 16.0 * k,
+        pre_pad_b: by_style(14.0, 16.0) * k,
+        text: crate::shell_style::ui_scale().xs.size * k,
+        gap: 12.0 * k,
+        btn_gap: 4.0 * k,
+        btn_radius: 4.0 * k,
+        icon: 14.0 * k,
+        icon_gap: 5.0 * k,
+        card_radius: 7.0 * k,
     }
 }
 
 /// The space around code in its card, in the reading style that is set.
-pub(crate) fn code_padding(d: gpui::Div) -> gpui::Div {
-    let m = toolbar_metrics(crate::settings::current().reading_style);
+pub(crate) fn code_padding(d: gpui::Div, style: &TextStyle) -> gpui::Div {
+    let m = toolbar_metrics(style);
     d.px(px(m.pre_pad_x)).pt(px(m.pre_pad_t)).pb(px(m.pre_pad_b))
 }
 
@@ -960,8 +963,7 @@ impl RenderOnce for CodeCard {
             None
         };
         let is_collapsed = fold_lines.is_some() && collapsed_pref;
-        let cfg = crate::settings::current();
-        let m = toolbar_metrics(cfg.reading_style);
+        let m = toolbar_metrics(&style);
         let p = crate::theme::palette();
 
         // Left slot: static label, editable clickable label, or active input + menu.
@@ -1079,7 +1081,7 @@ impl RenderOnce for CodeCard {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(m.btn_gap));
 
         if !is_mermaid {
             let st_wrap = state.clone();
@@ -1095,7 +1097,7 @@ impl RenderOnce for CodeCard {
                 .min_h(px(m.btn_min_h))
                 .px(px(m.btn_pad_x))
                 .py(px(m.btn_pad_y))
-                .rounded(px(4.0))
+                .rounded(px(m.btn_radius))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1164,7 +1166,7 @@ impl RenderOnce for CodeCard {
                 .min_h(px(m.btn_min_h))
                 .px(px(m.btn_pad_x))
                 .py(px(m.btn_pad_y))
-                .rounded(px(4.0))
+                .rounded(px(m.btn_radius))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1264,7 +1266,7 @@ impl RenderOnce for CodeCard {
             ),
             None => read_text.map(|text| text(effective_wrap)),
         };
-        let mut inner = code_padding(div().relative())
+        let mut inner = code_padding(div().relative(), &style)
             .map(|d| if effective_wrap { d.w_full() } else { d.flex().flex_row().min_w_full().flex_none() });
         if is_diff {
             inner = inner.child(diff_bg_canvas(
@@ -1429,7 +1431,7 @@ impl RenderOnce for CodeCard {
 
         let mut card = div()
             .w_full()
-            .rounded(px(7.0))
+            .rounded(px(m.card_radius))
             .border_1()
             .border_color(p.code_border)
             .bg(p.code_paper)
@@ -1617,11 +1619,11 @@ fn build_copy_button(
         .min_h(px(m.btn_min_h))
         .px(px(m.btn_pad_x))
         .py(px(m.btn_pad_y))
-        .rounded(px(4.0))
+        .rounded(px(m.btn_radius))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(m.icon_gap))
         .text_color(copy_fg)
         .tooltip(Tooltip::text(copy_tip))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1661,7 +1663,7 @@ fn build_copy_button(
                         .detach();
                 })
         })
-        .child(icon(copy_icon, 14.0, copy_fg))
+        .child(icon(copy_icon, m.icon, copy_fg))
         .whitespace_nowrap()
         .child(copy_label);
     #[cfg(feature = "shot")]
@@ -1693,9 +1695,9 @@ fn build_toolbar_bar(m: ToolbarMetrics, left_slot: AnyElement, actions: AnyEleme
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(m.gap))
         .font(ui_font(cx))
-        .text_size(px(crate::shell_style::ui_scale().xs.size))
+        .text_size(px(m.text))
         .line_height(relative(m.line_h))
         .text_color(p.code_toolbar_fg)
         .child(div().min_w_0().flex_1().child(left_slot))
@@ -1821,14 +1823,14 @@ struct DiagramCodeCard {
     lang: String,
     copy_source: Option<String>,
     zoom: Option<DiagramZoomControls>,
+    metrics: ToolbarMetrics,
     body: AnyElement,
 }
 
 impl RenderOnce for DiagramCodeCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = crate::theme::palette();
-        let cfg = crate::settings::current();
-        let m = toolbar_metrics(cfg.reading_style);
+        let m = self.metrics;
         let copy_state = window.use_keyed_state((self.id.clone(), "copy-state"), cx, |_, _| {
             CopyFeedbackState::default()
         });
@@ -1867,7 +1869,7 @@ impl RenderOnce for DiagramCodeCard {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(m.btn_gap));
 
         if let Some(z) = self.zoom {
             ensure_zoom_keys_bound(cx);
@@ -1961,7 +1963,7 @@ impl RenderOnce for DiagramCodeCard {
 
         let card = div()
             .w_full()
-            .rounded(px(7.0))
+            .rounded(px(m.card_radius))
             .border_1()
             .border_color(p.code_border)
             .bg(p.code_paper)
@@ -2023,7 +2025,7 @@ pub(crate) fn render_code_card(
     copy_source: Option<String>,
     zoom: Option<DiagramZoomControls>,
     body: AnyElement,
-    _style: &TextStyle,
+    style: &TextStyle,
 ) -> AnyElement {
     DiagramCodeCard {
         id,
@@ -2032,6 +2034,7 @@ pub(crate) fn render_code_card(
         lang: lang.unwrap_or("text").to_string(),
         copy_source,
         zoom,
+        metrics: toolbar_metrics(style),
         body,
     }
     .into_any_element()
@@ -2312,6 +2315,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             Editor::from_text(
@@ -2472,6 +2476,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             Editor::from_text(
