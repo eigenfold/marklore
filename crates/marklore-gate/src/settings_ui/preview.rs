@@ -160,7 +160,7 @@ fn sample_paths(sl: ShowcaseLang) -> (&'static str, &'static str, &'static str) 
         ),
         ShowcaseLang::En => (
             "_目录.md",
-            "02-Science and Typesetting/_目录.md",
+            "02-Science and Typesetting/_目录.md", // i18n-ignore
             "02-Science and Typesetting/Fourier Analysis.md",
         ),
     }
@@ -1253,8 +1253,9 @@ mod tests {
                 });
             });
             settle(vcx);
+            // Each differs from the one before (the default is `Fixed`): a change is what brings the window up.
             let mut widths = Vec::new();
-            for cw in [ColumnWidth::Fixed, ColumnWidth::Measure, ColumnWidth::Window] {
+            for cw in [ColumnWidth::Window, ColumnWidth::Measure, ColumnWidth::Fixed] {
                 vcx.update(|w, cx| {
                     shell.update(cx, |s, cx| {
                         let mut next = crate::settings::current();
@@ -1271,7 +1272,7 @@ mod tests {
                 assert!((f32::from(col.size.width) - exp_w).abs() <= 1.0, "{cw:?}: {col:?} vs {exp_w}");
                 widths.push(f32::from(col.size.width));
             }
-            assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
+            assert!(widths[0] > widths[1] && widths[1] > widths[2], "{widths:?}");
         });
     }
 
