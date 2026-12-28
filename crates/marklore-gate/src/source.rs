@@ -3354,6 +3354,33 @@ mod tests {
 
     #[test]
     #[cfg(feature = "shot")]
+    fn lines_not_yet_shown_count_for_the_rows_they_take() {
+        // The height of the page when it opens, and with larger text.
+        let heights = |text: &str| {
+            let mut cx = gpui::TestAppContext::single();
+            let (src, vcx) = source_window(&mut cx, text);
+            let height = |vcx: &mut gpui::VisualTestContext| {
+                vcx.update(|w, cx| {
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                });
+                vcx.run_until_parked();
+                src.read_with(vcx, |s, _| f32::from(crate::scrollbar::estimated_metrics(&s.list).1))
+            };
+            let opened = height(vcx);
+            let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+            vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(28, cx)));
+            [opened, height(vcx)]
+        };
+        let short = heights(&"source line\n".repeat(250));
+        let long = heights(&format!("source line\nsource line{}\n", " and more of it".repeat(60)).repeat(125));
+        for (short, long) in short.into_iter().zip(long) {
+            assert!(long > short * 2.0, "{long} for lines of several rows, {short} for short ones");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
     fn source_size_change_updates_the_content_height_and_keeps_anchor() {
         // Every fourth line takes several rows.
         let text: String = (0..250)

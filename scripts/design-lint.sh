@@ -364,6 +364,7 @@ if [[ -s "$TS_LIST" ]]; then
     }
     function is_px_expr(e,    inner) {
       e = trim(e)
+      sub(/\.into\(\)$/, "", e)
       if (e in px_const || e in px_var) return 1
       if (e ~ /^(gpui::)?px\(.*\)$/) {
         inner = e
@@ -445,65 +446,38 @@ if [[ -s "$TS_LIST" ]]; then
       }
       return d
     }
-    function extract_arg(args, want_ix,    k, ch, pd, br, bc, arg_ix, out) {
-      pd = 0; br = 0; bc = 0; arg_ix = 1; out = ""
+    # The argument or field value `want_ix` at the start of `args`; nothing
+    # while it can still go on in the next line.
+    function extract_arg(args, want_ix,    k, ch, pd, br, bc, arg_ix, out, ended) {
+      pd = 0; br = 0; bc = 0; arg_ix = 1; out = ""; ended = 0
       for (k = 1; k <= length(args); k++) {
         ch = substr(args, k, 1)
+        if (pd == 0 && br == 0 && bc == 0 && index(")]};", ch) > 0) { ended = 1; break }
         if (ch == "(") { pd++; if (arg_ix == want_ix) out = out ch }
         else if (ch == ")") {
-          if (pd == 0 && br == 0 && bc == 0) break
           pd--; if (arg_ix == want_ix) out = out ch
         } else if (ch == "[") { br++; if (arg_ix == want_ix) out = out ch }
         else if (ch == "]") { br--; if (arg_ix == want_ix) out = out ch }
         else if (ch == "{") { bc++; if (arg_ix == want_ix) out = out ch }
         else if (ch == "}") {
-          if (pd == 0 && br == 0 && bc == 0) break
           bc--; if (arg_ix == want_ix) out = out ch
         } else if (ch == "," && pd == 0 && br == 0 && bc == 0) {
           arg_ix++
-          if (arg_ix > want_ix) break
+          if (arg_ix > want_ix) { ended = 1; break }
         } else if (arg_ix == want_ix) {
           out = out ch
         }
       }
-      return (arg_ix >= want_ix) ? out : ""
+      return (ended && arg_ix >= want_ix) ? out : ""
     }
-    function extract_struct_field(body, field,    k, ch, pd, br, bc, part, parts, np, i, fval) {
-      pd = 0; br = 0; bc = 0; part = ""; np = 0
-      for (k = 1; k <= length(body); k++) {
-        ch = substr(body, k, 1)
-        if (ch == "(") { pd++; part = part ch }
-        else if (ch == ")") { pd--; part = part ch }
-        else if (ch == "[") { br++; part = part ch }
-        else if (ch == "]") { br--; part = part ch }
-        else if (ch == "{") { bc++; part = part ch }
-        else if (ch == "}") {
-          if (pd == 0 && br == 0 && bc == 0) break
-          bc--; part = part ch
-        } else if (ch == "," && pd == 0 && br == 0 && bc == 0) {
-          parts[++np] = part
-          part = ""
-        } else {
-          part = part ch
-        }
-      }
-      if (part != "") parts[++np] = part
-      for (i = 1; i <= np; i++) {
-        fval = trim(parts[i])
-        if (index(fval, field ":") == 1) {
-          return trim(substr(fval, length(field) + 2))
-        }
-      }
-      return ""
-    }
-    # Whether a literal size follows `re` anywhere in the statement so far.
-    function gives_size(re,    rest, arg) {
+    # Whether a literal size follows `re` anywhere in the statement so far;
+    # `plain`: a number alone is one there.
+    function gives_size(re, plain,    rest, arg) {
       rest = seen
       while (match(rest, re)) {
         rest = substr(rest, RSTART + RLENGTH)
         arg = extract_arg(rest, 1)
-        sub(/;.*$/, "", arg)
-        if (is_px_expr(arg) || is_num_expr(arg)) return 1
+        if (is_px_expr(arg) || (plain && is_num_expr(arg))) return 1
       }
       return 0
     }
@@ -563,22 +537,13 @@ if [[ -s "$TS_LIST" ]]; then
       if (length(seen) > 600) seen = substr(seen, length(seen) - 600)
 
       hit = 0
-      # 1-4. A size given to `.text_size(..)`, or to a `size` or `font_size` field.
-      if (gives_size("[.]text_size[(]") || gives_size("([.]|(^|[{,(]))(font_)?size[:=]")) hit = 1
-      # 5. set_text_style(Some(<num_expr>)) or set_text_style(Some(InputTextSize::Fixed{size:<num_expr>}))
-      if (!hit && match(seen, /set_text_style\(Some\(/)) {
-        tmp = substr(seen, RSTART + RLENGTH)
-        if (index(tmp, ")") > 0) {
-          arg = extract_arg(tmp, 1)
-          if (is_num_expr(arg)) {
-            hit = 1
-          } else if (match(arg, /(InputTextSize::)?Fixed\{/)) {
-            fbody = substr(arg, RSTART + RLENGTH)
-            fval = extract_struct_field(fbody, "size")
-            if (fval != "" && is_num_expr(fval)) hit = 1
-          }
-        }
-      }
+      # 1-5. A size given to `.text_size(..)`, to a `font_size`, to a `size`
+      # in pixels (a number alone can be that of a file), or to an input field.
+      if (gives_size("[.]text_size[(]", 1) ||
+          gives_size("(^|[^A-Za-z0-9_])font_size[:=]", 1) ||
+          gives_size("([.]|(^|[{,(]))size[:=]", 0) ||
+          gives_size("set_text_style[(]Some[(]", 1) ||
+          gives_size("InputTextSize::Fixed[{]([^{}]*,)?size:", 1)) hit = 1
       # 6. shape_line(a, <px_expr>, ...), shape_text(a, <px_expr>, ...), shape_ui_line(w, s, <px_expr>, ...)
       if (!hit && match(seen, /shape_(line|text)\([^;]*,/)) {
         tmp = substr(seen, RSTART)
