@@ -577,11 +577,10 @@ pub fn decode_entities(input: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let semi = rest.as_bytes().iter().take(34).position(|&b| b == b';');
-        match semi.and_then(|semi| Some((semi, decode_one_entity(&rest[1..semi])?))) {
-            Some((semi, decoded)) => {
+        match entity_at(rest) {
+            Some((len, decoded)) => {
                 out.push_str(&decoded);
-                rest = &rest[semi + 1..];
+                rest = &rest[len..];
             }
             None => {
                 out.push('&');
@@ -591,6 +590,13 @@ pub fn decode_entities(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The character reference `text` starts with: its length and what it names.
+pub(crate) fn entity_at(text: &str) -> Option<(usize, String)> {
+    let entity = text.strip_prefix('&')?;
+    let semi = entity.as_bytes().iter().take(33).position(|&b| b == b';')?;
+    Some((semi + 2, decode_one_entity(&entity[..semi])?))
 }
 
 fn decode_one_entity(entity: &str) -> Option<String> {

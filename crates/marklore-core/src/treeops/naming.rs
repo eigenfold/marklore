@@ -11,10 +11,12 @@ pub const NOTE_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "txt"]
 
 // ---- Extensions, validation, and note naming (`files.mjs` & `note-names.mjs`) ----
 
+fn is_note_extension(ext: &str) -> bool {
+    NOTE_EXTENSIONS.iter().any(|k| ext.eq_ignore_ascii_case(k))
+}
+
 fn listed_extension(path: &Path) -> Option<&str> {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .filter(|ext| NOTE_EXTENSIONS.iter().any(|k| ext.eq_ignore_ascii_case(k)))
+    path.extension().and_then(|e| e.to_str()).filter(|ext| is_note_extension(ext))
 }
 
 /// Whether a file of this name (or at this path) is a note. A file named only
@@ -32,37 +34,39 @@ pub fn is_note_file(path: impl AsRef<Path>) -> bool {
 /// The note extension a typed or existing name ends in, dot included. Of a
 /// name that is only an extension it leaves nothing: an empty title.
 pub fn note_extension(name: &str) -> Option<&str> {
-    let dot = name.rfind('.')?;
-    let ext = &name[dot..];
-    let stem = &ext[1..];
-    NOTE_EXTENSIONS
-        .iter()
-        .any(|k| stem.eq_ignore_ascii_case(k))
-        .then_some(ext)
+    openable_extension(name).filter(|ext| is_note_extension(&ext[1..]))
 }
 
 pub fn openable_extension(name: &str) -> Option<&str> {
-    let dot = name.rfind('.')?;
-    let ext = &name[dot..];
-    let stem = &ext[1..];
-    (NOTE_EXTENSIONS.iter().any(|k| stem.eq_ignore_ascii_case(k))
-        || stem.eq_ignore_ascii_case("diff")
-        || stem.eq_ignore_ascii_case("patch"))
-    .then_some(ext)
+    let ext = &name[name.rfind('.')?..];
+    let bare = &ext[1..];
+    let opens = is_note_extension(bare) || bare.eq_ignore_ascii_case("diff") || bare.eq_ignore_ascii_case("patch");
+    opens.then_some(ext)
+}
+
+/// `name` as its title and the note extension it ends in (empty: none).
+fn title_and_extension(name: &str) -> (&str, &str) {
+    name.split_at(name.len() - note_extension(name).map_or(0, str::len))
+}
+
+/// A typed note name as its title and the extension of the new file: the note
+/// extension it ends in, else `.md`.
+pub fn new_note_name(typed: &str) -> (&str, &str) {
+    let (title, ext) = title_and_extension(typed);
+    (title, if ext.is_empty() { ".md" } else { ext })
 }
 
 /// A note's name without its extension.
 pub fn base_name(name: &str) -> &str {
-    match note_extension(name) {
-        Some(ext) if ext.len() < name.len() => &name[..name.len() - ext.len()],
-        _ => name,
+    match title_and_extension(name).0 {
+        "" => name,
+        title => title,
     }
 }
 
 pub fn numbered_name(name: &str, n: usize) -> String {
-    let ext = note_extension(name).unwrap_or("");
-    let stem = &name[..name.len() - ext.len()];
-    format!("{stem} ({n}){ext}")
+    let (title, ext) = title_and_extension(name);
+    format!("{title} ({n}){ext}")
 }
 
 pub(super) fn is_reserved_windows_stem(stem: &str) -> bool {
@@ -206,29 +210,11 @@ pub fn file_matches(title: &str, file_name: &str) -> bool {
         && safe_base(title, base_units).to_lowercase() == base
 }
 
-pub(super) fn is_md_punct(c: char) -> bool {
+pub(crate) fn is_md_punct(c: char) -> bool {
     matches!(
         c,
         '!'..='/' | ':'..='@' | '['..='`' | '{'..='~'
     )
-}
-
-pub(crate) fn unescape_md_punct(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                if is_md_punct(next) {
-                    out.push(next);
-                    chars.next();
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-    }
-    out
 }
 
 fn strip_frontmatter_lines<'a>(lines: &[&'a str]) -> usize {

@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use crate::backlinks::{
     indent_width, is_escaped as is_escaped_byte,
     is_list_item_prefix as is_list_item, join_split, relative_split,
     split_str_path as split_path, SplitPath,
 };
-use crate::linktarget::{LinkTarget, Place};
+use crate::linktarget::{LinkTarget, Place, has_drive, in_form_of, path_end};
 use super::*;
 
 // ---- Link rewriting (`desktop/link-rewrite.mjs`) ----
@@ -23,6 +24,47 @@ pub(super) fn dir_of(p: &str) -> SplitPath {
 
 pub fn is_under(p: &str, folder: &str) -> bool {
     crate::backlinks::is_within(Path::new(folder), Path::new(p))
+}
+
+/// What folders hold, each listed once however many of its entries are asked
+/// about: its names by their lowercase.
+#[derive(Default)]
+pub(super) struct Listings(HashMap<PathBuf, HashMap<String, Vec<OsString>>>);
+
+#[cfg(test)]
+thread_local! {
+    /// How many folders `Listings` read on this thread.
+    pub(super) static FOLDER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Listings {
+    /// The entries of `folder` named `name` up to letter case.
+    fn alike(&mut self, folder: &Path, name: &OsStr) -> &[OsString] {
+        if !self.0.contains_key(folder) {
+            #[cfg(test)]
+            FOLDER_READS.with(|reads| reads.set(reads.get() + 1));
+            let mut by_lower: HashMap<String, Vec<OsString>> = HashMap::new();
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                let listed = entry.file_name();
+                by_lower.entry(listed.to_string_lossy().to_lowercase()).or_default().push(listed);
+            }
+            self.0.insert(folder.to_path_buf(), by_lower);
+        }
+        self.0[folder].get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice)
+    }
+
+    /// `path` with its last name as its folder lists it: that name if listed,
+    /// else the entry equal to it up to letter case.
+    pub(super) fn spelling(&mut self, path: &Path) -> PathBuf {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            return path.to_path_buf();
+        };
+        let alike = self.alike(folder, name);
+        match alike.first() {
+            Some(other) if !alike.iter().any(|listed| listed == name) => folder.join(other),
+            _ => path.to_path_buf(),
+        }
+    }
 }
 
 /// Entries whose path equals that of a moved or trashed entry, or of a
@@ -43,39 +85,31 @@ pub struct CaseTwins(Vec<(String, String)>);
 impl CaseTwins {
     /// `read` for entries that are still there: one named with other letter
     /// case than its folder lists is no twin of itself.
-    pub(super) fn read_present<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>) -> Self {
-        Self::read(entries.into_iter().map(|entry| super::fs_io::disk_spelling(entry.as_ref())))
+    pub fn read_present<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>) -> Self {
+        let mut folders = Listings::default();
+        let spelled: Vec<PathBuf> = entries.into_iter().map(|entry| folders.spelling(entry.as_ref())).collect();
+        Self::listed(spelled, folders)
     }
 
     /// The twins of `entries` that are gone from their places: moved,
     /// trashed or missing.
     pub fn read<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>) -> Self {
+        Self::listed(entries, Listings::default())
+    }
+
+    fn listed<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>, mut folders: Listings) -> Self {
         let mut twins = Vec::new();
         let mut asked = HashSet::new();
-        // Each folder is listed once: its names grouped by lowercase.
-        let mut listings: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
         for entry in entries {
             for level in entry.as_ref().ancestors() {
                 let (Some(parent), Some(name)) = (level.parent(), level.file_name()) else {
                     continue;
                 };
-                let name = name.to_string_lossy();
-                let key = path_key(&parent.to_string_lossy());
-                if !asked.insert((key.clone(), name.to_string())) {
+                if !asked.insert(level.to_path_buf()) {
                     continue;
                 }
-                let listing = listings.entry(key.clone()).or_insert_with(|| {
-                    let mut by_lower: HashMap<String, Vec<String>> = HashMap::new();
-                    for other in std::fs::read_dir(parent).into_iter().flatten().flatten() {
-                        let other = other.file_name().to_string_lossy().into_owned();
-                        by_lower.entry(other.to_lowercase()).or_default().push(other);
-                    }
-                    by_lower
-                });
-                for other in listing.get(&name.to_lowercase()).into_iter().flatten() {
-                    if *other != name {
-                        twins.push((key.clone(), other.clone()));
-                    }
+                for other in folders.alike(parent, name).iter().filter(|other| *other != name) {
+                    twins.push((path_key(&parent.to_string_lossy()), other.to_string_lossy().into_owned()));
                 }
             }
         }
@@ -130,15 +164,41 @@ impl CaseTwins {
     }
 
     /// The move that takes `p` along: of those of `p` or of a folder above
-    /// it, the one deepest down (the first of two moves of one entry).
+    /// it, the one deepest down, spelled exactly like `p` before one in other
+    /// letter case (the first of two moves of one entry).
     fn taken_by<'m, T>(&self, p: &SplitPath, moves: &'m [(SplitPath, T)]) -> Option<&'m (SplitPath, T)> {
-        moves.iter().rev().filter(|(from, _)| self.reaches(p, from)).max_by_key(|(from, _)| from.parts.len())
+        moves
+            .iter()
+            .rev()
+            .filter(|(from, _)| self.reaches(p, from))
+            .max_by_key(|(from, _)| (from.parts.len(), p.parts.starts_with(&from.parts)))
+    }
+}
+
+/// Whether `a` and `b`, both still there, name one entry: spelled alike, or
+/// with other letter case where the folder does not list both.
+pub(super) fn same_entry(a: &Path, b: &Path) -> bool {
+    a == b
+        || crate::backlinks::same_path(a, b)
+            && CaseTwins::read_present([a]).under(&b.to_string_lossy(), &a.to_string_lossy())
+}
+
+/// Whether the source text of a link would read the mark at `at` in `name` as
+/// something else: a backslash, or an `&` that starts an entity (the last one
+/// may with what follows the name).
+pub(super) fn reads_as_escape(name: &str, at: usize) -> bool {
+    match name.as_bytes()[at] {
+        b'\\' => true,
+        b'&' => at + 1 == name.len() || crate::rawview::entity_at(&name[at..]).is_some(),
+        _ => false,
     }
 }
 
 pub(super) struct LinkStyle {
     angle: bool,
     bare: bool,
+    /// In a quoted HTML attribute.
+    html: bool,
     space: bool,
     non_ascii: bool,
 }
@@ -151,9 +211,11 @@ pub(super) fn encode_segment(segment: &str, style: &LinkStyle) -> String {
             out.push_str(&format!("%{b:02X}"));
         }
     };
-    for c in segment.chars() {
+    for (at, c) in segment.char_indices() {
         let code = c as u32;
-        if c == '%' || c == '#' || c == '?' || code < 32 || code == 127 {
+        if reads_as_escape(segment, at) || (style.html && matches!(c, '"' | '\'')) {
+            push_hex(c, &mut out);
+        } else if c == '%' || c == '#' || c == '?' || code < 32 || code == 127 {
             push_hex(c, &mut out);
         } else if c == ' ' {
             out.push_str(if style.angle && !style.space { " " } else { "%20" });
@@ -192,13 +254,11 @@ pub struct AnchorMove {
     pub to: String,
 }
 
-fn parse_destination(raw: &str) -> (bool, &str, &str) {
+fn parse_destination(raw: &str, kind: DestKind) -> (bool, &str, &str) {
     let angle = raw.starts_with('<') && raw.ends_with('>') && raw.len() >= 2;
     let inner = if angle { &raw[1..raw.len() - 1] } else { raw };
-    match inner.find(['#', '?']) {
-        Some(cut) => (angle, &inner[..cut], &inner[cut..]),
-        None => (angle, inner, ""),
-    }
+    let (target, suffix) = inner.split_at(path_end(inner, kind));
+    (angle, target, suffix)
 }
 
 pub(super) fn strip_quote_prefix(line: &str) -> &str {
@@ -687,12 +747,14 @@ pub(crate) fn find_destinations(text: &str) -> Vec<DestMatch> {
     found
 }
 
-/// `raw` as it reads after `moves`; `moved_to` is the note's new folder when
-/// the note itself moved (callers compare the folders once per note).
+/// `raw`, a link of the note that was `from`, as it reads after `moves`;
+/// `moved_to` is the note's new folder when the note itself moved (callers
+/// compare the folders once per note).
 #[allow(clippy::too_many_arguments)]
 fn rewrite_destination(
     raw: &str,
     kind: DestKind,
+    from: &SplitPath,
     old_dir: &SplitPath,
     moved_to: Option<&SplitPath>,
     moves: &[(SplitPath, SplitPath)],
@@ -700,7 +762,7 @@ fn rewrite_destination(
     anchors: &HashMap<String, &AnchorMove>,
     self_key: &str,
 ) -> Option<String> {
-    let (angle, target, suffix) = parse_destination(raw);
+    let (angle, target, suffix) = parse_destination(raw, kind);
     let link = LinkTarget::found(raw, kind);
     let new_suffix = |key: Option<&str>| -> String {
         let Some(anchor) = key.and_then(|k| anchors.get(k)) else {
@@ -715,6 +777,7 @@ fn rewrite_destination(
             &LinkStyle {
                 angle,
                 bare: !angle && kind != DestKind::Html,
+                html: kind == DestKind::Html,
                 space: true,
                 non_ascii: has_percent_non_ascii(suffix),
             },
@@ -729,7 +792,7 @@ fn rewrite_destination(
         }
         return Some(if angle { format!("<{next}>") } else { next });
     }
-    let resolved = link.under(old_dir)?;
+    let resolved = link.split(from)?;
     let mapped = twins.taken_by(&resolved, moves).map(|(from, to)| {
         let mut parts = to.parts.clone();
         parts.extend_from_slice(&resolved.parts[from.parts.len()..]);
@@ -738,7 +801,9 @@ fn rewrite_destination(
     let dest_split = mapped.as_ref().unwrap_or(&resolved);
     let after = new_suffix((!anchors.is_empty()).then(|| path_key(&join_split(dest_split))).as_deref());
 
-    if mapped.is_none() && moved_to.is_none() {
+    // A link from the root or a drive says the same in another folder.
+    let absolute = link.place == Place::Absolute;
+    if mapped.is_none() && (absolute || moved_to.is_none()) {
         if after == suffix {
             return None;
         }
@@ -753,36 +818,38 @@ fn rewrite_destination(
     let style = LinkStyle {
         angle,
         bare: !angle && kind != DestKind::Html,
+        html: kind == DestKind::Html,
         space: target.contains("%20"),
         non_ascii: has_percent_non_ascii(target),
     };
-    let mut out = if let Some(mut rel) = relative_split(moved_to.unwrap_or(old_dir), dest_split) {
-        if rel.is_empty() {
-            rel = ".".to_string();
-        } else if (target.starts_with("./") || target.starts_with(".\\")) && !rel.starts_with("../") {
-            rel = format!("./{rel}");
-        }
-        rel.split('/')
-            .map(|part| {
-                if part == "." || part == ".." {
-                    part.to_string()
-                } else {
-                    encode_segment(part, &style)
-                }
-            })
+    let encoded = |path: &str| {
+        path.split('/')
+            .map(|part| if part == "." || part == ".." { part.to_string() } else { encode_segment(part, &style) })
             .collect::<Vec<_>>()
             .join("/")
-    } else if let Some(uri) = crate::backlinks::drive_file_uri(Path::new(&join_split(dest_split))) {
-        let path_part = uri.strip_prefix("file:///").unwrap_or(&uri);
-        let encoded = path_part
-            .split('/')
-            .enumerate()
-            .map(|(i, part)| if i == 0 { part.to_string() } else { encode_segment(part, &style) })
-            .collect::<Vec<_>>()
-            .join("/");
-        format!("file:///{encoded}")
+    };
+    let mut out = if absolute {
+        let same_root = dest_split.root.to_lowercase() == resolved.root.to_lowercase();
+        let path = if same_root && !has_drive(&link.path) {
+            join_split(&SplitPath { root: String::new(), parts: dest_split.parts.clone() })
+        } else {
+            join_split(dest_split)
+        };
+        if path.starts_with("//") {
+            return None;
+        }
+        in_form_of(target, &encoded(&path))
+    } else if let Some(mut rel) = relative_split(moved_to.unwrap_or(old_dir), dest_split) {
+        let dotted = target.starts_with("./") || target.starts_with(".\\");
+        if rel.is_empty() {
+            rel = ".".to_string();
+        } else if dotted && !rel.starts_with("../") || rel.split('/').next().is_some_and(|first| first.contains(':')) {
+            rel = format!("./{rel}");
+        }
+        encoded(&rel)
     } else {
-        return None;
+        let uri = crate::backlinks::drive_file_uri(Path::new(&join_split(dest_split)))?;
+        in_form_of(&uri, &encoded(&join_split(dest_split)))
     };
     if is_folder && !out.ends_with('/') {
         out.push('/');
@@ -836,16 +903,15 @@ fn restore_line_endings_in(raw: &str, updated: &str, eol: &str) -> String {
     out
 }
 
-/// `raw` after `change`, which gets it with its line ends as `\n`: each
-/// changed range (`diff_text_edits`) replaces its own bytes and every other
-/// byte stays, so a line keeps its line end also in a note that mixes them.
-/// None when nothing changed.
-pub(super) fn change_lines(raw: &str, change: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+/// `raw` after `edits`, which gets it with its line ends as `\n` and gives
+/// ranges of that text with what replaces them, sorted: each replaces its own
+/// bytes and every other byte stays, so a line keeps its line end also in a
+/// note that mixes them. None when two of the ranges overlap.
+pub(crate) fn edit_lines(raw: &str, edits: impl FnOnce(&str) -> Vec<(usize, usize, String)>) -> Option<String> {
     if !raw.contains('\r') {
-        return change(raw).filter(|updated| updated != raw);
+        return splice_byte_edits(raw, edits(raw));
     }
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let updated = change(&normalized).filter(|updated| *updated != normalized)?;
     // Offset in `raw` of each byte of `normalized` (a CRLF's `\n` is its `\r`).
     let bytes = raw.as_bytes();
     let mut at: Vec<usize> = (0..bytes.len()).filter(|&i| !(bytes[i] == b'\n' && i > 0 && bytes[i - 1] == b'\r')).collect();
@@ -853,15 +919,29 @@ pub(super) fn change_lines(raw: &str, change: impl FnOnce(&str) -> Option<String
     // A line added where `raw` has no line end of its own (an empty range, or
     // part of one line) ends as the note's lines do.
     let eol = note_eol(raw);
-    let edits = diff_text_edits(&normalized, &updated)
+    let edits = edits(&normalized)
         .into_iter()
-        .map(|e| (at[e.start], at[e.end], restore_line_endings_in(&raw[at[e.start]..at[e.end]], &e.new, eol)))
+        .map(|(from, to, new)| (at[from], at[to], restore_line_endings_in(&raw[at[from]..at[to]], &new, eol)))
         .collect();
     splice_byte_edits(raw, edits)
 }
 
-/// `try_rewrite_links` on a note with any line ends, which stay
-/// (`change_lines`); a note it refuses is left as it is.
+/// `edit_lines` for a `change` that gives the whole new text: the ranges are
+/// those `diff_text_edits` finds. A change that knows its own ranges gives
+/// them to `edit_lines` instead: lines that read alike cannot be told apart
+/// afterwards. None when nothing changed.
+pub(super) fn change_lines(raw: &str, change: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    if !raw.contains('\r') {
+        return change(raw).filter(|updated| updated != raw);
+    }
+    edit_lines(raw, |text| {
+        let updated = change(text).unwrap_or_else(|| text.to_string());
+        diff_text_edits(text, &updated).into_iter().map(|e| (e.start, e.end, e.new)).collect()
+    })
+    .filter(|updated| updated != raw)
+}
+
+/// `try_rewrite_links`; a note it refuses is left as it is.
 pub fn rewrite_links(
     text: &str,
     file: &str,
@@ -870,21 +950,13 @@ pub fn rewrite_links(
     twins: &CaseTwins,
     anchors: &[AnchorMove],
 ) -> RewriteResult {
-    let mut count = 0;
-    let rewritten = change_lines(text, |text| {
-        let res = try_rewrite_links(text, file, from, moves, twins, anchors)?;
-        count = res.count;
-        Some(res.text)
-    });
-    match rewritten {
-        Some(text) => RewriteResult { text, count },
-        None => RewriteResult { text: text.to_string(), count: 0 },
-    }
+    try_rewrite_links(text, file, from, moves, twins, anchors)
+        .unwrap_or_else(|| RewriteResult { text: text.to_string(), count: 0 })
 }
 
 /// The links of `text`, the note `file` that was `from`, as they read after
-/// `moves` (`desktop/link-rewrite.mjs::rewriteLinks`); None when two edits
-/// overlap (a link inside another's destination).
+/// `moves` (`desktop/link-rewrite.mjs::rewriteLinks`), its line ends kept;
+/// None when two edits overlap (a link inside another's destination).
 pub(crate) fn try_rewrite_links(
     text: &str,
     file: &str,
@@ -894,6 +966,7 @@ pub(crate) fn try_rewrite_links(
     anchors: &[AnchorMove],
 ) -> Option<RewriteResult> {
     let old_dir = dir_of(from);
+    let from = split_path(from);
     let new_dir = dir_of(file);
     let moved_to = (path_key(&join_split(&old_dir)) != path_key(&join_split(&new_dir))).then_some(&new_dir);
     let parsed_moves: Vec<(SplitPath, SplitPath)> = moves
@@ -904,15 +977,20 @@ pub(crate) fn try_rewrite_links(
         anchors.iter().map(|a| (path_key(&a.file), a)).collect();
     let self_key = path_key(file);
 
-    let dests = find_destinations(text);
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for dest in dests {
-        let raw = &text[dest.from..dest.to];
-        if let Some(insert) =
-            rewrite_destination(raw, dest.kind, &old_dir, moved_to, &parsed_moves, twins, &anchor_map, &self_key)
-        {
-            edits.push((dest.from, dest.to, insert));
+    let mut count = 0;
+    let text = edit_lines(text, |text| {
+        let mut edits = Vec::new();
+        for dest in find_destinations(text) {
+            let raw = &text[dest.from..dest.to];
+            let insert = rewrite_destination(
+                raw, dest.kind, &from, &old_dir, moved_to, &parsed_moves, twins, &anchor_map, &self_key,
+            );
+            if let Some(insert) = insert {
+                edits.push((dest.from, dest.to, insert));
+            }
         }
-    }
-    Some(RewriteResult { count: edits.len(), text: splice_byte_edits(text, edits)? })
+        count = edits.len();
+        edits
+    })?;
+    Some(RewriteResult { text, count })
 }

@@ -42,6 +42,10 @@ fn note_names() {
         assert_eq!(treeops::is_markdown_path(name), note, "{name}");
         assert_eq!(treeops::is_note_file(name), walked, "{name}");
         assert_eq!(treeops::base_name(name), title, "{name}");
+        // Typed for a new note, a name gets an extension only if it has none.
+        let (stem, ext) = treeops::new_note_name(name);
+        let created = if note || name == ".md" { name.to_string() } else { format!("{name}.md") };
+        assert_eq!(format!("{stem}{ext}"), created);
         fs::write(folder.join(name), "x\n").unwrap();
         if note {
             notes.push(name.to_string());
@@ -71,33 +75,83 @@ fn note_names() {
     assert_eq!(sorted(unlisted), notes);
 }
 
-/// Where the links of `/lib/notes/main.md` point; a row without a target
-/// points out of the library or to no file.
+/// Where the links of `/lib/notes/main.md` point; `none` is a network share
+/// or no file. A backslash separates folders on Windows only.
 #[test]
 fn link_targets() {
     let table = include_str!("fixtures/rules/link-targets.tsv");
-    let note = Path::new("/lib/notes/main.md");
+    let (note, above) = (Path::new("/lib/notes/main.md"), Path::new("/lib/main.md"));
     for row in rows(table) {
-        let [href, target, anchor] = row[..] else { panic!("{row:?}") };
-        let want = (!target.is_empty()).then(|| PathBuf::from(format!("/lib/notes/{target}")));
+        let (href, anchor) = (row[0], row[1]);
+        let file = if cfg!(windows) { row.get(3) } else { None }.unwrap_or(&row[2]);
+        let want = (*file != "none").then(|| PathBuf::from(file));
         // Backlinks and the broken-link mark.
         let found = want.clone().map(|file| (file, anchor.to_string()));
         assert_eq!(backlinks::resolve_note_link(note, href), found, "{href}");
         // Repair of a link and of an index.
-        let other = want.filter(|_| !href.starts_with('#'));
-        assert_eq!(backlinks::repair_link_target(note, href), other, "{href}");
-        let entries = treeops::checkable_entries(&format!("- [x]({href})\n"), "/lib/notes/_目录.md");
+        assert_eq!(backlinks::repair_link_target(note, href), want, "{href}");
+        let index = "/lib/notes/_目录.md";
+        let entries = treeops::checkable_entries(&format!("- [x]({href})\n"), index);
         let entry = entries.first().map(|e| PathBuf::from(&e.target));
-        assert_eq!(entry, other, "{href}");
+        let own = href.starts_with('#');
+        assert_eq!(entry, if own { Some(PathBuf::from(index)) } else { want }, "{href}");
         // The note moves up a folder: its link still points to the same file.
+        // `#x` goes along with the note, and an absolute link stays as written.
         let text = format!("[x]({href})");
         let moved = treeops::rewrite_links(&text, "/lib/main.md", "/lib/notes/main.md", &[], &no_twins(), &[]);
-        assert_eq!(moved.count, usize::from(other.is_some()), "{href}: {}", moved.text);
-        if other.is_some() {
+        let relative = !own && backlinks::resolve_note_link(above, href) != found;
+        assert_eq!(moved.count, usize::from(relative), "{href}: {}", moved.text);
+        if !own {
             let written = moved.text.strip_prefix("[x](").and_then(|s| s.strip_suffix(')')).unwrap();
-            assert_eq!(backlinks::resolve_note_link(Path::new("/lib/main.md"), written), found, "{written}");
+            assert_eq!(backlinks::resolve_note_link(above, written), found, "{written}");
         }
     }
+    for own in ["", "#", "?v=1"] {
+        assert_eq!(backlinks::resolve_note_link(note, own), Some((note.to_path_buf(), String::new())), "{own}");
+    }
+}
+
+/// A link from the root or a drive follows a rename and a move like any other
+/// and keeps the form it is written in.
+#[test]
+fn absolute_links_follow_a_move() {
+    let steps = [("/lib/A.md", "/lib/Done/B 1.md"), ("C:/lib/Box", "D:/Box")].map(|(f, t)| (f.to_string(), t.to_string()));
+    for (href, after) in [
+        ("/lib/A.md#x", "/lib/Done/B%201.md#x"),
+        ("/lib/sub/../A.md", "/lib/Done/B%201.md"),
+        ("file:///lib/A.md", "file:///lib/Done/B%201.md"),
+        ("file://localhost/lib/A.md", "file://localhost/lib/Done/B%201.md"),
+        ("C:/lib/Box/n.md", "D:/Box/n.md"),
+        ("<C:/lib/Box/n.md>", "<D:/Box/n.md>"),
+        ("file:///C:/lib/Box/n.md#x", "file:///D:/Box/n.md#x"),
+        ("/lib/Boxes.md", "/lib/Boxes.md"),
+    ] {
+        let note = "/lib/main.md";
+        let done = treeops::rewrite_links(&format!("[x]({href})"), note, note, &steps, &no_twins(), &[]);
+        assert_eq!(done.text, format!("[x]({after})"));
+    }
+}
+
+/// Whatever a note is called, a link to it reads back as its path after a
+/// rename, in Markdown and in HTML.
+#[test]
+fn a_rewritten_link_reads_back_as_the_same_path() {
+    for name in ["a&b.md", "a&amp;b.md", "a&#35;b.md", "100%25.md", "a#b?.md", "(a) <b>.md", "a'b\".md", "http:a.md", "A&"] {
+        let there = format!("/lib/Done/{name}");
+        let first = [("/lib/A.md".to_string(), there.clone())];
+        let back = [(there, "/lib/A.md".to_string())];
+        let note = "/lib/Done/main.md";
+        for text in ["[x](../A.md)", "[x](<../A.md>)", "[x]: ../A.md", "<a href=\"../A.md\">x</a>", "<a href='../A.md'>x</a>"] {
+            let named = treeops::rewrite_links(text, note, note, &first, &no_twins(), &[]);
+            assert_eq!(named.count, 1, "{name}: {text}");
+            assert_eq!(treeops::rewrite_links(&named.text, note, note, &back, &no_twins(), &[]).text, text, "{}", named.text);
+        }
+    }
+    // A target that already holds an entity stands for the name it reads as.
+    let steps = [("/lib/a&b.md".to_string(), "/lib/c.md".to_string())];
+    let note = "/lib/main.md";
+    let done = treeops::rewrite_links("[x](a&amp;b.md) <a href=\"a&amp;b.md\">x</a>", note, note, &steps, &no_twins(), &[]);
+    assert_eq!(done.text, "[x](c.md) <a href=\"c.md\">x</a>");
 }
 
 #[test]
@@ -160,6 +214,58 @@ fn moved_paths() {
         // The repair of a broken link to it.
         assert_eq!(renames.lookup(Path::new(&old)), (new != old).then(|| PathBuf::from(&new)), "{path}");
     }
+}
+
+/// Of two moves whose sources differ in letter case only, a path goes along
+/// with the one spelled like it, whichever comes first.
+#[test]
+fn a_move_spelled_alike_goes_before_one_in_other_letter_case() {
+    let mut steps = [("/lib/A.md", "/lib/one.md"), ("/lib/a.md", "/lib/two.md")].map(|(f, t)| (f.to_string(), t.to_string()));
+    for _ in 0..2 {
+        assert_eq!(no_twins().moved_path("/lib/A.md", &steps), "/lib/one.md");
+        assert_eq!(no_twins().moved_path("/lib/a.md", &steps), "/lib/two.md");
+        steps.reverse();
+    }
+}
+
+/// Two notes whose names differ in letter case only are two files: each gets
+/// its own links rewritten.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_rewrites_each_of_two_notes_in_other_letter_case() {
+    let dir = fresh("rule-two-letter-cases");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir_all(root.join("Box")).unwrap();
+    fs::create_dir(root.join("Done")).unwrap();
+    fs::write(root.join("T.md"), "# T\n").unwrap();
+    fs::write(root.join("Box/A.md"), "one [t](../T.md)\n").unwrap();
+    fs::write(root.join("Box/a.md"), "two [t](../T.md)\n").unwrap();
+    let roots = [root.clone()];
+    let scope = || treeops::LinkScope { roots: &roots, excluded: &[] };
+    let none = HashMap::new();
+    let plan = treeops::plan_library_move(&root, &root.join("T.md"), &root.join("Done"), &none, scope()).unwrap();
+    treeops::execute_library_move_with_undo(scope(), &plan, false, true, &none, &backups, None).unwrap();
+    assert_eq!(fs::read_to_string(root.join("Box/A.md")).unwrap(), "one [t](../Done/T.md)\n");
+    assert_eq!(fs::read_to_string(root.join("Box/a.md")).unwrap(), "two [t](../Done/T.md)\n");
+}
+
+/// Naming two such notes after their headings sends each link to its own note,
+/// and the outcome knows the names as they were before.
+#[cfg(target_os = "linux")]
+#[test]
+fn unify_keeps_two_notes_in_other_letter_case_apart() {
+    let dir = fresh("rule-unify-letter-cases");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir(&root).unwrap();
+    let (upper, lower) = (root.join("A.md"), root.join("a.md"));
+    fs::write(&upper, "# One\n").unwrap();
+    fs::write(&lower, "# Two\n").unwrap();
+    fs::write(root.join("main.md"), "# main\n\n[x](A.md) [y](a.md)\n").unwrap();
+    let none = HashMap::new();
+    let done = treeops::execute_unify_with_undo(&root, &root, false, None, None, &none, &backups, None);
+    let out = done.map_err(|e| e.to_string()).unwrap().0;
+    assert_eq!(fs::read_to_string(root.join("main.md")).unwrap(), "# main\n\n[x](One.md) [y](Two.md)\n");
+    assert!(!out.case_twins.under(&lower.to_string_lossy(), &upper.to_string_lossy()));
 }
 
 /// A move on disk reads by itself which names it left behind.
@@ -285,6 +391,11 @@ fn line_ends_of_single_edits() {
     let steps = [("/lib/A.md".to_string(), "/lib/Done/A.md".to_string())];
     let done = treeops::rewrite_links(&refs("A.md"), "/lib/Refs.md", "/lib/Refs.md", &steps, &no_twins(), &[]);
     assert_eq!((done.text, done.count), (refs("Done/A.md"), 3));
+    // Lines that read alike once rewritten are told apart by where they stand.
+    let steps = [("/lib/A.md".to_string(), "/lib/a.md".to_string())];
+    let mixed = "[x](A.md)\r\n[x](a.md)\n[x](A.md)\n";
+    let done = treeops::rewrite_links(mixed, "/lib/Refs.md", "/lib/Refs.md", &steps, &no_twins(), &[]);
+    assert_eq!(done.text, "[x](a.md)\r\n[x](a.md)\n[x](a.md)\n");
     let named = treeops::set_note_name(&own("A", "A", "a", "b"), Some("B"), Some("B"), false);
     assert_eq!(named, Some(own("B", "B", "a", "b")));
 

@@ -287,11 +287,11 @@ impl Recent {
         changed
     }
 
-    /// Notes (or folders of them) gone to the Recycle Bin.
-    pub fn remove_under(&mut self, gone: &Path) -> bool {
+    /// Notes (or folders of them) gone to the Recycle Bin, `twins` beside them.
+    pub fn remove_under(&mut self, gone: &Path, twins: &CaseTwins) -> bool {
         let gone = plain_path(gone).to_string_lossy().into_owned();
         let before = self.entries.len();
-        self.entries.retain(|p| !treeops::is_under(&p.to_string_lossy(), &gone));
+        self.entries.retain(|p| !twins.under(&p.to_string_lossy(), &gone));
         self.entries.len() != before
     }
 
@@ -414,32 +414,35 @@ impl Shell {
         }
     }
 
-    pub(crate) fn recent_trashed(&mut self, gone: &Path, cx: &mut App) {
-        if self.recent.remove_under(gone) {
+    pub(crate) fn recent_trashed(&mut self, gone: &Path, twins: &CaseTwins, cx: &mut App) {
+        if self.recent.remove_under(gone, twins) {
             self.save_recent(cx);
         }
     }
 
-    /// Whether a tab at or under `target` has unsaved changes, said in a
-    /// toast: such a note does not go to the Recycle Bin.
-    pub(crate) fn changes_keep_from_trash(&mut self, target: &Path, cx: &mut Context<Self>) -> bool {
-        let target = target.to_string_lossy();
-        let changed =
-            self.tabs.iter().find(|tab| treeops::is_under(&tab.path.to_string_lossy(), &target) && tab.has_changes(cx));
-        let Some(tab) = changed else { return false };
+    /// Whether a tab of a note that `goes` to the Recycle Bin has unsaved
+    /// changes, said in a toast: such a note does not go there.
+    pub(crate) fn changes_keep_from_trash(&mut self, goes: impl Fn(&Path) -> bool, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.iter().find(|tab| goes(&tab.path) && tab.has_changes(cx)) else { return false };
         let tab_name = tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.show_toast(tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name), false, cx);
         true
     }
 
-    /// `target` went to the Recycle Bin: its tabs close, except one changed
-    /// while it was moved, whose text is nowhere else. The keys stay where they
-    /// are unless that place closes too.
-    pub(crate) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
+    /// `target` went to the Recycle Bin, `twins` beside it: its tabs close,
+    /// except one changed while it was moved, whose text is nowhere else. The
+    /// keys stay where they are unless that place closes too.
+    pub(crate) fn close_trashed_tabs(
+        &mut self,
+        target: &Path,
+        twins: &CaseTwins,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, twins, cx));
         let target_str = target.to_string_lossy();
         let gone = |tab: &&crate::tabs::Tab| {
-            !tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)
+            !tab.is_start() && twins.under(&tab.path.to_string_lossy(), &target_str)
         };
         let ids: Vec<_> = self.tabs.iter().rev().filter(gone).map(|tab| tab.id).collect();
         let held = window.focused(cx).filter(|field| {
@@ -476,7 +479,7 @@ impl Shell {
         }
         let kept: Vec<_> = self.tabs.iter().filter_map(|tab| tab.nav_target(cx)).collect();
         self.nav_history.remove_where(|note| {
-            note.path().is_some_and(|path| treeops::is_under(&path.to_string_lossy(), &target_str)) && !kept.contains(note)
+            note.path().is_some_and(|path| twins.under(&path.to_string_lossy(), &target_str)) && !kept.contains(note)
         });
         self.follow_disk(cx);
     }
@@ -2188,7 +2191,7 @@ mod tests {
         assert!(r.rename(&[(p(r"\\?\D:\lib\Sub"), p(r"\\?\D:\lib\Moved"))], &alone));
         assert!(r.entries.contains(&p(r"D:\lib\Moved\b.md")));
         assert!(!r.rename(&[(p(r"D:\none.md"), p(r"D:\x.md"))], &alone));
-        assert!(r.remove_under(&p(r"D:\lib")));
+        assert!(r.remove_under(&p(r"D:\lib"), &alone));
         assert_eq!(r.entries, vec![p(r"D:\other\c.md")]);
         assert!(r.retain_present(|_| false));
         assert!(r.entries.is_empty());
@@ -2211,7 +2214,7 @@ mod tests {
         let alone = CaseTwins::read::<&Path>([]);
         assert!(r.rename(&[(p(r"\\?\UNC\srv\share\a.md"), p(r"\\?\UNC\srv\share\sub\a.md"))], &alone));
         assert_eq!(r.entries[0], p(r"\\srv\share\sub\a.md"));
-        assert!(r.remove_under(&p(r"\\?\UNC\srv\share\sub")));
+        assert!(r.remove_under(&p(r"\\?\UNC\srv\share\sub"), &alone));
         assert_eq!(r.entries, vec![p(r"D:\b.md")]);
     }
 
@@ -2708,7 +2711,7 @@ mod tests {
             assert_eq!(desk.strip(), "a2 *new b");
             desk.act(|s, w, cx| s.travel_history(-1, w, cx));
             assert_eq!(desk.strip(), "*a2 new b");
-            desk.act(|s, w, cx| s.close_trashed_tabs(&new, w, cx));
+            desk.act(|s, w, cx| s.close_trashed_tabs(&new, &CaseTwins::read([&new]), w, cx));
             desk.act(|s, w, cx| s.travel_history(1, w, cx));
             assert_eq!(desk.strip(), "a2 *b");
         }
@@ -2872,7 +2875,7 @@ mod tests {
             desk.tree("c.md", Press::Plain);
             assert_eq!(desk.strip(), "*c");
             let gone = desk.path("sub/a2.md");
-            desk.act(|s, w, cx| s.close_trashed_tabs(&gone, w, cx));
+            desk.act(|s, w, cx| s.close_trashed_tabs(&gone, &CaseTwins::read([&gone]), w, cx));
             assert!(!desk.with(|s, _, cx| s.can_navigate(-1, cx)));
         }
 
@@ -3141,7 +3144,7 @@ mod tests {
                     Change { path: old.clone(), action: Action::Removed },
                 ],
                 renames: vec![(a.clone(), old), (b, a)],
-                rescan: false,
+                ..Default::default()
             };
             desk.act(|s, w, cx| {
                 s.on_disk_batch(batch, w, cx);
@@ -3164,7 +3167,7 @@ mod tests {
             desk.tree("c.md", Press::Plain);
             assert_eq!(desk.strip(), "*c");
             assert!(desk.with(|s, _, _| s.disk.watches_folder(&outside)));
-            desk.act(|s, w, cx| s.close_trashed_tabs(&note, w, cx));
+            desk.act(|s, w, cx| s.close_trashed_tabs(&note, &CaseTwins::read([&note]), w, cx));
             assert!(!desk.with(|s, _, _| s.disk.watches_folder(&outside)));
         }
 

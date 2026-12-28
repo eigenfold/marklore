@@ -26,7 +26,7 @@ pub use fs_io::{
     create_entry_with_template, create_file_atomic_no_replace,
     create_file_atomic_no_replace_with_id, create_folder, create_index, diff_text_edits,
     edit_tree_index, file_identity, free_name, list_library_folders, path_identity,
-    read_tree_text, rename_no_replace, rewrite_note,
+    read_tree_text, rename_no_replace, rewrite_note, rewrite_note_links,
     create_folder_with_index, validated_child_path,
 };
 pub(crate) use fs_io::{
@@ -39,10 +39,10 @@ pub use index_text::{
     remove_entries_to, remove_entry, rename_in_index, retitle_entry_line,
     starter_index_name_for, subtree_of, title_for,
 };
-pub(crate) use index_text::{child_of, splice_byte_edits};
+pub(crate) use index_text::child_of;
 pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links};
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, find_destinations, try_rewrite_links,
+    DestKind, DestMatch, InlineSpan, edit_lines, find_destinations, try_rewrite_links,
 };
 pub use move_undo::{
     BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
@@ -53,11 +53,11 @@ pub use move_undo::{
 pub use naming::{
     FrontTitle, INDEX_NAMES, LeadingHeading, MIN_NAME, NOTE_EXTENSIONS, base_name, check_name,
     file_matches, front_title, heading_anchor, heading_text, is_markdown_path, is_note_file,
-    leading_heading,
+    leading_heading, new_note_name,
     note_extension, numbered_name, openable_extension, plain_title, safe_base, safe_file_name,
     set_note_name, validate_single_child_name,
 };
-pub(crate) use naming::unescape_md_punct;
+pub(crate) use naming::is_md_punct;
 pub(crate) use rename::try_lock_exclusive;
 pub use rename::{
     CaseRecoveryReport, CommitRenameOutcome, PlannedLinkCheck, PreparedDiskWrite, RenamePlan,
@@ -71,6 +71,7 @@ pub use unify_repair::{
     index_repair_candidates, missing_index_entries, plan_unify, execute_unify_with_undo,
     unify_key, unlisted_notes,
 };
+pub(crate) use unify_repair::index_target_path;
 
 use fs_io::{
     ReplaceCheckedError, collect_all_notes, decode_tree_text, disk_writes_have_drift,
@@ -86,9 +87,9 @@ use fs_io::{
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
     edit_index_text, entry_of, find_index_for_rewrite, rename_in_index_for_kind,
-    unescape_index_title,
+    splice_byte_edits, unescape_index_title,
 };
-use link_rewrite::{change_lines, dir_of, is_index_path};
+use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{
     apply_prepared_disk_writes, build_draft_undos, drift_error,
     finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,

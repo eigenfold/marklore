@@ -1894,7 +1894,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.changes_keep_from_trash(target_path, cx) {
+        // Whether a note in other letter case goes too only the disk can
+        // tell: `TrashEntry` looks before it moves anything.
+        let target = marklore_core::paths::strip_verbatim_path(target_path);
+        if self.changes_keep_from_trash(|note| marklore_core::paths::strip_verbatim_path(note).starts_with(&target), cx) {
             return;
         }
         self.tree_dialog = Some(TreeDialog::ConfirmTrash {

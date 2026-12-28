@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
@@ -309,30 +309,6 @@ pub fn is_web_url(href: &str) -> bool {
     low.starts_with("http://") || low.starts_with("https://")
 }
 
-/// Lexically resolves `rel` against `base_dir` (handling `.`, `..`, `/` and `\`)
-/// without requiring the target file to exist on disk.
-pub fn normalize_path(base_dir: &Path, rel: &str) -> PathBuf {
-    let rel_clean = rel.replace('\\', "/");
-    let candidate = Path::new(&rel_clean);
-    let mut out = if candidate.is_absolute() {
-        PathBuf::new()
-    } else {
-        base_dir.to_path_buf()
-    };
-    for comp in candidate.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(seg) => out.push(seg),
-        }
-    }
-    out
-}
-
 pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
     match LinkTarget::read(target).place {
         Place::Own => t("无效链接"),
@@ -342,22 +318,13 @@ pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
     }
 }
 
-/// Lexically resolves a note href (and optional `#anchor`) against `base_file`
-/// without touching the disk. Returns `None` for web URLs, unsupported schemes,
-/// non-note files, or same-note anchors when `base_file` is empty.
+/// The note (and optional `#anchor`) `href` in `base_file` names, without
+/// touching the disk. Returns `None` for web URLs, unsupported schemes,
+/// non-note files, and what `LinkTarget::file` has no file for.
 pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
     let link = LinkTarget::read(href);
-    let path = match link.place {
-        Place::Own if link.anchor.is_some() => base_file.to_path_buf(),
-        Place::Relative | Place::Absolute => local_path(base_file, &link),
-        _ => return None,
-    };
+    let path = link.file(base_file)?;
     is_markdown_path(&path).then_some((path, link.anchor))
-}
-
-/// The file a relative or absolute link in `base_file` points to.
-fn local_path(base_file: &Path, link: &LinkTarget) -> PathBuf {
-    normalize_path(base_file.parent().unwrap_or_else(|| Path::new(".")), &link.path)
 }
 
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
@@ -370,20 +337,23 @@ pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
         return ResolvedLink::Web(trimmed.to_string());
     }
     let link = LinkTarget::read(trimmed);
-    let path = match link.place {
-        Place::Own => {
-            return match link.anchor {
-                Some(anchor) => ResolvedLink::Heading { anchor },
-                None => ResolvedLink::Unsupported(trimmed.to_string()),
-            };
-        }
-        Place::Share | Place::NoFile => return ResolvedLink::Unsupported(trimmed.to_string()),
-        Place::Relative | Place::Absolute => local_path(base_file, &link),
+    let file = link.file(base_file);
+    let LinkTarget { place, path: target, anchor } = link;
+    let display = match (place, &anchor) {
+        (Place::Own, Some(anchor)) => return ResolvedLink::Heading { anchor: anchor.clone() },
+        (Place::Own, None) => base_file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        (_, Some(a)) => format!("{target}#{a}"),
+        (_, None) => target.clone(),
     };
-    let LinkTarget { path: target, anchor, .. } = link;
-    let display = match &anchor {
-        Some(a) => format!("{target}#{a}"),
-        None => target,
+    let Some(path) = file else {
+        return match place {
+            // The note has no folder yet for the link to start from.
+            Place::Relative if is_markdown_path(&target) => {
+                ResolvedLink::MissingNote { path: PathBuf::from(target), display, anchor }
+            }
+            Place::Relative => ResolvedLink::MissingLocalFile { path: PathBuf::from(target), display },
+            _ => ResolvedLink::Unsupported(trimmed.to_string()),
+        };
     };
     if !is_markdown_path(&path) {
         if is_blocked_executable(&path) {
@@ -1684,25 +1654,41 @@ mod tests {
     #[test]
     fn link_targets() {
         let table = include_str!("../../marklore-core/tests/fixtures/rules/link-targets.tsv");
-        let dir = Path::new("/lib/notes");
+        let note = Path::new("/lib/notes/main.md");
         for row in table.lines().skip(1) {
             let row: Vec<&str> = row.split('\t').collect();
-            let [href, target, anchor] = row[..] else { panic!("{row:?}") };
-            let want_anchor = (!anchor.is_empty()).then(|| anchor.to_string());
-            match resolve_link(&dir.join("main.md"), href) {
-                ResolvedLink::Heading { anchor } => {
-                    assert_eq!((target, Some(anchor)), ("main.md", want_anchor), "{href}");
-                }
-                ResolvedLink::MissingNote { path, anchor, .. } if !target.is_empty() => {
-                    assert_eq!((path, anchor), (dir.join(target), want_anchor), "{href}");
-                }
-                // A drive is only a drive on Windows.
-                ResolvedLink::MissingNote { path, .. } => {
-                    assert!(!path.starts_with(dir) || (cfg!(not(windows)) && href.contains("C")), "{href}: {path:?}");
-                }
-                other => assert_eq!(target, "", "{href}: {other:?}"),
-            }
+            let (href, anchor) = (row[0], (!row[1].is_empty()).then(|| row[1].to_string()));
+            let file = if cfg!(windows) { row.get(3) } else { None }.unwrap_or(&row[2]);
+            let lexical = (*file != "none").then(|| (PathBuf::from(file), anchor.clone()));
+            assert_eq!(resolve_note_target_lexical(note, href), lexical, "{href}");
+            let opened = match resolve_link(note, href) {
+                ResolvedLink::Heading { anchor } => Some((note.to_path_buf(), Some(anchor))),
+                ResolvedLink::MissingNote { path, anchor, .. } => Some((path, anchor)),
+                ResolvedLink::Web(_) | ResolvedLink::Unsupported(_) => None,
+                other => panic!("{href}: {other:?}"),
+            };
+            assert_eq!(opened, lexical, "{href}");
         }
+    }
+
+    /// A link without a path leads to the note it stands in, once that has a
+    /// file; a note without one has no folder for a relative link.
+    #[test]
+    fn a_link_without_a_path_opens_its_own_note() {
+        let dir = std::env::temp_dir().join(format!("marklore-own-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("main.md");
+        std::fs::write(&note, "# Main\n").unwrap();
+        for href in ["", "#", "?v=1"] {
+            let own = ResolvedLink::Note { path: note.clone(), display: "main.md".into(), anchor: None };
+            assert_eq!(resolve_link(&note, href), own, "{href}");
+            assert_eq!(resolve_link(Path::new(""), href), ResolvedLink::Unsupported(href.into()), "{href}");
+        }
+        assert_eq!(
+            resolve_link(Path::new(""), "a.md#x"),
+            ResolvedLink::MissingNote { path: "a.md".into(), display: "a.md#x".into(), anchor: Some("x".into()) }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2155,7 +2141,7 @@ mod tests {
         assert_eq!(resolve_note_target_lexical(base, "https://example.com/a.md"), None);
         assert_eq!(resolve_note_target_lexical(base, "mailto:a@example.com"), None);
         assert_eq!(resolve_note_target_lexical(base, "image.png"), None);
-        assert_eq!(resolve_note_target_lexical(base, ""), None);
+        assert_eq!(resolve_note_target_lexical(base, ""), Some((base.to_path_buf(), None)));
         assert_eq!(
             resolve_note_target_lexical(base, "sub/note%201.md#h"),
             Some((PathBuf::from("/lib/sub/sub/note 1.md"), Some("h".into())))

@@ -2575,46 +2575,64 @@ impl Editor {
                 }
             }
             RepairAction::Relocate { .. } | RepairAction::Remove => {
-                let current_text = self.doc.save();
-                match repair_apply_text(&current_text, &dlg.note_path, &dlg.href, &action) {
-                    Ok(rw) if rw.count > 0 && rw.text != current_text => {
-                        let message = if let RepairAction::Relocate { to } = &action {
-                            let name = to
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            marklore_core::i18n::tf!("链接已改为指向“{name}”", name => name)
-                        } else {
-                            marklore_core::i18n::tf!("已移除指向“{}”的链接", dlg.opts.name)
-                        };
-                        // Electron patches an open draft (Ctrl+Z takes it
-                        // back); a note with no unsaved changes is
-                        // rewritten on disk through the shell's queue, backed
-                        // up, and remembered for 撤销上次改名/移动
-                        // (note-repair.mjs `apply`).
-                        if self.is_dirty() {
-                            self.replace_whole_document_text(&rw.text, cx);
-                            self.report_repair_feedback(message, cx);
-                            return;
-                        }
-                        if self.has_shell_host() {
-                            let note_path = dlg.note_path.clone();
-                            let href = dlg.href.clone();
-                            let target = dlg.opts.target.clone();
-                            cx.notify();
-                            self.emit_event(
-                                crate::editor::EditorEvent::RepairRequest { note_path, href, target, action, message },
-                                cx,
-                            );
-                        }
-                    }
-                    Ok(_) => cx.notify(),
-                    Err(e) => {
-                        self.report_repair_feedback(e, cx);
-                    }
-                }
+                cx.notify();
+                self.repair_links(dlg, action, cx);
             }
         }
+    }
+
+    /// Changes or takes out the links the dialog was opened for. Electron
+    /// patches an open draft (Ctrl+Z takes it back); a note with no unsaved
+    /// changes is rewritten on disk through the shell's queue, backed up, and
+    /// remembered for 撤销上次改名/移动 (note-repair.mjs `apply`).
+    fn repair_links(&mut self, dlg: RepairDialogState, action: RepairAction, cx: &mut Context<Self>) {
+        self.commit_pending_source(cx);
+        let message = if let RepairAction::Relocate { to } = &action {
+            let name = to
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            marklore_core::i18n::tf!("链接已改为指向“{name}”", name => name)
+        } else {
+            marklore_core::i18n::tf!("已移除指向“{}”的链接", dlg.opts.name)
+        };
+        if !self.is_dirty() {
+            if self.has_shell_host() {
+                let RepairDialogState { note_path, href, opts: RepairOptions { target, .. }, .. } = dlg;
+                self.emit_event(
+                    crate::editor::EditorEvent::RepairRequest { note_path, href, target, action, message },
+                    cx,
+                );
+            }
+            return;
+        }
+        // The rewriting lists the target's folder, so it runs off the UI
+        // thread; a draft typed in meanwhile is repaired anew as it is then.
+        let doc_rev = self.doc_rev();
+        let draft = self.doc.save();
+        let (note_path, href, asked) = (dlg.note_path.clone(), dlg.href.clone(), action.clone());
+        let repair = cx.background_executor().spawn(async move {
+            repair_apply_text(&draft, &note_path, &href, &asked).map(|rw| (rw.text != draft).then_some(rw.text))
+        });
+        cx.spawn(async move |this, cx| {
+            let repaired = repair.await;
+            let _ = this.update(cx, |ed, cx| {
+                ed.commit_pending_source(cx);
+                if ed.doc_rev() != doc_rev {
+                    ed.repair_links(dlg, action, cx);
+                    return;
+                }
+                match repaired {
+                    Ok(Some(text)) => {
+                        ed.replace_whole_document_text(&text, cx);
+                        ed.report_repair_feedback(message, cx);
+                    }
+                    Ok(None) => {}
+                    Err(e) => ed.report_repair_feedback(e, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn step_repair_dialog_focus(&mut self, backward: bool, cx: &mut Context<Self>) {

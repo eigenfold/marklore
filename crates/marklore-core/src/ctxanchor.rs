@@ -1052,7 +1052,7 @@ pub fn pasted_link(text: &str, current_path: &Path) -> Option<String> {
     if link.place != Place::Absolute || !crate::treeops::is_markdown_path(&link.path) {
         return None;
     }
-    let target = join_split(&split_str_path(&link.path));
+    let target = join_split(&link.split(&split_str_path(&current))?);
     let same = target.to_lowercase() == current.replace('\\', "/").to_lowercase();
     let rel = if same {
         String::new()

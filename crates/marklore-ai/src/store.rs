@@ -15,7 +15,7 @@ use marklore_core::{
     data_dir::{self, DataPaths},
     excluded::is_absolute_path,
     paths::{LocalDir, LocalPlace, strip_verbatim_prefix},
-    treeops::{CaseTwins, FileIdentity, is_under, path_identity},
+    treeops::{CaseTwins, FileIdentity, path_identity},
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -928,7 +928,8 @@ impl Store {
 
     /// Moves mark files to `marks/trashed/` and fails pending proposals when
     /// notes or folders are sent to the Recycle Bin (`ai-store.mjs::trashNotes`).
-    pub fn trash_notes(&self, paths: &[PathBuf]) -> Result<()> {
+    /// `twins` stood beside them.
+    pub fn trash_notes(&self, paths: &[PathBuf], twins: &CaseTwins) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -936,7 +937,7 @@ impl Store {
         let paths_s: Vec<String> = paths.iter().map(|p| plain_str(p)).collect();
         let gone = |file: &str| {
             let p = strip_verbatim_prefix(file);
-            paths_s.iter().any(|g| is_under(&p, g))
+            paths_s.iter().any(|g| twins.under(&p, g))
         };
         let mut first_err = None;
         for (from_file, value) in records(&self.folder.join("marks"), |name| {
@@ -1603,7 +1604,7 @@ mod tests {
         assert_eq!(p_after["note"], "Vault/Sub/Renamed.md");
 
         // Trash folder with verbatim prefix
-        store.trash_notes(&[PathBuf::from(r"\\?\D:\Vault\Sub")])?;
+        store.trash_notes(&[PathBuf::from(r"\\?\D:\Vault\Sub")], &CaseTwins::read::<&Path>([]))?;
         let next_hash = format!(
             "{:x}",
             Sha256::digest(plain_next.to_lowercase().as_bytes())
@@ -1659,7 +1660,7 @@ mod tests {
             Ok(())
         })?;
 
-        store.trash_notes(&[sub.clone()])?;
+        store.trash_notes(&[sub.clone()], &CaseTwins::read([&sub]))?;
         let m_from = store.marks_file(&note)?;
         assert!(!m_from.exists());
         let m_trashed = tmp
@@ -1685,7 +1686,7 @@ mod tests {
             m.push(json!({"id": "m3", "quote": "new", "text": "t2"}));
             Ok(())
         })?;
-        store.trash_notes(&[note])?;
+        store.trash_notes(&[note.clone()], &CaseTwins::read([&note]))?;
         assert!(!m_from.exists());
         let trashed_doc = read_json(&m_trashed)?.unwrap();
         assert_eq!(trashed_doc["marks"][0]["id"], "m3");
@@ -1888,6 +1889,29 @@ mod tests {
         store.move_notes_with_roots(&moves, &twins, &[])?;
         for (id, after) in waiting {
             assert_eq!(store.get_proposal(&id)?.unwrap()["file"], format!("/lib/{after}"));
+        }
+        Ok(())
+    }
+
+    /// The same table for the Recycle Bin: with an entry goes what would go
+    /// along with its move.
+    #[test]
+    fn trashed_paths() -> Result<()> {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/moved-paths.tsv");
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path().join("ai"));
+        let lib = Path::new("/lib");
+        let twins = CaseTwins::read::<&Path>([]).with(lib, "a.md").with(lib, "box");
+        let mut waiting = Vec::new();
+        for row in table.lines().skip(1) {
+            let (path, after) = row.split_once('\t').unwrap();
+            let proposal = json!({"kind": "edit", "file": format!("/lib/{path}"), "note": format!("lib/{path}")});
+            waiting.push((string(&store.create_proposal(proposal, now())?["id"]).to_owned(), path, after));
+        }
+        store.trash_notes(&["A.md", "Box", "Long.md"].map(|name| lib.join(name)), &twins)?;
+        for (id, path, after) in waiting {
+            let status = if after == path { "pending" } else { "failed" };
+            assert_eq!(store.get_proposal(&id)?.unwrap()["status"], status, "{path}");
         }
         Ok(())
     }

@@ -369,9 +369,10 @@ pub fn dirname(path: &str) -> String {
     }
 }
 
-/// `path.resolve(p).toLowerCase()`: paths compare case-insensitively.
+/// `path.resolve(p).toLowerCase()`: paths compare case-insensitively, and with
+/// or without Windows' `\\?\` prefix, which a link's target never has.
 pub fn path_key(p: &str) -> String {
-    resolve(&[p]).to_lowercase()
+    resolve(&[&marklore_core::paths::strip_verbatim_prefix(p)]).to_lowercase()
 }
 
 #[cfg(test)]
@@ -394,6 +395,11 @@ mod tests {
         assert_eq!(win32_dirname("C:\\kb\\x.md"), "C:\\kb");
         assert_eq!(win32_dirname("C:\\x.md"), "C:\\");
         assert_eq!(win32_dirname("\\\\server\\share\\x.md"), "\\\\server\\share\\");
+    }
+
+    #[test]
+    fn a_verbatim_prefix_makes_no_other_key() {
+        assert_eq!(path_key(r"\\?\C:\kb\A.md"), path_key(r"C:\kb\a.md"));
     }
 
     #[test]

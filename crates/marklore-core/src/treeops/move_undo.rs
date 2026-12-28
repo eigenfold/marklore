@@ -28,12 +28,12 @@ pub(super) fn finalize_draft_patches(
 pub(super) fn prepare_move_link_rewrites(
     all_notes: Vec<PathBuf>,
     moves_str: &[(String, String)],
+    twins: &CaseTwins,
     drafts: &HashMap<String, String>,
     draft_map: &mut HashMap<String, (PathBuf, String, String)>,
     disk_writes: &mut Vec<PreparedDiskWrite>,
 ) -> Result<HashSet<String>, String> {
     let mut rewritten_drafts = HashSet::new();
-    let twins = CaseTwins::read_present(moves_str.iter().map(|(from, _)| from));
     for note in all_notes {
         let orig_str = note.to_string_lossy().into_owned();
         let now_str = twins.moved_path(&orig_str, moves_str);
@@ -45,7 +45,7 @@ pub(super) fn prepare_move_link_rewrites(
                 .get(&now_key)
                 .map(|(_, _, cur)| cur.as_str())
                 .unwrap_or(dtext.as_str());
-            let res = rewrite_links(base, &now_str, &orig_str, moves_str, &twins, &[]);
+            let res = rewrite_links(base, &now_str, &orig_str, moves_str, twins, &[]);
             if res.count > 0 {
                 rewritten_drafts.insert(now_key.clone());
                 if let Some((_, _, cur)) = draft_map.get_mut(&now_key) {
@@ -56,7 +56,7 @@ pub(super) fn prepare_move_link_rewrites(
             }
         } else {
             upsert_prepared_disk_write(disk_writes, &note, now_path, None, true, |t| {
-                let res = rewrite_links(t, &now_str, &orig_str, moves_str, &twins, &[]);
+                let res = rewrite_links(t, &now_str, &orig_str, moves_str, twins, &[]);
                 (res.count > 0).then_some(res.text)
             })?;
         }
@@ -627,7 +627,8 @@ pub fn execute_library_move_with_undo(
 }
 
 /// Plans the write of `orig_path` that `transform` makes, on top of the one
-/// already planned for it; its lines keep their line ends (`change_lines`).
+/// already planned for it. `transform` gets the text with its own line ends:
+/// one that does not keep them itself goes through `change_lines`.
 pub(super) fn upsert_prepared_disk_write(
     disk_writes: &mut Vec<PreparedDiskWrite>,
     orig_path: &Path,
@@ -638,7 +639,7 @@ pub(super) fn upsert_prepared_disk_write(
 ) -> Result<(), String> {
     if let Some(existing) = disk_writes
         .iter_mut()
-        .find(|w| same_path_ci(&w.orig_path, orig_path))
+        .find(|w| same_entry(&w.orig_path, orig_path))
     {
         if let Some(req) = required_id
             && existing.expected_id.as_ref() != Some(req)
@@ -646,7 +647,7 @@ pub(super) fn upsert_prepared_disk_write(
             return Err(t("源文件已被修改或替换，请重试").to_string());
         }
         if let Ok((raw_text, bom)) = decode_tree_text(&existing.after_bytes)
-            && let Some(final_text) = change_lines(&raw_text, transform)
+            && let Some(final_text) = transform(&raw_text).filter(|updated| *updated != raw_text)
         {
             existing.after_bytes = encode_tree_text(bom, &final_text);
             existing.counts_as_link_rewrite |= counts_as_link_rewrite;
@@ -684,7 +685,7 @@ pub(super) fn upsert_prepared_disk_write(
         return Err(t("源文件已被修改或替换，请重试").to_string());
     }
     if let Ok((raw_text, bom)) = decode_tree_text(&before_bytes)
-        && let Some(final_text) = change_lines(&raw_text, transform)
+        && let Some(final_text) = transform(&raw_text)
     {
         let after_bytes = encode_tree_text(bom, &final_text);
         if after_bytes != before_bytes {
@@ -760,6 +761,7 @@ pub(super) fn execute_library_move_inner(
         .iter()
         .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
         .collect();
+    let twins = CaseTwins::read_present(moves.iter().map(|(from, _)| from));
 
     let all_notes = if update_links {
         scope.notes()
@@ -812,7 +814,7 @@ pub(super) fn execute_library_move_inner(
                 from_idx.clone(),
                 None,
                 false,
-                apply_remove,
+                |t| change_lines(t, &apply_remove),
             )?;
         }
     }
@@ -829,13 +831,13 @@ pub(super) fn execute_library_move_inner(
                 to_idx.clone(),
                 None,
                 false,
-                apply_insert,
+                |t| change_lines(t, &apply_insert),
             )?;
         }
     }
 
     let rewritten_drafts =
-        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?;
+        prepare_move_link_rewrites(all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes)?;
     let mut draft_patches = finalize_draft_patches(draft_map);
     for patch in &mut draft_patches {
         // Adding or removing an index entry also changes destinations, but rewrites no reference.
@@ -897,7 +899,7 @@ pub(super) fn execute_library_move_inner(
 
     Ok(OpOutcome {
         target_path: plan.to_dir.join(&plan.name),
-        case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
+        case_twins: twins,
         moves,
         rewritten_paths: applied.rewritten_paths,
         rewritten_count: applied.link_count,
@@ -1816,7 +1818,7 @@ pub(super) fn trash_entry_in(
                     return Ok(ParentIndexChange { draft: Some(draft), ..Default::default() });
                 }
             } else if let Ok(Some(rewritten)) =
-                rewrite_selected_index(index, backups, |t| remove_entry(t, &name, false))
+                rewrite_selected_index(index, backups, |t| change_lines(t, |t| remove_entry(t, &name, false)))
             {
                 return Ok(rewritten);
             }

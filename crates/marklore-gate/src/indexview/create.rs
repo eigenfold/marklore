@@ -903,9 +903,9 @@ pub(super) fn commit_index_new_page(
         return;
     }
 
-    let ext = treeops::note_extension(&typed);
-    let title = typed[..typed.len() - ext.map_or(0, str::len)].trim().to_string();
-    let file_name = treeops::safe_file_name(&title, ext.unwrap_or(".md"), MAX_PAGE_NAME_UTF16);
+    let (title, ext) = treeops::new_note_name(&typed);
+    let title = title.trim().to_string();
+    let file_name = treeops::safe_file_name(&title, ext, MAX_PAGE_NAME_UTF16);
     if title.is_empty() || file_name.is_empty() {
         return refuse(this_ed, marklore_core::i18n::t("名称不能为空").to_string(), cx);
     }

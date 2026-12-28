@@ -30,7 +30,7 @@ fn a_repair_changes_only_the_link_and_keeps_mixed_line_endings() {
         (RepairAction::Remove, before.replace("[Gone](gone.md)", "Gone").replace("[Two\r\nlines](gone.md#a)", "Two\r\nlines")),
     ] {
         fs::write(&note, before).unwrap();
-        treeops::rewrite_note(&note, &backups, |t| repair_apply_text(t, &note, "gone.md", &action).ok().map(|rw| rw.text))
+        treeops::rewrite_note_links(&note, &backups, |t| repair_apply_text(t, &note, "gone.md", &action).ok().map(|rw| rw.text))
             .unwrap()
             .expect("rewritten");
         assert_eq!(String::from_utf8(fs::read(&note).unwrap()).unwrap(), want, "{action:?}");
@@ -44,10 +44,29 @@ fn a_repair_removing_line_breaks_keeps_every_other_byte() {
     let before = "# Hub\r\n\nSee [Gone](gone.md \"a\r\ntitle\") now.\n\r\nLF line\nCRLF line\r\n![Two\nlines](gone.md)\rold line\r\nend";
     let want = before.replace("[Gone](gone.md \"a\r\ntitle\")", "Gone").replace("![Two\nlines](gone.md)", "");
     fs::write(&note, before).unwrap();
-    treeops::rewrite_note(&note, &backups, |t| repair_apply_text(t, &note, "gone.md", &RepairAction::Remove).ok().map(|rw| rw.text))
+    treeops::rewrite_note_links(&note, &backups, |t| repair_apply_text(t, &note, "gone.md", &RepairAction::Remove).ok().map(|rw| rw.text))
         .unwrap()
         .expect("rewritten");
     assert_eq!(fs::read(&note).unwrap(), want.as_bytes());
+}
+
+/// Links that read alike and lines that differ in their end only: each link
+/// is rewritten in its own place.
+#[test]
+fn a_repair_among_links_alike_keeps_the_line_end_of_each() {
+    let (root, backups) = fresh("repair-eol-alike");
+    let (note, here) = (root.join("Hub.md"), root.join("here.md"));
+    fs::write(&here, "# Here\n").unwrap();
+    for (action, after) in [
+        (RepairAction::Relocate { to: here.clone() }, "[x](here.md)\r\n[x](here.md)\n[x](here.md)\n"),
+        (RepairAction::Remove, "x\r\n[x](here.md)\nx\n"),
+    ] {
+        fs::write(&note, "[x](gone.md)\r\n[x](here.md)\n[x](gone.md)\n").unwrap();
+        treeops::rewrite_note_links(&note, &backups, |t| repair_apply_text(t, &note, "gone.md", &action).ok().map(|rw| rw.text))
+            .unwrap()
+            .expect("rewritten");
+        assert_eq!(fs::read_to_string(&note).unwrap(), after, "{action:?}");
+    }
 }
 
 fn names(dir: &Path) -> Vec<String> {

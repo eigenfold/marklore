@@ -16,7 +16,7 @@ use crate::linktarget::{LinkTarget, Place};
 use crate::model::{Block, RawKind};
 use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
-    find_destinations, splice_byte_edits, try_rewrite_links, CaseTwins, DestKind, InlineSpan, RewriteResult,
+    edit_lines, find_destinations, try_rewrite_links, CaseTwins, DestKind, InlineSpan, RewriteResult,
 };
 // Which names are notes and folder indexes, as `treeops` decides them.
 pub use crate::treeops::{is_index_name, is_markdown_path, is_note_file};
@@ -367,16 +367,10 @@ pub fn tidy_snippet(text: &str) -> String {
 }
 
 /// Resolves a Markdown note link `href` from `from` into `(target_file, decoded_fragment)`.
-/// Returns `None` for a link that is not relative or points to no note.
+/// Returns `None` for a link that points to no note on this computer.
 pub fn resolve_note_link(from: &Path, href: &str) -> Option<(PathBuf, String)> {
     let link = LinkTarget::read(href);
-    let file = if link.place == Place::Own {
-        from.to_path_buf()
-    } else {
-        let mut dir = split_str_path(&from.to_string_lossy());
-        dir.parts.pop();
-        PathBuf::from(join_split(&link.under(&dir).filter(|_| is_markdown_path(&link.path))?))
-    };
+    let file = link.file(from).filter(|_| link.place == Place::Own || is_markdown_path(&link.path))?;
     Some((file, link.anchor.unwrap_or_default()))
 }
 
@@ -703,40 +697,37 @@ pub(crate) fn is_escaped(bytes: &[u8], i: usize) -> bool {
 /// Removes inline links & images pointing to `target`, keeping link label text
 /// (`desktop/link-rewrite.mjs::unlinkTarget`); None as for `try_rewrite_links`.
 pub fn unlink_target(text: &str, file: &Path, target: &Path) -> Option<RewriteResult> {
-    let mut dir = split_str_path(&file.to_string_lossy());
-    dir.parts.pop();
+    let note = split_str_path(&file.to_string_lossy());
     let want = path_key(target);
 
-    let mut links: Vec<InlineSpan> = find_destinations(text)
-        .into_iter()
-        .filter_map(|d| {
-            if d.kind != DestKind::Inline {
-                return None;
-            }
-            let resolved = LinkTarget::found(&text[d.from..d.to], d.kind).under(&dir)?;
-            if join_split(&resolved).to_lowercase() == want {
-                d.inline
-            } else {
-                None
-            }
-        })
-        .collect();
-    links.sort_by(|a, b| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
+    let mut count = 0;
+    let text = edit_lines(text, |text| {
+        let mut links: Vec<InlineSpan> = find_destinations(text)
+            .into_iter()
+            .filter(|d| d.kind == DestKind::Inline)
+            .filter(|d| {
+                LinkTarget::found(&text[d.from..d.to], d.kind)
+                    .split(&note)
+                    .is_some_and(|to| join_split(&to).to_lowercase() == want)
+            })
+            .filter_map(|d| d.inline)
+            .collect();
+        links.sort_by(|a, b| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
 
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for sp in links {
-        if edits.iter().any(|(ef, et, _)| sp.from < *et && sp.to > *ef) {
-            continue;
+        // What goes: an image, and of a link all but its label.
+        let mut gone: Vec<(usize, usize, String)> = Vec::new();
+        for sp in links {
+            let parts = if sp.image { vec![(sp.from, sp.to)] } else { vec![(sp.from, sp.label_from), (sp.label_to, sp.to)] };
+            if parts.iter().any(|&(from, to)| gone.iter().any(|g| from < g.1 && to > g.0)) {
+                continue;
+            }
+            gone.extend(parts.into_iter().map(|(from, to)| (from, to, String::new())));
+            count += 1;
         }
-        let kept = if sp.image {
-            String::new()
-        } else {
-            unlink_target(&text[sp.label_from..sp.label_to], file, target)?.text
-        };
-        edits.push((sp.from, sp.to, kept));
-    }
-    edits.sort_by_key(|e| e.0);
-    Some(RewriteResult { count: edits.len(), text: splice_byte_edits(text, edits)? })
+        gone.sort_by_key(|g| g.0);
+        gone
+    })?;
+    Some(RewriteResult { count, text })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,9 +821,7 @@ pub enum RepairAction {
 }
 
 pub fn repair_link_target(note: &Path, href: &str) -> Option<PathBuf> {
-    let mut dir = split_str_path(&note.to_string_lossy());
-    dir.parts.pop();
-    LinkTarget::read(href).under(&dir).map(|sp| PathBuf::from(join_split(&sp)))
+    LinkTarget::read(href).file(note)
 }
 
 pub fn find_same_name_non_markdown(

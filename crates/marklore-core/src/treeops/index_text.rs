@@ -289,8 +289,11 @@ pub(super) fn last_line(parsed: &ParsedIndex, i: usize) -> usize {
 
 pub fn href_for(name: &str, folder: bool) -> String {
     let mut out = String::with_capacity(name.len() + 1);
-    for c in name.chars() {
-        if c.is_whitespace() || matches!(c, '%' | '(' | ')' | '<' | '>' | '[' | ']' | '#' | '?') {
+    for (at, c) in name.char_indices() {
+        if c.is_whitespace()
+            || link_rewrite::reads_as_escape(name, at)
+            || matches!(c, '%' | '(' | ')' | '<' | '>' | '[' | ']' | '#' | '?')
+        {
             let mut buf = [0u8; 4];
             for b in c.encode_utf8(&mut buf).as_bytes() {
                 out.push_str(&format!("%{b:02X}"));
@@ -633,7 +636,7 @@ pub fn retitle_entry_line(text: &str, line_num: usize, title: &str) -> Option<St
 
 /// `text` with the `(from, to, insert)` edits, sorted by `from`, applied;
 /// None when two of them overlap.
-pub(crate) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
+pub(super) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut at = 0usize;
     for (from, to, insert) in edits {
@@ -705,27 +708,29 @@ fn rename_in_index_inner(
         rewrite_links(text, &file, &file, &[(path(from), path(to))], twins, &[]).text
     };
 
-    let scan = crate::index_list::scan_index(&next);
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for entry in &scan.entries {
-        if child_name(&entry.href).is_none_or(|c| !twins.under(&path(&c), &path(to))) {
-            continue;
+    next = edit_lines(&next, |next| {
+        let scan = crate::index_list::scan_index(next);
+        let mut edits = Vec::new();
+        for entry in &scan.entries {
+            if child_name(&entry.href).is_none_or(|c| !twins.under(&path(&c), &path(to))) {
+                continue;
+            }
+            let Some(line_start) = scan.lines.get(entry.line).map(|l| l.start) else {
+                continue;
+            };
+            let is_folder = directory
+                .unwrap_or_else(|| crate::index_list::folder_entry(&entry.href, |_| false));
+            let old_title = escape_index_title(title_for(from, is_folder));
+            let new_title = escape_index_title(title_for(to, is_folder));
+            let replacement = match &custom_title {
+                Some(wanted) if entry.label != *wanted => wanted.clone(),
+                None if entry.label == old_title && new_title != old_title => new_title,
+                _ => continue,
+            };
+            edits.push((line_start + entry.label_from, line_start + entry.label_to, replacement));
         }
-        let Some(line_start) = scan.lines.get(entry.line).map(|l| l.start) else {
-            continue;
-        };
-        let is_folder = directory
-            .unwrap_or_else(|| crate::index_list::folder_entry(&entry.href, |_| false));
-        let old_title = escape_index_title(title_for(from, is_folder));
-        let new_title = escape_index_title(title_for(to, is_folder));
-        let replacement = match &custom_title {
-            Some(wanted) if entry.label != *wanted => wanted.clone(),
-            None if entry.label == old_title && new_title != old_title => new_title,
-            _ => continue,
-        };
-        edits.push((line_start + entry.label_from, line_start + entry.label_to, replacement));
-    }
-    next = splice_byte_edits(&next, edits)?;
+        edits
+    })?;
     (next != text).then_some(next)
 }
 

@@ -319,6 +319,8 @@ pub(super) fn execute_unify_with_undo_hook(
         .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
         .collect();
 
+    let twins = CaseTwins::read_present(planned_moves.iter().map(|(from, _)| from));
+
     let mut folder_order: Vec<PathBuf> = Vec::new();
     let mut by_folder: HashMap<PathBuf, Vec<&UnifyChange>> = HashMap::new();
     for change in &plan.notes {
@@ -357,16 +359,17 @@ pub(super) fn execute_unify_with_undo_hook(
     for dir in &folder_order {
         let Some(idx_path) = find_index_file(dir) else { continue };
         let changes = &by_folder[dir];
-        let twins = CaseTwins::read_present(changes.iter().map(|change| &change.path));
         let apply_ops = |text: &str| -> Option<String> {
             let mut cur = text.to_string();
             for change in changes {
                 let next = if let Some(to) = &change.to {
                     rename_in_index(&cur, dir, &change.name, to, &twins, Some(&change.title))
                 } else {
-                    let parsed = parse_index(&cur);
-                    entry_of(&parsed, &change.name)
-                        .and_then(|ix| retitle_entry_line(&cur, parsed.entries[ix].line, &change.title))
+                    change_lines(&cur, |cur| {
+                        let parsed = parse_index(cur);
+                        let ix = entry_of(&parsed, &change.name)?;
+                        retitle_entry_line(cur, parsed.entries[ix].line, &change.title)
+                    })
                 };
                 if let Some(next) = next {
                     cur = next;
@@ -392,7 +395,7 @@ pub(super) fn execute_unify_with_undo_hook(
     }
 
     if !moves_str.is_empty() {
-        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?;
+        prepare_move_link_rewrites(all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes)?;
     }
 
     let draft_patches = finalize_draft_patches(draft_map);
@@ -454,7 +457,7 @@ pub(super) fn execute_unify_with_undo_hook(
     Ok((
         OpOutcome {
             target_path: plan.folder,
-            case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
+            case_twins: twins,
             moves,
             rewritten_paths: applied.rewritten_paths,
             rewritten_count: applied.link_count + applied.other_count,
@@ -469,7 +472,7 @@ pub(super) fn execute_unify_with_undo_hook(
 }
 
 pub(super) fn resolve_index_link_target(href: &str, index_file: &str) -> Option<String> {
-    LinkTarget::written(href).under(&dir_of(index_file)).map(|sp| join_split(&sp))
+    LinkTarget::written(href).split(&split_path(index_file)).map(|sp| join_split(&sp))
 }
 
 /// Markdown notes in `folder` not listed in its index (`desktop/note-repair.mjs`).
@@ -569,7 +572,7 @@ pub fn missing_index_entries(folder: &Path, index_file: &Path, text: &str) -> Ve
     out
 }
 
-pub(super) fn index_target_path(target: &str) -> PathBuf {
+pub(crate) fn index_target_path(target: &str) -> PathBuf {
     // Verbatim Windows paths do not accept the slashes used by link resolution.
     if cfg!(windows) {
         PathBuf::from(target.replace('/', "\\"))
@@ -769,7 +772,7 @@ pub fn apply_index_repair(
             let idx_s = idx_str.clone();
             let tgt = target_str.clone();
             let msg = tf!("已移除指向“{target_name}”的链接", target_name => target_name);
-            (msg, Box::new(move |text| remove_entries_to(text, &idx_s, &tgt)))
+            (msg, Box::new(move |text| change_lines(text, |text| remove_entries_to(text, &idx_s, &tgt))))
         }
         IndexRepairAction::Create => unreachable!(),
     };

@@ -2192,6 +2192,7 @@ fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shot")]
     use marklore_core::treeops::CaseTwins;
 
     #[cfg(feature = "shot")]

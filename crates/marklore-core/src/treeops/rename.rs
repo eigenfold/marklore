@@ -1199,7 +1199,7 @@ pub(super) fn execute_library_rename_with_hooks(
             // Compute a saved note's edit from a held read if this is its
             // first planned rewrite.
             let prep = if drafts.contains_key(&key)
-                || disk_writes.iter().any(|w| same_path_ci(&w.orig_path, &note))
+                || disk_writes.iter().any(|w| same_entry(&w.orig_path, &note))
             {
                 prepare_note_link_update(&note, &moves_str, &twins, &plan.anchors, drafts)
             } else {
@@ -1253,9 +1253,9 @@ pub(super) fn execute_library_rename_with_hooks(
                     current_checks.push(check);
                     if let Some(existing) = disk_writes
                         .iter_mut()
-                        .find(|w| same_path_ci(&w.orig_path, &orig_path))
+                        .find(|w| same_entry(&w.orig_path, &orig_path))
                     {
-                        if same_path_ci(&orig_path, &plan.source)
+                        if same_entry(&orig_path, &plan.source)
                             && let Some(src_id) = &plan.source_id
                             && existing.expected_id.as_ref() != Some(src_id)
                         {
@@ -1283,7 +1283,7 @@ pub(super) fn execute_library_rename_with_hooks(
                         let Some((read_id, held)) = read else {
                             return Err(t("关联文件刚被修改，请重试").into());
                         };
-                        let expected_id = if same_path_ci(&orig_path, &plan.source)
+                        let expected_id = if same_entry(&orig_path, &plan.source)
                             && plan.source_id.is_some()
                         {
                             if Some(&read_id) != plan.source_id.as_ref() {
@@ -1497,7 +1497,7 @@ pub(super) fn execute_library_rename_with_hooks(
 
     Ok(CommitRenameOutcome::Committed(OpOutcome {
         target_path: plan.target.clone(),
-        case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
+        case_twins: twins,
         moves,
         rewritten_paths,
         rewritten_count,

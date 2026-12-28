@@ -59,8 +59,10 @@ pub(crate) mod suite {
             let plan = crate::extsync::plan(&batch, std::slice::from_ref(&lib), std::slice::from_ref(&path));
             let followed = plan.moved.into_iter().next().map(|(_, to)| to);
             assert_eq!(followed, (after != path).then(|| after.clone()), "{path:?}");
-            // The settings and the library folders.
-            let text = |path: &Path| path.to_string_lossy().into_owned();
+            // The settings and the library folders, without the `\\?\` that
+            // the folder of the test has: so they are saved.
+            let plain = crate::appshell::plain_path;
+            let text = |path: &Path| plain(path).to_string_lossy().into_owned();
             let mut settings = crate::settings::Settings::default();
             settings.search_exclude = vec![text(&path)];
             settings.ai_libraries = vec![text(&path)];
@@ -70,12 +72,17 @@ pub(crate) mod suite {
             let mut roots = crate::settings::LibraryRoots::default();
             roots.add(path.clone());
             roots.follow_moves(&moves, &twins);
-            assert_eq!(roots.paths().next(), Some(after.as_path()));
-            // The recent notes.
-            let plain = crate::appshell::plain_path;
+            assert_eq!(roots.paths().next().map(plain), Some(plain(&after)));
+            // The recent notes; from the Recycle Bin's side, what goes along
+            // with a move goes with the moved entry when that is deleted.
             let mut recent = crate::appshell::Recent { entries: vec![plain(&path)] };
             recent.rename(&moves, &twins);
             assert_eq!(recent.entries, [plain(&after)]);
+            let mut recent = crate::appshell::Recent { entries: vec![plain(&path)] };
+            for (gone, _) in &moves {
+                recent.remove_under(gone, &twins);
+            }
+            assert_eq!(recent.entries.is_empty(), after != path, "{path:?}");
             // The way back in the floating window.
             let entry = |path: &Path| PeekHistoryEntry {
                 path: path.to_path_buf(),
@@ -134,6 +141,81 @@ pub(crate) mod suite {
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same table for the Recycle Bin: the open and the recent notes that
+    /// go with a deleted entry are those that would go along with its move.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn trashed_paths_through_the_window() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-trashed-window-{}", std::process::id()));
+        let (moves, twins, rows) = moved_paths(&dir);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let notes: Moves = rows.into_iter().filter(|(path, _)| path.extension().is_some()).collect();
+            let plain = |path: &PathBuf| crate::appshell::plain_path(path);
+            s.recent.entries = notes.iter().map(|(path, _)| plain(path)).collect();
+            for (path, _) in &notes {
+                let ed = reload_test_editor(path.clone(), "saved\n", cx);
+                s.insert_tab(path.clone(), ed, false, cx);
+            }
+            s.activate(0, window, cx);
+            for (gone, _) in &moves {
+                s.recent_trashed(gone, &twins, cx);
+                s.close_trashed_tabs(gone, &twins, window, cx);
+            }
+            let stay: Vec<_> = notes.iter().filter(|(path, after)| path == after).map(|(path, _)| path.clone()).collect();
+            let open: Vec<_> = s.tabs.iter().filter(|tab| !tab.is_start()).map(|tab| tab.path.clone()).collect();
+            assert_eq!(open.len(), stay.len());
+            assert!(stay.iter().all(|path| open.contains(path)), "{open:?}");
+            assert_eq!(s.recent.entries, stay.iter().map(plain).collect::<Vec<_>>());
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Unsaved changes in `a.md` do not keep `A.md` beside it from the Recycle
+    /// Bin: the job gets as far as the system, which has none here.
+    #[cfg(all(feature = "shot", target_os = "linux"))]
+    #[test]
+    fn changes_in_a_note_in_other_letter_case_do_not_keep_one_from_the_recycle_bin() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-trash-twin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let (upper, lower) = (lib.join("A.md"), lib.join("a.md"));
+        std::fs::write(&upper, "upper\n").unwrap();
+        std::fs::write(&lower, "lower\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell =
+            crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![lib.clone()]), false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![lower.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| e.replace_text_in_memory("edited\n".into(), cx));
+            })
+            .unwrap();
+        for (target, kept) in [(&upper, false), (&lower, true)] {
+            shell
+                .update(&mut cx, |s, w, cx| {
+                    s.toast = None;
+                    enqueue_tree_op(s, TreeOpJob::TrashEntry { root: lib.clone(), target_path: target.clone() }, w, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            shell
+                .update(&mut cx, |s, _, _| {
+                    assert!(!s.tree_ops_busy());
+                    assert_eq!(s.toast.as_ref().unwrap().message.contains("a.md"), kept, "{target:?}");
+                })
+                .unwrap();
+        }
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -584,7 +666,7 @@ pub(crate) mod suite {
         assert!(store.marks_of(&note_a).unwrap()["marks"].as_array().unwrap().is_empty());
         assert_eq!(store.marks_of(&note_b).unwrap()["marks"][0]["id"], "m1");
 
-        assert_eq!(sync_ai_trash(&store, &note_b), None);
+        assert_eq!(sync_ai_trash(&store, &note_b, &no_twins()), None);
         assert!(store.marks_of(&note_b).unwrap()["marks"].as_array().unwrap().is_empty());
         let trashed_dir = tmp.join("ai").join("marks").join("trashed");
         assert!(std::fs::read_dir(&trashed_dir).unwrap().next().is_some());
@@ -599,7 +681,7 @@ pub(crate) mod suite {
         let broken = marklore_ai::store::Store::new(broken_path);
         let move_err = sync_ai_moves(&broken, &[(note_a, note_b.clone())], &no_twins(), &[]).unwrap();
         assert!(move_err.contains("同步 AI 标记失败"), "unexpected move err: {move_err}");
-        let trash_err = sync_ai_trash(&broken, &note_b).unwrap();
+        let trash_err = sync_ai_trash(&broken, &note_b, &no_twins()).unwrap();
         assert!(trash_err.contains("同步 AI 标记失败"), "unexpected trash err: {trash_err}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -3813,7 +3895,7 @@ pub(crate) mod suite {
                 assert!(s.toast.as_ref().unwrap().message.contains("kept.md"));
                 assert_eq!(open(s), [closed.clone(), kept.clone()]);
                 // Typed during the move: the text stays open, the unchanged note closes.
-                s.close_trashed_tabs(&folder, w, cx);
+                s.close_trashed_tabs(&folder, &no_twins(), w, cx);
                 assert_eq!(open(s), [kept.clone()]);
                 assert!(s.editor().unwrap().read(cx).file_text().contains("edited"));
                 // The start page before the only note goes with it.
@@ -3822,7 +3904,7 @@ pub(crate) mod suite {
                 s.open_start_tab(w, cx);
                 s.tabs.swap(0, 1);
                 assert!(s.tabs[0].is_start() && s.tabs.len() == 2);
-                s.close_trashed_tabs(&folder, w, cx);
+                s.close_trashed_tabs(&folder, &no_twins(), w, cx);
                 assert!(s.tabs.is_empty() && s.active.is_none());
             })
             .unwrap();
@@ -4144,27 +4226,27 @@ pub(crate) mod suite {
                 assert!(s.tree_dialog.is_none() && !s.tree_ops_busy());
                 assert!(in_tree.is_focused(w));
 
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert_eq!(open(s), 3);
                 assert!(in_tree.is_focused(w));
 
                 // Asked for in the note: the note shown next has them.
                 let in_note = s.editor().unwrap().read(cx).focus.clone();
                 w.focus(&in_note, cx);
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert_eq!(open(s), 2);
                 assert!(s.editor().unwrap().read(cx).focus.is_focused(w));
 
                 // Gone to another field meanwhile: they stay in it.
                 let field = s.tree_input.read(cx).focus_handle(cx);
                 w.focus(&field, cx);
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert_eq!(open(s), 1);
                 assert!(field.is_focused(w));
 
                 // The last note.
                 w.focus(&in_tree, cx);
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert!(s.tabs.is_empty());
                 assert!(in_tree.is_focused(w));
             })

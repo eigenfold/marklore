@@ -1236,10 +1236,8 @@ pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) ->
 }
 
 pub(crate) fn resolve_local_target_keys(base_file: Option<&Path>, link: &LinkTarget) -> Vec<String> {
-    let resolved = match (link.place, base_file.and_then(|p| p.parent())) {
-        (Place::Absolute, _) => PathBuf::from(&link.path),
-        (Place::Relative, Some(dir)) => dir.join(&link.path),
-        _ => return Vec::new(),
+    let Some(resolved) = link.file(base_file.unwrap_or(Path::new(""))) else {
+        return Vec::new();
     };
     let mut keys = vec![path_key(&resolved)];
     if let Ok(canon) = fs::canonicalize(&resolved) {

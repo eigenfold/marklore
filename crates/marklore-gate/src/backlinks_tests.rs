@@ -1275,6 +1275,52 @@ mod render_io {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Repairing a link in a draft lists the target's folder in the
+    /// background; what is typed meanwhile stays, and the link still changes.
+    #[test]
+    fn a_repair_in_a_draft_keeps_what_is_typed_meanwhile() {
+        use crate::backlinks::{RepairDialogFocus, RepairDialogState};
+        use marklore_core::backlinks::{RepairAction, RepairOptions};
+
+        let dir = temp_dir("repair-draft");
+        let to = dir.join("there.md");
+        std::fs::write(&to, "# There\n").unwrap();
+        let cx = gpui::TestAppContext::single();
+        let ed = cx.update(|cx| {
+            crate::editor::state_tests::test_editor(dir.join("hub.md"), "[x](gone.md)\n", cx)
+        });
+        let dlg = RepairDialogState {
+            note_path: dir.join("hub.md"),
+            href: "gone.md".into(),
+            opts: RepairOptions {
+                target: dir.join("gone.md"),
+                name: "gone.md".into(),
+                rel: "gone.md".into(),
+                missing: true,
+                candidates: Vec::new(),
+                creatable: true,
+            },
+            selected: None,
+            scroll: gpui::ScrollHandle::new(),
+            searching: false,
+            kb_focus: RepairDialogFocus::initial(true, false),
+            bounds: Default::default(),
+            row_bounds: Default::default(),
+        };
+        cx.update(|cx| {
+            ed.update(cx, |e, cx| {
+                e.replace_whole_document_text("[x](gone.md) draft\n", cx);
+                assert!(e.is_dirty());
+                e.repair_links(dlg, RepairAction::Relocate { to }, cx);
+                assert_eq!(e.doc.save(), "[x](gone.md) draft\n", "no folder is listed on the interface thread");
+                e.replace_whole_document_text("[x](gone.md) draft, longer\n", cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| ed.read(cx).doc.save()), "[x](there.md) draft, longer\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn characterize_backlinks_card_window_keys_and_focus() {
         use crate::backlinks::BacklinkTarget;

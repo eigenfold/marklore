@@ -10,6 +10,7 @@ use fancy_regex::Regex;
 use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::slug::Slugger;
 use marklore_core::treeops::is_markdown_path;
+use std::path::Path;
 use std::sync::LazyLock;
 
 const SNIPPET_BEFORE: i64 = 90;
@@ -243,7 +244,6 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             code[i] = true;
         }
     }
-    let file_dir = paths::dirname(file);
     let mut i = 0;
     while i < n {
         if code[i] {
@@ -329,16 +329,16 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             if !c[1].is_empty() {
                 continue;
             }
-            let LinkTarget { place, path: target, anchor } = LinkTarget::written(&c[3]);
-            let kept = match place {
-                Place::Own => anchor.is_some(),
-                Place::Relative | Place::Absolute => is_markdown_path(&target),
+            let link = LinkTarget::written(&c[3]);
+            let kept = match link.place {
+                Place::Own => link.anchor.is_some(),
+                Place::Relative | Place::Absolute => is_markdown_path(&link.path),
                 Place::Share | Place::NoFile => false,
             };
-            if !kept {
+            let Some(target) = link.file(Path::new(file)).filter(|_| kept) else {
                 continue;
-            }
-            let fragment = anchor.unwrap_or_default();
+            };
+            let fragment = link.anchor.unwrap_or_default();
             let mut top = i;
             let mut bottom = i;
             while top > 0 && !boundary(top - 1) && !code[top - 1] {
@@ -354,11 +354,7 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             let at = offsets.at(m.start());
             let end = offsets.at(m.end());
             links.push(Link {
-                target: if target.is_empty() {
-                    paths::resolve(&[file])
-                } else {
-                    paths::resolve(&[&file_dir, &target])
-                },
+                target: paths::resolve(&[&target.to_string_lossy()]),
                 fragment,
                 text: c[2].to_string(),
                 line: i as u32 + 1,
@@ -463,16 +459,13 @@ mod tests {
     fn link_targets() {
         let table = include_str!("../../marklore-core/tests/fixtures/rules/link-targets.tsv");
         let file = if cfg!(windows) { "C:\\lib\\notes\\main.md" } else { "/lib/notes/main.md" };
-        let dir = paths::dirname(file);
+        let drive = if cfg!(windows) { "C:\\" } else { "" };
         for row in table.lines().skip(1) {
             let row: Vec<&str> = row.split('\t').collect();
+            let target = if cfg!(windows) { row.get(3) } else { None }.unwrap_or(&row[2]);
             let links = parse_note(&format!("[x]({})\n", row[0]), file).links;
-            // Only Windows has drives and `\` between folders; elsewhere `C:/a.md` and `\a.md`
-            // name files of the note's folder.
-            let own_name = |target: &str| cfg!(windows) || !target.contains(['\\', ':']);
-            let inside = links.iter().find(|l| l.target.starts_with(&dir) && own_name(&l.target));
-            let found = inside.map(|l| (l.target.clone(), l.fragment.clone()));
-            let want = (!row[1].is_empty()).then(|| (paths::resolve(&[&dir, row[1]]), row[2].to_string()));
+            let found = links.first().map(|l| (l.target.clone(), l.fragment.clone()));
+            let want = (*target != "none").then(|| (paths::resolve(&[drive, target]), row[1].to_string()));
             assert_eq!(found, want, "{}", row[0]);
         }
     }

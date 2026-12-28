@@ -692,7 +692,8 @@ pub(super) fn try_step(
                 .update(cx, |s, _, cx| {
                     let path = s.note_peek().read(cx).active_path().map(std::path::Path::to_path_buf);
                     if let Some(p) = path {
-                        s.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(&p, cx));
+                        let twins = marklore_core::treeops::CaseTwins::read([&p]);
+                        s.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(&p, &twins, cx));
                     }
                     s.note_peek().read(cx).is_source_deleted()
                 })

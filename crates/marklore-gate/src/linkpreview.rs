@@ -20,7 +20,7 @@ use gpui::{
 use marklore_core::backlinks::{is_markdown_path, note_stem, parse_line_col_anchor};
 use marklore_core::edit::TextPath;
 use marklore_core::footnotes::FootnoteIndex;
-use marklore_core::linktarget::LinkTarget;
+use marklore_core::linktarget::{self, LinkTarget};
 use marklore_core::{Block, Document};
 
 use crate::dialog::{DialogFocus, ModalDialog};
@@ -146,27 +146,14 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Whether a link shows a preview: it leads to a note, or to a part of its own.
 pub fn is_preview_eligible(href: &str) -> bool {
-    let trimmed = href.trim();
-    if trimmed.is_empty() {
-        return false;
+    let link = LinkTarget::read(href);
+    match link.place {
+        linktarget::Place::Own => link.anchor.is_some(),
+        linktarget::Place::Relative | linktarget::Place::Absolute => is_markdown_path(&link.path),
+        linktarget::Place::Share | linktarget::Place::NoFile => false,
     }
-    let target = LinkTarget::read(trimmed).path;
-    if target.is_empty() && trimmed.starts_with('#') {
-        return true;
-    }
-    let low = target.to_ascii_lowercase();
-    if low.starts_with("http://")
-        || low.starts_with("https://")
-        || low.starts_with("mailto:")
-        || low.starts_with("tel:")
-        || low.starts_with("data:")
-        || low.starts_with("javascript:")
-        || low.starts_with("//")
-    {
-        return false;
-    }
-    is_markdown_path(&target)
 }
 
 pub struct PreviewLoaded {

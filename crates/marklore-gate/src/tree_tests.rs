@@ -2688,7 +2688,7 @@ mod suite {
                 (dir_b.clone(), dir_c.clone()),
                 (dir_d.clone(), dir_b.clone()),
             ],
-            rescan: false,
+            ..Default::default()
         };
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| s.on_disk_batch(batch, w, cx));

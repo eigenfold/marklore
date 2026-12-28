@@ -2537,6 +2537,16 @@ pub(super) fn replace_file_with(
 pub fn rewrite_note(
     file: &Path,
     backups: &Path,
+    mut change: impl FnMut(&str) -> Option<String>,
+) -> Result<Option<FileRewriteRecord>, String> {
+    rewrite_note_links(file, backups, |text| change_lines(text, &mut change))
+}
+
+/// `rewrite_note` for a `change` that keeps line ends itself (`edit_lines`):
+/// it gets the note's own.
+pub fn rewrite_note_links(
+    file: &Path,
+    backups: &Path,
     change: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<FileRewriteRecord>, String> {
     let _lock = lock_tree_writes();
@@ -2555,10 +2565,10 @@ fn rewrite_file_from_read(
     file: &Path,
     backups: &Path,
     (before, expected_id, held): (Vec<u8>, FileIdentity, HeldFile),
-    change: impl FnMut(&str) -> Option<String>,
+    mut change: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<(FileRewriteRecord, Vec<u8>, Vec<u8>)>, String> {
     let (text, bom) = decode_tree_text(&before)?;
-    let Some(updated) = change_lines(&text, change) else {
+    let Some(updated) = change(&text).filter(|updated| *updated != text) else {
         return Ok(None);
     };
     write_rewritten_text_bytes(file, backups, &before, &expected_id, &held, bom, &updated)
@@ -2689,7 +2699,7 @@ pub fn edit_tree_index(
         .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
         .collect();
     rewrite_file_with(&index, backups, |text| {
-        edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase()))
+        change_lines(text, |text| edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase())))
     })
     .map(|write| write.map(|(record, before, after)| {
         let text = String::from_utf8(before).ok().zip(String::from_utf8(after).ok());
@@ -2720,27 +2730,9 @@ pub fn create_index(root: &Path, folder: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// `path` with its last name as its folder lists it: that name if listed,
-/// else the entry equal to it up to letter case.
+/// `Listings::spelling` of one path.
 pub(super) fn disk_spelling(path: &Path) -> PathBuf {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return path.to_path_buf();
-    };
-    let Ok(rd) = fs::read_dir(parent) else {
-        return path.to_path_buf();
-    };
-    let lower = name.to_string_lossy().to_lowercase();
-    let mut folded = None;
-    for entry in rd.flatten() {
-        let other = entry.file_name();
-        if other == name {
-            return path.to_path_buf();
-        }
-        if folded.is_none() && other.to_string_lossy().to_lowercase() == lower {
-            folded = Some(other);
-        }
-    }
-    folded.map_or_else(|| path.to_path_buf(), |other| parent.join(other))
+    super::link_rewrite::Listings::default().spelling(path)
 }
 
 /// The index selected by lookup, with its file open so its identity cannot
@@ -2883,9 +2875,8 @@ pub(super) fn create_entry_in(
     let full = if is_folder {
         safe_base(trimmed, 120)
     } else {
-        let ext = note_extension(trimmed);
-        let title = &trimmed[..trimmed.len() - ext.map_or(0, str::len)];
-        safe_file_name(title, ext.unwrap_or(".md"), 120)
+        let (title, ext) = new_note_name(trimmed);
+        safe_file_name(title, ext, 120)
     };
     if full.is_empty() {
         return Err(t("名称不能为空").to_string());
@@ -2942,7 +2933,7 @@ pub(super) fn create_entry_in(
             if let Some(next) = apply(draft_text) {
                 change.draft = Some(DraftPatch::from_texts(index.path, draft_text.clone(), next));
             }
-        } else if let Some(rewritten) = rewrite_selected_index(index, backups, apply)? {
+        } else if let Some(rewritten) = rewrite_selected_index(index, backups, |text| change_lines(text, &apply))? {
             change = rewritten;
         }
     }

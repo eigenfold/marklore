@@ -544,20 +544,6 @@ fn has_windows_drive_prefix(s: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
-fn has_uri_scheme(s: &str) -> bool {
-    let Some(colon) = s.find(':') else {
-        return false;
-    };
-    if colon == 0 {
-        return false;
-    }
-    let scheme = s[..colon].as_bytes();
-    scheme[0].is_ascii_alphabetic()
-        && scheme[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-}
-
 fn supported_image_ext(path: &str) -> bool {
     let Some(dot) = path.rfind('.') else {
         return false;
@@ -676,7 +662,7 @@ fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: 
         };
     }
 
-    if has_uri_scheme(&decoded) && !has_windows_drive_prefix(&decoded) {
+    if crate::linktarget::has_scheme(&decoded) && !has_windows_drive_prefix(&decoded) {
         return ImageSource::Invalid {
             reason: t("不支持此链接协议"),
         };

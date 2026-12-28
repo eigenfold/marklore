@@ -1202,9 +1202,11 @@ pub(super) fn set_entry_closed(
 
 pub(super) fn resolve_relative_local_path(folder: &Path, href: &str) -> Option<PathBuf> {
     let target = LinkTarget::written(href);
-    let has_non_cur_segment = target.path.split(['/', '\\']).any(|p| !p.is_empty() && p != ".");
-    (target.place == Place::Relative && has_non_cur_segment)
-        .then(|| crate::links::normalize_path(folder, &target.path))
+    let has_non_cur_segment = target.path.split(std::path::is_separator).any(|p| !p.is_empty() && p != ".");
+    if target.place != Place::Relative || !has_non_cur_segment {
+        return None;
+    }
+    target.file(&folder.join(treeops::INDEX_NAMES[0]))
 }
 
 pub(crate) fn entry_default_closed(

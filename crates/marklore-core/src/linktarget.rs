@@ -2,9 +2,12 @@
 //! link index, the rewriting after a rename, the repair of links, the folder
 //! index pages and the export all ask here.
 
-use crate::backlinks::{SplitPath, is_escaped};
+use std::path::{Path, PathBuf, is_separator};
+
+use crate::backlinks::{SplitPath, is_escaped, join_split, split_str_path};
 use crate::images::percent_decode;
-use crate::treeops::{DestKind, unescape_md_punct};
+use crate::rawview::entity_at;
+use crate::treeops::{DestKind, index_target_path, is_md_punct};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -30,7 +33,8 @@ pub struct LinkTarget {
 }
 
 impl LinkTarget {
-    /// `dest` as the Markdown parser or an HTML attribute gives it.
+    /// `dest` as the Markdown parser or an HTML attribute gives it: already
+    /// free of entities and of backslash escapes.
     pub fn read(dest: &str) -> Self {
         let dest = dest.trim();
         Self::of(dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest))
@@ -43,20 +47,20 @@ impl LinkTarget {
             let (end, _) = rest.match_indices('>').find(|&(i, _)| !is_escaped(rest.as_bytes(), i))?;
             Some(&rest[..end])
         });
-        Self::of(&unescape_md_punct(angle.unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""))))
+        let source = angle.unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
+        Self::of(&decoded(source, DestKind::Inline))
     }
 
     /// A destination `treeops::find_destinations` found.
     pub(crate) fn found(raw: &str, kind: DestKind) -> Self {
-        if kind == DestKind::Html { Self::read(raw) } else { Self::written(raw) }
+        if kind == DestKind::Html { Self::read(&decoded(raw, kind)) } else { Self::written(raw) }
     }
 
     fn of(text: &str) -> Self {
         let (path, suffix) = text.split_at(text.find(['#', '?']).unwrap_or(text.len()));
         let anchor = suffix.split_once('#').map(|(_, a)| percent_decode(a)).filter(|a| !a.is_empty());
         let mut path = percent_decode(path);
-        let is_url = path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"));
-        if let Some(file) = is_url.then(|| file_url_path(&path[5..])).flatten().map(str::to_string) {
+        if let Some(file) = split_file_url(&path).map(|(_, file)| file.to_string()) {
             path = file;
         }
         let slashes = path.chars().take_while(|c| matches!(c, '/' | '\\')).count();
@@ -64,10 +68,10 @@ impl LinkTarget {
             Place::Own
         } else if path.contains('\0') {
             Place::NoFile
-        } else if has_drive(&path) || slashes == 1 {
-            Place::Absolute
         } else if slashes > 1 {
             Place::Share
+        } else if has_drive(&path) || path.starts_with(is_separator) {
+            Place::Absolute
         } else if has_scheme(&path) {
             Place::NoFile
         } else {
@@ -76,13 +80,25 @@ impl LinkTarget {
         Self { place, path, anchor }
     }
 
-    /// The file a relative link in a note of `dir` points to.
-    pub(crate) fn under(&self, dir: &SplitPath) -> Option<SplitPath> {
-        if self.place != Place::Relative {
-            return None;
+    /// The file or folder the link in the note `note` points to, whether it
+    /// exists or not: the note itself without a path, None on a share and for
+    /// another kind of address. A backslash separates folders on Windows only.
+    pub(crate) fn split(&self, note: &SplitPath) -> Option<SplitPath> {
+        let mut file = note.clone();
+        let mut path = self.path.as_str();
+        match self.place {
+            Place::Own => return Some(file),
+            Place::Relative => drop(file.parts.pop()),
+            Place::Absolute => {
+                file.parts.clear();
+                if has_drive(path) {
+                    file.root = path[..2].to_string();
+                    path = &path[2..];
+                }
+            }
+            Place::Share | Place::NoFile => return None,
         }
-        let mut file = dir.clone();
-        for part in self.path.split(['/', '\\']) {
+        for part in path.split(is_separator) {
             match part {
                 "" | "." => {}
                 ".." => drop(file.parts.pop()),
@@ -92,34 +108,143 @@ impl LinkTarget {
         Some(file)
     }
 
+    /// `split` for the path of a note, whose folders keep the form they have
+    /// in `note` (`\\?\`). In a note without a file yet only an absolute link
+    /// points somewhere.
+    pub fn file(&self, note: &Path) -> Option<PathBuf> {
+        let from = split_str_path(&note.to_string_lossy());
+        let file = self.split(&from)?;
+        if self.place == Place::Absolute {
+            return Some(index_target_path(&join_split(&file)));
+        }
+        if note.as_os_str().is_empty() {
+            return None;
+        }
+        let shared = from.parts.iter().zip(&file.parts).take_while(|(a, b)| a == b).count();
+        let mut path = note.ancestors().nth(from.parts.len() - shared)?.to_path_buf();
+        path.extend(&file.parts[shared..]);
+        Some(path)
+    }
+
     /// The folders and the name of a relative link that stays under the
-    /// note's folder.
+    /// note's folder; None too with a backslash in a name (`check_name`).
     pub fn parts(&self) -> Option<Vec<&str>> {
-        let parts: Vec<&str> = self.path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-        (self.place == Place::Relative && !parts.contains(&"..")).then_some(parts)
+        let parts: Vec<&str> = self.path.split(is_separator).filter(|p| !p.is_empty() && *p != ".").collect();
+        let inside = !parts.iter().any(|p| *p == ".." || p.contains('\\'));
+        (self.place == Place::Relative && inside).then_some(parts)
     }
 }
 
-/// The path of a `file:` address after its scheme; None on another machine.
-fn file_url_path(rest: &str) -> Option<&str> {
+/// Reads `source`, a target as the text of a note writes it, piece by piece:
+/// `piece` gets where each piece starts and what it stands for. An entity
+/// stands for what it names and, but in HTML, a mark after a backslash for
+/// itself.
+fn read_source(source: &str, kind: DestKind, mut piece: impl FnMut(usize, &str)) {
+    let mut at = 0;
+    while let Some(c) = source[at..].chars().next() {
+        let rest = &source[at..];
+        let mark = rest[c.len_utf8()..].chars().next().filter(|&m| c == '\\' && kind != DestKind::Html && is_md_punct(m));
+        if let Some((len, named)) = entity_at(rest) {
+            piece(at, &named);
+            at += len;
+        } else if let Some(mark) = mark {
+            piece(at, &rest[1..1 + mark.len_utf8()]);
+            at += 1 + mark.len_utf8();
+        } else {
+            piece(at, &rest[..c.len_utf8()]);
+            at += c.len_utf8();
+        }
+    }
+}
+
+fn decoded(source: &str, kind: DestKind) -> String {
+    let mut text = String::with_capacity(source.len());
+    read_source(source, kind, |_, piece| text.push_str(piece));
+    text
+}
+
+/// Where the path of the target `source` ends in the text of a note: at the
+/// query or the anchor.
+pub(crate) fn path_end(source: &str, kind: DestKind) -> usize {
+    let mut end = None;
+    read_source(source, kind, |at, piece| {
+        if end.is_none() && piece.contains(['#', '?']) {
+            end = Some(at);
+        }
+    });
+    end.unwrap_or(source.len())
+}
+
+/// The absolute path `path`, encoded for a target, in the form of `source`:
+/// a `file:` address when that is one.
+pub(crate) fn in_form_of(source: &str, path: &str) -> String {
+    match split_file_url(source) {
+        Some((lead, _)) => format!("{lead}/{}", path.trim_start_matches('/')),
+        None => path.to_string(),
+    }
+}
+
+/// A `file:` address as its scheme with this machine's name (`file://`), and
+/// its path; None on another machine.
+fn split_file_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.get(..5).filter(|scheme| scheme.eq_ignore_ascii_case("file:")).map(|_| &url[5..])?;
     let rest = rest.strip_prefix("//").unwrap_or(rest);
     let local = rest.get(..10).is_some_and(|host| host.eq_ignore_ascii_case("localhost/"));
     let rest = if local { &rest[9..] } else { rest };
+    let lead = &url[..url.len() - rest.len()];
     let from_drive = rest.trim_start_matches('/');
-    if has_drive(from_drive) {
-        Some(from_drive)
-    } else {
-        rest.starts_with('/').then_some(rest)
-    }
+    let path = if has_drive(from_drive) { from_drive } else { rest };
+    (path.starts_with('/') || has_drive(path)).then_some((lead, path))
 }
 
-fn has_drive(path: &str) -> bool {
+pub(crate) fn has_drive(path: &str) -> bool {
     matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
 }
 
-fn has_scheme(path: &str) -> bool {
+/// Whether `path` starts with the scheme of an address (`mailto:`), as a
+/// drive letter does too.
+pub fn has_scheme(path: &str) -> bool {
     path.split_once(':').is_some_and(|(scheme, _)| {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entity_is_decoded_once_and_in_source_text_only() {
+        for (raw, path) in [
+            ("a&amp;b.md", "a&b.md"),
+            ("a&amp;amp;b.md", "a&amp;b.md"),
+            (r"a\&amp;b.md", "a&amp;b.md"),
+            ("<a&#32;b.md>", "a b.md"),
+            ("&#x61;.md#x", "a.md"),
+        ] {
+            assert_eq!(LinkTarget::written(raw).path, path, "{raw}");
+        }
+        assert_eq!(LinkTarget::found("a&amp;b.md", DestKind::Html).path, "a&b.md");
+        assert_eq!(LinkTarget::read("a&amp;b.md").path, "a&amp;b.md");
+    }
+
+    #[test]
+    fn a_note_without_a_file_has_only_absolute_links() {
+        let unsaved = Path::new("");
+        assert_eq!(LinkTarget::read("a.md").file(unsaved), None);
+        assert_eq!(LinkTarget::read("#x").file(unsaved), None);
+        assert_eq!(LinkTarget::read("/a.md").file(unsaved), Some(PathBuf::from("/a.md")));
+    }
+
+    #[test]
+    fn a_linked_file_keeps_the_form_of_the_notes_path() {
+        let file = |note: &str, href: &str| LinkTarget::read(href).file(Path::new(note)).unwrap();
+        assert_eq!(file("main.md", "sub/a.md"), Path::new("sub/a.md"));
+        assert_eq!(file("/lib/main.md", "../../../a.md"), Path::new("/a.md"));
+        #[cfg(windows)]
+        for (href, path) in [("#x", r"\\?\C:\lib\main.md"), ("../a.md", r"\\?\C:\a.md"), ("C:/a.md", r"C:\a.md")] {
+            assert_eq!(file(r"\\?\C:\lib\main.md", href).to_str(), Some(path), "{href}");
+        }
+    }
 }

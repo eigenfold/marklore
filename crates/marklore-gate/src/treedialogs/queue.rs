@@ -551,8 +551,12 @@ pub(crate) fn sync_ai_moves(
     })
 }
 
-pub(super) fn sync_ai_trash(store: &marklore_ai::store::Store, target: &Path) -> Option<String> {
-    store.trash_notes(&[target.to_path_buf()]).err().map(|e| {
+pub(super) fn sync_ai_trash(
+    store: &marklore_ai::store::Store,
+    target: &Path,
+    twins: &treeops::CaseTwins,
+) -> Option<String> {
+    store.trash_notes(&[target.to_path_buf()], twins).err().map(|e| {
         crate::log(&format!("ai store trash failed: {e}"));
         tf!("同步 AI 标记失败：{}", e)
     })
@@ -2191,18 +2195,32 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             })
         }
         TreeOpJob::TrashEntry { root, target_path } => {
-            // Typed since the question was answered.
-            if this_shell.changes_keep_from_trash(&target_path, cx) {
-                return pump_tree_op_queue(this_shell, window, cx);
-            }
             cx.spawn_in(window, async move |this, cx| {
+                let (target_path, twins) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let twins = treeops::CaseTwins::read_present([&target_path]);
+                        (target_path, twins)
+                    })
+                    .await;
+                let moving = this.update_in(cx, |shell, window, cx| {
+                    let target = target_path.to_string_lossy();
+                    // Typed since the question was answered.
+                    let kept = shell.changes_keep_from_trash(|note| twins.under(&note.to_string_lossy(), &target), cx);
+                    if kept {
+                        clear_active_task(shell, false);
+                        pump_tree_op_queue(shell, window, cx);
+                    }
+                    !kept
+                });
+                if !moving.unwrap_or(false) {
+                    return;
+                }
                 let res = cx
                     .background_executor()
                     .spawn(async move {
                         let patch = treeops::trash_entry(&root, &target_path, &drafts, &backups)?;
-                        // Read before the queue moves on, while nothing replaced it yet.
-                        let twins = treeops::CaseTwins::read([&target_path]);
-                        let ai_err = sync_ai_trash(&ai_store, &target_path);
+                        let ai_err = sync_ai_trash(&ai_store, &target_path, &twins);
                         Ok::<_, String>((target_path, patch, twins, ai_err))
                     })
                     .await;
@@ -2217,8 +2235,8 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             // Before the queue moves on: nothing queued writes into a
                             // replacement at the trashed path.
                             shell.tree_queue.mark_trashed_in_queue(&target_path, &twins);
-                            shell.recent_trashed(&target_path, cx);
-                            shell.close_trashed_tabs(&target_path, window, cx);
+                            shell.recent_trashed(&target_path, &twins, cx);
+                            shell.close_trashed_tabs(&target_path, &twins, window, cx);
                             shell.refresh_ai_marks(window, cx);
                             if let Some(tree) = &mut shell.tree {
                                 tree.relist(None, cx);
@@ -2586,7 +2604,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             });
                         }
                         let mut refused = None;
-                        let written = treeops::rewrite_note(&note_path, &backups, |text| {
+                        let written = treeops::rewrite_note_links(&note_path, &backups, |text| {
                             marklore_core::backlinks::repair_apply_text(
                                 text, &note_path, &href, &action,
                             )

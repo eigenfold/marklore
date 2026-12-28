@@ -3848,6 +3848,24 @@ mod suite {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// However many entries of a folder move, it is listed once, for their
+    /// spelling and for their twins.
+    #[test]
+    fn a_folder_is_listed_once_for_all_its_moved_entries() {
+        let dir = temp_dir("twins-one-listing");
+        let notes = ["A.md", "B.md", "C.md"].map(|name| dir.join(name));
+        for note in &notes {
+            fs::write(note, "x\n").unwrap();
+        }
+        let reads = |entries: &[PathBuf]| {
+            let before = FOLDER_READS.with(Cell::get);
+            CaseTwins::read_present(entries);
+            FOLDER_READS.with(Cell::get) - before
+        };
+        assert_eq!(reads(&notes), reads(&notes[..1]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// An index the disk spells `_目录.MD`, reached as `_目录.md` (as
     /// `find_index_file` gives it where case is ignored), is no twin of
     /// itself; a distinct `_目录.md` on a case-sensitive disk still is.
@@ -5560,7 +5578,7 @@ mod suite {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
         let lookup = fs::symlink_metadata(&idx);
         let result = prepare_move_link_rewrites(
-            selected, &[(from, to)], &HashMap::new(), &mut HashMap::new(), &mut writes,
+            selected, &[(from, to)], &no_twins(), &HashMap::new(), &mut HashMap::new(), &mut writes,
         );
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         if lookup.is_ok() {
