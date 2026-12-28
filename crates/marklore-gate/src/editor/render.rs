@@ -198,6 +198,7 @@ impl BlockHost for EditorHost<'_> {
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
             html_select: ed.html_select_ctx(this, path),
+            folds: ed.raw_folds(this, path),
         }
     }
 

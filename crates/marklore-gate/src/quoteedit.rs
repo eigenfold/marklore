@@ -1107,7 +1107,7 @@ impl Editor {
             .find_map(|(path, &(rev, clip))| {
                 (rev == self.doc_rev()
                     && clip.bounds().contains(&pos)
-                    && self.doc.is_code(path))
+                    && self.doc.code_shown_at(path).is_some())
                 .then(|| path.clone())
             })
     }

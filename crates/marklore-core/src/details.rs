@@ -379,10 +379,9 @@ impl Document {
         if self.blocks.get(p.block).is_some_and(|e| hidden_at(&e.block, &p.steps)) {
             return true;
         }
-        if let Some((raw_path, _, info)) = self.raw_html_slot_info(p) {
-            return self.is_html_slot_hidden(&raw_path, &info);
-        }
-        false
+        self.raw_text_at(p).is_some_and(|(raw_path, number, texts)| {
+            texts.get(number).is_some_and(|text| self.is_html_slot_hidden(&raw_path, text))
+        })
     }
 
     /// The caret in a folded body opens the fold (every fold holding it,
@@ -397,6 +396,16 @@ impl Document {
                 }
                 let at = TextPath { block: p.block, steps: p.steps[..k].to_vec(), cell: None };
                 changed |= self.set_folded(&at, false);
+            }
+        }
+        if let Some((raw_path, number, texts)) = self.raw_text_at(p)
+            && let Some(text) = texts.get(number)
+        {
+            for &(fold, open) in &text.enclosing_details {
+                if !self.html_details_is_open(&raw_path, fold, open) {
+                    self.toggle_html_details(&raw_path, fold, open);
+                    changed = true;
+                }
             }
         }
         changed
@@ -1032,6 +1041,31 @@ mod tests {
     }
 
     const F: &str = "Para before.\n\n<details>\n<summary>Sum text</summary>\n\nBody one.\n\nBody two.\n\n</details>\n\nAfter.\n";
+
+    #[test]
+    fn a_fold_in_a_quote_kept_as_its_source_opens_for_the_text_in_it() {
+        let quote = "> ".repeat(crate::quote::MAX_QUOTE_DEPTH + 1);
+        let mut doc = Document::open(&format!(
+            "{quote}<details>\n{quote}<summary>Sum</summary>\n{quote}<p>Body</p>\n{quote}</details>\n"
+        ));
+        let mut raw = TextPath::top(0);
+        while let Some(Block::Quote(_)) = doc.node(&raw) {
+            raw.steps.push(Step::Quote(0));
+        }
+        assert!(matches!(doc.node(&raw), Some(Block::Raw { kind: crate::model::RawKind::Quote, .. })));
+        let texts = doc.raw_texts(&raw).expect("its texts");
+        let path_of = |text: &str| {
+            let (number, _) = texts.in_order().find(|(_, t)| t.flat.text == text).expect("a text of it");
+            Document::raw_html_path(&raw, number)
+        };
+        let (summary, body) = (path_of("Sum"), path_of("Body"));
+        assert!(!doc.is_folded_away(&summary) && doc.is_folded_away(&body));
+        assert!(doc.reveal_folds(&body));
+        assert!(!doc.is_folded_away(&body));
+        assert!(!doc.reveal_folds(&body));
+        // A selection does not take its texts.
+        assert_eq!(doc.raw_html_slot(&body), None);
+    }
 
     #[test]
     fn open_and_close_lines_as_electron_matches_them() {

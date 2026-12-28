@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Pixels, Point, TextAlign, TextRun, Window, WrappedLine, canvas,
-    point, px, size,
+    AnyElement, App, Bounds, Hsla, Pixels, Point, TextAlign, TextRun, Window, WrappedLine, canvas,
+    fill, point, px, size,
 };
 use marklore_core::images::ImageAlign;
 use marklore_core::rawview::Align;
@@ -165,13 +165,19 @@ pub(crate) fn paint_caption(cap: &CaptionLayout, origin: Point<Pixels>, window: 
     }
 }
 
-pub(crate) fn render_caption_canvas(cap: CaptionLayout) -> AnyElement {
+/// `wash` is what a found text puts behind the caption.
+pub(crate) fn render_caption_canvas(cap: CaptionLayout, wash: Option<Hsla>) -> AnyElement {
     let w = px(cap.width);
     let h = px(cap.height);
     let cap = Rc::new(cap);
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, cx| paint_caption(&cap, bounds.origin, window, cx),
+        move |bounds, _, window, cx| {
+            if let Some(wash) = wash {
+                window.paint_quad(fill(bounds, wash));
+            }
+            paint_caption(&cap, bounds.origin, window, cx);
+        },
     )
     .w(w)
     .h(h)

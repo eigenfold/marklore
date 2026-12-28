@@ -18,24 +18,16 @@ use gpui::{
 };
 use marklore_core::edit::{ATOM, Flat, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
+use marklore_core::images::ImageAlign;
 use marklore_core::model::plain;
 use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView};
 use marklore_core::refdefs::RefDefs;
 use marklore_core::{Block, Inline, Marks, RawKind};
 
-use crate::blockdraw::{DETAILS_INSET, DetailsFrame, details_frame, nested_width};
+use crate::blockdraw::{BlockHost, DrawCtx, draw_columns, draw_quote};
 use crate::find::{HitSpan, current_match_bg, match_bg};
-use crate::formula::display_formula;
 use crate::images::ImageContext;
-use crate::textblock::{BlockLayout, Formulas, ShownNotes, TextStyle, formula, layout_with_notes};
-
-pub(super) const MAX_QUOTE_DEPTH: usize = 8;
-
-/// Whether a raw block can hold further blocks: only those stop at
-/// `MAX_QUOTE_DEPTH`; a table, code block or rule still draws there.
-pub(super) fn nests(kind: RawKind) -> bool {
-    matches!(kind, RawKind::Quote | RawKind::Html | RawKind::Other)
-}
+use crate::textblock::{BlockLayout, Formulas, ShownNotes, TextStyle, layout_with_notes};
 
 const MAX_CACHE_ENTRIES: usize = 256;
 
@@ -53,7 +45,7 @@ pub(crate) fn prose_shadow(amount: f32, rest_alpha: f32, rest_y: f32, rest_blur:
 /// Pre-parsed view cached per `(RawKind, source)` to avoid reparsing while scrolling.
 pub(super) enum PreparedView {
     Table(Rc<PreparedTable>),
-    Quote(Vec<PreparedQuoteBlock>),
+    Quote(Vec<Block>),
     Code {
         lang: Option<String>,
         code: SharedString,
@@ -64,14 +56,6 @@ pub(super) enum PreparedView {
     Columns(Vec<(Option<f32>, Vec<Block>)>),
     FrontMatter(usize),
     Fallback,
-}
-
-pub(super) enum PreparedQuoteBlock {
-    Paragraph {
-        inlines: Vec<Inline>,
-        math_flat: Option<Rc<Flat>>,
-    },
-    Other(Block),
 }
 
 #[derive(Clone)]
@@ -221,28 +205,6 @@ fn cache_key(kind: u8, ref_hash: u64, source: &str) -> u64 {
     h.finish()
 }
 
-pub(super) fn prepare_quote_blocks(blocks: Vec<Block>) -> Vec<PreparedQuoteBlock> {
-    blocks
-        .into_iter()
-        .map(|b| match b {
-            Block::Paragraph(inlines) => {
-                let math_flat =
-                    needs_rich_layout(&inlines).then(|| Rc::new(Flat::from_inlines(&inlines)));
-                PreparedQuoteBlock::Paragraph { inlines, math_flat }
-            }
-            other => PreparedQuoteBlock::Other(other),
-        })
-        .collect()
-}
-
-fn cell_has_inline_footnote(inlines: &[Inline]) -> bool {
-    inlines.iter().any(|i| match i {
-        Inline::Raw { source } => marklore_core::footnotes::parse_inline_footnote(source).is_some(),
-        Inline::Link { children, .. } | Inline::Html { children, .. } => cell_has_inline_footnote(children),
-        _ => false,
-    })
-}
-
 fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
     // A table is read once, for its cells (`cell::grid`) and its drawing.
     if kind == RawKind::Table
@@ -256,7 +218,7 @@ fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
             let shape = marklore_core::table::Table::parse(source);
             PreparedView::Table(Rc::new(PreparedTable::new(Rc::new(view), shape.as_ref())))
         }
-        RawView::Quote(blocks) => PreparedView::Quote(prepare_quote_blocks(blocks)),
+        RawView::Quote(blocks) => PreparedView::Quote(blocks),
         RawView::Code { lang, code } => PreparedView::Code {
             lang,
             code: SharedString::from(code),
@@ -300,176 +262,6 @@ pub(super) fn cached_view(kind: RawKind, source: &str) -> Rc<PreparedView> {
 
 pub type RawHitMap = HashMap<usize, Vec<(Vec<HitSpan>, bool)>>;
 
-/// Draws the editable body of a code block (`codeedit.rs`).
-pub type CodeRenderer<'a> = &'a dyn Fn(&TextStyle) -> AnyElement;
-
-pub struct RawSegment {
-    pub slot: usize,
-    pub flat: Option<Flat>,
-    pub plain: String,
-}
-
-/// Extracts searchable text segments from a `Block::Raw` in the exact slot
-/// order used by `render_with_marks`.
-pub fn extract_raw_segments(kind: RawKind, source: &str) -> Vec<RawSegment> {
-    let mut out = Vec::new();
-    let mut slot = 0usize;
-    extract_view_segments(kind, source, 1, &mut slot, &mut out);
-    out
-}
-
-fn extract_view_segments(
-    kind: RawKind,
-    source: &str,
-    depth: usize,
-    slot: &mut usize,
-    out: &mut Vec<RawSegment>,
-) {
-    let view = cached_view(kind, source);
-    match &*view {
-        PreparedView::Table(table) => {
-            let ncols = table.align.len();
-            if !table.header.is_empty() {
-                for j in 0..ncols {
-                    if let Some(cell) = table.header.get(j) {
-                        push_inline_segment(cell, slot, out);
-                    }
-                }
-            }
-            for row in &table.rows {
-                for j in 0..ncols {
-                    if let Some(cell) = row.get(j) {
-                        push_inline_segment(cell, slot, out);
-                    }
-                }
-            }
-        }
-        PreparedView::Quote(blocks) => {
-            for b in blocks {
-                match b {
-                    PreparedQuoteBlock::Paragraph {
-                        math_flat: Some(flat),
-                        ..
-                    } => {
-                        out.push(RawSegment {
-                            slot: *slot,
-                            flat: Some((**flat).clone()),
-                            plain: String::new(),
-                        });
-                        *slot += 1;
-                    }
-                    PreparedQuoteBlock::Paragraph {
-                        inlines,
-                        math_flat: None,
-                    } => {
-                        push_inline_segment(inlines, slot, out);
-                    }
-                    PreparedQuoteBlock::Other(inner) => {
-                        extract_inner_segments(inner, depth, slot, out);
-                    }
-                }
-            }
-        }
-        PreparedView::Code { code, .. } => {
-            out.push(RawSegment {
-                slot: *slot,
-                flat: None,
-                plain: code.to_string(),
-            });
-            *slot += 1;
-        }
-        PreparedView::Rule | PreparedView::FrontMatter(_) => {}
-        PreparedView::Html(blocks) => extract_html_segments(blocks, depth, slot, out),
-        PreparedView::Columns(columns) => {
-            for (_, blocks) in columns {
-                for b in blocks {
-                    extract_inner_segments(b, depth, slot, out);
-                }
-            }
-        }
-        PreparedView::Fallback => {
-            out.push(RawSegment {
-                slot: *slot,
-                flat: None,
-                plain: source.to_string(),
-            });
-            *slot += 1;
-        }
-    }
-}
-
-fn push_inline_segment(inlines: &[Inline], slot: &mut usize, out: &mut Vec<RawSegment>) {
-    if needs_rich_layout(inlines) {
-        out.push(RawSegment {
-            slot: *slot,
-            flat: Some(Flat::from_inlines(inlines)),
-            plain: String::new(),
-        });
-    } else {
-        out.push(RawSegment {
-            slot: *slot,
-            flat: None,
-            plain: inlines_plain_text(inlines),
-        });
-    }
-    *slot += 1;
-}
-
-fn extract_inner_segments(
-    block: &Block,
-    depth: usize,
-    slot: &mut usize,
-    out: &mut Vec<RawSegment>,
-) {
-    match block {
-        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
-            push_inline_segment(inlines, slot, out);
-        }
-        Block::Details { fold, children } => {
-            if let Some(first) = children.first() {
-                extract_inner_segments(first, depth, slot, out);
-            }
-            if !fold.folded {
-                for child in children.iter().skip(1) {
-                    extract_inner_segments(child, depth, slot, out);
-                }
-            }
-        }
-        Block::Columns(cols) => {
-            for col in cols {
-                for b in &col.blocks {
-                    extract_inner_segments(b, depth, slot, out);
-                }
-            }
-        }
-        Block::MathDisplay { .. } => {}
-        Block::List { items, .. } => {
-            for item in items {
-                for b in &item.blocks {
-                    extract_inner_segments(b, depth, slot, out);
-                }
-            }
-        }
-        Block::Quote(children) => {
-            for child in children {
-                extract_inner_segments(child, depth + 1, slot, out);
-            }
-        }
-        Block::Raw { kind, source } => {
-            if depth >= MAX_QUOTE_DEPTH && nests(*kind) {
-                out.push(RawSegment {
-                    slot: *slot,
-                    flat: None,
-                    plain: source.clone(),
-                });
-                *slot += 1;
-            } else {
-                extract_view_segments(*kind, source, depth + 1, slot, out);
-            }
-        }
-    }
-}
-
 fn html_flow_is_special(flow: &[HtmlInline]) -> bool {
     flow.iter().any(|n| {
         matches!(
@@ -479,244 +271,6 @@ fn html_flow_is_special(flow: &[HtmlInline]) -> bool {
                 | HtmlInline::Text { sup: true, .. }
         )
     })
-}
-
-fn html_flow_to_inlines(flow: &[HtmlInline]) -> Vec<Inline> {
-    flow.iter()
-        .filter_map(|n| match n {
-            HtmlInline::Text { text, marks, .. } => Some(Inline::Text {
-                text: text.clone(),
-                marks: *marks,
-            }),
-            HtmlInline::Break => Some(Inline::HardBreak),
-            HtmlInline::Img { .. } => None,
-        })
-        .collect()
-}
-
-fn html_flow_plain(flow: &[HtmlInline]) -> String {
-    let mut s = String::new();
-    for n in flow {
-        match n {
-            HtmlInline::Text { text, .. } => s.push_str(text),
-            HtmlInline::Break => s.push('\n'),
-            HtmlInline::Img { .. } => s.push(ATOM),
-        }
-    }
-    s
-}
-
-fn extract_html_segments(blocks: &[HtmlBlock], depth: usize, slot: &mut usize, out: &mut Vec<RawSegment>) {
-    for block in blocks {
-        match block {
-            HtmlBlock::CommentOnly => {}
-            HtmlBlock::Blocks(blocks) => blocks.iter().for_each(|b| extract_inner_segments(b, depth, slot, out)),
-            HtmlBlock::Flow(flow) => {
-                if !html_flow_is_special(flow) {
-                    let inlines = html_flow_to_inlines(flow);
-                    push_inline_segment(&inlines, slot, out);
-                } else {
-                    out.push(RawSegment {
-                        slot: *slot,
-                        flat: None,
-                        plain: html::html_flow_searchable_plain(flow),
-                    });
-                    *slot += 1;
-                }
-            }
-            HtmlBlock::Aligned { blocks, .. } => {
-                extract_html_segments(blocks, depth, slot, out);
-            }
-            HtmlBlock::Details {
-                open,
-                summary,
-                body,
-            } => {
-                if !summary.is_empty() {
-                    if !html_flow_is_special(summary) {
-                        let inlines = html_flow_to_inlines(summary);
-                        push_inline_segment(&inlines, slot, out);
-                    } else {
-                        out.push(RawSegment {
-                            slot: *slot,
-                            flat: None,
-                            plain: html_flow_plain(summary),
-                        });
-                        *slot += 1;
-                    }
-                }
-                if *open && !body.is_empty() {
-                    extract_html_segments(body, depth, slot, out);
-                }
-            }
-        }
-    }
-}
-
-/// Extracts flat text segments for AI marks from a `Block::Raw` in the exact
-/// slot order used by `render_with_marks`.
-pub fn extract_raw_mark_segments(kind: RawKind, source: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut slot = 0usize;
-    extract_view_mark_segments(kind, source, 1, &mut slot, &mut out);
-    out
-}
-
-fn extract_view_mark_segments(
-    kind: RawKind,
-    source: &str,
-    depth: usize,
-    slot: &mut usize,
-    out: &mut Vec<(usize, String)>,
-) {
-    let view = cached_view(kind, source);
-    match &*view {
-        PreparedView::Table(table) => {
-            let ncols = table.align.len();
-            if !table.header.is_empty() {
-                for j in 0..ncols {
-                    if let Some(cell) = table.header.get(j) {
-                        out.push((*slot, Flat::from_inlines(cell).text));
-                        *slot += 1;
-                    }
-                }
-            }
-            for row in &table.rows {
-                for j in 0..ncols {
-                    if let Some(cell) = row.get(j) {
-                        out.push((*slot, Flat::from_inlines(cell).text));
-                        *slot += 1;
-                    }
-                }
-            }
-        }
-        PreparedView::Quote(blocks) => {
-            for b in blocks {
-                match b {
-                    PreparedQuoteBlock::Paragraph { math_flat: Some(flat), .. } => {
-                        out.push((*slot, flat.text.clone()));
-                        *slot += 1;
-                    }
-                    PreparedQuoteBlock::Paragraph { inlines, math_flat: None } => {
-                        out.push((*slot, Flat::from_inlines(inlines).text));
-                        *slot += 1;
-                    }
-                    PreparedQuoteBlock::Other(inner) => {
-                        extract_inner_mark_segments(inner, depth, slot, out);
-                    }
-                }
-            }
-        }
-        PreparedView::Code { code, .. } => {
-            out.push((*slot, code.to_string()));
-            *slot += 1;
-        }
-        PreparedView::Rule | PreparedView::FrontMatter(_) => {}
-        PreparedView::Html(blocks) => extract_html_mark_segments(blocks, depth, slot, out),
-        PreparedView::Columns(columns) => {
-            for (_, blocks) in columns {
-                for b in blocks {
-                    extract_inner_mark_segments(b, depth, slot, out);
-                }
-            }
-        }
-        PreparedView::Fallback => {
-            out.push((*slot, source.to_string()));
-            *slot += 1;
-        }
-    }
-}
-
-fn extract_inner_mark_segments(
-    block: &Block,
-    depth: usize,
-    slot: &mut usize,
-    out: &mut Vec<(usize, String)>,
-) {
-    match block {
-        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
-            out.push((*slot, Flat::from_inlines(inlines).text));
-            *slot += 1;
-        }
-        Block::Details { fold, children } => {
-            if let Some(first) = children.first() {
-                extract_inner_mark_segments(first, depth, slot, out);
-            }
-            if !fold.folded {
-                for child in children.iter().skip(1) {
-                    extract_inner_mark_segments(child, depth, slot, out);
-                }
-            }
-        }
-        Block::Columns(cols) => {
-            for col in cols {
-                for b in &col.blocks {
-                    extract_inner_mark_segments(b, depth, slot, out);
-                }
-            }
-        }
-        Block::MathDisplay { .. } => {}
-        Block::List { items, .. } => {
-            for item in items {
-                for b in &item.blocks {
-                    extract_inner_mark_segments(b, depth, slot, out);
-                }
-            }
-        }
-        Block::Quote(children) => {
-            for child in children {
-                extract_inner_mark_segments(child, depth + 1, slot, out);
-            }
-        }
-        Block::Raw { kind, source } => {
-            if depth >= MAX_QUOTE_DEPTH && nests(*kind) {
-                out.push((*slot, source.clone()));
-                *slot += 1;
-            } else {
-                extract_view_mark_segments(*kind, source, depth + 1, slot, out);
-            }
-        }
-    }
-}
-
-fn extract_html_mark_segments(
-    blocks: &[HtmlBlock],
-    depth: usize,
-    slot: &mut usize,
-    out: &mut Vec<(usize, String)>,
-) {
-    for block in blocks {
-        match block {
-            HtmlBlock::CommentOnly => {}
-            HtmlBlock::Blocks(blocks) => blocks.iter().for_each(|b| extract_inner_mark_segments(b, depth, slot, out)),
-            HtmlBlock::Flow(flow) => {
-                let text = if !html_flow_is_special(flow) {
-                    Flat::from_inlines(&html_flow_to_inlines(flow)).text
-                } else {
-                    html_flow_plain(flow)
-                };
-                out.push((*slot, text));
-                *slot += 1;
-            }
-            HtmlBlock::Aligned { blocks, .. } => {
-                extract_html_mark_segments(blocks, depth, slot, out);
-            }
-            HtmlBlock::Details { open, summary, body } => {
-                if !summary.is_empty() {
-                    let text = if !html_flow_is_special(summary) {
-                        Flat::from_inlines(&html_flow_to_inlines(summary)).text
-                    } else {
-                        html_flow_plain(summary)
-                    };
-                    out.push((*slot, text));
-                    *slot += 1;
-                }
-                if *open && !body.is_empty() {
-                    extract_html_mark_segments(body, depth, slot, out);
-                }
-            }
-        }
-    }
 }
 
 /// Context for painting and hit-testing AI marks inside a `Block::Raw`.
@@ -840,84 +394,112 @@ fn register_raw_mark_clicks(
     });
 }
 
-/// Renders a `Block::Raw` block with optional search hits and AI marks.
-/// `note` is the block as a table of the note, already read.
-/// `None` for a block with no form of its own: it is drawn as its source
-/// (`render_fallback_marks`).
-#[allow(clippy::too_many_arguments)]
-pub fn render_with_marks(
-    max_width: Pixels,
+/// The raw block at `path`, whose blocks `host` or a host inside it draws.
+pub(crate) fn draw_raw(
+    host: &dyn BlockHost,
     path: &TextPath,
     kind: RawKind,
     source: &str,
-    style: &TextStyle,
-    formulas: &Formulas,
-    images: Option<&crate::images::ImageContext>,
-    hits: Option<&RawHitMap>,
-    marks: Option<&RawMarksCtx<'_>>,
-    table_hits: Option<&TableHits>,
-    cells: Option<crate::tablecell::CellBox>,
-    note: Option<&NoteTable>,
-    code_box: Option<CodeRenderer>,
-    html_sel: Option<html::HtmlSelectCtx>,
-    table_pins: Option<TablePins>,
+    ctx: DrawCtx<'_>,
     window: &mut Window,
-) -> Option<AnyElement> {
+) -> AnyElement {
+    // A block inside another one is timed with it, and reads what is in force around it.
+    if host.within_raw().is_some() {
+        return draw_raw_view(host, path, kind, source, ctx, window);
+    }
     let t = crate::trace::begin();
-    let mut slot = 0usize;
-    let mut fn_occ: HashMap<(TextPath, String), usize> = HashMap::new();
-    // A table of the note: where its rows and columns are laid out is kept
-    // for the context menu (`TableHits`).
-    let view = match note {
-        Some(note) => Some(Rc::clone(&note.view)),
-        None => (kind == RawKind::Table || kind == RawKind::Code).then(|| cached_view(kind, source)),
-    };
-    let order = note.and_then(|note| note.sorted.as_ref()).map(|sorted| Rc::clone(&sorted.order));
-    let out = with_active_ref_defs(|| match (kind, view.as_deref(), table_hits, code_box) {
-        (_, Some(PreparedView::Table(table)), sink, _) if sink.is_some() || cells.is_some() => {
-            let record = sink.map(|s| (s.clone(), path.clone()));
-            Some(render_table(
-                max_width, table, path, style, formulas, hits, marks, &mut slot, &mut fn_occ, record,
-                cells, order, cell_images(table, images).as_ref(), table_pins, window,
-            ))
-        }
-        (_, Some(PreparedView::Code { .. }), _, Some(renderer)) => {
-            Some(renderer(style))
-        }
-        _ if kind == RawKind::Html => match html_sel {
-            Some(ctx) => Some(html::render_selectable_html(max_width, path, source, style, formulas, images, hits, marks, ctx, window)),
-            None => render_with_ctx(max_width, path, kind, source, style, formulas, images, 1, hits, marks, &mut slot, &mut fn_occ, window),
-        },
-        _ => render_with_ctx(max_width, path, kind, source, style, formulas, images, 1, hits, marks, &mut slot, &mut fn_occ, window),
-    });
+    let out = with_active_ref_defs(|| draw_raw_view(host, path, kind, source, ctx, window));
     crate::trace::end(t, "raw_render", "");
     out
 }
 
-/// A raw block as its source, with search hits and AI marks.
-pub fn render_fallback_marks(
+fn draw_raw_view(
+    host: &dyn BlockHost,
+    path: &TextPath,
+    kind: RawKind,
     source: &str,
-    color: Hsla,
-    style: &TextStyle,
-    formulas: &Formulas,
-    hits: Option<&[(Vec<HitSpan>, bool)]>,
-    marks: Option<&RawMarksCtx<'_>>,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
 ) -> AnyElement {
+    let DrawCtx { style, max_width, wrap, .. } = ctx;
+    let mut parts = host.raw_parts(path, kind, style);
+    let (note, pins, cells, code_box) = (parts.note.take(), parts.pins.take(), parts.cells.take(), parts.code.take());
+    let view = note.as_ref().map_or_else(|| cached_view(kind, source), |note| Rc::clone(&note.view));
+    let read_texts = || rawview::raw_texts_cached(kind, source);
+    // Where a table's rows and columns are laid out is kept for the context menu (`TableHits`).
+    let record = parts.table_hits.map(|sink| (sink.clone(), path.clone()));
+    // A table or a code block of the note shows its own texts.
+    match (&*view, code_box) {
+        (PreparedView::Code { .. }, Some(code_box)) => return code_box(style),
+        (PreparedView::Table(table), _) if kind == RawKind::Table && host.within_raw().is_none() => {
+            let order = note.as_ref().and_then(|note| note.sorted.as_ref()).map(|sorted| Rc::clone(&sorted.order));
+            let numbered = cells.is_none().then(|| (read_texts(), path.clone()));
+            return render_table(
+                max_width, table, path, style, host.formulas(), parts.hits, parts.marks.as_ref(),
+                numbered, record, cells, order,
+                cell_images(table, parts.images.as_deref()).as_ref(), pins, wrap,
+            );
+        }
+        _ => {}
+    }
+    let own;
+    let inside = match host.within_raw() {
+        Some(inside) => inside,
+        None => {
+            own = RawHost { around: host, raw_path: path, parts: &parts, texts: read_texts() };
+            &own
+        }
+    };
+    let text = inside.text_at(path).map(|(number, text)| (number, Rc::clone(&text.flat)));
+    match (&*view, text) {
+        (PreparedView::Code { lang, code }, Some((number, flat))) => {
+            render_code(inside, number, path, lang.as_deref(), code, flat, style)
+        }
+        // No form of its own, or nested too deep.
+        (_, Some((number, _))) => render_source(inside, number, source, style),
+        (PreparedView::Table(table), None) => render_table(
+            max_width, table, path, style, inside.formulas(), inside.parts.hits, inside.parts.marks.as_ref(),
+            Some((Rc::clone(&inside.texts), inside.raw_path.clone())), record, inside.cells(path), None,
+            cell_images(table, inside.parts.images.as_deref()).as_ref(), None, wrap,
+        ),
+        (PreparedView::Quote(blocks), None) => draw_quote(inside, blocks, path, ctx, window),
+        (PreparedView::Html(blocks), None) => {
+            // A line of images alone: the space around it is the block's own (`sections.rs`).
+            let bx = HtmlBox { room: max_width, margins: !crate::sections::only_images(blocks) };
+            render_html_blocks(inside, blocks, path, bx, ctx, window)
+        }
+        (PreparedView::Columns(columns), None) => {
+            let columns: Vec<_> = columns.iter().map(|(share, blocks)| (*share, blocks.as_slice())).collect();
+            draw_columns(inside, &columns, path, ctx, window)
+        }
+        (PreparedView::Rule, None) => render_rule(style),
+        (PreparedView::FrontMatter(keys), None) => render_frontmatter(*keys, style),
+        (PreparedView::Code { .. } | PreparedView::Fallback, None) => div().into_any_element(),
+    }
+}
+
+/// A raw block as its source, the text `number` of the raw block it is in.
+fn render_source(inside: &RawHost<'_>, number: usize, source: &str, style: &TextStyle) -> AnyElement {
     let n = f32::from(style.size);
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .font(style.mono.clone())
-        .text_size(style.size * 0.85)
-        .text_color(color)
-        .bg(style.code_bg)
-        .px(px(0.5 * n))
-        .py(px(0.25 * n));
-    let slot_m = slot_marks(marks, 0);
     let mut mono_style = style.clone();
     mono_style.font = style.mono.clone();
     mono_style.size = style.size * 0.85;
-    mono_style.color = color;
+    mono_style.color = style.muted;
+    let mut col = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .font(mono_style.font.clone())
+        .text_size(mono_style.size)
+        .text_color(mono_style.color)
+        .bg(style.code_bg)
+        .px(px(0.5 * n))
+        .py(px(0.25 * n));
+    if let Some(text) = inside.selectable(number, &mono_style, TextAlign::Left) {
+        return col.child(text.as_code(Rc::default())).into_any_element();
+    }
+    let hits = inside.hits(number);
+    let slot_m = inside.marks(number);
     let mut offset = 0usize;
     for raw_line in source.split_inclusive('\n') {
         let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
@@ -968,7 +550,7 @@ pub fn render_fallback_marks(
                 MathInlineElement::new(
                     Rc::new(Flat::from_code(line)),
                     mono_style.clone(),
-                    formulas.clone(),
+                    inside.formulas().clone(),
                     TextAlign::Left,
                 )
                 .with_hits(local_hits)
@@ -980,7 +562,7 @@ pub fn render_fallback_marks(
             let base = TextRun {
                 len: line.len(),
                 font: style.mono.clone(),
-                color,
+                color: mono_style.color,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -992,57 +574,7 @@ pub fn render_fallback_marks(
     col.into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_with_ctx(
-    max_width: Pixels,
-    path: &TextPath,
-    kind: RawKind,
-    source: &str,
-    style: &TextStyle,
-    formulas: &Formulas,
-    images: Option<&crate::images::ImageContext>,
-    depth: usize,
-    hits: Option<&RawHitMap>,
-    marks: Option<&RawMarksCtx<'_>>,
-    slot: &mut usize,
-    fn_occ: &mut HashMap<(TextPath, String), usize>,
-    window: &mut Window,
-) -> Option<AnyElement> {
-    let view = cached_view(kind, source);
-    match &*view {
-        PreparedView::Table(table) => Some(render_table(
-            max_width, table, path, style, formulas, hits, marks, slot, fn_occ, None, None, None,
-            cell_images(table, images).as_ref(), None, window,
-        )),
-        PreparedView::Quote(blocks) => {
-            Some(render_quote(max_width, path, blocks, style, formulas, images, depth, hits, marks, slot, fn_occ, window))
-        }
-        PreparedView::Code { lang, code } => {
-            let code_slot = *slot;
-            let cell_hits = hits.and_then(|m| m.get(&code_slot)).map(Vec::as_slice);
-            let cell_marks = slot_marks(marks, code_slot);
-            *slot += 1;
-            Some(render_code(path, code_slot, lang.as_deref(), code, style, formulas, cell_hits, cell_marks))
-        }
-        PreparedView::Rule => Some(render_rule(style)),
-        PreparedView::Html(blocks) => {
-            // A line of images alone: the space around it is the block's own (`sections.rs`).
-            let bx = HtmlBox { room: max_width, margins: !crate::sections::only_images(blocks) };
-            Some(render_html_blocks(blocks, html::wrap_align().text, bx, style, formulas, images, hits, marks, slot, &mut 0, (path, depth, fn_occ), window))
-        }
-        PreparedView::Columns(columns) => {
-            Some(render_columns(max_width, path, columns, style, formulas, images, depth, hits, marks, slot, fn_occ, window))
-        }
-        PreparedView::FrontMatter(keys) => Some(render_frontmatter(*keys, style)),
-        PreparedView::Fallback => None,
-    }
-}
-
 /// Color lookups aligned with Electron `style.css` / `tables.css` / `code-blocks.css`.
-fn accent_color() -> Hsla {
-    crate::theme::palette().accent
-}
-
 fn table_border_color() -> Hsla {
     crate::theme::palette().table_border
 }
@@ -1053,10 +585,6 @@ fn table_row_line_color() -> Hsla {
 
 fn table_paper_bg() -> Hsla {
     crate::theme::palette().reading_paper
-}
-
-fn quote_bg() -> Hsla {
-    crate::theme::palette().bq_bg
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,10 +665,12 @@ fn push_styled_segment(
 /// Converts math-free `Inline` nodes into a contiguous string and matching `TextRun`s
 /// for GPUI `StyledText` (pattern adapted from `Ely-GPUI-Components`
 /// `crates/ely-documents/src/render.rs`, MIT).
+#[allow(clippy::too_many_arguments)]
 fn push_inlines_to_runs(
     inlines: &[Inline],
     html_stack: &[marklore_core::HtmlMark],
-    style: Option<(&TextStyle, &crate::settings::Settings)>,
+    style: &TextStyle,
+    cfg: &crate::settings::Settings,
     dark: bool,
     thick: Pixels,
     text: &mut String,
@@ -1153,104 +683,92 @@ fn push_inlines_to_runs(
                 if !next.contains(mark) {
                     next.push(mark.clone());
                 }
-                push_inlines_to_runs(children, &next, style, dark, thick, text, runs);
+                push_inlines_to_runs(children, &next, style, cfg, dark, thick, text, runs);
             }
             Inline::Text { text: t, marks } => {
-                if let Some((style, cfg)) = style {
-                    let hs = if marks.src {
-                        crate::htmlstyle::ResolvedHtmlStyle::default()
-                    } else {
-                        crate::htmlstyle::resolve_html_marks(html_stack, style, dark)
-                    };
-                    let eff = marklore_core::Marks {
-                        strong: hs.bold.unwrap_or(marks.strong),
-                        em: hs.italic.unwrap_or(marks.em),
-                        strike: hs.strike.unwrap_or(marks.strike),
-                        ..*marks
-                    };
-                    let mut font = if hs.mono {
-                        let mut mf = style.mono.clone();
-                        if eff.strong {
-                            mf.weight = FontWeight::BOLD;
-                        }
-                        if eff.em {
-                            mf.style = FontStyle::Italic;
-                        }
-                        mf
-                    } else {
-                        font_for_marks(style, eff, cfg)
-                    };
-                    let mut color = hs.color.unwrap_or(style.color);
-                    let mut bg = hs.bg;
-                    let mut underline = (hs.underline == Some(true)).then_some(UnderlineStyle {
-                        color: Some(color),
-                        thickness: thick,
-                        wavy: false,
-                    });
-                    if marks.src {
-                        font = style.mono.clone();
-                        color = style.caret;
-                        bg = Some(Hsla { a: 0.08, ..style.caret });
-                        underline = None;
-                    }
-                    let strike = (eff.strike && !marks.src).then_some(StrikethroughStyle {
-                        thickness: thick,
-                        color: Some(color),
-                    });
-                    push_styled_segment(text, runs, t, font, color, bg, underline, strike);
+                let hs = if marks.src {
+                    crate::htmlstyle::ResolvedHtmlStyle::default()
                 } else {
-                    text.push_str(t);
+                    crate::htmlstyle::resolve_html_marks(html_stack, style, dark)
+                };
+                let eff = marklore_core::Marks {
+                    strong: hs.bold.unwrap_or(marks.strong),
+                    em: hs.italic.unwrap_or(marks.em),
+                    strike: hs.strike.unwrap_or(marks.strike),
+                    ..*marks
+                };
+                let mut font = if hs.mono {
+                    let mut mf = style.mono.clone();
+                    if eff.strong {
+                        mf.weight = FontWeight::BOLD;
+                    }
+                    if eff.em {
+                        mf.style = FontStyle::Italic;
+                    }
+                    mf
+                } else {
+                    font_for_marks(style, eff, cfg)
+                };
+                let mut color = hs.color.unwrap_or(style.color);
+                let mut bg = hs.bg;
+                let mut underline = (hs.underline == Some(true)).then_some(UnderlineStyle {
+                    color: Some(color),
+                    thickness: thick,
+                    wavy: false,
+                });
+                if marks.src {
+                    font = style.mono.clone();
+                    color = style.caret;
+                    bg = Some(Hsla { a: 0.08, ..style.caret });
+                    underline = None;
                 }
+                let strike = (eff.strike && !marks.src).then_some(StrikethroughStyle {
+                    thickness: thick,
+                    color: Some(color),
+                });
+                push_styled_segment(text, runs, t, font, color, bg, underline, strike);
             }
             Inline::Code { text: c, marks } => {
                 let clean = c.replace('\n', " ");
-                if let Some((style, _)) = style {
-                    let hs = crate::htmlstyle::resolve_html_marks(html_stack, style, dark);
-                    let mut font = style.mono.clone();
-                    if hs.bold.unwrap_or(marks.strong) {
-                        font.weight = FontWeight::BOLD;
-                    }
-                    if hs.italic.unwrap_or(marks.em) {
-                        font.style = FontStyle::Italic;
-                    }
-                    let color = hs.color.unwrap_or(style.color);
-                    let bg = hs.bg.or(Some(style.code_bg));
-                    let underline = (hs.underline == Some(true)).then_some(UnderlineStyle {
-                        color: Some(color),
-                        thickness: thick,
-                        wavy: false,
-                    });
-                    let strike = hs.strike.unwrap_or(marks.strike).then_some(StrikethroughStyle {
-                        thickness: thick,
-                        color: Some(color),
-                    });
-                    push_styled_segment(text, runs, &clean, font, color, bg, underline, strike);
-                } else {
-                    text.push_str(&clean);
+                let hs = crate::htmlstyle::resolve_html_marks(html_stack, style, dark);
+                let mut font = style.mono.clone();
+                if hs.bold.unwrap_or(marks.strong) {
+                    font.weight = FontWeight::BOLD;
                 }
+                if hs.italic.unwrap_or(marks.em) {
+                    font.style = FontStyle::Italic;
+                }
+                let color = hs.color.unwrap_or(style.color);
+                let bg = hs.bg.or(Some(style.code_bg));
+                let underline = (hs.underline == Some(true)).then_some(UnderlineStyle {
+                    color: Some(color),
+                    thickness: thick,
+                    wavy: false,
+                });
+                let strike = hs.strike.unwrap_or(marks.strike).then_some(StrikethroughStyle {
+                    thickness: thick,
+                    color: Some(color),
+                });
+                push_styled_segment(text, runs, &clean, font, color, bg, underline, strike);
             }
             Inline::Link { children, .. } => {
                 let clean = plain(children).replace('\n', " ");
-                if let Some((style, _)) = style {
-                    let hs = crate::htmlstyle::resolve_html_marks(html_stack, style, dark);
-                    let color = hs.color.unwrap_or(style.link);
-                    push_styled_segment(
-                        text,
-                        runs,
-                        &clean,
-                        style.font.clone(),
-                        color,
-                        hs.bg,
-                        Some(UnderlineStyle {
-                            color: Some(color),
-                            thickness: thick,
-                            wavy: false,
-                        }),
-                        None,
-                    );
-                } else {
-                    text.push_str(&clean);
-                }
+                let hs = crate::htmlstyle::resolve_html_marks(html_stack, style, dark);
+                let color = hs.color.unwrap_or(style.link);
+                push_styled_segment(
+                    text,
+                    runs,
+                    &clean,
+                    style.font.clone(),
+                    color,
+                    hs.bg,
+                    Some(UnderlineStyle {
+                        color: Some(color),
+                        thickness: thick,
+                        wavy: false,
+                    }),
+                    None,
+                );
             }
             // A link target (`<a id=…></a>`) draws nothing, as Electron's page.
             Inline::Raw { source } if is_anchor(source) || source.eq_ignore_ascii_case("</a>") => {}
@@ -1262,14 +780,9 @@ fn push_inlines_to_runs(
                     rawview::InlineAtom::Autolink { text, dest } => (text, dest.is_some()),
                     _ => continue,
                 };
-                match style {
-                    Some((style, _)) => {
-                        let color = if link { style.link } else { style.color };
-                        let underline = link.then_some(UnderlineStyle { color: Some(color), thickness: thick, wavy: false });
-                        push_styled_segment(text, runs, &shown, style.font.clone(), color, None, underline, None);
-                    }
-                    None => text.push_str(&shown),
-                }
+                let color = if link { style.link } else { style.color };
+                let underline = link.then_some(UnderlineStyle { color: Some(color), thickness: thick, wavy: false });
+                push_styled_segment(text, runs, &shown, style.font.clone(), color, None, underline, None);
             }
             Inline::Raw { source } => {
                 let fn_shown = with_active_footnotes(|fns| {
@@ -1285,111 +798,79 @@ fn push_inlines_to_runs(
                     None
                 });
                 if let Some(shown) = fn_shown {
-                    if let Some((style, _)) = style {
-                        push_styled_segment(
-                            text,
-                            runs,
-                            &shown,
-                            style.font.clone(),
-                            style.link,
-                            None,
-                            None,
-                            None,
-                        );
-                    } else {
-                        text.push_str(&shown);
-                    }
+                    push_styled_segment(
+                        text,
+                        runs,
+                        &shown,
+                        style.font.clone(),
+                        style.link,
+                        None,
+                        None,
+                        None,
+                    );
                     continue;
                 }
                 let clean = source.replace('\n', " ");
-                if let Some((style, _)) = style {
-                    push_styled_segment(
-                        text,
-                        runs,
-                        &clean,
-                        style.mono.clone(),
-                        style.muted,
-                        None,
-                        None,
-                        None,
-                    );
-                } else {
-                    text.push_str(&clean);
-                }
+                push_styled_segment(
+                    text,
+                    runs,
+                    &clean,
+                    style.mono.clone(),
+                    style.muted,
+                    None,
+                    None,
+                    None,
+                );
             }
             Inline::SoftBreak => {
-                if let Some((style, _)) = style {
-                    push_styled_segment(
-                        text,
-                        runs,
-                        " ",
-                        style.font.clone(),
-                        style.color,
-                        None,
-                        None,
-                        None,
-                    );
-                } else {
-                    text.push(' ');
-                }
+                push_styled_segment(
+                    text,
+                    runs,
+                    " ",
+                    style.font.clone(),
+                    style.color,
+                    None,
+                    None,
+                    None,
+                );
             }
             Inline::HardBreak => {
-                if let Some((style, _)) = style {
-                    push_styled_segment(
-                        text,
-                        runs,
-                        "\n",
-                        style.font.clone(),
-                        style.color,
-                        None,
-                        None,
-                        None,
-                    );
-                } else {
-                    text.push('\n');
-                }
+                push_styled_segment(
+                    text,
+                    runs,
+                    "\n",
+                    style.font.clone(),
+                    style.color,
+                    None,
+                    None,
+                    None,
+                );
             }
             Inline::Math { tex, .. } => {
                 let fallback = crate::formula::math_error_inline_text(tex);
-                if let Some((style, _)) = style {
-                    let (err_ink, err_bg) = crate::formula::math_error_colors();
-                    push_styled_segment(
-                        text,
-                        runs,
-                        &fallback,
-                        style.mono.clone(),
-                        err_ink,
-                        Some(err_bg),
-                        None,
-                        None,
-                    );
-                } else {
-                    text.push_str(&fallback);
-                }
+                let (err_ink, err_bg) = crate::formula::math_error_colors();
+                push_styled_segment(
+                    text,
+                    runs,
+                    &fallback,
+                    style.mono.clone(),
+                    err_ink,
+                    Some(err_bg),
+                    None,
+                    None,
+                );
             }
         }
     }
 }
 
-fn inlines_to_runs_opt(
-    inlines: &[Inline],
-    style: Option<(&TextStyle, &crate::settings::Settings)>,
-) -> (SharedString, Vec<TextRun>) {
-    let mut text = String::new();
-    let mut runs: Vec<TextRun> = Vec::new();
-    let thick = style.map(|(s, _)| stroke_thickness(s)).unwrap_or_else(|| px(1.0));
-    let dark = crate::theme::current().is_dark();
-    push_inlines_to_runs(inlines, &[], style, dark, thick, &mut text, &mut runs);
-    (SharedString::from(text), runs)
-}
-
-fn inlines_plain_text(inlines: &[Inline]) -> String {
-    inlines_to_runs_opt(inlines, None).0.to_string()
-}
-
 pub(crate) fn inlines_to_runs(inlines: &[Inline], style: &TextStyle) -> (SharedString, Vec<TextRun>) {
     let cfg = crate::settings::current();
-    let (text, runs) = inlines_to_runs_opt(inlines, Some((style, &cfg)));
+    let mut text = String::new();
+    let mut runs: Vec<TextRun> = Vec::new();
+    let dark = crate::theme::current().is_dark();
+    push_inlines_to_runs(inlines, &[], style, &cfg, dark, stroke_thickness(style), &mut text, &mut runs);
+    let text = SharedString::from(text);
     let runs = crate::fonts::apply_serif_cjk_weights(&text, &runs, cfg.serif_weights_active()).unwrap_or(runs);
     (text, runs)
 }
@@ -1486,33 +967,6 @@ fn styled_text_from_runs(
 // Inline layout element for cells/blocks containing `Inline::Math`
 // ---------------------------------------------------------------------------
 
-fn fn_occ_for_flat(
-    flat: &Flat,
-    path: &TextPath,
-    tracker: &mut HashMap<(TextPath, String), usize>,
-) -> (Option<TextPath>, Vec<(String, usize)>) {
-    let mut offsets: Vec<(String, usize)> = Vec::new();
-    for atom in &flat.atoms {
-        if let Inline::Raw { source } = atom {
-            if marklore_core::footnotes::parse_inline_footnote(source).is_some() {
-                if !offsets.iter().any(|(s, _)| s == source) {
-                    let start = tracker
-                        .get(&(path.clone(), source.clone()))
-                        .copied()
-                        .unwrap_or(0);
-                    offsets.push((source.clone(), start));
-                }
-                *tracker.entry((path.clone(), source.clone())).or_insert(0) += 1;
-            }
-        }
-    }
-    if offsets.is_empty() {
-        (None, Vec::new())
-    } else {
-        (Some(path.clone()), offsets)
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_inline_cached(
     flat: &Flat,
@@ -1597,6 +1051,7 @@ struct MathInlineElement {
     fn_occ_offsets: Vec<(String, usize)>,
     images: Option<(crate::images::ImageContext, TextPath)>,
     align: TextAlign,
+    image_align: Option<ImageAlign>,
     hits: Vec<(Vec<HitSpan>, bool)>,
     ai_marks: Vec<crate::aimarks::Span>,
     mark_click: Option<RawMarkClick>,
@@ -1614,6 +1069,7 @@ impl MathInlineElement {
             fn_occ_offsets: Vec::new(),
             images: None,
             align,
+            image_align: None,
             hits: Vec::new(),
             ai_marks: Vec::new(),
             mark_click: None,
@@ -1623,6 +1079,11 @@ impl MathInlineElement {
 
     fn with_images(mut self, images: Option<(&crate::images::ImageContext, TextPath)>) -> Self {
         self.images = images.map(|(ctx, path)| (ctx.clone(), path));
+        self
+    }
+
+    fn with_image_align(mut self, align: Option<ImageAlign>) -> Self {
+        self.image_align = align;
         self
     }
 
@@ -1658,7 +1119,7 @@ impl MathInlineElement {
                 footnotes,
                 &self.fn_occ_offsets,
                 self.align,
-                crate::textblock::effective_image_align(Some(img_path), self.align, None, true),
+                crate::textblock::effective_image_align(Some(img_path), self.align, self.image_align, true),
                 window,
                 cx,
             );
@@ -1762,41 +1223,6 @@ impl Element for MathInlineElement {
     }
 }
 
-pub(in crate::rawdraw) fn inline_element(
-    inlines: &[Inline],
-    style: &TextStyle,
-    formulas: &Formulas,
-    hits: Option<&[(Vec<HitSpan>, bool)]>,
-    marks: Option<(&[crate::aimarks::Span], RawMarkClick)>,
-    fn_ctx: Option<(&TextPath, &mut HashMap<(TextPath, String), usize>)>,
-    images: Option<(&crate::images::ImageContext, TextPath)>,
-) -> AnyElement {
-    let img = images.filter(|_| crate::tablewidths::holds_image(inlines));
-    let with_occ = |flat: &Rc<Flat>, el: MathInlineElement| -> MathInlineElement {
-        match fn_ctx {
-            Some((path, tracker)) => el.with_fn_occ(fn_occ_for_flat(flat, path, tracker)),
-            None => el,
-        }
-    };
-    if marks.is_some() || needs_rich_layout(inlines) {
-        let flat = Rc::new(Flat::from_inlines(inlines));
-        let mut el = MathInlineElement::new(Rc::clone(&flat), style.clone(), formulas.clone(), html::wrap_text_align())
-            .with_images(img)
-            .with_hits(hits.unwrap_or(&[]).to_vec());
-        if let Some((ai_marks, click)) = marks {
-            el = el.with_ai_marks(ai_marks.to_vec(), click);
-        }
-        with_occ(&flat, el).into_any_element()
-    } else {
-        let (text, runs) = inlines_to_runs(inlines, style);
-        let runs = hits
-            .filter(|h| !h.is_empty())
-            .map(|h| apply_highlights_to_runs(&runs, h))
-            .unwrap_or(runs);
-        styled_text_from_runs(text, runs, style, html::wrap_align().text)
-    }
-}
-
 pub(crate) fn align_to_text_align(align: Align) -> TextAlign {
     match align {
         Align::Center => TextAlign::Center,
@@ -1806,527 +1232,43 @@ pub(crate) fn align_to_text_align(align: Align) -> TextAlign {
 }
 
 // ---------------------------------------------------------------------------
-// Blockquote rendering
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_quote(
-    max_width: Pixels,
-    path: &TextPath,
-    blocks: &[PreparedQuoteBlock],
-    style: &TextStyle,
-    formulas: &Formulas,
-    images: Option<&crate::images::ImageContext>,
-    depth: usize,
-    hits: Option<&RawHitMap>,
-    marks: Option<&RawMarksCtx<'_>>,
-    slot: &mut usize,
-    fn_occ: &mut HashMap<(TextPath, String), usize>,
-    window: &mut Window,
-) -> AnyElement {
-    let sz = f32::from(style.size);
-    let pad_y = px(sz * 0.6);
-    let pad_x = px(sz * 1.15);
-    let gap = px(sz * 0.55);
-    let inner_max_w = nested_width(max_width, px(4.0) + pad_x * 2.0);
-
-    let mut content = div()
-        .flex_1()
-        .min_w(px(0.0))
-        .py(pad_y)
-        .px(pad_x)
-        .flex()
-        .flex_col()
-        .gap(gap);
-
-    if blocks.is_empty() {
-        content = content.child(div().h(style.size * style.line_height));
-    } else {
-        for (i, b) in blocks.iter().enumerate() {
-            let mut cp = path.clone();
-            cp.steps.push(marklore_core::edit::Step::Quote(i));
-            let el = match b {
-                PreparedQuoteBlock::Paragraph {
-                    inlines,
-                    math_flat: Some(flat),
-                } => {
-                    let seg_slot = *slot;
-                    let seg_hits = hits.and_then(|m| m.get(slot)).cloned().unwrap_or_default();
-                    let seg_marks = slot_marks(marks, seg_slot);
-                    *slot += 1;
-                    let occ = fn_occ_for_flat(flat, &cp, fn_occ);
-                    let img = images
-                        .filter(|_| crate::tablewidths::holds_image(inlines))
-                        .map(|c| (c, TextPath { cell: Some((seg_slot, 0)), ..cp.clone() }));
-                    let mut el = MathInlineElement::new(
-                        Rc::clone(flat),
-                        style.clone(),
-                        formulas.clone(),
-                        TextAlign::Left,
-                    )
-                    .with_images(img)
-                    .with_fn_occ(occ)
-                    .with_hits(seg_hits);
-                    if let Some((ai_marks, click)) = seg_marks {
-                        el = el.with_ai_marks(ai_marks.to_vec(), click);
-                    }
-                    el.into_any_element()
-                }
-                PreparedQuoteBlock::Paragraph {
-                    inlines,
-                    math_flat: None,
-                } => {
-                    let seg_hits = hits.and_then(|m| m.get(slot)).map(Vec::as_slice);
-                    let seg_marks = slot_marks(marks, *slot);
-                    *slot += 1;
-                    if let Some((ai_marks, click)) = seg_marks {
-                        let flat = Rc::new(Flat::from_inlines(inlines));
-                        let occ = fn_occ_for_flat(&flat, &cp, fn_occ);
-                        MathInlineElement::new(
-                            flat,
-                            style.clone(),
-                            formulas.clone(),
-                            TextAlign::Left,
-                        )
-                        .with_fn_occ(occ)
-                        .with_hits(seg_hits.unwrap_or(&[]).to_vec())
-                        .with_ai_marks(ai_marks.to_vec(), click)
-                        .into_any_element()
-                    } else {
-                        let (text, runs) = inlines_to_runs(inlines, style);
-                        let runs = seg_hits
-                            .filter(|h| !h.is_empty())
-                            .map(|h| apply_highlights_to_runs(&runs, h))
-                            .unwrap_or(runs);
-                        styled_text_from_runs(text, runs, style, Align::Left)
-                    }
-                }
-                PreparedQuoteBlock::Other(inner) => {
-                    render_inner_block(inner_max_w, &cp, inner, style, formulas, images, depth, hits, marks, slot, fn_occ, window)
-                }
-            };
-            content = content.child(el);
-        }
-    }
-
-    div()
-        .w_full()
-        .flex()
-        .flex_row()
-        .bg(quote_bg())
-        .rounded_r(px(4.0))
-        .overflow_hidden()
-        .child(div().w(px(4.0)).flex_none().bg(accent_color()))
-        .child(content)
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_inner_block(
-    max_width: Pixels,
-    path: &TextPath,
-    block: &Block,
-    style: &TextStyle,
-    formulas: &Formulas,
-    images: Option<&crate::images::ImageContext>,
-    depth: usize,
-    hits: Option<&RawHitMap>,
-    marks: Option<&RawMarksCtx<'_>>,
-    slot: &mut usize,
-    fn_occ: &mut HashMap<(TextPath, String), usize>,
-    window: &mut Window,
-) -> AnyElement {
-    match block {
-        Block::Paragraph(inlines) => {
-            let seg_slot = *slot;
-            let seg_hits = hits.and_then(|m| m.get(slot)).map(Vec::as_slice);
-            let seg_marks = slot_marks(marks, seg_slot);
-            *slot += 1;
-            let img = images.map(|c| (c, TextPath { cell: Some((seg_slot, 0)), ..path.clone() }));
-            inline_element(inlines, style, formulas, seg_hits, seg_marks, Some((path, fn_occ)), img)
-        }
-        Block::Heading { level, content } => {
-            let seg_slot = *slot;
-            let seg_hits = hits.and_then(|m| m.get(slot)).map(Vec::as_slice);
-            let seg_marks = slot_marks(marks, seg_slot);
-            *slot += 1;
-            let img = images.map(|c| (c, TextPath { cell: Some((seg_slot, 0)), ..path.clone() }));
-            inline_element(content, &style.heading(*level), formulas, seg_hits, seg_marks, Some((path, fn_occ)), img)
-        }
-        Block::MathDisplay { tex } => match formula(formulas, tex, true) {
-            Some(f) => {
-                // One raw block can hold several formulas under one path.
-                display_formula(f, style, max_width, format!("raw-math:{path:?}:{slot}:{tex}"))
-                    .py(px(f32::from(style.size) * 0.125))
-                    .into_any_element()
-            }
-            None => crate::formula::render_math_error_block(tex, style),
-        },
-        Block::List {
-            start,
-            marker,
-            items,
-            ..
-        } => render_inner_list(max_width, path, items, *start, *marker, style, formulas, images, depth, hits, marks, slot, fn_occ, window),
-        Block::Quote(children) => {
-            let prepared = prepare_quote_blocks(children.clone());
-            render_quote(max_width, path, &prepared, style, formulas, images, depth + 1, hits, marks, slot, fn_occ, window)
-        }
-        // A fold in HTML blocks or deep quotes: respects `fold.folded`, borderless prose look.
-        Block::Details { fold, children } => {
-            let inner_w = nested_width(max_width, px(DETAILS_INSET));
-            // One raw block can hold several folds under one path.
-            let key = format!("raw-details:{path:?}:{slot}");
-            let (first, rest) = children.split_first().map_or((None, &[][..]), |(first, rest)| (Some(first), rest));
-            let summary_el = first.map(|child| {
-                let mut cp = path.clone();
-                cp.steps.push(marklore_core::edit::Step::Details(0));
-                render_inner_block(inner_w, &cp, child, style, formulas, images, depth, hits, marks, slot, fn_occ, window)
-            });
-            let body = if !fold.folded {
-                rest.iter()
-                    .enumerate()
-                    .map(|(k, child)| {
-                        let mut cp = path.clone();
-                        cp.steps.push(marklore_core::edit::Step::Details(k + 1));
-                        render_inner_block(inner_w, &cp, child, style, formulas, images, depth, hits, marks, slot, fn_occ, window)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let frame = DetailsFrame {
-                key,
-                style,
-                folded: fold.folded,
-                active: false,
-                on_toggle: None,
-                marker_hits: None,
-                motion: None,
-                on_rows: None,
-            };
-            details_frame(frame, summary_el, |_| body)
-        }
-        Block::Columns(cols) => {
-            let mapped: Vec<_> = cols.iter().map(|c| (c.width_share(), c.blocks.clone())).collect();
-            render_columns(max_width, path, &mapped, style, formulas, images, depth, hits, marks, slot, fn_occ, window)
-        }
-        Block::Raw { kind, source } => {
-            if depth >= MAX_QUOTE_DEPTH && nests(*kind) {
-                let seg_hits = hits.and_then(|m| m.get(slot)).map(Vec::as_slice);
-                let seg_marks = slot_marks(marks, *slot);
-                *slot += 1;
-                return render_raw_fallback_lines(source, style, formulas, seg_hits, seg_marks);
-            }
-            render_with_ctx(max_width, path, *kind, source, style, formulas, images, depth + 1, hits, marks, slot, fn_occ, window)
-                .unwrap_or_else(|| {
-                    let seg_hits = hits.and_then(|m| m.get(slot)).map(Vec::as_slice);
-                    let seg_marks = slot_marks(marks, *slot);
-                    *slot += 1;
-                    render_raw_fallback_lines(source, style, formulas, seg_hits, seg_marks)
-                })
-        }
-    }
-}
-
-/// A paragraph of images only, as a line of HTML images: drawn as Electron
-/// draws `.image-line` / `.image-row`.
-pub(super) fn image_line_flow(block: &Block) -> Option<Vec<HtmlInline>> {
-    let Block::Paragraph(inlines) = block else { return None };
-    if !marklore_core::images::is_image_line(inlines) { return None; }
-    let spec = |i: &Inline| match i {
-        Inline::Raw { source } => marklore_core::images::parse_inline_image(source),
-        _ => None,
-    };
-    Some(
-        inlines
-            .iter()
-            .filter_map(spec)
-            .map(|s| HtmlInline::Img { src: s.src, alt: s.alt, title: s.title, width: s.width })
-            .collect(),
-    )
-}
-
-/// Blocks side by side (Electron's `.columns`): each column its share of the
-/// width after gaps of 4%, stacked when 480px or narrower; in a column, no
-/// space above the first block or below the last (an image keeps its own).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_columns(
-    max_width: Pixels,
-    path: &TextPath,
-    columns: &[(Option<f32>, Vec<Block>)],
-    style: &TextStyle,
-    formulas: &Formulas,
-    images: Option<&crate::images::ImageContext>,
-    depth: usize,
-    hits: Option<&RawHitMap>,
-    marks: Option<&RawMarksCtx<'_>>,
-    slot: &mut usize,
-    fn_occ: &mut HashMap<(TextPath, String), usize>,
-    window: &mut Window,
-) -> AnyElement {
-    let sz = f32::from(style.size);
-    let room = f32::from(max_width);
-    let layout = images.filter(|c| depth == 1 && c.layout.is_some());
-    let mut shares: Vec<Option<f32>> = columns.iter().map(|c| c.0).collect();
-    if let Some(ctx) = layout {
-        if let Some((left, pair)) = ctx.hits.as_ref().and_then(|h| h.column_preview(ctx.block_ix)) {
-            shares[left..left + 2].copy_from_slice(&pair.map(Some));
-        }
-    }
-    let (widths, stacked) = marklore_core::columns::widths(&shares, room);
-    let total_share: f32 = shares.iter().map(|s| s.unwrap_or(50.0).max(0.0)).sum();
-    let mut row = div().w_full().flex().items_start().map(|r| if stacked { r.flex_col() } else { r.flex_row().gap_x(px(room * 0.04)) });
-    for (column, ((_, blocks), w)) in columns.iter().zip(widths).enumerate() {
-        let width = px(w);
-        let grow = if total_share > 0.0 { shares[column].unwrap_or(50.0).max(0.0) } else { 1.0 };
-        let mut col = if stacked { div().w_full() } else { div().flex_grow(grow).flex_shrink_1().flex_basis(px(0.0)) }.min_w(px(0.0)).flex().flex_col();
-        let last = blocks.len().saturating_sub(1);
-        let mut below = 0.0f32;
-        for (i, b) in blocks.iter().enumerate() {
-            let flow = image_line_flow(b);
-            let image = flow.is_some()
-                || matches!(b, Block::Raw { kind: RawKind::Html, source } if crate::sections::is_html_image_block(source));
-            let (mt, mb) = if image { (crate::images::IMG_GAP_Y, crate::images::IMG_GAP_Y) } else { (0.0, sz) };
-            let top = if i == 0 { 0.0 } else { mt.max(below) };
-            let child_images = layout.map(|ctx| {
-                let mut ctx = ctx.clone();
-                ctx.layout = marklore_core::imglayout::line_of(b).map(|_| {
-                    marklore_core::imglayout::ImagePlace {
-                        line: marklore_core::imglayout::ImageLine {
-                            block: ctx.block_ix,
-                            steps: vec![marklore_core::edit::Step::Column(column, i)],
-                            cell: None,
-                        },
-                        index: 0,
-                    }
-                });
-                ctx
-            });
-            let images = child_images.as_ref().or(images);
-            let el = match flow {
-                Some(flow) => {
-                    let flow_ix = *slot;
-                    let seg_hits = hits.and_then(|m| m.get(&flow_ix)).map(Vec::as_slice);
-                    let seg_marks = slot_marks(marks, flow_ix);
-                    *slot += 1;
-                    let bx = HtmlBox { room: width, margins: false };
-                    render_html_flow(&flow, Align::None, bx, style, formulas, images, seg_hits, seg_marks, flow_ix)
-                }
-                None => render_inner_block(width, path, b, style, formulas, images, depth, hits, marks, slot, fn_occ, window),
-            };
-            col = col.child(div().w_full().mt(px(top)).child(el));
-            below = if i == last && !image { 0.0 } else { mb };
-        }
-        if below > 0.0 {
-            col = col.child(div().w_full().h(px(below)));
-        }
-        row = row.child(col);
-    }
-    if let Some((block, sink)) = layout.and_then(|c| Some((c.block_ix, c.hits.clone()?))) {
-        row = row.on_children_prepainted(move |boxes, _, _| {
-            sink.record_columns(block, boxes, !stacked);
-        });
-    }
-    row.into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_inner_list(
-    max_width: Pixels,
-    path: &TextPath,
-    items: &[marklore_core::ListItem],
-    start: Option<u64>,
-    _marker: char,
-    style: &TextStyle,
-    formulas: &Formulas,
-    images: Option<&crate::images::ImageContext>,
-    depth: usize,
-    hits: Option<&RawHitMap>,
-    marks: Option<&RawMarksCtx<'_>>,
-    slot: &mut usize,
-    fn_occ: &mut HashMap<(TextPath, String), usize>,
-    window: &mut Window,
-) -> AnyElement {
-    let sz = f32::from(style.size);
-    let marker_w = px(sz * 1.5);
-    let child_max_w = nested_width(max_width, marker_w);
-    let mut col = div().w_full().flex().flex_col().gap(px(sz * 0.35));
-
-    for (ix, item) in items.iter().enumerate() {
-        let label = match (start, item.task) {
-            (_, Some(true)) => "[x]".to_string(),
-            (_, Some(false)) => "[ ]".to_string(),
-            (Some(s), None) => format!("{}.", s + ix as u64),
-            (None, None) => "•".to_string(),
-        };
-        let mut body = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(sz * 0.3));
-        for (c, b) in item.blocks.iter().enumerate() {
-            let mut cp = path.clone();
-            cp.steps.push(marklore_core::edit::Step::List(ix, c));
-            body = body.child(render_inner_block(
-                child_max_w,
-                &cp,
-                b,
-                style,
-                formulas,
-                images,
-                depth,
-                hits,
-                marks,
-                slot,
-                fn_occ,
-                window,
-            ));
-        }
-        col = col.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .child(
-                    div()
-                        .flex_none()
-                        .w(marker_w)
-                        .h(style.size * style.line_height)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font(style.font.clone()).text_size(style.size)
-                        .text_color(if start.is_some() || item.task.is_some() {
-                            style.muted
-                        } else {
-                            style.color
-                        })
-                        .child(label),
-                )
-                .child(body),
-        );
-    }
-    col.into_any_element()
-}
-
-fn render_raw_fallback_lines(
-    source: &str,
-    style: &TextStyle,
-    formulas: &Formulas,
-    hits: Option<&[(Vec<HitSpan>, bool)]>,
-    marks: Option<(&[crate::aimarks::Span], RawMarkClick)>,
-) -> AnyElement {
-    let mut col = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .font(style.mono.clone())
-        .text_size(style.size * 0.85)
-        .text_color(style.muted)
-        .bg(style.code_bg)
-        .px(px(8.0))
-        .py(px(4.0));
-    if hits.is_some_and(|h| !h.is_empty()) || marks.is_some() {
-        let mut mono_style = style.clone();
-        mono_style.font = style.mono.clone();
-        mono_style.size = style.size * 0.85;
-        mono_style.color = style.muted;
-        let mut offset = 0usize;
-        for raw_line in source.split('\n') {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let line_start = offset;
-            let line_end = line_start + line.len();
-            offset += raw_line.len() + 1;
-            if line.is_empty() {
-                col = col.child(div().child(" "));
-                continue;
-            }
-            let local: Vec<(Vec<HitSpan>, bool)> = hits
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|(spans, cur)| {
-                    let parts: Vec<HitSpan> = spans
-                        .iter()
-                        .filter_map(|s| match s {
-                            HitSpan::Flat(r) => {
-                                let a = r.start.max(line_start);
-                                let b = r.end.min(line_end);
-                                (a < b).then(|| HitSpan::Flat((a - line_start)..(b - line_start)))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    (!parts.is_empty()).then_some((parts, *cur))
-                })
-                .collect();
-            let local_marks: Vec<crate::aimarks::Span> = marks
-                .as_ref()
-                .map(|(spans, _)| {
-                    spans
-                        .iter()
-                        .filter_map(|s| {
-                            let a = s.range.start.max(line_start);
-                            let b = s.range.end.min(line_end);
-                            (a < b).then(|| crate::aimarks::Span {
-                                range: (a - line_start)..(b - line_start),
-                                id: s.id.clone(),
-                                taken: s.taken,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let (false, Some((_, click))) = (local_marks.is_empty(), &marks) {
-                col = col.child(
-                    MathInlineElement::new(
-                        Rc::new(Flat::from_code(line)),
-                        mono_style.clone(),
-                        formulas.clone(),
-                        TextAlign::Left,
-                    )
-                    .with_hits(local)
-                    .with_ai_marks(local_marks, click.clone()),
-                );
-            } else if local.is_empty() {
-                col = col.child(div().child(line.to_string()));
-            } else {
-                let base = TextRun {
-                    len: line.len(),
-                    font: style.mono.clone(),
-                    color: style.muted,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let runs = apply_highlights_to_runs(&[base], &local);
-                col = col.child(div().child(StyledText::new(SharedString::from(line.to_string())).with_runs(runs)));
-            }
-        }
-        return col.into_any_element();
-    }
-    for line in source.lines() {
-        col = col.child(div().child(if line.is_empty() {
-            " ".to_string()
-        } else {
-            line.to_string()
-        }));
-    }
-    col.into_any_element()
-}
-
-// ---------------------------------------------------------------------------
 // Code block rendering (matching Electron `code-blocks.css` with `code-wrap`)
 // ---------------------------------------------------------------------------
 
 pub(crate) use codetoolbar::render_code_card;
 
+/// The code `number` of `inside`, whose text is `flat`.
 fn render_code(
+    inside: &RawHost<'_>,
+    number: usize,
     path: &TextPath,
-    code_slot: usize,
     lang: Option<&str>,
     code: &SharedString,
+    flat: Rc<Flat>,
     style: &TextStyle,
-    formulas: &Formulas,
-    hits: Option<&[(Vec<HitSpan>, bool)]>,
-    marks: Option<(&[crate::aimarks::Span], RawMarkClick)>,
 ) -> AnyElement {
+    let card = codetoolbar::CodeCard {
+        editor: None,
+        path: path.clone(),
+        editable: false,
+        paint_rev: 0,
+        params: lang.unwrap_or("").to_string(),
+        flat: Rc::clone(&flat),
+        highlights: Rc::default(),
+        style: style.clone(),
+        read_text: None,
+    };
+    // A text of the editor: its card finds the text as the note's own code does.
+    if let Some(select) = &inside.parts.html_select {
+        return codetoolbar::CodeCard {
+            editor: Some(select.editor.clone()),
+            path: marklore_core::doc::Document::raw_html_path(&select.raw_path, number),
+            paint_rev: select.paint_rev,
+            ..card
+        }
+        .into_any_element();
+    }
+    let (hits, marks) = (inside.hits(number), inside.marks(number));
     let p = crate::theme::palette();
     let code_fg = p.code_ink;
     let lh = crate::settings::current().code_line_height();
@@ -2340,7 +1282,7 @@ fn render_code(
         mono_style.line_height = lh;
         mono_style.color = code_fg;
         div().child(
-            MathInlineElement::new(Rc::new(Flat::from_code(code.as_ref())), mono_style, formulas.clone(), TextAlign::Left)
+            MathInlineElement::new(flat, mono_style, inside.formulas().clone(), TextAlign::Left)
                 .with_hits(hits.unwrap_or(&[]).to_vec()).with_ai_marks(ai_marks.to_vec(), click),
         )
     } else if let Some(hits) = hits.filter(|h| !h.is_empty()) {
@@ -2366,24 +1308,7 @@ fn render_code(
             .text_color(code_fg)
             .into_any_element()
     };
-    let mut ro_path = path.clone();
-    ro_path.steps.push(marklore_core::edit::Step::Quote(code_slot));
-    codetoolbar::CodeCard {
-        editor: None,
-        path: ro_path,
-        editable: false,
-        paint_rev: 0,
-        cb: marklore_core::codeblock::CodeBlock {
-            markup: "```".to_string(),
-            params: lang.unwrap_or("").to_string(),
-            text: code.to_string(),
-        },
-        flat: Flat::from_code(code.as_ref()),
-        highlights: Rc::new(Vec::new()),
-        style: style.clone(),
-        read_text: Some(Box::new(read_text)),
-    }
-    .into_any_element()
+    codetoolbar::CodeCard { read_text: Some(Box::new(read_text)), ..card }.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -2496,7 +1421,7 @@ pub(crate) mod html;
 pub(crate) mod hscroll;
 pub(crate) mod codetoolbar;
 mod table;
-use html::{HtmlBox, render_html_blocks, render_html_flow};
+use html::{HtmlBox, RawHost, render_html_blocks};
 use table::{PreparedTable, cell_images, render_table};
 pub use table::{TableBoxes, TableHits, TablePins};
 pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_table};
@@ -2568,9 +1493,10 @@ mod tests {
         for n in 1..=9 {
             let p = ">".repeat(n);
             let src = format!("{p} | a | b |\n{p} | - | - |\n{p} | 1 | 2 |\n");
-            let segs = extract_raw_mark_segments(RawKind::Quote, &src);
-            assert!(segs.iter().any(|(_, t)| t == "a"), "{n}: {segs:?}");
-            assert!(!segs.iter().any(|(_, t)| t.contains('|')), "{n}: {segs:?}");
+            let texts = rawview::raw_texts_cached(RawKind::Quote, &src);
+            let texts: Vec<&str> = texts.in_order().map(|(_, t)| t.flat.text.as_str()).collect();
+            assert!(texts.contains(&"a"), "{n}: {texts:?}");
+            assert!(!texts.iter().any(|t| t.contains('|')), "{n}: {texts:?}");
         }
     }
 
@@ -2609,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn fn_occ_for_flat_assigns_distinct_offsets_for_identical_inline_footnotes() {
+    fn identical_inline_footnotes_get_distinct_offsets() {
         let mut tracker = HashMap::new();
         let path = TextPath::top(1);
         let f1 = Flat::from_inlines(&[Inline::Raw {
@@ -2618,8 +1544,8 @@ mod tests {
         let f2 = Flat::from_inlines(&[Inline::Raw {
             source: "^[Same]".into(),
         }]);
-        let occ1 = fn_occ_for_flat(&f1, &path, &mut tracker);
-        let occ2 = fn_occ_for_flat(&f2, &path, &mut tracker);
+        let occ1 = marklore_core::footnotes::fn_occ_for_flat(&f1, &path, &mut tracker);
+        let occ2 = marklore_core::footnotes::fn_occ_for_flat(&f2, &path, &mut tracker);
         assert_eq!(occ1, (Some(path.clone()), vec![("^[Same]".to_string(), 0)]));
         assert_eq!(occ2, (Some(path), vec![("^[Same]".to_string(), 1)]));
         assert_ne!(occ1, occ2);
@@ -2643,7 +1569,7 @@ mod tests {
         let numbers: Vec<_> = [flat("One."), flat("Two.")]
             .iter()
             .map(|f| {
-                let (p, occ) = fn_occ_for_flat(f, &path, &mut tracker);
+                let (p, occ) = marklore_core::footnotes::fn_occ_for_flat(f, &path, &mut tracker);
                 idx.number_for_raw(p.as_ref(), "^[same]", occ[0].1)
             })
             .collect();

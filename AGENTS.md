@@ -45,6 +45,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | ai-access | `crates/marklore-ai/src/library.rs` | Which files an AI may read, notes and pictures alike (`Access::holds`) |
 | raster-cache | `crates/marklore-gate/src/raster_cache.rs` | Versioned image and diagram raster cache |
 | chrome-tokens | `crates/marklore-gate/src/theme.rs`, `crates/marklore-gate/src/shell_style.rs`, `crates/marklore-gate/src/icons.rs` | Chrome color palette, spacing/radius/elevation/motion tokens, and icons |
+| block-drawing | `crates/marklore-gate/src/blockdraw.rs` | Drawing of a note's lists, quotes, folds, columns, formulas and footnotes, for the editor, previews and the review alike (`render_block`); each place implements `BlockHost` for what differs |
 | overlays-dialogs | `crates/marklore-gate/src/dialog.rs`, `crates/marklore-gate/src/floating.rs`, `crates/marklore-gate/src/tooltip.rs`, `crates/marklore-gate/src/ctxmenu.rs` | Modal frames, anchored popovers, tooltips, and context menus |
 | i18n | `crates/marklore-core/src/i18n.rs`, `crates/marklore-core/locales/en.tsv` | UI localization helpers and English translation table |
 | input-drag | `crates/marklore-gate/src/input_drag.rs` | Text field drag selection, edge scrolling and single-line caret reveal |

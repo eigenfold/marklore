@@ -22,7 +22,7 @@ const MAX_HIGHLIGHT_CHARS: usize = 100_000;
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_PREWARM_ENTRIES: usize = 64;
 
-/// Draws the editable code body inside a code card (`rawdraw::CodeRenderer`).
+/// Draws the editable code body inside a code card.
 pub(crate) type CodeBox = Box<dyn Fn(&TextStyle) -> AnyElement>;
 
 type PreHlCache = HashMap<u64, (&'static str, String, Vec<CodeSpan>)>;
@@ -163,7 +163,7 @@ impl Editor {
     pub(crate) fn code_renderer(&self, this: &Entity<Editor>, path: &TextPath) -> Option<CodeBox> {
         let cb = self.doc.code_at(path)?;
         let highlights = highlight_code(cb.lang(), &cb.text);
-        let flat = Flat::from_code(&cb.text);
+        let (params, flat) = (cb.params, Rc::new(Flat::from_code(&cb.text)));
         let paint_rev = self.doc_rev();
         let editable = self.editable;
         let (editor, path) = (this.clone(), path.clone());
@@ -173,8 +173,8 @@ impl Editor {
                 path: path.clone(),
                 editable,
                 paint_rev,
-                cb: cb.clone(),
-                flat: flat.clone(),
+                params: params.clone(),
+                flat: Rc::clone(&flat),
                 highlights: Rc::clone(&highlights),
                 style: style.clone(),
                 read_text: None,
