@@ -313,38 +313,141 @@ EOF
     bad=1
   fi
 
-  # design-lint.sh: Finding 4 (cast word boundary, InputTextSize::Fixed, IconSpec not flagged) and Finding 5 (spaces in paths).
-  dl_ts="$work/dl ts with spaces"
-  mkdir -p "$dl_ts"
-  cat > "$dl_ts/cases with space.rs" << 'EOF'
-fn a() { let _ = div().text_size(px(12 as f32)); }
-fn b() -> InputTextSize { InputTextSize::Fixed { size: 12.0, line_height: 16.0 } }
-fn ok_icon() -> IconSpec { IconSpec { size: px(16.0) } }
+  # design-lint.sh: the counted categories, the skipped modules and the baseline.
+  dl_check() { # name, ok|bad, baseline, dir, then what the output has (or, after a `!`, has not)
+    local name="$1" want="$2" base="$3" dir="$4" out rc=0 part ok=1
+    shift 4
+    out="$(bash "$HERE/design-lint.sh" --dir "$dir" --baseline "$base" 2>&1)" || rc=$?
+    if [[ "$want" == ok ]]; then (( rc == 0 )) || ok=0; else (( rc != 0 )) || ok=0; fi
+    for part in "$@"; do
+      if [[ "$part" == '!'* ]]; then
+        [[ "$out" != *"${part#!}"* ]] || ok=0
+      else
+        [[ "$out" == *"$part"* ]] || ok=0
+      fi
+    done
+    if (( ok )); then
+      echo "ok   $name"
+    else
+      echo "FAIL $name"
+      echo "  rc=$rc out=$out"
+      bad=1
+    fi
+  }
+  dl_cat="$work/dl-categories"
+  mkdir -p "$dl_cat"
+  cat > "$dl_cat/sample_chrome.rs" << 'EOF'
+// rgb(0x112233) ignored comment
+fn draw() {
+    let c = rgb(0x112233);
+    let f = "Microsoft YaHei";
+    let d = div().rounded(px(6.0)).shadow(vec![BoxShadow {
+        color: c,
+        offset: point(px(0.0), px(5.0)),
+        blur_radius: px(12.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }]);
+    let _t = std::time::Duration::from_millis(150);
+    let _ok = px(8.0);
+    let _ = (f, d);
+}
+#[cfg(test)]
+mod tests {
+    fn ignored() { let _ = rgb(0xffffff); }
+}
 EOF
-  dl_ts_out="$(bash "$HERE/design-lint.sh" --dir "$dl_ts" --baseline none --quiet 2>&1)"
-  dl_ts_rc=$?
-  if (( dl_ts_rc != 0 )) \
-    && [[ "$dl_ts_out" == *"cases with space.rs:1 [text-size]:"* ]] \
-    && [[ "$dl_ts_out" == *"cases with space.rs:2 [text-size]:"* ]] \
-    && [[ "$dl_ts_out" != *"cases with space.rs:3 "* ]]; then
-    echo "ok   design-lint-text-size-and-spaces"
-  else
-    echo "FAIL design-lint-text-size-and-spaces"
-    echo "  rc=$dl_ts_rc out=$dl_ts_out"
-    bad=1
-  fi
-  dl_sp="$work/dl clean spaces"
-  mkdir -p "$dl_sp"
-  printf 'fn ok() -> IconSpec { IconSpec { size: px(16.0) } }\n' > "$dl_sp/icon ok.rs"
-  dl_sp_out="$(bash "$HERE/design-lint.sh" --dir "$dl_sp" --baseline none --quiet 2>&1)"
-  dl_sp_rc=$?
-  if (( dl_sp_rc == 0 )); then
-    echo "ok   design-lint-clean-spaces"
-  else
-    echo "FAIL design-lint-clean-spaces"
-    echo "  rc=$dl_sp_rc out=$dl_sp_out"
-    bad=1
-  fi
+  printf 'fn body() { let _ = (rgb(0x111111), "Consolas", px(5.0)); }\n' > "$dl_cat/rawdraw.rs"
+  printf 'total 6\n' > "$work/dl-6.txt"
+  printf 'total 5\n' > "$work/dl-5.txt"
+  printf 'total=6\n' > "$work/dl-legacy.txt"
+  dl_check design-lint-categories ok "$work/dl-6.txt" "$dl_cat" \
+    '[color]:' '[font]:' '[radius]:' '[shadow]:' '[duration]:' '[off-grid]:' 'TOTAL: 6' '!rawdraw.rs'
+  dl_check design-lint-above-baseline bad "$work/dl-5.txt" "$dl_cat" 'rose above baseline (5)'
+  dl_check design-lint-baseline-form bad "$work/dl-legacy.txt" "$dl_cat" 'invalid baseline line'
+
+  # design-lint.sh: a 2 px border fails whatever the baseline says; the image drop zone and a comment do not.
+  dl_border="$work/dl-border"
+  mkdir -p "$dl_border"
+  printf 'fn zone() { div().border_2(); } // border_2()\n' > "$dl_border/imginsert.rs"
+  dl_check design-lint-border-allowed ok none "$dl_border"
+  printf 'fn ring() { div().border_2(); }\n' | tee "$dl_border/popup.rs" > "$dl_border/tree.rs"
+  dl_check design-lint-border bad none "$dl_border" 'popup.rs: [border-2]' 'tree.rs: [border-2]' '!imginsert.rs: [border-2]'
+
+  # design-lint.sh: a literal text size, in body modules too, and in a path with spaces.
+  dl_text="$work/dl text sizes"
+  mkdir -p "$dl_text"
+  printf 'fn ok() { let _ = div().text_size(px(12.0)); }\n' > "$dl_text/shell_style.rs"
+  cat > "$dl_text/ok comment test.rs" << 'EOF'
+// div().text_size(px(12.0))
+fn from_a_style(s: &TextStyle) -> TextStyle { TextStyle { size: s.size * 0.85, ..s.clone() } }
+fn share(s: &TextStyle) -> Div { let font_size = 0.85; div().text_size(s.size * font_size) }
+fn bytes(note: &mut Note) -> IconData { note.size = 0; IconData { width: 1, size: 4 } }
+fn title(ui: &UiScale) -> InputTextSize {
+    InputTextSize::Fixed {
+        size: 0.85
+            * ui.md.size,
+        line_height: ui.md.line_height,
+    }
+}
+#[cfg(test)]
+mod tests { fn t() { let _ = div().text_size(px(11.0)); } }
+EOF
+  dl_check design-lint-text-size-clean ok none "$dl_text"
+  cat > "$dl_text/bad forms.rs" << 'EOF'
+const LABEL: f32 = 11.0;
+fn a() { let _ = div().text_size(px(12.0)); }
+fn b(s: &mut S) { s.size = px(13.0); }
+fn c(w: &mut W) { w.set_text_style(Some(14.0)); }
+fn d() -> T { T { font_size: px(13.0) } }
+fn e(w: &W) { w.shape_line(s, px(16.0), &runs, None); }
+fn f() { let s = px(LABEL); w.shape_line(t, s, &runs, None); }
+fn g() { let _ = div().text_size(gpui::px(12.0)); }
+fn h() -> TextStyle { TextStyle { size: gpui::px(14.0) } }
+fn i() { let _ = w.shape_text(t, px(15.0), &runs, None, None); }
+fn j() { let _ = div().text_size(px(12 as f32)); }
+fn k() -> InputTextSize { InputTextSize::Fixed { size: 12.0, line_height: 16.0 } }
+fn l() -> Self { Self { size: px(12.0) } }
+fn m() { let _ = (div().text_size(style.size), div().text_size(px(12.0))); }
+fn n() -> T { let size = px(12.0); T { font_size: size.into(), ..T::default() } }
+fn o() -> T { let font_size = px(12.0); T { font_size, ..T::default() } }
+fn p() { w.set_text_style(Some(InputTextSize::Fixed { line_height: 16.0, size: 12.0 })); }
+fn q() -> RowLook { RowLook { size: 12.0, line_height, weight, ink } }
+fn r() -> RowLook { let size = 12.0; RowLook { ink, size, line_height } }
+fn s() -> T { let font_size = 12.0; T { font_size, ..T::default() } }
+fn t() -> T { T { font_size: 12.0, ..T::default() } }
+EOF
+  dl_lines=()
+  for n in {2..21}; do dl_lines+=("bad forms.rs:$n [text-size]:"); done
+  dl_check design-lint-text-size-forms bad none "$dl_text" "${dl_lines[@]}" '!shell_style.rs:' '!ok comment test.rs:'
+
+  # design-lint.sh: a call over several lines, the code after a test item, and files that are tests.
+  dl_place="$work/dl-text-places"
+  mkdir -p "$dl_place"
+  printf 'fn body() { let _ = div().text_size(px(12.5)); }\n' > "$dl_place/rawdraw.rs"
+  printf 'fn f() {\n    let _ = div()\n        .text_size(\n            px(12.0),\n        );\n}\n' > "$dl_place/multi.rs"
+  cat > "$dl_place/after_test.rs" << 'EOF'
+#[cfg(test)]
+mod tests {
+    fn t() { let _ = div().text_size(px(11.0)); }
+}
+#[cfg(all(test, feature = "shot"))]
+fn helper() {
+    let _ = div().text_size(px(9.0));
+}
+#[test]
+fn alone() {
+    let _ = div().text_size(px(11.0));
+}
+fn f() { let _ = div().text_size(px(10.0)); }
+EOF
+  printf '#[cfg(test)]\nmod my_tests;\n#[cfg(test)]\n#[path = "ext_tests.rs"]\nmod ext;\nmod prod_mod;\n' > "$dl_place/mod.rs"
+  printf 'fn p() { let _ = div().text_size(px(11.0)); }\n' \
+    | tee "$dl_place/my_tests.rs" "$dl_place/ext_tests.rs" > "$dl_place/prod_mod.rs"
+  dl_check design-lint-text-size-places bad none "$dl_place" \
+    'rawdraw.rs:1 [text-size]:' 'multi.rs:4 [text-size]:' 'after_test.rs:13 [text-size]:' 'prod_mod.rs:1 [text-size]:' \
+    '!after_test.rs:3 [text-size]' '!after_test.rs:7 [text-size]' '!after_test.rs:11 [text-size]' \
+    '!my_tests.rs:1 [text-size]' '!ext_tests.rs:1 [text-size]'
 
   # check.sh baselines_shrink_only: duplicate baseline key must fail naming file and key.
   ck_repo="$work/ck-repo"

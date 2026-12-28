@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,14 +21,12 @@ use super::{
     TabMenuLeft, TabMenuRight, TabMenuState, TabMenuUp, step_color_index, tab_display_name,
     tab_menu_size,
 };
+use crate::blockdraw::{DrawCtx, render_block, render_footnotes_section};
 use crate::ctxmenu::{EDGE, MenuRow, PAD, menu_panel, menu_separator, place_menu};
 use crate::floating::{
     FloatSpec, Side, mount_fading_in_window, mount_in_window, place_floating, record_bounds,
 };
-use crate::linkpreview::{
-    PreviewRenderCtx, preview_path_label, render_preview_block_with,
-    render_preview_footnotes_section,
-};
+use crate::linkpreview::{PreviewHost, preview_path_label};
 use crate::sections;
 use crate::shell::Shell;
 use crate::shell_style::{
@@ -531,7 +529,6 @@ impl Render for TabPreviewView {
             let show_footnotes = !footnotes.is_empty();
             let draw_footnotes = show_footnotes && end_ix == doc.blocks.len();
             visible_rows = Some(start_ix..(end_ix + usize::from(draw_footnotes)));
-            let empty_folds = HashMap::new();
             let lib_root_buf = lib_root.map(std::path::Path::to_path_buf);
             let mut page_col = div()
                 .w_full()
@@ -556,30 +553,11 @@ impl Render for TabPreviewView {
                         css::PAGE_H,
                     )
                 });
-                let render_ctx = PreviewRenderCtx {
-                    doc,
-                    formulas: &self.formulas,
-                    note_path: &tab.path,
-                    ed_weak: &ed_weak,
-                    images: img_ctx.as_ref(),
-                    footnotes: Some(&footnotes),
-                    details_folds: &empty_folds,
-                    prop_unfolded: false,
-                    prop_more_open: false,
-                    folds: None,
-                    viewport_h: 0.0,
-                    target_path: None,
-                    target_bounds: None,
-                    align_pending: None,
-                };
-                let block_el = render_preview_block_with(
-                    &doc.blocks[b_ix].block,
-                    &marklore_core::edit::TextPath::top(b_ix),
-                    inner_w,
-                    &p_style,
-                    &render_ctx,
-                    window,
-                );
+                let host =
+                    PreviewHost::new(doc, &self.formulas, &tab.path, &ed_weak, img_ctx.as_ref(), Some(&footnotes));
+                let ctx = DrawCtx { style: &p_style, max_width: inner_w, wrap: place.wrap_align, room: None };
+                let path = marklore_core::edit::TextPath::top(b_ix);
+                let block_el = render_block(&host, &doc.blocks[b_ix].block, &path, ctx, window);
                 let top_pad = if first_visible { 0.0 } else { place.space_above };
                 first_visible = false;
                 page_col = page_col.child(
@@ -600,28 +578,9 @@ impl Render for TabPreviewView {
                         css::PAGE_H,
                     )
                 });
-                let fn_render_ctx = PreviewRenderCtx {
-                    doc,
-                    formulas: &self.formulas,
-                    note_path: &tab.path,
-                    ed_weak: &ed_weak,
-                    images: fn_img_ctx.as_ref(),
-                    footnotes: Some(&footnotes),
-                    details_folds: &empty_folds,
-                    prop_unfolded: false,
-                    prop_more_open: false,
-                    folds: None,
-                    viewport_h: 0.0,
-                    target_path: None,
-                    target_bounds: None,
-                    align_pending: None,
-                };
-                page_col = page_col.child(render_preview_footnotes_section(
-                    page_w,
-                    &p_style,
-                    &fn_render_ctx,
-                    window,
-                ));
+                let host =
+                    PreviewHost::new(doc, &self.formulas, &tab.path, &ed_weak, fn_img_ctx.as_ref(), Some(&footnotes));
+                page_col = page_col.child(render_footnotes_section(&host, page_w, &p_style, None, window));
             }
 
             let fade_bottom = linear_gradient(

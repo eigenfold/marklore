@@ -461,6 +461,12 @@ fn toolbar_metrics(style: ReadingStyle) -> ToolbarMetrics {
     }
 }
 
+/// The space around code in its card, in the reading style that is set.
+pub(crate) fn code_padding(d: gpui::Div) -> gpui::Div {
+    let m = toolbar_metrics(crate::settings::current().reading_style);
+    d.px(px(m.pre_pad_x)).pt(px(m.pre_pad_t)).pb(px(m.pre_pad_b))
+}
+
 #[cfg(feature = "shot")]
 #[derive(Clone, Debug)]
 pub(crate) struct CodeToolbarSnapshot {
@@ -883,6 +889,9 @@ fn render_lang_menu(
     Some(mount_in_window(anchor_pos, elevation::z::FLOAT_CARD, panel))
 }
 
+/// The text of a code card outside the editor, wrapped or not.
+pub(crate) type CodeText = Box<dyn FnOnce(bool) -> AnyElement>;
+
 #[derive(IntoElement)]
 pub(crate) struct CodeCard {
     pub editor: Option<Entity<Editor>>,
@@ -893,8 +902,8 @@ pub(crate) struct CodeCard {
     pub flat: Flat,
     pub highlights: Rc<Vec<CodeSpan>>,
     pub style: TextStyle,
-    pub ro_body: Option<AnyElement>,
-    pub ro_unwrapped_body: Option<AnyElement>,
+    /// Without an editor, which draws the text itself.
+    pub read_text: Option<CodeText>,
 }
 
 impl RenderOnce for CodeCard {
@@ -908,8 +917,7 @@ impl RenderOnce for CodeCard {
             flat,
             highlights,
             style,
-            ro_body,
-            ro_unwrapped_body,
+            read_text,
         } = self;
 
         let ed_id = editor.as_ref().map(Entity::entity_id);
@@ -1244,173 +1252,56 @@ impl RenderOnce for CodeCard {
                 }
             })
         });
-        let body_el: AnyElement = if let Some(ed) = editor.clone() {
-            let text = TextBlock::new(ed.clone(), path.clone(), code_style.clone())
-                .with_flat(flat.clone())
-                .as_code(highlights.clone())
-                .no_wrap(!effective_wrap);
-            let click_ed = ed;
-            let click_path = path.clone();
-            let clip_sink = click_ed.read(cx).code_clips_sink();
-            let clip_path = click_path.clone();
-            if effective_wrap {
-                let mut wrapped = div()
-                    .relative()
-                    .w_full()
-                    .px(px(m.pre_pad_x))
-                    .pt(px(m.pre_pad_t))
-                    .pb(px(m.pre_pad_b));
-                if is_diff {
-                    wrapped = wrapped.child(diff_bg_canvas(
-                        diff_bg_cache.clone(),
-                        flat,
-                        highlights,
-                        code_style,
-                        true,
-                        m.pre_pad_x,
-                        m.pre_pad_t,
-                    ));
-                }
-                let wrapped = wrapped
-                    .child(text)
-                    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        click_ed.update(cx, |e, cx| {
-                            if !e.preview_hit_is_stale(paint_rev) {
-                                e.click_code_padding(&click_path, ev, window, cx);
-                            }
-                        });
-                    })
-                    .into_any_element();
-                let folded_body = if let Some((eid, frame)) = fold_anim {
-                    fold_wrapped_body_anim(eid, fold_key.clone(), frame, wrapped)
-                } else {
-                    fold_wrapped_body(wrapped, is_collapsed, max_fold_h, fold_fade_h, p.code_paper)
-                };
-                let folded = fold_anim.is_some() || is_collapsed;
-                // Record the visible padded body bounds for context-menu hits
-                // (T332) and, when folded, the bottom cut-off for drags (T364).
-                div()
-                    .relative()
-                    .w_full()
-                    .child(folded_body)
-                    .child(crate::mathedit::bounds_recorder(move |b| {
-                        let clip = if folded {
-                            CodeClip::Folded(b)
-                        } else {
-                            CodeClip::Body(b)
-                        };
-                        clip_sink.borrow_mut().insert(clip_path.clone(), (paint_rev, clip));
-                    }))
-                    .into_any_element()
-            } else {
-                let mut inner = div()
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .min_w_full()
-                    .flex_none()
-                    .px(px(m.pre_pad_x))
-                    .pt(px(m.pre_pad_t))
-                    .pb(px(m.pre_pad_b));
-                if is_diff {
-                    inner = inner.child(diff_bg_canvas(
-                        diff_bg_cache,
-                        flat,
-                        highlights,
-                        code_style,
-                        false,
-                        m.pre_pad_x,
-                        m.pre_pad_t,
-                    ));
-                }
-                let inner = inner
-                    .child(text)
-                    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        click_ed.update(cx, |e, cx| {
-                            if !e.preview_hit_is_stale(paint_rev) {
-                                e.click_code_padding(&click_path, ev, window, cx);
-                            }
-                        });
-                    });
-                let body = if let Some((eid, frame)) = fold_anim {
-                    fold_unwrapped_body_anim(
-                        eid,
-                        fold_key.clone(),
-                        frame,
-                        state_id.clone(),
-                        inner.into_any_element(),
-                        hscroll,
-                        hscroll_key.clone(),
-                        p.code_ink,
-                    )
-                } else {
-                    fold_unwrapped_body(
-                        state_id.clone(),
-                        inner.into_any_element(),
-                        hscroll,
-                        hscroll_key.clone(),
-                        is_collapsed,
-                        max_fold_h,
-                        fold_fade_h,
-                        p.code_paper,
-                        p.code_ink,
-                    )
-                };
-                // Horizontal clip of this code body, for drag hit-testing (dragfix C5).
-                div()
-                    .relative()
-                    .w_full()
-                    .child(body)
-                    .child(crate::mathedit::bounds_recorder(move |b| {
-                        clip_sink.borrow_mut().insert(clip_path.clone(), (paint_rev, CodeClip::Scroll(b)));
-                    }))
-                    .into_any_element()
-            }
-        } else if effective_wrap {
-            let mut wrapped = ro_body.unwrap_or_else(|| div().into_any_element());
-            if is_diff {
-                wrapped = div()
-                    .relative()
-                    .w_full()
-                    .child(diff_bg_canvas(
-                        diff_bg_cache,
-                        flat,
-                        highlights,
-                        code_style,
-                        true,
-                        16.0,
-                        12.0,
-                    ))
-                    .child(wrapped)
-                    .into_any_element();
-            }
-            fold_wrapped_body(wrapped, is_collapsed, max_fold_h, fold_fade_h, p.code_paper)
-        } else {
-            let mut inner = ro_unwrapped_body
-                .or(ro_body)
-                .unwrap_or_else(|| div().into_any_element());
-            if is_diff {
-                inner = div()
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .min_w_full()
-                    .flex_none()
-                    .child(diff_bg_canvas(
-                        diff_bg_cache,
-                        flat,
-                        highlights,
-                        code_style,
-                        false,
-                        16.0,
-                        12.0,
-                    ))
-                    .child(inner)
-                    .into_any_element();
-            }
-            fold_unwrapped_body(
+        let text = match &editor {
+            Some(ed) => Some(
+                TextBlock::new(ed.clone(), path.clone(), code_style.clone())
+                    .with_flat(flat.clone())
+                    .as_code(highlights.clone())
+                    .no_wrap(!effective_wrap)
+                    .into_any_element(),
+            ),
+            None => read_text.map(|text| text(effective_wrap)),
+        };
+        let mut inner = code_padding(div().relative())
+            .map(|d| if effective_wrap { d.w_full() } else { d.flex().flex_row().min_w_full().flex_none() });
+        if is_diff {
+            inner = inner.child(diff_bg_canvas(
+                diff_bg_cache,
+                flat,
+                highlights,
+                code_style,
+                effective_wrap,
+                m.pre_pad_x,
+                m.pre_pad_t,
+            ));
+        }
+        inner = inner.children(text);
+        if let Some(ed) = editor.clone() {
+            let path = path.clone();
+            inner = inner.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                ed.update(cx, |e, cx| {
+                    if !e.preview_hit_is_stale(paint_rev) {
+                        e.click_code_padding(&path, ev, window, cx);
+                    }
+                });
+            });
+        }
+        let inner = inner.into_any_element();
+        let body = match (effective_wrap, fold_anim) {
+            (true, Some((eid, frame))) => fold_wrapped_body_anim(eid, fold_key.clone(), frame, inner),
+            (true, None) => fold_wrapped_body(inner, is_collapsed, max_fold_h, fold_fade_h, p.code_paper),
+            (false, Some((eid, frame))) => fold_unwrapped_body_anim(
+                eid,
+                fold_key.clone(),
+                frame,
+                state_id.clone(),
+                inner,
+                hscroll,
+                hscroll_key.clone(),
+                p.code_ink,
+            ),
+            (false, None) => fold_unwrapped_body(
                 state_id.clone(),
                 inner,
                 hscroll,
@@ -1420,7 +1311,28 @@ impl RenderOnce for CodeCard {
                 fold_fade_h,
                 p.code_paper,
                 p.code_ink,
-            )
+            ),
+        };
+        let body_el = if let Some(ed) = &editor {
+            // Where the body shows, for a right click in its padding, for drags
+            // beside an unwrapped line and below the cut-off of a folded one.
+            let folded = fold_anim.is_some() || is_collapsed;
+            let (clips, path) = (ed.read(cx).code_clips_sink(), path.clone());
+            div()
+                .relative()
+                .w_full()
+                .child(body)
+                .child(crate::mathedit::bounds_recorder(move |b| {
+                    let clip = match (effective_wrap, folded) {
+                        (false, _) => CodeClip::Scroll(b),
+                        (true, true) => CodeClip::Folded(b),
+                        (true, false) => CodeClip::Body(b),
+                    };
+                    clips.borrow_mut().insert(path.clone(), (paint_rev, clip));
+                }))
+                .into_any_element()
+        } else {
+            body
         };
         let body_el = if fold_anim.is_none()
             && !is_collapsed

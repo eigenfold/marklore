@@ -168,14 +168,22 @@ gpui-fast crates goes with them.
   past-the-end positions (`item_ix >= count`) count as `(content - view).max(0)`
   in `estimated_offset_at`, `scroll_by`, and `scroll_delta_from` (avoiding a
   spurious `-1` delta when a bottom anchor resolves);
-  `ListState::scroll_place`, `ListState::estimated_offset_of(item_ix, fraction, structure_gen)`,
-  and `ListState::scroll_to_place` keep a place by row and share of its height
-  via the shared `StateInner::item_fraction` helper (reused by
-  `remeasure_items_with_scroll_anchor`, `keep_fraction_until_measured`,
-  `set_scroll_anchor`, and `src/fast/list_measure.rs`'s
-  `defers_width_change`); `scroll_to_estimated_offset` keeps the proportion of
-  an item whose height is not measured (`PendingScroll::Proportional`), so that
-  it never lands past that item.
+  `StateInner::held` is the place a scrollbar was pressed at, a second
+  `ScrollAnchor` beside `scroll_anchor`: `ListState::hold_place` takes the
+  current one, `ListState::hold_place_at` that of an estimated offset,
+  `ListState::held_offset` and `ListState::scroll_to_held_place` read it, and
+  `ListState::release_place`, a splice or a reset ends it. Both anchors go
+  through the same `StateInner::remeasured` (`remeasure`, `remeasure_items`)
+  and `StateInner::reflowed` (`src/fast/list_measure.rs`'s
+  `defers_width_change`), which keep a pending place while its item is not
+  measured or has no height, so that a second `remeasure` before a layout no
+  longer turns it into pixels of an estimate. `ListState::hold_end`
+  (`FollowState::HeldEnd`) keeps a list that does not follow its tail at its
+  end by the layout's own tail following, until it is scrolled away or the
+  place is released; `is_following_tail` does not report it.
+  `scroll_to_estimated_offset` and `hold_place_at` keep the proportion of an
+  item whose height is not measured (`PendingScroll::Proportional`), so that
+  they never land past that item.
 - `src/elements/list.rs` (`quiet.md` 0081 `list-set-overdraw`): adds
   `ListState::set_overdraw` so the editor can drop off-screen overdraw to zero
   while dragging the scrollbar thumb and restore it when settled.
@@ -209,8 +217,9 @@ gpui-fast crates goes with them.
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore): adds
   `ListState::with_item_height_hints`, `ListState::set_item_height_hints`,
   `ListState::set_live_resize`, `ListState::retained_item_range`, and
-  `ListState::scroll_delta_from` (plus `O(log N)` seek in
-  `scroll_to_estimated_offset` when all items have hints/measurements);
+  `ListState::scroll_delta_from` (plus an `O(log N)` seek in
+  `scroll_to_estimated_offset` by the sum `estimated_offset_at` reads, so that
+  the two agree however many items there are);
   idle measurement walks `fast_unrendered.0` up to `IDLE_HINT_REFINE_LIMIT`
   (256) items so small hinted lists still refine to exact layout heights while
   larger lists only idle-measure items with unknown height (`unknown_count`),

@@ -6,16 +6,33 @@
 //! arrow in a `24×24` box at the text start, the summary and the open body
 //! indented by `DETAILS_INSET`, and a faint guide line under the arrow.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Bounds, ElementId, EntityId, Hsla, MouseButton, Pixels, SharedString, Window, canvas, div, px, svg};
-use marklore_core::Block;
+use gpui::{
+    AnyElement, App, Bounds, Div, ElementId, EntityId, FontWeight, Hsla, MouseButton, Pixels, SharedString, TextAlign,
+    Window, canvas, div, px, svg,
+};
 use marklore_core::edit::{Step, TextPath};
+use marklore_core::footnotes::FootnoteIndex;
+use marklore_core::images::ImageAlign;
+use marklore_core::details::Fold;
+use marklore_core::rawview::{WrapAlign, block_wrapper_aligns, entry_wrapper_aligns};
+use marklore_core::{Block, Document, Inline, ListItem, RawKind};
 
+use crate::codeedit::CodeBox;
+use crate::images::{IMG_GAP_Y, ImageContext};
+use crate::linkpreview::{PreviewHost, wrap_preview_target};
 use crate::motion::{FoldClip, FoldKey, fold_cancel, fold_record_open_height, fold_state};
-use crate::textblock::TextStyle;
+use crate::rawdraw::html::HtmlSelectCtx;
+use crate::rawdraw::{self, NoteTable, RawHitMap, RawMarksCtx, TableHits, TablePins};
+use crate::shell_style::{radius, space};
+use crate::tablecell::CellBox;
+use crate::textblock::{Formulas, TextStyle};
 
 /// The least width of the content of a list item, a quote, a fold or a
 /// footnote: nesting deeper runs out of the column instead of into nothing.
@@ -65,7 +82,7 @@ pub(crate) struct FoldOwner {
 }
 
 pub(crate) type FoldToggle = Rc<dyn Fn(&mut Window, &mut App)>;
-pub(crate) type FoldHits = Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>;
+type FoldHits = Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>;
 
 /// What a view says about a fold it draws.
 pub(crate) struct DetailsFrame<'a> {
@@ -216,7 +233,7 @@ pub(crate) fn details_frame(
 /// The blocks of the body of the fold at `path` (its children after the
 /// summary), each drawn by `draw` with its index and its path: all of them, or
 /// as many as are needed to fill `room`.
-pub(crate) fn body_blocks(
+fn body_blocks(
     children: &[Block],
     path: &TextPath,
     style: &TextStyle,
@@ -244,10 +261,508 @@ pub(crate) fn body_blocks(
     out
 }
 
+/// What a block is drawn with, beside its view.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawCtx<'a> {
+    pub(crate) style: &'a TextStyle,
+    pub(crate) max_width: Pixels,
+    /// How the HTML tags around the block align it.
+    pub(crate) wrap: WrapAlign,
+    /// The height in view while what holds the block moves; `None` at rest.
+    pub(crate) room: Option<f32>,
+}
+
+/// What a view adds to a raw block (code, a table, HTML).
+#[derive(Default)]
+pub(crate) struct RawParts<'a> {
+    pub(crate) images: Option<Cow<'a, ImageContext>>,
+    pub(crate) hits: Option<&'a RawHitMap>,
+    pub(crate) marks: Option<RawMarksCtx<'a>>,
+    pub(crate) table_hits: Option<&'a TableHits>,
+    pub(crate) note: Option<Rc<NoteTable>>,
+    pub(crate) pins: Option<TablePins>,
+    pub(crate) cells: Option<CellBox>,
+    pub(crate) code: Option<CodeBox>,
+    pub(crate) html_select: Option<HtmlSelectCtx>,
+}
+
+/// A view that shows blocks of a note: its texts, and what a click does. A
+/// method with a body is for what only some views have; none of them says which
+/// view it is.
+pub(crate) trait BlockHost {
+    fn doc(&self) -> &Document;
+    fn formulas(&self) -> &Formulas;
+    fn footnotes(&self) -> Option<&Arc<FootnoteIndex>>;
+    /// Footnote numbers read as links.
+    fn is_read(&self) -> bool;
+
+    /// The text at `path`.
+    fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement;
+    /// `face` is the box of the task `item_ix` of the list at `list_path`.
+    fn task_box(&self, _list_path: &TextPath, _item_ix: usize, _done: bool, face: Div, _window: &mut Window) -> AnyElement {
+        face.into_any_element()
+    }
+    /// The fold at `path`: whether it is folded, and what its arrow does.
+    fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a>;
+    /// The height a code block is cut at while it is folded.
+    fn code_height_cap(&self, _path: &TextPath, _source: &str, _font_px: f32) -> Option<f32> {
+        None
+    }
+    /// The divider being dragged between two columns, and their shares.
+    fn dragged_column_shares(&self, _path: &TextPath) -> Option<(usize, [f32; 2])> {
+        None
+    }
+    /// `row` holds the columns, one under the other unless `side_by_side`.
+    fn wrap_columns(&self, _path: &TextPath, _side_by_side: bool, row: Div) -> Div {
+        row
+    }
+    /// The block shown as its source, open for editing.
+    fn open_source(&self, _block: &Block, _path: &TextPath, _style: &TextStyle) -> Option<AnyElement> {
+        None
+    }
+    /// The formula being typed for the one at `path`.
+    fn typed_math(&self, _path: &TextPath) -> Option<&str> {
+        None
+    }
+    /// Unlike that of every other formula in the same view.
+    fn math_id(&self, path: &TextPath) -> String;
+    fn wrap_math(&self, _path: &TextPath, frame: Div) -> AnyElement {
+        frame.into_any_element()
+    }
+    /// The card of the note's properties.
+    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement;
+    /// `pill` is the source of a footnote's definition where it is written.
+    fn wrap_footnote_def(&self, _path: &TextPath, pill: Div) -> AnyElement {
+        pill.into_any_element()
+    }
+    /// A block drawn as a diagram, or `Err` with the message under its source.
+    fn diagram(
+        &self,
+        path: &TextPath,
+        kind: RawKind,
+        source: &str,
+        ctx: DrawCtx<'_>,
+        window: &mut Window,
+    ) -> Result<AnyElement, Option<String>>;
+    fn raw_parts(&self, path: &TextPath, kind: RawKind, style: &TextStyle) -> RawParts<'_>;
+    fn wrap_raw(&self, _path: &TextPath, el: AnyElement) -> AnyElement {
+        el
+    }
+    /// Any block, drawn: what lies over it or beside it in this view.
+    fn wrap_node(&self, _block: &Block, _path: &TextPath, _style: &TextStyle, el: AnyElement) -> AnyElement {
+        el
+    }
+}
+
+/// The block at `path` and all that is in it.
+pub(crate) fn render_block(
+    host: &dyn BlockHost,
+    block: &Block,
+    path: &TextPath,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    in_note(host, || draw_block(host, block, path, ctx, window))
+}
+
+/// The item `i` of the list at `base` on its own, for a view with a row for each item.
+pub(crate) fn render_list_item(
+    host: &dyn BlockHost,
+    items: &[ListItem],
+    i: usize,
+    start: Option<u64>,
+    base: &TextPath,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    in_note(host, || draw_list_item(host, items, i, start, base, ctx, window))
+}
+
+/// Raw blocks look up the note's link targets and footnotes in here.
+fn in_note(host: &dyn BlockHost, draw: impl FnOnce() -> AnyElement) -> AnyElement {
+    let ref_defs = Arc::clone(host.doc().ref_defs_arc());
+    rawdraw::with_doc_ctx(Some(ref_defs), host.footnotes().map(Arc::clone), host.is_read(), draw)
+}
+
+fn draw_block(
+    host: &dyn BlockHost,
+    block: &Block,
+    path: &TextPath,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    let el = draw_leaf(host, block, path, ctx, window);
+    host.wrap_node(block, path, ctx.style, el)
+}
+
+/// `child`, which is at `step` in the block at `parent`.
+fn draw_child(
+    host: &dyn BlockHost,
+    child: &Block,
+    parent: &TextPath,
+    step: Step,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    let mut path = parent.clone();
+    path.steps.push(step);
+    draw_block(host, child, &path, ctx, window)
+}
+
+fn draw_leaf(
+    host: &dyn BlockHost,
+    block: &Block,
+    path: &TextPath,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    if let Some(source) = host.open_source(block, path, ctx.style) {
+        return source;
+    }
+    let DrawCtx { style, max_width, wrap, .. } = ctx;
+    let n = f32::from(style.size);
+    let p = crate::theme::palette();
+    match block {
+        Block::Paragraph(_) => host.text(path, style.clone(), rawdraw::align_to_text_align(wrap.text), None),
+        Block::Heading { level, .. } => {
+            host.text(path, style.heading(*level), rawdraw::align_to_text_align(wrap.text), None)
+        }
+        Block::List { start, items, .. } => {
+            let rows = (0..items.len()).map(|i| draw_list_item(host, items, i, *start, path, ctx, window));
+            div().flex().flex_col().children(rows).into_any_element()
+        }
+        Block::Quote(children) => {
+            let (pad_y, pad_x) = (px(n * 0.6), px(n * 1.15));
+            let inner_w = nested_width(max_width, px(space::S1) + pad_x * 2.0);
+            let wraps = block_wrapper_aligns(children, wrap);
+            let mut content =
+                div().flex_1().min_w(px(0.0)).py(pad_y).px(pad_x).flex().flex_col().gap(px(n * 0.55));
+            if children.is_empty() {
+                content = content.child(div().h(style.size * style.line_height));
+            }
+            for (i, (child, wrap)) in children.iter().zip(wraps).enumerate() {
+                let ctx = DrawCtx { max_width: inner_w, wrap, ..ctx };
+                content = content.child(draw_child(host, child, path, Step::Quote(i), ctx, window));
+            }
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .bg(p.bq_bg)
+                .rounded_r(px(radius::SM))
+                .overflow_hidden()
+                .child(div().w(px(space::S1)).flex_none().bg(p.accent))
+                .child(content)
+                .into_any_element()
+        }
+        Block::Details { fold, children } => {
+            let ctx = DrawCtx { max_width: nested_width(max_width, px(DETAILS_INSET)), ..ctx };
+            let summary = children.first().map(|child| draw_child(host, child, path, Step::Details(0), ctx, window));
+            details_frame(host.details(path, fold, style), summary, |own| {
+                let room = match (own, ctx.room) {
+                    (Some(own), Some(around)) => Some(own.min(around)),
+                    (own, around) => own.or(around),
+                };
+                let wraps = block_wrapper_aligns(children.get(1..).unwrap_or_default(), wrap);
+                let code_cap = |path: &TextPath, source: &str| host.code_height_cap(path, source, n);
+                body_blocks(children, path, style, ctx.max_width, room, &code_cap, |i, child, path| {
+                    draw_block(host, child, path, DrawCtx { wrap: wraps[i - 1], ..ctx }, window)
+                })
+            })
+        }
+        Block::Columns(cols) => {
+            let room = f32::from(max_width);
+            let mut shares: Vec<Option<f32>> = cols.iter().map(|c| c.width_share()).collect();
+            if let Some((left, pair)) = host.dragged_column_shares(path)
+                && left + 1 < shares.len()
+            {
+                shares[left..left + 2].copy_from_slice(&pair.map(Some));
+            }
+            let (widths, stacked) = marklore_core::columns::widths(&shares, room);
+            let total_share: f32 = shares.iter().map(|s| s.unwrap_or(50.0).max(0.0)).sum();
+            let row = div().w_full().flex().items_start();
+            let mut row = if stacked { row.flex_col() } else { row.flex_row().gap_x(px(room * 0.04)) };
+            for (col_ix, (col_blk, w)) in cols.iter().zip(widths).enumerate() {
+                let grow = if total_share > 0.0 { shares[col_ix].unwrap_or(50.0).max(0.0) } else { 1.0 };
+                let mut col = if stacked { div().w_full() } else { div().flex_grow(grow).flex_shrink_1().flex_basis(px(0.0)) }
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col();
+                let last = col_blk.blocks.len().saturating_sub(1);
+                let wraps = block_wrapper_aligns(&col_blk.blocks, wrap);
+                let mut below = 0.0f32;
+                for (i, (child, wrap)) in col_blk.blocks.iter().zip(wraps).enumerate() {
+                    let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
+                        || matches!(child, Block::Raw { kind: RawKind::Html, source } if marklore_core::imglayout::is_html_image_line(source));
+                    let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
+                    let top = if i == 0 { 0.0 } else { above.max(below) };
+                    let ctx = DrawCtx { max_width: px(w), wrap, ..ctx };
+                    let el = draw_child(host, child, path, Step::Column(col_ix, i), ctx, window);
+                    col = col.child(div().w_full().mt(px(top)).child(el));
+                    below = if i == last && !image { 0.0 } else { after };
+                }
+                if below > 0.0 {
+                    col = col.child(div().w_full().h(px(below)));
+                }
+                row = row.child(col);
+            }
+            host.wrap_columns(path, !stacked, row).into_any_element()
+        }
+        Block::MathDisplay { tex } => {
+            let tex = host.typed_math(path).unwrap_or(tex);
+            let formula = if tex.trim().is_empty() {
+                div().w_full().min_h(px(n * style.line_height)).into_any_element()
+            } else if let Some(f) = crate::textblock::formula(host.formulas(), tex, true) {
+                crate::formula::display_formula(f, style, max_width, host.math_id(path)).into_any_element()
+            } else {
+                crate::formula::render_math_error_block(tex, style)
+            };
+            // `--pad-math-y`: 0.125 em above and below.
+            host.wrap_math(path, div().w_full().py(px(n * 0.125)).child(formula))
+        }
+        Block::Raw { kind: RawKind::FrontMatter, source } => host.frontmatter(path, source, style),
+        Block::Raw { kind: RawKind::IndexRun, .. } => div().into_any_element(),
+        Block::Raw { kind: RawKind::Other, source } if marklore_core::footnotes::is_footnote_def_source(source) => {
+            let size = style.size * 0.85;
+            let lines = source.lines().map(|line| div().child(if line.is_empty() { " " } else { line }.to_string()));
+            let pill = div()
+                .w_full()
+                .rounded(px(radius::SM))
+                .bg(p.reading_ink.opacity(0.04))
+                .px(px(10.0))
+                .py(px(6.0))
+                .font(style.mono.clone())
+                .text_size(size)
+                .line_height(px(f32::from(size) * 1.6))
+                .text_color(style.muted)
+                .children(lines);
+            host.wrap_footnote_def(path, pill)
+        }
+        Block::Raw { kind, source } => {
+            if *kind == RawKind::Html
+                && let Some((_, image_align)) = marklore_core::imglayout::html_image_line_inlines(source)
+            {
+                return host.text(path, style.clone(), TextAlign::Left, image_align);
+            }
+            let error = match host.diagram(path, *kind, source, ctx, window) {
+                Ok(drawn) => return drawn,
+                Err(error) => error,
+            };
+            let RawParts { images, hits, marks, table_hits, note, pins, cells, code, html_select } =
+                host.raw_parts(path, *kind, style);
+            let drawn = rawdraw::html::with_wrap_align(wrap, || {
+                rawdraw::render_with_marks(
+                    max_width,
+                    path,
+                    *kind,
+                    source,
+                    style,
+                    host.formulas(),
+                    images.as_deref(),
+                    hits,
+                    marks.as_ref(),
+                    table_hits,
+                    cells,
+                    note.as_deref(),
+                    code.as_deref(),
+                    html_select,
+                    pins,
+                    window,
+                )
+            })
+            .unwrap_or_else(|| {
+                let hits = hits.and_then(|m| m.get(&0)).map(Vec::as_slice);
+                rawdraw::render_fallback_marks(source, style.muted, style, host.formulas(), hits, marks.as_ref())
+            });
+            host.wrap_raw(path, crate::diagram_view::with_error(drawn, error, style))
+        }
+    }
+}
+
+/// The item `i` of `items` with its marker, and the gap to the item before it,
+/// as `rich.css` lays a list out: items indented 1.6 em; the marker hangs in
+/// that indent (disc, circle, square by depth; numbers always "N."; a task's
+/// box in place of the bullet).
+fn draw_list_item(
+    host: &dyn BlockHost,
+    items: &[ListItem],
+    i: usize,
+    start: Option<u64>,
+    base: &TextPath,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    let item = &items[i];
+    let style = ctx.style;
+    let n = f32::from(style.size);
+    let rs = crate::settings::current().reading_style;
+    let nesting = base.steps.iter().filter(|s| matches!(s, Step::List(_, _))).count();
+    let marker = match (item.task, start) {
+        (Some(done), _) => {
+            // As Chromium draws Electron's checkbox: 0.95 em, a grey 1 px border
+            // on white; done, filled with the accent and a white tick.
+            let p = crate::theme::palette();
+            let side = px(0.95 * n);
+            let face = div()
+                .flex_none()
+                .size(side)
+                .rounded(px((0.15 * n).max(2.0)))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center();
+            let face = if done {
+                face.bg(style.caret)
+                    .border_color(style.caret)
+                    .font(style.font.clone())
+                    .text_color(p.task_check_ink)
+                    .text_size(side * 0.8)
+                    .font_weight(FontWeight::BOLD)
+                    .child("✓")
+            } else {
+                face.bg(p.task_box_bg).border_color(p.task_box_border)
+            };
+            host.task_box(base, i, done, face, window)
+        }
+        (None, Some(k)) => format!("{}.", k + i as u64).into_any_element(),
+        (None, None) => ["•", "◦", "▪"][nesting.min(2)].into_any_element(),
+    };
+    let max_width = nested_width(ctx.max_width, px(1.6 * n));
+    let mut body = div().flex_1().min_w(px(0.0)).flex().flex_col();
+    for (c, (child, wrap)) in item.blocks.iter().zip(block_wrapper_aligns(&item.blocks, ctx.wrap)).enumerate() {
+        let gap = if c == 0 { 0.0 } else { crate::sections::list_child_gap(&item.blocks[c - 1], child, rs, n) };
+        let el = draw_child(host, child, base, Step::List(i, c), DrawCtx { max_width, wrap, ..ctx }, window);
+        body = body.child(div().pt(px(gap)).child(el));
+    }
+    div()
+        .pt(px(if i == 0 { 0.0 } else { crate::sections::list_item_gap(&items[i - 1], item, rs, n) }))
+        .flex()
+        .flex_row()
+        .items_start()
+        .child(
+            div()
+                .flex_none()
+                .w(px(1.6 * n))
+                .h(px(n * style.line_height))
+                .pr(px(0.35 * n))
+                .flex()
+                .items_center()
+                .when(item.task.is_none(), |d| d.justify_end())
+                .when(item.task.is_some(), |d| d.pl(px((0.18 * n).max(2.0))))
+                .font(style.font.clone())
+                .text_size(style.size)
+                .text_color(style.color)
+                .child(marker),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+/// The footnotes at the end of the note, each a note of its own whose last
+/// paragraph ends in the links back to where the footnote stands in the text.
+/// `footnote_bounds` is told where each is painted, by its number.
+pub(crate) fn render_footnotes_section(
+    host: &PreviewHost<'_>,
+    max_width: Pixels,
+    style: &TextStyle,
+    footnote_bounds: Option<&Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>>,
+    window: &mut Window,
+) -> AnyElement {
+    let Some(footnotes) = host.footnotes else {
+        return div().into_any_element();
+    };
+    let p = crate::theme::palette();
+    let n = f32::from(style.size);
+    let fn_n = n * 0.88;
+    let fn_style = TextStyle { size: px(fn_n), line_height: 1.65, color: p.muted, ..style.clone() };
+    let num_w = fn_n * 1.6;
+    let gap = fn_n * 0.4;
+    let body_w = nested_width(max_width, px(num_w + gap));
+    // A card opened for a definition goes to its footnote, and marks it.
+    let target = host
+        .target_path
+        .filter(|tp| tp.steps.is_empty())
+        .and_then(|tp| footnotes.entry_by_def_block(tp.block))
+        .map(|entry| entry.num);
+    let mut list_col = div()
+        .w_full()
+        .mt(px(n * 1.55))
+        .pt(px(n * 0.95))
+        .border_t_1()
+        .border_color(p.reading_ink.opacity(0.12))
+        .flex()
+        .flex_col()
+        .gap(px(fn_n * 0.28));
+    for entry in &footnotes.entries {
+        let num = entry.num;
+        let plain = |text: String| Inline::Text { text, marks: Default::default() };
+        let backlinks = (0..entry.refs.len()).flat_map(|k| {
+            let (dest, label) = match k {
+                0 => (format!("#fnref{num}"), "↩".to_string()),
+                _ => (format!("#fnref{num}:{k}"), format!("↩{}", k + 1)),
+            };
+            let link = Inline::Link { dest, title: String::new(), ref_label: None, children: vec![plain(label)] };
+            [plain(" ".into()), link]
+        });
+        let mut blocks = entry.blocks.clone();
+        match blocks.last_mut() {
+            Some(Block::Paragraph(text)) => text.extend(backlinks),
+            _ => blocks.push(Block::Paragraph(backlinks.collect())),
+        }
+        let doc = Document::from_blocks_with_refs(blocks, Arc::clone(host.doc.ref_defs_arc()));
+        let body = host.in_footnote(&doc);
+        let mut body_col = div().flex_1().min_w_0().flex().flex_col().gap(px(fn_n * 0.45));
+        for (i, (blk, wrap)) in doc.blocks.iter().zip(entry_wrapper_aligns(&doc.blocks)).enumerate() {
+            let ctx = DrawCtx { style: &fn_style, max_width: body_w, wrap, room: None };
+            body_col = body_col.child(render_block(&body, &blk.block, &TextPath::top(i), ctx, window));
+        }
+        // Its blocks count from 0 like those of the note and of every other footnote.
+        let row = div()
+            .id(("footnote", num))
+            .w_full()
+            .relative()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(gap))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(num_w))
+                    .flex()
+                    .justify_end()
+                    .font(style.font.clone())
+                    .text_size(px(fn_n))
+                    .line_height(px(fn_n * 1.65))
+                    .text_color(p.muted)
+                    .child(format!("{num}.")),
+            )
+            .child(body_col)
+            .children(footnote_bounds.cloned().map(|bounds| {
+                canvas(|_, _, _| (), move |at, _, _, _| {
+                    bounds.borrow_mut().insert(num, at);
+                })
+                .absolute()
+                .inset_0()
+            }))
+            .into_any_element();
+        list_col = list_col.child(if target == Some(num) {
+            wrap_preview_target(row, host.align_pending, host.target_bounds, None)
+        } else {
+            row
+        });
+    }
+    list_col.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shot")]
+    use crate::editor::{Editor, EditorHost};
     use crate::theme::{Theme, palette_for};
+    #[cfg(feature = "shot")]
+    use std::collections::BTreeMap;
 
     #[test]
     fn guide_ink_and_geometry_match_section_rails() {
@@ -290,5 +805,321 @@ mod tests {
         assert_eq!(drawn(None), vec![1, 2, 3], "at rest all of them");
         assert_eq!(drawn(Some(1.0)), vec![1], "the first fills what is in view");
         assert_eq!(drawn(Some(f32::MAX)), vec![1, 2, 3]);
+    }
+
+    #[cfg(feature = "shot")]
+    type Boxes = Rc<RefCell<BTreeMap<TextPath, Bounds<Pixels>>>>;
+
+    /// A view as it is, that also tells where each block is painted.
+    #[cfg(feature = "shot")]
+    struct Placed<'a>(&'a dyn BlockHost, &'a Boxes);
+
+    #[cfg(feature = "shot")]
+    impl BlockHost for Placed<'_> {
+        fn doc(&self) -> &Document {
+            self.0.doc()
+        }
+        fn formulas(&self) -> &Formulas {
+            self.0.formulas()
+        }
+        fn footnotes(&self) -> Option<&Arc<FootnoteIndex>> {
+            self.0.footnotes()
+        }
+        fn is_read(&self) -> bool {
+            self.0.is_read()
+        }
+        fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement {
+            self.0.text(path, style, align, image_align)
+        }
+        fn task_box(&self, list: &TextPath, item_ix: usize, done: bool, face: Div, window: &mut Window) -> AnyElement {
+            self.0.task_box(list, item_ix, done, face, window)
+        }
+        fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
+            self.0.details(path, fold, style)
+        }
+        fn code_height_cap(&self, path: &TextPath, source: &str, font_px: f32) -> Option<f32> {
+            self.0.code_height_cap(path, source, font_px)
+        }
+        fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
+            self.0.dragged_column_shares(path)
+        }
+        fn wrap_columns(&self, path: &TextPath, side_by_side: bool, row: Div) -> Div {
+            self.0.wrap_columns(path, side_by_side, row)
+        }
+        fn open_source(&self, block: &Block, path: &TextPath, style: &TextStyle) -> Option<AnyElement> {
+            self.0.open_source(block, path, style)
+        }
+        fn typed_math(&self, path: &TextPath) -> Option<&str> {
+            self.0.typed_math(path)
+        }
+        fn math_id(&self, path: &TextPath) -> String {
+            self.0.math_id(path)
+        }
+        fn wrap_math(&self, path: &TextPath, frame: Div) -> AnyElement {
+            self.0.wrap_math(path, frame)
+        }
+        fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
+            self.0.frontmatter(path, source, style)
+        }
+        fn wrap_footnote_def(&self, path: &TextPath, pill: Div) -> AnyElement {
+            self.0.wrap_footnote_def(path, pill)
+        }
+        fn diagram(
+            &self,
+            path: &TextPath,
+            kind: RawKind,
+            source: &str,
+            ctx: DrawCtx<'_>,
+            window: &mut Window,
+        ) -> Result<AnyElement, Option<String>> {
+            self.0.diagram(path, kind, source, ctx, window)
+        }
+        fn raw_parts(&self, path: &TextPath, kind: RawKind, style: &TextStyle) -> RawParts<'_> {
+            self.0.raw_parts(path, kind, style)
+        }
+        fn wrap_raw(&self, path: &TextPath, el: AnyElement) -> AnyElement {
+            self.0.wrap_raw(path, el)
+        }
+        fn wrap_node(&self, block: &Block, path: &TextPath, style: &TextStyle, el: AnyElement) -> AnyElement {
+            let (boxes, at) = (Rc::clone(self.1), path.clone());
+            let place = crate::mathedit::bounds_recorder(move |b| {
+                boxes.borrow_mut().insert(at.clone(), b);
+            });
+            div().relative().child(self.0.wrap_node(block, path, style, el)).child(place).into_any_element()
+        }
+    }
+
+    /// A note 600 px wide in the card of a link, or drawn by `editor`, and what it paints.
+    #[cfg(feature = "shot")]
+    struct Card {
+        doc: Document,
+        footnotes: Arc<FootnoteIndex>,
+        flats: Rc<RefCell<crate::linkpreview::PaintedFlats>>,
+        boxes: Boxes,
+        editor: Option<gpui::Entity<Editor>>,
+    }
+
+    #[cfg(feature = "shot")]
+    impl Card {
+        fn new(text: &str) -> Self {
+            let doc = Document::open(text);
+            let footnotes = Arc::new(FootnoteIndex::build(&doc));
+            Self { doc, footnotes, flats: Rc::default(), boxes: Rc::default(), editor: None }
+        }
+
+        /// Where the texts and the blocks are painted.
+        fn places(&self, cx: &App) -> [BTreeMap<TextPath, Bounds<Pixels>>; 2] {
+            let texts = match &self.editor {
+                Some(editor) => editor.read(cx).painted.iter().map(|(path, (at, _))| (path.clone(), *at)).collect(),
+                None => self.flats.borrow().rows.iter().map(|(path, at, ..)| (path.clone(), *at)).collect(),
+            };
+            [texts, self.boxes.borrow().clone()]
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    impl gpui::Render for Card {
+        fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let style = crate::editor::state_tests::test_style();
+            let (formulas, selection) = (Formulas::default(), Rc::default());
+            let (editor, peek) = (gpui::WeakEntity::new_invalid(), gpui::WeakEntity::new_invalid());
+            let card = crate::linkpreview::PreviewCard { selection: &selection, painted_flats: &self.flats, peek: &peek };
+            let preview = PreviewHost {
+                card: Some(card),
+                prop_unfolded: true,
+                ..PreviewHost::new(&self.doc, &formulas, "Note.md".as_ref(), &editor, None, Some(&self.footnotes))
+            };
+            let app: &App = cx;
+            let read = self.editor.as_ref().map(|this| EditorHost { ed: this.read(app), this });
+            let view: &dyn BlockHost = match &read {
+                Some(read) => read,
+                None => &preview,
+            };
+            let host = Placed(view, &self.boxes);
+            let blocks: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
+            let places = crate::sections::places(&blocks, f32::from(style.size));
+            let rows: Vec<_> = (0..blocks.len())
+                .map(|i| {
+                    let ctx = DrawCtx { style: &style, max_width: px(600.0), wrap: places[i].wrap_align, room: None };
+                    render_block(&host, blocks[i], &TextPath::top(i), ctx, window)
+                })
+                .collect();
+            div().w(px(600.0)).flex().flex_col().children(rows)
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_card_aligns_what_an_html_tag_centres() {
+        let mut cx = gpui::TestAppContext::single();
+        let (card, vcx) =
+            cx.add_window_view(|_, _| Card::new("<div align=\"center\">\n\n- item\n\nmid\n\n</div>\n\nside\n"));
+        vcx.simulate_resize(gpui::size(px(700.0), px(500.0)));
+        vcx.run_until_parked();
+        let flats = vcx.update(|_, cx| Rc::clone(&card.read(cx).flats));
+        let from_left = |path: TextPath| {
+            let flats = flats.borrow();
+            let (_, at, lay, _) = flats.rows.iter().find(|(p, ..)| *p == path).expect("the text is painted");
+            f32::from(at.origin.x + lay.rects(0..1)[0].origin.x)
+        };
+        let item = TextPath { steps: vec![Step::List(0, 0)], ..TextPath::top(1) };
+        assert!(from_left(item) > 200.0, "a text in a list in the tag");
+        assert!(from_left(TextPath::top(2)) > 200.0);
+        assert_eq!(from_left(TextPath::top(4)), 0.0);
+    }
+
+    #[cfg(feature = "shot")]
+    const EVERY_KIND: &str = r#"---
+title: Every kind
+tags: [one, two]
+url: https://example.com
+---
+
+## Heading
+
+A text with **bold**, `code`, $a + b$ and a note[^1], long enough that it takes more than a single line of the column it is in.
+
+<div align="center">
+
+A centred text.
+
+- a centred item
+
+> a centred quote
+
+</div>
+
+- item
+  - nested
+    - deeper
+
+  after the nested list
+- [ ] open
+- [x] done
+
+3. three
+
+   ```rust
+   let nested = 1;
+   ```
+4. four
+
+> Quoted.
+>
+> > Deeper, with a table:
+>
+> | a | b |
+> | --- | ---: |
+> | 1 | 2 |
+
+<details open>
+<summary>Unfolded</summary>
+
+Its body.
+
+- an item in it
+
+<details>
+<summary>Folded in it</summary>
+
+Not seen.
+
+</details>
+
+</details>
+
+<div class="columns">
+<div class="column" data-width="60%">
+
+The wide column.
+
+> A quote in it.
+
+</div>
+<div class="column" data-width="40%">
+
+The narrow column, whose text takes two lines or more in it.
+
+</div>
+</div>
+
+$$
+x^2 + y^2 = z^2
+$$
+
+```rust
+fn main() {}
+```
+
+| Name | Much longer name of a column |
+| :--- | :---: |
+| a cell | another **cell** |
+| short | a cell with $x$ in it |
+
+---
+
+### Last
+
+[^1]: The note.
+"#;
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_card_places_every_kind_of_block_as_read_does() {
+        let kinds: [(&str, fn(&Block) -> bool); 10] = [
+            ("front matter", |b| matches!(b, Block::Raw { kind: RawKind::FrontMatter, .. })),
+            ("list", |b| matches!(b, Block::List { .. })),
+            ("quote", |b| matches!(b, Block::Quote(_))),
+            ("fold", |b| matches!(b, Block::Details { .. })),
+            ("columns", |b| matches!(b, Block::Columns(_))),
+            ("formula", |b| matches!(b, Block::MathDisplay { .. })),
+            ("code", |b| matches!(b, Block::Raw { kind: RawKind::Code, .. })),
+            ("table", |b| matches!(b, Block::Raw { kind: RawKind::Table, .. })),
+            ("rule", |b| matches!(b, Block::Raw { kind: RawKind::Rule, .. })),
+            ("HTML", |b| matches!(b, Block::Raw { kind: RawKind::Html, .. })),
+        ];
+        let doc = Document::open(EVERY_KIND);
+        for (kind, is) in kinds {
+            assert!(doc.blocks.iter().any(|e| is(&e.block)), "the note has a {kind}");
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let mut drawn = |in_read: bool| {
+            let (view, vcx) = cx.add_window_view(|window, cx| {
+                let editor = in_read.then(|| {
+                    let editor = crate::editor::state_tests::test_editor("Note.md".into(), EVERY_KIND, cx);
+                    editor.update(cx, |e, cx| {
+                        e.prop_card.unfolded = true;
+                        e.set_mode(crate::modes::Mode::Read, window, cx);
+                    });
+                    editor
+                });
+                Card { editor, ..Card::new(EVERY_KIND) }
+            });
+            vcx.simulate_resize(gpui::size(px(700.0), px(4000.0)));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| view.read(cx).places(cx))
+        };
+        let read = drawn(true);
+        crate::trace::reset();
+        let card = drawn(false);
+        assert_eq!(crate::trace::miss_counts()[2], 0, "the card shows the texts Read laid out");
+
+        for (what, read, card) in [("text", &read[0], &card[0]), ("block", &read[1], &card[1])] {
+            assert_eq!(read.keys().collect::<Vec<_>>(), card.keys().collect::<Vec<_>>(), "every {what} is in both");
+            for (path, read) in read {
+                let card = &card[path];
+                let apart = [
+                    read.origin.x - card.origin.x,
+                    read.origin.y - card.origin.y,
+                    read.size.width - card.size.width,
+                    read.size.height - card.size.height,
+                ];
+                assert!(
+                    apart.iter().all(|d| f32::from(*d).abs() <= 0.5),
+                    "the {what} at {path:?}: {read:?} in Read, {card:?} in the card"
+                );
+            }
+        }
     }
 }

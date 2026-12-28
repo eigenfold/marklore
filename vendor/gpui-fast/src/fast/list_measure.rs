@@ -50,8 +50,7 @@ use sum_tree::{Bias, SumTree};
 use crate::geometry::Along as _;
 use crate::{
     App, AvailableSpace, Axis, Bounds, Count, Edges, ListItem, ListItemSummary,
-    ListMeasuringBehavior, ListOffset, PendingScroll, Pixels, RenderItemFn, StateInner, Window, px,
-    size,
+    ListMeasuringBehavior, ListOffset, Pixels, RenderItemFn, StateInner, Window, px, size,
 };
 
 /// How long a frame may spend measuring the items of a `measure_all` list that
@@ -176,17 +175,8 @@ pub(crate) fn defers_width_change(state: &mut StateInner) -> bool {
     }
     let old_items = state.items.clone();
 
-    // The item at the scroll top reflows too: keep the same fraction of it
-    // above the viewport, as `remeasure` does.
-    if let Some(anchor) = state.scroll_anchor
-        && anchor.pending.is_none()
-        && !anchor.provisional
-        && !anchor.pending_end
-        && let Some(fraction) = state.item_fraction(anchor.position, false, None)
-        && let Some(anchor) = state.scroll_anchor.as_mut()
-    {
-        anchor.pending = Some(PendingScroll::Proportional(fraction));
-    }
+    state.scroll_anchor = state.scroll_anchor.map(|anchor| state.reflowed(anchor));
+    state.held = state.held.map(|held| state.reflowed(held));
 
     state.items = SumTree::from_iter(
         old_items.iter().map(|item| ListItem::Unmeasured {

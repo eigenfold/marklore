@@ -1,11 +1,12 @@
 //! The pictures a note shows, found in its document model.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::columns;
 use crate::doc::Document;
-use crate::footnotes::{parse_footnote_def, parse_inline_footnote};
+use crate::footnotes::{FootnoteIndex, parse_inline_footnote};
 use crate::htmlmark::{parse_close_tag, parse_open_tag};
 use crate::images::{ImageSpec, parse_inline_image};
 use crate::model::{Block, Inline, RawKind};
@@ -22,9 +23,14 @@ pub struct NoteImage {
 
 /// The pictures of the note `text` in the order they are written: Markdown,
 /// reference style and HTML ones, wherever they stand (tables, quotes,
-/// columns, folds, footnotes). One written inside code is text, no picture.
+/// columns, folds, footnotes). One written inside code is text, no picture, and
+/// neither is one in a footnote definition that no reference leads to.
 pub fn note_images(text: &str) -> Vec<NoteImage> {
     let doc = Document::open(text);
+    let footnotes = FootnoteIndex::build(&doc);
+    // One written in a line of text stands behind the one it is in.
+    let shown: HashMap<usize, &[Block]> =
+        footnotes.entries.iter().rev().map(|entry| (entry.def_block, &entry.blocks[..])).collect();
     with_ref_defs_arc(doc.ref_defs_arc(), || {
         let mut finder = Finder {
             text,
@@ -37,7 +43,7 @@ pub fn note_images(text: &str) -> Vec<NoteImage> {
             nest: Nest::default(),
             images: Vec::new(),
         };
-        for slot in doc.slots() {
+        for (ix, slot) in doc.slots().iter().enumerate() {
             let start = slot.span.start;
             finder.at = finder.at.max(start);
             finder.end = slot.span.end;
@@ -45,7 +51,11 @@ pub fn note_images(text: &str) -> Vec<NoteImage> {
                 .into_iter()
                 .map(|tail| start + tail.start..start + tail.end)
                 .collect();
-            finder.read(slot.node.clone());
+            // A definition is one of the note itself; elsewhere it is source.
+            match (&slot.node, shown.get(&ix)) {
+                (Block::Raw { kind: RawKind::Other, .. }, Some(content)) => finder.definition(content),
+                (node, _) => finder.read(vec![Part::Block(node.clone())]),
+            }
         }
         finder.images
     })
@@ -148,8 +158,15 @@ struct Finder<'t> {
 }
 
 impl Finder<'_> {
-    fn read(&mut self, block: Block) {
-        let mut parts = vec![Part::Block(block)];
+    /// The text of a footnote, which is read as a note of its own.
+    fn definition(&mut self, content: &[Block]) {
+        let nest = self.nest.definition().unwrap_or(self.nest);
+        let parts = self.within(nest, blocks(content.iter().cloned()));
+        self.read(parts.into_iter().rev().collect());
+    }
+
+    /// Reads `parts`, the last one first.
+    fn read(&mut self, mut parts: Vec<Part>) {
         while let Some(part) = parts.pop() {
             let inside = match part {
                 Part::Block(block) => self.block(block),
@@ -217,14 +234,7 @@ impl Finder<'_> {
                     return self.within(nest, blocks(children));
                 }
             }
-            RawKind::Other => {
-                if let Some(nest) = self.nest.definition()
-                    && let Some((_, children)) = parse_footnote_def(source)
-                {
-                    return self.within(nest, blocks(children));
-                }
-            }
-            RawKind::FrontMatter | RawKind::Code | RawKind::Rule | RawKind::IndexRun => {}
+            RawKind::Other | RawKind::FrontMatter | RawKind::Code | RawKind::Rule | RawKind::IndexRun => {}
         }
         self.place(source);
         Vec::new()
@@ -338,7 +348,8 @@ fn line_breaks(text: &str) -> usize {
 
 /// The end of `source` when it stands at `at`, allowing for what the model
 /// leaves out: the indent and `>` a list or quote puts before every line, and
-/// the backslash before a `|` in a table.
+/// the backslash before a `|` in a table. A `>` that `source` has itself at the
+/// start of a line is the last there.
 fn match_end(text: &[u8], mut at: usize, source: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < source.len() {
@@ -346,10 +357,18 @@ fn match_end(text: &[u8], mut at: usize, source: &[u8]) -> Option<usize> {
             if !text.get(at)?.is_ascii_whitespace() {
                 return None;
             }
+            let mut lines = 0;
             while source[i].is_ascii_whitespace() {
+                lines += usize::from(source[i] == b'\n');
                 i += 1; // `source` does not end in whitespace
             }
-            while text.get(at).is_some_and(|&b| b.is_ascii_whitespace() || (b == b'>' && source[i] != b'>')) {
+            let own = quote_marks(&source[i..]);
+            while let Some(&b) = text.get(at) {
+                let before_the_line = b == b'>' && (lines > 0 || quote_marks(&text[at..]) > own);
+                if !before_the_line && !b.is_ascii_whitespace() {
+                    break;
+                }
+                lines = lines.saturating_sub(usize::from(b == b'\n'));
                 at += 1;
             }
         } else if text.get(at) == Some(&source[i]) {
@@ -363,6 +382,11 @@ fn match_end(text: &[u8], mut at: usize, source: &[u8]) -> Option<usize> {
         }
     }
     Some(at)
+}
+
+/// How many `>` the line `text` starts with has in front.
+fn quote_marks(text: &[u8]) -> usize {
+    text.iter().take_while(|&&b| matches!(b, b' ' | b'\t' | b'>')).filter(|&&b| b == b'>').count()
 }
 
 #[cfg(test)]
@@ -609,11 +633,12 @@ $![x](a.png)$
     #[test]
     fn columns_and_quotes_are_read_as_deep_as_the_note_reads_them() {
         let link = "[词](u \"![甲](a.png)\")\n![甲](a.png)\n";
-        let columns = |depth: usize| {
-            (0..depth).fold(link.to_owned(), |body, _| {
+        let within = |depth: usize, body: String| {
+            (0..depth).fold(body, |body, _| {
                 format!("<div class=\"columns\">\n<div class=\"column\">\n{body}</div>\n</div>\n")
             })
         };
+        let columns = |depth: usize| within(depth, link.to_owned());
         let quotes = |depth: usize| -> String {
             columns(1).lines().map(|line| format!("{}{line}\n", "> ".repeat(depth))).collect()
         };
@@ -621,13 +646,43 @@ $![x](a.png)$
         assert_eq!(found(&columns(most_columns)), [image(2 * most_columns + 2, "a.png", "甲")]);
         assert_eq!(found(&quotes(most_quotes)), [image(4, "a.png", "甲")]);
         // A footnote definition is read as a note of its own.
-        let noted: String = quotes(most_quotes).lines().map(|line| format!("    {line}\n")).collect();
-        assert_eq!(found(&format!("Text[^1]\n\n[^1]: Note\n\n{noted}")), [image(8, "a.png", "甲")]);
+        let noted = |body: String| -> String {
+            let lines: String = body.lines().map(|line| format!("    {line}\n")).collect();
+            format!("Text[^1]\n\n[^1]: Note\n\n{lines}")
+        };
+        assert_eq!(found(&noted(quotes(most_quotes))), [image(8, "a.png", "甲")]);
+        // One in a column is no footnote; what follows it has its own line.
+        let inside = within(1, noted(columns(1)));
+        assert_eq!(
+            found(&format!("{inside}\n![甲](a.png)\n")),
+            [image(inside.lines().count() + 2, "a.png", "甲")]
+        );
         // One deeper stays source, and what follows it has its own line.
         for deeper in [columns(most_columns + 1), quotes(most_quotes + 1), columns(200), quotes(200)] {
             let line = deeper.lines().count() + 2;
             assert_eq!(found(&format!("{deeper}\n![乙](b.png)\n")), [image(line, "b.png", "乙")]);
         }
+    }
+
+    #[test]
+    fn only_a_footnote_that_is_shown_has_pictures() {
+        assert!(found("Text\n\n[^a]: ![x](a.png)\n").is_empty());
+        // The first of two with one name is the one shown, and one that only
+        // a shown one leads to is shown too.
+        assert_eq!(
+            found("Text[^a]\n\n[^c]: ![z](c.png)\n\n[^a]: ![x](a.png)[^b]\n\n[^a]: ![y](a.png)\n\n[^b]: ![w](a.png)\n"),
+            [image(5, "a.png", "x"), image(9, "a.png", "w")]
+        );
+    }
+
+    #[test]
+    fn a_line_that_starts_with_a_quote_mark_of_its_own_is_found() {
+        // The definition is no footnote in a quote; its code starts with `>`.
+        assert_eq!(found("> [^a]: ![x](a.png)\n>     >q\n>\n> ![x](a.png)\n"), [image(4, "a.png", "x")]);
+        assert_eq!(
+            found("> ```\n> ![x](a.png)\n>\n> > q\n> ```\n>\n> ![x](a.png)\n"),
+            [image(7, "a.png", "x")]
+        );
     }
 
     #[test]

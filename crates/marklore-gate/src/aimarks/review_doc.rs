@@ -851,15 +851,18 @@ fn rows_of_list(
                 let (b, a) = sides(row);
                 for &c in changes {
                     let edits::Piece { old, new } = &hunks[c];
-                    if within(before, b, old, &after.text[new.clone()]) {
+                    let in_old = within(before, b, old, &after.text[new.clone()]);
+                    let in_new = within(after, a, new, &before.text[old.clone()]);
+                    if in_old || in_new {
+                        own.push(c);
+                    }
+                    if in_old && !old.is_empty() {
                         old_text.push(c);
                     }
-                    if within(after, a, new, &before.text[old.clone()]) {
+                    if in_new && !new.is_empty() {
                         new_text.push(c);
                     }
                 }
-                merge_sorted_unique(&mut own, &old_text);
-                merge_sorted_unique(&mut own, &new_text);
                 if own.is_empty() {
                     own.extend(changes.iter().copied().min_by_key(|&c| distance(row, c)));
                 }
@@ -1638,7 +1641,11 @@ pub(crate) fn build_revise_doc(
         }
     }
     let all_rejected = |changes: &[usize]| aggregate_state(changes, states) == Some(ChangeState::Rejected);
-    let side_rejected = |own: &[usize], other: &[usize]| all_rejected(if own.is_empty() { other } else { own });
+    // A side takes the answer of the changes its text comes from; a side with none of its own (text
+    // that was only split, joined or moved) that of the other side, then that of all the row tells.
+    let side_rejected = |own: &[usize], other: &[usize], all: &[usize]| {
+        all_rejected([own, other, all].into_iter().find(|from| !from.is_empty()).unwrap_or_default())
+    };
     // A change with an answer, which the row it leads to tells.
     let answered = |c: usize| {
         states.get(c).copied().filter(|&state| state != ChangeState::Pending).map(|state| (c, state))
@@ -1646,8 +1653,8 @@ pub(crate) fn build_revise_doc(
 
     for g in &groups {
         let st = aggregate_state(&g.changes, states);
-        let del_rejected = side_rejected(&g.old_text, &g.new_text);
-        let add_rejected = side_rejected(&g.new_text, &g.old_text);
+        let del_rejected = side_rejected(&g.old_text, &g.new_text, &g.changes);
+        let add_rejected = side_rejected(&g.new_text, &g.old_text, &g.changes);
         let kind = group_kind(&g.changes, &change_kinds);
         let badge = g.changes.first().copied().and_then(answered);
 
@@ -1693,7 +1700,7 @@ pub(crate) fn build_revise_doc(
                             mark_places(
                                 &mut after_doc,
                                 places,
-                                &add_mark(colors, side_rejected(&row.new_text, &row.old_text)),
+                                &add_mark(colors, side_rejected(&row.new_text, &row.old_text, &row.changes)),
                             );
                         }
                         rows
@@ -1735,8 +1742,8 @@ pub(crate) fn build_revise_doc(
                     let marks = |row: usize| {
                         let row = &rows[row];
                         (
-                            del_mark(colors, side_rejected(&row.old_text, &row.new_text)),
-                            add_mark(colors, side_rejected(&row.new_text, &row.old_text)),
+                            del_mark(colors, side_rejected(&row.old_text, &row.new_text, &row.changes)),
+                            add_mark(colors, side_rejected(&row.new_text, &row.old_text, &row.changes)),
                         )
                     };
                     merge_items(old, new, &pairs, b_refs, a_refs, &marks)
@@ -2728,6 +2735,69 @@ mod tests {
         let styles = styles_at(&doc.doc, &item(1));
         assert!(styles.contains(colors().del_rejected_bg_hex), "{styles}");
         assert!(styles.contains(colors().add_bg_hex), "{styles}");
+    }
+
+    /// Every style a review shows, whichever kind of row it is in.
+    fn all_styles(revise: &ReviseDoc) -> String {
+        let of = |doc: &Document, block: usize| -> String {
+            doc.places_in(block).iter().filter(|p| doc.flat(p).is_some()).map(|p| styles_at(doc, p)).collect()
+        };
+        let whole = |doc: &Document| -> String { (0..doc.blocks.len()).map(|b| of(doc, b)).collect() };
+        revise
+            .rows
+            .iter()
+            .map(|row| match row {
+                ReviseRow::Block { block_ix, .. } => of(&revise.doc, *block_ix),
+                ReviseRow::ChangedBlock { before_doc, after_doc, .. } => whole(before_doc) + &whole(after_doc),
+                ReviseRow::DeletedBlock { doc, .. } => whole(doc),
+            })
+            .collect()
+    }
+
+    /// Text that was only split, joined or said once more has no change of its own on either
+    /// side: it takes the answer of the change it belongs to.
+    #[test]
+    fn text_without_a_change_of_its_own_takes_the_answer_of_its_row() {
+        for (before, edit) in [
+            ("第一段。第二段。\n", ("第一段。第二段。", "第一段。\n\n第二段。")),
+            ("第一段。\n\n第二段。\n", ("第一段。\n\n第二段。", "第一段。第二段。")),
+            ("- [ ] B\n- [x] A\n", ("- [ ] B\n- [x] A", "- [ ] C\n- [x] A\n- [x] A")),
+        ] {
+            let pending = all_styles(&reviewed(before, &[edit], &[ChangeState::Pending]).0);
+            assert!(pending.contains(colors().add_bg_hex) || pending.contains(colors().del_bg_hex), "{edit:?}: {pending}");
+            let styles = all_styles(&reviewed(before, &[edit], &[ChangeState::Rejected]).0);
+            assert!(
+                !styles.contains(colors().add_bg_hex) && !styles.contains(colors().del_bg_hex),
+                "{edit:?}: {styles}"
+            );
+        }
+    }
+
+    /// Words put in and words taken out of one item each have the colour of their own answer.
+    #[test]
+    fn an_addition_and_a_removal_in_one_item_keep_their_own_answers() {
+        let edits = [("周一", "周一上午"), ("完整初稿", "初稿")];
+        let path = TextPath { steps: vec![Step::List(0, 0)], ..TextPath::top(0) };
+        let styles = |states: [ChangeState; 2]| styles_at(&reviewed("- 周一提交完整初稿\n", &edits, &states).0.doc, &path);
+        let c = colors();
+        let first = styles([ChangeState::Rejected, ChangeState::Pending]);
+        assert!(first.contains(c.dropped_bg_hex) && !first.contains(c.add_bg_hex), "{first}");
+        assert!(first.contains(c.del_bg_hex), "{first}");
+        let second = styles([ChangeState::Pending, ChangeState::Rejected]);
+        assert!(second.contains(c.add_bg_hex) && !second.contains(c.del_bg_hex), "{second}");
+        assert!(second.contains(c.del_rejected_bg_hex), "{second}");
+    }
+
+    /// Nor do blank lines between two paragraphs of one item belong to either of them.
+    #[test]
+    fn a_blank_line_between_paragraphs_of_an_item_does_not_colour_them() {
+        let (doc, _) = reviewed(
+            "- one\n\n  more\n",
+            &[("on", "un"), ("e\n\n", "e\n\n\n")],
+            &[ChangeState::Rejected, ChangeState::Pending],
+        );
+        let styles = styles_at(&doc.doc, &TextPath { steps: vec![Step::List(0, 0)], ..TextPath::top(0) });
+        assert!(styles.contains(colors().dropped_bg_hex) && !styles.contains(colors().add_bg_hex), "{styles}");
     }
 
     /// Blank lines between nested items at any depth belong to no item's text.

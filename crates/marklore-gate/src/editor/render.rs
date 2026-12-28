@@ -1,4 +1,281 @@
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use gpui::{Div, TextAlign};
+use marklore_core::details::Fold;
+use marklore_core::footnotes::FootnoteIndex;
+use marklore_core::images::ImageAlign;
+
 use super::*;
+use crate::blockdraw::{BlockHost, DetailsFrame, DrawCtx, FoldOwner, RawParts};
+use crate::linkpreview::PreviewHost;
+
+/// The editor as a view of `blockdraw`: its texts take the caret, its folds and
+/// boxes change the note, and what is open or selected is drawn so.
+#[derive(Clone, Copy)]
+pub(crate) struct EditorHost<'a> {
+    pub(crate) ed: &'a Editor,
+    pub(crate) this: &'a Entity<Editor>,
+}
+
+impl EditorHost<'_> {
+    /// A press on a block that is no text.
+    fn press_atom(&self, path: &TextPath) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + use<> {
+        let (editor, path, paint_rev) = (self.this.clone(), path.clone(), self.ed.doc_rev);
+        move |ev, window, cx| {
+            cx.stop_propagation();
+            editor.update(cx, |e, cx| {
+                if !e.preview_hit_is_stale(paint_rev) {
+                    e.press_atom_block(&path, ev, window, cx);
+                }
+            });
+        }
+    }
+
+    /// Whether the columns or images at `path` can be moved and resized.
+    fn arranges_images(&self, path: &TextPath) -> bool {
+        path.steps.is_empty() && path.cell.is_none() && self.ed.image_editing()
+    }
+}
+
+impl BlockHost for EditorHost<'_> {
+    fn doc(&self) -> &Document {
+        &self.ed.doc
+    }
+
+    fn formulas(&self) -> &Formulas {
+        &self.ed.formulas
+    }
+
+    fn footnotes(&self) -> Option<&Arc<FootnoteIndex>> {
+        Some(&self.ed.footnotes)
+    }
+
+    fn is_read(&self) -> bool {
+        self.ed.modes.is_read()
+    }
+
+    fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement {
+        let text = TextBlock::new(self.this.clone(), path.clone(), style).aligned(align).with_image_align(image_align);
+        let el = self.ed.with_inline_pop(path, text.into_any_element());
+        // A click on the summary of a fold opens it where nothing is edited.
+        if !self.ed.editable && path.steps.last() == Some(&Step::Details(0)) {
+            return div().w_full().cursor_pointer().child(el).into_any_element();
+        }
+        el
+    }
+
+    fn task_box(&self, list_path: &TextPath, item_ix: usize, done: bool, face: Div, window: &mut Window) -> AnyElement {
+        self.ed.wrap_task_box(self.this, list_path, item_ix, done, face, window)
+    }
+
+    fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
+        let Self { ed, this } = *self;
+        let paint_rev = ed.doc_rev;
+        let images_in_reach = path.cell.is_none()
+            && path.steps.iter().all(|step| matches!(step, Step::Details(_)))
+            && ed.image_editing();
+        let on_rows = images_in_reach.then(|| {
+            let (sink, fold) = (ed.img_edit.hits.clone(), path.clone());
+            Box::new(move |rows: &[Bounds<Pixels>]| sink.record_fold(fold.clone(), rows)) as Box<dyn Fn(&[Bounds<Pixels>])>
+        });
+        let (editor, fold_path) = (this.clone(), path.clone());
+        DetailsFrame {
+            key: format!("details:{}:{path:?}", this.entity_id()),
+            style,
+            folded: fold.folded,
+            active: ed.editable && crate::detailsedit::caret_in_details(&ed.caret.path, path),
+            on_toggle: Some(Rc::new(move |_, cx| {
+                editor.update(cx, |e, cx| {
+                    if !e.preview_hit_is_stale(paint_rev) {
+                        e.toggle_fold(&fold_path, cx);
+                    }
+                });
+            })),
+            marker_hits: Some((ed.fold_hits.clone(), path.clone())),
+            motion: Some((FoldOwner { owner: this.entity_id(), doc_rev: paint_rev }, path.clone())),
+            on_rows,
+        }
+    }
+
+    fn code_height_cap(&self, path: &TextPath, source: &str, font_px: f32) -> Option<f32> {
+        crate::rawdraw::codetoolbar::code_drawn_height_cap(self.ed, self.this.entity_id(), path, source, font_px)
+    }
+
+    fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
+        if !self.arranges_images(path) {
+            return None;
+        }
+        self.ed.img_edit.hits.column_preview(path.block)
+    }
+
+    fn wrap_columns(&self, path: &TextPath, side_by_side: bool, row: Div) -> Div {
+        if !self.arranges_images(path) {
+            return row;
+        }
+        let (sink, block) = (self.ed.img_edit.hits.clone(), path.block);
+        row.on_children_prepainted(move |boxes, _, _| sink.record_columns(block, boxes, side_by_side))
+    }
+
+    fn open_source(&self, block: &Block, path: &TextPath, style: &TextStyle) -> Option<AnyElement> {
+        let Self { ed, this } = *self;
+        match block {
+            Block::MathDisplay { tex } => ed.render_edited_math(this, path, tex),
+            Block::Raw { kind: RawKind::FrontMatter, source } if ed.prop_card.source_open == Some(path.block) => {
+                Some(ed.render_frontmatter_source(this, path, source, style))
+            }
+            Block::Raw { kind: RawKind::Html | RawKind::Other, source }
+                if ed.raw_block_open.as_ref() == Some(path) && !ed.doc.is_html_image_line(path) =>
+            {
+                Some(ed.render_open_raw_block(this, path, source))
+            }
+            _ => None,
+        }
+    }
+
+    fn typed_math(&self, path: &TextPath) -> Option<&str> {
+        self.ed.display_preview(path)
+    }
+
+    fn math_id(&self, path: &TextPath) -> String {
+        format!("math:{}:{path:?}", self.ed.table_hits.scope_id())
+    }
+
+    fn wrap_math(&self, path: &TextPath, frame: Div) -> AnyElement {
+        self.ed.wrap_math_display(self.this, path, frame)
+    }
+
+    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
+        crate::propcard::PropCardRoot {
+            ed: self.this.clone(),
+            block_ix: path.block,
+            source: source.to_string(),
+            style: style.clone(),
+        }
+        .into_any_element()
+    }
+
+    fn wrap_footnote_def(&self, path: &TextPath, pill: Div) -> AnyElement {
+        pill.when(self.ed.editable, |d| d.cursor_pointer())
+            .on_mouse_down(MouseButton::Left, self.press_atom(path))
+            .into_any_element()
+    }
+
+    fn diagram(
+        &self,
+        path: &TextPath,
+        kind: RawKind,
+        source: &str,
+        ctx: DrawCtx<'_>,
+        window: &mut Window,
+    ) -> Result<AnyElement, Option<String>> {
+        self.ed.render_diagram(self.this, path, kind, source, ctx.max_width, window)
+    }
+
+    fn raw_parts(&self, path: &TextPath, kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
+        let Self { ed, this } = *self;
+        let mut images = ed.image_context(path.block);
+        if self.arranges_images(path) {
+            images.layout = Some(marklore_core::imglayout::ImagePlace {
+                line: marklore_core::imglayout::ImageLine::top(path.block),
+                index: 0,
+            });
+        }
+        RawParts {
+            images: Some(Cow::Owned(images)),
+            hits: ed.find_raw_hits(path),
+            marks: ed.ai_marks.raw.get(path).map(|spans| crate::rawdraw::RawMarksCtx {
+                spans,
+                editor: this.clone(),
+                popup: ed.ai_marks.popup.clone(),
+                rects: ed.ai_marks.raw_rects.clone(),
+                pressed: ed.ai_marks.pressed_raw.clone(),
+                has_dialog: ed.shell_modal_open || ed.modal_dialog.is_some(),
+            }),
+            table_hits: Some(&ed.table_hits),
+            note: ed.note_table(path),
+            pins: (kind == RawKind::Table).then(|| ed.table_pins_for(path)),
+            cells: ed.cell_renderer(this, path),
+            code: ed.code_renderer(this, path),
+            html_select: ed.html_select_ctx(this, path),
+        }
+    }
+
+    fn wrap_raw(&self, path: &TextPath, el: AnyElement) -> AnyElement {
+        self.ed.wrap_clickable_raw_html(self.this, path, el)
+    }
+
+    /// The selection over the block, and the caret beside it.
+    fn wrap_node(&self, block: &Block, path: &TextPath, style: &TextStyle, el: AnyElement) -> AnyElement {
+        use crate::quoteedit::{AtomSelVisual, paint_atom_sel_overlay};
+        let ed = self.ed;
+        let accent = crate::theme::palette().accent;
+        let el = match ed.quote_gap {
+            Some((ix, after)) if matches!(block, Block::Quote(_)) && path.steps.is_empty() && ix == path.block => {
+                let bar = div().w_full().h(px(2.0)).bg(accent);
+                let col = div().w_full().flex().flex_col().gap(px(4.0));
+                let col = if after { col.child(el).child(bar) } else { col.child(bar).child(el) };
+                col.into_any_element()
+            }
+            _ => el,
+        };
+        let columns = matches!(block, Block::Columns(_));
+        let is_text_shell = matches!(block, Block::Paragraph(_) | Block::Heading { .. } | Block::List { .. } | Block::Quote(_) | Block::Details { .. })
+            || ed.doc.is_html_image_line(path);
+        let core = if ((is_text_shell || columns) && !ed.node_covers(path))
+            || ed.is_math_open(path)
+            || ed.raw_block_open.as_ref() == Some(path)
+            || ed.prop_card.source_open == Some(path.block)
+            || ed.is_diagram_open(path)
+        {
+            el
+        } else if is_text_shell {
+            div().relative().bg(style.selection).child(el).into_any_element()
+        } else {
+            let visual = ed.atom_sel_visual(path);
+            if columns {
+                div().relative().child(el).children(paint_atom_sel_overlay(visual, accent, style.selection)).into_any_element()
+            } else if ed.doc.is_code(path) && !ed.is_diagram_block(path) {
+                div().relative().when(visual != AtomSelVisual::None, |d| d.bg(style.selection)).child(el).into_any_element()
+            } else {
+                let mut wrap = div().relative();
+                if matches!(block, Block::Raw { kind: RawKind::Rule, .. }) {
+                    wrap = wrap.on_mouse_down(MouseButton::Left, self.press_atom(path));
+                }
+                if !ed.doc.is_math_display(path)
+                    && (ed.is_selectable_atom(path) || ed.note_table(path).is_some_and(|table| table.cells.is_some()))
+                {
+                    let (hits, hit_path) = (ed.math_edit.atom_hits.clone(), path.clone());
+                    wrap = wrap.child(crate::mathedit::bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))));
+                }
+                let overlay = if visual == AtomSelVisual::Covered && ed.doc.raw_html_has_text_slots(path) {
+                    AtomSelVisual::None
+                } else {
+                    visual
+                };
+                wrap.child(el).children(paint_atom_sel_overlay(overlay, accent, style.selection)).into_any_element()
+            }
+        };
+        match &ed.block_gap {
+            Some((gap_path, after)) if ed.editable && gap_path == path => div()
+                .relative()
+                .w_full()
+                .child(core)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(style.caret)
+                        .when(!after, |d| d.top(px(-3.0)))
+                        .when(*after, |d| d.bottom(px(-3.0))),
+                )
+                .into_any_element(),
+            _ => core,
+        }
+    }
+}
 
 impl Editor {
     pub(super) fn estimate_note_heights(&self) -> Vec<Pixels> {
@@ -53,264 +330,6 @@ impl Editor {
         .then(|| (font_px, self.places.clone()))
     }
 
-    fn text_block(&self, this: &Entity<Editor>, path: TextPath, style: TextStyle) -> AnyElement {
-        let el = TextBlock::new(this.clone(), path.clone(), style)
-            .aligned(crate::rawdraw::html::wrap_text_align())
-            .into_any_element();
-        self.with_inline_pop(&path, el)
-    }
-
-    /// A list as `rich.css` lays it out: items indented 1.6 em, 0.35 em
-    /// apart; the marker hangs in that indent (disc, circle, square by depth).
-    fn render_list(
-        &self,
-        this: &Entity<Editor>,
-        items: &[ListItem],
-        start: Option<u64>,
-        mark: char,
-        base: &TextPath,
-        max_width: Pixels,
-        window: &mut Window,
-    ) -> AnyElement {
-        let n = f32::from(self.style.size);
-        let rs = crate::settings::current().reading_style;
-        let nesting = base.steps.iter().filter(|s| matches!(s, Step::List(_, _))).count();
-        let child_max_w = crate::blockdraw::nested_width(max_width, px(1.6 * n));
-        let mut col = div().flex().flex_col();
-        for (i, item) in items.iter().enumerate() {
-            // As Electron draws them: ink markers, numbers always "N." (CSS
-            // `decimal`, whatever the source's `.` or `)`), a task's box in
-            // place of the bullet.
-            let _ = mark;
-            let marker = match (item.task, start) {
-                (Some(done), _) => self.task_box(this, base, i, done, window),
-                (None, Some(k)) => format!("{}.", k + i as u64).into_any_element(),
-                (None, None) => ["•", "◦", "▪"][nesting.min(2)].into_any_element(),
-            };
-            let mut body = div().flex().flex_col().flex_1().min_w_0();
-            let child_wraps = marklore_core::rawview::block_wrapper_aligns(&item.blocks, crate::rawdraw::html::wrap_align());
-            for (c, b) in item.blocks.iter().enumerate() {
-                let mut p = base.clone();
-                p.steps.push(Step::List(i, c));
-                let gap = if c == 0 { 0.0 } else { crate::sections::list_child_gap(&item.blocks[c - 1], b, rs, n) };
-                let el = crate::rawdraw::html::with_wrap_align(child_wraps[c], || {
-                    self.render_block_node(this, b, &p, child_max_w, window)
-                });
-                body = body.child(div().pt(px(gap)).child(el));
-            }
-            let line = px(n * self.style.line_height);
-            col = col.child(
-                div()
-                    .pt(px(if i == 0 { 0.0 } else { crate::sections::list_item_gap(&items[i - 1], item, rs, n) }))
-                    .flex()
-                    .flex_row()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(1.6 * n))
-                            .h(line)
-                            .pr(px(0.35 * n))
-                            .flex()
-                            .items_center()
-                            .when(item.task.is_none(), |d| d.justify_end())
-                            .when(item.task.is_some(), |d| d.pl(px((0.18 * n).max(2.0))))
-                            .font(self.style.font.clone())
-                            .text_color(self.style.color)
-                            .child(marker),
-                    )
-                    .child(body),
-            );
-        }
-        col.into_any_element()
-    }
-
-    pub(crate) fn render_block_node(
-        &self,
-        this: &Entity<Editor>,
-        block: &Block,
-        path: &TextPath,
-        max_width: Pixels,
-        window: &mut Window,
-    ) -> AnyElement {
-        let el = self.render_leaf(this, block, path, max_width, window);
-        let visual = self.atom_sel_visual(path);
-        let is_text_shell = matches!(block, Block::Paragraph(_) | Block::Heading { .. } | Block::List { .. } | Block::Quote(_) | Block::Details { .. })
-            || self.doc.is_html_image_line(path);
-        let core = if (is_text_shell && !self.node_covers(path))
-            || (matches!(block, Block::Columns(_)) && !self.node_covers(path))
-            || self.is_math_open(path) || self.raw_block_open.as_ref() == Some(path) || self.prop_card.source_open == Some(path.block) || self.is_diagram_open(path)
-        {
-            el
-        } else if matches!(block, Block::Columns(_)) {
-            div().relative().child(el).children(crate::quoteedit::paint_atom_sel_overlay(visual, crate::theme::palette().accent, self.style.selection)).into_any_element()
-        } else {
-            let paint_rev = self.doc_rev;
-            let mut wrap = div().relative();
-            if is_text_shell {
-                if self.node_covers(path) { wrap = wrap.bg(self.style.selection); }
-                wrap.child(el).into_any_element()
-            } else if self.doc.is_code(path) && !self.is_diagram_block(path) {
-                if visual != crate::quoteedit::AtomSelVisual::None { wrap = wrap.bg(self.style.selection); }
-                wrap.child(el).into_any_element()
-            } else {
-                if matches!(block, Block::Raw { kind: RawKind::Rule, .. }) {
-                    let (editor, path) = (this.clone(), path.clone());
-                    wrap = wrap.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-                        editor.update(cx, |e, cx| if !e.preview_hit_is_stale(paint_rev) { e.press_atom_block(&path, ev, window, cx); });
-                        cx.stop_propagation();
-                    });
-                }
-                if !self.doc.is_math_display(path)
-                    && (self.is_selectable_atom(path) || self.note_table(path).is_some_and(|table| table.cells.is_some()))
-                {
-                    let (hits, hit_path) = (self.math_edit.atom_hits.clone(), path.clone());
-                    wrap = wrap.child(crate::mathedit::bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))));
-                }
-                let overlay = if visual == crate::quoteedit::AtomSelVisual::Covered && self.doc.raw_html_has_text_slots(path) {
-                    crate::quoteedit::AtomSelVisual::None
-                } else {
-                    visual
-                };
-                wrap.child(el).children(crate::quoteedit::paint_atom_sel_overlay(overlay, crate::theme::palette().accent, self.style.selection)).into_any_element()
-            }
-        };
-        let gap_side = self
-            .editable
-            .then_some(())
-            .and(self.block_gap.as_ref())
-            .and_then(|(gp, after)| (gp == path).then_some(*after));
-        match gap_side {
-            Some(after) => div()
-                .relative()
-                .w_full()
-                .child(core)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.0))
-                        .bg(self.style.caret)
-                        .when(!after, |d| d.top(px(-3.0)))
-                        .when(after, |d| d.bottom(px(-3.0))),
-                )
-                .into_any_element(),
-            None => core,
-        }
-    }
-
-    fn render_leaf(
-        &self,
-        this: &Entity<Editor>,
-        block: &Block,
-        path: &TextPath,
-        max_width: Pixels,
-        window: &mut Window,
-    ) -> AnyElement {
-        let s = &self.style;
-        match block {
-            Block::Paragraph(_) => self.text_block(this, path.clone(), s.clone()),
-            Block::Heading { level, .. } => self.text_block(this, path.clone(), s.heading(*level)),
-            Block::List { start, marker, items, .. } => self.render_list(this, items, *start, *marker, path, max_width, window),
-            Block::MathDisplay { tex } => self.render_math_display(this, path, tex, max_width),
-            Block::Quote(children) => self.render_quote_block(this, children, path, max_width, window),
-            Block::Details { fold, children } => self.render_details_block(this, fold, children, path, max_width, window),
-            Block::Columns(cols) => self.render_columns_block(this, cols, path, max_width, window),
-            Block::Raw { kind: marklore_core::RawKind::Html, source }
-                if marklore_core::imglayout::html_image_line_inlines(source).is_some() =>
-            {
-                let align = marklore_core::imglayout::html_image_line_inlines(source).and_then(|(_, a)| a);
-                crate::textblock::TextBlock::new(this.clone(), path.clone(), s.clone())
-                    .with_image_align(align)
-                    .into_any_element()
-            }
-            Block::Raw { kind: marklore_core::RawKind::FrontMatter, source }
-                if self.prop_card.source_open == Some(path.block) =>
-            {
-                self.render_frontmatter_source(this, path, source, s)
-            }
-            Block::Raw { kind: marklore_core::RawKind::FrontMatter, source } => crate::propcard::PropCardRoot {
-                ed: this.clone(),
-                block_ix: path.block,
-                source: source.to_string(),
-                style: s.clone(),
-            }
-            .into_any_element(),
-            Block::Raw { kind: marklore_core::RawKind::Other, source }
-                if self.raw_block_open.as_ref() == Some(path)
-                    || marklore_core::footnotes::is_footnote_def_source(source) =>
-            {
-                self.render_footnote_def_block(this, path, source)
-            }
-            Block::Raw { kind: marklore_core::RawKind::Html, source }
-                if self.raw_block_open.as_ref() == Some(path) =>
-            {
-                self.render_open_raw_block(this, path, source)
-            }
-            Block::Raw { kind: marklore_core::RawKind::IndexRun, .. } => div().into_any_element(),
-            Block::Raw { kind, source } => {
-                // A Mermaid block drawn as a diagram, or its source with
-                // Electron's error line under it (`diagram_view.rs`).
-                let diagram_error = match self.render_diagram(this, path, *kind, source, max_width, window) {
-                    Ok(drawn) => return drawn,
-                    Err(error) => error,
-                };
-                let mut images = self.image_context(path.block);
-                if path.steps.is_empty() && path.cell.is_none() && images.hits.is_some() {
-                    images.layout = Some(marklore_core::imglayout::ImagePlace {
-                        line: marklore_core::imglayout::ImageLine::top(path.block),
-                        index: 0,
-                    });
-                }
-                let raw_marks = self.ai_marks.raw.get(path).map(|spans| crate::rawdraw::RawMarksCtx {
-                    spans,
-                    editor: this.clone(),
-                    popup: self.ai_marks.popup.clone(),
-                    rects: self.ai_marks.raw_rects.clone(),
-                    pressed: self.ai_marks.pressed_raw.clone(),
-                    has_dialog: self.shell_modal_open || self.modal_dialog.is_some(),
-                });
-                let note_table = self.note_table(path);
-                let table_pins = (*kind == RawKind::Table).then(|| self.table_pins_for(path));
-                let el = crate::rawdraw::render_with_marks(
-                    max_width,
-                    path,
-                    *kind,
-                    source,
-                    s,
-                    &self.formulas,
-                    Some(&images),
-                    self.find_raw_hits(path),
-                    raw_marks.as_ref(),
-                    Some(&self.table_hits),
-                    self.cell_renderer(this, path),
-                    note_table.as_deref(),
-                    self.code_renderer(this, path).as_deref(),
-                    self.html_select_ctx(this, path),
-                    table_pins,
-                    window,
-                )
-                .unwrap_or_else(|| {
-                    let hits = self.find_raw_hits(path).and_then(|m| m.get(&0));
-                    if hits.is_some() || raw_marks.is_some() {
-                        crate::rawdraw::render_fallback_marks(
-                            source,
-                            s.muted,
-                            s,
-                            &self.formulas,
-                            hits.map(Vec::as_slice),
-                            raw_marks.as_ref(),
-                        )
-                    } else {
-                        self.raw(source, s.muted)
-                    }
-                });
-                let drawn = crate::diagram_view::with_error(el, diagram_error, s);
-                self.wrap_clickable_raw_html(this, path, drawn)
-            }
-        }
-    }
-
     fn render_footnotes_section(
         &self,
         this: &Entity<Editor>,
@@ -320,27 +339,11 @@ impl Editor {
     ) -> AnyElement {
         let ed_weak = this.downgrade();
         let images = self.image_context(host_ix);
-        crate::linkpreview::render_editor_footnotes_section(
-            &self.doc,
-            max_width,
-            &self.style,
-            &self.formulas,
-            &self.file,
-            &ed_weak,
-            &images,
-            &self.footnotes,
-            &self.footnote_bounds,
-            window,
-        )
-    }
-
-    fn raw(&self, source: &str, color: Hsla) -> AnyElement {
-        let n = f32::from(self.style.size);
-        let mut col = div().flex().flex_col().font(self.style.mono.clone()).text_size(self.style.size * 0.85).text_color(color).bg(self.style.code_bg).px(px(0.5 * n)).py(px(0.25 * n));
-        for line in source.lines() {
-            col = col.child(div().child(if line.is_empty() { " ".to_string() } else { line.to_string() }));
-        }
-        col.into_any_element()
+        let host = PreviewHost {
+            viewport_h: images.viewport_h,
+            ..PreviewHost::new(&self.doc, &self.formulas, &self.file, &ed_weak, Some(&images), Some(&self.footnotes))
+        };
+        crate::blockdraw::render_footnotes_section(&host, max_width, &self.style, Some(&self.footnote_bounds), window)
     }
 
     /// Whether top-level block `ix` is a footnote definition hidden from its
@@ -433,9 +436,9 @@ impl Editor {
         let badge = self.render_backlink_badge(ix, this);
         let mut body = {
             crate::rawdraw::RULE_JOIN.with(|j| j.set(join));
-            let block_el = crate::rawdraw::html::with_wrap_align(place.wrap_align, || {
-                self.render_block_node(this, &e.block, &TextPath::top(ix), body_w, window)
-            });
+            let host = EditorHost { ed: self, this };
+            let ctx = DrawCtx { style: &self.style, max_width: body_w, wrap: place.wrap_align, room: None };
+            let block_el = crate::blockdraw::render_block(&host, &e.block, &TextPath::top(ix), ctx, window);
             crate::rawdraw::RULE_JOIN.with(|j| j.set(None));
             block_el
         };

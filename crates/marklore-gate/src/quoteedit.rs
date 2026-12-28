@@ -1,11 +1,10 @@
 //! Editable block quotes (`Block::Quote(Vec<Block>)`) in the gate:
-//! rendering quote cards and any editable/read-only inner blocks recursively,
 //! padding click hit-testing, vertical navigation into/out of quotes, and
 //! Electron's `leaveBlock` gap cursor before/after a quote, list or fold
 //! beside non-text blocks or note edges.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, MouseMoveEvent, Pixels, Window, div, point, px};
+use gpui::{AnyElement, Bounds, Context, MouseDownEvent, MouseMoveEvent, Pixels, Window, point, px};
 use marklore_core::Block;
 use marklore_core::edit::{Caret, Landing, Step, TextPath};
 use marklore_core::select::{SelectionRange, TaskSel};
@@ -295,88 +294,6 @@ fn sel_key(p: &Caret, before: bool, after: bool, task: u8) -> (&TextPath, usize,
 }
 
 impl Editor {
-    /// Renders `Block::Quote(children)` with Electron's card geometry (`bq_bg`,
-    /// 4 px accent left bar, padding/gap) and recursive editable inner blocks.
-    pub(crate) fn render_quote_block(
-        &self,
-        this: &Entity<Editor>,
-        children: &[Block],
-        path: &TextPath,
-        max_width: Pixels,
-        window: &mut Window,
-    ) -> AnyElement {
-        let sz = f32::from(self.style.size);
-        let pad_y = px(sz * 0.6);
-        let pad_x = px(sz * 1.15);
-        let gap = px(sz * 0.55);
-        let inner_max_w = crate::blockdraw::nested_width(max_width, px(4.0) + pad_x * 2.0);
-        let pal = crate::theme::palette();
-
-        let mut content = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .py(pad_y)
-            .px(pad_x)
-            .flex()
-            .flex_col()
-            .gap(gap);
-
-        if children.is_empty() {
-            content = content.child(div().h(self.style.size * self.style.line_height));
-        } else {
-            let child_wraps = marklore_core::rawview::block_wrapper_aligns(children, crate::rawdraw::html::wrap_align());
-            for (idx, child) in children.iter().enumerate() {
-                let mut child_path = path.clone();
-                child_path.steps.push(Step::Quote(idx));
-                let el = crate::rawdraw::html::with_wrap_align(child_wraps[idx], || {
-                    self.render_block_node(this, child, &child_path, inner_max_w, window)
-                });
-                content = content.child(el);
-            }
-        }
-
-        let card = div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .bg(pal.bq_bg)
-            .rounded_r(px(4.0))
-            .overflow_hidden()
-            .child(div().w(px(4.0)).flex_none().bg(pal.accent))
-            .child(content);
-
-        if path.is_quote() {
-            return card.into_any_element();
-        }
-
-        let clickable = div().w_full().child(card);
-
-        let gap_bar = if path.steps.is_empty() {
-            self.quote_gap.and_then(|(b, after)| (b == path.block).then_some(after))
-        } else {
-            None
-        };
-        match gap_bar {
-            Some(false) => div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(div().w_full().h(px(2.0)).bg(pal.accent))
-                .child(clickable)
-                .into_any_element(),
-            Some(true) => div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(clickable)
-                .child(div().w_full().h(px(2.0)).bg(pal.accent))
-                .into_any_element(),
-            None => clickable.into_any_element(),
-        }
-    }
-
     /// Electron `leaveBlock`: from the first or last line of a top-level quote,
     /// stops in a gap cursor before/after it when no textblock sits there.
     pub(crate) fn try_leave_quote(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {

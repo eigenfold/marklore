@@ -34,7 +34,8 @@ use marklore_core::{Block, RawKind};
 use marklore_core::edit::TextPath;
 use marklore_core::footnotes::FootnoteIndex;
 
-use crate::editor::Editor;
+use crate::blockdraw::{DrawCtx, render_block};
+use crate::editor::{Editor, EditorHost};
 use crate::foldguide::{GuideTweens, HALF_HIT, HIT, guide_ink, lane, pointed};
 use crate::motion::{self, CHEVRON, HoverVisual, OverlayKey};
 
@@ -2406,14 +2407,14 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     true,
                 );
                 crate::rawdraw::RULE_JOIN.with(|rj| rj.set(join));
-                let mut block_el = if self.frame.need_measure {
-                    ed.render_block_node(&self.ed, &entry.block, &TextPath::top(j), block_w, window)
-                } else {
-                    let avail = (budget_h - est_h).max(size * 2.0);
-                    crate::detailsedit::with_clip_budget(avail, || {
-                        ed.render_block_node(&self.ed, &entry.block, &TextPath::top(j), block_w, window)
-                    })
+                let ctx = DrawCtx {
+                    style: &ed.style,
+                    max_width: block_w,
+                    wrap: place.wrap_align,
+                    room: (!self.frame.need_measure).then(|| (budget_h - est_h).max(size * 2.0)),
                 };
+                let host = EditorHost { ed, this: &self.ed };
+                let mut block_el = render_block(&host, &entry.block, &TextPath::top(j), ctx, window);
                 crate::rawdraw::RULE_JOIN.with(|rj| rj.set(None));
                 let head_sec = map
                     .owner

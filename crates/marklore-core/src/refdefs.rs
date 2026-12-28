@@ -97,6 +97,49 @@ struct Definition {
     span: std::ops::Range<usize>,
 }
 
+/// The parts of `source` that belong to nothing the parser finds in it, front
+/// to back: its definitions, first ones and shadowed ones, and what quotes and
+/// lists put before a line. None when it has no definition.
+fn gaps(source: &str) -> Vec<std::ops::Range<usize>> {
+    let parser = Parser::new_ext(source, crate::read::options());
+    if parser.reference_definitions().iter().next().is_none() {
+        return Vec::new();
+    }
+    let mut taken: Vec<std::ops::Range<usize>> = parser
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_) | Tag::Item) | Event::End(_) => None,
+            // Its label is none of a link; what follows can be a definition.
+            Event::Start(Tag::FootnoteDefinition(_)) => Some(range.start..range.start + 1),
+            _ => Some(range),
+        })
+        .collect();
+    // The box of a task comes behind the paragraph it stands before.
+    taken.sort_by_key(|taken| taken.start);
+    let mut gaps = Vec::new();
+    let mut from = 0;
+    for taken in taken {
+        if taken.start > from {
+            gaps.push(from..taken.start);
+        }
+        from = from.max(taken.end);
+    }
+    gaps.push(from..source.len());
+    gaps
+}
+
+/// A word `source` does not have, not even written with character references,
+/// which the parser reads in addresses and titles. ASCII letters and digits do
+/// not count toward the longest label it takes.
+fn free_word(source: &str) -> String {
+    let taken: std::collections::HashSet<usize> = crate::rawview::decode_entities(source)
+        .split('z')
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let free = (0..).find(|n| !taken.contains(n)).unwrap_or_default();
+    format!("z{free}z")
+}
+
 /// The resolver only exposes the first definition of each label. Each label
 /// gets a mark of its own in a parsing copy, so that one reading gives them
 /// all in their list, quote and code context. Spans always refer to the
@@ -105,38 +148,53 @@ fn definitions(source: &str) -> Vec<Definition> {
     if !source.contains("]:") {
         return Vec::new();
     }
-    // A private character the source does not have fences each mark.
-    let fence = ('\u{e000}'..='\u{f8ff}').find(|&c| !source.contains(c)).unwrap_or('\u{e000}');
-    let escaped = |at: usize| crate::backlinks::is_escaped(source.as_bytes(), at);
+    let gaps = gaps(source);
+    if gaps.is_empty() {
+        return Vec::new();
+    }
+    // Each mark is a number between two of these.
+    let fence = free_word(source);
     let mut copy = String::new();
     // Where each mark starts in the copy, and how much longer than the source
     // the copy is behind it.
     let mut marks: Vec<(usize, usize)> = Vec::new();
     let mut from = 0;
-    for (at, _) in source.match_indices("]:") {
-        let label = source[..at].trim_end();
-        // A mark would make a label of an empty one.
-        if escaped(at) || (label.ends_with('[') && !escaped(label.len() - 1)) {
-            continue;
+    for gap in gaps {
+        // Behind the last `[` that no `]` has closed. A mark there leaves every
+        // other reading of the bracket, in an address or a title, as it is.
+        let mut open = None;
+        for (at, bracket) in source[gap.clone()].match_indices(['[', ']']) {
+            let at = gap.start + at;
+            if crate::backlinks::is_escaped(source.as_bytes(), at) {
+                continue;
+            }
+            if bracket == "[" {
+                open = Some(at + 1);
+            } else if let Some(label) = open.take()
+                && source[at..].starts_with("]:")
+            {
+                copy.push_str(&source[from..label]);
+                let start = copy.len();
+                copy.push_str(&format!("{fence}{}{fence}", marks.len()));
+                marks.push((start, copy.len() - label));
+                from = label;
+            }
         }
-        copy.push_str(&source[from..at]);
-        let start = copy.len();
-        copy.push_str(&format!("{fence}{}{fence}", marks.len()));
-        marks.push((start, copy.len() - at));
-        from = at;
     }
     copy.push_str(&source[from..]);
     let place = |at: usize| match marks.partition_point(|&(start, _)| start < at) {
         0 => at,
         before => at - marks[before - 1].1,
     };
-    let unmarked = |text: &str| -> String { text.split(fence).step_by(2).collect() };
+    let unmarked = |text: &str| -> String { text.split(fence.as_str()).step_by(2).collect() };
     let parser = Parser::new_ext(&copy, crate::read::options());
     let mut found: Vec<Definition> = parser
         .reference_definitions()
         .iter()
         .map(|(label, def)| {
-            let label = unmarked(label);
+            // The parser took the white space off the end, and off the start
+            // but for the mark.
+            let label = unmarked(label).trim_ascii_start().to_owned();
             Definition {
                 target: (normalize_label(&label), unmarked(&def.dest), def.title.as_deref().map(unmarked)),
                 span: place(def.span.start)..place(def.span.end),
@@ -567,7 +625,38 @@ mod tests {
         let def = |text: &str, label: &str, dest: &str, title: Option<&str>| {
             (text.to_owned(), label.to_owned(), dest.to_owned(), title.map(str::to_owned))
         };
+        // As long as the parser takes a label.
+        let long = "名".repeat(333);
+        let long_ones = format!("[{long}]: /a\n[{long}]: /b\n[r]: /c\n");
+        let (long_a, long_b) = (format!("[{long}]: /a"), format!("[{long}]: /b"));
         for (source, want) in [
+            (long_ones.as_str(), vec![
+                def(&long_a, &long, "/a", None),
+                def(&long_b, &long, "/b", None),
+                def("[r]: /c", "r", "/c", None),
+            ]),
+            // The label of a link, not of a footnote.
+            ("[^]: /a\n[^]: /b\n\n    [r]: /code\n", vec![
+                def("[^]: /a", "^", "/a", None),
+                def("[^]: /b", "^", "/b", None),
+            ]),
+            ("[^n]: [r]: /a\n\n[^m]: [r]: /b\n", vec![
+                def("[r]: /a", "r", "/a", None),
+                def("[r]: /b", "r", "/b", None),
+            ]),
+            ("[a ]: /a\n[ a\n]: /b\n", vec![
+                def("[a ]: /a", "a", "/a", None),
+                def("[ a\n]: /b", "a", "/b", None),
+            ]),
+            ("[\u{3000}]: /a\n[\u{3000}]: /b\n", vec![
+                def("[\u{3000}]: /a", "\u{3000}", "/a", None),
+                def("[\u{3000}]: /b", "\u{3000}", "/b", None),
+            ]),
+            // Brackets that are an address and part of a title.
+            ("[a]: /a\n[a]:\n[ \"]: b\"\n", vec![
+                def("[a]: /a", "a", "/a", None),
+                def("[a]:\n[ \"]: b\"", "a", "[", Some("]: b")),
+            ]),
             ("[r]: /a\n[R]: /b \"\"\n[r]: /c \"x ]: y\"\n", vec![
                 def("[r]: /a", "r", "/a", None),
                 def("[R]: /b \"\"", "R", "/b", Some("")),
@@ -581,9 +670,21 @@ mod tests {
                 def("[a\\]: b]: /a", "a\\]: b", "/a", None),
                 def("[a\\]: b]: /b", "a\\]: b", "/b", None),
             ]),
+            // Nothing but the marks is taken out of an address and a title.
+            ("[r]: /az&#48;zb \"z&#x30;z\"\n[r]: /z0z1z\n", vec![
+                def("[r]: /az&#48;zb \"z&#x30;z\"", "r", "/az0zb", Some("z0z")),
+                def("[r]: /z0z1z", "r", "/z0z1z", None),
+            ]),
+            // The boxes of a list with room between its items.
+            ("- [x] A\n\n  [r]: /a\n\n- [ ] B\n\n  [r]: /b\n", vec![
+                def("[r]: /a", "r", "/a", None),
+                def("[r]: /b", "r", "/b", None),
+            ]),
             // No label, so a paragraph, which no definition ends.
             ("[]: /a\n[r]: /b\n", vec![]),
             ("[ ]: /a\n[r]: /b\n", vec![]),
+            ("> [\n> ]: /a\n> [r]: /b\n", vec![]),
+            ("- [r]\n- [r]: \n- `[r]: /a`\n", vec![]),
             ("text\n[r]: /a\n", vec![]),
         ] {
             assert_eq!(found(source), want, "{source}");
@@ -592,10 +693,25 @@ mod tests {
 
     #[test]
     fn many_definitions_of_one_label_are_read_at_once() {
-        let source = "[r]: /a\n".repeat(20_000);
-        let start = std::time::Instant::now();
-        assert_eq!(definitions(&source).len(), 20_000);
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        let words: String = (0..20_000).map(|n| format!("[r]: /z{n}z\n")).collect();
+        for source in ["[r]: /a\n".repeat(20_000), words] {
+            let start = std::time::Instant::now();
+            assert_eq!(definitions(&source).len(), 20_000);
+            assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_free_word_is_none_of_the_source() {
+        for (source, want) in [
+            ("", "z0z"),
+            ("z0z1z", "z2z"),
+            ("z&#48;z &#122;1&#X7a;", "z2z"),
+            ("z0 1z &#48 z", "z0z"),
+            ("&#z0z;&#;&amp;", "z1z"),
+        ] {
+            assert_eq!(free_word(source), want, "{source}");
+        }
     }
 
     #[test]
