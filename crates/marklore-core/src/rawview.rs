@@ -70,6 +70,7 @@ pub enum HtmlBlock {
     },
     Details {
         open: bool,
+        /// Empty when none is written: what is shown for it is `TextWalk::fold`'s.
         summary: Vec<HtmlInline>,
         body: Vec<HtmlBlock>,
     },
@@ -1128,12 +1129,7 @@ impl HtmlParser {
         if self_close {
             return Some(HtmlBlock::Details {
                 open: false,
-                summary: vec![HtmlInline::Text {
-                    text: "Details".to_string(),
-                    marks: Marks::default(),
-                    sub: false,
-                    sup: false,
-                }],
+                summary: Vec::new(),
                 body: Vec::new(),
             });
         }
@@ -1184,15 +1180,7 @@ impl HtmlParser {
                 Token::Close { name } if name == "details" => {
                     self.pos += 1;
                     flush_flow(&mut body_blocks, &mut flow);
-                    let sum = summary.unwrap_or_else(|| {
-                        vec![HtmlInline::Text {
-                            text: "Details".to_string(),
-                            marks: Marks::default(),
-                            sub: false,
-                            sup: false,
-                        }]
-                    });
-                    return Some((sum, body_blocks));
+                    return Some((summary.unwrap_or_default(), body_blocks));
                 }
                 Token::Close { .. } => return None,
                 Token::Comment => {
@@ -1751,11 +1739,7 @@ impl<'a> Conv<'a> {
                     self.pos += 1;
                     self.inlines("summary", Marks::default(), &mut summary)?;
                 }
-                let summary = match tidy(summary) {
-                    s if s.is_empty() => vec![Inline::Text { text: "Details".into(), marks: Marks::default() }],
-                    s => s,
-                };
-                let mut children = vec![Block::Paragraph(summary)];
+                let mut children = vec![Block::Paragraph(tidy(summary))];
                 children.extend(self.blocks(Some("details"))?);
                 let open = attr(attrs, "open").is_some();
                 let fold = crate::details::Fold { head: String::new(), tail: String::new(), close: String::new(), open, folded: !open };
@@ -2188,12 +2172,17 @@ impl TextWalk {
         self.text(Flat::from_inlines(inlines), kind, None, true);
     }
 
-    /// A fold: its summary's text at its first step, and its body.
+    /// A fold: its summary's text at its first step, and its body. An empty
+    /// summary shows the word a browser shows for it.
     fn fold(&mut self, open: bool, summary: Option<Flat>, body: impl FnOnce(&mut Self)) {
         let fold = (self.folds.len(), open);
         self.folds.insert(self.place.clone(), fold.0);
         if let Some(flat) = summary {
+            let at = self.texts.len();
+            let written = !flat.text.is_empty();
+            let flat = if written { flat } else { Flat::from_code("Details") };
             self.inside(Step::Details(0), true, |w| w.text(flat, HtmlSlotKind::Summary, Some(fold), true));
+            self.texts[at].0.written = written;
         }
         self.details_stack.push(fold);
         body(self);
@@ -2215,16 +2204,10 @@ impl TextWalk {
             }
             HtmlBlock::Aligned { align, blocks } => self.html_blocks(blocks, *align, depth),
             HtmlBlock::Details { open, summary, body } => {
-                let flat = if summary.is_empty() {
-                    Flat::from_code("Details")
-                } else {
-                    Flat::from_inlines(&html_flow_to_inlines_rich(summary))
-                };
-                let at = self.texts.len();
+                let flat = Flat::from_inlines(&html_flow_to_inlines_rich(summary));
                 self.fold(*open, Some(flat), |w| {
                     w.inside(Step::Details(1), true, |w| w.html_blocks(body, Align::None, depth));
                 });
-                self.texts[at].0.written = !summary.is_empty();
             }
             HtmlBlock::Blocks(inner) => self.quoted(inner, HtmlSlotKind::Flow { align }, depth),
         }

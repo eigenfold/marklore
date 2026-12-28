@@ -950,6 +950,11 @@ fn render_table_rendered(source: &str, row_order: Option<&[usize]>) -> RenderedC
     render_table_rows_html_and_text(crate::export::table_first_column_is_row_header(&grid.table), header.as_deref(), &body)
 }
 
+/// A fold's summary; none when it is empty, so that a browser shows its own word for it.
+fn summary_html(inner: &str) -> String {
+    if inner.is_empty() { String::new() } else { format!("<summary>{inner}</summary>") }
+}
+
 fn render_html_inlines_rendered(runs: &[HtmlInline], html: &mut String, text: &mut String) {
     for run in runs {
         match run {
@@ -1008,7 +1013,7 @@ fn render_html_blocks_rendered(blocks: &[HtmlBlock], html: &mut String, text_par
                 let mut bt = Vec::new();
                 render_html_blocks_rendered(body, &mut bh, &mut bt);
                 let open_attr = if *open { " open" } else { "" };
-                html.push_str(&format!("<details{open_attr}><summary>{sh}</summary>{bh}</details>"));
+                html.push_str(&format!("<details{open_attr}>{}{bh}</details>", summary_html(&sh)));
                 if !st.is_empty() {
                     text_parts.push(st);
                 }
@@ -1146,7 +1151,7 @@ fn render_block_rendered(
                         let mut sh = String::new();
                         let mut st = String::new();
                         render_inlines_rendered(inl, &mut sh, &mut st);
-                        html.push_str(&format!("<summary>{sh}</summary>"));
+                        html.push_str(&summary_html(&sh));
                         if !st.is_empty() {
                             parts.push(st);
                         }
