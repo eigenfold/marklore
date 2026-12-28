@@ -250,7 +250,11 @@ pub fn parse_index(text: &str) -> ParsedIndex {
 /// The file or folder directly in the index's folder that an entry `href`
 /// stands for: `a.md`, `sub`, or `sub/_目录.md` for `sub`.
 pub fn child_name(href: &str) -> Option<String> {
-    match LinkTarget::written(href).parts()?[..] {
+    child_of(&LinkTarget::written(href))
+}
+
+pub(crate) fn child_of(link: &LinkTarget) -> Option<String> {
+    match link.parts()?[..] {
         [name] => Some(name.to_string()),
         [folder, index] if is_index_name(index) => Some(folder.to_string()),
         _ => None,

@@ -39,7 +39,7 @@ pub use index_text::{
     remove_entries_to, remove_entry, rename_in_index, retitle_entry_line,
     starter_index_name_for, subtree_of, title_for,
 };
-pub(crate) use index_text::splice_byte_edits;
+pub(crate) use index_text::{child_of, splice_byte_edits};
 pub use link_rewrite::{
     AnchorMove, RewriteResult, CaseTwins, is_under, moved_path_of, path_key, rewrite_links,
     rewrite_links_preserving_eol,

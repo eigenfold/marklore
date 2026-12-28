@@ -11,7 +11,7 @@ use std::sync::RwLock;
 use crate::doc::Document;
 use crate::library;
 use crate::model::{Block, RawKind};
-use crate::treeops::{base_name, is_markdown_path};
+use crate::treeops::{base_name, child_name, is_markdown_path};
 
 const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 
@@ -119,87 +119,9 @@ fn columns(indent: &str) -> usize {
     width
 }
 
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = (bytes[i + 1] as char).to_digit(16);
-            let h2 = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(a), Some(b)) = (h1, h2) {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-fn has_scheme(target: &str) -> bool {
-    let Some((scheme, _)) = target.split_once(':') else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-}
-
-/// Port of `desktop/folder-index.mjs::childName`.
-pub fn child_name(href: &str) -> Option<String> {
-    let trimmed = href.trim();
-    let mut target = if let Some(rest) = trimmed.strip_prefix('<') {
-        rest.split('>').next().unwrap_or(rest)
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
-    if let Some((before, _)) = target.split_once(['#', '?']) {
-        target = before;
-    }
-    if target.is_empty() || has_scheme(target) || target.starts_with(['\\', '/']) {
-        return None;
-    }
-    let decoded = percent_decode(target);
-    let parts: Vec<&str> = decoded
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
-    if parts.contains(&"..") {
-        return None;
-    }
-    match parts.as_slice() {
-        [single] => Some((*single).to_string()),
-        [dir, file] if is_index_name(file) => Some((*dir).to_string()),
-        _ => None,
-    }
-}
-
 /// The last folder a folder link points to (`a/b/`, `a/b/_目录.md` -> `b`).
 fn link_folder_name(href: &str) -> Option<String> {
     crate::index_list::link_folder(href).map(|f| f.name().to_string())
-}
-
-fn folder_entry(href: &str, is_folder: &dyn Fn(&str) -> bool) -> bool {
-    let trimmed = href.trim();
-    let stripped = trimmed
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(trimmed);
-    let target = stripped.split(|c: char| c.is_whitespace() || c == '#' || c == '?').next().unwrap_or("");
-    if target.ends_with(['/', '\\']) {
-        return true;
-    }
-    let parts: Vec<&str> = target.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    // `sub/_目录.md`, `a/b/_目录.md`: a folder's index, at any depth.
-    if let [_, .., last] = parts.as_slice()
-        && is_index_name(&percent_decode(last))
-    {
-        return true;
-    }
-    child_name(href).is_some_and(|n| is_folder(&n))
 }
 
 fn parse_link_item(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
@@ -972,7 +894,7 @@ fn build_breadcrumb_linked(
             let entry = &entries[anc_ix];
             let name = child_name(&entry.href);
             let child = name.as_deref().and_then(|n| child_by_name.get(n));
-            let is_dir = folder_entry(&entry.href, &|n| {
+            let is_dir = crate::index_list::folder_entry(&entry.href, |n| {
                 child_by_name.get(n).is_some_and(|c| c.directory)
             });
             let label = unescape_title(&entry.text).trim().to_string();

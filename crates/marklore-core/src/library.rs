@@ -8,8 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::i18n::{t, tf};
+use crate::linktarget::LinkTarget;
 use crate::treeops::{
-    FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, is_markdown_path,
+    FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, child_of, is_markdown_path,
 };
 
 #[derive(Clone, Debug)]
@@ -793,26 +794,6 @@ fn heading(src: &str) -> Option<String> {
     crate::treeops::leading_heading(src).map(|h| h.title)
 }
 
-fn index_target(href: &str) -> Option<String> {
-    let raw = href.split(['#', '?']).next()?;
-    let mut decoded = Vec::with_capacity(raw.len());
-    let mut bytes = raw.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hex = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
-            decoded.push(hex(bytes.next()?)? * 16 + hex(bytes.next()?)?);
-        } else { decoded.push(b); }
-    }
-    let decoded = String::from_utf8(decoded).ok()?;
-    if decoded.starts_with(['/', '\\']) { return None; }
-    let parts: Vec<_> = decoded.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
-    match parts.as_slice() {
-        [name] => Some(name.to_lowercase()),
-        [name, index] if INDEX_NAMES.iter().any(|i| i.eq_ignore_ascii_case(index)) => Some(name.to_lowercase()),
-        _ => None,
-    }
-}
-
 fn order(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
     entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| name_order(&a.name, &b.name)));
     let Some((name, text)) = index else { return };
@@ -830,7 +811,8 @@ fn order(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
             Event::Start(Tag::Paragraph) if first => {}
             Event::Start(Tag::Link { dest_url, .. }) if first => {
                 first = false;
-                let Some(ix) = index_target(&dest_url).and_then(|key| positions.get(&key).copied()) else { continue };
+                let child = child_of(&LinkTarget::read(&dest_url));
+                let Some(ix) = child.and_then(|name| positions.get(&name.to_lowercase()).copied()) else { continue };
                 if let Some(mut child) = slots[ix].take() {
                     child.depth = parents.iter().filter(|p| **p).count();
                     entries.push(child);

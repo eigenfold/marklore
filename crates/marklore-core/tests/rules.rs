@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use marklore_core::{backlinks, export_multi, library, treeops};
+use marklore_core::{backlinks, breadcrumb, export_multi, library, treeops};
 
 fn fresh(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -98,4 +98,36 @@ fn a_renamed_heading_is_found_behind_a_query() {
     let anchor = treeops::AnchorMove { file: "/lib/a.md".into(), from: "old".into(), to: "new".into() };
     let done = treeops::rewrite_links("[x](a.md?v=1#Old)", "/lib/main.md", "/lib/main.md", &[], &[anchor]);
     assert_eq!(done.text, "[x](a.md?v=1#new)");
+}
+
+/// Which file or folder of an index's own folder an entry stands for.
+#[test]
+fn index_children() {
+    let table = include_str!("fixtures/rules/index-children.tsv");
+    let dir = fresh("rule-index-children");
+    let children = ["100%.md", "a.md", "m 1.md", "sub"];
+    for folder in ["aa", "sub"] {
+        fs::create_dir(dir.join(folder)).unwrap();
+        fs::write(dir.join(folder).join("x.md"), "x\n").unwrap();
+    }
+    for name in &children[..3] {
+        fs::write(dir.join(name), "x\n").unwrap();
+    }
+    for row in rows(table) {
+        let [href, child] = row[..] else { panic!("{row:?}") };
+        let index = format!("- [x]({href})\n");
+        fs::write(dir.join("_目录.md"), &index).unwrap();
+        // Moving an entry with what is under it, and removing it.
+        for name in children {
+            assert_eq!(treeops::remove_entry(&index, name, false).is_some(), name == child, "{href}: {name}");
+            assert_eq!(!treeops::subtree_of(&index, name).is_empty(), name == child, "{href}: {name}");
+        }
+        // The child an entry names comes first; else the folder `aa` does.
+        let first = if child.is_empty() { "aa" } else { child };
+        let listed = library::list(&dir, &dir).unwrap();
+        assert_eq!(listed[1].name, first, "{href}");
+        let trail = breadcrumb::resolve_folder_breadcrumb(&dir, &dir.join("aa")).unwrap();
+        let sibling = trail.segments.last().unwrap().siblings[0].path.clone().unwrap();
+        assert_eq!(sibling.file_name().unwrap(), first, "{href}");
+    }
 }
