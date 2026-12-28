@@ -39,18 +39,13 @@ pub(super) fn prepare_move_link_rewrites(
         let now_str = twins.moved_path(&orig_str, moves_str);
         let now_path = PathBuf::from(&now_str);
         let orig_key = path_key(&orig_str);
-        let is_idx = is_index_path(&now_path);
         if let Some(dtext) = drafts.get(&orig_key) {
             let now_key = path_key(&now_str);
             let base = draft_map
                 .get(&now_key)
                 .map(|(_, _, cur)| cur.as_str())
                 .unwrap_or(dtext.as_str());
-            let res = if is_idx {
-                rewrite_links_preserving_eol(base, &now_str, &orig_str, moves_str, &twins, &[])
-            } else {
-                rewrite_links(base, &now_str, &orig_str, moves_str, &twins, &[])
-            };
+            let res = rewrite_links(base, &now_str, &orig_str, moves_str, &twins, &[]);
             if res.count > 0 {
                 rewritten_drafts.insert(now_key.clone());
                 if let Some((_, _, cur)) = draft_map.get_mut(&now_key) {
@@ -60,12 +55,8 @@ pub(super) fn prepare_move_link_rewrites(
                 }
             }
         } else {
-            upsert_prepared_disk_write(disk_writes, &note, now_path, None, true, is_idx, |t| {
-                let res = if is_idx {
-                    rewrite_links_preserving_eol(t, &now_str, &orig_str, moves_str, &twins, &[])
-                } else {
-                    rewrite_links(t, &now_str, &orig_str, moves_str, &twins, &[])
-                };
+            upsert_prepared_disk_write(disk_writes, &note, now_path, None, true, |t| {
+                let res = rewrite_links(t, &now_str, &orig_str, moves_str, &twins, &[]);
                 (res.count > 0).then_some(res.text)
             })?;
         }
@@ -635,29 +626,16 @@ pub fn execute_library_move_with_undo(
     )
 }
 
+/// Plans the write of `orig_path` that `transform` makes, on top of the one
+/// already planned for it; its lines keep their line ends (`change_lines`).
 pub(super) fn upsert_prepared_disk_write(
     disk_writes: &mut Vec<PreparedDiskWrite>,
     orig_path: &Path,
     now_path: PathBuf,
     required_id: Option<&FileIdentity>,
     counts_as_link_rewrite: bool,
-    preserve_eol: bool,
-    mut transform: impl FnMut(&str) -> Option<String>,
+    transform: impl FnOnce(&str) -> Option<String>,
 ) -> Result<(), String> {
-    let mut apply_text = |raw_text: &str| -> Option<String> {
-        if preserve_eol {
-            let updated = transform(raw_text)?;
-            (updated != raw_text).then_some(updated)
-        } else {
-            let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
-            let updated = transform(&normalized)?;
-            if updated == normalized {
-                return None;
-            }
-            let eol = if raw_text.contains("\r\n") { "\r\n" } else { "\n" };
-            Some(updated.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol))
-        }
-    };
     if let Some(existing) = disk_writes
         .iter_mut()
         .find(|w| same_path_ci(&w.orig_path, orig_path))
@@ -668,7 +646,7 @@ pub(super) fn upsert_prepared_disk_write(
             return Err(t("源文件已被修改或替换，请重试").to_string());
         }
         if let Ok((raw_text, bom)) = decode_tree_text(&existing.after_bytes)
-            && let Some(final_text) = apply_text(&raw_text)
+            && let Some(final_text) = change_lines(&raw_text, transform)
         {
             existing.after_bytes = encode_tree_text(bom, &final_text);
             existing.counts_as_link_rewrite |= counts_as_link_rewrite;
@@ -706,7 +684,7 @@ pub(super) fn upsert_prepared_disk_write(
         return Err(t("源文件已被修改或替换，请重试").to_string());
     }
     if let Ok((raw_text, bom)) = decode_tree_text(&before_bytes)
-        && let Some(final_text) = apply_text(&raw_text)
+        && let Some(final_text) = change_lines(&raw_text, transform)
     {
         let after_bytes = encode_tree_text(bom, &final_text);
         if after_bytes != before_bytes {
@@ -834,7 +812,6 @@ pub(super) fn execute_library_move_inner(
                 from_idx.clone(),
                 None,
                 false,
-                false,
                 apply_remove,
             )?;
         }
@@ -851,7 +828,6 @@ pub(super) fn execute_library_move_inner(
                 to_idx,
                 to_idx.clone(),
                 None,
-                false,
                 false,
                 apply_insert,
             )?;

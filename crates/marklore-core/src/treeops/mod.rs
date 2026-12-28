@@ -40,10 +40,7 @@ pub use index_text::{
     starter_index_name_for, subtree_of, title_for,
 };
 pub(crate) use index_text::{child_of, splice_byte_edits};
-pub use link_rewrite::{
-    AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links,
-    rewrite_links_preserving_eol,
-};
+pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links};
 pub(crate) use link_rewrite::{
     DestKind, DestMatch, InlineSpan, find_destinations, try_rewrite_links,
 };
@@ -82,7 +79,7 @@ use fs_io::{
     restore_written,
     may_hold_through_batch, read_file_held, rewrite_selected_index,
     read_file_with_identity, replace_file_atomic_checked, replace_file_atomic_checked_detailed,
-    rewrite_file_preserving_eol_bytes, tree_path,
+    rewrite_file_with, tree_path,
     write_bytes_atomic,
 };
 #[cfg(windows)]
@@ -91,7 +88,7 @@ use index_text::{
     edit_index_text, entry_of, find_index_for_rewrite, rename_in_index_for_kind,
     unescape_index_title,
 };
-use link_rewrite::{dir_of, is_index_path, splice_onto_raw};
+use link_rewrite::{change_lines, dir_of, is_index_path};
 use move_undo::{
     apply_prepared_disk_writes, build_draft_undos, drift_error,
     finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,

@@ -2537,14 +2537,10 @@ pub(super) fn replace_file_with(
 pub fn rewrite_note(
     file: &Path,
     backups: &Path,
-    mut change: impl FnMut(&str) -> Option<String>,
+    change: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<FileRewriteRecord>, String> {
     let _lock = lock_tree_writes();
-    rewrite_file_preserving_eol_bytes(file, backups, |raw| {
-        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-        change(&normalized).and_then(|updated| splice_onto_raw(raw, &normalized, &updated))
-    })
-    .map(|write| write.map(|(record, _, _)| record))
+    rewrite_file_with(file, backups, change).map(|write| write.map(|(record, _, _)| record))
 }
 
 pub(super) fn rewrite_file_with(
@@ -2559,37 +2555,12 @@ fn rewrite_file_from_read(
     file: &Path,
     backups: &Path,
     (before, expected_id, held): (Vec<u8>, FileIdentity, HeldFile),
-    mut change: impl FnMut(&str) -> Option<String>,
+    change: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<(FileRewriteRecord, Vec<u8>, Vec<u8>)>, String> {
     let (text, bom) = decode_tree_text(&before)?;
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let Some(updated) = change(&normalized) else {
+    let Some(updated) = change_lines(&text, change) else {
         return Ok(None);
     };
-    if updated == normalized {
-        return Ok(None);
-    }
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let final_text = updated.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol);
-    write_rewritten_text_bytes(file, backups, &before, &expected_id, &held, bom, &final_text)
-}
-
-/// Variant of `rewrite_file_with` for line-ending-preserving transforms:
-/// passes the raw decoded text and writes back verbatim without normalizing or
-/// re-expanding `\r\n` vs `\n`.
-pub(super) fn rewrite_file_preserving_eol_bytes(
-    file: &Path,
-    backups: &Path,
-    mut change: impl FnMut(&str) -> Option<String>,
-) -> Result<Option<(FileRewriteRecord, Vec<u8>, Vec<u8>)>, String> {
-    let (before, expected_id, held) = read_file_held(file)?;
-    let (text, bom) = decode_tree_text(&before)?;
-    let Some(updated) = change(&text) else {
-        return Ok(None);
-    };
-    if updated == text {
-        return Ok(None);
-    }
     write_rewritten_text_bytes(file, backups, &before, &expected_id, &held, bom, &updated)
 }
 
@@ -3654,7 +3625,7 @@ mod tests {
         let file = dir.join("Note.md");
         fs::write(&file, "See [A](A.md).\n").unwrap();
         let mut writes = Vec::new();
-        upsert_prepared_disk_write(&mut writes, &file, file.clone(), None, true, false, |t| {
+        upsert_prepared_disk_write(&mut writes, &file, file.clone(), None, true, |t| {
             Some(t.replace("A.md", "B.md"))
         })
         .unwrap();

@@ -289,14 +289,9 @@ pub(super) fn prepare_note_link_update(
     let key = path_key(&orig_str);
     let now_str = twins.moved_path(&orig_str, moves);
     let now_path = PathBuf::from(&now_str);
-    let is_idx = is_index_path(file);
 
     if let Some(dtext) = drafts.get(&key) {
-        let res = if is_idx {
-            rewrite_links_preserving_eol(dtext, &now_str, &orig_str, moves, twins, anchors)
-        } else {
-            rewrite_links(dtext, &now_str, &orig_str, moves, twins, anchors)
-        };
+        let res = rewrite_links(dtext, &now_str, &orig_str, moves, twins, anchors);
         if res.count == 0 || res.text == *dtext {
             return None;
         }
@@ -351,26 +346,12 @@ fn disk_link_update(
 ) -> Option<PreparedNoteLink> {
     let orig_str = file.to_string_lossy().into_owned();
     let now_str = now_path.to_string_lossy().into_owned();
-    let is_idx = is_index_path(file);
     let (raw_text, bom) = decode_tree_text(&before_bytes).ok()?;
-    let (res, final_text) = if is_idx {
-        let res = rewrite_links_preserving_eol(&raw_text, &now_str, &orig_str, moves, twins, anchors);
-        let text = res.text.clone();
-        (res, text)
-    } else {
-        let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
-        let res = rewrite_links(&normalized, &now_str, &orig_str, moves, twins, anchors);
-        if res.count == 0 || res.text == normalized {
-            return None;
-        }
-        let eol = if raw_text.contains("\r\n") { "\r\n" } else { "\n" };
-        let final_text = res.text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol);
-        (res, final_text)
-    };
+    let res = rewrite_links(&raw_text, &now_str, &orig_str, moves, twins, anchors);
     if res.count == 0 {
         return None;
     }
-    let after_bytes = encode_tree_text(bom, &final_text);
+    let after_bytes = encode_tree_text(bom, &res.text);
     if after_bytes == before_bytes {
         return None;
     }
@@ -1124,7 +1105,7 @@ pub(super) fn execute_library_rename_with_hooks(
         );
         let base = step1.as_deref().unwrap_or(t);
         let final_s = if update_links {
-            let res = rewrite_links_preserving_eol(
+            let res = rewrite_links(
                 base,
                 idx_str,
                 idx_str,
@@ -1200,7 +1181,6 @@ pub(super) fn execute_library_rename_with_hooks(
                 plan.target.clone(),
                 plan.source_id.as_ref(),
                 false,
-                false,
                 |t| set_note_name(t, h_opt, et, false),
             )?;
         }
@@ -1240,25 +1220,14 @@ pub(super) fn execute_library_rename_with_hooks(
                     if let Some((_, _, cur_text)) = draft_map.get_mut(&now_key) {
                         let orig_str = note.to_string_lossy();
                         let now_str = now_path.to_string_lossy();
-                        let res = if is_index_path(&now_path) {
-                            rewrite_links_preserving_eol(
-                                cur_text,
-                                &now_str,
-                                &orig_str,
-                                &moves_str,
-                                &twins,
-                                &plan.anchors,
-                            )
-                        } else {
-                            rewrite_links(
-                                cur_text,
-                                &now_str,
-                                &orig_str,
-                                &moves_str,
-                                &twins,
-                                &plan.anchors,
-                            )
-                        };
+                        let res = rewrite_links(
+                            cur_text,
+                            &now_str,
+                            &orig_str,
+                            &moves_str,
+                            &twins,
+                            &plan.anchors,
+                        );
                         if res.count > 0 {
                             *cur_text = res.text;
                         }
@@ -1295,9 +1264,8 @@ pub(super) fn execute_library_rename_with_hooks(
                         if let Ok((raw_text, bom)) = decode_tree_text(&existing.after_bytes) {
                             let orig_str = orig_path.to_string_lossy();
                             let now_str = now_path.to_string_lossy();
-                            let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
                             let res = rewrite_links(
-                                &normalized,
+                                &raw_text,
                                 &now_str,
                                 &orig_str,
                                 &moves_str,
@@ -1305,13 +1273,7 @@ pub(super) fn execute_library_rename_with_hooks(
                                 &plan.anchors,
                             );
                             if res.count > 0 {
-                                let eol = if raw_text.contains("\r\n") { "\r\n" } else { "\n" };
-                                let final_text = res
-                                    .text
-                                    .replace("\r\n", "\n")
-                                    .replace('\r', "\n")
-                                    .replace('\n', eol);
-                                existing.after_bytes = encode_tree_text(bom, &final_text);
+                                existing.after_bytes = encode_tree_text(bom, &res.text);
                             }
                         }
                         existing.counts_as_link_rewrite = true;

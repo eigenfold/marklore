@@ -2830,9 +2830,8 @@ mod suite {
             ("a\rb\r", "a\rb\rnew\n", "a\rb\rnew\n"),
             ("a\nb", "a\nb\nnew", "a\nb\nnew"),
         ] {
-            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
             let updated = updated.replace('\r', "\n");
-            assert_eq!(splice_onto_raw(raw, &normalized, &updated).as_deref(), Some(expected), "{raw:?}");
+            assert_eq!(change_lines(raw, |_| Some(updated)).as_deref(), Some(expected), "{raw:?}");
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -5532,11 +5531,11 @@ mod suite {
         std::os::unix::fs::symlink(&elsewhere, &idx).unwrap();
         let insert = |t: &str| Some(format!("{t}- [B](B.md)\n"));
         let mut writes = Vec::new();
-        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, false, insert).unwrap_err();
+        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, insert).unwrap_err();
         assert!(err.contains("刚被修改"), "unexpected: {err}");
         assert!(writes.is_empty());
         fs::remove_file(&idx).unwrap();
-        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, false, insert).unwrap();
+        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, insert).unwrap();
         assert!(writes.is_empty());
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "- [A](A.md)\n");
         let _ = fs::remove_dir_all(&dir);

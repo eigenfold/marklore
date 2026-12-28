@@ -350,7 +350,6 @@ pub(super) fn execute_unify_with_undo_hook(
             now_path,
             None,
             false,
-            false,
             |t| set_note_name(t, heading.as_deref(), Some(&title), has_heading),
         )?;
     }
@@ -387,7 +386,6 @@ pub(super) fn execute_unify_with_undo_hook(
                 idx_path.clone(),
                 None,
                 false,
-                true,
                 apply_ops,
             )?;
         }
@@ -799,7 +797,7 @@ pub fn apply_index_repair(
     }
 
     prepare_backups(backups)?;
-    let write = rewrite_file_preserving_eol_bytes(index_file, backups, |t| change(t))?;
+    let write = rewrite_file_with(index_file, backups, change)?;
     let (rewritten_paths, rewritten_count, disk_rewrites, undo) = match write {
         Some((rec, before_b, after_b)) => {
             let mut rewrites = Vec::new();

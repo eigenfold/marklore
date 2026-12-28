@@ -182,3 +182,128 @@ fn a_move_leaves_the_links_to_a_name_in_other_letter_case() {
     let two = if sensitive { "a.md" } else { "Done/A.md" };
     assert_eq!(fs::read_to_string(&main).unwrap(), format!("[one](Done/A.md) [two]({two})\n"));
 }
+
+/// A note that mixes the three line ends, with links to `note`.
+fn refs(note: &str) -> String {
+    format!("# Refs\r\n\nSee [a]({note}) here.\nLF\r\n[b]({note}) CR\rold\r\nend [c]({note})")
+}
+
+fn own(title: &str, heading: &str, me: &str, refs: &str) -> String {
+    format!("---\ntitle: {title}\r\n---\n# {heading}\r\n\n[me]({me}) LF\n[r]({refs}) CR\rend\r\n")
+}
+
+/// Checks each file of `out` and the draft of `Draft.md`, whose links now name
+/// `note`; its undo then gives every byte back.
+fn check_line_ends(root: &Path, backups: &Path, out: treeops::OpOutcome, note: &str, want: &[(&str, String)], before: &[(&str, String)]) {
+    let read = |file: &str| String::from_utf8(fs::read(root.join(file)).unwrap()).unwrap();
+    for (file, text) in want {
+        assert_eq!(read(file), *text, "{file}");
+    }
+    assert_eq!(read("Refs.md"), refs(note));
+    let [patch] = &out.draft_patches[..] else { panic!("{:?}", out.draft_patches) };
+    assert_eq!(patch.text, refs(note));
+    let drafts = HashMap::from([(treeops::path_key(&patch.path.to_string_lossy()), patch.text.clone())]);
+    let (undone, skipped) =
+        treeops::undo_last_move_recoverable(&mut out.undo.unwrap(), &drafts, backups).map_err(|e| e.to_string()).unwrap();
+    assert!(skipped.is_empty(), "{skipped:?}");
+    for (file, text) in before {
+        assert_eq!(read(file), *text, "{file} after undo");
+    }
+    assert_eq!(undone.draft_patches[0].text, refs("A.md"));
+}
+
+/// A rename or a move changes only links, names and the entry of the index:
+/// every line of every file keeps its own line end.
+#[test]
+fn line_ends() {
+    let index = "# Index\n\n- [A](A.md)\r\n- [Refs](Refs.md)\n";
+    for way in ["rename", "saved heading", "unify", "move"] {
+        let dir = fresh(&format!("rule-line-ends-{}", way.replace(' ', "-")));
+        let (root, backups) = (dir.join("lib"), dir.join("backups"));
+        fs::create_dir_all(root.join("Done")).unwrap();
+        let heading = if way == "saved heading" || way == "unify" { "B" } else { "A" };
+        let before = [
+            ("A.md", own("A", heading, "A.md", "Refs.md")),
+            ("Refs.md", refs("A.md")),
+            ("_目录.md", index.to_string()),
+            ("Draft.md", "x\n".to_string()),
+        ];
+        for (file, text) in &before {
+            fs::write(root.join(file), text).unwrap();
+        }
+        let drafts = HashMap::from([(treeops::path_key(&root.join("Draft.md").to_string_lossy()), refs("A.md"))]);
+        let roots = [root.clone()];
+        let scope = || treeops::LinkScope { roots: &roots, excluded: &[] };
+        let note = root.join("A.md");
+        let out = match way {
+            "rename" => {
+                let plan = treeops::plan_library_rename(&root, &root, "A.md", "B", &drafts, scope()).unwrap();
+                match treeops::execute_library_rename(&root, scope(), &plan, true, &drafts, &backups, None) {
+                    Ok(treeops::CommitRenameOutcome::Committed(out)) => out,
+                    _ => panic!("not renamed"),
+                }
+            }
+            "saved heading" => {
+                let id = treeops::file_identity(&note);
+                let done = treeops::execute_saved_heading_rename(
+                    &root, &note, "B", "A", id.as_ref(), scope(), true, &drafts, &backups, None,
+                );
+                done.map_err(|e| e.to_string()).unwrap().expect("a rename").1
+            }
+            "unify" => {
+                let done = treeops::execute_unify_with_undo(
+                    &root, &root, false, Some("A.md"), None, &drafts, &backups, None,
+                );
+                done.map_err(|e| e.to_string()).unwrap().0
+            }
+            _ => {
+                let plan = treeops::plan_library_move(&root, &note, &root.join("Done"), &drafts, scope()).unwrap();
+                let done = treeops::execute_library_move_with_undo(scope(), &plan, false, true, &drafts, &backups, None);
+                done.map_err(|e| e.to_string()).unwrap()
+            }
+        };
+        if way == "move" {
+            let want = [
+                ("Done/A.md", own("A", "A", "A.md", "../Refs.md")),
+                ("_目录.md", index.replace("- [A](A.md)\r\n", "")),
+            ];
+            check_line_ends(&root, &backups, out, "Done/A.md", &want, &before);
+        } else {
+            let want = [
+                ("B.md", own("B", "B", "B.md", "Refs.md")),
+                ("_目录.md", index.replace("[A](A.md)", "[B](B.md)")),
+            ];
+            check_line_ends(&root, &backups, out, "B.md", &want, &before);
+        }
+    }
+}
+
+/// The other writes that go through the same function: links in a text, a
+/// note's name, and the entries of an index.
+#[test]
+fn line_ends_of_single_edits() {
+    let steps = [("/lib/A.md".to_string(), "/lib/Done/A.md".to_string())];
+    let done = treeops::rewrite_links(&refs("A.md"), "/lib/Refs.md", "/lib/Refs.md", &steps, &no_twins(), &[]);
+    assert_eq!((done.text, done.count), (refs("Done/A.md"), 3));
+    let named = treeops::set_note_name(&own("A", "A", "a", "b"), Some("B"), Some("B"), false);
+    assert_eq!(named, Some(own("B", "B", "a", "b")));
+
+    let dir = fresh("rule-line-ends-index");
+    let backups = dir.join("backups");
+    let root = dir.join("lib");
+    fs::create_dir(&root).unwrap();
+    let index = root.join("_目录.md");
+    let read = || String::from_utf8(fs::read(&index).unwrap()).unwrap();
+    let none = HashMap::new();
+    fs::write(&index, "# Index\n\n- [gone](gone.md)\r\n- [a](a.md)\n- [b](b.md)\r\nend\n").unwrap();
+    let roots = [root.clone()];
+    let remove = treeops::IndexRepairAction::Remove;
+    treeops::apply_index_repair(&roots, &index, "gone.md", &remove, &none, &backups, None).unwrap();
+    assert_eq!(read(), "# Index\n\n- [a](a.md)\n- [b](b.md)\r\nend\n");
+    let after = treeops::IndexEdit::Drop { target: "a.md".into(), place: treeops::DropPlace::After };
+    for name in ["a.md", "c.md"] {
+        fs::write(root.join(name), "x\n").unwrap();
+    }
+    treeops::edit_tree_index(&root, &root, "c.md", &after, &none, &backups).unwrap().expect("an entry");
+    assert_eq!(read(), "# Index\n\n- [a](a.md)\n- [c](c.md)\r\n- [b](b.md)\r\nend\n");
+}

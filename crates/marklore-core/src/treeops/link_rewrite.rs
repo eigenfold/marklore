@@ -807,21 +807,16 @@ pub(super) fn is_index_path(path: &Path) -> bool {
         .is_some_and(is_index_name)
 }
 
-/// `updated`, which a change made from `raw` with its line endings as `\n`,
-/// with each line ending again as it did in `raw`. When the change added or
-/// removed lines, every line ends with `raw`'s CRLF if it has one.
-pub(super) fn restore_line_endings(raw: &str, updated: &str) -> String {
-    restore_line_endings_in(raw, updated, note_eol(raw))
-}
-
 /// The line ending a note's new lines take (Electron's `eol`): CRLF when
 /// the note has one, else LF.
 fn note_eol(raw: &str) -> &'static str {
     if raw.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
-/// `restore_line_endings` on `raw`, a range of a note whose new lines end
-/// with `eol`: a range holding no line end of its own gives them `eol`.
+/// `updated`, made from `raw` (a range of a note) with its line ends as `\n`,
+/// with each line ending again as it did in `raw`. When lines were added or
+/// removed, all end with `raw`'s CRLF if it has one, and with `eol` when it
+/// holds no line end of its own.
 fn restore_line_endings_in(raw: &str, updated: &str, eol: &str) -> String {
     let bytes = raw.as_bytes();
     let eols: Vec<&str> = raw
@@ -841,13 +836,16 @@ fn restore_line_endings_in(raw: &str, updated: &str, eol: &str) -> String {
     out
 }
 
-/// `updated`, a change made from `normalized` (`raw` with its line endings as
-/// `\n`), spliced into `raw`: each changed range (`diff_text_edits`) replaces
-/// its own bytes and every other byte stays, whatever the line count.
-pub(super) fn splice_onto_raw(raw: &str, normalized: &str, updated: &str) -> Option<String> {
+/// `raw` after `change`, which gets it with its line ends as `\n`: each
+/// changed range (`diff_text_edits`) replaces its own bytes and every other
+/// byte stays, so a line keeps its line end also in a note that mixes them.
+/// None when nothing changed.
+pub(super) fn change_lines(raw: &str, change: impl FnOnce(&str) -> Option<String>) -> Option<String> {
     if !raw.contains('\r') {
-        return Some(updated.to_string());
+        return change(raw).filter(|updated| updated != raw);
     }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let updated = change(&normalized).filter(|updated| *updated != normalized)?;
     // Offset in `raw` of each byte of `normalized` (a CRLF's `\n` is its `\r`).
     let bytes = raw.as_bytes();
     let mut at: Vec<usize> = (0..bytes.len()).filter(|&i| !(bytes[i] == b'\n' && i > 0 && bytes[i - 1] == b'\r')).collect();
@@ -855,32 +853,15 @@ pub(super) fn splice_onto_raw(raw: &str, normalized: &str, updated: &str) -> Opt
     // A line added where `raw` has no line end of its own (an empty range, or
     // part of one line) ends as the note's lines do.
     let eol = note_eol(raw);
-    let edits = diff_text_edits(normalized, updated)
+    let edits = diff_text_edits(&normalized, &updated)
         .into_iter()
         .map(|e| (at[e.start], at[e.end], restore_line_endings_in(&raw[at[e.start]..at[e.end]], &e.new, eol)))
         .collect();
     splice_byte_edits(raw, edits)
 }
 
-pub fn rewrite_links_preserving_eol(
-    raw: &str,
-    file: &str,
-    from: &str,
-    moves: &[(String, String)],
-    twins: &CaseTwins,
-    anchors: &[AnchorMove],
-) -> RewriteResult {
-    if !raw.contains('\r') {
-        return rewrite_links(raw, file, from, moves, twins, anchors);
-    }
-    let res = rewrite_links(&raw.replace("\r\n", "\n").replace('\r', "\n"), file, from, moves, twins, anchors);
-    if res.count == 0 {
-        return RewriteResult { text: raw.to_string(), count: 0 };
-    }
-    RewriteResult { text: restore_line_endings(raw, &res.text), count: res.count }
-}
-
-/// `try_rewrite_links`; a note it refuses is left as it is.
+/// `try_rewrite_links` on a note with any line ends, which stay
+/// (`change_lines`); a note it refuses is left as it is.
 pub fn rewrite_links(
     text: &str,
     file: &str,
@@ -889,8 +870,16 @@ pub fn rewrite_links(
     twins: &CaseTwins,
     anchors: &[AnchorMove],
 ) -> RewriteResult {
-    try_rewrite_links(text, file, from, moves, twins, anchors)
-        .unwrap_or_else(|| RewriteResult { text: text.to_string(), count: 0 })
+    let mut count = 0;
+    let rewritten = change_lines(text, |text| {
+        let res = try_rewrite_links(text, file, from, moves, twins, anchors)?;
+        count = res.count;
+        Some(res.text)
+    });
+    match rewritten {
+        Some(text) => RewriteResult { text, count },
+        None => RewriteResult { text: text.to_string(), count: 0 },
+    }
 }
 
 /// The links of `text`, the note `file` that was `from`, as they read after

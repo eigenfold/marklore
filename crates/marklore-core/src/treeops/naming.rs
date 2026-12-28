@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::link_rewrite::change_lines;
 use crate::slug::heading_slug;
 use crate::i18n::t;
 
@@ -558,13 +559,12 @@ pub fn set_note_name(
     title: Option<&str>,
     insert: bool,
 ) -> Option<String> {
+    change_lines(text, |text| set_name_in_lines(text, heading, title, insert))
+}
+
+fn set_name_in_lines(text: &str, heading: Option<&str>, title: Option<&str>, insert: bool) -> Option<String> {
     let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
-    let body = &text[bom.len()..];
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect();
+    let mut lines: Vec<String> = text[bom.len()..].split('\n').map(str::to_string).collect();
 
     if let Some(h) = heading {
         let written = heading_text(h);
@@ -604,6 +604,5 @@ pub fn set_note_name(
         }
     }
 
-    let out = format!("{bom}{}", lines.join(eol));
-    (out != text).then_some(out)
+    Some(format!("{bom}{}", lines.join("\n")))
 }
