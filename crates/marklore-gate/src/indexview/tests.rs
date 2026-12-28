@@ -610,26 +610,29 @@ mod suite {
 
     #[test]
     fn resolve_folder_index_target_preserves_explicit_filename_and_fragment() {
-        let sub = PathBuf::from("/kb/Sub");
+        let sub = std::env::temp_dir().join(format!("marklore-folder-index-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sub);
+        fs::create_dir_all(&sub).unwrap();
         let zh = sub.join("_目录.md");
         let en = sub.join("SUMMARY.md");
-        let (path, anchor) =
-            resolve_folder_index_target(&sub, "Sub/SUMMARY.md#details", |p| p == zh || p == en);
-        assert_eq!(path, Some(en));
+        fs::write(&zh, "").unwrap();
+        fs::write(&en, "").unwrap();
+        let (path, anchor) = resolve_folder_index_target(&sub, "Sub/SUMMARY.md#details");
+        assert_eq!(path.as_ref(), Some(&en));
         assert_eq!(anchor.as_deref(), Some("details"));
+        fs::remove_file(&en).unwrap();
 
         // Explicit SUMMARY.md missing when only _目录.md exists -> must return None (no fallback).
-        let (missing, anchor_missing) =
-            resolve_folder_index_target(&sub, "Sub/SUMMARY.md#details", |p| p == zh);
+        let (missing, anchor_missing) = resolve_folder_index_target(&sub, "Sub/SUMMARY.md#details");
         assert_eq!(missing, None);
         assert_eq!(anchor_missing.as_deref(), Some("details"));
         assert_eq!(explicit_folder_index_name("Sub/SUMMARY.md#details").as_deref(), Some("SUMMARY.md"));
         assert_eq!(explicit_folder_index_name("Sub/#intro"), None);
 
-        let (fallback, anchor2) =
-            resolve_folder_index_target(&sub, "Sub/#intro", |p| p == zh);
+        let (fallback, anchor2) = resolve_folder_index_target(&sub, "Sub/#intro");
         assert_eq!(fallback, Some(zh));
         assert_eq!(anchor2.as_deref(), Some("intro"));
+        let _ = fs::remove_dir_all(&sub);
     }
 
     #[test]

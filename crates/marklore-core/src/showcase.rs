@@ -22,7 +22,6 @@ pub const SHOWCASE_FOLDER_NAME: &str = "Marklore 示例"; // i18n-ignore: on-dis
 /// The English library's folder, apart from the Chinese one so neither is
 /// ever written into or mixed with the other.
 pub const SHOWCASE_FOLDER_NAME_EN: &str = "Marklore Sample";
-pub const SHOWCASE_ROOT_INDEX: &str = "_目录.md";
 pub const MANIFEST_FILE: &str = ".marklore-showcase";
 pub const SHOWCASE_LANG_ZH: &str = "zh";
 pub const SHOWCASE_LANG_EN: &str = "en";
@@ -762,7 +761,9 @@ mod tests {
     #[test]
     fn embedded_zh_assets_include_all_twenty_two_files_and_root_index() {
         assert_eq!(SHOWCASE_ZH_FILES.len(), 22);
-        assert!(SHOWCASE_ZH_FILES.iter().any(|(rel, bytes)| *rel == "_目录.md" && !bytes.is_empty()));
+        for files in [SHOWCASE_ZH_FILES, SHOWCASE_EN_FILES] {
+            assert!(files.iter().any(|(rel, bytes)| *rel == "_目录.md" && !bytes.is_empty()));
+        }
         assert!(SHOWCASE_ZH_FILES.iter().any(|(rel, _)| *rel == "02-理工与排版/assets/filter-response.png"));
         for gif in [
             "03-AI与设置/assets/ai-mark-run.gif",

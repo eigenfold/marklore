@@ -227,13 +227,12 @@ fn remove_recycled_child(this_ed: &mut Editor, folder: &std::path::Path, path: &
         && let Some(info) = &mut ix.folder
         && info.folder_path == folder
     {
-        let lower = name.to_lowercase();
-        info.children.retain(|c| c.name.to_lowercase() != lower);
-        info.by_name.clear();
-        for (i, c) in info.children.iter().enumerate() {
-            info.by_name.entry(c.name.to_lowercase()).or_insert(i);
+        if let Some(ix) = info.by_name.find(name) {
+            let mut children = std::mem::take(&mut info.children);
+            children.remove(ix);
+            info.set_children(children);
         }
-        let own_key = format!("own:{lower}");
+        let own_key = format!("own:{}", name.to_lowercase());
         let path_key = path_lower(path);
         info.excerpts.remove(&own_key);
         info.excerpts.remove(&path_key);
@@ -280,7 +279,7 @@ pub(super) fn apply_created_page_effect(
         let starter = op
             .starter_index_name
             .clone()
-            .unwrap_or_else(|| treeops::INDEX_NAMES[0].to_string());
+            .unwrap_or_else(|| treeops::starter_index_name_for(None).to_string());
         if op.add_on_restore {
             let cell = std::sync::Arc::new(std::sync::OnceLock::new());
             let pending = CreatedPageEffect {

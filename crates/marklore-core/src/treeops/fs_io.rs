@@ -2699,7 +2699,7 @@ pub fn edit_tree_index(
         .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
         .collect();
     rewrite_file_with(&index, backups, |text| {
-        change_lines(text, |text| edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase())))
+        edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase()))
     })
     .map(|write| write.map(|(record, before, after)| {
         let text = String::from_utf8(before).ok().zip(String::from_utf8(after).ok());
@@ -2719,7 +2719,7 @@ pub fn create_index(root: &Path, folder: &Path) -> Result<PathBuf, String> {
         .unwrap_or(folder_canon.as_os_str())
         .to_string_lossy();
     let content = new_index_text(&title, &children);
-    let target = folder_canon.join(INDEX_NAMES[0]);
+    let target = folder_canon.join(starter_index_name_for(None));
     create_file_atomic_no_replace_with_id_locked(&target, content.as_bytes()).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             t("已有同名的文件或文件夹").to_string()
@@ -2933,7 +2933,7 @@ pub(super) fn create_entry_in(
             if let Some(next) = apply(draft_text) {
                 change.draft = Some(DraftPatch::from_texts(index.path, draft_text.clone(), next));
             }
-        } else if let Some(rewritten) = rewrite_selected_index(index, backups, |text| change_lines(text, &apply))? {
+        } else if let Some(rewritten) = rewrite_selected_index(index, backups, &apply)? {
             change = rewritten;
         }
     }

@@ -7,7 +7,12 @@
 //! comments, code, BOM, each line's own line ending, bullet characters, and
 //! tabs or spaces.
 
-use crate::linktarget::{self, LinkTarget};
+use std::collections::HashMap;
+use std::path::is_separator;
+
+use pulldown_cmark::{Event, Parser, Tag};
+
+use crate::linktarget::{LinkTarget, Place as LinkPlace};
 use crate::properties::{behind_front, front_lines};
 use crate::treeops;
 
@@ -161,7 +166,7 @@ fn find_html_comment_open(line: &str) -> Option<usize> {
 }
 
 /// Which `lines` of `text` hold no list entry: front matter, code and comments.
-pub(crate) fn index_skips(text: &str, lines: &[&str]) -> Vec<bool> {
+fn index_skips(text: &str, lines: &[&str]) -> Vec<bool> {
     let mut skip = vec![false; lines.len()];
     let mut i = front_lines(text);
     for s in &mut skip[..i] {
@@ -391,47 +396,42 @@ pub fn is_attachment(name: &str) -> bool {
     has_short_extension(name) && !treeops::is_markdown_path(name)
 }
 
+/// The address of an entry `[…](href)` as the Markdown parser gives it
+/// ([`LinkTarget::read`]); what it reads no link in is its first word, as for
+/// [`LinkTarget::written`].
 pub fn link_target(href: &str) -> String {
-    let trimmed = href.trim_start();
-    if let Some(rest) = trimmed.strip_prefix('<') {
-        if let Some(end) = rest.find('>') {
-            let inner = &rest[..end];
-            // Matches JS `encodeURI(inner)` for safe URI target formatting.
-            let mut out = String::with_capacity(inner.len());
-            for c in inner.chars() {
-                if c.is_whitespace() || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`') {
-                    let mut buf = [0u8; 4];
-                    for b in c.encode_utf8(&mut buf).as_bytes() {
-                        out.push_str(&format!("%{b:02X}"));
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            return out;
-        }
-    }
-    trimmed.split_whitespace().next().unwrap_or("").to_string()
+    Parser::new(&format!("[]({href})"))
+        .find_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| href.split_whitespace().next().unwrap_or("").to_string())
 }
 
-/// Whether an entry points to a path from the index's folder.
+/// Whether the entry `[…](href)` points to a path from the index's folder.
 pub fn is_local_href(href: &str) -> bool {
-    LinkTarget::read(href).place == linktarget::Place::Relative
+    LinkTarget::written(href).place == LinkPlace::Relative
 }
 
+/// The index page an entry names with its folder or without (`sub/_目录.md`,
+/// `../b/SUMMARY.md`, `_目录.md`): its file name.
+pub fn explicit_folder_index_name(href: &str) -> Option<String> {
+    let target = LinkTarget::written(href);
+    let name = target.path.rsplit(is_separator).find(|p| !p.is_empty())?;
+    (target.place == LinkPlace::Relative && treeops::is_index_name(name)).then(|| name.to_string())
+}
+
+/// Whether an entry stands for a folder: it says so (`sub/`), names the index
+/// page of one at any depth (`a/b/_目录.md`), or is a child `is_folder` knows.
 pub fn folder_entry(href: &str, is_folder: impl Fn(&str) -> bool) -> bool {
-    let path = LinkTarget::written(href).path;
-    if path.ends_with(['/', '\\']) {
-        return true;
+    let LinkTarget { place, path, .. } = LinkTarget::written(href);
+    if place != LinkPlace::Relative {
+        return false;
     }
-    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    // `sub/_目录.md`, `a/b/_目录.md`: a folder's index, at any depth.
-    if let [_, .., last] = parts[..]
-        && treeops::is_index_name(last)
-    {
-        return true;
-    }
-    treeops::child_name(href).is_some_and(|name| is_folder(&name))
+    path.ends_with(is_separator)
+        || explicit_folder_index_name(href).is_some()
+            && path.split(is_separator).filter(|p| !p.is_empty() && *p != ".").count() > 1
+        || treeops::child_name(href).is_some_and(|name| is_folder(&name))
 }
 
 /// The folder a local link on an index page points to, at any depth, as
@@ -461,7 +461,7 @@ impl LinkFolder {
 /// note or attachment.
 pub fn link_folder(href: &str) -> Option<LinkFolder> {
     let target = LinkTarget::written(href);
-    let mut explicit = target.path.ends_with(['/', '\\']);
+    let mut explicit = target.path.ends_with(is_separator);
     let mut parts: Vec<String> = target.parts()?.into_iter().map(str::to_string).collect();
     if parts.last().is_some_and(|p| treeops::is_index_name(p)) {
         parts.pop();
@@ -480,8 +480,6 @@ pub fn scan_index(text: &str) -> IndexScan {
     let bytes = body.as_bytes();
     let mut line_start = 0usize;
     let mut i = 0usize;
-    let mut crlf = 0usize;
-    let mut lf = 0usize;
     while i <= bytes.len() {
         if i == bytes.len() {
             let own = &body[line_start..i];
@@ -499,7 +497,6 @@ pub fn scan_index(text: &str) -> IndexScan {
                 eol: "\r\n".to_string(),
                 start: offset,
             });
-            crlf += 1;
             offset += own.len() + 2;
             i += 2;
             line_start = i;
@@ -510,7 +507,6 @@ pub fn scan_index(text: &str) -> IndexScan {
                 eol: "\n".to_string(),
                 start: offset,
             });
-            lf += 1;
             offset += own.len() + 1;
             i += 1;
             line_start = i;
@@ -605,11 +601,65 @@ pub fn scan_index(text: &str) -> IndexScan {
         source: text.to_string(),
         bom,
         lines,
-        eol: if crlf > lf { "\r\n" } else { "\n" },
+        eol: treeops::note_eol(text),
         skip,
         entries,
         runs,
     }
+}
+
+/// The names in one folder, to find which of them the name in an entry
+/// means: the only place that compares the two.
+#[derive(Clone, Debug, Default)]
+pub struct FolderNames {
+    exact: HashMap<String, usize>,
+    /// By lowercase; None where several differ in letter case alone.
+    other_case: HashMap<String, Option<usize>>,
+}
+
+impl FolderNames {
+    pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let (mut exact, mut other_case) = (HashMap::new(), HashMap::new());
+        for (i, name) in names.into_iter().enumerate() {
+            exact.insert(name.to_string(), i);
+            other_case.entry(name.to_lowercase()).and_modify(|one| *one = None).or_insert(Some(i));
+        }
+        Self { exact, other_case }
+    }
+
+    /// Which of the names `name` means: the one spelled so, else the only one
+    /// that differs from it in letter case alone.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.exact.get(name).copied().or_else(|| *self.other_case.get(&name.to_lowercase())?)
+    }
+
+    /// [`entry_of`] in the index of this folder, never the entry of another of
+    /// its files.
+    pub fn entry_of(&self, entries: &[IndexListEntry], name: &str) -> Option<usize> {
+        let meant = self.find(name);
+        entry_of(entries, name).filter(|&i| entries[i].name.as_deref().and_then(|n| self.find(n)) == meant)
+    }
+}
+
+/// The entry that stands for the file or folder `name`: the first spelled so,
+/// else the first in other letter case.
+pub fn entry_of(entries: &[IndexListEntry], name: &str) -> Option<usize> {
+    let first = |fits: &dyn Fn(&str) -> bool| entries.iter().position(|e| e.name.as_deref().is_some_and(fits));
+    let lower = name.to_lowercase();
+    first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
+}
+
+/// Where the entry `i` of `before` stands in `now`: the one with its address,
+/// among several of them the one in the same place. None when there are more
+/// or fewer of them than before.
+pub fn same_entry(before: &IndexScan, i: usize, now: &IndexScan) -> Option<usize> {
+    let href = &before.entries.get(i)?.href;
+    let alike = |scan: &IndexScan| -> Vec<usize> {
+        scan.entries.iter().filter(|e| &e.href == href).map(|e| e.index).collect()
+    };
+    let (old, new) = (alike(before), alike(now));
+    let at = old.iter().position(|&o| o == i)?;
+    (old.len() == new.len()).then(|| new[at])
 }
 
 pub fn last_under(scan: &IndexScan, i: usize) -> usize {
@@ -1075,8 +1125,10 @@ pub fn relink_entry(text: &str, i: usize, href: &str) -> Option<IndexEdit> {
         let tok_len = after_ws.bytes().take_while(|b| !b.is_ascii_whitespace()).count();
         (&after_ws[..tok_len], &after_ws[tok_len..])
     };
+    // In angle brackets a space may stand as it is; the rest keeps the form
+    // the writer of addresses gave it.
     let replacement = if target_tok.starts_with('<') {
-        format!("<{}>", crate::images::percent_decode(href))
+        format!("<{}>", href.replace("%20", " "))
     } else {
         href.to_string()
     };
@@ -1994,6 +2046,45 @@ mod tests {
         assert!(folder_entry("sub/SUMMARY.md", |_| false));
         assert!(!folder_entry("a/b.md", |_| true));
         assert!(folder_entry("sub", |n| n == "sub"));
+        for site in ["https://x.org/a/", "https://x.org/SUMMARY.md", "#h", ""] {
+            assert!(!folder_entry(site, |_| true), "{site}");
+        }
+        // A backslash separates folders on Windows only.
+        assert_eq!(folder_entry(r"a%5C", |_| false), cfg!(windows));
+        assert_eq!(folder_entry(r"a%5CSUMMARY.md", |_| false), cfg!(windows));
+        assert_eq!(f(r"a%5Cb%5C"), cfg!(windows).then(|| ("a/b".into(), true)));
+    }
+
+    #[test]
+    fn the_address_of_an_entry_is_decoded_once() {
+        for (written, address) in [
+            ("a&amp;b.md", "a&b.md"),
+            ("a&amp;amp;b.md", "a&amp;b.md"),
+            (r"a\&amp;b.md", "a&amp;b.md"),
+            ("<a b.md> \"t\"", "a b.md"),
+            ("a%20b.md#top 'x'", "a%20b.md#top"),
+            ("https://x.org/?a=1&amp;b=2", "https://x.org/?a=1&b=2"),
+            ("My notes.md", "My"),
+        ] {
+            assert_eq!(link_target(written), address, "{written}");
+            assert_eq!(LinkTarget::read(&link_target(written)), LinkTarget::written(written), "{written}");
+        }
+        assert!(is_local_href("<a b.md>"));
+        assert!(is_local_href("a&amp;b.md"));
+        assert!(!is_local_href("https&#58;//x.org"));
+    }
+
+    #[test]
+    fn a_new_address_in_angle_brackets_reads_as_the_file_it_was_written_for() {
+        for name in ["a&amp;b.md", "100%.md", "a%20b.md", "a#b.md", "a <b> (1).md", "a b.md"] {
+            let href = href_for(name, false);
+            for text in ["- [A](<Old name.md> \"tip\")\n", "- [A](old.md)\n"] {
+                let edited = relink_entry(text, 0, &href).unwrap().text;
+                assert_eq!(scan_index(&edited).entries[0].name.as_deref(), Some(name), "{edited}");
+            }
+        }
+        let angled = "- [A](<Old name.md>)\n";
+        assert_eq!(relink_entry(angled, 0, &href_for("a&amp;b.md", false)).unwrap().text, "- [A](<a%26amp;b.md>)\n");
     }
 
     fn sample_index() -> String {

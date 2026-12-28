@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::backlinks::{join_split, split_str_path as split_path};
 use crate::backups;
 use crate::i18n::{t, tf};
-use crate::index_list::has_short_extension;
+use crate::index_list::{self, FolderNames, has_short_extension, scan_index};
 use crate::library;
 use crate::linktarget::LinkTarget;
 use super::*;
@@ -144,9 +144,10 @@ pub fn plan_unify(
             .filter(|(_, _, meta)| meta.is_file() && !library::link(meta))
             .map(|(name, _, _)| name.as_str())
             .collect();
-        let parsed = find_index_name(&regular_names)
+        let entries = find_index_name(&regular_names)
             .and_then(|idx_name| read_tree_text(&dir.join(idx_name)).ok())
-            .map(|text| parse_index(&text));
+            .map_or(Vec::new(), |text| scan_index(&text).entries);
+        let in_folder = FolderNames::new(names.iter().copied());
 
         let folder_len = crate::paths::strip_verbatim_prefix(&dir.to_string_lossy()).encode_utf16().count();
         for (name, file, meta) in &items {
@@ -169,8 +170,8 @@ pub fn plan_unify(
             }
             let Ok(text) = read_tree_text(file) else { continue };
             let head = leading_heading(&text);
-            let entry = parsed.as_ref().and_then(|p| entry_of(p, name).map(|ix| &p.entries[ix]));
-            let entry_text = entry.map(|e| unescape_index_title(&e.text).trim().to_string());
+            let entry = in_folder.entry_of(&entries, name);
+            let entry_text = entry.map(|e| entries[e].title.trim().to_string());
             let title = if let Some(h) = &head {
                 h.title.clone()
             } else {
@@ -359,17 +360,22 @@ pub(super) fn execute_unify_with_undo_hook(
     for dir in &folder_order {
         let Some(idx_path) = find_index_file(dir) else { continue };
         let changes = &by_folder[dir];
+        let on_disk: Vec<String> = fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        let in_folder = FolderNames::new(on_disk.iter().map(String::as_str));
         let apply_ops = |text: &str| -> Option<String> {
             let mut cur = text.to_string();
             for change in changes {
                 let next = if let Some(to) = &change.to {
                     rename_in_index(&cur, dir, &change.name, to, &twins, Some(&change.title))
                 } else {
-                    change_lines(&cur, |cur| {
-                        let parsed = parse_index(cur);
-                        let ix = entry_of(&parsed, &change.name)?;
-                        retitle_entry_line(cur, parsed.entries[ix].line, &change.title)
-                    })
+                    in_folder
+                        .entry_of(&scan_index(&cur).entries, &change.name)
+                        .and_then(|entry| index_list::retitle_entry(&cur, entry, &change.title))
+                        .map(|edit| edit.text)
                 };
                 if let Some(next) = next {
                     cur = next;
@@ -477,11 +483,6 @@ pub(super) fn resolve_index_link_target(href: &str, index_file: &str) -> Option<
 
 /// Markdown notes in `folder` not listed in its index (`desktop/note-repair.mjs`).
 pub fn unlisted_notes(folder: &Path, index_text: &str) -> Vec<PathBuf> {
-    let listed: HashSet<String> = parse_index(index_text)
-        .entries
-        .iter()
-        .filter_map(|e| child_name(&e.href).map(|n| n.to_lowercase()))
-        .collect();
     let Ok(rd) = fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -492,13 +493,16 @@ pub fn unlisted_notes(folder: &Path, index_text: &str) -> Vec<PathBuf> {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
-        if library::link(&meta) || !meta.is_file() || listed.contains(&name.to_lowercase()) {
+        if library::link(&meta) || !meta.is_file() {
             continue;
         }
         names.push(name);
     }
     names.sort_by(|a, b| library::name_order(a, b));
-    names.into_iter().map(|n| folder.join(n)).collect()
+    let in_folder = FolderNames::new(names.iter().map(String::as_str));
+    let entries = scan_index(index_text).entries;
+    let listed: HashSet<usize> = entries.iter().filter_map(|e| in_folder.find(e.name.as_deref()?)).collect();
+    (0..names.len()).filter(|i| !listed.contains(i)).map(|i| folder.join(&names[i])).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,13 +518,12 @@ pub struct CheckableEntry {
 pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for entry in parse_index(text).entries {
-        let is_folder = LinkTarget::written(&entry.href).path.ends_with(['/', '\\']);
-        let name = child_name(&entry.href);
+    for entry in scan_index(text).entries {
+        let is_folder = index_list::folder_entry(&entry.href, |_| false);
         let Some(target) = resolve_index_link_target(&entry.href, index_file) else {
             continue;
         };
-        let kept = if let Some(ref child) = name {
+        let kept = if let Some(ref child) = entry.name {
             is_markdown_path(child) || is_folder || !has_short_extension(child)
         } else {
             is_markdown_path(&target)
@@ -530,9 +533,9 @@ pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
         }
         out.push(CheckableEntry {
             line: entry.line,
-            title: unescape_index_title(&entry.text),
+            title: entry.title,
             href: entry.href,
-            name,
+            name: entry.name,
             target,
         });
     }
@@ -772,7 +775,7 @@ pub fn apply_index_repair(
             let idx_s = idx_str.clone();
             let tgt = target_str.clone();
             let msg = tf!("已移除指向“{target_name}”的链接", target_name => target_name);
-            (msg, Box::new(move |text| change_lines(text, |text| remove_entries_to(text, &idx_s, &tgt))))
+            (msg, Box::new(move |text| remove_entries_to(text, &idx_s, &tgt)))
         }
         IndexRepairAction::Create => unreachable!(),
     };

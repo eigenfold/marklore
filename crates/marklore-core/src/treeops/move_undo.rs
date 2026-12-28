@@ -809,7 +809,7 @@ pub(super) fn execute_library_move_inner(
     let apply_remove = |t: &str| -> Option<String> {
         let mut cur = t.to_string();
         for it in items.iter().rev() {
-            if let Some(next) = remove_entry(&cur, &it.name, false) {
+            if let Some(next) = remove_entry(&cur, &it.name) {
                 cur = next;
             }
         }
@@ -848,7 +848,7 @@ pub(super) fn execute_library_move_inner(
                 from_idx.clone(),
                 None,
                 false,
-                |t| change_lines(t, &apply_remove),
+                &apply_remove,
             )?;
         }
     }
@@ -866,7 +866,7 @@ pub(super) fn execute_library_move_inner(
                 to_idx.clone(),
                 None,
                 false,
-                |t| change_lines(t, &apply_insert),
+                &apply_insert,
             )?;
         }
     }
@@ -1849,12 +1849,12 @@ pub(super) fn trash_entry_in(
         if let Some(index) = find_index(&parent) {
             let idx_key = path_key(&index.path.to_string_lossy());
             if let Some(dtext) = drafts.get(&idx_key) {
-                if let Some(next) = remove_entry(dtext, &name, false) {
+                if let Some(next) = remove_entry(dtext, &name) {
                     let draft = DraftPatch::from_texts(index.path, dtext.clone(), next);
                     return Ok(ParentIndexChange { draft: Some(draft), ..Default::default() });
                 }
             } else if let Ok(Some(rewritten)) =
-                rewrite_selected_index(index, backups, |t| change_lines(t, |t| remove_entry(t, &name, false)))
+                rewrite_selected_index(index, backups, |t| remove_entry(t, &name))
             {
                 return Ok(rewritten);
             }

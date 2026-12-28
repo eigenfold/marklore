@@ -32,6 +32,8 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | heading-outline | `crates/marklore-core/src/slug.rs`, `crates/marklore-core/src/outline.rs` | Heading slug generation and document outline extraction |
 | treeops | `crates/marklore-core/src/treeops/mod.rs`, `crates/marklore-core/src/treeops/fs_io.rs` | Core atomic tree create, rename, move, trash, link-rewrite, and undo operations |
 | note-names | `crates/marklore-core/src/treeops/naming.rs` | Which file names are notes (`is_markdown_path`, `is_note_file`) and a note's title from its name (`base_name`) |
+| index-names | `crates/marklore-core/src/treeops/index_text.rs` | The names an index page may have, and which file is a folder's index (`is_index_name`, `find_index_name`, `find_index_file`, `starter_index_name_for`) |
+| index-list | `crates/marklore-core/src/index_list.rs` | What an index page lists and every change to its text: entries, levels, titles, addresses, folders, and which file an entry means (`scan_index`, `FolderNames`, `folder_entry`, `move_entry`, `insert_entry`, `remove_entry`, `retitle_entry`) |
 | moved-paths | `crates/marklore-core/src/treeops/link_rewrite.rs` | Which paths go along when a file or folder moves or goes to the recycle bin (`CaseTwins`) |
 | line-ends | `crates/marklore-core/src/treeops/link_rewrite.rs` | Which line end each line of a note keeps when links, a name or an index entry in it change (`change_lines`) |
 | markdown-rw | `crates/marklore-core/src/model.rs`, `crates/marklore-core/src/read.rs`, `crates/marklore-core/src/write.rs`, `crates/marklore-core/src/cell.rs` | Markdown document model, parser, and byte-round-trip writers |

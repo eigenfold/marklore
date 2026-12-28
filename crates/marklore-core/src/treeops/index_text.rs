@@ -3,12 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::i18n::t;
-use crate::index_list;
+use crate::index_list::{self, entry_of, escape_label};
 use crate::library;
 use crate::linktarget::LinkTarget;
 use super::*;
 
 // ---- Folder index (`desktop/folder-index.mjs`) ----
+
+/// The names an index page may have, the usual one first: the only such list.
+const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 
 pub fn is_index_name(name: &str) -> bool {
     INDEX_NAMES.iter().any(|k| k.eq_ignore_ascii_case(name))
@@ -23,15 +26,26 @@ pub fn starter_index_name_for(current_index_name: Option<&str>) -> &'static str 
     }
 }
 
-pub fn find_index_name<'a>(names: &[&'a str]) -> Option<&'a str> {
-    for wanted in INDEX_NAMES {
-        if let Some(hit) = names.iter().find(|n| n.eq_ignore_ascii_case(wanted)) {
-            return Some(hit);
-        }
-    }
-    None
+/// The index pages among `names`, the one a folder takes first: the usual
+/// name before the other, each spelled so before in other letter case.
+fn in_index_order<'a>(names: &[&'a str]) -> Vec<&'a str> {
+    let mut found: Vec<(usize, bool, &'a str)> = names
+        .iter()
+        .filter_map(|name| {
+            let at = INDEX_NAMES.iter().position(|wanted| wanted.eq_ignore_ascii_case(name))?;
+            Some((at, *name != INDEX_NAMES[at], *name))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(.., name)| name).collect()
 }
 
+/// The index page of a folder that holds the files `names`.
+pub fn find_index_name<'a>(names: &[&'a str]) -> Option<&'a str> {
+    in_index_order(names).first().copied()
+}
+
+/// The index page of `folder`: a real file, never a link.
 pub fn find_index_file(folder: &Path) -> Option<PathBuf> {
     find_index_with(folder, |path| path)
 }
@@ -51,240 +65,23 @@ pub(super) fn find_index_with<T>(folder: &Path, mut select: impl FnMut(PathBuf) 
     if let Some(index) = check(folder.join(INDEX_NAMES[0])) {
         return Some(index);
     }
-    let entries = fs::read_dir(folder).ok()?;
-    let mut found: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        if let Some(name) = entry.file_name().to_str()
-            && is_index_name(name)
-        {
-            found.push(name.to_string());
-        }
-    }
-    for wanted in INDEX_NAMES {
-        for name in &found {
-            if name.eq_ignore_ascii_case(wanted)
-                && let Some(index) = check(folder.join(name))
-            {
-                return Some(index);
-            }
-        }
-    }
-    None
-}
-
-pub(super) fn columns(indent: &str) -> usize {
-    let mut width = 0;
-    for c in indent.chars() {
-        width = if c == '\t' { width + 4 - (width % 4) } else { width + 1 };
-    }
-    width
-}
-
-#[derive(Debug, Clone)]
-pub struct IndexEntry {
-    pub line: usize,
-    pub indent: usize,
-    pub lead: String,
-    pub content: usize,
-    pub marker: String,
-    pub text: String,
-    pub href: String,
-    pub parent: Option<usize>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedIndex {
-    pub bom: &'static str,
-    pub eol: &'static str,
-    pub lines: Vec<String>,
-    pub entries: Vec<IndexEntry>,
-}
-
-pub(super) fn parse_index_item(line: &str) -> Option<(String, String, String, String, String)> {
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    let lead = line[..i].to_string();
-    let marker_start = i;
-    if i >= b.len() {
-        return None;
-    }
-    if matches!(b[i], b'-' | b'*' | b'+') {
-        i += 1;
-    } else if b[i].is_ascii_digit() {
-        let mut digits = 0;
-        while i < b.len() && b[i].is_ascii_digit() && digits < 9 {
-            i += 1;
-            digits += 1;
-        }
-        if !matches!(b.get(i), Some(b'.' | b')')) {
-            return None;
-        }
-        i += 1;
-    } else {
-        return None;
-    }
-    let marker = line[marker_start..i].to_string();
-    let space_start = i;
-    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    if i == space_start {
-        return None;
-    }
-    let space = line[space_start..i].to_string();
-    if b.get(i) != Some(&b'[') {
-        return None;
-    }
-    i += 1;
-    let text_start = i;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            i += 2;
-            continue;
-        }
-        if b[i] == b']' || b[i] == b'\n' {
-            break;
-        }
-        i += 1;
-    }
-    if b.get(i) != Some(&b']') || b.get(i + 1) != Some(&b'(') {
-        return None;
-    }
-    let text = line[text_start..i].to_string();
-    i += 2;
-    let href_start = i;
-    if b.get(i) == Some(&b'<') {
-        i += 1;
-        while i < b.len() && b[i] != b'>' && b[i] != b'\n' {
-            i += 1;
-        }
-        if b.get(i) != Some(&b'>') {
-            return None;
-        }
-        i += 1;
-        let mut depth = 0usize;
-        while i < b.len() && b[i] != b'\n' {
-            if b[i] == b'(' {
-                depth += 1;
-            } else if b[i] == b')' {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            i += 1;
-        }
-    } else {
-        let mut depth = 0usize;
-        while i < b.len() && b[i] != b'\n' {
-            if b[i] == b'\\' && i + 1 < b.len() {
-                i += 2;
-                continue;
-            }
-            if b[i] == b'(' {
-                depth += 1;
-            } else if b[i] == b')' {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            i += 1;
-        }
-    }
-    if b.get(i) != Some(&b')') {
-        return None;
-    }
-    let href = line[href_start..i].to_string();
-    Some((lead, marker, space, text, href))
-}
-
-pub fn parse_index(text: &str) -> ParsedIndex {
-    let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
-    let body = &text[bom.len()..];
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<String> = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+    let names: Vec<String> = fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
         .collect();
-    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
-    let skip = crate::index_list::index_skips(text, &line_refs);
-    let mut entries: Vec<IndexEntry> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        let parsed = if skip[at] { None } else { parse_index_item(line) };
-        let Some((lead, marker, space, link_text, href)) = parsed else {
-            if skip[at] || !line.trim().is_empty() {
-                stack.clear();
-            }
-            continue;
-        };
-        let indent = columns(&lead);
-        let content = indent + marker.len() + columns(&space);
-        while let Some(&top) = stack.last() {
-            if indent < entries[top].content {
-                stack.pop();
-            } else {
-                break;
-            }
-        }
-        let parent = stack.last().copied();
-        entries.push(IndexEntry {
-            line: at,
-            indent,
-            lead,
-            content,
-            marker,
-            text: link_text,
-            href,
-            parent,
-        });
-        stack.push(entries.len() - 1);
-    }
-    ParsedIndex { bom, eol, lines, entries }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    in_index_order(&names).into_iter().find_map(|name| check(folder.join(name)))
 }
 
 /// The file or folder directly in the index's folder that an entry `href`
 /// stands for: `a.md`, `sub`, or `sub/_目录.md` for `sub`.
 pub fn child_name(href: &str) -> Option<String> {
-    child_of(&LinkTarget::written(href))
-}
-
-pub(crate) fn child_of(link: &LinkTarget) -> Option<String> {
-    match link.parts()?[..] {
+    match LinkTarget::written(href).parts()?[..] {
         [name] => Some(name.to_string()),
         [folder, index] if is_index_name(index) => Some(folder.to_string()),
         _ => None,
     }
-}
-
-pub(super) fn entry_of(parsed: &ParsedIndex, name: &str) -> Option<usize> {
-    let lower = name.to_lowercase();
-    parsed
-        .entries
-        .iter()
-        .position(|e| child_name(&e.href).is_some_and(|c| c.to_lowercase() == lower))
-}
-
-pub(super) fn last_line(parsed: &ParsedIndex, i: usize) -> usize {
-    let mut end = parsed.entries[i].line;
-    for k in (i + 1)..parsed.entries.len() {
-        let mut up = parsed.entries[k].parent;
-        while let Some(u) = up {
-            if u == i {
-                break;
-            }
-            up = parsed.entries[u].parent;
-        }
-        if up != Some(i) {
-            break;
-        }
-        end = parsed.entries[k].line;
-    }
-    end
 }
 
 pub fn href_for(name: &str, folder: bool) -> String {
@@ -308,169 +105,13 @@ pub fn href_for(name: &str, folder: bool) -> String {
     out
 }
 
-pub(super) fn escape_index_title(title: &str) -> String {
-    crate::index_list::escape_label(title)
-}
-
-pub(super) fn unescape_index_title(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(n) = chars.next() {
-                out.push(n);
-                continue;
-            }
-        }
-        out.push(c);
-    }
-    out
-}
-
 pub fn title_for(name: &str, folder: bool) -> &str {
     if folder { name } else { base_name(name) }
 }
 
-pub(super) fn marker_beside(entry: &IndexEntry, step: usize) -> String {
-    let m = &entry.marker;
-    if let Some(last) = m.bytes().last() {
-        if (last == b'.' || last == b')') && m[..m.len() - 1].bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(num) = m[..m.len() - 1].parse::<usize>() {
-                return format!("{}{}", num + step, last as char);
-            }
-        }
-    }
-    m.clone()
-}
+pub use crate::index_list::Place as DropPlace;
 
-pub(super) fn new_index_entry_line(marker: &str, name: &str, folder: bool, title: Option<&str>) -> String {
-    let label = match title {
-        Some(t) => escape_index_title(t),
-        None => escape_index_title(title_for(name, folder)),
-    };
-    format!("{marker} [{label}]({})", href_for(name, folder))
-}
-
-pub(super) fn reindent(block: &[String], from: usize, lead: &str) -> Vec<String> {
-    block
-        .iter()
-        .map(|line| {
-            if line.trim().is_empty() {
-                return line.clone();
-            }
-            let mut i = 0;
-            let mut width = 0;
-            let bytes = line.as_bytes();
-            while i < bytes.len() && width < from && (bytes[i] == b' ' || bytes[i] == b'\t') {
-                width = if bytes[i] == b'\t' {
-                    width + 4 - (width % 4)
-                } else {
-                    width + 1
-                };
-                i += 1;
-            }
-            let extra = " ".repeat(width.saturating_sub(from));
-            format!("{lead}{extra}{}", &line[i..])
-        })
-        .collect()
-}
-
-pub(super) fn finish_index(parsed: &ParsedIndex, out: &[String], orig: &str) -> Option<String> {
-    let result = format!("{}{}", parsed.bom, out.join(parsed.eol));
-    (result != orig).then_some(result)
-}
-
-pub(super) fn move_block_in_index(
-    orig: &str,
-    parsed: &ParsedIndex,
-    from: Option<usize>,
-    to: usize,
-    place: &str,
-    line: Option<String>,
-) -> Option<String> {
-    let (block, from_indent, start): (Vec<String>, usize, Option<usize>) = match from {
-        Some(f) => {
-            if f == to {
-                return None;
-            }
-            let mut up = parsed.entries[to].parent;
-            while let Some(u) = up {
-                if u == f {
-                    return None;
-                }
-                up = parsed.entries[u].parent;
-            }
-            let s = parsed.entries[f].line;
-            let e = last_line(parsed, f);
-            (parsed.lines[s..=e].to_vec(), parsed.entries[f].indent, Some(s))
-        }
-        None => (vec![line?], 0, None),
-    };
-    let goal = &parsed.entries[to];
-    let lead = if place == "into" {
-        if let Some(child) = parsed.entries.iter().find(|e| e.parent == Some(to)) {
-            child.lead.clone()
-        } else {
-            let tabbed = goal.lead.contains('\t')
-                || parsed
-                    .entries
-                    .iter()
-                    .any(|e| e.parent.is_some() && e.lead.contains('\t'));
-            if tabbed {
-                let with_tab = format!("{}\t", goal.lead);
-                let pad = goal.content.saturating_sub(columns(&with_tab));
-                format!("{with_tab}{}", " ".repeat(pad))
-            } else {
-                " ".repeat(goal.content)
-            }
-        }
-    } else {
-        goal.lead.clone()
-    };
-
-    let moved = reindent(&block, from_indent, &lead);
-    let mut at = if place == "before" {
-        goal.line
-    } else {
-        last_line(parsed, to) + 1
-    };
-    let mut out = parsed.lines.clone();
-    if let Some(s) = start {
-        out.drain(s..s + block.len());
-        if at > s {
-            at -= block.len();
-        }
-    }
-    out.splice(at..at, moved);
-    finish_index(parsed, &out, orig)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropPlace {
-    Before,
-    After,
-    Into,
-}
-
-impl DropPlace {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Before => "before",
-            Self::After => "after",
-            Self::Into => "into",
-        }
-    }
-}
-
-pub(super) fn child_marker(parsed: &ParsedIndex, parent: usize) -> String {
-    if let Some(last) = parsed.entries.iter().rfind(|e| e.parent == Some(parent)) {
-        return marker_beside(last, 1);
-    }
-    let marker = &parsed.entries[parent].marker;
-    let digits = marker.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 { format!("1{}", &marker[digits..]) } else { marker.clone() }
-}
-
+/// A change the tree asks for: where one entry goes.
 #[derive(Clone, Debug)]
 pub enum IndexEdit {
     Drop { target: String, place: DropPlace },
@@ -479,38 +120,38 @@ pub enum IndexEdit {
     Outdent,
 }
 
-/// Reorder an entry block or insert an unlisted entry, just as the tree's
-/// `editIndex` does. Moving a block also moves its child pages and markers.
+/// The index after the tree moved the entry of `name`, or dropped a child no
+/// entry stands for into the list. Nothing goes under a folder's entry, nor a
+/// folder under a note's.
 pub(super) fn edit_index_text(
     text: &str,
     name: &str,
     edit: &IndexEdit,
     is_folder: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    let parsed = parse_index(text);
-    let from = entry_of(&parsed, name);
+    let entries = index_list::scan_index(text).entries;
+    let from = entry_of(&entries, name);
     let (to, place) = match edit {
         IndexEdit::Drop { target, place } => {
-            let to = entry_of(&parsed, target)?;
+            let to = entry_of(&entries, target)?;
             if *place == DropPlace::Into && (is_folder(name) || is_folder(target)) {
                 return None;
             }
             (to, *place)
         }
-        IndexEdit::Outdent => (parsed.entries[from?].parent?, DropPlace::After),
+        IndexEdit::Outdent => (entries[from?].parent?, DropPlace::After),
         IndexEdit::Indent | IndexEdit::Shift { .. } => {
             let from = from?;
             let down = matches!(edit, IndexEdit::Shift { up: false });
-            let parent = parsed.entries[from].parent;
-            let mut siblings = parsed.entries.iter().enumerate().filter(|(_, e)| e.parent == parent);
-            let (to, _) = if down {
-                siblings.find(|(i, _)| *i > from)?
+            let mut siblings = entries.iter().filter(|e| e.parent == entries[from].parent);
+            let to = if down {
+                siblings.find(|e| e.index > from)?
             } else {
-                siblings.rfind(|(i, _)| *i < from)?
+                siblings.rfind(|e| e.index < from)?
             };
             let place = if matches!(edit, IndexEdit::Indent) {
-                if index_list::folder_entry(&parsed.entries[from].href, &is_folder)
-                    || index_list::folder_entry(&parsed.entries[to].href, &is_folder)
+                if index_list::folder_entry(&entries[from].href, &is_folder)
+                    || index_list::folder_entry(&to.href, &is_folder)
                 {
                     return None;
                 }
@@ -520,20 +161,21 @@ pub(super) fn edit_index_text(
             } else {
                 DropPlace::Before
             };
-            (to, place)
+            (to.index, place)
         }
     };
-    let new_line = from.is_none().then(|| {
-        let marker = match place {
-            DropPlace::Into => child_marker(&parsed, to),
-            DropPlace::Before => marker_beside(&parsed.entries[to], 0),
-            DropPlace::After => marker_beside(&parsed.entries[to], 1),
-        };
-        new_index_entry_line(&marker, name, is_folder(name), None)
-    });
-    move_block_in_index(text, &parsed, from, to, place.name(), new_line)
+    let edited = match from {
+        Some(from) => index_list::move_entry(text, from, to, place),
+        None => {
+            let folder = is_folder(name);
+            index_list::insert_entry(text, title_for(name, folder), &href_for(name, folder), Some(to), place)
+        }
+    };
+    edited.map(|edit| edit.text)
 }
 
+/// The index with an entry for `name`: under that of `under`, else last; None
+/// when it has one.
 pub fn insert_entry(
     text: &str,
     name: &str,
@@ -541,97 +183,35 @@ pub fn insert_entry(
     title: Option<&str>,
     under: Option<&str>,
 ) -> Option<String> {
-    let parsed = parse_index(text);
-    if entry_of(&parsed, name).is_some() {
+    let entries = index_list::scan_index(text).entries;
+    if entry_of(&entries, name).is_some() {
         return None;
     }
-    if let Some(u) = under {
-        let to = entry_of(&parsed, u)?;
-        let marker = child_marker(&parsed, to);
-        let line = new_index_entry_line(&marker, name, folder, title);
-        return move_block_in_index(text, &parsed, None, to, "into", Some(line));
-    }
-
-    let tops: Vec<usize> = (0..parsed.entries.len())
-        .filter(|&k| parsed.entries[k].parent.is_none())
-        .collect();
-    if let Some(&last) = tops.last() {
-        let marker = marker_beside(&parsed.entries[last], 1);
-        let line = new_index_entry_line(&marker, name, folder, title);
-        return move_block_in_index(text, &parsed, None, last, "after", Some(line));
-    }
-    let mut out = parsed.lines.clone();
-    while out.last().is_some_and(|l| l.trim().is_empty()) {
-        out.pop();
-    }
-    if !out.is_empty() {
-        out.push(String::new());
-    }
-    out.push(new_index_entry_line("-", name, folder, title));
-    out.push(String::new());
-    finish_index(&parsed, &out, text)
+    let target = match under {
+        Some(under) => Some(entry_of(&entries, under)?),
+        None => None,
+    };
+    let title = title.unwrap_or_else(|| title_for(name, folder));
+    index_list::insert_entry(text, title, &href_for(name, folder), target, DropPlace::Into).map(|edit| edit.text)
 }
 
-pub(super) fn remove_entry_at_index(text: &str, i: usize, subtree: bool) -> Option<String> {
-    let parsed = parse_index(text);
-    if i >= parsed.entries.len() {
-        return None;
-    }
-    let start = parsed.entries[i].line;
-    let end = last_line(&parsed, i);
-    let mut out = parsed.lines.clone();
-    if subtree || end == start {
-        out.drain(start..=end);
-    } else {
-        let child = parsed.entries.iter().find(|e| e.parent == Some(i))?;
-        let rest = reindent(&out[start + 1..=end], child.indent, &parsed.entries[i].lead);
-        out.splice(start..=end, rest);
-    }
-    finish_index(&parsed, &out, text)
-}
-
-pub fn remove_entry(text: &str, name: &str, subtree: bool) -> Option<String> {
-    let parsed = parse_index(text);
-    let i = entry_of(&parsed, name)?;
-    remove_entry_at_index(text, i, subtree)
+pub fn remove_entry(text: &str, name: &str) -> Option<String> {
+    let i = entry_of(&index_list::scan_index(text).entries, name)?;
+    index_list::remove_entry(text, i).map(|edit| edit.text)
 }
 
 pub fn remove_entries_to(text: &str, index_file: &str, target: &str) -> Option<String> {
     let want = path_key(target);
-    let lines: Vec<usize> = parse_index(text)
-        .entries
-        .iter()
-        .filter(|entry| {
-            resolve_index_link_target(&entry.href, index_file)
-                .is_some_and(|to| path_key(&to) == want)
-        })
-        .map(|entry| entry.line)
-        .collect();
+    let entries = index_list::scan_index(text).entries;
     let mut out = text.to_string();
-    for line in lines.into_iter().rev() {
-        let parsed = parse_index(&out);
-        if let Some(i) = parsed.entries.iter().position(|e| e.line == line) {
-            if let Some(next) = remove_entry_at_index(&out, i, false) {
-                out = next;
-            }
+    for entry in entries.iter().rev() {
+        if resolve_index_link_target(&entry.href, index_file).is_some_and(|to| path_key(&to) == want)
+            && let Some(edit) = index_list::remove_entry(&out, entry.index)
+        {
+            out = edit.text;
         }
     }
     (out != text).then_some(out)
-}
-
-pub fn retitle_entry_line(text: &str, line_num: usize, title: &str) -> Option<String> {
-    if title.trim().is_empty() {
-        return None;
-    }
-    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let escaped = escape_index_title(collapsed.trim());
-    let scan = crate::index_list::scan_index(text);
-    let entry = scan.entries.iter().find(|e| e.line == line_num)?;
-    let line_start = scan.lines.get(entry.line)?.start;
-    let from = line_start + entry.label_from;
-    let to = line_start + entry.label_to;
-    let next = format!("{}{}{}", &text[..from], escaped, &text[to..]);
-    (next != text).then_some(next)
 }
 
 /// `text` with the `(from, to, insert)` edits, sorted by `from`, applied;
@@ -651,7 +231,7 @@ pub(super) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) 
 /// Destinations outside the links that list the folder's children. A second
 /// link on an entry line is still a reference.
 pub(super) fn index_references(text: &str) -> Vec<&str> {
-    let scan = crate::index_list::scan_index(text);
+    let scan = index_list::scan_index(text);
     let labels: HashSet<usize> = scan.entries.iter()
         .filter(|entry| entry.name.is_some())
         .map(|entry| scan.lines[entry.line].start + entry.label_from)
@@ -698,7 +278,7 @@ fn rename_in_index_inner(
 ) -> Option<String> {
     let custom_title = title
         .filter(|s| !s.trim().is_empty())
-        .map(|t| escape_index_title(t.split_whitespace().collect::<Vec<_>>().join(" ").trim()));
+        .map(|t| escape_label(t.split_whitespace().collect::<Vec<_>>().join(" ").trim()));
 
     let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
     let mut next = if from == to {
@@ -708,20 +288,23 @@ fn rename_in_index_inner(
         rewrite_links(text, &file, &file, &[(path(from), path(to))], twins, &[]).text
     };
 
+    // The links of a renamed entry read exactly `to` by now, those of its
+    // neighbour `A.md` keep reading so beside `a.md`.
+    let mine = |name: &str| if from == to { twins.under(&path(name), &path(to)) } else { name == to };
     next = edit_lines(&next, |next| {
-        let scan = crate::index_list::scan_index(next);
+        let scan = index_list::scan_index(next);
         let mut edits = Vec::new();
         for entry in &scan.entries {
-            if child_name(&entry.href).is_none_or(|c| !twins.under(&path(&c), &path(to))) {
+            if !entry.name.as_deref().is_some_and(mine) {
                 continue;
             }
             let Some(line_start) = scan.lines.get(entry.line).map(|l| l.start) else {
                 continue;
             };
             let is_folder = directory
-                .unwrap_or_else(|| crate::index_list::folder_entry(&entry.href, |_| false));
-            let old_title = escape_index_title(title_for(from, is_folder));
-            let new_title = escape_index_title(title_for(to, is_folder));
+                .unwrap_or_else(|| index_list::folder_entry(&entry.href, |_| false));
+            let old_title = escape_label(title_for(from, is_folder));
+            let new_title = escape_label(title_for(to, is_folder));
             let replacement = match &custom_title {
                 Some(wanted) if entry.label != *wanted => wanted.clone(),
                 None if entry.label == old_title && new_title != old_title => new_title,
@@ -741,44 +324,25 @@ pub struct SubtreeItem {
     pub parent: Option<String>,
 }
 
+/// What `name` stands for in the index with what is listed under it, each
+/// child once.
 pub fn subtree_of(text: &str, name: &str) -> Vec<SubtreeItem> {
-    let parsed = parse_index(text);
-    let Some(i) = entry_of(&parsed, name) else {
+    let scan = index_list::scan_index(text);
+    let Some(i) = entry_of(&scan.entries, name) else {
         return Vec::new();
     };
-    let end = last_line(&parsed, i);
     let mut out = Vec::new();
     let mut name_of: HashMap<usize, String> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for k in i..parsed.entries.len() {
-        let entry = &parsed.entries[k];
-        if entry.line > end {
-            break;
-        }
-        let Some(child) = child_name(&entry.href) else {
-            continue;
-        };
-        if !seen.insert(child.to_lowercase()) {
+    for entry in &scan.entries[i..=index_list::last_under(&scan, i)] {
+        let Some(name) = &entry.name else { continue };
+        if !seen.insert(name.to_lowercase()) {
             continue;
         }
-        let mut up = entry.parent;
-        while let Some(u) = up {
-            if name_of.contains_key(&u) {
-                break;
-            }
-            up = parsed.entries[u].parent;
-        }
-        let parent = if k == i {
-            None
-        } else {
-            up.and_then(|u| name_of.get(&u).cloned())
-        };
-        name_of.insert(k, child.clone());
-        out.push(SubtreeItem {
-            name: child,
-            title: unescape_index_title(&entry.text),
-            parent,
-        });
+        let parent = std::iter::successors(entry.parent, |&up| scan.entries[up].parent)
+            .find_map(|up| name_of.get(&up).cloned());
+        name_of.insert(entry.index, name.clone());
+        out.push(SubtreeItem { name: name.clone(), title: entry.title.clone(), parent });
     }
     out
 }
@@ -864,7 +428,7 @@ pub fn new_index_text(title: &str, children: &[NewIndexChild]) -> String {
             href.push_str(&href_for(index, false));
         }
         let shown = child.heading.as_deref().filter(|h| child.folder && !h.trim().is_empty());
-        lines.push(format!("- [{}]({href})", escape_index_title(shown.unwrap_or_else(|| title_for(&child.name, child.folder)))));
+        lines.push(format!("- [{}]({href})", escape_label(shown.unwrap_or_else(|| title_for(&child.name, child.folder)))));
     }
     lines.push(String::new());
     lines.join("\n")

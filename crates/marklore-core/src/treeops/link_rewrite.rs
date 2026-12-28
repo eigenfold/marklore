@@ -893,7 +893,7 @@ pub(super) fn is_index_path(path: &Path) -> bool {
 
 /// The line ending a note's new lines take (Electron's `eol`): CRLF when
 /// the note has one, else LF.
-fn note_eol(raw: &str) -> &'static str {
+pub(crate) fn note_eol(raw: &str) -> &'static str {
     if raw.contains("\r\n") { "\r\n" } else { "\n" }
 }
 

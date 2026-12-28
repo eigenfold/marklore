@@ -34,15 +34,14 @@ pub(crate) use fs_io::{
     create_file_atomic_no_replace_with_id_locked, file_identity_from_file, lock_tree_writes,
 };
 pub use index_text::{
-    DropPlace, IndexEdit, IndexEntry, NewIndexChild, ParsedIndex, SubtreeItem, child_name, find_index_file,
-    find_index_name, href_for, insert_entry, is_index_name, new_index_text, parse_index,
-    remove_entries_to, remove_entry, rename_in_index, retitle_entry_line,
+    DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file,
+    find_index_name, href_for, insert_entry, is_index_name, new_index_text,
+    remove_entries_to, remove_entry, rename_in_index,
     starter_index_name_for, subtree_of, title_for,
 };
-pub(crate) use index_text::child_of;
 pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links};
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, edit_lines, find_destinations, try_rewrite_links,
+    DestKind, DestMatch, InlineSpan, edit_lines, find_destinations, note_eol, try_rewrite_links,
 };
 pub use move_undo::{
     BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
@@ -51,7 +50,7 @@ pub use move_undo::{
     undo_last_move_recoverable,
 };
 pub use naming::{
-    FrontTitle, INDEX_NAMES, LeadingHeading, MIN_NAME, NOTE_EXTENSIONS, base_name, check_name,
+    FrontTitle, LeadingHeading, MIN_NAME, NOTE_EXTENSIONS, base_name, check_name,
     file_matches, front_title, heading_anchor, heading_text, is_markdown_path, is_note_file,
     leading_heading, new_note_name,
     note_extension, numbered_name, openable_extension, plain_title, safe_base, safe_file_name,
@@ -86,8 +85,8 @@ use fs_io::{
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
-    edit_index_text, entry_of, find_index_for_rewrite, rename_in_index_for_kind,
-    splice_byte_edits, unescape_index_title,
+    edit_index_text, find_index_for_rewrite, rename_in_index_for_kind,
+    splice_byte_edits,
 };
 use link_rewrite::{Listings, change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{

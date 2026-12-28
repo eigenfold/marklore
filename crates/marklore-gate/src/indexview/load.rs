@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::App;
 use gpui::Context;
-use marklore_core::index_list::{self, IndexScan};
+use marklore_core::index_list::{self, FolderNames, IndexScan};
 use marklore_core::treeops;
 
 use crate::backlinks::{LibraryChange, LibraryChanges};
@@ -134,8 +134,7 @@ pub(super) fn should_present_prepared_snapshot(
 
 pub(super) fn scan_needs_sync_status_checks(scan: &IndexScan) -> bool {
     scan.entries.iter().any(|entry| {
-        let raw_target = index_list::link_target(&entry.href);
-        index_list::is_local_href(&raw_target)
+        index_list::is_local_href(&entry.href)
             && (explicit_folder_index_name(&entry.href).is_some() || entry.name.is_none())
     })
 }
@@ -145,23 +144,12 @@ pub(super) fn scan_has_open_subfolders(
     children: &[FolderChild],
     folded: &HashSet<String>,
 ) -> bool {
-    let by_name: HashMap<String, &FolderChild> = children
-        .iter()
-        .map(|c| (c.name.to_lowercase(), c))
-        .collect();
+    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
+    let child_of = |name: &str| names.find(name).map(|i| &children[i]);
     let root_count = scan.entries.len();
     for entry in &scan.entries {
-        let raw_target = index_list::link_target(&entry.href);
-        if !index_list::is_local_href(&raw_target) {
-            continue;
-        }
-        let child = entry
-            .name
-            .as_deref()
-            .and_then(|n| by_name.get(&n.to_lowercase()).copied());
-        let is_folder = index_list::folder_entry(&entry.href, |n| {
-            by_name.get(&n.to_lowercase()).is_some_and(|c| c.directory)
-        });
+        let child = entry.name.as_deref().and_then(child_of);
+        let is_folder = index_list::folder_entry(&entry.href, |n| child_of(n).is_some_and(|c| c.directory));
         if !is_folder || child.is_none() {
             continue;
         }
@@ -471,7 +459,6 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             ix.drag = None;
         }
         if scan_changed {
-            ix.title_edit = None;
             ix.new_page = None;
             ix.close_relocate();
             ix.row_bounds.invalidate();
@@ -489,9 +476,22 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         let text = this_ed.note_text();
         let scan = Rc::new(index_list::scan_index(&text));
         let ix = this_ed.index_view.as_mut().unwrap();
+        let mut words_lost = false;
+        if let Some(te) = &mut ix.title_edit {
+            if let Some(at) = index_list::same_entry(&ix.scan, te.entry_index, &scan) {
+                te.entry_index = at;
+                te.ix_id = slots::own_row_id(scan.entries[at].line);
+            } else {
+                words_lost = te.draft.trim() != te.orig_title;
+                ix.title_edit = None;
+            }
+        }
         ix.doc_rev = doc_rev;
         ix.scan = scan;
         ix.mark_dirty();
+        if words_lost {
+            this_ed.show_toast(marklore_core::i18n::t("目录正在更新，请稍后再试。"), cx);
+        }
     }
     if let Some(ix) = &mut this_ed.index_view {
         let stale_relocate = ix.relocate.as_ref().is_some_and(|m| {
@@ -1258,11 +1258,7 @@ pub(super) fn start_subfolder_load(this_ed: &mut Editor, folder_path: PathBuf, c
             if let Some(sub) = ix.subfolders.get_mut(&sub_key) {
                 match res {
                     Ok(listed) => {
-                        sub.by_name.clear();
-                        for (i, c) in listed.items.iter().enumerate() {
-                            sub.by_name.entry(c.name.to_lowercase()).or_insert(i);
-                        }
-                        sub.items = listed.items;
+                        sub.set_items(listed.items);
                         sub.index_path = listed.index_path;
                         sub.index_text = listed.index_text;
                         sub.seeded_tree_gen = None;
@@ -1349,19 +1345,15 @@ impl PrepOpenTabScope {
             scope: &mut PrepOpenTabScope,
         ) {
             let entry = &scan.entries[i];
-            let raw_target = index_list::link_target(&entry.href);
-            let is_local = index_list::is_local_href(&raw_target);
-            let is_folder_known = is_local
-                && index_list::folder_entry(&entry.href, |n| {
-                    cached_dirs.is_some_and(|dirs| dirs.contains(&n.to_lowercase()))
-                });
-            let could_be_folder = is_local
-                && index_list::folder_entry(&entry.href, |n| {
-                    cached_dirs.map_or_else(
-                        || !index_list::is_attachment(n) || open_index_dirs.contains(&n.to_lowercase()),
-                        |dirs| dirs.contains(&n.to_lowercase()),
-                    )
-                });
+            let is_folder_known = index_list::folder_entry(&entry.href, |n| {
+                cached_dirs.is_some_and(|dirs| dirs.contains(&n.to_lowercase()))
+            });
+            let could_be_folder = index_list::folder_entry(&entry.href, |n| {
+                cached_dirs.map_or_else(
+                    || !index_list::is_attachment(n) || open_index_dirs.contains(&n.to_lowercase()),
+                    |dirs| dirs.contains(&n.to_lowercase()),
+                )
+            });
             let level = 1 + entry.depth;
             let fname = entry.name.as_deref().unwrap_or("");
             let title = if could_be_folder {
@@ -1378,15 +1370,13 @@ impl PrepOpenTabScope {
             let default_closed =
                 entry_default_closed(scan.entries.len(), level, false, could_be_folder);
             let closed = is_entry_closed(folded, &f_key, default_closed);
-            if is_local {
-                if let Some(n) = entry.name.as_deref() {
-                    let lower = n.to_lowercase();
-                    if !is_folder_known && entry.rest.trim().is_empty() {
-                        scope.root_note_names.insert(lower.clone());
-                    }
-                    if could_be_folder && !closed {
-                        scope.open_root_subfolders.insert(lower);
-                    }
+            if let Some(n) = entry.name.as_deref() {
+                let lower = n.to_lowercase();
+                if !is_folder_known && entry.rest.trim().is_empty() {
+                    scope.root_note_names.insert(lower.clone());
+                }
+                if could_be_folder && !closed {
+                    scope.open_root_subfolders.insert(lower);
                 }
             }
             if closed {
@@ -1750,10 +1740,7 @@ pub(super) fn prepare_open_subfolders_bg(
             };
 
         let mut sub = SubfolderInfo::new(sub_dir);
-        for (k, c) in items.iter().enumerate() {
-            sub.by_name.entry(c.name.to_lowercase()).or_insert(k);
-        }
-        sub.items = items;
+        sub.set_items(items);
         sub.index_path = index_path;
         sub.index_text = index_text;
         sub.seeded_tree_gen = seeded_tree_gen;
@@ -1779,34 +1766,24 @@ pub(super) fn prepare_open_subfolders_bg(
             return;
         }
         let entry = &scan.entries[i];
-        let raw_target = index_list::link_target(&entry.href);
-        let is_local = index_list::is_local_href(&raw_target);
+        let is_local = index_list::is_local_href(&entry.href);
         let explicit_idx = explicit_folder_index_name(&entry.href);
         let child = if nested {
-            entry.name.as_deref().and_then(|n| {
-                sub_info.and_then(|s| {
-                    s.by_name
-                        .get(&n.to_lowercase())
-                        .and_then(|&k| s.items.get(k))
-                })
-            })
+            sub_info.and_then(|s| s.child(entry.name.as_deref()))
         } else {
             st.info.child(entry.name.as_deref())
         }
         .cloned();
 
-        let is_folder = is_local
-            && index_list::folder_entry(&entry.href, |n| {
-                if nested {
-                    sub_info
-                        .and_then(|s| s.by_name.get(&n.to_lowercase()).and_then(|&k| s.items.get(k)))
-                        .is_some_and(|c| c.directory)
-                } else {
-                    st.info.child(Some(n)).is_some_and(|c| c.directory)
-                }
-            });
+        let is_folder = index_list::folder_entry(&entry.href, |n| {
+            if nested {
+                sub_info.and_then(|s| s.child(Some(n))).is_some_and(|c| c.directory)
+            } else {
+                st.info.child(Some(n)).is_some_and(|c| c.directory)
+            }
+        });
 
-        let s_key = status_check_key(owner_folder, &raw_target);
+        let s_key = status_check_key(owner_folder, &entry.href);
         let status_missing = st.info.statuses.get(&s_key).copied() == Some(false);
         let missing = if !is_local {
             false
@@ -2346,15 +2323,14 @@ pub(super) fn seed_visible_status_checks_with_roots(
         if checked >= MAX_SYNC_STATUS_CHECKS {
             break;
         }
-        let raw_target = index_list::link_target(&entry.href);
-        if !index_list::is_local_href(&raw_target) {
+        if !index_list::is_local_href(&entry.href) {
             continue;
         }
         let explicit_idx = explicit_folder_index_name(&entry.href);
         if explicit_idx.is_none() && entry.name.is_some() {
             continue;
         }
-        let s_key = status_check_key(&folder_path, &raw_target);
+        let s_key = status_check_key(&folder_path, &entry.href);
         if info.checking.contains(&s_key) {
             continue;
         }
@@ -2397,7 +2373,7 @@ pub(super) fn seed_visible_status_checks_with_roots(
 /// The folder a checked local link reaches (#T308), at any depth: the folder
 /// of an explicit index file (`a/b/_目录.md`), or the target itself when it is
 /// a folder. Runs off the paint path, with the status checks. Its pages are not
-/// counted when the target in `key` ([`status_check_key`]) names a direct
+/// counted when the address in `key` ([`status_check_key`]) names a direct
 /// child, which the listing counts, or when its index is a large one.
 pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Option<LinkedFolder> {
     let dir = if index_file { valid.parent()? } else { valid };
@@ -2414,8 +2390,9 @@ pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Optio
     })
 }
 
-pub(super) fn status_check_key(owner_folder: &Path, raw_target: &str) -> String {
-    format!("{}|{}", path_lower(owner_folder), raw_target.to_lowercase())
+/// Names the check of the entry `[…](href)` of the index in `owner_folder`.
+pub(super) fn status_check_key(owner_folder: &Path, href: &str) -> String {
+    format!("{}|{}", path_lower(owner_folder), href.to_lowercase())
 }
 
 
