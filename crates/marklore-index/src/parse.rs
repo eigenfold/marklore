@@ -7,7 +7,7 @@ use crate::js::{self, len16, trim, Offsets};
 use crate::paths;
 use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
-use marklore_core::linktarget::LinkTarget;
+use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
 use marklore_core::slug::Slugger;
 use std::path::Path;
@@ -16,12 +16,12 @@ use std::sync::LazyLock;
 const SNIPPET_BEFORE: i64 = 90;
 const SNIPPET_AFTER: i64 = 150;
 
-pub const LINK_SRC: &str =
-    r#"(!?)\[((?:\\[^\n]|[^[\]\\\n]|\[(?:\\[^\n]|[^\]\\\n])*\])*)\]\([ \t]*(?:(<[^>\n]*>|[^\x00-\x20\x7f)]+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*)?\)"#;
+pub static LINK: LazyLock<Regex> = LazyLock::new(|| js::re(&format!(
+    r#"(!?)\[((?:\\[^\n]|[^[\]\\\n]|\[(?:\\[^\n]|[^\]\\\n])*\])*)\]\([ \t]*(?:(<[^>\n]*>|[^{ENDS_DESTINATION})]+)(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?[ \t]*)?\)"#
+)));
 pub const ATX_SRC: &str = r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$";
 pub const FENCE_SRC: &str = r"^ {0,3}(`{3,}|~{3,})";
 
-pub static LINK: LazyLock<Regex> = LazyLock::new(|| js::re(LINK_SRC));
 // The JavaScript patterns, with "\b" after a tag name written out: the name
 // is followed by a character that is not a word character.
 // <[a-z][a-z0-9]*\b[^>]*?\sid\s*=\s*["']([^"']+)["'][^>]*>  (i)
@@ -464,6 +464,17 @@ mod tests {
             let found = links.first().map(|l| (l.target.clone(), l.fragment.clone()));
             let want = (*target != "none").then(|| (paths::resolve(&[drive, target]), row[1].to_string()));
             assert_eq!(found, want, "{}", row[0]);
+        }
+    }
+
+    /// The patterns name the characters that end a target, the readers of
+    /// `marklore-core` ask for them: they are the same ones.
+    #[test]
+    fn a_pattern_ends_a_target_where_the_reader_does() {
+        let ends = js::re(&format!("[{ENDS_DESTINATION}]"));
+        for c in (0..128u8).map(char::from) {
+            let read = marklore_core::linktarget::ends_destination(c);
+            assert_eq!(ends.is_match(&c.to_string()).unwrap(), read, "{c:?}");
         }
     }
 

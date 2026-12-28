@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf, is_separator};
 
 use crate::backlinks::{SplitPath, is_escaped, join_split, split_str_path};
 use crate::images::percent_decode;
+use crate::paths::strip_verbatim_prefix;
 use crate::rawview::entity_at;
 use crate::treeops::{DestKind, index_target_path, is_markdown_path, is_md_punct};
 
@@ -30,14 +31,23 @@ pub struct LinkTarget {
     /// Without the anchor, a query and `file://`.
     pub path: String,
     pub anchor: Option<String>,
+    /// What the address has before its `:`, in lower case (`https`; of `C:/`
+    /// the letter). An encoded colon is part of a name.
+    pub scheme: Option<String>,
 }
 
 impl LinkTarget {
     /// `dest` as the Markdown parser or an HTML attribute gives it: already
     /// free of entities and of backslash escapes.
     pub fn read(dest: &str) -> Self {
+        Self::of(Self::address(dest))
+    }
+
+    /// The part of `dest` that `read` reads, as it stands: what a web address
+    /// is shown and opened as.
+    pub fn address(dest: &str) -> &str {
         let dest = dest.trim_matches(ends_destination);
-        Self::of(dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest))
+        dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest)
     }
 
     /// `raw` as it stands in the Markdown source, perhaps with a title after it.
@@ -57,10 +67,13 @@ impl LinkTarget {
     }
 
     fn of(text: &str) -> Self {
-        let (path, suffix) = text.split_at(text.find(['#', '?']).unwrap_or(text.len()));
+        let lead = verbatim_lead(text);
+        let end = text[lead..].find(['#', '?']).map_or(text.len(), |at| lead + at);
+        let (path, suffix) = text.split_at(end);
         let anchor = suffix.split_once('#').map(|(_, a)| percent_decode(a)).filter(|a| !a.is_empty());
+        let scheme = path.split_once(':').filter(|_| has_scheme(path)).map(|(scheme, _)| scheme.to_ascii_lowercase());
         // `\\?\C:\` is the disk `C:`, not a share.
-        let mut path = crate::paths::strip_verbatim_prefix(&percent_decode(path));
+        let mut path = strip_verbatim_prefix(&percent_decode(path));
         if let Some(file) = split_file_url(&path).map(|(_, file)| file.to_string()) {
             path = file;
         }
@@ -78,12 +91,13 @@ impl LinkTarget {
         } else {
             Place::Relative
         };
-        Self { place, path, anchor }
+        Self { place, path, anchor, scheme }
     }
 
     /// The file or folder the link in the note `note` points to, whether it
     /// exists or not: the note itself without a path, None on a share and for
-    /// another kind of address. A backslash separates folders on Windows only.
+    /// another kind of address. A backslash separates folders on Windows and
+    /// behind a drive only.
     pub(crate) fn split(&self, note: &SplitPath) -> Option<SplitPath> {
         let mut file = note.clone();
         let mut path = self.path.as_str();
@@ -99,7 +113,7 @@ impl LinkTarget {
             }
             Place::Share | Place::NoFile => return None,
         }
-        for part in path.split(is_separator) {
+        for part in path.split(|c: char| is_separator(c) || c == '\\' && has_drive(&self.path)) {
             match part {
                 "" | "." => {}
                 ".." => drop(file.parts.pop()),
@@ -149,8 +163,18 @@ impl LinkTarget {
 /// Whether a link's target without angle brackets ends at `c`: at a space or a
 /// control character of ASCII, as CommonMark has it. An ideographic space is
 /// part of a name.
-pub(crate) fn ends_destination(c: char) -> bool {
+pub fn ends_destination(c: char) -> bool {
     c == ' ' || c.is_ascii_control()
+}
+
+/// The characters of `ends_destination` as a regular expression names them
+/// between `[` and `]`.
+pub const ENDS_DESTINATION: &str = r"\x00-\x20\x7f";
+
+/// How many bytes `strip_verbatim_prefix` takes off the start of `text`. The
+/// `?` of `\\?\C:\` is among them: no query starts there.
+fn verbatim_lead(text: &str) -> usize {
+    text.len() - strip_verbatim_prefix(text).len()
 }
 
 /// Reads `source`, a target as the text of a note writes it, piece by piece:
@@ -184,15 +208,17 @@ fn decoded(source: &str, kind: DestKind) -> String {
 /// Where the path of the target `source` ends in the text of a note, at the
 /// query or the anchor's mark, and where the name behind that mark starts.
 pub(crate) fn path_and_anchor(source: &str, kind: DestKind) -> (usize, Option<usize>) {
-    let (mut end, mut anchor, mut marked) = (None, None, false);
+    let lead = verbatim_lead(&decoded(source, kind));
+    let (mut read, mut end, mut anchor, mut marked) = (0, None, None, false);
     read_source(source, kind, |at, piece| {
         if marked && anchor.is_none() {
             anchor = Some(at);
         }
-        if end.is_none() && piece.contains(['#', '?']) {
+        if end.is_none() && read >= lead && piece.contains(['#', '?']) {
             end = Some(at);
         }
         marked |= piece.contains('#');
+        read += piece.len();
     });
     (end.unwrap_or(source.len()), anchor.or(marked.then_some(source.len())))
 }
@@ -264,6 +290,41 @@ mod tests {
             assert_eq!(LinkTarget::written(raw).path, path, "{raw}");
         }
         assert_eq!(LinkTarget::read(" 　a.md ").path, "　a.md");
+        assert_eq!(LinkTarget::address(" <　a b.md>\t"), "　a b.md");
+    }
+
+    /// The scheme is the one the address is written with: a program that opens
+    /// it reads no encoded colon as one.
+    #[test]
+    fn the_scheme_of_an_address() {
+        for (href, scheme) in [
+            ("HTTPS://example.com/a?b=c:d", Some("https")),
+            ("<mailto:a@b.org>", Some("mailto")),
+            ("C:/a.md", Some("c")),
+            ("https%3A//example.com", None),
+            ("a.md#b:c", None),
+            ("", None),
+        ] {
+            assert_eq!(LinkTarget::read(href).scheme.as_deref(), scheme, "{href}");
+        }
+    }
+
+    /// The long spelling of a path has a `?` that starts no query, however it
+    /// is written; behind it a query and an anchor are found as in any target.
+    #[test]
+    fn the_long_spelling_of_a_path_is_read_before_its_query() {
+        for (raw, path, anchor, end) in [
+            ("//?/C:/lib/a.md?v=1#x", "C:/lib/a.md", Some("x"), 15),
+            (r"\\\\?\\C:/lib/a.md#x", "C:/lib/a.md", Some("x"), 18),
+            ("//&#63;/C:/lib/a.md", "C:/lib/a.md", None, 19),
+            ("%5C%5C%3F%5CC:/lib/a.md?v=1", "C:/lib/a.md", None, 23),
+        ] {
+            let link = LinkTarget::written(raw);
+            assert_eq!((link.place, link.path.as_str(), link.anchor.as_deref()), (Place::Absolute, path, anchor), "{raw}");
+            assert_eq!(path_and_anchor(raw, DestKind::Inline).0, end, "{raw}");
+        }
+        assert_eq!(LinkTarget::read("//?/UNC/server/share/a.md").place, Place::Share);
+        assert_eq!(LinkTarget::read("//?v=1").place, Place::Share);
     }
 
     #[test]
@@ -294,6 +355,9 @@ mod tests {
         let file = |note: &str, href: &str| LinkTarget::read(href).file(Path::new(note)).unwrap();
         assert_eq!(file("main.md", "sub/a.md"), Path::new("sub/a.md"));
         assert_eq!(file("/lib/main.md", "../../../a.md"), Path::new("/a.md"));
+        // `C:a.md` starts from the folder a program has open on the drive.
+        assert_eq!(file("/lib/main.md", "C:a.md"), Path::new("C:/a.md"));
+        assert_eq!(file("/lib/main.md", r"C:\lib\.\a.md"), Path::new("C:/lib/a.md"));
         #[cfg(windows)]
         for (href, path) in [("#x", r"\\?\C:\lib\main.md"), ("../a.md", r"\\?\C:\a.md"), ("C:/a.md", r"C:\a.md")] {
             assert_eq!(file(r"\\?\C:\lib\main.md", href).to_str(), Some(path), "{href}");

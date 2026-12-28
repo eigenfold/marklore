@@ -25,7 +25,7 @@ use crate::images::{
     ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
     image_density, resolve_image_source,
 };
-use crate::linktarget::has_drive;
+use crate::linktarget::{LinkTarget, has_drive};
 use crate::properties::{behind_front, split_front};
 use crate::slug::Slugger;
 
@@ -724,7 +724,7 @@ pub(crate) struct HeadingEntry {
 /// drive, the root or a network share gives only its file name: the folders on
 /// the way are nobody else's business.
 fn page_src(src: &str) -> String {
-    let path = crate::images::percent_decode(src.trim().trim_start_matches('<').trim_end_matches('>'));
+    let path = crate::images::percent_decode(LinkTarget::address(src));
     let file = path.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("file:"));
     if has_drive(&path) || file || path.starts_with(['/', '\\']) {
         path.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
@@ -746,25 +746,19 @@ fn without_login(src: &str) -> String {
 }
 
 pub(crate) fn is_unc_target(raw: &str) -> bool {
-    let s = crate::images::percent_decode(raw.trim());
-    let mut trimmed = s.trim();
-    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
-        trimmed = trimmed[1..trimmed.len() - 1].trim();
-    }
-    let local = crate::paths::strip_verbatim_prefix(trimmed);
-    let trimmed = local.as_str();
+    let path = crate::paths::strip_verbatim_prefix(&crate::images::percent_decode(LinkTarget::address(raw)));
     let starts_double_sep = |t: &str| {
         t.starts_with("//") || t.starts_with("\\\\") || t.starts_with("/\\") || t.starts_with("\\/")
     };
-    if starts_double_sep(trimmed) {
+    if starts_double_sep(&path) {
         return true;
     }
-    if trimmed
+    if path
         .as_bytes()
         .get(..5)
         .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
     {
-        let mut after = &trimmed[5..];
+        let mut after = &path[5..];
         if after
             .as_bytes()
             .get(..12)
@@ -864,9 +858,6 @@ impl<'a> ExportContext<'a> {
         let source = resolve_image_source(note_path, &spec.src);
         let (src_url, cached_css_w, is_external) = match source {
             ImageSource::Local(path) => {
-                if self.opts.note_path.is_none() && !path.is_absolute() {
-                    return Ok(self.leave_out_unusable_image(spec, t("有一张图片无法嵌入（未保存的笔记）")));
-                }
                 let canonical = if let Some((grants, lib_roots)) = self.image_auth {
                     let note_dir = self
                         .opts

@@ -24,7 +24,7 @@ use crate::treeops::find_index_file;
 
 use super::{
     MultiExportOptions, MultiExportPlan, NoteTitleSource, PlanItem, PlannedNote, PrescannedNote,
-    is_web_or_contact_href, prescan_note, read_text_with_draft, require_note_text_with_draft,
+    is_web_or_contact, prescan_note, read_text_with_draft, require_note_text_with_draft,
     resolve_fragment, resolve_local_target_keys,
 };
 
@@ -1051,11 +1051,10 @@ pub(crate) fn stage_html_folder_with_assets(
         let cur_stub = &meta.stub;
 
         let mut link_fn = |raw_href: &str| -> LinkAction {
-            let trimmed = raw_href.trim();
-            if is_web_or_contact_href(trimmed) {
+            let link = LinkTarget::read(raw_href);
+            if is_web_or_contact(&link) {
                 return LinkAction::Keep(raw_href.to_string());
             }
-            let link = LinkTarget::read(trimmed);
             let anchor = link.anchor.as_deref();
             if link.place == Place::Own {
                 return LinkAction::Keep(format!("#{}", resolve_folder_frag(cur_stub, anchor)));
@@ -1216,13 +1215,12 @@ pub(crate) fn stage_html_folder_with_assets(
             let (front, rest_src) = (split_front(&idx_md), behind_front(&idx_md));
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
-                let trimmed = raw_href.trim();
-                if is_web_or_contact_href(trimmed) {
+                let link = LinkTarget::read(raw_href);
+                if is_web_or_contact(&link) {
                     return LinkAction::Keep(raw_href.to_string());
                 }
-                let link = LinkTarget::read(trimmed);
                 if link.place == Place::Own {
-                    return LinkAction::Keep(trimmed.to_string());
+                    return LinkAction::Keep(LinkTarget::address(raw_href).to_string());
                 }
                 let keys = resolve_local_target_keys(cur_idx_path, &link);
                 for k in &keys {

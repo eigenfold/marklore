@@ -299,16 +299,6 @@ pub enum ResolvedLink {
     Unsupported(String),
 }
 
-pub fn is_web_url(href: &str) -> bool {
-    let s = href.trim();
-    let s = s
-        .strip_prefix('<')
-        .and_then(|v| v.strip_suffix('>'))
-        .unwrap_or(s);
-    let low = s.to_ascii_lowercase();
-    low.starts_with("http://") || low.starts_with("https://")
-}
-
 pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
     match LinkTarget::read(target).place {
         Place::Own => t("无效链接"),
@@ -328,17 +318,12 @@ pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Optio
 }
 
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
-    let trimmed = href
-        .trim()
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(href.trim());
-    if is_web_url(trimmed) {
-        return ResolvedLink::Web(trimmed.to_string());
+    let link = LinkTarget::read(href);
+    if matches!(link.scheme.as_deref(), Some("http" | "https")) {
+        return ResolvedLink::Web(LinkTarget::address(href).to_string());
     }
-    let link = LinkTarget::read(trimmed);
     let file = link.file(base_file);
-    let LinkTarget { place, path: target, anchor } = link;
+    let LinkTarget { place, path: target, anchor, .. } = link;
     let display = match (place, &anchor) {
         (Place::Own, Some(anchor)) => return ResolvedLink::Heading { anchor: anchor.clone() },
         (Place::Own, None) => base_file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -352,7 +337,7 @@ pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
                 ResolvedLink::MissingNote { path: PathBuf::from(target), display, anchor }
             }
             Place::Relative => ResolvedLink::MissingLocalFile { path: PathBuf::from(target), display },
-            _ => ResolvedLink::Unsupported(trimmed.to_string()),
+            _ => ResolvedLink::Unsupported(LinkTarget::address(href).to_string()),
         };
     };
     if !is_markdown_path(&path) {
@@ -1669,6 +1654,23 @@ mod tests {
             };
             assert_eq!(opened, lexical, "{href}");
         }
+    }
+
+    /// A click opens the note the index and the rewriter mean: only spaces and
+    /// control characters of ASCII around a target are none of its name.
+    #[test]
+    fn a_click_keeps_an_ideographic_space_at_the_start_of_a_name() {
+        let dir = std::env::temp_dir().join(format!("marklore-wide-space-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.md", "　a.md"] {
+            std::fs::write(dir.join(name), "x\n").unwrap();
+        }
+        for (href, name) in [("a.md", "a.md"), ("　a.md", "　a.md"), (" <　a.md>\t", "　a.md")] {
+            let note = ResolvedLink::Note { path: dir.join(name), display: name.into(), anchor: None };
+            assert_eq!(resolve_link(&dir.join("main.md"), href), note, "{href:?}");
+        }
+        assert_eq!(resolve_link(&dir.join("main.md"), " <https://a.org> "), ResolvedLink::Web("https://a.org".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A link without a path leads to the note it stands in, once that has a

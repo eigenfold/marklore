@@ -68,11 +68,11 @@ pub(super) struct LinkProbe {
 /// Memory only (`from` and the index): the probe for `href`, or `None` when
 /// the link is fine without looking at the disk.
 pub(super) fn link_probe(store: &Store, from: &Path, href: &str) -> Option<LinkProbe> {
-    let trimmed = href.trim();
-    if matches!(trimmed, "" | "<>") {
+    let link = LinkTarget::read(href);
+    if link.place == Place::Own && link.anchor.is_none() {
         return None;
     }
-    let (file, frag) = resolve_note_link(from, trimmed)?;
+    let (file, frag) = resolve_note_link(from, href)?;
     let anchor = if frag.is_empty() || parse_line_col_anchor(&frag).is_some() || frag.starts_with("fn") {
         String::new()
     } else {

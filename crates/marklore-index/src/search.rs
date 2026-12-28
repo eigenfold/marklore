@@ -6,6 +6,7 @@ use crate::js::{self, Offsets};
 use crate::parse::{atx, fence_open};
 use crate::snippet::{protected_spans, safe_window};
 use fancy_regex::Regex;
+use marklore_core::linktarget::ENDS_DESTINATION;
 use memchr::memmem;
 use std::sync::LazyLock;
 
@@ -18,7 +19,7 @@ static LIST_MARK: LazyLock<Regex> =
     LazyLock::new(|| js::re(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?"));
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| js::re(r"!\[([^\]\n]*)\]\([^)\n]*\)"));
 static LINK: LazyLock<Regex> =
-    LazyLock::new(|| js::re(r#"\[([^\]\n]*)\]\((<[^>\n]*>|[^)\x00-\x20\x7f]*)(?:[ \t]+"[^"\n]*")?\)"#));
+    LazyLock::new(|| js::re(&format!(r#"\[([^\]\n]*)\]\((<[^>\n]*>|[^){ENDS_DESTINATION}]*)(?:[ \t]+"[^"\n]*")?\)"#)));
 static TAG: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<\/?[a-z][^>\n]*>"));
 static TICKS: LazyLock<Regex> = LazyLock::new(|| js::re(r"`+"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| js::re(r"\s+"));
