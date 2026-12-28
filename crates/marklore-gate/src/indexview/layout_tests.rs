@@ -291,8 +291,14 @@ mod suite {
     }
 
     /// Opens the title of `Note001` in the page of `open_pages`, types `Typed` into it, and
-    /// replaces the page's text, as an edit from elsewhere does.
-    fn type_title_then_replace(vcx: &mut VisualTestContext, ed: &Entity<Editor>, text: &str) {
+    /// replaces the page's text, as an edit from elsewhere does. `then` runs before the page
+    /// reads the new text.
+    fn type_title_then_replace(
+        vcx: &mut VisualTestContext,
+        ed: &Entity<Editor>,
+        text: &str,
+        then: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>),
+    ) {
         use gpui::EntityInputHandler as _;
         let input = vcx.update(|window, cx| {
             ed.update(cx, |e, cx| {
@@ -304,43 +310,51 @@ mod suite {
         });
         vcx.update(|window, cx| input.update(cx, |inp, cx| inp.replace_text_in_range(None, "Typed", window, cx)));
         vcx.run_until_parked();
-        vcx.update(|_, cx| {
+        vcx.update(|window, cx| {
             ed.update(cx, |e, cx| {
                 super::super::actions::apply_index_text_direct(e, text.to_string(), None, cx);
-                // Before the page reads the new text.
                 let pending = super::super::actions::pending_index_title_note_text(e);
                 let typed = text.contains("- [Note001](n001.md)")
                     .then(|| text.replace("[Note001]", "[Typed]"));
                 assert_eq!(pending, typed);
+                then(e, window, cx);
             })
         });
     }
 
+    fn take_title(e: &mut Editor, quiet: bool, window: &mut Window, cx: &mut Context<Editor>) {
+        if quiet {
+            super::super::actions::commit_index_title_edit_quiet(e, cx);
+        } else {
+            super::super::actions::commit_index_title_edit(e, true, window, cx);
+        }
+    }
+
     #[test]
     fn a_typed_title_goes_to_its_own_entry_after_another_came_above() {
+        const TEXT: &str = "- [New](new.md)\n- [Note000](n000.md)\n- [Note001](n001.md)\n- [Note002](n002.md)\n";
+        fn take(e: &mut Editor, quiet: bool, window: &mut Window, cx: &mut Context<Editor>) {
+            take_title(e, quiet, window, cx);
+            assert_eq!(e.note_text(), TEXT.replace("[Note001]", "[Typed]"), "{quiet}");
+            assert!(e.index_view.as_ref().unwrap().title_edit.is_none());
+        }
         for quiet in [false, true] {
             for read_first in [false, true] {
                 let mut cx = TestAppContext::single();
                 let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
-                let text = "- [New](new.md)\n- [Note000](n000.md)\n- [Note001](n001.md)\n- [Note002](n002.md)\n";
-                type_title_then_replace(vcx, &ed, text);
-                if read_first {
-                    vcx.run_until_parked();
-                    vcx.update(|_, cx| {
-                        let e = ed.read(cx);
-                        let te = e.index_view.as_ref().unwrap().title_edit.as_ref().expect("still being typed");
-                        assert_eq!((te.ix_id.as_str(), te.draft.as_str()), (entry(e, "Note001").ix_id.as_str(), "Typed"));
-                    });
+                if !read_first {
+                    type_title_then_replace(vcx, &ed, TEXT, |e, window, cx| take(e, quiet, window, cx));
+                    continue;
                 }
+                type_title_then_replace(vcx, &ed, TEXT, |_, _, _| {});
+                vcx.run_until_parked();
                 vcx.update(|window, cx| {
                     ed.update(cx, |e, cx| {
-                        if quiet {
-                            super::super::actions::commit_index_title_edit_quiet(e, cx);
-                        } else {
-                            super::super::actions::commit_index_title_edit(e, true, window, cx);
-                        }
-                        assert_eq!(e.note_text(), text.replace("[Note001]", "[Typed]"), "{quiet} {read_first}");
-                        assert!(e.index_view.as_ref().unwrap().title_edit.is_none());
+                        // The row has the title that is written, not the one being typed.
+                        let row = entry(e, "Note001").ix_id.clone();
+                        let te = e.index_view.as_ref().unwrap().title_edit.as_ref().expect("still being typed");
+                        assert_eq!((te.ix_id.as_str(), te.draft.as_str()), (row.as_str(), "Typed"));
+                        take(e, quiet, window, cx);
                     })
                 });
             }
@@ -357,19 +371,12 @@ mod suite {
             for quiet in [false, true] {
                 let mut cx = TestAppContext::single();
                 let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
-                type_title_then_replace(vcx, &ed, text);
-                vcx.update(|window, cx| {
-                    ed.update(cx, |e, cx| {
-                        if quiet {
-                            super::super::actions::commit_index_title_edit_quiet(e, cx);
-                        } else {
-                            super::super::actions::commit_index_title_edit(e, true, window, cx);
-                        }
-                        assert_eq!(e.note_text(), text);
-                        assert!(e.img_insert.toast.is_some());
-                        let te = e.index_view.as_ref().unwrap().title_edit.as_ref().expect("the words stay");
-                        assert_eq!(te.input.read(cx).text, "Typed");
-                    })
+                type_title_then_replace(vcx, &ed, text, |e, window, cx| {
+                    take_title(e, quiet, window, cx);
+                    assert_eq!(e.note_text(), text);
+                    assert!(e.img_insert.toast.is_some());
+                    let te = e.index_view.as_ref().unwrap().title_edit.as_ref().expect("the words stay");
+                    assert_eq!(te.input.read(cx).text, "Typed");
                 });
                 // Without its row there is no field left to keep them in.
                 vcx.run_until_parked();

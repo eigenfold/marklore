@@ -1691,13 +1691,12 @@ mod tests {
             .iter()
             .map(|s| (s.name.as_str(), s.path.as_deref(), s.current))
             .collect();
-        assert_eq!(
-            dir_sibs,
-            vec![
-                ("Docs", Some(docs_upper.as_path()), true),
-                ("docs", Some(docs_lower.as_path()), false),
-            ]
-        );
+        let mut both = vec![
+            ("Docs", Some(docs_upper.as_path()), true),
+            ("docs", Some(docs_lower.as_path()), false),
+        ];
+        both.sort_by(|a, b| library::name_order(a.0, b.0));
+        assert_eq!(dir_sibs, both);
         let note_sibs: Vec<(&str, Option<&Path>, bool)> = bc_upper.segments[2]
             .siblings
             .iter()

@@ -473,17 +473,19 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     };
 
     if need_scan {
+        // `note_text` has a title still being typed in it; the rows show what is written.
+        let typed = this_ed.index_view.as_mut().and_then(|ix| ix.title_edit.take());
         let text = this_ed.note_text();
         let scan = Rc::new(index_list::scan_index(&text));
         let ix = this_ed.index_view.as_mut().unwrap();
         let mut words_lost = false;
-        if let Some(te) = &mut ix.title_edit {
+        if let Some(mut te) = typed {
             if let Some(at) = index_list::same_entry(&ix.scan, te.entry_index, &scan) {
                 te.entry_index = at;
                 te.ix_id = slots::own_row_id(scan.entries[at].line);
+                ix.title_edit = Some(te);
             } else {
                 words_lost = te.draft.trim() != te.orig_title;
-                ix.title_edit = None;
             }
         }
         ix.doc_rev = doc_rev;
