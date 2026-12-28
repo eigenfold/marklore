@@ -3301,6 +3301,9 @@ mod tests {
             });
         });
         vcx.run_until_parked();
+        // The first frame shows where the hit is, and the next one brings it out from under the bar.
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
 
         // Each text of the block has its own hit and mark, and those of `shown` are painted.
         let check = |e: &Editor, when: &str, shown: &[&str]| {
