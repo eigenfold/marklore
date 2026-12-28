@@ -2165,9 +2165,9 @@ mod tests {
     #[test]
     fn a_small_move_goes_its_way_whatever_was_measured_since_the_press() {
         let (view, start) = (px(600.0), px(22_000.0));
-        let pressed = px(20_000.0) / (px(80_000.0) - view);
+        let pressed = f64::from(px(20_000.0) / (px(80_000.0) - view));
         let press = (pressed, start);
-        let at = |thumb: f32| offset_at(thumb, press, press, px(110_000.0) - view);
+        let at = |thumb: f64| offset_at(thumb, press, press, px(110_000.0) - view);
         assert_eq!(at(pressed), start, "back where it was pressed");
         assert!(at(pressed - 0.001) < start && at(pressed - 0.001) > start - px(200.0), "{:?}", at(pressed - 0.001));
         assert!(at(pressed + 0.001) > start && at(pressed + 0.001) < start + px(200.0), "{:?}", at(pressed + 0.001));
