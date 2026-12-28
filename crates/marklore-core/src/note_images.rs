@@ -45,7 +45,10 @@ pub fn note_images(text: &str) -> Vec<NoteImage> {
                 .into_iter()
                 .map(|tail| start + tail.start..start + tail.end)
                 .collect();
-            finder.read(slot.node.clone());
+            finder.read(match &slot.node {
+                Block::Raw { source, kind: RawKind::Other } => Part::Other(source.clone()),
+                node => Part::Block(node.clone()),
+            });
         }
         finder.images
     })
@@ -53,6 +56,9 @@ pub fn note_images(text: &str) -> Vec<NoteImage> {
 
 enum Part {
     Block(Block),
+    /// A block of the note itself that has no kind of its own: a footnote
+    /// definition is one only there, elsewhere it is shown as its source.
+    Other(String),
     Inline(Inline),
     /// Where the line of text read next stands.
     Pre(Pre),
@@ -148,11 +154,15 @@ struct Finder<'t> {
 }
 
 impl Finder<'_> {
-    fn read(&mut self, block: Block) {
-        let mut parts = vec![Part::Block(block)];
+    fn read(&mut self, part: Part) {
+        let mut parts = vec![part];
         while let Some(part) = parts.pop() {
             let inside = match part {
                 Part::Block(block) => self.block(block),
+                Part::Other(source) => match (self.nest.definition(), parse_footnote_def(&source)) {
+                    (Some(nest), Some((_, children))) => self.within(nest, blocks(children)),
+                    _ => self.raw(&source, RawKind::Other),
+                },
                 Part::Inline(inline) => self.inline(inline),
                 Part::Pre(pre) => {
                     self.pre = pre;
@@ -217,14 +227,7 @@ impl Finder<'_> {
                     return self.within(nest, blocks(children));
                 }
             }
-            RawKind::Other => {
-                if let Some(nest) = self.nest.definition()
-                    && let Some((_, children)) = parse_footnote_def(source)
-                {
-                    return self.within(nest, blocks(children));
-                }
-            }
-            RawKind::FrontMatter | RawKind::Code | RawKind::Rule | RawKind::IndexRun => {}
+            RawKind::Other | RawKind::FrontMatter | RawKind::Code | RawKind::Rule | RawKind::IndexRun => {}
         }
         self.place(source);
         Vec::new()
@@ -627,9 +630,11 @@ $![x](a.png)$
             format!("Text[^1]\n\n[^1]: Note\n\n{lines}")
         };
         assert_eq!(found(&noted(quotes(most_quotes))), [image(8, "a.png", "甲")]);
+        // One in a column is no footnote; what follows it has its own line.
+        let inside = within(1, noted(columns(1)));
         assert_eq!(
-            found(&within(most_columns, noted(columns(1)))),
-            [image(2 * most_columns + 8, "a.png", "甲")]
+            found(&format!("{inside}\n![甲](a.png)\n")),
+            [image(inside.lines().count() + 2, "a.png", "甲")]
         );
         // One deeper stays source, and what follows it has its own line.
         for deeper in [columns(most_columns + 1), quotes(most_quotes + 1), columns(200), quotes(200)] {
