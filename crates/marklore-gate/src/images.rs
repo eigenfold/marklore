@@ -1880,6 +1880,8 @@ pub struct ImageContext {
     pub library_root: Option<PathBuf>,
     pub block_ix: usize,
     pub viewport_h: f32,
+    /// 1, except on a page drawn smaller than it is (`settings_ui/preview.rs`): its pictures shrink with it.
+    pub page_scale: f32,
     /// Where HTML images record where they are drawn (`imgedit.rs`).
     pub hits: Option<crate::imgedit::ImageHits>,
     pub layout: Option<marklore_core::imglayout::ImagePlace>,
@@ -1899,6 +1901,7 @@ impl ImageContext {
             library_root,
             block_ix,
             viewport_h,
+            page_scale: 1.0,
             hits: None,
             layout: None,
         }
@@ -2586,17 +2589,18 @@ pub fn build_inline_image(
         Ok(source) => source,
     };
 
-    let scale = window.scale_factor();
+    let k = ctx.page_scale;
+    let (page_col_w, page_viewport_h) = (col_w / k, ctx.viewport_h / k);
+    let target = DecodeTarget::Display {
+        explicit_width: spec.width,
+        col_w: page_col_w,
+        viewport_h: page_viewport_h,
+        scale: window.scale_factor() * k,
+    };
     let lookup = ctx.store.read(cx).peek(&key);
     match lookup {
         ImageLookup::Loaded(image, meta) => {
-            let (w, h) = meta.display_size(spec.width, col_w, ctx.viewport_h);
-            let target = DecodeTarget::Display {
-                explicit_width: spec.width,
-                col_w,
-                viewport_h: ctx.viewport_h,
-                scale,
-            };
+            let (w, h) = meta.display_size(spec.width, page_col_w, page_viewport_h);
             let visual = ImageVisual::Loaded(
                 ImagePaint::new(PaintImage::from_source(image, resolved, target), key.clone(), ctx),
             );
@@ -2605,8 +2609,8 @@ pub fn build_inline_image(
                 loaded_key: Some(key),
                 block_ix: ctx.block_ix,
                 visual,
-                box_w: px(w),
-                box_h: px(h),
+                box_w: px(w * k),
+                box_h: px(h * k),
                 margin_top: px(0.0),
                 margin_bottom: px(0.0),
                 caption: None,
@@ -2648,42 +2652,30 @@ pub fn build_inline_image(
             }
         }
         ImageLookup::Loading(meta) => {
-            let (w, h) = placeholder_size(spec.width, meta, col_w, ctx.viewport_h);
+            let (w, h) = placeholder_size(spec.width, meta, page_col_w, page_viewport_h);
             let label = shape_ui_line(window, alt_title, px(ui.sm.size), style.muted, style);
-            let target = DecodeTarget::Display {
-                explicit_width: spec.width,
-                col_w,
-                viewport_h: ctx.viewport_h,
-                scale,
-            };
             InlineImageLayout {
                 pending: Some((key, resolved, ctx.block_ix, target)),
                 loaded_key: None,
                 block_ix: ctx.block_ix,
                 visual: ImageVisual::Loading(label),
-                box_w: px(w),
-                box_h: px(h),
+                box_w: px(w * k),
+                box_h: px(h * k),
                 margin_top: px(0.0),
                 margin_bottom: px(0.0),
                 caption: None,
             }
         }
         ImageLookup::Unloaded(meta) => {
-            let (w, h) = placeholder_size(spec.width, meta, col_w, ctx.viewport_h);
+            let (w, h) = placeholder_size(spec.width, meta, page_col_w, page_viewport_h);
             let label = shape_ui_line(window, alt_title, px(ui.sm.size), style.muted, style);
-            let target = DecodeTarget::Display {
-                explicit_width: spec.width,
-                col_w,
-                viewport_h: ctx.viewport_h,
-                scale,
-            };
             InlineImageLayout {
                 pending: Some((key, resolved, ctx.block_ix, target)),
                 loaded_key: None,
                 block_ix: ctx.block_ix,
                 visual: ImageVisual::Loading(label),
-                box_w: px(w),
-                box_h: px(h),
+                box_w: px(w * k),
+                box_h: px(h * k),
                 margin_top: px(0.0),
                 margin_bottom: px(0.0),
                 caption: None,

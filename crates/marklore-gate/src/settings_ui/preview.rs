@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, CursorStyle, MouseButton, ScrollHandle, Window, div, px};
+use gpui::{AnyElement, App, CursorStyle, Entity, MouseButton, ScrollHandle, Window, canvas, div, px};
 use marklore_core::breadcrumb::IndexEntry;
 use marklore_core::doc::Document;
 use marklore_core::edit::TextPath;
@@ -17,6 +17,7 @@ use marklore_core::showcase::ShowcaseLang;
 use crate::blockdraw::{DrawCtx, render_block};
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
+use crate::images::{ImageContext, ImageStore};
 use crate::linkpreview::PreviewHost;
 use crate::modes::Mode;
 use crate::settings::{ColumnWidth, Settings};
@@ -127,7 +128,7 @@ pub(super) fn column_width_virtual_w(s: &Settings) -> f32 {
         .max(layout::SIDEBAR_BREAK_WIDE)
 }
 
-fn asset_text(assets: &'static [(&'static str, &'static [u8])], rel: &str) -> &'static str {
+fn asset_text<'a>(assets: &[(&str, &'a [u8])], rel: &str) -> &'a str {
     assets
         .iter()
         .find(|(path, _)| *path == rel)
@@ -166,12 +167,25 @@ fn sample_paths(sl: ShowcaseLang) -> (&'static str, &'static str, &'static str) 
     }
 }
 
+/// The sample note with its pictures written into it: it has no folder to read them from.
+fn note_with_pictures(assets: &[(&str, &[u8])], note_rel: &str) -> String {
+    let folder = note_rel.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let mut text = asset_text(assets, note_rel).to_string();
+    for (path, bytes) in assets.iter().filter(|(path, _)| path.ends_with(".svg")) {
+        if let Some(rel) = path.strip_prefix(folder).and_then(|rel| rel.strip_prefix('/')) {
+            let data = marklore_core::export::base64_encode(bytes);
+            text = text.replace(&format!("]({rel})"), &format!("](data:image/svg+xml;base64,{data})"));
+        }
+    }
+    text
+}
+
 fn build_sample(sl: ShowcaseLang) -> PreviewSample {
     let assets = sl.assets();
     let (root_rel, folder_idx_rel, note_rel) = sample_paths(sl);
     let root_src = asset_text(assets, root_rel);
     let folder_src = asset_text(assets, folder_idx_rel);
-    let note_src = asset_text(assets, note_rel);
+    let note_src = note_with_pictures(assets, note_rel);
 
     let root_title = marklore_core::treeops::leading_heading(root_src)
         .map(|h| h.title)
@@ -179,7 +193,7 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
     let folder_title = marklore_core::treeops::leading_heading(folder_src)
         .map(|h| h.title)
         .unwrap_or_default();
-    let note_title = marklore_core::treeops::leading_heading(note_src)
+    let note_title = marklore_core::treeops::leading_heading(&note_src)
         .map(|h| h.title)
         .unwrap_or_default();
 
@@ -221,7 +235,7 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
         }
     }
 
-    let doc = Document::open(note_src);
+    let doc = Document::open(&note_src);
     let footnotes = Arc::new(FootnoteIndex::build(&doc));
     let outline = marklore_core::outline::extract_outline(&doc);
 
@@ -301,6 +315,8 @@ fn render_note_blocks(
     sample: &PreviewSample,
     indices: &[usize],
     style: &TextStyle,
+    images: Option<&Entity<ImageStore>>,
+    page_scale: f32,
     col_w: f32,
     window: &mut Window,
 ) -> AnyElement {
@@ -308,14 +324,7 @@ fn render_note_blocks(
     LAST_TEXT_SIZE.with(|cell| cell.set(Some(f32::from(style.size))));
 
     let ed_weak = gpui::WeakEntity::<Editor>::new_invalid();
-    let host = PreviewHost::new(
-        &sample.doc,
-        &sample.formulas,
-        Path::new(sample.note_rel),
-        &ed_weak,
-        None,
-        Some(&sample.footnotes),
-    );
+    let note_path = Path::new(sample.note_rel);
     let blocks: Vec<&Block> = indices
         .iter()
         .filter_map(|&ix| sample.doc.blocks.get(ix).map(|e| &e.block))
@@ -327,6 +336,18 @@ fn render_note_blocks(
         let Some(entry) = sample.doc.blocks.get(block_ix) else {
             continue;
         };
+        let images = images.map(|store| ImageContext {
+            page_scale,
+            ..ImageContext::for_note(store.clone(), note_path.into(), None, block_ix, layout::SETTINGS_PREVIEW_H)
+        });
+        let host = PreviewHost::new(
+            &sample.doc,
+            &sample.formulas,
+            note_path,
+            &ed_weak,
+            images.as_ref(),
+            Some(&sample.footnotes),
+        );
         let ctx = DrawCtx {
             style,
             max_width: px(col_w),
@@ -351,6 +372,7 @@ fn render_scaled_window(
     sample: &PreviewSample,
     s: &Settings,
     style: &TextStyle,
+    images: Option<&Entity<ImageStore>>,
     pic_w: f32,
     virtual_w: f32,
     window: &mut Window,
@@ -747,6 +769,8 @@ fn render_scaled_window(
                     sample,
                     &sample.prose_blocks,
                     &note_style,
+                    images,
+                    k,
                     scaled_col_w,
                     window,
                 )),
@@ -779,6 +803,7 @@ fn render_corner(
     sample: &PreviewSample,
     target: ReadingPreviewTarget,
     style: &TextStyle,
+    images: Option<&Entity<ImageStore>>,
     pic_w: f32,
     window: &mut Window,
 ) -> AnyElement {
@@ -798,7 +823,7 @@ fn render_corner(
         .pt(px(space::S3))
         .flex()
         .flex_col()
-        .child(render_note_blocks(sample, indices, style, col_w, window))
+        .child(render_note_blocks(sample, indices, style, images, 1.0, col_w, window))
         .into_any_element()
 }
 
@@ -808,6 +833,7 @@ pub(super) fn render_preview(
     target: ReadingPreviewTarget,
     s: &Settings,
     style: &TextStyle,
+    images: Option<&Entity<ImageStore>>,
     pic_w: f32,
     pane_scroll: ScrollHandle,
     hide_info_hook: OnScrollHook,
@@ -816,21 +842,26 @@ pub(super) fn render_preview(
 ) -> AnyElement {
     let p = crate::theme::palette();
     let sample = sample_for(lang());
+    if let Some(store) = images {
+        store.read(cx).begin_paint_frame(u64::from(window.scale_factor().to_bits()));
+    }
+    let painted = images.cloned();
     let inner = if page == PageId::Reading {
         match target {
             ReadingPreviewTarget::ColumnWidth => render_scaled_window(
                 &sample,
                 s,
                 style,
+                images,
                 pic_w,
                 column_width_virtual_w(s),
                 window,
                 cx,
             ),
-            _ => render_corner(&sample, target, style, pic_w, window),
+            _ => render_corner(&sample, target, style, images, pic_w, window),
         }
     } else {
-        render_scaled_window(&sample, s, style, pic_w, layout::SIDEBAR_BREAK_WIDE, window, cx)
+        render_scaled_window(&sample, s, style, images, pic_w, layout::SIDEBAR_BREAK_WIDE, window, cx)
     };
 
     div()
@@ -842,6 +873,19 @@ pub(super) fn render_preview(
         .bg(p.bg)
         .debug_selector(|| "settings-preview".into())
         .child(inner)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, _, cx| {
+                    if let Some(store) = &painted {
+                        let dropped = store.read(cx).finish_paint_frame(0, None);
+                        crate::images::defer_drop_images(dropped, cx);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
         .child(
             div()
                 .id("settings-preview-shield")
@@ -1013,6 +1057,16 @@ mod tests {
             assert_eq!(sample.breadcrumb.len(), 3, "{ui_lang:?}: breadcrumb");
             assert!(sample.tree_rows.iter().any(|r| r.active), "{ui_lang:?}: active tree row");
             assert_ne!(sample.tab_titles[0], sample.tab_titles[1], "{ui_lang:?}: tab titles");
+        }
+    }
+
+    #[test]
+    fn the_sample_note_carries_its_own_pictures() {
+        for sl in [ShowcaseLang::Zh, ShowcaseLang::En] {
+            let (_, _, note_rel) = sample_paths(sl);
+            let text = note_with_pictures(sl.assets(), note_rel);
+            assert!(text.contains("](data:image/svg+xml;base64,"), "{note_rel}");
+            assert!(!text.contains(".svg)"), "{note_rel}: a picture is left as a file");
         }
     }
 
@@ -1321,6 +1375,43 @@ mod tests {
             settle(vcx);
             let table = vcx.debug_bounds("settings-preview-table").expect("table");
             assert!(table.top() >= corner.top() - px(0.5) && table.top() < corner.bottom());
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn pictures_of_the_sample_shrink_with_the_window_they_are_in() {
+        with_test_shell("pictures", |shell, vcx| {
+            let widths = |vcx: &mut gpui::VisualTestContext| {
+                settle(vcx);
+                vcx.update(|window, cx| {
+                    let panel = shell.read(cx).settings_panel.as_ref().unwrap();
+                    let records = panel.preview_images.as_ref().unwrap().read(cx).resolution_records();
+                    let scale = window.scale_factor();
+                    records.iter().map(|r| r.displayed_dev.0 as f32 / scale).collect::<Vec<_>>()
+                })
+            };
+            let close = |widths: &[f32], expected: f32| {
+                assert!(!widths.is_empty(), "no picture drawn");
+                assert!(widths.iter().all(|w| (w - expected).abs() <= 1.0), "{widths:?} vs {expected}");
+            };
+            // The window icons of the sample's table are 72 px wide.
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    let mut next = crate::settings::current();
+                    next.table_style = crate::settings::TableStyle::Grid;
+                    s.open_settings(Some(PageId::Reading), w, cx);
+                    s.apply_settings(next, w, cx);
+                });
+            });
+            close(&widths(vcx), 72.0);
+
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| s.select_settings_page(PageId::Appearance, w, cx));
+            });
+            let widths = widths(vcx);
+            let pic_w = f32::from(vcx.debug_bounds("settings-preview").expect("preview").size.width);
+            close(&widths, 72.0 * pic_w / layout::SIDEBAR_BREAK_WIDE);
         });
     }
 

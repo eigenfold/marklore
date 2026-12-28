@@ -2327,6 +2327,7 @@ fn cached_layout(
         note: ctx.note_path.clone(),
         library: ctx.library_root.clone(),
         row: ctx.block_ix,
+        page_scale: ctx.page_scale.to_bits(),
         preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(&ctx.layout.as_ref()?.line))
             .map(|(left, pair)| (left, pair.map(f32::to_bits))),
     });

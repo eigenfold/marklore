@@ -2641,6 +2641,7 @@ impl Editor {
             library_root: self.library_root.clone(),
             block_ix,
             viewport_h: self.viewport_h,
+            page_scale: 1.0,
             hits: self.image_editing().then(|| self.img_edit.hits.clone()),
             layout: None,
         }

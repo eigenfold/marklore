@@ -230,6 +230,7 @@ struct TableImageScope {
     store: gpui::EntityId,
     revision: u64,
     viewport_height: u32,
+    page_scale: u32,
     note: std::path::PathBuf,
     library: Option<std::path::PathBuf>,
 }
@@ -688,6 +689,7 @@ impl TableElement {
                 store: images.store.entity_id(),
                 revision: images.store.read(cx).rev(),
                 viewport_height: images.viewport_h.to_bits(),
+                page_scale: images.page_scale.to_bits(),
                 note: images.note_path.clone(),
                 library: images.library_root.clone(),
             }),

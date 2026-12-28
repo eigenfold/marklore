@@ -456,6 +456,8 @@ pub struct SettingsPanelState {
     pub info_anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     pub info_timer: Option<gpui::Task<()>>,
     pub template_input: Option<Entity<TemplateInput>>,
+    /// The pictures of the sample note in the preview.
+    preview_images: Option<Entity<crate::images::ImageStore>>,
     pub expanded_groups: HashSet<&'static str>,
     reading_preview: preview::ReadingPreviewTarget,
     focus: RefCell<focus::FocusState>,
@@ -479,6 +481,7 @@ impl SettingsPanelState {
             info_anchors: Rc::new(RefCell::new(HashMap::new())),
             info_timer: None,
             template_input: None,
+            preview_images: None,
             expanded_groups: HashSet::new(),
             reading_preview: preview::ReadingPreviewTarget::default(),
             focus: RefCell::new(focus::FocusState::default()),
@@ -541,6 +544,9 @@ impl SettingsPanelState {
             let font = template_input_font(cx);
             let text = crate::settings::current().property_template;
             self.template_input = Some(cx.new(|cx| TemplateInput::new(shell_weak, text, font, cx)));
+        }
+        if self.preview_images.is_none() {
+            self.preview_images = Some(crate::images::ImageStore::new_for_preview_view(cx.entity_id(), cx));
         }
     }
 
@@ -1178,6 +1184,7 @@ pub fn render_modal(
                             panel.reading_preview,
                             &s,
                             note_style,
+                            panel.preview_images.as_ref(),
                             pic_w,
                             panel.pane_scroll.clone(),
                             hide_info_hook.clone(),
