@@ -849,10 +849,15 @@ mod tests {
     #[test]
     fn the_word_shown_for_a_fold_without_a_summary_takes_no_mark() {
         // The first text is the word "Details" that stands for the summary; the body has it too.
-        let md = "<details>\n<p>Details of the plan</p>\n</details>\n";
-        let at = md.find("Details of").unwrap();
-        let doc = Document::open(md);
-        assert_eq!(Positions::new(&doc).raw_rich(&doc, at..at + 7), vec![(TextPath::top(0), 1, 0..7)]);
+        for md in [
+            "<details>\n<p>Details of the plan</p>\n</details>\n",
+            "<details><summary></summary><p>Details of the plan</p>\n</details>\n",
+            "<details>\n<ul><li>Details of the plan</li></ul>\n</details>\n",
+        ] {
+            let at = md.find("Details of").unwrap();
+            let doc = Document::open(md);
+            assert_eq!(Positions::new(&doc).raw_rich(&doc, at..at + 7), vec![(TextPath::top(0), 1, 0..7)], "{md}");
+        }
     }
 
     #[test]
