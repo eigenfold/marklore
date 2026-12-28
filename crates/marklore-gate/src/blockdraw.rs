@@ -28,7 +28,7 @@ use crate::codeedit::CodeBox;
 use crate::images::{IMG_GAP_Y, ImageContext};
 use crate::linkpreview::{PreviewHost, wrap_preview_target};
 use crate::motion::{FoldClip, FoldKey, fold_cancel, fold_record_open_height, fold_state};
-use crate::rawdraw::html::HtmlSelectCtx;
+use crate::rawdraw::html::{HtmlSelectCtx, RawHost};
 use crate::rawdraw::{self, NoteTable, RawHitMap, RawMarksCtx, TableHits, TablePins};
 use crate::shell_style::{radius, space};
 use crate::tablecell::CellBox;
@@ -345,6 +345,10 @@ pub(crate) trait BlockHost {
         window: &mut Window,
     ) -> Result<AnyElement, Option<String>>;
     fn raw_parts(&self, path: &TextPath, kind: RawKind, style: &TextStyle) -> RawParts<'_>;
+    /// The raw block these blocks are read from.
+    fn within_raw(&self) -> Option<&RawHost<'_>> {
+        None
+    }
     fn wrap_raw(&self, _path: &TextPath, el: AnyElement) -> AnyElement {
         el
     }
@@ -396,7 +400,7 @@ fn draw_block(
 }
 
 /// `child`, which is at `step` in the block at `parent`.
-fn draw_child(
+pub(crate) fn draw_child(
     host: &dyn BlockHost,
     child: &Block,
     parent: &TextPath,
@@ -407,6 +411,87 @@ fn draw_child(
     let mut path = parent.clone();
     path.steps.push(step);
     draw_block(host, child, &path, ctx, window)
+}
+
+/// The quote at `path`, which holds `children`.
+pub(crate) fn draw_quote(
+    host: &dyn BlockHost,
+    children: &[Block],
+    path: &TextPath,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    let DrawCtx { style, max_width, wrap, .. } = ctx;
+    let n = f32::from(style.size);
+    let p = crate::theme::palette();
+    let (pad_y, pad_x) = (px(n * 0.6), px(n * 1.15));
+    let inner_w = nested_width(max_width, px(space::S1) + pad_x * 2.0);
+    let wraps = block_wrapper_aligns(children, wrap);
+    let mut content = div().flex_1().min_w(px(0.0)).py(pad_y).px(pad_x).flex().flex_col().gap(px(n * 0.55));
+    if children.is_empty() {
+        content = content.child(div().h(style.size * style.line_height));
+    }
+    for (i, (child, wrap)) in children.iter().zip(wraps).enumerate() {
+        let ctx = DrawCtx { max_width: inner_w, wrap, ..ctx };
+        content = content.child(draw_child(host, child, path, Step::Quote(i), ctx, window));
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .bg(p.bq_bg)
+        .rounded_r(px(radius::SM))
+        .overflow_hidden()
+        .child(div().w(px(space::S1)).flex_none().bg(p.accent))
+        .child(content)
+        .into_any_element()
+}
+
+/// The columns at `path`: the share of the width each asks for, and its blocks.
+pub(crate) fn draw_columns(
+    host: &dyn BlockHost,
+    cols: &[(Option<f32>, &[Block])],
+    path: &TextPath,
+    ctx: DrawCtx<'_>,
+    window: &mut Window,
+) -> AnyElement {
+    let n = f32::from(ctx.style.size);
+    let room = f32::from(ctx.max_width);
+    let mut shares: Vec<Option<f32>> = cols.iter().map(|(share, _)| *share).collect();
+    if let Some((left, pair)) = host.dragged_column_shares(path)
+        && left + 1 < shares.len()
+    {
+        shares[left..left + 2].copy_from_slice(&pair.map(Some));
+    }
+    let (widths, stacked) = marklore_core::columns::widths(&shares, room);
+    let total_share: f32 = shares.iter().map(|s| s.unwrap_or(50.0).max(0.0)).sum();
+    let row = div().w_full().flex().items_start();
+    let mut row = if stacked { row.flex_col() } else { row.flex_row().gap_x(px(room * 0.04)) };
+    for (col_ix, ((_, blocks), w)) in cols.iter().zip(widths).enumerate() {
+        let grow = if total_share > 0.0 { shares[col_ix].unwrap_or(50.0).max(0.0) } else { 1.0 };
+        let mut col = if stacked { div().w_full() } else { div().flex_grow(grow).flex_shrink_1().flex_basis(px(0.0)) }
+            .min_w(px(0.0))
+            .flex()
+            .flex_col();
+        let last = blocks.len().saturating_sub(1);
+        let wraps = block_wrapper_aligns(blocks, ctx.wrap);
+        let mut below = 0.0f32;
+        for (i, (child, wrap)) in blocks.iter().zip(wraps).enumerate() {
+            let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
+                || matches!(child, Block::Raw { kind: RawKind::Html, source } if marklore_core::imglayout::is_html_image_line(source));
+            let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
+            let top = if i == 0 { 0.0 } else { above.max(below) };
+            let ctx = DrawCtx { max_width: px(w), wrap, ..ctx };
+            let el = draw_child(host, child, path, Step::Column(col_ix, i), ctx, window);
+            col = col.child(div().w_full().mt(px(top)).child(el));
+            below = if i == last && !image { 0.0 } else { after };
+        }
+        if below > 0.0 {
+            col = col.child(div().w_full().h(px(below)));
+        }
+        row = row.child(col);
+    }
+    host.wrap_columns(path, !stacked, row).into_any_element()
 }
 
 fn draw_leaf(
@@ -431,30 +516,7 @@ fn draw_leaf(
             let rows = (0..items.len()).map(|i| draw_list_item(host, items, i, *start, path, ctx, window));
             div().flex().flex_col().children(rows).into_any_element()
         }
-        Block::Quote(children) => {
-            let (pad_y, pad_x) = (px(n * 0.6), px(n * 1.15));
-            let inner_w = nested_width(max_width, px(space::S1) + pad_x * 2.0);
-            let wraps = block_wrapper_aligns(children, wrap);
-            let mut content =
-                div().flex_1().min_w(px(0.0)).py(pad_y).px(pad_x).flex().flex_col().gap(px(n * 0.55));
-            if children.is_empty() {
-                content = content.child(div().h(style.size * style.line_height));
-            }
-            for (i, (child, wrap)) in children.iter().zip(wraps).enumerate() {
-                let ctx = DrawCtx { max_width: inner_w, wrap, ..ctx };
-                content = content.child(draw_child(host, child, path, Step::Quote(i), ctx, window));
-            }
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .bg(p.bq_bg)
-                .rounded_r(px(radius::SM))
-                .overflow_hidden()
-                .child(div().w(px(space::S1)).flex_none().bg(p.accent))
-                .child(content)
-                .into_any_element()
-        }
+        Block::Quote(children) => draw_quote(host, children, path, ctx, window),
         Block::Details { fold, children } => {
             let ctx = DrawCtx { max_width: nested_width(max_width, px(DETAILS_INSET)), ..ctx };
             let summary = children.first().map(|child| draw_child(host, child, path, Step::Details(0), ctx, window));
@@ -471,42 +533,8 @@ fn draw_leaf(
             })
         }
         Block::Columns(cols) => {
-            let room = f32::from(max_width);
-            let mut shares: Vec<Option<f32>> = cols.iter().map(|c| c.width_share()).collect();
-            if let Some((left, pair)) = host.dragged_column_shares(path)
-                && left + 1 < shares.len()
-            {
-                shares[left..left + 2].copy_from_slice(&pair.map(Some));
-            }
-            let (widths, stacked) = marklore_core::columns::widths(&shares, room);
-            let total_share: f32 = shares.iter().map(|s| s.unwrap_or(50.0).max(0.0)).sum();
-            let row = div().w_full().flex().items_start();
-            let mut row = if stacked { row.flex_col() } else { row.flex_row().gap_x(px(room * 0.04)) };
-            for (col_ix, (col_blk, w)) in cols.iter().zip(widths).enumerate() {
-                let grow = if total_share > 0.0 { shares[col_ix].unwrap_or(50.0).max(0.0) } else { 1.0 };
-                let mut col = if stacked { div().w_full() } else { div().flex_grow(grow).flex_shrink_1().flex_basis(px(0.0)) }
-                    .min_w(px(0.0))
-                    .flex()
-                    .flex_col();
-                let last = col_blk.blocks.len().saturating_sub(1);
-                let wraps = block_wrapper_aligns(&col_blk.blocks, wrap);
-                let mut below = 0.0f32;
-                for (i, (child, wrap)) in col_blk.blocks.iter().zip(wraps).enumerate() {
-                    let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
-                        || matches!(child, Block::Raw { kind: RawKind::Html, source } if marklore_core::imglayout::is_html_image_line(source));
-                    let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
-                    let top = if i == 0 { 0.0 } else { above.max(below) };
-                    let ctx = DrawCtx { max_width: px(w), wrap, ..ctx };
-                    let el = draw_child(host, child, path, Step::Column(col_ix, i), ctx, window);
-                    col = col.child(div().w_full().mt(px(top)).child(el));
-                    below = if i == last && !image { 0.0 } else { after };
-                }
-                if below > 0.0 {
-                    col = col.child(div().w_full().h(px(below)));
-                }
-                row = row.child(col);
-            }
-            host.wrap_columns(path, !stacked, row).into_any_element()
+            let cols: Vec<_> = cols.iter().map(|c| (c.width_share(), c.blocks.as_slice())).collect();
+            draw_columns(host, &cols, path, ctx, window)
         }
         Block::MathDisplay { tex } => {
             let tex = host.typed_math(path).unwrap_or(tex);
@@ -548,32 +576,7 @@ fn draw_leaf(
                 Ok(drawn) => return drawn,
                 Err(error) => error,
             };
-            let RawParts { images, hits, marks, table_hits, note, pins, cells, code, html_select } =
-                host.raw_parts(path, *kind, style);
-            let drawn = rawdraw::html::with_wrap_align(wrap, || {
-                rawdraw::render_with_marks(
-                    max_width,
-                    path,
-                    *kind,
-                    source,
-                    style,
-                    host.formulas(),
-                    images.as_deref(),
-                    hits,
-                    marks.as_ref(),
-                    table_hits,
-                    cells,
-                    note.as_deref(),
-                    code.as_deref(),
-                    html_select,
-                    pins,
-                    window,
-                )
-            })
-            .unwrap_or_else(|| {
-                let hits = hits.and_then(|m| m.get(&0)).map(Vec::as_slice);
-                rawdraw::render_fallback_marks(source, style.muted, style, host.formulas(), hits, marks.as_ref())
-            });
+            let drawn = rawdraw::draw_raw(host, path, *kind, source, ctx, window);
             host.wrap_raw(path, crate::diagram_view::with_error(drawn, error, style))
         }
     }
@@ -1121,5 +1124,116 @@ fn main() {}
                 );
             }
         }
+    }
+
+    /// What Read draws of `block` alone, 600 px wide: its texts in reading order, and its box.
+    #[cfg(feature = "shot")]
+    fn read_alone(block: &Block, cx: &mut gpui::TestAppContext) -> (Vec<(String, Bounds<Pixels>)>, Bounds<Pixels>) {
+        let doc = Document::from_blocks(vec![block.clone()]);
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let editor = crate::editor::state_tests::test_editor("Note.md".into(), "", cx);
+            editor.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Read, window, cx);
+                e.doc = doc.clone();
+            });
+            Card { doc: doc.clone(), editor: Some(editor), ..Card::new("") }
+        });
+        vcx.simulate_resize(gpui::size(px(700.0), px(2000.0)));
+        vcx.run_until_parked();
+        let [texts, boxes] = vcx.update(|_, cx| view.read(cx).places(cx));
+        let texts = texts.into_iter().map(|(path, at)| (doc.flat(&path).expect("a text of the block").text.to_string(), at));
+        (texts.collect(), boxes[&TextPath::top(0)])
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_block_in_raw_html_is_drawn_as_it_is_outside() {
+        const COLUMNS: &str = "<div class=\"columns\">\n<div class=\"column\" data-width=\"60%\">\n\nThe wide column.\n\n$$\nx^2 + y^2 = z^2\n$$\n\nBelow the formula.\n\n> A quote in it.\n\n</div>\n<div class=\"column\" data-width=\"40%\">\n\n- [x] a task whose text takes two lines or more in it\n- [ ] another\n\n</div>\n</div>";
+        let html = [
+            (
+                "list",
+                "- one\n- two, with a text long enough that it takes more than a single line of the page it is on, which is narrow\n  - deeper\n    - deepest\n",
+                "<div>\n<ul>\n<li>one</li>\n<li>two, with a text long enough that it takes more than a single line of the page it is on, which is narrow\n<ul><li>deeper<ul><li>deepest</li></ul></li></ul>\n</li>\n</ul>\n</div>",
+            ),
+            ("numbered list", "9. nine\n10. ten\n", "<div><ol start=\"9\"><li>nine</li><li>ten</li></ol></div>"),
+            (
+                "task",
+                "- [ ] open\n- [x] done\n",
+                "<div><ul><li><input type=\"checkbox\"> open</li><li><input type=\"checkbox\" checked> done</li></ul></div>",
+            ),
+            (
+                "quote",
+                "> Quoted.\n>\n> > Deeper.\n>\n> - an item in it\n",
+                "<div><blockquote><p>Quoted.</p><blockquote><p>Deeper.</p></blockquote><ul><li>an item in it</li></ul></blockquote></div>",
+            ),
+            (
+                "fold",
+                "<details open>\n<summary>Unfolded</summary>\n\nIts body.\n\n- an item in it\n\n</details>\n",
+                "<div><details open><summary>Unfolded</summary><p>Its body.</p><ul><li>an item in it</li></ul></details></div>",
+            ),
+            ("columns with a formula", COLUMNS, COLUMNS),
+        ];
+        let read_one = |text: &str| {
+            let mut blocks = Document::open(text).blocks;
+            assert_eq!(blocks.len(), 1, "{text}");
+            blocks.remove(0).block
+        };
+        let near = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+            [a.origin.x - b.origin.x, a.origin.y - b.origin.y, a.size.width - b.size.width, a.size.height - b.size.height]
+                .iter()
+                .all(|d| f32::from(*d).abs() <= 0.5)
+        };
+        let mut cx = gpui::TestAppContext::single();
+        for (kind, outside, inside) in html {
+            let outside = read_one(outside);
+            assert!(!matches!(outside, Block::Raw { .. }), "the {kind} outside is one of the note");
+            let (texts, frame) = read_alone(&outside, &mut cx);
+            let raw = Block::Raw { kind: RawKind::Html, source: inside.into() };
+            let (raw_texts, raw_frame) = read_alone(&raw, &mut cx);
+            assert!(!texts.is_empty(), "the {kind} has texts");
+            assert_eq!(texts.len(), raw_texts.len(), "{kind}: {texts:?} outside, {raw_texts:?} inside");
+            for ((text, at), (raw_text, raw_at)) in texts.iter().zip(&raw_texts) {
+                assert_eq!(text, raw_text, "{kind}");
+                assert!(near(*at, *raw_at), "{kind}, {text:?}: {at:?} outside, {raw_at:?} inside");
+            }
+            assert!(near(frame, raw_frame), "the {kind}: {frame:?} outside, {raw_frame:?} inside");
+        }
+
+        // A quote kept as raw text takes no selection, so only its box is told.
+        let source = "> A text.\n>\n> - item\n>   - nested\n> - [x] task\n>\n> > Deeper.\n>\n> $$\n> x^2\n> $$\n>\n> <details open>\n> <summary>Fold</summary>\n>\n> Its body.\n>\n> </details>";
+        let quote = read_one(source);
+        assert!(matches!(quote, Block::Quote(_)));
+        let (_, frame) = read_alone(&quote, &mut cx);
+        let (_, raw_frame) = read_alone(&Block::Raw { kind: RawKind::Quote, source: source.into() }, &mut cx);
+        assert!(near(frame, raw_frame), "a quote of every kind: {frame:?} as blocks, {raw_frame:?} as raw text");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn quotes_too_deep_in_raw_html_are_shown_as_their_source_and_found() {
+        use crate::find_replace::{FindIndex, HitSpan, MatchLocation, search_document};
+
+        let deepest = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH);
+        let source = format!(
+            "<div class=\"columns\">\n<div class=\"column\">\n\nBeside.\n\n</div>\n<div class=\"column\">\n\n{deepest}> > too deep\n\nBelow, not deep.\n\n</div>\n</div>"
+        );
+        let raw = Block::Raw { kind: RawKind::Html, source };
+        let (texts, _) = read_alone(&raw, &mut gpui::TestAppContext::single());
+        let texts: Vec<&str> = texts.iter().map(|(text, _)| text.trim_end()).collect();
+        assert_eq!(texts, ["Beside.", "> > too deep", "Below, not deep."]);
+
+        let doc = Document::from_blocks(vec![raw]);
+        let (hits, _) = search_document(&doc, 1, &mut FindIndex::new(1, 1), "deep", false);
+        let found: Vec<(usize, std::ops::Range<usize>)> = hits
+            .iter()
+            .map(|hit| match &hit.loc {
+                MatchLocation::Raw { slot, spans, .. } => match spans.as_slice() {
+                    [HitSpan::Flat(range)] => (*slot, range.clone()),
+                    spans => panic!("one span: {spans:?}"),
+                },
+                loc => panic!("a text of the raw block: {loc:?}"),
+            })
+            .collect();
+        assert_eq!(found, [(1, 8..12), (2, 11..15)]);
     }
 }

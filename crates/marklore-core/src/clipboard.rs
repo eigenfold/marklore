@@ -385,11 +385,11 @@ fn collect_raw_html_slices(
     end_slot: Option<(usize, usize)>,
 ) -> (String, String) {
     use crate::rawview::HtmlSlotKind;
-    let Some(slots) = doc.raw_html_slots(raw_path) else {
+    let Some(texts) = doc.raw_html_slots(raw_path) else {
         return (String::new(), String::new());
     };
     let mut emitted: Vec<(HtmlSlotKind, String, String, bool)> = Vec::new();
-    for (slot_ix, slot) in slots.iter().enumerate() {
+    for (slot_ix, slot) in texts.slots.iter().enumerate() {
         if slot_ix < start_slot || end_slot.is_some_and(|(es, _)| slot_ix > es) {
             continue;
         }
@@ -406,11 +406,11 @@ fn collect_raw_html_slices(
             continue;
         }
         let whole = from == 0 && to == orig_len;
-        let (h, t) = if slot.kind == HtmlSlotKind::Code {
+        let (h, t) = if matches!(slot.kind, HtmlSlotKind::Code | HtmlSlotKind::Math) {
             let slice = &slot.flat.text[from..to];
             (escape_html(slice), slice.to_string())
         } else {
-            let mut f = slot.flat.clone();
+            let mut f = crate::edit::Flat::clone(&slot.flat);
             f.delete(to, orig_len);
             f.delete(0, from);
             let mut inlines = f.to_inlines();
@@ -429,7 +429,7 @@ fn collect_raw_html_slices(
     }
     if emitted.len() == 1 {
         let (kind, h, t, whole) = emitted.into_iter().next().unwrap();
-        let html = if kind == HtmlSlotKind::Code {
+        let html = if matches!(kind, HtmlSlotKind::Code | HtmlSlotKind::Math) {
             if whole || t.contains('\n') {
                 format!("<pre><code>{h}</code></pre>")
             } else {
@@ -496,7 +496,7 @@ fn collect_raw_html_slices(
             },
             HtmlSlotKind::ListItem => html.push_str(&format!("<li>{h}</li>")),
             HtmlSlotKind::Quote => html.push_str(&format!("<blockquote><p>{h}</p></blockquote>")),
-            HtmlSlotKind::Code => html.push_str(&format!("<pre><code>{h}</code></pre>")),
+            HtmlSlotKind::Code | HtmlSlotKind::Math => html.push_str(&format!("<pre><code>{h}</code></pre>")),
             HtmlSlotKind::TableCell { .. } => {}
         }
         i += 1;

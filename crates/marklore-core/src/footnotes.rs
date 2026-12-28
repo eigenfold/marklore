@@ -682,6 +682,35 @@ impl FootnoteIndex {
     }
 }
 
+/// Where the inline footnotes of `flat` are counted (`path`) and how many of
+/// each came before it there, as counted by `tracker`; no path without any.
+pub fn fn_occ_for_flat(
+    flat: &crate::edit::Flat,
+    path: &TextPath,
+    tracker: &mut HashMap<(TextPath, String), usize>,
+) -> (Option<TextPath>, Vec<(String, usize)>) {
+    let mut offsets: Vec<(String, usize)> = Vec::new();
+    for atom in &flat.atoms {
+        if let Inline::Raw { source } = atom {
+            if parse_inline_footnote(source).is_some() {
+                if !offsets.iter().any(|(s, _)| s == source) {
+                    let start = tracker
+                        .get(&(path.clone(), source.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    offsets.push((source.clone(), start));
+                }
+                *tracker.entry((path.clone(), source.clone())).or_insert(0) += 1;
+            }
+        }
+    }
+    if offsets.is_empty() {
+        (None, Vec::new())
+    } else {
+        (Some(path.clone()), offsets)
+    }
+}
+
 fn collect_numeric_footnote_labels(s: &str, used: &mut HashSet<usize>) {
     let bytes = s.as_bytes();
     let mut i = 0;
