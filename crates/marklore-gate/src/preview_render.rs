@@ -209,7 +209,7 @@ impl BlockHost for PreviewHost<'_> {
         format!("preview-math:{}:{path:?}", self.note_path.display())
     }
 
-    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
+    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle, window: &Window) -> AnyElement {
         let block_ix = path.block;
         let act = |act: fn(&mut NotePeek, usize, &mut gpui::Context<NotePeek>)| {
             self.peek().map(|peek| {
@@ -229,6 +229,7 @@ impl BlockHost for PreviewHost<'_> {
             on_toggle: act(NotePeek::toggle_prop_unfolded),
             on_more: act(NotePeek::toggle_prop_more),
             text: Some(&text),
+            font: crate::shell_style::ui_font_in(window.text_system()),
             hits: crate::propcard::preview_hits(),
             editor: None,
         })

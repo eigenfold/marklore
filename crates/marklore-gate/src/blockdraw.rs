@@ -331,7 +331,7 @@ pub(crate) trait BlockHost {
         frame.into_any_element()
     }
     /// The card of the note's properties.
-    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement;
+    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle, window: &Window) -> AnyElement;
     /// `pill` is the source of a footnote's definition where it is written.
     fn wrap_footnote_def(&self, _path: &TextPath, pill: Div) -> AnyElement {
         pill.into_any_element()
@@ -549,7 +549,7 @@ fn draw_leaf(
             // `--pad-math-y`: 0.125 em above and below.
             host.wrap_math(path, div().w_full().py(px(n * 0.125)).child(formula))
         }
-        Block::Raw { kind: RawKind::FrontMatter, source } => host.frontmatter(path, source, style),
+        Block::Raw { kind: RawKind::FrontMatter, source } => host.frontmatter(path, source, style, window),
         Block::Raw { kind: RawKind::IndexRun, .. } => div().into_any_element(),
         Block::Raw { kind: RawKind::Other, source } if marklore_core::footnotes::is_footnote_def_source(source) => {
             let size = style.size * 0.85;
@@ -862,8 +862,8 @@ mod tests {
         fn wrap_math(&self, path: &TextPath, frame: Div) -> AnyElement {
             self.0.wrap_math(path, frame)
         }
-        fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
-            self.0.frontmatter(path, source, style)
+        fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle, window: &Window) -> AnyElement {
+            self.0.frontmatter(path, source, style, window)
         }
         fn wrap_footnote_def(&self, path: &TextPath, pill: Div) -> AnyElement {
             self.0.wrap_footnote_def(path, pill)

@@ -1355,6 +1355,7 @@ impl RenderOnce for PropCardRoot {
                 e.show_more_props(block_ix, cx);
             })),
             text: if ed.editable { None } else { Some(&text) },
+            font: crate::shell_style::ui_font(cx),
             hits: state.hits.clone(),
             editor: Some(editor),
         });
@@ -1408,6 +1409,8 @@ pub(crate) struct PropCardView<'a> {
     pub on_more: Option<PropAction>,
     /// `None` where a press on a text edits it.
     pub text: Option<PropText<'a>>,
+    /// The interface's, in which the values are written.
+    pub font: gpui::Font,
     pub hits: Rc<RefCell<PropCardHits>>,
     pub editor: Option<PropCardEditor<'a>>,
 }
@@ -1494,7 +1497,7 @@ impl<'a> PropValues<'a> {
         let p = crate::theme::palette();
         let ui = crate::shell_style::ui_scale();
         let mut value = style.clone();
-        value.font = crate::shell_style::cached_ui_font().unwrap_or_else(|| style.font.clone());
+        value.font = view.font.clone();
         value.size = px(ui.md.size);
         value.line_height = ui.md.line_height / ui.md.size;
         value.color = p.ink;
