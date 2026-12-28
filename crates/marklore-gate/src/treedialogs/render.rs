@@ -231,7 +231,7 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                 title: tf!("为“{folder_name}”建立目录？", folder_name => folder_name).into(),
                 message: tf!(
                     "这个文件夹按名称排列。调整顺序、建立子页需要一个目录文件 {name}：它按现在的顺序列出文件夹中的笔记和子文件夹，之后的顺序和层级都记在里面。",
-                    name => "_目录.md"
+                    name => treeops::starter_index_name_for(None)
                 )
                 .into(),
                 buttons: vec![

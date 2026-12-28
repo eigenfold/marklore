@@ -2123,7 +2123,7 @@ pub(crate) mod suite {
         assert_eq!(restored_id.size, initial_page.len() as u64);
 
         // 2) New folder with starter index + undo/redo outcomes.
-        let starter = treeops::INDEX_NAMES[0];
+        let starter = treeops::starter_index_name_for(None);
         let initial_folder = "# FolderA\n\n";
         let created_folder =
             treeops::create_folder_with_index(Some(&dir), &dir, "FolderA", starter, initial_folder.as_bytes())
@@ -2232,7 +2232,7 @@ pub(crate) mod suite {
                     Some(&d),
                     &d,
                     "WaitedDir",
-                    treeops::INDEX_NAMES[0],
+                    treeops::starter_index_name_for(None),
                     b"# WaitedDir\n",
                 );
                 let missing = treeops::create_folder(&d, &d, "WaitedMissingDir", None);
@@ -2275,7 +2275,7 @@ pub(crate) mod suite {
         );
         assert_eq!(creates.join().unwrap(), (true, true, true), "the waiting creates ran after release");
         assert_eq!(std::fs::read_to_string(dir.join("Waited.md")).unwrap(), "# Waited\n");
-        assert!(dir.join("WaitedDir").join(treeops::INDEX_NAMES[0]).is_file());
+        assert!(dir.join("WaitedDir").join(treeops::starter_index_name_for(None)).is_file());
         assert!(dir.join("WaitedMissingDir").is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2294,7 +2294,7 @@ pub(crate) mod suite {
         let part = dir.join("Part");
         std::fs::create_dir_all(&chapter).unwrap();
         std::fs::create_dir_all(&part).unwrap();
-        let index = chapter.join(treeops::INDEX_NAMES[0]);
+        let index = chapter.join(treeops::starter_index_name_for(None));
         std::fs::write(&index, "# Chapter\n").unwrap();
         let roots = vec![dir.clone()];
         let drafts = std::collections::HashMap::new();
@@ -2344,7 +2344,7 @@ pub(crate) mod suite {
         let moved_chapter = part.join("Chapter");
         assert!(made, "the queued create completes after the move");
         assert_eq!(folder_now, moved_chapter);
-        assert_eq!(index_now, moved_chapter.join(treeops::INDEX_NAMES[0]));
+        assert_eq!(index_now, moved_chapter.join(treeops::starter_index_name_for(None)));
         assert_eq!(std::fs::read_to_string(moved_chapter.join("Page.md")).unwrap(), "# Page\n");
         assert!(!chapter.exists(), "nothing was recreated where the folder used to be");
 
@@ -2366,7 +2366,7 @@ pub(crate) mod suite {
         let (sub, renamed) = (dir.join("A").join("Sub"), dir.join("A").join("Renamed"));
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("Note.md"), "# Note\n").unwrap();
-        let index_name = treeops::INDEX_NAMES[0];
+        let index_name = treeops::starter_index_name_for(None);
 
         let mut moved = MovedSince::default();
         std::fs::rename(&sub, &renamed).unwrap();
@@ -2395,12 +2395,12 @@ pub(crate) mod suite {
         let _ = std::fs::remove_dir_all(&dir);
         let chapter = dir.join("Chapter");
         std::fs::create_dir_all(&chapter).unwrap();
-        let index = chapter.join(treeops::INDEX_NAMES[0]);
+        let index = chapter.join(treeops::starter_index_name_for(None));
         std::fs::write(&index, "# Chapter\n").unwrap();
 
         let mut q = TreeWriteQueue::new(None);
         let (tx, rx) = std::sync::mpsc::channel();
-        for (folder, index_file) in [(chapter.clone(), index.clone()), (dir.clone(), dir.join(treeops::INDEX_NAMES[0]))] {
+        for (folder, index_file) in [(chapter.clone(), index.clone()), (dir.clone(), dir.join(treeops::starter_index_name_for(None)))] {
             let (root, tx) = (dir.clone(), tx.clone());
             q.push_back(TreeOpJob::IndexPageEffect {
                 editor: gpui::WeakEntity::new_invalid(),
@@ -2450,7 +2450,7 @@ pub(crate) mod suite {
         let (chapter, moved_chapter) = (lib_a.join("Chapter"), lib_b.join("Chapter"));
         std::fs::create_dir_all(&chapter).unwrap();
         std::fs::create_dir_all(&lib_b).unwrap();
-        let index_name = treeops::INDEX_NAMES[0];
+        let index_name = treeops::starter_index_name_for(None);
         std::fs::write(chapter.join(index_name), "# Chapter\n").unwrap();
 
         // Chapter moved from library A to B while the create waited.
@@ -2918,7 +2918,7 @@ pub(crate) mod suite {
         let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-t75l-replace-page-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let index = dir.join(treeops::INDEX_NAMES[0]);
+        let index = dir.join(treeops::starter_index_name_for(None));
         std::fs::write(&index, "# Index\n").unwrap();
         let page = dir.join("Page.md");
         std::fs::write(&page, "# Page\n").unwrap();

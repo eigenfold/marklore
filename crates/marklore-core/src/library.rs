@@ -5,12 +5,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
 use crate::i18n::{t, tf};
-use crate::linktarget::LinkTarget;
+use crate::index_list::{FolderNames, IndexListEntry, scan_index};
 use crate::treeops::{
-    FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, child_of, is_markdown_path,
+    FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, find_index_name, is_index_name,
+    is_markdown_path,
 };
 
 #[derive(Clone, Debug)]
@@ -87,7 +86,6 @@ fn missing_links(links: &[IndexLink]) -> usize {
     links.iter().filter(|l| !l.present).count()
 }
 
-const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 const META_READ_BYTES: u64 = 4 * 1024;
 const META_READ_MAX_BYTES: u64 = 64 * 1024;
 
@@ -775,39 +773,31 @@ pub fn name_order(a: &str, b: &str) -> Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(b))
 }
 
-fn heading(src: &str) -> Option<String> {
+pub(crate) fn heading(src: &str) -> Option<String> {
     crate::treeops::leading_heading(src).map(|h| h.title)
 }
 
-fn order(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
+/// Puts `entries` in the order of the folder's index page, given by its name
+/// and what it lists: each child once, as deep as the entries above it that
+/// have a row of their own; what it leaves out follows.
+fn order(entries: &mut Vec<Entry>, index: Option<(&str, &[IndexListEntry])>) {
     entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| name_order(&a.name, &b.name)));
-    let Some((name, text)) = index else { return };
-    let positions: HashMap<_, _> = entries.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
-    let mut slots: Vec<_> = entries.drain(..).map(Some).collect();
-    let mut index = slots[positions[&name.to_lowercase()]].take().unwrap();
-    index.label = index.name.clone();
-    entries.push(index);
-    let mut parents = Vec::new();
-    let mut first = false;
-    for event in Parser::new(crate::properties::behind_front(text)) {
-        match event {
-            Event::Start(Tag::Item) => { parents.push(false); first = true; }
-            Event::End(TagEnd::Item) => { parents.pop(); first = false; }
-            Event::Start(Tag::Paragraph) if first => {}
-            Event::Start(Tag::Link { dest_url, .. }) if first => {
-                first = false;
-                let child = child_of(&LinkTarget::read(&dest_url));
-                let Some(ix) = child.and_then(|name| positions.get(&name.to_lowercase()).copied()) else { continue };
-                if let Some(mut child) = slots[ix].take() {
-                    child.depth = parents.iter().filter(|p| **p).count();
-                    entries.push(child);
-                    if let Some(last) = parents.last_mut() { *last = true; }
-                }
-            }
-            _ => first = false,
-        }
+    let Some((name, listed)) = index else { return };
+    let names = FolderNames::new(entries.iter().map(|e| e.name.as_str()));
+    let mut rows: Vec<_> = entries.drain(..).map(Some).collect();
+    let mut take = |name: &str| names.find(name).and_then(|i| rows[i].take());
+    if let Some(mut index) = take(name) {
+        index.label = index.name.clone();
+        entries.push(index);
     }
-    entries.extend(slots.into_iter().flatten());
+    let mut below = vec![0; listed.len()];
+    for (i, entry) in listed.iter().enumerate() {
+        let depth = entry.parent.map_or(0, |parent| below[parent]);
+        let row = entry.name.as_deref().and_then(&mut take);
+        below[i] = depth + usize::from(row.is_some());
+        entries.extend(row.map(|row| Entry { depth, ..row }));
+    }
+    entries.extend(rows.into_iter().flatten());
 }
 
 /// Lightweight page count for a closed subfolder without reading child notes:
@@ -1044,7 +1034,7 @@ fn child_folder_row(
     };
     match String::from_utf8(buf) {
         Ok(text) if small => {
-            let pages = count.then(|| crate::index_list::scan_index(&text).entries.len());
+            let pages = count.then(|| scan_index(&text).entries.len());
             *links = index_links(folder, &index_path, &text);
             let title = if count { heading(&text) } else { start_heading(text.as_bytes()) };
             (pages, title, Some((name, missing_links(links))))
@@ -1078,7 +1068,7 @@ pub fn folder_meta(folder: &Path, count: bool) -> (Option<usize>, Option<String>
             if let Ok(mut file) = File::open(&index_path) {
                 let mut text = String::new();
                 if file.read_to_string(&mut text).is_ok() {
-                    let pages = crate::index_list::scan_index(&text).entries.len();
+                    let pages = scan_index(&text).entries.len();
                     return (Some(pages), heading(&text));
                 }
             }
@@ -1097,7 +1087,7 @@ fn folder_item_count(folder: &Path) -> Option<usize> {
     let mut count = 0usize;
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
-        if hidden(&name) || INDEX_NAMES.iter().any(|i| i.eq_ignore_ascii_case(&name)) {
+        if hidden(&name) || is_index_name(&name) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(item.path()) else {
@@ -1146,8 +1136,7 @@ fn list_with_diffs_and_extras_with_meta(
     }
     let mut pending = Vec::new();
     let mut unreadable = Vec::new();
-    let mut dir_names = HashSet::new();
-    for item in fs::read_dir(folder)? {
+    for item in fs::read_dir(&folder)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
@@ -1169,9 +1158,6 @@ fn list_with_diffs_and_extras_with_meta(
         if link(&meta) || !(is_dir || is_md || diff || is_extra_note) {
             continue;
         }
-        if is_dir {
-            dir_names.insert(name.to_lowercase());
-        }
         pending.push(PendingItem {
             name,
             path,
@@ -1181,42 +1167,27 @@ fn list_with_diffs_and_extras_with_meta(
         });
     }
 
-    let index = INDEX_NAMES
-        .iter()
-        .find_map(|wanted| {
-            pending
-                .iter()
-                .find(|p| !p.is_dir && p.name.eq_ignore_ascii_case(wanted))
-        })
-        .and_then(|p| fs::read_to_string(&p.path).ok().map(|s| (p.name.clone(), s)));
+    let files: Vec<&str> = pending.iter().filter(|p| !p.is_dir).map(|p| p.name.as_str()).collect();
+    let index = find_index_name(&files)
+        .and_then(|name| fs::read_to_string(folder.join(name)).ok().map(|s| (name.to_string(), s)));
 
-    let (listed_names, eligible_excerpt_names) = if let Some((_, ref idx_text)) = index {
-        let scan = crate::index_list::scan_index(idx_text);
-        let mut listed = HashSet::new();
-        let mut eligible = HashSet::new();
-        for e in &scan.entries {
-            if let Some(name) = &e.name {
-                let lower = name.to_lowercase();
-                listed.insert(lower.clone());
-                let is_folder = crate::index_list::folder_entry(&e.href, |n| {
-                    dir_names.contains(&n.to_lowercase())
-                });
-                if !is_folder && e.rest.trim().is_empty() {
-                    eligible.insert(lower);
-                }
-            }
-        }
-        (listed, eligible)
-    } else {
-        (HashSet::new(), HashSet::new())
-    };
+    let index_entries = index.as_ref().map_or(Vec::new(), |(_, text)| scan_index(text).entries);
+    let names = FolderNames::new(pending.iter().map(|p| p.name.as_str()));
+    let mut listed = vec![false; pending.len()];
+    let mut with_excerpt = vec![false; pending.len()];
+    for entry in &index_entries {
+        let Some(i) = entry.name.as_deref().and_then(|name| names.find(name)) else { continue };
+        listed[i] = true;
+        let folder = crate::index_list::folder_entry(&entry.href, |_| pending[i].is_dir);
+        with_excerpt[i] |= !folder && entry.rest.trim().is_empty();
+    }
 
     let mut entries = Vec::new();
     let mut extra_notes = Vec::new();
     let mut child_indexes = HashMap::new();
     let mut child_index_links = HashMap::new();
     let mut listed_folders = HashSet::new();
-    for item in pending {
+    for (item, (listed, with_excerpt)) in pending.into_iter().zip(listed.into_iter().zip(with_excerpt)) {
         let mut label = None;
         let mut excerpt = None;
         let mut page_count = None;
@@ -1224,7 +1195,6 @@ fn list_with_diffs_and_extras_with_meta(
             // A folder's label is its own index's heading; `name` stays the disk name.
             // One read of its index, whole only when small (#T301), serves its
             // count, its label and the tree's badge for it (#T319).
-            let listed = listed_names.contains(&item.name.to_lowercase());
             let (index, links);
             ((page_count, label, index), links) = child_folder_meta(&item.path, listed);
             if let Some(index) = index {
@@ -1240,11 +1210,7 @@ fn list_with_diffs_and_extras_with_meta(
             if let Ok(buf) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f)) {
                 let text = String::from_utf8_lossy(&buf);
                 label = heading(&text);
-                let lower = item.name.to_lowercase();
-                let is_index = INDEX_NAMES
-                    .iter()
-                    .any(|i| i.eq_ignore_ascii_case(&item.name));
-                if !is_index && listed_names.contains(&lower) && eligible_excerpt_names.contains(&lower) {
+                if !is_index_name(&item.name) && with_excerpt {
                     let front = label.is_none().then(|| crate::treeops::front_title(&text)).flatten();
                     let ex_title = label
                         .as_deref()
@@ -1269,7 +1235,7 @@ fn list_with_diffs_and_extras_with_meta(
             entries.push(entry);
         }
     }
-    order(&mut entries, index.as_ref().map(|(n,s)| (n.as_str(), s.as_str())));
+    order(&mut entries, index.as_ref().map(|(name, _)| (name.as_str(), index_entries.as_slice())));
     extra_notes.sort_by(|a, b| name_order(&a.name, &b.name));
     Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
 }
@@ -1302,7 +1268,8 @@ mod tests {
     #[test]
     fn index_orders_each_child_once_and_preserves_nesting() {
         let mut rows = vec![entry("other", true), entry("SUMMARY.md", false), entry("A 1.md", false), entry("B.md", false)];
-        order(&mut rows, Some(("SUMMARY.md", "- [B](b.md)\n  - [A](A%201.md)\n- [duplicate](B.md)\n- [external](../other)\n")));
+        let index = scan_index("- [B](b.md)\n  - [A](A%201.md)\n- [duplicate](B.md)\n- [external](../other)\n");
+        order(&mut rows, Some(("SUMMARY.md", &index.entries[..])));
         assert_eq!(rows.iter().map(|e| (&*e.name,e.depth)).collect::<Vec<_>>(),
             [("SUMMARY.md",0),("B.md",0),("A 1.md",1),("other",0)]);
     }
@@ -2730,7 +2697,7 @@ mod tests {
     fn index_order_leaves_front_matter_out_and_rules_in() {
         for (note, _, inner) in crate::properties::front_samples() {
             let mut rows = vec![entry("SUMMARY.md", false), entry("a.md", false), entry("in.md", false)];
-            order(&mut rows, Some(("SUMMARY.md", &note)));
+            order(&mut rows, Some(("SUMMARY.md", &scan_index(&note).entries[..])));
             assert_eq!(rows[1].name == "in.md", inner, "{note:?}");
         }
     }

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use marklore_core::treeops::CaseTwins;
-use marklore_core::{backlinks, breadcrumb, export_multi, library, treeops};
+use marklore_core::{backlinks, breadcrumb, export_multi, index_list, library, treeops};
 
 fn no_twins() -> CaseTwins {
     CaseTwins::read::<&Path>([])
@@ -22,6 +22,11 @@ fn fresh(name: &str) -> PathBuf {
 /// The rows of a table, without its line of column names.
 fn rows(table: &str) -> impl Iterator<Item = Vec<&str>> {
     table.lines().skip(1).map(|line| line.split('\t').collect())
+}
+
+/// A text as a table writes it, with a sign for each character its rows hide.
+fn written(text: &str) -> String {
+    [("␊", "\n"), ("␍", "\r"), ("␉", "\t"), ("<BOM>", "\u{feff}")].iter().fold(text.to_string(), |t, (sign, c)| t.replace(sign, c))
 }
 
 fn sorted(mut names: Vec<String>) -> Vec<String> {
@@ -180,7 +185,7 @@ fn index_children() {
         fs::write(dir.join("_目录.md"), &index).unwrap();
         // Moving an entry with what is under it, and removing it.
         for name in children {
-            assert_eq!(treeops::remove_entry(&index, name, false).is_some(), name == child, "{href}: {name}");
+            assert_eq!(treeops::remove_entry(&index, name).is_some(), name == child, "{href}: {name}");
             assert_eq!(!treeops::subtree_of(&index, name).is_empty(), name == child, "{href}: {name}");
         }
         // The child an entry names comes first; else the folder `aa` does.
@@ -190,6 +195,137 @@ fn index_children() {
         let trail = breadcrumb::resolve_folder_breadcrumb(&dir, &dir.join("aa")).unwrap();
         let sibling = trail.segments.last().unwrap().siblings[0].path.clone().unwrap();
         assert_eq!(sibling.file_name().unwrap(), first, "{href}");
+    }
+}
+
+/// What an index page lists: each entry with how many stand above it, the name
+/// it stands for and its title.
+#[test]
+fn index_entries() {
+    let table = include_str!("fixtures/rules/index-entries.tsv");
+    for (i, row) in rows(table).enumerate() {
+        let [what, text, entries] = row[..] else { panic!("{row:?}") };
+        let text = &written(text);
+        let want: Vec<(usize, &str, &str)> = entries
+            .split(" | ")
+            .map(|entry| {
+                let [depth, name, title] = entry.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("{entry}") };
+                (depth.parse().unwrap(), name, title)
+            })
+            .collect();
+        // The entries above one, the nearest first.
+        let above = |i: usize| -> Vec<usize> {
+            let mut out = Vec::new();
+            for up in (0..i).rev() {
+                if want[up].0 < out.last().map_or(want[i].0, |&last: &usize| want[last].0) {
+                    out.push(up);
+                }
+            }
+            out
+        };
+        let named = |i: &usize| !want[*i].1.is_empty();
+
+        // The index page.
+        let scan = index_list::scan_index(text);
+        let got: Vec<_> =
+            scan.entries.iter().map(|e| (e.depth, e.name.as_deref().unwrap_or(""), e.title.as_str())).collect();
+        assert_eq!(got, want, "{what}");
+        for entry in &scan.entries {
+            assert_eq!(entry.parent, above(entry.index).first().copied(), "{what}: {}", entry.title);
+        }
+        // Moving an entry with what is under it.
+        for i in (0..want.len()).filter(named) {
+            let under = (i..want.len()).filter(|&k| k == i || above(k).contains(&i)).filter(named);
+            let under: Vec<_> = under
+                .map(|k| treeops::SubtreeItem {
+                    name: want[k].1.to_string(),
+                    title: want[k].2.to_string(),
+                    parent: above(k).into_iter().filter(|_| k != i).find(named).map(|up| want[up].1.to_string()),
+                })
+                .collect();
+            assert_eq!(treeops::subtree_of(text, want[i].1), under, "{what}: {}", want[i].2);
+        }
+        // The check for missing notes asks about each path once, whatever its
+        // letter case, and about no web address.
+        let mut seen = Vec::new();
+        for (entry, (_, name, title)) in scan.entries.iter().zip(&want) {
+            if index_list::is_local_href(&entry.href) && !seen.iter().any(|(n, _): &(String, String)| n.eq_ignore_ascii_case(name)) {
+                seen.push((name.to_string(), title.to_string()));
+            }
+        }
+        let checked = treeops::checkable_entries(text, "/lib/_目录.md");
+        let checked: Vec<_> = checked.into_iter().map(|e| (e.name.unwrap_or_default(), e.title)).collect();
+        assert_eq!(checked, seen, "{what}");
+
+        // The same page in a folder that holds what it lists and `z.md`.
+        let dir = fresh(&format!("rule-index-entries-{i}"));
+        fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        fs::write(dir.join("_目录.md"), text).unwrap();
+        fs::write(dir.join("z.md"), "").unwrap();
+        let mut held = true;
+        for i in (0..want.len()).filter(named) {
+            let path = dir.join(want[i].1);
+            held &= if want[i].1 == "sub" { fs::create_dir(path).is_ok() } else { fs::File::create_new(path).is_ok() };
+        }
+        if !held {
+            // The disk does not tell `A.md` from `a.md`.
+            continue;
+        }
+        // Unifying names and entries.
+        assert_eq!(treeops::unlisted_notes(&dir, text), [dir.join("z.md")], "{what}");
+        // The folder tree: a level for each entry above that has a row.
+        let listed: Vec<_> = (0..want.len())
+            .filter(named)
+            .map(|i| (want[i].1.to_string(), above(i).iter().filter(|&up| named(up)).count()))
+            .collect();
+        let tree = library::list(&dir, &dir).unwrap().into_iter().skip(1).take(listed.len());
+        assert_eq!(tree.map(|e| (e.name, e.depth)).collect::<Vec<_>>(), listed, "{what}");
+        // The path line above a note.
+        for i in (0..want.len()).filter(|&i| want[i].1.ends_with(".md")) {
+            let trail = breadcrumb::resolve_breadcrumb(&dir, &dir.join(want[i].1), None).unwrap().segments;
+            let trail: Vec<_> = trail[1..trail.len() - 1].iter().rev().map(|s| s.name.as_str()).collect();
+            assert_eq!(trail, above(i).iter().map(|&up| want[up].2).collect::<Vec<_>>(), "{what}: {}", want[i].2);
+        }
+    }
+}
+
+/// The whole index after one entry moved, on the index page and in the tree.
+#[test]
+fn index_moves() {
+    let table = include_str!("fixtures/rules/index-moves.tsv");
+    let dir = fresh("rule-index-moves");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir(&root).unwrap();
+    for name in ["a.md", "b.md", "c.md", "d.md"] {
+        fs::write(root.join(name), "x\n").unwrap();
+    }
+    for row in rows(table) {
+        let [text, name, how, other, after] = row[..] else { panic!("{row:?}") };
+        let (text, after) = (&written(text), written(after));
+        let entries = index_list::scan_index(text).entries;
+        let at = |name| index_list::entry_of(&entries, name).unwrap();
+        let i = at(name);
+        let (page, tree) = match how {
+            "up" => (index_list::shift_entry(text, i, -1), treeops::IndexEdit::Shift { up: true }),
+            "down" => (index_list::shift_entry(text, i, 1), treeops::IndexEdit::Shift { up: false }),
+            "in" => (index_list::indent_entry(text, i), treeops::IndexEdit::Indent),
+            "out" => (index_list::outdent_entry(text, i), treeops::IndexEdit::Outdent),
+            _ => {
+                let place = match how {
+                    "before" => index_list::Place::Before,
+                    "after" => index_list::Place::After,
+                    "into" => index_list::Place::Into,
+                    _ => panic!("{how}"),
+                };
+                let drop = treeops::IndexEdit::Drop { target: other.into(), place };
+                (index_list::move_entry(text, i, at(other), place), drop)
+            }
+        };
+        assert_eq!(page.map_or(text.clone(), |edit| edit.text), after, "{row:?}");
+        let index = root.join("_目录.md");
+        fs::write(&index, text).unwrap();
+        treeops::edit_tree_index(&root, &root, name, &tree, &HashMap::new(), &backups).unwrap();
+        assert_eq!(fs::read_to_string(&index).unwrap(), after, "{row:?}");
     }
 }
 

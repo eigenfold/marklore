@@ -7,6 +7,7 @@ mod suite {
     use std::path::{Path, PathBuf};
 
     use crate::backlinks::same_path as same_path_ci;
+    use crate::index_list::{retitle_entry, scan_index};
     use crate::{backups, library};
     use super::super::{fs_io::*, index_text::*, link_rewrite::*, move_undo::*, naming::*, rename::*, unify_repair::*};
 
@@ -189,7 +190,7 @@ mod suite {
         let ins = insert_entry(idx, "Sub2.md", false, None, Some("Alpha.md")).unwrap();
         assert!(ins.contains("  - [Sub2](Sub2.md)"));
 
-        let rem = remove_entry(idx, "Alpha.md", false).unwrap();
+        let rem = remove_entry(idx, "Alpha.md").unwrap();
         assert!(!rem.contains("Alpha.md"));
         assert!(rem.contains("- [Child](Child.md)"));
 
@@ -929,7 +930,7 @@ mod suite {
             renamed_default,
             "\u{feff}# Index\r\n\nProse line\n- [A2](A2.md)\r\n- [B](B.md)\n"
         );
-        let retitled = retitle_entry_line(src, 4, "B2").unwrap();
+        let retitled = retitle_entry(src, 1, "B2").unwrap().text;
         assert_eq!(
             retitled,
             "\u{feff}# Index\r\n\nProse line\n- [A](A.md)\r\n- [B2](B.md)\n"
@@ -3468,7 +3469,7 @@ mod suite {
                 "- [note](note.md)",
             ]
         );
-        let shown: Vec<_> = parse_index(&text).entries.iter().map(|e| unescape_index_title(&e.text)).collect();
+        let shown: Vec<_> = scan_index(&text).entries.into_iter().map(|e| e.title).collect();
         assert_eq!(shown, ["Notes [draft]", "02-book", "03-plain", "note"]);
         let title = format!("# {}", root.canonicalize().unwrap().file_name().unwrap().to_string_lossy());
         assert_eq!(text.lines().next(), Some(title.as_str()));
@@ -3545,20 +3546,12 @@ mod suite {
             "Own (1)",
             "after",
         ];
-        let parsed_titles: Vec<_> = parse_index(&text)
-            .entries
-            .iter()
-            .map(|e| unescape_index_title(&e.text))
-            .collect();
-        assert_eq!(parsed_titles, expected_titles);
-        let scan_titles: Vec<_> = crate::index_list::scan_index(&text)
+        let scan_titles: Vec<_> = scan_index(&text)
             .entries
             .into_iter()
             .map(|e| e.title)
             .collect();
         assert_eq!(scan_titles, expected_titles);
-        let bc_entries = crate::breadcrumb::parse_folder_index(&text);
-        assert_eq!(bc_entries.len(), expected_titles.len());
 
         // CommonMark parse reads all five list items and their link labels cleanly.
         let blocks = crate::read::parse_blocks(&text);
@@ -3584,23 +3577,12 @@ mod suite {
 
         // An index already written with a literal `<!--` inside a link label is still read whole.
         let existing = "- [Notes <!--](sub/_目录.md)\n- [After](After.md)\n";
-        let ex_treeops: Vec<_> = parse_index(existing)
-            .entries
-            .iter()
-            .map(|e| unescape_index_title(&e.text))
-            .collect();
-        assert_eq!(ex_treeops, ["Notes <!--", "After"]);
-        let ex_list: Vec<_> = crate::index_list::scan_index(existing)
+        let ex_list: Vec<_> = scan_index(existing)
             .entries
             .into_iter()
             .map(|e| e.title)
             .collect();
         assert_eq!(ex_list, ["Notes <!--", "After"]);
-        let ex_bc: Vec<_> = crate::breadcrumb::parse_folder_index(existing)
-            .into_iter()
-            .map(|e| e.text)
-            .collect();
-        assert_eq!(ex_bc, ["Notes <!--", "After"]);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -5699,6 +5681,13 @@ mod suite {
                 .as_deref(),
             Some("- [notes.md](notes.md)\n")
         );
+        // The new title goes to the renamed note, not to its neighbour in
+        // other letter case.
+        assert_eq!(
+            rename_in_index("- [A](A.md)\n- [b](b.md)\n", Path::new("/lib"), "b.md", "a.md", &no_twins(), Some("New"))
+                .as_deref(),
+            Some("- [A](A.md)\n- [New](a.md)\n")
+        );
     }
 
     #[test]
@@ -5744,7 +5733,7 @@ mod suite {
     #[test]
     fn names_and_contents_leave_front_matter_out_and_rules_in() {
         for (note, end, inner) in crate::properties::front_samples() {
-            assert_eq!(parse_index(&note).entries.iter().any(|e| e.text == "In"), inner, "{note:?}");
+            assert_eq!(scan_index(&note).entries.iter().any(|e| e.title == "In"), inner, "{note:?}");
 
             let rest = crate::properties::behind_front(&note);
             let headed = rest.trim_start().starts_with("# Body");

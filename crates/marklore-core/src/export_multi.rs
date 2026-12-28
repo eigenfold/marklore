@@ -31,7 +31,7 @@ pub use export_folder::{
 };
 use crate::i18n::{t, tf};
 use crate::images::ImageGrants;
-use crate::index_list::scan_index;
+use crate::index_list::{FolderNames, entry_of, scan_index};
 use crate::library::{link, name_order, read_text_capped, read_text_capped_limit};
 use crate::linktarget::{LinkTarget, Place};
 use crate::properties::{NoteFront, PropKind, behind_front, read_properties, split_front};
@@ -331,11 +331,7 @@ pub fn note_has_subpages(
         return false;
     };
     let scan = scan_index(&text);
-    let wanted = note_name.to_lowercase();
-    scan.entries
-        .iter()
-        .find(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-        .is_some_and(|e| !e.children.is_empty())
+    entry_of(&scan.entries, note_name).is_some_and(|i| !scan.entries[i].children.is_empty())
 }
 
 struct DirEntryItem {
@@ -439,12 +435,9 @@ fn collect_folder_items(
     ctx.dirs_visited += 1;
 
     let children = read_folder_children(folder, is_root, ctx.excluded_keys);
-    let by_lower: HashMap<String, &DirEntryItem> = children
-        .iter()
-        .map(|c| (c.name.to_lowercase(), c))
-        .collect();
+    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
 
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<usize> = HashSet::new();
 
     if let Some(idx_path) = find_index_file(folder) {
         if let Some(idx_text) = read_index_text_with_draft(&idx_path, ctx.open_drafts) {
@@ -457,13 +450,10 @@ fn collect_folder_items(
                 let Some(ref child_name) = e.name else {
                     continue;
                 };
-                let lower = child_name.to_lowercase();
-                if !seen.insert(lower.clone()) {
-                    continue;
-                }
-                let Some(child) = by_lower.get(&lower) else {
+                let Some(found) = names.find(child_name).filter(|&found| seen.insert(found)) else {
                     continue;
                 };
+                let child = &children[found];
                 let item_depth = base_depth + e.depth;
                 if child.is_dir {
                     if ctx.include_subfolders {
@@ -480,10 +470,10 @@ fn collect_folder_items(
                             return true;
                         }
                         if !count_only && stats.note_count > before_notes {
-                            let title = if e.label.trim().is_empty() {
+                            let title = if e.title.trim().is_empty() {
                                 child.name.clone()
                             } else {
-                                e.label.clone()
+                                e.title.clone()
                             };
                             out_items.push(PlanItem::Folder(PlannedFolder {
                                 path: child.path.clone(),
@@ -494,7 +484,7 @@ fn collect_folder_items(
                         }
                     }
                 } else if !count_only {
-                    let lbl = (!e.label.trim().is_empty()).then(|| e.label.clone());
+                    let lbl = (!e.title.trim().is_empty()).then(|| e.title.clone());
                     let (title, est_bytes) =
                         preview_note_info(&child.path, lbl.as_deref(), ctx.open_drafts);
                     ctx.note_scanned();
@@ -514,12 +504,11 @@ fn collect_folder_items(
             }
 
             // Handle unlisted entries in this indexed folder.
-            for child in &children {
+            for (i, child) in children.iter().enumerate() {
                 if ctx.cancelled() {
                     return true;
                 }
-                let lower = child.name.to_lowercase();
-                if seen.contains(&lower) {
+                if seen.contains(&i) {
                     continue;
                 }
                 if child.is_dir {
@@ -727,22 +716,14 @@ pub fn plan_subpages_export_cancellable(
         return Some(plan);
     };
     let scan = scan_index(&idx_text);
-    let wanted = note_name.to_lowercase();
-    let Some(root_ix) = scan
-        .entries
-        .iter()
-        .position(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-    else {
+    let children = read_folder_children(folder, true, &excl);
+    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
+    let Some(root_ix) = names.entry_of(&scan.entries, note_name) else {
         return Some(plan);
     };
 
     plan.has_index = true;
     let root_depth = scan.entries[root_ix].depth;
-    let children = read_folder_children(folder, true, &excl);
-    let by_lower: HashMap<String, &DirEntryItem> = children
-        .iter()
-        .map(|c| (c.name.to_lowercase(), c))
-        .collect();
     let mut seen = HashSet::new();
     let mut ctx = PlanWalkCtx {
         include_subfolders,
@@ -768,13 +749,13 @@ pub fn plan_subpages_export_cancellable(
         let Some(ref child_name) = e.name else {
             continue;
         };
-        let lower = child_name.to_lowercase();
-        if !seen.insert(lower.clone()) {
+        let found = names.find(child_name);
+        if found.is_some_and(|found| !seen.insert(found)) {
             continue;
         }
         let rel_depth = e.depth - root_depth;
         if ix == root_ix {
-            let lbl = (!e.label.trim().is_empty()).then(|| e.label.clone());
+            let lbl = (!e.title.trim().is_empty()).then(|| e.title.clone());
             let (title, est_bytes) = preview_note_info(note_path, lbl.as_deref(), open_drafts);
             ctx.note_scanned();
             plan.note_count += 1;
@@ -791,7 +772,7 @@ pub fn plan_subpages_export_cancellable(
             }));
             continue;
         }
-        let Some(child) = by_lower.get(&lower) else {
+        let Some(child) = found.map(|found| &children[found]) else {
             continue;
         };
         if child.is_dir {
@@ -809,10 +790,10 @@ pub fn plan_subpages_export_cancellable(
                     return None;
                 }
                 if plan.note_count > before {
-                    let title = if e.label.trim().is_empty() {
+                    let title = if e.title.trim().is_empty() {
                         child.name.clone()
                     } else {
-                        e.label.clone()
+                        e.title.clone()
                     };
                     plan.items.push(PlanItem::Folder(PlannedFolder {
                         path: child.path.clone(),
@@ -823,7 +804,7 @@ pub fn plan_subpages_export_cancellable(
                 }
             }
         } else {
-            let lbl = (!e.label.trim().is_empty()).then(|| e.label.clone());
+            let lbl = (!e.title.trim().is_empty()).then(|| e.title.clone());
             let (title, est_bytes) = preview_note_info(&child.path, lbl.as_deref(), open_drafts);
             ctx.note_scanned();
             plan.note_count += 1;

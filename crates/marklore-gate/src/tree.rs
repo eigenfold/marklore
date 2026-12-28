@@ -9,6 +9,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UniformListScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{is_en, t, tf};
+use marklore_core::index_list::{FolderNames, scan_index};
 use marklore_core::library::{self, Entry};
 use marklore_core::treeops::{self, CaseTwins, DropPlace, IndexEdit};
 
@@ -124,6 +125,7 @@ fn title_in_children<'a>(
 struct FolderRows {
     entries: Vec<Entry>,
     extra_notes: Vec<Entry>,
+    /// The names of the rows its index lists.
     listed: Option<HashSet<String>>,
     index_name: Option<String>,
     index_missing: usize,
@@ -160,9 +162,11 @@ impl FolderRows {
                 match std::fs::read_to_string(&index_path) {
                     Ok(text) => {
                         let heading = treeops::leading_heading(&text).map(|h| h.title);
-                        let listed = treeops::parse_index(&text).entries.iter()
-                            .filter_map(|entry| treeops::child_name(&entry.href))
-                            .map(|name| name.to_lowercase())
+                        let rows: Vec<&str> = entries.iter().chain(&extra_notes).map(|e| e.name.as_str()).collect();
+                        let names = FolderNames::new(rows.iter().copied());
+                        let listed = scan_index(&text).entries.iter()
+                            .filter_map(|entry| names.find(entry.name.as_deref()?))
+                            .map(|row| rows[row].to_string())
                             .collect();
                         own_links = library::index_links(folder, &index_path, &text);
                         (Some(listed), heading)
@@ -197,12 +201,12 @@ impl FolderRows {
 
     fn sortable(&self, entry: &Entry) -> bool {
         !treeops::is_index_name(&entry.name)
-            && self.listed.as_ref().is_none_or(|names| names.contains(&entry.name.to_lowercase()))
+            && self.listed.as_ref().is_none_or(|names| names.contains(&entry.name))
     }
 
     fn is_unlisted(&self, entry: &Entry) -> bool {
         self.listed.as_ref().is_some_and(|names| {
-            !treeops::is_index_name(&entry.name) && !names.contains(&entry.name.to_lowercase())
+            !treeops::is_index_name(&entry.name) && !names.contains(&entry.name)
         })
     }
 }

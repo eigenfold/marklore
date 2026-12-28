@@ -1,0 +1,24 @@
+what	text	entries
+nested by spaces	# T␊␊- [A](a.md)␊  - [B](b.md)␊    - [C](c.md)␊- [D](d.md)␊	0:a.md:A | 1:b.md:B | 2:c.md:C | 0:d.md:D
+nested by tabs	- [A](a.md)␊␉- [B](b.md)␊␉␉- [C](c.md)␊	0:a.md:A | 1:b.md:B | 2:c.md:C
+one space is no level	- [A](a.md)␊ - [B](b.md)␊	0:a.md:A | 0:b.md:B
+under a number	1. [A](a.md)␊   - [B](b.md)␊2. [C](c.md)␊  - [D](d.md)␊	0:a.md:A | 1:b.md:B | 0:c.md:C | 0:d.md:D
+under a long number	10) [A](a.md)␊    1) [B](b.md)␊	0:a.md:A | 1:b.md:B
+blank lines between	- [A](a.md)␊␊  - [B](b.md)␊␊␊- [C](c.md)␊	0:a.md:A | 1:b.md:B | 0:c.md:C
+a heading between	- [A](a.md)␊␊## Part␊␊  - [B](b.md)␊	0:a.md:A | 0:b.md:B
+in a code block	- [A](a.md)␊␊```␊- [no](b.md)␊```␊␊- [C](c.md)␊	0:a.md:A | 0:c.md:C
+in a comment	<!--␊- [no](b.md)␊-->␊- [A](a.md)␊	0:a.md:A
+a reference link	- [A][ref]␊- [B](b.md)␊␊[ref]: a.md␊	0:b.md:B
+escaped brackets	- [a \[1\] \\ b](a.md)␊  - [\*b](b.md)␊	0:a.md:a [1] \ b | 1:b.md:\*b
+an escaped comment	- [<\!-- x](a.md)␊  - [B](b.md)␊	0:a.md:<!-- x | 1:b.md:B
+in angle brackets	- [A](<a b.md>)␊	0:a b.md:A
+a percent escape	- [A](a%20b.md)␊	0:a b.md:A
+a folder	- [sub](sub/)␊  - [A](a.md)␊	0:sub:sub | 1:a.md:A
+a folder by its index page	- [sub](sub/_目录.md)␊  - [A](a.md)␊	0:sub:sub | 1:a.md:A
+a folder further down	- [b](a/b/_目录.md)␊  - [A](a.md)␊	0::b | 1:a.md:A
+a web address	- [Site](https://x.org/sub/)␊- [A](a.md)␊	0::Site | 0:a.md:A
+front matter	---␊list:␊- [no](b.md)␊---␊- [A](a.md)␊	0:a.md:A
+byte order mark	<BOM>- [A](a.md)␍␊  - [B](b.md)␍␊	0:a.md:A | 1:b.md:B
+byte order mark and front matter	<BOM>---␊list:␊- [no](b.md)␊---␊- [A](a.md)␊	0:a.md:A
+mixed line ends	- [A](a.md)␍␊  - [B](b.md)␊- [C](c.md)␍␊	0:a.md:A | 1:b.md:B | 0:c.md:C
+two files in other letter case	- [Upper](A.md)␊  - [B](b.md)␊- [Lower](a.md)␊  - [C](c.md)␊	0:A.md:Upper | 1:b.md:B | 0:a.md:Lower | 1:c.md:C

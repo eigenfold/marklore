@@ -5,7 +5,6 @@ use crate::properties::front_lines;
 use crate::slug::heading_slug;
 use crate::i18n::t;
 
-pub const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 pub const MIN_NAME: usize = 20;
 /// The extensions of a note, in any letter case: the only such list.
 pub const NOTE_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "txt"];

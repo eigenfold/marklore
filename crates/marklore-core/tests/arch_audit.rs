@@ -7,7 +7,7 @@ mod common;
 use common::rust_lex::{K_CHAR, K_IDENT, K_NUM, K_STR, K_STR_ESC, Tok, lex};
 
 const BASELINE_REL: &str = "scripts/arch-audit-baseline.txt";
-const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter", "local-time"];
+const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter", "local-time", "index-names"];
 
 fn parse_int(raw: &str) -> Option<u64> {
     let mut s = raw.replace('_', "");
@@ -178,6 +178,14 @@ struct FileScan {
     lock_retry: usize,
     frontmatter: usize,
     local_time: usize,
+    index_names: usize,
+}
+
+/// A string that names an index page, alone or at the end of a path. A
+/// sentence that mentions the name is interface text, not a name.
+fn is_index_page_name(s: &str) -> bool {
+    let name = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    ["_目录.md", "SUMMARY.md"].iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 fn strip_cfg_test_mods(
@@ -727,6 +735,7 @@ fn scan_file(
     let (fm_consts, win_consts, lock_consts) = collect_file_consts(src, toks);
     for (i, &t) in toks.iter().enumerate() {
         if matches!(t.kind, K_STR | K_STR_ESC) && let Some(s) = t.str_val(src) {
+            if is_index_page_name(&s) { sc.index_names += 1; }
             if s.starts_with(r"\\?\") || s.starts_with("//?/") { sc.win_prefix += 1; }
             else if s == "---" && is_comparison_or_match_span(src, toks, i, i) { sc.frontmatter += 1; }
         } else if t.kind == K_CHAR && t.char_val(src).as_deref() == Some("?") && is_indexed_win_prefix_at(src, toks, i) {
@@ -1441,6 +1450,7 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
         if sc.lock_retry > 0 && !owners["lock-retry"].contains(rel) { m.insert(format!("pat:lock-retry:{rel}"), sc.lock_retry); }
         if sc.frontmatter > 0 && !owners["frontmatter"].contains(rel) { m.insert(format!("pat:frontmatter:{rel}"), sc.frontmatter); }
         if sc.local_time > 0 && !owners["local-time"].contains(rel) { m.insert(format!("pat:local-time:{rel}"), sc.local_time); }
+        if sc.index_names > 0 && !owners["index-names"].contains(rel) { m.insert(format!("pat:index-names:{rel}"), sc.index_names); }
     }
     let mut test_toks = Vec::with_capacity(4096);
     for rel in &test_files {
@@ -1498,6 +1508,7 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
                 else if k.starts_with("pat:win-prefix:") { "Route \\\\?\\ and //?/ stripping through AGENTS.md OWNERS 'win-prefix'." }
                 else if k.starts_with("pat:lock-retry:") { "Route sharing/lock-violation (32/33) retries through AGENTS.md OWNERS 'lock-retry'." }
                 else if k.starts_with("pat:local-time:") { "Route local-time reads through AGENTS.md OWNERS 'local-time' (crates/marklore-core/src/localtime.rs)." }
+                else if k.starts_with("pat:index-names:") { "Ask AGENTS.md OWNERS 'index-names' (treeops::is_index_name, find_index_name, starter_index_name_for) for the name of an index page." }
                 else { "Route YAML frontmatter '---' parsing through AGENTS.md OWNERS 'frontmatter'." };
             errs.push(format!("ARCH AUDIT FAIL: {k} = {cv} (baseline {bv}). {hint}"));
         }
@@ -1569,7 +1580,7 @@ mod fixture_tests {
     }
     impl Drop for ScratchRepo { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
-    const VALID_AGENTS: &str = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n<!-- /OWNERS -->\n";
+    const VALID_AGENTS: &str = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n| index-names | `crates/demo/src/owners.rs` | index names |\n<!-- /OWNERS -->\n";
 
     #[test]
     fn fixture_owners_existence_case_and_required_ids() {
@@ -1586,6 +1597,7 @@ mod fixture_tests {
         let no_req_errs = run_arch_audit(&no_req.0, false).unwrap_err().join("\n");
         assert!(no_req_errs.contains("missing required id 'lock-retry'"), "{no_req_errs}");
         assert!(no_req_errs.contains("missing required id 'local-time'"), "{no_req_errs}");
+        assert!(no_req_errs.contains("missing required id 'index-names'"), "{no_req_errs}");
     }
 
     #[test]
@@ -1682,7 +1694,7 @@ mod fixture_tests {
 
     #[test]
     fn fixture_counter_owners_must_be_single_file() {
-        let padded_agents = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs`, `crates/demo/src/extra.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n<!-- /OWNERS -->\n";
+        let padded_agents = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs`, `crates/demo/src/extra.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n| index-names | `crates/demo/src/owners.rs` | index names |\n<!-- /OWNERS -->\n";
         let padded = ScratchRepo::new("owners-padded", &[
             ("AGENTS.md", padded_agents),
             (BASELINE_REL, "# e\n"),
@@ -2450,5 +2462,44 @@ macro_rules! m { () => { localtime_r(); }; }
         )
         .unwrap();
         assert_eq!(sc_lt.local_time, 4, "real localtime.rs owner must register 4 FFI mentions");
+    }
+
+    #[test]
+    fn fixture_index_names_pattern() {
+        let names = "pub const A: [&str; 2] = [\"_目录.md\", \"SUMMARY.md\"];\n";
+        let other = "\
+pub fn elsewhere(folder: &str) -> String {
+    // \"_目录.md\"
+    let _ = \"建立 _目录.md\";
+    let _ = \"my_目录.md\";
+    let _ = \"SUMMARY.txt\";
+    format!(\"{folder}/\")
+}
+#[cfg(test)]
+mod tests { const T: &str = \"SUMMARY.md\"; }
+";
+        let ok = ScratchRepo::new("index-ok", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", names),
+            ("crates/demo/src/other.rs", other),
+        ]);
+        assert_eq!(run_arch_audit(&ok.0, false), Ok(()));
+
+        let bad_code = format!("{names}pub fn f() -> [&'static str; 3] {{ [\"summary.md\", \"sub/_目录.md\", \"sub\\\\SUMMARY.md\"] }}\n");
+        let bad = ScratchRepo::new("index-bad", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", names),
+            ("crates/demo/src/other.rs", &bad_code),
+        ]);
+        let errs = run_arch_audit(&bad.0, false).unwrap_err().join("\n");
+        assert!(errs.contains("pat:index-names:crates/demo/src/other.rs = 5"), "{errs}");
+        assert!(errs.contains("AGENTS.md OWNERS 'index-names'"), "{errs}");
+
+        let owner = "crates/marklore-core/src/treeops/index_text.rs";
+        let real = fs::read_to_string(workspace_root().join(owner)).unwrap();
+        let sc = scan_file(owner, &real, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(sc.index_names, 2, "the owner spells each name once");
     }
 }

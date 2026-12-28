@@ -53,10 +53,6 @@ fn main() {
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         assert!(!files.is_empty(), "showcase assets directory is empty: {}", assets_root.display());
-        assert!(
-            files.iter().any(|(rel, _)| rel == "_目录.md"),
-            "showcase assets ({lang}) missing root _目录.md"
-        );
 
         generated.push_str(&format!("pub const {konst}: &[(&str, &[u8])] = &[\n"));
         for (rel, abs) in &files {

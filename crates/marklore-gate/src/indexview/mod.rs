@@ -36,7 +36,9 @@ use gpui::{
     AnyElement, App, Bounds, Context, Entity, Pixels, Point, Subscription, Task, Window, actions,
     div, prelude::*, px,
 };
-use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
+use marklore_core::index_list::{
+    self, FolderNames, IndexScan, Place as IndexPlace, explicit_folder_index_name,
+};
 use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::{Block, Document, RawKind, treeops};
 
@@ -52,7 +54,7 @@ pub(crate) use load::format_case_recovery_toast;
 pub(crate) use create::{NewPageError, created_dest, new_page_write};
 #[cfg(test)]
 pub(crate) use actions::{MissingCreated, MissingMake, missing_entry_write};
-use actions::{explicit_folder_index_name, parse_missing_create_target};
+use actions::parse_missing_create_target;
 use load::{folder_display_name, folder_entry_row_title, status_check_key};
 use slots::resolve_subfolder;
 pub(crate) const AUTO_COLLAPSE_THRESHOLD: usize = 12;
@@ -179,7 +181,7 @@ pub(crate) struct FolderInfo {
     pub(crate) unlisted_meta_loaded: bool,
     pub(crate) folder_path: PathBuf,
     pub(crate) children: Vec<FolderChild>,
-    pub(crate) by_name: HashMap<String, usize>,
+    pub(super) by_name: FolderNames,
     pub(crate) excerpts: HashMap<String, String>,
     pub(crate) asked: HashSet<String>,
     pub(crate) statuses: HashMap<String, bool>,
@@ -215,7 +217,7 @@ impl FolderInfo {
             unlisted_meta_loaded: true,
             folder_path,
             children: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FolderNames::default(),
             excerpts: HashMap::new(),
             asked: HashSet::new(),
             statuses: HashMap::new(),
@@ -238,10 +240,7 @@ impl FolderInfo {
     }
 
     pub(super) fn set_children(&mut self, children: Vec<FolderChild>) {
-        self.by_name.clear();
-        for (i, c) in children.iter().enumerate() {
-            self.by_name.entry(c.name.to_lowercase()).or_insert(i);
-        }
+        self.by_name = FolderNames::new(children.iter().map(|c| c.name.as_str()));
         self.children = children;
     }
 
@@ -250,29 +249,19 @@ impl FolderInfo {
         if self.status != LoadStatus::Ready {
             return None;
         }
-        self.by_name
-            .get(&name.to_lowercase())
-            .and_then(|&ix| self.children.get(ix))
+        self.by_name.find(name).and_then(|ix| self.children.get(ix))
     }
 
     pub(super) fn add_child(&mut self, child: FolderChild) {
-        let lower = child.name.to_lowercase();
-        if let Some(&ix) = self.by_name.get(&lower) {
-            self.children[ix] = child;
-        } else {
-            let ix = self.children.len();
-            self.children.push(child);
-            self.by_name.insert(lower, ix);
-        }
-        self.children.sort_by(|a, b| {
+        let mut children = std::mem::take(&mut self.children);
+        children.retain(|c| c.name != child.name);
+        children.push(child);
+        children.sort_by(|a, b| {
             b.directory
                 .cmp(&a.directory)
                 .then_with(|| marklore_core::library::name_order(&a.name, &b.name))
         });
-        self.by_name.clear();
-        for (i, c) in self.children.iter().enumerate() {
-            self.by_name.entry(c.name.to_lowercase()).or_insert(i);
-        }
+        self.set_children(children);
     }
 }
 
@@ -283,7 +272,7 @@ pub(crate) struct SubfolderInfo {
     pub(crate) index_path: Option<PathBuf>,
     pub(crate) index_text: Option<String>,
     pub(crate) items: Vec<FolderChild>,
-    pub(crate) by_name: HashMap<String, usize>,
+    pub(super) by_name: FolderNames,
     pub(crate) seeded_tree_gen: Option<u64>,
     pub(crate) stale: bool,
 }
@@ -296,10 +285,19 @@ impl SubfolderInfo {
             index_path: None,
             index_text: None,
             items: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FolderNames::default(),
             seeded_tree_gen: None,
             stale: false,
         }
+    }
+
+    pub(super) fn set_items(&mut self, items: Vec<FolderChild>) {
+        self.by_name = FolderNames::new(items.iter().map(|c| c.name.as_str()));
+        self.items = items;
+    }
+
+    pub(super) fn child(&self, name: Option<&str>) -> Option<&FolderChild> {
+        self.by_name.find(name?).and_then(|ix| self.items.get(ix))
     }
 }
 
@@ -470,8 +468,10 @@ impl IndexSlot {
 
 pub(crate) struct TitleEditState {
     pub(crate) ix_id: String,
+    /// The entry in [`IndexViewState::scan`], and its title when the field opened.
     pub(crate) entry_index: usize,
-    pub(crate) line: usize,
+    pub(crate) entry_title: String,
+    /// What the field opened with.
     pub(crate) orig_title: String,
     pub(crate) draft: String,
     /// The kind of row the title is in.
@@ -1206,7 +1206,7 @@ pub(super) fn resolve_relative_local_path(folder: &Path, href: &str) -> Option<P
     if target.place != Place::Relative || !has_non_cur_segment {
         return None;
     }
-    target.file(&folder.join(treeops::INDEX_NAMES[0]))
+    target.file(&folder.join(treeops::starter_index_name_for(None)))
 }
 
 pub(crate) fn entry_default_closed(

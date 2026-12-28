@@ -24,6 +24,7 @@ use gpui::{
     AnyElement, App, Context, Entity, EntityId, FocusHandle, ListAlignment, ListState, MouseButton,
     SharedString, Subscription, WeakEntity, Window, div, list, px,
 };
+use marklore_core::index_list::{FolderNames, IndexListEntry, scan_index};
 use marklore_core::library;
 use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
@@ -117,7 +118,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new(), page_count: None }
         }
     };
-    let by_name: HashMap<String, usize> = items.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
+    let names = FolderNames::new(items.iter().map(|e| e.name.as_str()));
     let mut listed = vec![false; items.len()];
     let mut rows = Vec::new();
     let text = treeops::find_index_file(folder).and_then(|p| std::fs::read_to_string(p).ok());
@@ -127,30 +128,19 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
         .map(|h| h.title)
         .filter(|t| !t.trim().is_empty());
     if let Some(text) = &text {
-        let index = treeops::parse_index(text);
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); index.entries.len()];
-        let mut roots = Vec::new();
-        for (i, e) in index.entries.iter().enumerate() {
-            match e.parent {
-                Some(p) => children[p].push(i),
-                None => roots.push(i),
-            }
-        }
+        let entries = scan_index(text).entries;
         fn build(
-            i: usize, index: &treeops::ParsedIndex, children: &[Vec<usize>], folder: &Path,
-            items: &[&library::Entry], by_name: &HashMap<String, usize>, listed: &mut [bool],
+            entry: &IndexListEntry, entries: &[IndexListEntry], folder: &Path,
+            items: &[&library::Entry], names: &FolderNames, listed: &mut [bool],
             as_node: &dyn Fn(&library::Entry, Option<&str>) -> Node,
         ) -> Node {
-            let entry = &index.entries[i];
-            let kids: Vec<Node> = children[i]
+            let kids: Vec<Node> = entry.children
                 .iter()
-                .map(|&c| build(c, index, children, folder, items, by_name, listed, as_node))
+                .map(|&c| build(&entries[c], entries, folder, items, names, listed, as_node))
                 .collect();
-            let title = unescape(&entry.text);
-            let hit = treeops::child_name(&entry.href).and_then(|n| by_name.get(&n.to_lowercase()).copied());
-            if let Some(ix) = hit {
+            if let Some(ix) = entry.name.as_deref().and_then(|name| names.find(name)) {
                 listed[ix] = true;
-                let mut node = as_node(items[ix], Some(&title));
+                let mut node = as_node(items[ix], Some(&entry.title));
                 node.children = kids;
                 return node;
             }
@@ -159,6 +149,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             if let Some((dir, name, page_count)) = library::linked_folder_with_count(folder, &entry.href) {
                 return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
+            let title = entry.title.clone();
             match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
                 Some(path) => {
                     let kind = if path.strip_prefix(folder).is_ok_and(|rel| library::resolve(folder, rel).is_ok()) {
@@ -171,8 +162,8 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
                 None => Node { kind: Kind::Missing, title, children: kids, page_count: None },
             }
         }
-        for i in roots {
-            rows.push(build(i, &index, &children, folder, &items, &by_name, &mut listed, &as_node));
+        for root in entries.iter().filter(|e| e.parent.is_none()) {
+            rows.push(build(root, &entries, folder, &items, &names, &mut listed, &as_node));
         }
     }
     // `library::list` already puts folders first, then names in order.
@@ -189,25 +180,6 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
 #[cfg(test)]
 pub(crate) fn folder_rows(folder: &Path) -> std::io::Result<Vec<Node>> {
     folder_data(folder).map(|d| d.rows)
-}
-
-fn unescape(label: &str) -> String {
-    let mut out = String::with_capacity(label.len());
-    let mut chars = label.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(n @ ('\\' | '[' | ']')) => out.push(n),
-                Some(n) => {
-                    out.push('\\');
-                    out.push(n);
-                }
-                None => out.push('\\'),
-            },
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 enum Loaded {
@@ -1976,6 +1948,45 @@ mod tests {
             std::fs::write(dir.path().join("_目录.md"), format!("- [x](a/{})\n", row[0])).unwrap();
             let rows = folder_data(dir.path()).unwrap().rows;
             assert_eq!(matches!(rows[0].kind, Kind::Note(_)), row[1] == "yes", "{}", row[0]);
+        }
+    }
+
+    /// The index texts of `marklore-core`'s table, in a folder that holds what
+    /// they list, show every entry at its level under its title.
+    #[test]
+    fn index_entries() {
+        fn shown(rows: &[Node], depth: usize, out: &mut Vec<(usize, String)>) {
+            for row in rows.iter().filter(|row| row.kind != Kind::Group) {
+                out.push((depth, row.title.clone()));
+                shown(&row.children, depth + 1, out);
+            }
+        }
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/index-entries.tsv");
+        for row in table.lines().skip(1) {
+            let [what, text, entries] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("{row}") };
+            let text = text.replace('␊', "\n").replace('␍', "\r").replace('␉', "\t").replace("<BOM>", "\u{feff}");
+            let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-entries-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(dir.path());
+            std::fs::create_dir_all(dir.path().join("a").join("b")).unwrap();
+            std::fs::write(dir.path().join("_目录.md"), text).unwrap();
+            let mut want = Vec::new();
+            let mut held = true;
+            for entry in entries.split(" | ") {
+                let [depth, name, title] = entry.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("{entry}") };
+                want.push((depth.parse::<usize>().unwrap(), title.to_string()));
+                let path = dir.path().join(name);
+                held &= match name {
+                    "" => true,
+                    "sub" => std::fs::create_dir(path).is_ok(),
+                    _ => std::fs::File::create_new(path).is_ok(),
+                };
+            }
+            // Else the disk does not tell `A.md` from `a.md`.
+            if held {
+                let mut got = Vec::new();
+                shown(&folder_data(dir.path()).unwrap().rows, 0, &mut got);
+                assert_eq!(got, want, "{what}");
+            }
         }
     }
 
