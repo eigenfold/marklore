@@ -145,7 +145,7 @@ impl BlockHost for EditorHost<'_> {
         self.ed.wrap_math_display(self.this, path, frame)
     }
 
-    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
+    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle, _window: &Window) -> AnyElement {
         crate::propcard::PropCardRoot {
             ed: self.this.clone(),
             block_ix: path.block,

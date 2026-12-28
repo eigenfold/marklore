@@ -1,27 +1,18 @@
 //! Chrome design tokens (`DESIGN.md` §3–§9) and legacy layout constants.
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use gpui::{App, BoxShadow, Font, FontFallbacks, Hsla, Styled, TextRun, Window, font, point, px};
+use gpui::{App, BoxShadow, Font, FontFallbacks, Hsla, Styled, TextRun, TextSystem, Window, font, point, px};
 use marklore_core::font_catalog::{
     FAMILY_SANS_SC, UI_MACOS_STACK, UI_WINDOWS_FALLBACKS, UI_WINDOWS_LATIN,
 };
 
 use crate::theme::{Theme, palette_for};
 
-static UI_FONT_CACHE: OnceLock<Mutex<Option<((u64, u64), Font)>>> = OnceLock::new();
-
-/// Returns the cached UI font if `ui_font` has already resolved it for the current
-/// settings/font revisions (read-only contexts without `&App`).
-pub(crate) fn cached_ui_font() -> Option<Font> {
-    let rev = (crate::settings::revision(), crate::fonts::revision());
-    UI_FONT_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|(cached_rev, _)| *cached_rev == rev)
-        .map(|(_, f)| f.clone())
+thread_local! {
+    /// The interface font, for the revisions of the settings and the fonts it was resolved for.
+    static UI_FONT: RefCell<Option<((u64, u64), Font)>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn ui_font_candidates(
@@ -64,11 +55,16 @@ pub(crate) fn ui_font_candidates(
 /// UI font stack (`DESIGN.md` §4): `"Segoe UI"` + `"Microsoft YaHei"` on Windows,
 /// `"PingFang SC"` on macOS, plus downloaded `Noto Sans SC` or custom family.
 pub(crate) fn ui_font(cx: &App) -> Font {
+    ui_font_in(cx.text_system())
+}
+
+/// `ui_font` where a window is at hand but no `App`.
+pub(crate) fn ui_font_in(text_system: &TextSystem) -> Font {
     let rev = (crate::settings::revision(), crate::fonts::revision());
-    if let Some((cached_rev, font)) = UI_FONT_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap().as_ref()
-        && *cached_rev == rev
+    if let Some(font) =
+        UI_FONT.with_borrow(|c| c.as_ref().filter(|(of, _)| *of == rev).map(|(_, font)| font.clone()))
     {
-        return font.clone();
+        return font;
     }
 
     let s = crate::settings::current();
@@ -80,7 +76,7 @@ pub(crate) fn ui_font(cx: &App) -> Font {
         crate::fonts::is_ready("noto-sans-sc"),
     );
 
-    let installed = cx.text_system().all_font_names();
+    let installed = text_system.all_font_names();
     let mut available = stack
         .into_iter()
         .filter(|name| installed.iter().any(|f| f.eq_ignore_ascii_case(name)));
@@ -89,7 +85,7 @@ pub(crate) fn ui_font(cx: &App) -> Font {
     if !rest.is_empty() {
         ui.fallbacks = Some(FontFallbacks::from_fonts(rest));
     }
-    *UI_FONT_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((rev, ui.clone()));
+    UI_FONT.set(Some((rev, ui.clone())));
     ui
 }
 

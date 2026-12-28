@@ -188,7 +188,7 @@ impl BlockHost for RawHost<'_> {
         self.around.math_id(path)
     }
 
-    fn frontmatter(&self, _path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
+    fn frontmatter(&self, _path: &TextPath, source: &str, style: &TextStyle, _window: &Window) -> AnyElement {
         match &*cached_view(RawKind::FrontMatter, source) {
             PreparedView::FrontMatter(keys) => render_frontmatter(*keys, style),
             _ => div().into_any_element(),
