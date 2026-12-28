@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, Window, div, point, px};
+use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, Window, point, px};
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
@@ -134,14 +134,6 @@ pub(crate) fn readonly_code_style(style: &TextStyle) -> TextStyle {
     code_style
 }
 
-pub(crate) fn code_body_box(child: AnyElement) -> gpui::Div {
-    div().w_full().px(px(16.0)).pt(px(12.0)).pb(px(14.0)).child(child)
-}
-
-pub(crate) fn code_body_box_unwrapped(child: AnyElement) -> gpui::Div {
-    div().flex().flex_row().min_w_full().flex_none().px(px(16.0)).pt(px(12.0)).pb(px(14.0)).child(child)
-}
-
 impl Editor {
     pub(crate) fn is_code_open(&self, path: &TextPath) -> bool {
         self.modes.folds.code_open.contains(path)
@@ -185,8 +177,7 @@ impl Editor {
                 flat: flat.clone(),
                 highlights: Rc::clone(&highlights),
                 style: style.clone(),
-                ro_body: None,
-                ro_unwrapped_body: None,
+                read_text: None,
             }
             .into_any_element()
         }))

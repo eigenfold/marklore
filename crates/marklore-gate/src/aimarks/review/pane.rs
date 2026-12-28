@@ -32,7 +32,7 @@ use super::super::proposals::{ChangeState, ProposalKind};
 use super::super::review_doc::{
     ChangeKind, CompareDoc, ReviseDoc, ReviseRow, SourceDoc, SourceItem, SourceRow, Unfolded,
 };
-use crate::blockdraw::{DrawCtx, render_block, render_footnotes_section, render_list_item};
+use crate::blockdraw::{DrawCtx, nested_width, render_block, render_footnotes_section, render_list_item};
 use crate::editor::Editor;
 use crate::images::ImageContext;
 use crate::linkpreview::PreviewHost;
@@ -663,7 +663,7 @@ fn render_revise_row(
             let images = ImageContext::for_note(ed.images.clone(), note_path.to_path_buf(), library_root, *block_ix, 0.0);
             let footnotes = (!revise.footnotes.is_empty()).then_some(&revise.footnotes);
             let host = PreviewHost::new(&revise.doc, &ed.formulas, note_path, ed_weak, Some(&images), footnotes);
-            let ctx = DrawCtx { style, max_width: col_w - px(place.indent), wrap: place.wrap_align, room: None };
+            let ctx = DrawCtx { style, max_width: nested_width(col_w, px(place.indent)), wrap: place.wrap_align, room: None };
             let path = TextPath::top(*block_ix);
             let (block_el, is_first_row, is_last_row) = match (item, &entry.block) {
                 (Some(i), Block::List { items, start, .. }) => (

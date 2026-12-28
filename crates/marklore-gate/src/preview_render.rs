@@ -273,10 +273,10 @@ impl BlockHost for PreviewHost<'_> {
                 ..PreviewFlatElement::new(flat.clone(), path.clone(), style.clone(), self)
             };
             parts.code = Some(Box::new(move |style: &TextStyle| {
-                let code_style = crate::codeedit::readonly_code_style(style);
-                let body = |no_wrap: bool| {
-                    PreviewFlatElement { style: code_style.clone(), no_wrap, cell: Rc::default(), ..text.clone() }
-                        .into_any_element()
+                let shown = PreviewFlatElement {
+                    style: crate::codeedit::readonly_code_style(style),
+                    cell: Rc::default(),
+                    ..text.clone()
                 };
                 crate::rawdraw::codetoolbar::CodeCard {
                     editor: None,
@@ -287,8 +287,9 @@ impl BlockHost for PreviewHost<'_> {
                     flat: flat.clone(),
                     highlights: Rc::clone(&highlights),
                     style: style.clone(),
-                    ro_body: Some(crate::codeedit::code_body_box(body(false)).into_any_element()),
-                    ro_unwrapped_body: Some(crate::codeedit::code_body_box_unwrapped(body(true)).into_any_element()),
+                    read_text: Some(Box::new(move |wrap| {
+                        PreviewFlatElement { no_wrap: !wrap, ..shown }.into_any_element()
+                    })),
                 }
                 .into_any_element()
             }));
