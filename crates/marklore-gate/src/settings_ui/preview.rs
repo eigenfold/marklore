@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, CursorStyle, Entity, MouseButton, ScrollHandle, Window, canvas, div, px};
+use gpui::{AnyElement, App, CursorStyle, Entity, MouseButton, Window, canvas, div, px};
 use marklore_core::breadcrumb::IndexEntry;
 use marklore_core::doc::Document;
 use marklore_core::edit::TextPath;
@@ -24,7 +24,6 @@ use crate::settings::{ColumnWidth, Settings};
 use crate::shell_style::{
     UiScale, breadcrumb, layout, outline, radius, sidebar, space, tabs, ui_font, ui_scale_for,
 };
-use crate::smooth_scroll::{OnScrollHook, wheel_for_handle};
 use crate::textblock::{Formulas, TextStyle};
 
 use super::PageId;
@@ -832,8 +831,6 @@ pub(super) fn render_preview(
     style: &TextStyle,
     images: Option<&Entity<ImageStore>>,
     pic_w: f32,
-    pane_scroll: ScrollHandle,
-    hide_info_hook: OnScrollHook,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
@@ -893,10 +890,6 @@ pub(super) fn render_preview(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation()),
-        )
-        .child(
-            wheel_for_handle("settings-preview-wheel", pane_scroll, Some(hide_info_hook))
-                .over_element(),
         )
         .into_any_element()
 }
@@ -1432,23 +1425,28 @@ mod tests {
             settle(vcx);
             assert_eq!(vcx.debug_bounds("settings-preview"), Some(pic_before));
 
-            // Reset scroll to top and verify wheel over the preview scrolls the rows.
-            vcx.update(|_, cx| {
-                let panel = shell.read(cx).settings_panel.as_ref().unwrap();
-                panel.pane_scroll.set_offset(point(px(0.0), px(0.0)));
-            });
-            settle(vcx);
-            vcx.simulate_mouse_move(pic_before.center(), None, Modifiers::none());
-            vcx.simulate_event(ScrollEvent {
-                position: pic_before.center(),
-                delta: ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
-                ..Default::default()
-            });
-            settle(vcx);
-            let scrolled_y = vcx.update(|_, cx| {
-                shell.read(cx).settings_panel.as_ref().unwrap().pane_scroll.offset().y
-            });
-            assert!(scrolled_y < px(0.0), "wheel over preview should scroll rows: {scrolled_y:?}");
+            // The wheel scrolls the rows from everywhere above them: the title, the preview and
+            // the gap under it.
+            let above = point(pic_before.center().x, pic_before.top() - px(4.0));
+            let below = point(pic_before.center().x, pic_before.bottom() + px(4.0));
+            for at in [above, pic_before.center(), below] {
+                vcx.update(|_, cx| {
+                    let panel = shell.read(cx).settings_panel.as_ref().unwrap();
+                    panel.pane_scroll.set_offset(point(px(0.0), px(0.0)));
+                });
+                settle(vcx);
+                vcx.simulate_mouse_move(at, None, Modifiers::none());
+                vcx.simulate_event(ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-180.0))),
+                    ..Default::default()
+                });
+                settle(vcx);
+                let y = vcx.update(|_, cx| {
+                    shell.read(cx).settings_panel.as_ref().unwrap().pane_scroll.offset().y
+                });
+                assert!(y < px(0.0), "the wheel at {at:?} should scroll the rows: {y:?}");
+            }
 
             // Focused row below the fold scrolls into view strictly under the preview.
             vcx.update(|w, cx| {

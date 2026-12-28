@@ -1167,6 +1167,7 @@ pub fn render_modal(
     let pic_w = (modal_w - sidebar_w - 2.0 * crate::shell_style::space::S5).max(1.0);
     let pane_header = (!searching).then(|| {
         div()
+            .relative()
             .w_full()
             .flex_none()
             .px(px(crate::shell_style::space::S5))
@@ -1186,13 +1187,19 @@ pub fn render_modal(
                             note_style,
                             panel.preview_images.as_ref(),
                             pic_w,
-                            panel.pane_scroll.clone(),
-                            hide_info_hook.clone(),
                             window,
                             cx,
                         )),
                 )
             })
+            .child(
+                crate::smooth_scroll::wheel_for_handle(
+                    "settings-header-wheel",
+                    panel.pane_scroll.clone(),
+                    Some(hide_info_hook.clone()),
+                )
+                .over_element(),
+            )
             .into_any_element()
     });
 
