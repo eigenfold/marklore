@@ -1144,6 +1144,38 @@ mod drag {
         }
     }
 
+    /// So does a held thumb, however small the steps the page follows it in.
+    #[test]
+    fn a_thumb_at_a_huge_offset_takes_the_page_as_far_as_it_goes() {
+        let mut cx = gpui::TestAppContext::single();
+        let height: fn(usize) -> Pixels = |_| px(30_000.0);
+        let (view, list, vcx) = rows(&mut cx, height);
+        vcx.update(|_, cx| cx.set_reduce_motion(false));
+        let smooth = Rc::new(SmoothScroller::for_view(list.clone(), view.entity_id()));
+        open_at(139, &view, vcx);
+        crate::scrollbar::set_item_height_hints(&list, (0..200).map(height));
+        for step in [5.0, 20.0, -5.0, -20.0] {
+            list.scroll_to(gpui::ListOffset { item_ix: 139, offset_in_item: px(24_320.0) });
+            draw_again(&view, vcx);
+            let (start, content, shown) = crate::scrollbar::estimated_metrics(&list);
+            assert_eq!(start, px(4_194_320.0));
+            let end = content - shown;
+            let (press, to) = (start / end, (start + px(step)) / end);
+            smooth.hold_thumb(press);
+            vcx.update(|w, cx| smooth.drag_thumb(to, w, cx));
+            crate::smooth_scroll::with_refresh_period_ms(1000.0 / 240.0, || {
+                let mut frames = 0;
+                while next_frame(vcx) > 0 {
+                    frames += 1;
+                    assert!(frames < 400, "{step}: still going");
+                }
+            });
+            let went = f32::from(crate::scrollbar::estimated_metrics(&list).0 - start);
+            let asked = ((f64::from(to) - f64::from(press)) * f64::from(f32::from(end))) as f32;
+            assert!((went - asked).abs() <= 0.5, "{step}: went {went} px, not {asked}");
+        }
+    }
+
     /// With motion off, dragging to the end and back before the next layout
     /// starts from the maximum scrollable offset, not past the last row.
     #[test]
@@ -1289,6 +1321,35 @@ mod drag {
         assert_eq!(still, gliding);
         assert_eq!(still.item_ix, 2);
         assert!((still.offset_in_item - px(50.0)).abs() < px(0.5), "{still:?}");
+    }
+
+    /// A press on the track at the end, whose last row turns out taller: the
+    /// page goes the thumb's way, up and down again, and back to the end.
+    #[test]
+    fn a_track_press_at_the_end_goes_the_thumbs_way_after_the_last_row_grew() {
+        let mut cx = gpui::TestAppContext::single();
+        let height: fn(usize) -> Pixels = |ix| px(if ix < 199 { 20.0 } else { 1_000.0 });
+        let (view, list, vcx) = rows(&mut cx, height);
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        let bar = add_bar(&view, vcx);
+        open_at(100, &view, vcx);
+        crate::scrollbar::set_item_height_hints(&list, vec![px(20.0); 200]);
+        draw_again(&view, vcx);
+        let (_, _, _, x) = bar.snapshot().expect("the page is long");
+        let pane = list.viewport_bounds();
+        let press = point(x, pane.bottom() - px(4.0));
+        vcx.simulate_mouse_down(press, MouseButton::Left, Modifiers::default());
+        draw_again(&view, vcx);
+        assert_eq!(list.bounds_for_item(199).expect("last row").bottom(), pane.bottom());
+
+        let mut at = |up: f32| {
+            vcx.simulate_mouse_move(point(x, press.y - px(up)), MouseButton::Left, Modifiers::default());
+            draw_again(&view, vcx);
+            crate::scrollbar::estimated_metrics(&list).0
+        };
+        let [far, near, end] = [60.0, 40.0, 0.0].map(&mut at);
+        assert!(far < near && near < end, "{far:?} {near:?} {end:?}");
+        assert_eq!(end, px(4_680.0));
     }
 
     /// A track press 280 px away uses the absolute estimate rather than the

@@ -139,28 +139,32 @@ pub(crate) fn set_first_item_inset(list: &ListState, inset: &mut Pixels, next: P
 /// each move goes from where the page is toward the next of the three
 /// ([`way`]), so the page goes the thumb's way and reaches all three exactly.
 /// The list itself holds the place of the press ([`ListState::hold_place`]).
+/// Positions tell less than a step at offsets that tell no more than half
+/// pixels.
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     /// The thumb's position that belongs to the place the list holds.
-    press: f32,
+    press: f64,
     /// The thumb's position that belongs to where the page is.
-    page: f32,
+    page: f64,
     /// Where the thumb is.
-    to: f32,
+    to: f64,
 }
 
 impl Drag {
     /// A press that finds the page where it is now, the thumb's `thumb`.
-    fn at(thumb: f32) -> Self {
+    fn at(thumb: f64) -> Self {
         Self { press: thumb, page: thumb, to: thumb }
     }
 
     /// The page's scroll offset and that of the press, and how far the page
     /// goes; `None` once the list has other rows than at the press.
     fn offsets(&self, list: &ListState) -> Option<(Pixels, Pixels, Pixels)> {
-        let press = list.held_offset()?;
+        let held = list.held_offset()?;
         let (here, content, view) = estimated_metrics(list);
-        Some((here, press, (content - view).max(px(0.0))))
+        let end = (content - view).max(px(0.0));
+        // A press at the end is the end, whichever row was there.
+        Some((here, if self.press >= 1.0 { end } else { held }, end))
     }
 
     /// How far the page has to go to where the thumb is.
@@ -174,7 +178,7 @@ impl Drag {
     /// pixels with `scroll`, and keeps in `page` how far it came: the list's
     /// offset may not tell the whole step, or round it up. Returns whether the
     /// list was placed without `scroll`.
-    fn go(&mut self, thumb: f32, list: &ListState, scroll: impl FnOnce(f32)) -> bool {
+    fn go(&mut self, thumb: f64, list: &ListState, scroll: impl FnOnce(f32)) -> bool {
         if at_an_end(thumb) {
             self.page = thumb;
             if thumb <= 0.0 {
@@ -203,13 +207,13 @@ impl Drag {
             scroll(f32::from(step));
         }
         let went = estimated_metrics(list).0 - start;
-        self.page = if step == px(0.0) { thumb } else { from + (thumb - from) * (went / step) };
+        self.page = if step == px(0.0) { thumb } else { from + (thumb - from) * f64::from(went / step) };
         placed
     }
 }
 
 /// Whether a thumb brought from `page` to `thumb` comes by the `press`.
-fn passes(thumb: f32, page: f32, press: f32) -> bool {
+fn passes(thumb: f64, page: f64, press: f64) -> bool {
     thumb == press || (thumb - press) * (page - press) < 0.0
 }
 
@@ -218,7 +222,7 @@ fn passes(thumb: f32, page: f32, press: f32) -> bool {
 /// toward the next of the top, the press and the `end` by the share of the
 /// thumb's way there. Positions are the thumb's with the offset that belongs
 /// to it.
-fn way(thumb: f32, page: (f32, Pixels), press: (f32, Pixels), end: Pixels) -> (Pixels, Pixels) {
+fn way(thumb: f64, page: (f64, Pixels), press: (f64, Pixels), end: Pixels) -> (Pixels, Pixels) {
     let from = if passes(thumb, page.0, press.0) { press } else { page };
     if thumb == from.0 {
         return (from.1, px(0.0));
@@ -231,7 +235,7 @@ fn way(thumb: f32, page: (f32, Pixels), press: (f32, Pixels), end: Pixels) -> (P
     } else {
         (1.0, end)
     };
-    (from.1, (next.1 - from.1) * ((thumb - from.0) / (next.0 - from.0)))
+    (from.1, (next.1 - from.1) * ((thumb - from.0) / (next.0 - from.0)) as f32)
 }
 
 /// Why the frame carrying a smooth-scroll tick ran.
@@ -910,7 +914,7 @@ impl SmoothScroller {
         if thumb >= 1.0 {
             self.list.hold_end();
         }
-        self.inner.borrow_mut().drag = Some(Drag::at(thumb));
+        self.inner.borrow_mut().drag = Some(Drag::at(thumb.into()));
     }
 
     /// The track is pressed beside the thumb, which comes to `thumb`, from
@@ -920,12 +924,13 @@ impl SmoothScroller {
         self.cancel();
         let (_, content, view) = estimated_metrics(&self.list);
         self.list.hold_place_at((content - view).max(px(0.0)) * thumb);
-        self.inner.borrow_mut().drag = Some(Drag { press: thumb, page, to: page });
+        self.inner.borrow_mut().drag = Some(Drag { press: thumb.into(), page: page.into(), to: page.into() });
     }
 
     /// The held thumb goes to `thumb`, and the page after it with Electron's
     /// scrollbar spring.
     pub(crate) fn drag_thumb(self: &Rc<Self>, thumb: f32, window: &mut Window, cx: &mut App) {
+        let thumb = f64::from(thumb);
         let Some(mut drag) = self.inner.borrow().drag.filter(|d| d.to != thumb || at_an_end(thumb)) else {
             return;
         };
@@ -1155,7 +1160,7 @@ impl SmoothScroller {
             // A page after a thumb goes the same share of the way there, never back
             // from it nor beyond, whatever speed a turn of the thumb finds it at.
             let share = if animating && left != 0.0 {
-                (ask / left).clamp(0.0, 1.0) as f32
+                (ask / left).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -1164,7 +1169,7 @@ impl SmoothScroller {
             if drag.go(next, &self.list, scroll) {
                 cx.notify(view);
             }
-            let went = if to == from { left } else { left * f64::from((drag.page - from) / (to - from)) };
+            let went = if to == from { left } else { left * ((drag.page - from) / (to - from)) };
             (drag.page != from, went)
         } else {
             let offset = estimated_metrics(&self.list).0;
@@ -2131,7 +2136,7 @@ mod tests {
     }
 
     /// The scroll offset [`way`] leads to.
-    fn offset_at(thumb: f32, page: (f32, Pixels), press: (f32, Pixels), end: Pixels) -> Pixels {
+    fn offset_at(thumb: f64, page: (f64, Pixels), press: (f64, Pixels), end: Pixels) -> Pixels {
         let (from, step) = way(thumb, page, press, end);
         from + step
     }
@@ -2147,7 +2152,7 @@ mod tests {
     #[test]
     fn a_thumb_taken_hold_of_moves_the_page_from_where_it_is() {
         let (press, end) = ((0.25, px(5_000.0)), px(10_000.0));
-        let at = |thumb: f32| offset_at(thumb, press, press, end);
+        let at = |thumb: f64| offset_at(thumb, press, press, end);
         assert_eq!(at(0.25), px(5_000.0), "not moved yet");
         assert_eq!(at(0.125), px(2_500.0));
         assert_eq!(at(0.0), px(0.0), "the top");

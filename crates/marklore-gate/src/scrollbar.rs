@@ -557,7 +557,8 @@ fn thumb_step(
 }
 
 /// Whether a thumb at `f` is at either end of its track.
-pub(crate) fn at_an_end(f: f32) -> bool {
+pub(crate) fn at_an_end(f: impl Into<f64>) -> bool {
+    let f = f.into();
     f <= 0.0 || f >= 1.0
 }
 
