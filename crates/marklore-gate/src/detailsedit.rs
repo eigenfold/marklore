@@ -404,8 +404,7 @@ impl Editor {
         if self.raw_block_open.as_ref() == Some(path) {
             return None;
         }
-        let slots = self.doc.raw_html_slots(path)?;
-        if slots.is_empty() {
+        if self.doc.raw_html_slots(path)?.slots.is_empty() {
             return None;
         }
         let active_details = if self.editable {
@@ -429,8 +428,6 @@ impl Editor {
             editor: this.clone(),
             raw_path: path.clone(),
             paint_rev: self.doc_rev(),
-            slots,
-            open_overrides: Rc::new(self.doc.html_details_overrides(path)),
             active_details: Rc::new(active_details),
             fold_hits: self.fold_hits.clone(),
         })
@@ -442,7 +439,7 @@ impl Editor {
             let summary = self
                 .doc
                 .raw_html_slots(raw_path)
-                .and_then(|slots| slots.iter().position(|s| s.details_summary.is_some_and(|(ix, _)| ix == detail_index)))
+                .and_then(|texts| texts.slots.iter().position(|s| s.details_summary.is_some_and(|(ix, _)| ix == detail_index)))
                 .map(|slot| marklore_core::doc::Document::raw_html_path(raw_path, slot))
                 .unwrap_or_else(|| raw_path.clone());
             self.anchor = None;

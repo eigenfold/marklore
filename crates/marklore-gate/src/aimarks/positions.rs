@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use marklore_core::edit::{ATOM, Caret, Step, TextPath};
 use marklore_core::quote::{MAX_QUOTE_DEPTH, quote_inner, quote_places};
-use marklore_core::rawview::{self, RawView};
+use marklore_core::rawview::{self, HtmlSlotKind, RawView};
 use marklore_core::{Block, Document, RawKind};
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
@@ -187,13 +187,14 @@ impl Positions {
                     &text[raw_start..raw_start + source.len()]
                 };
                 let glyphs = raw_block_glyphs(kind, raw_slice);
-                let segments = crate::rawdraw::extract_raw_mark_segments(kind, &source);
+                let texts = marklore_core::read::with_ref_defs_arc(doc.ref_defs_arc(), || rawview::raw_texts_cached(kind, &source));
                 let mut next = 0;
-                for (slot, seg_text) in segments {
-                    if seg_text.is_empty() {
+                for (slot, text) in texts.in_order() {
+                    // A formula of its own is drawn as a picture, with no letters to mark.
+                    if text.flat.text.is_empty() || text.kind == HtmlSlotKind::Math {
                         continue;
                     }
-                    let (map, advanced) = align_segment(&seg_text, &glyphs, raw_start, next);
+                    let (map, advanced) = align_segment(&text.flat.text, &glyphs, raw_start, next);
                     next = advanced;
                     if !map.is_empty() {
                         out.push(RawLeaf { path: path.clone(), slot, glyphs: map });
@@ -973,7 +974,8 @@ mod tests {
         let tap = md.find("Tap").unwrap();
         assert_eq!(map.raw_rich(&doc, tap..tap + 3), vec![(TextPath::top(1), 0, 0..3)]);
         let hidden = md.find("Hidden body").unwrap();
-        assert!(map.raw_rich(&doc, hidden..hidden + 11).is_empty());
+        // The texts of a fold keep their numbers whether it is open or not.
+        assert_eq!(map.raw_rich(&doc, hidden..hidden + 11), vec![(TextPath::top(1), 1, 0..11)]);
 
         let h2o = md.find("H<sub>2</sub>O").unwrap();
         assert_eq!(map.raw_rich(&doc, h2o..h2o + "H<sub>2</sub>O".len()), vec![(TextPath::top(2), 0, 0..3)]);

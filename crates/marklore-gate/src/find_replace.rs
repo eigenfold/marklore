@@ -6,10 +6,9 @@ use std::ops::Range;
 
 use marklore_core::edit::{ATOM, Flat, TextPath};
 use marklore_core::model::plain;
+use marklore_core::rawview::{self, HtmlSlotKind};
 use marklore_core::{Block, Inline};
 use regex::{Regex, RegexBuilder};
-
-use crate::rawdraw::{self, RawSegment};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FindOptions {
@@ -240,7 +239,6 @@ pub enum MatchLocation {
         path: TextPath,
         slot: usize,
         spans: Vec<HitSpan>,
-        is_math: bool,
     },
 }
 
@@ -251,6 +249,18 @@ pub struct FindMatch {
 }
 
 impl FindMatch {
+    /// The text of the note the match is in; where a raw block has none of its
+    /// own, the block.
+    pub(crate) fn text_path(&self, doc: &marklore_core::Document) -> TextPath {
+        if let MatchLocation::Raw { path, slot, .. } = &self.loc {
+            let text = marklore_core::Document::raw_html_path(path, *slot);
+            if doc.raw_html_slot(&text).is_some() {
+                return text;
+            }
+        }
+        self.path().clone()
+    }
+
     pub(crate) fn path(&self) -> &TextPath {
         match &self.loc {
             MatchLocation::Text { path, .. } | MatchLocation::Raw { path, .. } => path,
@@ -548,12 +558,14 @@ enum IndexedUnit {
         path: TextPath,
         searchable: SearchableFlat,
     },
-    RawPlain {
+    /// The title of an entry of an index list.
+    IndexTitle {
         path: TextPath,
         slot: usize,
         text: String,
     },
-    RawMath {
+    /// A text of a raw block, by its number there (`rawview::RawTexts`).
+    RawText {
         path: TextPath,
         slot: usize,
         searchable: SearchableFlat,
@@ -667,7 +679,7 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
                 out: &mut Vec<IndexedUnit>,
             ) {
                 let entry = &scan.entries[ei];
-                out.push(IndexedUnit::RawPlain {
+                out.push(IndexedUnit::IndexTitle {
                     path: path.clone(),
                     slot: *ord,
                     text: entry.title.clone(),
@@ -685,21 +697,23 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
                 }
             }
         }
+        Block::Raw { kind: marklore_core::RawKind::Html, source }
+            if marklore_core::imglayout::is_html_image_line(source) =>
+        {
+            // A line of images is a text of the note, written as HTML or not.
+            let images = marklore_core::imglayout::html_image_line_inlines(source).unwrap_or_default().0;
+            out.push(IndexedUnit::Text { path: path.clone(), searchable: SearchableFlat::from_flat(&Flat::from_inlines(&images)) });
+        }
         Block::Raw { kind, source } => {
-            for RawSegment { slot, flat, plain } in rawdraw::extract_raw_segments(*kind, source) {
-                match flat {
-                    Some(f) => out.push(IndexedUnit::RawMath {
-                        path: path.clone(),
-                        slot,
-                        searchable: SearchableFlat::from_flat(&f),
-                    }),
-                    None => out.push(IndexedUnit::RawPlain {
-                        path: path.clone(),
-                        slot,
-                        text: plain,
-                    }),
-                }
-            }
+            let texts = rawview::raw_texts_cached(*kind, source);
+            // A formula of its own is drawn as a picture, with no letters to show a hit on.
+            out.extend(texts.in_order().filter(|(_, text)| text.kind != HtmlSlotKind::Math).map(|(slot, text)| {
+                let searchable = match text.kind {
+                    HtmlSlotKind::Code => SearchableFlat::from_code(&text.flat.text),
+                    _ => SearchableFlat::from_flat(&text.flat),
+                };
+                IndexedUnit::RawText { path: path.clone(), slot, searchable }
+            }));
         }
     }
 }
@@ -778,7 +792,7 @@ pub(crate) fn search_blocks_with(
                         }
                     }
                 }
-                IndexedUnit::RawPlain { path, slot, text } => {
+                IndexedUnit::IndexTitle { path, slot, text } => {
                     for hit in query.find_in(text, remaining) {
                         matches.push(FindMatch {
                             block: block_ix,
@@ -786,7 +800,6 @@ pub(crate) fn search_blocks_with(
                                 path: path.clone(),
                                 slot: *slot,
                                 spans: vec![HitSpan::Flat(hit)],
-                                is_math: false,
                             },
                         });
                         if matches.len() > max_matches {
@@ -795,7 +808,7 @@ pub(crate) fn search_blocks_with(
                         }
                     }
                 }
-                IndexedUnit::RawMath { path, slot, searchable } => {
+                IndexedUnit::RawText { path, slot, searchable } => {
                     for hit in searchable.find_hits(query, remaining) {
                         if let Some((_, spans)) = searchable.map_hit(hit) {
                             matches.push(FindMatch {
@@ -804,7 +817,6 @@ pub(crate) fn search_blocks_with(
                                     path: path.clone(),
                                     slot: *slot,
                                     spans,
-                                    is_math: true,
                                 },
                             });
                             if matches.len() > max_matches {

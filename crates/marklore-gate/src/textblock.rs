@@ -2279,7 +2279,7 @@ fn build(
     })
 }
 
-fn has_image_atom(flat: &Flat) -> bool {
+pub(crate) fn has_image_atom(flat: &Flat) -> bool {
     flat.atoms.iter().any(|a| matches!(a, Inline::Raw { source } if marklore_core::images::is_image_raw(source)))
 }
 

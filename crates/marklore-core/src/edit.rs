@@ -1087,24 +1087,27 @@ impl Document {
         }
     }
 
-    pub fn raw_html_slots(&self, raw_path: &TextPath) -> Option<std::sync::Arc<Vec<crate::rawview::HtmlTextSlot>>> {
+    /// The texts of the raw HTML block at `raw_path`.
+    pub fn raw_html_slots(&self, raw_path: &TextPath) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
         if !self.is_raw_html_atom(raw_path) {
             return None;
         }
         match self.node(raw_path) {
-            Some(Block::Raw { kind: RawKind::Html, source }) => Some(crate::rawview::html_text_slots_cached(source)),
+            Some(Block::Raw { kind: RawKind::Html, source }) => Some(crate::read::with_ref_defs_arc(self.ref_defs_arc(), || {
+                crate::rawview::raw_texts_cached(RawKind::Html, source)
+            })),
             _ => None,
         }
     }
 
     pub fn raw_html_slot_info(&self, p: &TextPath) -> Option<(TextPath, usize, crate::rawview::HtmlTextSlot)> {
         let (raw_path, slot) = self.raw_html_slot(p)?;
-        let slots = self.raw_html_slots(&raw_path)?;
-        slots.get(slot).cloned().map(|info| (raw_path, slot, info))
+        let texts = self.raw_html_slots(&raw_path)?;
+        texts.slots.get(slot).cloned().map(|info| (raw_path, slot, info))
     }
 
     pub fn raw_html_has_text_slots(&self, raw_path: &TextPath) -> bool {
-        self.raw_html_slots(raw_path).is_some_and(|s| !s.is_empty())
+        self.raw_html_slots(raw_path).is_some_and(|texts| !texts.slots.is_empty())
     }
 
     pub fn flat(&self, p: &TextPath) -> Option<Flat> {
@@ -1118,7 +1121,7 @@ impl Document {
             return self.frontmatter_card_slot_text(block_ix, slot).map(|t| Flat::from_code(&t));
         }
         if let Some((raw_path, slot)) = self.raw_html_slot(p) {
-            return self.raw_html_slots(&raw_path).and_then(|slots| slots.get(slot).map(|s| s.flat.clone()));
+            return self.raw_html_slots(&raw_path).and_then(|texts| texts.slots.get(slot).map(|s| Flat::clone(&s.flat)));
         }
         if let Some(src) = self.frontmatter_source(p) {
             return Some(Flat::from_code(src));
