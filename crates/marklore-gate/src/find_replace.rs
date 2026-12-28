@@ -249,6 +249,18 @@ pub struct FindMatch {
 }
 
 impl FindMatch {
+    /// The text of the note the match is in; where a raw block has none of its
+    /// own, the block.
+    pub(crate) fn text_path(&self, doc: &marklore_core::Document) -> TextPath {
+        if let MatchLocation::Raw { path, slot, .. } = &self.loc {
+            let text = marklore_core::Document::raw_html_path(path, *slot);
+            if doc.raw_html_slot(&text).is_some() {
+                return text;
+            }
+        }
+        self.path().clone()
+    }
+
     pub(crate) fn path(&self) -> &TextPath {
         match &self.loc {
             MatchLocation::Text { path, .. } | MatchLocation::Raw { path, .. } => path,

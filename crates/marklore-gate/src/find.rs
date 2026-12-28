@@ -2751,7 +2751,7 @@ impl Editor {
             .find
             .as_ref()
             .and_then(|f| f.matches.get(f.current?))
-            .map(|m| (m.block, m.path().clone()))
+            .map(|m| (m.block, m.text_path(&self.doc)))
         else {
             return;
         };

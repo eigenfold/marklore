@@ -399,6 +399,17 @@ impl Document {
                 changed |= self.set_folded(&at, false);
             }
         }
+        if let Some((raw_path, number)) = self.raw_html_slot(p)
+            && let Some(texts) = self.raw_html_slots(&raw_path)
+            && let Some(text) = texts.get(number)
+        {
+            for &(fold, open) in &text.enclosing_details {
+                if !self.html_details_is_open(&raw_path, fold, open) {
+                    self.toggle_html_details(&raw_path, fold, open);
+                    changed = true;
+                }
+            }
+        }
         changed
     }
 
