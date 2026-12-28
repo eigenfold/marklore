@@ -375,14 +375,14 @@ impl Editor {
         let bottom_pad = self.last_visible_bottom_pad(ix);
         let col_w = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
         let list_w = self.live_list_width(Some(window));
-        let pane_w = px(list_w - crate::shell_style::space::S6 * 2.0);
-        let eff_col_w = if pane_w > px(120.0) { col_w.min(pane_w) } else { col_w };
+        let pane_w = px(list_w - crate::shell_style::layout::NOTE_PAD_X * 2.0);
+        let eff_col_w = if pane_w > px(crate::shell_style::layout::NOTE_MIN_COL_W) { col_w.min(pane_w) } else { col_w };
         let badge_slot = crate::backlinks::badge_slot(list_w, f32::from(eff_col_w), &self.doc, ix);
         let reserve_right = match badge_slot {
             crate::backlinks::BadgeSlot::ReservedRight { width } => width,
             _ => 0.0,
         };
-        let body_w = (eff_col_w - px(place.indent) - px(reserve_right)).max(px(120.0));
+        let body_w = (eff_col_w - px(place.indent) - px(reserve_right)).max(px(crate::shell_style::layout::NOTE_MIN_COL_W));
         if is_read_fn_def && show_footnotes {
             let fn_el = self.render_footnotes_section(this, ix, eff_col_w, window);
             return div()

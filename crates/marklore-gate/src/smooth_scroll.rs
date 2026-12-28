@@ -1594,6 +1594,14 @@ pub(crate) struct SmoothWheel {
     id: ElementId,
     target: ScrollTarget,
     on_scroll: Option<OnScrollHook>,
+    use_own_bounds: bool,
+}
+
+impl SmoothWheel {
+    pub(crate) fn over_element(mut self) -> Self {
+        self.use_own_bounds = true;
+        self
+    }
 }
 
 impl RenderOnce for SmoothWheel {
@@ -1605,9 +1613,14 @@ impl RenderOnce for SmoothWheel {
         let target_bounds = self.target.clone();
         let target_paint = self.target;
         let on_scroll = self.on_scroll;
-        gpui::canvas(
-            move |_, window, _| {
-                let bounds = target_bounds.viewport_bounds();
+        let use_own_bounds = self.use_own_bounds;
+        let wheel = gpui::canvas(
+            move |own_bounds, window, _| {
+                let bounds = if use_own_bounds {
+                    own_bounds
+                } else {
+                    target_bounds.viewport_bounds()
+                };
                 window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
             },
             move |_, hitbox, window, _| {
@@ -1636,8 +1649,11 @@ impl RenderOnce for SmoothWheel {
         // Without an inset it lies in the padding box's content area: every child
         // counts as content to scroll, and one pinned to the corner would let a box
         // that shows everything scroll by its padding.
-        .absolute()
-        .size_0()
+        if use_own_bounds {
+            wheel.absolute().inset_0()
+        } else {
+            wheel.absolute().size_0()
+        }
     }
 }
 
@@ -1670,6 +1686,7 @@ pub(crate) fn wheel_for_handle(
         id: id.into(),
         target: ScrollTarget::Handle(handle),
         on_scroll,
+        use_own_bounds: false,
     }
 }
 
@@ -1682,6 +1699,7 @@ pub(crate) fn wheel_for_list(
         id: id.into(),
         target: ScrollTarget::List(list),
         on_scroll,
+        use_own_bounds: false,
     }
 }
 
@@ -1695,6 +1713,7 @@ pub(crate) fn wheel_for_scroller(
         id: id.into(),
         target: ScrollTarget::Scroller(list, scroller),
         on_scroll,
+        use_own_bounds: false,
     }
 }
 

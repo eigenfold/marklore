@@ -33,6 +33,45 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DockPanels {
+    pub library: bool,
+    pub outline: bool,
+}
+
+impl DockPanels {
+    pub(crate) const fn is_empty(self) -> bool {
+        !self.library && !self.outline
+    }
+}
+
+/// Which panels stand in the left (`[0]`) and right (`[1]`) docks.
+/// When both panels share one side, the library stands above the outline
+/// in one column (`render_dock`); a hidden panel is omitted.
+pub(crate) fn dock_sides(
+    library: LibraryPlacement,
+    show_library: bool,
+    outline: OutlinePlacement,
+    show_outline: bool,
+) -> [DockPanels; 2] {
+    let mut sides = [DockPanels { library: false, outline: false }; 2];
+    if show_library {
+        match library {
+            LibraryPlacement::Left => sides[0].library = true,
+            LibraryPlacement::Right => sides[1].library = true,
+            LibraryPlacement::Hidden => {}
+        }
+    }
+    if show_outline {
+        match outline {
+            OutlinePlacement::Left => sides[0].outline = true,
+            OutlinePlacement::Right => sides[1].outline = true,
+            OutlinePlacement::Hidden => {}
+        }
+    }
+    sides
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum AfterClose {
     Tab,
@@ -1493,6 +1532,9 @@ impl Shell {
             } == prev;
 
         crate::settings::set(next.clone());
+        if let Some(panel) = &mut self.settings_panel {
+            panel.note_settings_diff(&prev, &next);
+        }
         if let Err(e) = next.save(&self.settings) {
             crate::log(&format!("save settings failed: {e}"));
             self.show_toast(tf!("保存设置失败：{e}", e => e), false, cx);
@@ -1679,6 +1721,7 @@ impl Shell {
         } else if let Some(panel) = &mut self.settings_panel {
             panel.active_page = target_page;
             panel.open_select = None;
+            panel.reset_preview_target();
             panel.clear_kb_focus();
             panel.clear_info();
             panel.clear_anchors();
@@ -1718,6 +1761,7 @@ impl Shell {
             panel.active_page = page;
             panel.highlighted_row = None;
             panel.open_select = None;
+            panel.reset_preview_target();
             panel.clear_kb_focus();
             panel.clear_info();
             panel.clear_anchors();
@@ -1985,6 +2029,7 @@ impl Shell {
     ) {
         if let Some(panel) = &mut self.settings_panel {
             panel.open_select = None;
+            panel.note_setting_key(key);
         }
         let mut next = crate::settings::current();
         if apply_setting_kv(&mut next, key, value).is_ok() {
@@ -2385,11 +2430,11 @@ impl Render for Shell {
             viewport <= crate::shell_style::sidebar::OVERLAY_MAX,
             viewport <= crate::shell_style::outline::OVERLAY_MAX_RIGHT,
         ];
+        let sides = dock_sides(cfg.library_placement, show_lib, cfg.outline_placement, show_out);
         let slides = [false, true].map(|right_side| {
             let id = if right_side { "right-dock-slide" } else { "left-dock-slide" };
-            let want_lib = show_lib && lib_btn_right == right_side;
-            let want_out = show_out && out_btn_right == right_side;
-            crate::motion::dock_slide(id, want_lib, want_out, base_overlay[usize::from(right_side)], window, cx)
+            let side = sides[usize::from(right_side)];
+            crate::motion::dock_slide(id, side.library, side.outline, base_overlay[usize::from(right_side)], window, cx)
         });
 
         // The library's dock takes the width dragged on its edge (T46); the
@@ -2401,7 +2446,7 @@ impl Render for Shell {
             && lib_slide.show_lib
             && !base_overlay[usize::from(lib_btn_right)];
         let other_w = if slides[usize::from(!lib_btn_right)].docked_flow { out_w } else { 0.0 };
-        let column = cfg.narrow_column_width_px(f32::from(self.style.size)) + 2.0 * crate::shell_style::space::S6;
+        let column = cfg.narrow_column_width_px(f32::from(self.style.size)) + 2.0 * crate::shell_style::layout::NOTE_PAD_X;
         let lib_w = match self.tree.as_mut() {
             Some(tree) if lib_docked => tree.dock_width(viewport, other_w, column, lib_btn_right),
             _ => out_w,

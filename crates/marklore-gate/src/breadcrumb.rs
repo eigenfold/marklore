@@ -1092,8 +1092,12 @@ impl Editor {
     /// Height of the breadcrumb row above the note's first block. Without a
     /// breadcrumb (single file, or the setting off) the note keeps this inset,
     /// so its first line never sits right under the top bar.
+    pub(crate) fn breadcrumb_bar_height_for(ui: crate::shell_style::UiScale) -> f32 {
+        space::S3 + ui.badge_h + space::S2
+    }
+
     pub(crate) fn breadcrumb_bar_height() -> f32 {
-        space::S3 + crate::shell_style::ui_scale().badge_h + space::S2
+        Self::breadcrumb_bar_height_for(crate::shell_style::ui_scale())
     }
 
     pub(crate) fn render_breadcrumb_bar(
@@ -1294,7 +1298,7 @@ impl Editor {
                         .cursor_pointer()
                         .track_focus(&sep_focus)
                         .key_context("BreadcrumbSep")
-                        .opacity(if is_open || is_focused { 1.0 } else { 0.72 })
+                        .opacity(if is_open || is_focused { 1.0 } else { bcss::BTN_OPACITY })
                         .when(is_open || is_focused, |d| d.bg(p.hover))
                         .hover(move |s| s.bg(p.hover).opacity(1.0))
                         .when(!is_open, |d| d.tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("切换同级条目"))))
@@ -1368,7 +1372,7 @@ impl Editor {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .opacity(0.52)
+                        .opacity(bcss::STATIC_OPACITY)
                         .child(icons::icon(
                             Icon::ChevronRight,
                             icons::COMPACT_GLYPH,

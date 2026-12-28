@@ -27,6 +27,7 @@ mod focus;
 mod layout;
 mod navigation;
 mod overlays;
+mod preview;
 mod reading;
 mod shortcuts;
 mod template_input;
@@ -456,6 +457,7 @@ pub struct SettingsPanelState {
     pub info_timer: Option<gpui::Task<()>>,
     pub template_input: Option<Entity<TemplateInput>>,
     pub expanded_groups: HashSet<&'static str>,
+    reading_preview: preview::ReadingPreviewTarget,
     focus: RefCell<focus::FocusState>,
 }
 
@@ -478,8 +480,25 @@ impl SettingsPanelState {
             info_timer: None,
             template_input: None,
             expanded_groups: HashSet::new(),
+            reading_preview: preview::ReadingPreviewTarget::default(),
             focus: RefCell::new(focus::FocusState::default()),
         }
+    }
+
+    pub(crate) fn note_setting_key(&mut self, key: &str) {
+        if let Some(target) = preview::target_for_key(key) {
+            self.reading_preview = target;
+        }
+    }
+
+    pub(crate) fn note_settings_diff(&mut self, prev: &Settings, next: &Settings) {
+        if let Some(target) = preview::target_for_diff(prev, next) {
+            self.reading_preview = target;
+        }
+    }
+
+    pub(crate) fn reset_preview_target(&mut self) {
+        self.reading_preview = preview::ReadingPreviewTarget::default();
     }
 
     /// Fills an open list anew, with the same line highlighted.
@@ -689,6 +708,20 @@ fn row_control(
     }
 }
 
+fn render_page_title(page: PageId) -> AnyElement {
+    let p = crate::theme::palette();
+    let md = crate::shell_style::ui_scale().md;
+    div()
+        .w_full()
+        .pb(px(crate::shell_style::space::S2))
+        .text_size(px(md.size))
+        .line_height(px(md.line_height))
+        .font_weight(md.weight_strong)
+        .text_color(p.ink)
+        .child(t(page.label()))
+        .into_any_element()
+}
+
 fn render_page(
     page: PageId,
     panel: &SettingsPanelState,
@@ -699,22 +732,8 @@ fn render_page(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::ui_scale().md;
     let xs = crate::shell_style::ui_scale().xs;
-    let mut body = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .w_full()
-                .pb(px(crate::shell_style::space::S2))
-                .text_size(px(md.size))
-                .line_height(px(md.line_height))
-                .font_weight(md.weight_strong)
-                .text_color(p.ink)
-                .child(t(page.label())),
-        );
+    let mut body = div().w_full().flex().flex_col();
 
     let mut visible_group_ix = 0usize;
     for group in GROUPS.iter().filter(|g| g.page == page) {
@@ -833,9 +852,6 @@ fn render_page(
                 .gap(px(crate::shell_style::space::S1));
             for row in group_rows {
                 rows_col = rows_col.child(render_row(row, panel, s, assoc, narrow, focus, cx));
-                if page == PageId::Appearance && row.key == "outline-placement" {
-                    rows_col = rows_col.child(layout::render_layout_sample(s));
-                }
             }
             section = section.child(rows_col);
         }
@@ -1143,17 +1159,53 @@ pub fn render_modal(
     };
     focus_col.finish(panel, window);
 
+    let ui = crate::shell_style::ui_scale();
+    let show_preview = !searching
+        && preview::has_preview(panel.active_page)
+        && preview::preview_fits(modal_h, ui);
+    let pic_w = (modal_w - sidebar_w - 2.0 * crate::shell_style::space::S5).max(1.0);
+    let pane_header = (!searching).then(|| {
+        div()
+            .w_full()
+            .flex_none()
+            .px(px(crate::shell_style::space::S5))
+            .pt(px(crate::shell_style::space::S5))
+            .flex()
+            .flex_col()
+            .child(render_page_title(panel.active_page))
+            .when(show_preview, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .pb(px(crate::shell_style::space::S3))
+                        .child(preview::render_preview(
+                            panel.active_page,
+                            panel.reading_preview,
+                            &s,
+                            pic_w,
+                            panel.pane_scroll.clone(),
+                            hide_info_hook.clone(),
+                            window,
+                            cx,
+                        )),
+                )
+            })
+            .into_any_element()
+    });
+
     let pane = div()
         .id("settings-pane")
         .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
-        .h_full()
+        .w_full()
         .overflow_y_scroll()
         .track_scroll(&panel.pane_scroll)
         .on_scroll(cx.listener(|shell, _, _, cx| shell.hide_all_settings_info(cx)))
-        .p(px(crate::shell_style::space::S5))
+        .px(px(crate::shell_style::space::S5))
+        .pb(px(crate::shell_style::space::S5))
+        .when(searching, |d| d.pt(px(crate::shell_style::space::S5)))
         .child(crate::smooth_scroll::wheel_for_handle(
             "settings-pane-smooth",
             panel.pane_scroll.clone(),
@@ -1187,6 +1239,16 @@ pub fn render_modal(
             .size_0(),
         );
 
+    let pane_col = div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .children(pane_header)
+        .child(pane);
+
     let body = div()
         .flex_1()
         .min_h_0()
@@ -1194,7 +1256,7 @@ pub fn render_modal(
         .flex()
         .flex_row()
         .child(sidebar)
-        .child(pane);
+        .child(pane_col);
 
     let card = crate::shell_style::elevation::apply_depth(
         div()

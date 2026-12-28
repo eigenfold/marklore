@@ -1931,18 +1931,39 @@ pub(crate) fn visible_modes_for(is_diff: bool, is_gen: bool, show_source: bool) 
     })
 }
 
-/// The segments of the switch for this note, each with its width: the label
-/// between its paddings, and never less than `SEGMENT_MIN`.
-fn switch_segments(ed: &Editor, window: &Window, cx: &App) -> (Vec<Mode>, Vec<f32>) {
+pub(crate) const SEGMENT_MIN: f32 = 48.0;
+
+/// The segments of the mode switch for `(is_diff, is_gen, show_source)` at `ui`,
+/// each with its width: the label between its paddings, and never less than `SEGMENT_MIN`.
+pub(crate) fn mode_switch_segments(
+    is_diff: bool,
+    is_gen: bool,
+    show_source: bool,
+    ui: crate::shell_style::UiScale,
+    window: &Window,
+    cx: &App,
+) -> (Vec<Mode>, Vec<f32>) {
     use crate::shell_style::{chrome_text_width, space};
-    const SEGMENT_MIN: f32 = 48.0;
-    let show_source = crate::settings::with_current(|s| s.show_source_button);
-    visible_modes_for(ed.is_diff(), ed.is_generated_index(), show_source)
+    visible_modes_for(is_diff, is_gen, show_source)
         .map(|m| {
-            let label = chrome_text_width(m.label(), crate::shell_style::ui_scale().sm, window, cx);
+            let label = chrome_text_width(m.label(), ui.sm, window, cx);
             (m, (label + 2.0 * space::S2).max(SEGMENT_MIN))
         })
         .unzip()
+}
+
+/// The segments of the switch for this note, each with its width: the label
+/// between its paddings, and never less than `SEGMENT_MIN`.
+fn switch_segments(ed: &Editor, window: &Window, cx: &App) -> (Vec<Mode>, Vec<f32>) {
+    let show_source = crate::settings::with_current(|s| s.show_source_button);
+    mode_switch_segments(
+        ed.is_diff(),
+        ed.is_generated_index(),
+        show_source,
+        crate::shell_style::ui_scale(),
+        window,
+        cx,
+    )
 }
 
 /// Width of `mode_switch`, its padding and edge included.

@@ -397,6 +397,9 @@ pub(crate) mod layout {
     pub const SETTINGS_SIDEBAR_W: f32 = 168.0;
     pub const SETTINGS_SIDEBAR_NARROW_W: f32 = 128.0;
     pub const SETTINGS_CONTROL_W: f32 = 224.0;
+    pub const SETTINGS_PREVIEW_H: f32 = 192.0;
+    pub const NOTE_PAD_X: f32 = super::space::S6;
+    pub const NOTE_MIN_COL_W: f32 = 120.0;
     pub const DIALOG_W: f32 = 440.0;
     pub const SPLIT_DIVIDER_W: f32 = 5.0;
 
@@ -942,6 +945,8 @@ pub(super) mod breadcrumb {
     pub const MENU_MAX_W: f32 = 300.;
     pub const MENU_MAX_H: f32 = 360.;
     pub const CLOSE_GRACE_MS: u64 = super::motion::SLOW_MS;
+    pub const BTN_OPACITY: f32 = 0.72;
+    pub const STATIC_OPACITY: f32 = 0.52;
     #[allow(dead_code)]
     pub const MENU_ICON: f32 = 13.;
 }
