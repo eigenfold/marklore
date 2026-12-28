@@ -5,6 +5,9 @@
 | Asset | Bytes | Pixels | Frames | Duration | Steps |
 |---|---:|---|---:|---:|---|
 | `logo.svg` | 1,296 | 88x88 (`viewBox="0 0 64 64"`) | 1 | – | vector layers and colours from `crates/marklore-gate/src/icons.rs` (`brand_logo`) and `theme.rs` (`brand_logo_colors`) |
+| `download-windows.svg` | 750 | 216x56 | 1 | – | drawn by hand: download button in the brand colours, used by both READMEs |
+| `download-macos.svg` | 806 | 216x56 | 1 | – | the same for macOS |
+| `awesome-gpui.svg` | 807 | 176x28 | 1 | – | drawn by hand: badge for the Awesome GPUI list, which offers none itself |
 | `main-window.png` | 681,078 | 2197x1249 | 1 | – | `steps/main-window.txt` |
 | `main-window-en.png` | 687,875 | 2197x1249 | 1 | – | `steps/en/main-window.txt` |
 | `reading-typography.png` | 477,496 | 2197x1249 | 1 | – | `steps/reading-typography.txt` |

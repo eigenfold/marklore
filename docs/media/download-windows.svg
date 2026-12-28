@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="216" height="56" viewBox="0 0 216 56" role="img" aria-label="Windows 10 / 11, x64">
+  <rect width="216" height="56" rx="12" fill="#285e50"/>
+  <path transform="translate(20 17) scale(.92)" fill="#f5f1e5" d="M0 0h11.2v11.2H0zM12.8 0H24v11.2H12.8zM0 12.8h11.2V24H0zM12.8 12.8H24V24H12.8z"/>
+  <g fill="#f5f1e5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+    <text x="58" y="26" font-size="17" font-weight="600">Windows</text>
+    <text x="58" y="43" font-size="12" fill-opacity=".8">10 / 11 · x64</text>
+  </g>
+  <path d="M192 19v15m-6-6 6 6 6-6m-13 11h14" fill="none" stroke="#f5f1e5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
