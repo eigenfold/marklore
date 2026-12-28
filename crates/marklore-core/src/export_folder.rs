@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::backlinks::{MAX_DIRS, has_uri_scheme, is_note_file, note_stem, path_key};
+use crate::backlinks::{MAX_DIRS, is_note_file, note_stem, path_key};
 use crate::backups::sha256_hex;
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportDestination,
@@ -18,8 +18,9 @@ use crate::export::{
 use crate::slug::Slugger;
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
+use crate::linktarget::{LinkTarget, Place};
 use crate::properties::split_frontmatter_block;
-use crate::treeops::{find_index_file, parse_destination};
+use crate::treeops::find_index_file;
 
 use super::{
     MultiExportOptions, MultiExportPlan, NoteTitleSource, PlanItem, PlannedNote, PrescannedNote,
@@ -867,8 +868,8 @@ const FOLDER_CRUMB_CSS: &str = "\n.export-folder-crumb{margin:0 0 1.2em;font-fam
 // and TOC chrome uses `export-toc-panel`. `note:title` cannot collide with any of them.
 const SYNTHESIZED_TITLE_ID: &str = "note:title";
 
-fn resolve_folder_frag(target: &PrescannedNote, raw_frag: &str) -> String {
-    let resolved = resolve_fragment(target, raw_frag);
+fn resolve_folder_frag(target: &PrescannedNote, anchor: Option<&str>) -> String {
+    let resolved = resolve_fragment(target, anchor);
     resolved.strip_prefix('-').unwrap_or(&resolved).to_string()
 }
 
@@ -1059,36 +1060,17 @@ pub(crate) fn stage_html_folder_with_assets(
             if is_web_or_contact_href(trimmed) {
                 return LinkAction::Keep(raw_href.to_string());
             }
-            if trimmed.starts_with('#') {
-                let frag = resolve_folder_frag(cur_stub, trimmed);
-                return if frag.is_empty() {
-                    LinkAction::Keep("#".to_string())
-                } else {
-                    LinkAction::Keep(format!("#{frag}"))
-                };
+            let link = LinkTarget::read(trimmed);
+            let anchor = link.anchor.as_deref();
+            if link.place == Place::Own {
+                return LinkAction::Keep(format!("#{}", resolve_folder_frag(cur_stub, anchor)));
             }
-            let (_, path_part, suffix) = parse_destination(trimmed);
-            if has_uri_scheme(path_part)
-                && !path_part
-                    .get(..5)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-            {
-                return LinkAction::Unwrap;
-            }
-            let frag_raw = suffix.split('?').next().unwrap_or(suffix);
-            if path_part.is_empty() {
-                let frag = resolve_folder_frag(cur_stub, frag_raw);
-                return LinkAction::Keep(format!("#{frag}"));
-            }
-            let keys = resolve_local_target_keys(cur_note_path, path_part);
+            let keys = resolve_local_target_keys(cur_note_path, &link);
             for k in &keys {
                 if let Some(&target_ix) = in_set_notes.get(k) {
                     let target_rel = &layout.note_rel_paths[target_ix];
                     let base_href = relative_posix_href(from_rel, target_rel);
-                    if frag_raw.is_empty() || frag_raw == "#" {
-                        return LinkAction::Keep(base_href);
-                    }
-                    let frag = resolve_folder_frag(&notes_meta[target_ix].stub, frag_raw);
+                    let frag = resolve_folder_frag(&notes_meta[target_ix].stub, anchor);
                     return if frag.is_empty() {
                         LinkAction::Keep(base_href)
                     } else {
@@ -1250,30 +1232,16 @@ pub(crate) fn stage_html_folder_with_assets(
                 if is_web_or_contact_href(trimmed) {
                     return LinkAction::Keep(raw_href.to_string());
                 }
-                if trimmed.starts_with('#') {
+                let link = LinkTarget::read(trimmed);
+                if link.place == Place::Own {
                     return LinkAction::Keep(trimmed.to_string());
                 }
-                let (_, path_part, suffix) = parse_destination(trimmed);
-                if has_uri_scheme(path_part)
-                    && !path_part
-                        .get(..5)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-                {
-                    return LinkAction::Unwrap;
-                }
-                let frag_raw = suffix.split('?').next().unwrap_or(suffix);
-                if path_part.is_empty() {
-                    return LinkAction::Keep(trimmed.to_string());
-                }
-                let keys = resolve_local_target_keys(cur_idx_path, path_part);
+                let keys = resolve_local_target_keys(cur_idx_path, &link);
                 for k in &keys {
                     if let Some(&target_ix) = in_set_notes.get(k) {
                         let base_href =
                             relative_posix_href(from_rel, &layout.note_rel_paths[target_ix]);
-                        if frag_raw.is_empty() || frag_raw == "#" {
-                            return LinkAction::Keep(base_href);
-                        }
-                        let frag = resolve_folder_frag(&notes_meta[target_ix].stub, frag_raw);
+                        let frag = resolve_folder_frag(&notes_meta[target_ix].stub, link.anchor.as_deref());
                         return if frag.is_empty() {
                             LinkAction::Keep(base_href)
                         } else {

@@ -25,6 +25,7 @@ use gpui::{
     SharedString, Subscription, WeakEntity, Window, div, list, px,
 };
 use marklore_core::library;
+use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
 
 use crate::editor::OpenDisposition;
@@ -87,29 +88,9 @@ fn lower(p: &Path) -> String {
 /// A link of an index that goes deeper than a direct child ("a/b.md"):
 /// its path under the folder; None for a site, an anchor or a way out.
 fn deeper_path(folder: &Path, href: &str) -> Option<PathBuf> {
-    let trimmed = href.trim();
-    let target = match trimmed.strip_prefix('<') {
-        Some(rest) => rest.split('>').next()?,
-        None => trimmed.split_whitespace().next()?,
-    };
-    let target = target.split(['#', '?']).next()?;
-    if target.is_empty() || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    if let Some(colon) = target.find(':') {
-        let scheme = &target[..colon];
-        if scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-        {
-            return None;
-        }
-    }
-    let decoded = treeops::percent_decode(target).unwrap_or_else(|| target.to_string());
-    let parts: Vec<&str> = decoded.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    if parts.is_empty() || parts.contains(&"..") || !treeops::is_markdown_path(parts[parts.len() - 1]) {
-        return None;
-    }
-    Some(parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
+    let target = LinkTarget::written(href);
+    let parts = target.parts()?;
+    treeops::is_markdown_path(parts.last()?).then(|| parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
 }
 
 #[derive(Clone, Debug, PartialEq)]

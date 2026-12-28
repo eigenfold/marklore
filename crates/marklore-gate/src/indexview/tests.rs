@@ -2204,9 +2204,9 @@ mod suite {
             relinked.text,
             "- [缺失](file:///E:/Other%20Drive/note%201.md)\n- [保留](keep.md)\n"
         );
-        let (decoded, anchor) = crate::links::split_link(&choices[2].href);
-        assert_eq!(decoded, "file:///E:/Other Drive/note 1.md");
-        assert_eq!(anchor, None);
+        let link = LinkTarget::read(&choices[2].href);
+        assert_eq!(link.path, "E:/Other Drive/note 1.md");
+        assert_eq!(link.anchor, None);
     }
 
     fn make_entry_slot(

@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use crate::doc::Document;
 use crate::edit::TextPath;
 use crate::i18n::t;
+use crate::linktarget::{LinkTarget, Place};
 use crate::model::{Block, RawKind};
 use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
-    find_destinations, parse_destination, rewrite_destination, splice_byte_edits, unescape_md_punct,
-    DestKind, InlineSpan, RewriteResult,
+    find_destinations, rewrite_destination, splice_byte_edits, DestKind, InlineSpan, RewriteResult,
 };
 // Which names are notes and folder indexes, as `treeops` decides them.
 pub use crate::treeops::{is_index_name, is_markdown_path, is_note_file};
@@ -172,7 +172,7 @@ pub fn relative_href(from_file: &Path, to_file: &Path) -> Option<String> {
 }
 
 /// Absolute `file:///` URI for a Windows drive-letter target when a relative path
-/// across drives cannot be formed (`links.rs::strip_file_drive_prefix` opens these).
+/// across drives cannot be formed (`linktarget.rs` reads these).
 pub fn drive_file_uri(target: &Path) -> Option<String> {
     let sp = split_str_path(&target.to_string_lossy());
     let b = sp.root.as_bytes();
@@ -197,7 +197,8 @@ pub fn link_picker_rel(from: &Path, target: &Path) -> Option<String> {
 }
 
 /// `src/link-picker.js::encodePath`: each of `[ ()<>%]` through
-/// `encodeURIComponent`, which leaves `(` and `)` as they are.
+/// `encodeURIComponent`, which leaves `(` and `)` as they are; also `#` and
+/// `?`, where a link's path ends.
 pub fn encode_link_path(rel: &str) -> String {
     rel.split('/')
         .map(|part| {
@@ -208,6 +209,8 @@ pub fn encode_link_path(rel: &str) -> String {
                     '<' => out.push_str("%3C"),
                     '>' => out.push_str("%3E"),
                     '%' => out.push_str("%25"),
+                    '#' => out.push_str("%23"),
+                    '?' => out.push_str("%3F"),
                     _ => out.push(ch),
                 }
             }
@@ -215,39 +218,6 @@ pub fn encode_link_path(rel: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
-}
-
-pub fn percent_decode(s: &str) -> Result<String, ()> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(());
-            }
-            let h1 = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
-            let h2 = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
-            out.push((h1 * 16 + h2) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
-
-pub(crate) fn has_uri_scheme(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once(':') else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
 pub fn note_stem(name: &str) -> String {
@@ -396,30 +366,18 @@ pub fn tidy_snippet(text: &str) -> String {
     out
 }
 
-/// A link destination's note path and fragment, both decoded (`<…>` taken
-/// off); `None` for a web address, a bad escape or a file that is no note.
-fn note_link_parts(dest: &str) -> Option<(String, String)> {
-    let href = dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest);
-    if has_uri_scheme(href) {
-        return None;
-    }
-    let (target, fragment) = href.split_once('#').unwrap_or((href, ""));
-    let (target, fragment) = (percent_decode(target).ok()?, percent_decode(fragment).ok()?);
-    (target.is_empty() || is_markdown_path(&target)).then_some((target, fragment))
-}
-
 /// Resolves a Markdown note link `href` from `from` into `(target_file, decoded_fragment)`.
-/// Returns `None` for empty links, URI schemes, malformed percent escapes, or non-note extensions.
+/// Returns `None` for a link that is not relative or points to no note.
 pub fn resolve_note_link(from: &Path, href: &str) -> Option<(PathBuf, String)> {
-    let (target_dec, frag_dec) = note_link_parts(href)?;
-    let file = if target_dec.is_empty() {
+    let link = LinkTarget::read(href);
+    let file = if link.place == Place::Own {
         from.to_path_buf()
     } else {
-        let base_dir = from.parent().unwrap_or_else(|| Path::new("."));
-        let joined = format!("{}/{}", base_dir.to_string_lossy(), target_dec);
-        PathBuf::from(join_split(&split_str_path(&joined)))
+        let mut dir = split_str_path(&from.to_string_lossy());
+        dir.parts.pop();
+        PathBuf::from(join_split(&link.under(&dir).filter(|_| is_markdown_path(&link.path))?))
     };
-    Some((file, frag_dec))
+    Some((file, link.anchor.unwrap_or_default()))
 }
 
 // ---------------------------------------------------------------------------
@@ -641,18 +599,18 @@ pub fn filter_link_picker(targets: &[LinkPickerNote], raw_query: &str) -> Vec<Li
         return items;
     }
 
-    if has_uri_scheme(query) {
+    if LinkTarget::read(query).place == Place::NoFile {
         return Vec::new();
     }
 
     // A link in a note names its target with the spaces encoded.
-    let decoded = percent_decode(query).ok().filter(|d| d != query);
+    let decoded = crate::images::percent_decode(query);
     for note in targets.iter().filter(|n| {
         (n.unavailable || !n.rel.is_empty())
             && (query.is_empty()
                 || contains_ci(&note_stem(&n.name), query)
                 || (!n.unavailable
-                    && (contains_ci(&n.rel, query) || decoded.as_ref().is_some_and(|d| contains_ci(&n.rel, d)))))
+                    && (contains_ci(&n.rel, query) || contains_ci(&n.rel, &decoded))))
     }).take(8) {
         let stem = note_stem(&note.name);
         if note.unavailable {
@@ -742,20 +700,6 @@ pub(crate) fn is_escaped(bytes: &[u8], i: usize) -> bool {
     n % 2 == 1
 }
 
-fn resolve_destination(raw: &str, kind: DestKind, dir: &SplitPath) -> Option<String> {
-    let (_, target, _) = parse_destination(raw);
-    if target.is_empty() || has_uri_scheme(target) || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    let plain = if kind == DestKind::Html {
-        target.to_string()
-    } else {
-        unescape_md_punct(target)
-    };
-    let dec = percent_decode(&plain).ok()?;
-    Some(join_split(&split_str_path(&format!("{}/{}", join_split(dir), dec))))
-}
-
 /// Rewrites links inside `text` after `moves` (`[(old_path, new_path)]`),
 /// matching `desktop/link-rewrite.mjs::rewriteLinks`; None when two edits
 /// overlap (a link inside another's destination).
@@ -794,8 +738,8 @@ pub fn unlink_target(text: &str, file: &Path, target: &Path) -> Option<RewriteRe
             if d.kind != DestKind::Inline {
                 return None;
             }
-            let resolved = resolve_destination(&text[d.from..d.to], d.kind, &dir)?;
-            if resolved.to_lowercase() == want {
+            let resolved = LinkTarget::found(&text[d.from..d.to], d.kind).under(&dir)?;
+            if join_split(&resolved).to_lowercase() == want {
                 d.inline
             } else {
                 None
@@ -916,7 +860,7 @@ pub enum RepairAction {
 pub fn repair_link_target(note: &Path, href: &str) -> Option<PathBuf> {
     let mut dir = split_str_path(&note.to_string_lossy());
     dir.parts.pop();
-    resolve_destination(href.trim(), DestKind::Inline, &dir).map(PathBuf::from)
+    LinkTarget::read(href).under(&dir).map(|sp| PathBuf::from(join_split(&sp)))
 }
 
 pub fn find_same_name_non_markdown(

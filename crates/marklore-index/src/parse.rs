@@ -7,6 +7,7 @@ use crate::js::{self, len16, trim, Offsets};
 use crate::paths;
 use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
+use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::slug::Slugger;
 use marklore_core::treeops::is_markdown_path;
 use std::sync::LazyLock;
@@ -39,7 +40,6 @@ static BOLD_LEAD: LazyLock<Regex> =
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| js::re(r"[。．.:：，,；;]+$"));
 static LISTLIKE: LazyLock<Regex> = LazyLock::new(|| js::re(r"^\s*([-*+>|]|\d+[.)])\s"));
 static SETEXT: LazyLock<Regex> = LazyLock::new(|| js::re(r"^ {0,3}(=+|-+)\s*$"));
-static SCHEME: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"^[a-z][a-z0-9+.-]*:"));
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
@@ -329,28 +329,16 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             if !c[1].is_empty() {
                 continue;
             }
-            let href = &c[3];
-            let href = href
-                .strip_prefix('<')
-                .and_then(|rest| rest.strip_suffix('>'))
-                .unwrap_or(href);
-            if SCHEME.is_match(href).unwrap() {
-                continue;
-            }
-            let (target, fragment) = match href.find('#') {
-                Some(h) => (&href[..h], &href[h + 1..]),
-                None => (href, ""),
+            let LinkTarget { place, path: target, anchor } = LinkTarget::written(&c[3]);
+            let kept = match place {
+                Place::Own => anchor.is_some(),
+                Place::Relative | Place::Absolute => is_markdown_path(&target),
+                Place::Share | Place::NoFile => false,
             };
-            let (Ok(target), Ok(fragment)) = (js::decode_uri(target, ""), js::decode_uri(fragment, ""))
-            else {
-                continue;
-            };
-            if !target.is_empty() && !is_markdown_path(&target) {
+            if !kept {
                 continue;
             }
-            if target.is_empty() && fragment.is_empty() {
-                continue;
-            }
+            let fragment = anchor.unwrap_or_default();
             let mut top = i;
             let mut bottom = i;
             while top > 0 && !boundary(top - 1) && !code[top - 1] {
@@ -467,6 +455,23 @@ mod tests {
             let row: Vec<&str> = row.split('\t').collect();
             let links = parse_note(&format!("[x]({})\n", row[0]), "note.md").links;
             assert_eq!(!links.is_empty(), row[1] == "yes", "{}", row[0]);
+        }
+    }
+
+    /// `marklore-core`'s table of link targets, as the index keeps them.
+    #[test]
+    fn link_targets() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/link-targets.tsv");
+        let file = if cfg!(windows) { "C:\\lib\\notes\\main.md" } else { "/lib/notes/main.md" };
+        let dir = paths::dirname(file);
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let links = parse_note(&format!("[x]({})\n", row[0]), file).links;
+            // `C:/a.md` counts as a path of the note's folder where there are no drives.
+            let inside = links.iter().find(|l| l.target.starts_with(&dir) && !l.target.contains("C:/"));
+            let found = inside.map(|l| (l.target.clone(), l.fragment.clone()));
+            let want = (!row[1].is_empty()).then(|| (paths::resolve(&[&dir, row[1]]), row[2].to_string()));
+            assert_eq!(found, want, "{}", row[0]);
         }
     }
 

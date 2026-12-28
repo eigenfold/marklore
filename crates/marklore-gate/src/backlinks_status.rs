@@ -20,6 +20,7 @@ use std::sync::{Arc, RwLock};
 use gpui::Task;
 use marklore_core::Document;
 use marklore_core::backlinks::{parse_line_col_anchor, resolve_note_link};
+use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_index::store::Store;
 
 use super::{LinkStatus, store_read};
@@ -44,10 +45,11 @@ pub(super) fn collect_note_hrefs(doc: &Document) -> Vec<String> {
 /// Status of a link to an anchor in the note itself (`#...`, or `<#...>` as
 /// the link editor writes it), from its document alone; `None` for a link that leaves the note.
 pub(super) fn anchor_status(anchors: &AnchorLookup, href: &str) -> Option<LinkStatus> {
-    let trimmed = href.trim();
-    let dest = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(trimmed);
-    let anchor = dest.strip_prefix('#')?;
-    let dec = marklore_core::backlinks::percent_decode(anchor).unwrap_or_else(|_| anchor.to_string());
+    let link = LinkTarget::read(href);
+    if link.place != Place::Own {
+        return None;
+    }
+    let dec = link.anchor.unwrap_or_default();
     if dec.is_empty() || dec.starts_with("fn") || parse_line_col_anchor(&dec).is_some() {
         return Some(LinkStatus::Ok);
     }

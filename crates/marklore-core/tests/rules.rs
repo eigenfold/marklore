@@ -64,3 +64,38 @@ fn note_names() {
     let unlisted = unlisted.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(sorted(unlisted), notes);
 }
+
+/// Where the links of `/lib/notes/main.md` point; a row without a target
+/// points out of the library or to no file.
+#[test]
+fn link_targets() {
+    let table = include_str!("fixtures/rules/link-targets.tsv");
+    let note = Path::new("/lib/notes/main.md");
+    for row in rows(table) {
+        let [href, target, anchor] = row[..] else { panic!("{row:?}") };
+        let want = (!target.is_empty()).then(|| PathBuf::from(format!("/lib/notes/{target}")));
+        // Backlinks and the broken-link mark.
+        let found = want.clone().map(|file| (file, anchor.to_string()));
+        assert_eq!(backlinks::resolve_note_link(note, href), found, "{href}");
+        // Repair of a link and of an index.
+        let other = want.filter(|_| !href.starts_with('#'));
+        assert_eq!(backlinks::repair_link_target(note, href), other, "{href}");
+        let entries = treeops::checkable_entries(&format!("- [x]({href})\n"), "/lib/notes/_目录.md");
+        let entry = entries.first().map(|e| PathBuf::from(&e.target));
+        assert_eq!(entry, other, "{href}");
+        // The note moves up a folder: its link still points to the same file.
+        let moved = treeops::rewrite_links(&format!("[x]({href})"), "/lib/main.md", "/lib/notes/main.md", &[], &[]);
+        assert_eq!(moved.count, usize::from(other.is_some()), "{href}: {}", moved.text);
+        if other.is_some() {
+            let written = moved.text.strip_prefix("[x](").and_then(|s| s.strip_suffix(')')).unwrap();
+            assert_eq!(backlinks::resolve_note_link(Path::new("/lib/main.md"), written), found, "{written}");
+        }
+    }
+}
+
+#[test]
+fn a_renamed_heading_is_found_behind_a_query() {
+    let anchor = treeops::AnchorMove { file: "/lib/a.md".into(), from: "old".into(), to: "new".into() };
+    let done = treeops::rewrite_links("[x](a.md?v=1#Old)", "/lib/main.md", "/lib/main.md", &[], &[anchor]);
+    assert_eq!(done.text, "[x](a.md?v=1#new)");
+}

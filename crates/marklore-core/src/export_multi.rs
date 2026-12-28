@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pulldown_cmark::{Event, HeadingLevel, Tag};
 
-use crate::backlinks::{MAX_BYTES as PLAN_INDEX_MAX_BYTES, MAX_DIRS, has_uri_scheme, is_environment, note_stem, path_key, percent_decode, skipped_name};
+use crate::backlinks::{MAX_BYTES as PLAN_INDEX_MAX_BYTES, MAX_DIRS, is_environment, note_stem, path_key, skipped_name};
 use crate::excluded::{excluded_keys, is_excluded_by_keys};
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
@@ -33,8 +33,9 @@ use crate::i18n::{t, tf};
 use crate::images::ImageGrants;
 use crate::index_list::scan_index;
 use crate::library::{link, name_order, read_text_capped, read_text_capped_limit};
+use crate::linktarget::{LinkTarget, Place};
 use crate::properties::{PropKind, read_properties, split_frontmatter_block};
-use crate::treeops::{find_index_file, is_index_name, is_markdown_path, parse_destination};
+use crate::treeops::{find_index_file, is_index_name, is_markdown_path};
 
 pub const MULTI_WARN_NOTES: usize = 50;
 pub const MULTI_MAX_NOTES: usize = 200;
@@ -1219,10 +1220,8 @@ pub(crate) fn is_web_or_contact_href(href: &str) -> bool {
         || h.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
 }
 
-pub(crate) fn resolve_fragment(target: &PrescannedNote, raw_frag: &str) -> String {
-    let frag = raw_frag.strip_prefix('#').unwrap_or(raw_frag);
-    let decoded = percent_decode(frag).unwrap_or_else(|_| frag.to_string());
-    let trimmed = decoded.trim();
+pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) -> String {
+    let trimmed = anchor.unwrap_or_default().trim();
     if trimmed.is_empty() {
         return target.prefix.clone();
     }
@@ -1236,57 +1235,11 @@ pub(crate) fn resolve_fragment(target: &PrescannedNote, raw_frag: &str) -> Strin
     format!("{}-{slug}", target.prefix)
 }
 
-pub(crate) fn resolve_local_target_keys(base_file: Option<&Path>, raw_path: &str) -> Vec<String> {
-    if crate::export::is_unc_target(raw_path) {
-        return Vec::new();
-    }
-    let decoded = percent_decode(raw_path).unwrap_or_else(|_| raw_path.to_string());
-    let mut trimmed = decoded.trim();
-    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
-        trimmed = trimmed[1..trimmed.len() - 1].trim();
-    }
-    if trimmed.is_empty() || crate::export::is_unc_target(trimmed) {
-        return Vec::new();
-    }
-    let resolved = if trimmed
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
-    {
-        let mut rest = &trimmed[5..];
-        if rest
-            .as_bytes()
-            .get(..12)
-            .is_some_and(|b| b.eq_ignore_ascii_case(b"//localhost/"))
-        {
-            rest = &rest["//localhost".len()..];
-        } else if let Some(r) = rest.strip_prefix("//") {
-            rest = r;
-        }
-        let no_lead = rest.trim_start_matches('/');
-        if no_lead.len() >= 2
-            && no_lead.as_bytes()[0].is_ascii_alphabetic()
-            && no_lead.as_bytes()[1] == b':'
-        {
-            #[cfg(windows)]
-            {
-                PathBuf::from(no_lead.replace('/', "\\"))
-            }
-            #[cfg(not(windows))]
-            {
-                PathBuf::from(no_lead)
-            }
-        } else if rest.starts_with('/') {
-            PathBuf::from(rest)
-        } else {
-            return Vec::new();
-        }
-    } else if trimmed.starts_with('/') || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':') {
-        PathBuf::from(trimmed)
-    } else if let Some(dir) = base_file.and_then(|p| p.parent()) {
-        dir.join(trimmed)
-    } else {
-        return Vec::new();
+pub(crate) fn resolve_local_target_keys(base_file: Option<&Path>, link: &LinkTarget) -> Vec<String> {
+    let resolved = match (link.place, base_file.and_then(|p| p.parent())) {
+        (Place::Absolute, _) => PathBuf::from(&link.path),
+        (Place::Relative, Some(dir)) => dir.join(&link.path),
+        _ => return Vec::new(),
     };
     let mut keys = vec![path_key(&resolved)];
     if let Ok(canon) = fs::canonicalize(&resolved) {
@@ -1491,27 +1444,15 @@ pub fn export_multi_html_document_with_assets(
                     if is_web_or_contact_href(trimmed) {
                         return LinkAction::Keep(raw_href.to_string());
                     }
-                    if trimmed.starts_with('#') {
-                        return LinkAction::Keep(format!("#{}", resolve_fragment(cur_note_pre, trimmed)));
+                    let link = LinkTarget::read(trimmed);
+                    let anchor = link.anchor.as_deref();
+                    if link.place == Place::Own {
+                        return LinkAction::Keep(format!("#{}", resolve_fragment(cur_note_pre, anchor)));
                     }
-                    let (_, path_part, suffix) = parse_destination(trimmed);
-                    if has_uri_scheme(path_part) && !path_part.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
-                        return LinkAction::Unwrap;
-                    }
-                    let frag = suffix.split('?').next().unwrap_or(suffix);
-                    if path_part.is_empty() {
-                        return LinkAction::Keep(format!("#{}", resolve_fragment(cur_note_pre, frag)));
-                    }
-                    let keys = resolve_local_target_keys(cur_note_path, path_part);
+                    let keys = resolve_local_target_keys(cur_note_path, &link);
                     for k in &keys {
                         if let Some(&target_ix) = in_set_notes.get(k) {
-                            let target = &notes[target_ix];
-                            let id = if frag.is_empty() || frag == "#" {
-                                target.prefix.clone()
-                            } else {
-                                resolve_fragment(target, frag)
-                            };
-                            return LinkAction::Keep(format!("#{id}"));
+                            return LinkAction::Keep(format!("#{}", resolve_fragment(&notes[target_ix], anchor)));
                         }
                     }
                     for k in &keys {
@@ -2402,14 +2343,14 @@ mod tests {
         for target in unc_inputs {
             assert!(crate::export::is_unc_target(target), "expected UNC: {target}");
             assert!(
-                resolve_local_target_keys(Some(base), target).is_empty(),
+                resolve_local_target_keys(Some(base), &LinkTarget::read(target)).is_empty(),
                 "expected empty keys for UNC: {target}"
             );
         }
         assert!(!crate::export::is_unc_target("file:///C:/notes/a.md"));
         assert!(!crate::export::is_unc_target("file:///tmp/notes/a.md"));
-        assert!(!resolve_local_target_keys(Some(base), "file:///C:/notes/a.md").is_empty());
-        assert!(!resolve_local_target_keys(Some(base), "file:///tmp/notes/a.md").is_empty());
+        assert!(!resolve_local_target_keys(Some(base), &LinkTarget::read("file:///C:/notes/a.md")).is_empty());
+        assert!(!resolve_local_target_keys(Some(base), &LinkTarget::read("file:///tmp/notes/a.md")).is_empty());
 
         let md = concat!(
             "# UNC\n\n",

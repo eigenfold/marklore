@@ -41,6 +41,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | settings-session | `crates/marklore-gate/src/settings.rs`, `crates/marklore-gate/src/ai_settings.rs`, `crates/marklore-gate/src/session.rs` | App settings, AI settings, and window session persistence |
 | desktop-io | `crates/marklore-gate/src/desktop.rs`, `crates/marklore-gate/src/desktop_handoff.rs`, `crates/marklore-gate/src/desktop_portable.rs`, `crates/marklore-gate/src/desktop_tray.rs` | Single-instance pipe and handoff protocol, portable adapter, file associations, and tray |
 | note-names | `crates/marklore-core/src/treeops/naming.rs` | Which file names are notes (`is_markdown_path`, `is_note_file`) and a note's title from its name (`base_name`) |
+| link-target | `crates/marklore-core/src/linktarget.rs` | Where a link points: decoding, anchor, and whether it is relative, absolute, a share or no file (`LinkTarget`) |
 | data-dir | `crates/marklore-core/src/data_dir.rs` | Shared data-folder resolution, portable mode, and startup block messages for desktop and headless MCP |
 | note-images | `crates/marklore-core/src/note_images.rs` | Finding the pictures of a note, with their lines, in its document model (`note_images`) |
 | ai-access | `crates/marklore-ai/src/library.rs` | Which files an AI may read, notes and pictures alike (`Access::holds`) |

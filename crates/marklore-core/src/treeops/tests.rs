@@ -800,7 +800,7 @@ mod suite {
         fs::create_dir_all(&sub).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        let decoded_drive = percent_decode("C%3Aevil.md").unwrap();
+        let decoded_drive = crate::images::percent_decode("C%3Aevil.md");
         assert!(validated_child_path(&root, &sub, &decoded_drive).is_err());
         assert!(validated_child_path(&root, &sub, "..").is_err());
         assert!(validated_child_path(&root, &outside, "Note.md").is_err());
@@ -958,7 +958,7 @@ mod suite {
         assert_eq!(child_name("%5CTopic.md"), None);
         assert_eq!(child_name("C%3ATopic.md"), None);
         assert_eq!(child_name("..%2FTopic.md"), None);
-        assert_eq!(child_name("Topic%ZZ.md"), None);
+        assert_eq!(child_name("Topic%ZZ.md").as_deref(), Some("Topic%ZZ.md"));
         assert_eq!(child_name("Topic%20A.md").as_deref(), Some("Topic A.md"));
         assert_eq!(child_name("Sub%2FSUMMARY.md#sec").as_deref(), Some("Sub"));
     }

@@ -2,10 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::backlinks::{
-    has_uri_scheme, indent_width, is_escaped as is_escaped_byte,
+    indent_width, is_escaped as is_escaped_byte,
     is_list_item_prefix as is_list_item, join_split, relative_split,
     split_str_path as split_path, SplitPath,
 };
+use crate::linktarget::{LinkTarget, Place};
 use super::*;
 
 // ---- Link rewriting (`desktop/link-rewrite.mjs`) ----
@@ -192,7 +193,7 @@ pub struct AnchorMove {
     pub to: String,
 }
 
-pub(crate) fn parse_destination(raw: &str) -> (bool, &str, &str) {
+fn parse_destination(raw: &str) -> (bool, &str, &str) {
     let angle = raw.starts_with('<') && raw.ends_with('>') && raw.len() >= 2;
     let inner = if angle { &raw[1..raw.len() - 1] } else { raw };
     match inner.find(['#', '?']) {
@@ -699,19 +700,15 @@ pub(crate) fn rewrite_destination(
     self_key: &str,
 ) -> Option<String> {
     let (angle, target, suffix) = parse_destination(raw);
+    let link = LinkTarget::found(raw, kind);
     let new_suffix = |key: Option<&str>| -> String {
         let Some(anchor) = key.and_then(|k| anchors.get(k)) else {
             return suffix.to_string();
         };
-        if !suffix.starts_with('#') {
-            return suffix.to_string();
-        }
-        let Some(fragment) = percent_decode(&suffix[1..]) else {
+        let names = |fragment: &String| fragment.to_lowercase() == anchor.from.to_lowercase();
+        let Some((query, _)) = suffix.split_once('#').filter(|_| link.anchor.as_ref().is_some_and(names)) else {
             return suffix.to_string();
         };
-        if fragment.to_lowercase() != anchor.from.to_lowercase() {
-            return suffix.to_string();
-        }
         let enc = encode_segment(
             &anchor.to,
             &LinkStyle {
@@ -721,26 +718,17 @@ pub(crate) fn rewrite_destination(
                 non_ascii: has_percent_non_ascii(suffix),
             },
         );
-        format!("#{enc}")
+        format!("{query}#{enc}")
     };
 
-    if target.is_empty() {
+    if link.place == Place::Own {
         let next = new_suffix(Some(self_key));
         if next == suffix {
             return None;
         }
         return Some(if angle { format!("<{next}>") } else { next });
     }
-    if has_uri_scheme(target) || target.starts_with(['\\', '/']) {
-        return None;
-    }
-    let unescaped = if kind == DestKind::Html {
-        target.to_string()
-    } else {
-        unescape_md_punct(target)
-    };
-    let decoded = percent_decode(&unescaped)?;
-    let resolved = split_path(&format!("{}/{decoded}", join_split(old_dir)));
+    let resolved = link.under(old_dir)?;
     let mapped = moves.iter().find_map(|(from, to)| {
         if from.root.to_lowercase() != resolved.root.to_lowercase()
             || from.parts.len() > resolved.parts.len()

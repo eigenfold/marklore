@@ -6,6 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window, point, px};
 use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
+use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::treeops;
 
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
@@ -486,7 +487,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
     }
     let target = index_list::link_target(href);
     if index_list::is_local_href(&target)
-        && let Some(resolved) = owner_folder.as_deref().and_then(|b| resolve_relative_local_path(b, &target))
+        && let Some(resolved) = owner_folder.as_deref().and_then(|b| resolve_relative_local_path(b, href))
         && fs::symlink_metadata(&resolved)
             .is_ok_and(|m| !marklore_core::library::link(&m) && m.is_file())
         && resolved
@@ -1734,8 +1735,7 @@ pub(super) fn classify_index_title_edit(
 }
 
 pub(super) fn extract_href_anchor(href: &str) -> Option<String> {
-    let target = index_list::link_target(href);
-    crate::links::split_link(&target).1
+    LinkTarget::written(href).anchor
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1753,29 +1753,11 @@ pub(super) enum MissingCreateTarget {
 }
 
 pub(super) fn parse_missing_create_target(href: &str) -> Option<MissingCreateTarget> {
-    let trimmed = href.trim();
-    let raw = if let Some(rest) = trimmed.strip_prefix('<') {
-        let end = rest.find('>')?;
-        rest[..end].trim()
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
-    let target = raw.split(['#', '?']).next().unwrap_or("");
-    if target.is_empty()
-        || !index_list::is_local_href(target)
-        || target.starts_with(['/', '\\'])
-    {
+    let LinkTarget { place, path, .. } = LinkTarget::written(href);
+    if place != Place::Relative || path.contains('\\') {
         return None;
     }
-    let decoded = treeops::percent_decode(target)?;
-    if decoded.is_empty()
-        || !index_list::is_local_href(&decoded)
-        || decoded.starts_with(['/', '\\'])
-        || decoded.contains('\\')
-    {
-        return None;
-    }
-    let rel = decoded.strip_prefix("./").unwrap_or(&decoded);
+    let rel = path.strip_prefix("./").unwrap_or(&path);
     if rel.is_empty() || rel.starts_with('/') {
         return None;
     }
@@ -1821,13 +1803,12 @@ pub(super) fn parse_missing_create_target(href: &str) -> Option<MissingCreateTar
 
 
 pub(super) fn explicit_folder_index_name(href: &str) -> Option<String> {
-    let raw_target = index_list::link_target(href);
-    if !index_list::is_local_href(&raw_target) {
+    let target = LinkTarget::written(href);
+    if target.place != Place::Relative {
         return None;
     }
-    let raw_path = raw_target.split(['#', '?']).next().unwrap_or("");
-    let decoded = treeops::percent_decode(raw_path).unwrap_or_else(|| raw_path.to_string());
-    decoded
+    target
+        .path
         .rsplit(['/', '\\'])
         .find(|p| !p.is_empty())
         .filter(|seg| {

@@ -7,9 +7,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use crate::backlinks::{join_split, split_str_path};
 use crate::doc::{Document, Entry};
 use crate::edit::{Step, TextPath};
 use crate::i18n::t;
+use crate::linktarget::{LinkTarget, Place};
 use crate::localtime::LocalTime;
 use crate::model::{Block, Inline, RawKind, label_text, plain};
 use crate::properties::{
@@ -1008,33 +1010,6 @@ pub fn relative_path(from_folder: &str, to: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn is_windows_drive(seg: &str) -> bool {
-    let b = seg.as_bytes();
-    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-}
-
-fn normalize_file_url_path(raw_path: &str) -> Option<String> {
-    let after_scheme = raw_path.strip_prefix("file://")?;
-    if !after_scheme.starts_with('/') {
-        return None;
-    }
-    let replaced = after_scheme.replace('\\', "/");
-    let mut segs: Vec<&str> = Vec::new();
-    for seg in replaced.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if segs.len() > 1 || (segs.len() == 1 && !is_windows_drive(segs[0])) {
-                segs.pop();
-            }
-        } else {
-            segs.push(seg);
-        }
-    }
-    Some(format!("/{}", segs.join("/")))
-}
-
 fn encode_url_fragment(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 1);
     out.push('#');
@@ -1069,22 +1044,16 @@ pub fn pasted_link(text: &str, current_path: &Path) -> Option<String> {
     {
         return None;
     }
-    let (before_hash, hash) = match url.split_once('#') {
-        Some((before, frag)) if !frag.is_empty() => (before, encode_url_fragment(frag)),
-        Some((before, _)) => (before, String::new()),
-        None => (url, String::new()),
+    let hash = match url.split_once('#') {
+        Some((_, frag)) if !frag.is_empty() => encode_url_fragment(frag),
+        _ => String::new(),
     };
-    let raw_path = before_hash.split_once('?').map_or(before_hash, |(p, _)| p);
-    let norm_path = normalize_file_url_path(raw_path)?;
-    let decoded = crate::backlinks::percent_decode(&norm_path).ok()?;
-    let target = match decoded.as_bytes() {
-        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => &decoded[1..],
-        _ => decoded.as_str(),
-    };
-    if !crate::treeops::is_markdown_path(target) {
+    let link = LinkTarget::read(url);
+    if link.place != Place::Absolute || !crate::treeops::is_markdown_path(&link.path) {
         return None;
     }
-    let same = target.replace('\\', "/").to_lowercase() == current.replace('\\', "/").to_lowercase();
+    let target = join_split(&split_str_path(&link.path));
+    let same = target.to_lowercase() == current.replace('\\', "/").to_lowercase();
     let rel = if same {
         String::new()
     } else {
@@ -1092,7 +1061,7 @@ pub fn pasted_link(text: &str, current_path: &Path) -> Option<String> {
             Some(idx) => &current[..idx],
             None => current.as_str(),
         };
-        relative_path(folder, target)?
+        relative_path(folder, &target)?
     };
     let href = format!("{}{hash}", crate::backlinks::encode_link_path(&rel));
     Some(format!("[{label}]({href})"))
@@ -1401,7 +1370,7 @@ mod tests {
             Some("[](a.md#x)")
         );
         assert_eq!(pasted_link("[a\nb](file:///C:/kb/a.md)", doc), None);
-        assert_eq!(pasted_link("[bad](file:///C:/kb/%ZZ.md)", doc), None);
+        assert_eq!(pasted_link("[bad](file:///C:/kb/%ZZ.md)", doc).as_deref(), Some("[bad](%25ZZ.md)"));
 
         // Round trip with format_file_anchor_link
         let target = AnchorTarget {

@@ -43,6 +43,7 @@ pub mod imginsert;
 pub mod index_list;
 #[cfg_attr(windows, allow(unsafe_code))]
 pub mod library;
+pub mod linktarget;
 #[allow(unsafe_code)]
 pub mod localtime;
 pub mod mathblock;

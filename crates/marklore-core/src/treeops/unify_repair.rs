@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::backlinks::{has_uri_scheme, join_split, split_str_path as split_path};
+use crate::backlinks::{join_split, split_str_path as split_path};
 use crate::backups;
 use crate::i18n::{t, tf};
+use crate::index_list::has_short_extension;
 use crate::library;
+use crate::linktarget::LinkTarget;
 use super::*;
 
 // ---- Unify names, unlisted notes, and index repair ----
@@ -467,48 +469,8 @@ pub(super) fn execute_unify_with_undo_hook(
     ))
 }
 
-pub(super) fn strip_href_token(raw: &str) -> (String, bool) {
-    let trimmed = raw.trim();
-    let (token, is_angle) = if let Some(rest) = trimmed.strip_prefix('<') {
-        if let Some(end) = rest.find('>') {
-            (format!("<{}>", &rest[..end]), true)
-        } else {
-            (trimmed.split_whitespace().next().unwrap_or("").to_string(), false)
-        }
-    } else {
-        (trimmed.split_whitespace().next().unwrap_or("").to_string(), false)
-    };
-    let bare = if is_angle {
-        &token[1..token.len() - 1]
-    } else {
-        token.as_str()
-    };
-    let before_frag = bare.split(['#', '?']).next().unwrap_or("");
-    let is_folder = before_frag.ends_with(['/', '\\']);
-    (token, is_folder)
-}
-
 pub(super) fn resolve_index_link_target(href: &str, index_file: &str) -> Option<String> {
-    let (token, _) = strip_href_token(href);
-    let (_, target, _) = parse_destination(&token);
-    if target.is_empty() || has_uri_scheme(target) || target.starts_with(['\\', '/']) {
-        return None;
-    }
-    let plain = unescape_md_punct(target);
-    let decoded = percent_decode(&plain)?;
-    let dir = dir_of(index_file);
-    Some(join_split(&split_path(&format!("{}/{decoded}", join_split(&dir)))))
-}
-
-pub(super) fn has_short_ext(name: &str) -> bool {
-    let Some(dot) = name.rfind('.') else {
-        return false;
-    };
-    let ext = &name[dot + 1..];
-    !ext.is_empty()
-        && ext.len() <= 8
-        && ext.as_bytes()[0].is_ascii_alphabetic()
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    LinkTarget::written(href).under(&dir_of(index_file)).map(|sp| join_split(&sp))
 }
 
 /// Markdown notes in `folder` not listed in its index (`desktop/note-repair.mjs`).
@@ -551,13 +513,13 @@ pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for entry in parse_index(text).entries {
-        let (_, is_folder) = strip_href_token(&entry.href);
+        let is_folder = LinkTarget::written(&entry.href).path.ends_with(['/', '\\']);
         let name = child_name(&entry.href);
         let Some(target) = resolve_index_link_target(&entry.href, index_file) else {
             continue;
         };
         let kept = if let Some(ref child) = name {
-            is_markdown_path(child) || is_folder || !has_short_ext(child)
+            is_markdown_path(child) || is_folder || !has_short_extension(child)
         } else {
             is_markdown_path(&target)
         };

@@ -7,6 +7,7 @@
 //! comments, code, BOM, each line's own line ending, bullet characters, and
 //! tabs or spaces.
 
+use crate::linktarget::{self, LinkTarget};
 use crate::treeops;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,41 +425,22 @@ pub fn link_target(href: &str) -> String {
     trimmed.split_whitespace().next().unwrap_or("").to_string()
 }
 
+/// Whether an entry points to a path from the index's folder.
 pub fn is_local_href(href: &str) -> bool {
-    if href.is_empty() || href.starts_with('#') {
-        return false;
-    }
-    if let Some((scheme, _)) = href.split_once(':') {
-        let mut chars = scheme.chars();
-        if chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-        {
-            return false;
-        }
-    }
-    true
+    LinkTarget::read(href).place == linktarget::Place::Relative
 }
 
 pub fn folder_entry(href: &str, is_folder: impl Fn(&str) -> bool) -> bool {
-    let trimmed = href.trim();
-    let unangled = trimmed
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(trimmed);
-    let token = unangled.split(|c: char| c.is_whitespace() || c == '#' || c == '?').next().unwrap_or("");
-    if token.ends_with(['/', '\\']) {
+    let path = LinkTarget::written(href).path;
+    if path.ends_with(['/', '\\']) {
         return true;
     }
-    let parts: Vec<&str> = token
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
     // `sub/_目录.md`, `a/b/_目录.md`: a folder's index, at any depth.
-    if let [_, .., last] = parts.as_slice() {
-        let last = treeops::percent_decode(last).unwrap_or_else(|| last.to_string());
-        if treeops::is_index_name(&last) {
-            return true;
-        }
+    if let [_, .., last] = parts[..]
+        && treeops::is_index_name(last)
+    {
+        return true;
     }
     treeops::child_name(href).is_some_and(|name| is_folder(&name))
 }
@@ -489,27 +471,9 @@ impl LinkFolder {
 /// anchor, an absolute path, a way out (`..`), the page's own index, or a
 /// note or attachment.
 pub fn link_folder(href: &str) -> Option<LinkFolder> {
-    let trimmed = href.trim();
-    let mut target = match trimmed.strip_prefix('<') {
-        Some(rest) => rest.split('>').next().unwrap_or(rest),
-        None => trimmed.split_whitespace().next().unwrap_or(""),
-    };
-    if let Some(cut) = target.find(['#', '?']) {
-        target = &target[..cut];
-    }
-    if !is_local_href(target) || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    let decoded = treeops::percent_decode(target).unwrap_or_else(|| target.to_string());
-    let mut explicit = decoded.ends_with(['/', '\\']);
-    let mut parts: Vec<String> = decoded
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .map(str::to_string)
-        .collect();
-    if parts.iter().any(|p| p == "..") {
-        return None;
-    }
+    let target = LinkTarget::written(href);
+    let mut explicit = target.path.ends_with(['/', '\\']);
+    let mut parts: Vec<String> = target.parts()?.into_iter().map(str::to_string).collect();
     if parts.last().is_some_and(|p| treeops::is_index_name(p)) {
         parts.pop();
         explicit = true;
@@ -1123,8 +1087,7 @@ pub fn relink_entry(text: &str, i: usize, href: &str) -> Option<IndexEdit> {
         (&after_ws[..tok_len], &after_ws[tok_len..])
     };
     let replacement = if target_tok.starts_with('<') {
-        let decoded = treeops::percent_decode(href).unwrap_or_else(|| href.to_string());
-        format!("<{decoded}>")
+        format!("<{}>", crate::images::percent_decode(href))
     } else {
         href.to_string()
     };

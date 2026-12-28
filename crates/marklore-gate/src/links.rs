@@ -15,6 +15,7 @@ use gpui::{
 };
 use marklore_core::edit::{Step, TextPath, block_at};
 use marklore_core::i18n::{t, tf};
+use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::model::plain;
 use marklore_core::slug::{Slugger, for_each_heading, heading_text, legacy_heading_slug, walk_blocks};
 use marklore_core::treeops::is_markdown_path;
@@ -298,44 +299,6 @@ pub enum ResolvedLink {
     Unsupported(String),
 }
 
-pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = (bytes[i + 1] as char).to_digit(16);
-            let h2 = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(a), Some(b)) = (h1, h2) {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-pub fn split_link(href: &str) -> (String, Option<String>) {
-    let trimmed = href.trim();
-    let unwrapped = trimmed
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(trimmed);
-    match unwrapped.split_once('#') {
-        Some((t, a)) => {
-            let anchor = percent_decode(a);
-            (
-                percent_decode(t),
-                (!anchor.is_empty()).then_some(anchor),
-            )
-        }
-        None => (percent_decode(unwrapped), None),
-    }
-}
-
 pub fn is_web_url(href: &str) -> bool {
     let s = href.trim();
     let s = s
@@ -344,32 +307,6 @@ pub fn is_web_url(href: &str) -> bool {
         .unwrap_or(s);
     let low = s.to_ascii_lowercase();
     low.starts_with("http://") || low.starts_with("https://")
-}
-
-fn has_uri_scheme(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once(':') else {
-        return false;
-    };
-    if scheme.len() <= 1 {
-        // Single ASCII letter before ':' is a Windows drive letter (e.g. C:\note.md).
-        return false;
-    }
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-}
-
-fn strip_file_drive_prefix(s: &str) -> &str {
-    let low = s.to_ascii_lowercase();
-    if !low.starts_with("file:") {
-        return s;
-    }
-    let rest = s[5..].trim_start_matches('/');
-    let mut chars = rest.chars();
-    if chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':') {
-        return rest;
-    }
-    s
 }
 
 /// Lexically resolves `rel` against `base_dir` (handling `.`, `..`, `/` and `\`)
@@ -397,14 +334,11 @@ pub fn normalize_path(base_dir: &Path, rel: &str) -> PathBuf {
 }
 
 pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
-    if target.is_empty() || target == "#" {
-        t("无效链接")
-    } else if target.starts_with("//") || target.starts_with("\\\\") {
-        t("暂不支持网络共享路径，请使用本机磁盘文件")
-    } else if has_uri_scheme(target) {
-        t("不支持此链接协议")
-    } else {
-        t("此文件类型暂不直接启动，请在文件夹中打开。")
+    match LinkTarget::read(target).place {
+        Place::Own => t("无效链接"),
+        Place::Share => t("暂不支持网络共享路径，请使用本机磁盘文件"),
+        Place::NoFile => t("不支持此链接协议"),
+        Place::Relative | Place::Absolute => t("此文件类型暂不直接启动，请在文件夹中打开。"),
     }
 }
 
@@ -412,26 +346,18 @@ pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
 /// without touching the disk. Returns `None` for web URLs, unsupported schemes,
 /// non-note files, or same-note anchors when `base_file` is empty.
 pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
-    let trimmed = href
-        .trim()
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(href.trim());
-    if trimmed.is_empty() || is_web_url(trimmed) {
-        return None;
-    }
-    let (target, anchor) = split_link(trimmed);
-    if target.is_empty() {
-        return (anchor.is_some() && !base_file.as_os_str().is_empty() && is_markdown_path(base_file))
-            .then(|| (base_file.to_path_buf(), anchor));
-    }
-    let local = strip_file_drive_prefix(&target);
-    if local.starts_with("//") || local.starts_with("\\\\") || has_uri_scheme(local) {
-        return None;
-    }
-    let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
-    let path = normalize_path(base_dir, local);
-    is_markdown_path(&path).then_some((path, anchor))
+    let link = LinkTarget::read(href);
+    let path = match link.place {
+        Place::Own if link.anchor.is_some() => base_file.to_path_buf(),
+        Place::Relative | Place::Absolute => local_path(base_file, &link),
+        _ => return None,
+    };
+    is_markdown_path(&path).then_some((path, link.anchor))
+}
+
+/// The file a relative or absolute link in `base_file` points to.
+fn local_path(base_file: &Path, link: &LinkTarget) -> PathBuf {
+    normalize_path(base_file.parent().unwrap_or_else(|| Path::new(".")), &link.path)
 }
 
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
@@ -440,25 +366,21 @@ pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
         .strip_prefix('<')
         .and_then(|s| s.strip_suffix('>'))
         .unwrap_or(href.trim());
-    if trimmed.is_empty() {
-        return ResolvedLink::Unsupported(String::new());
-    }
     if is_web_url(trimmed) {
         return ResolvedLink::Web(trimmed.to_string());
     }
-    let (target, anchor) = split_link(trimmed);
-    if target.is_empty() {
-        return match anchor {
-            Some(a) => ResolvedLink::Heading { anchor: a },
-            None => ResolvedLink::Unsupported(trimmed.to_string()),
-        };
-    }
-    let local = strip_file_drive_prefix(&target);
-    if local.starts_with("//") || local.starts_with("\\\\") || has_uri_scheme(local) {
-        return ResolvedLink::Unsupported(trimmed.to_string());
-    }
-    let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
-    let path = normalize_path(base_dir, local);
+    let link = LinkTarget::read(trimmed);
+    let path = match link.place {
+        Place::Own => {
+            return match link.anchor {
+                Some(anchor) => ResolvedLink::Heading { anchor },
+                None => ResolvedLink::Unsupported(trimmed.to_string()),
+            };
+        }
+        Place::Share | Place::NoFile => return ResolvedLink::Unsupported(trimmed.to_string()),
+        Place::Relative | Place::Absolute => local_path(base_file, &link),
+    };
+    let LinkTarget { path: target, anchor, .. } = link;
     let display = match &anchor {
         Some(a) => format!("{target}#{a}"),
         None => target,
@@ -1756,6 +1678,31 @@ mod tests {
             assert_eq!(matches!(opened, ResolvedLink::Note { .. }), row[1] == "yes", "{}: {opened:?}", row[0]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `marklore-core`'s table of link targets, as a click opens them.
+    #[test]
+    fn link_targets() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/link-targets.tsv");
+        let dir = Path::new("/lib/notes");
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let [href, target, anchor] = row[..] else { panic!("{row:?}") };
+            let want_anchor = (!anchor.is_empty()).then(|| anchor.to_string());
+            match resolve_link(&dir.join("main.md"), href) {
+                ResolvedLink::Heading { anchor } => {
+                    assert_eq!((target, Some(anchor)), ("main.md", want_anchor), "{href}");
+                }
+                ResolvedLink::MissingNote { path, anchor, .. } if !target.is_empty() => {
+                    assert_eq!((path, anchor), (dir.join(target), want_anchor), "{href}");
+                }
+                // A drive is only a drive on Windows.
+                ResolvedLink::MissingNote { path, .. } => {
+                    assert!(!path.starts_with(dir) || (cfg!(not(windows)) && href.contains("C")), "{href}: {path:?}");
+                }
+                other => assert_eq!(target, "", "{href}: {other:?}"),
+            }
+        }
     }
 
     #[test]

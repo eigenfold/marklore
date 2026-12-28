@@ -37,6 +37,7 @@ use gpui::{
     div, prelude::*, px,
 };
 use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
+use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::{Block, Document, RawKind, treeops};
 
 use crate::backlinks::LibraryChange;
@@ -1200,31 +1201,10 @@ pub(super) fn set_entry_closed(
 }
 
 pub(super) fn resolve_relative_local_path(folder: &Path, href: &str) -> Option<PathBuf> {
-    let target = index_list::link_target(href);
-    let target = target.split(['#', '?']).next().unwrap_or("");
-    if target.is_empty() || !index_list::is_local_href(target) || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    let decoded = treeops::percent_decode(target)?;
-    if decoded.is_empty()
-        || decoded.starts_with(['/', '\\'])
-        || !index_list::is_local_href(&decoded)
-    {
-        return None;
-    }
-    if decoded.len() >= 2 && decoded.as_bytes()[0].is_ascii_alphabetic() && decoded.as_bytes()[1] == b':' {
-        return None;
-    }
-    let rel_clean = decoded.replace('\\', "/");
-    let has_non_cur_segment = rel_clean.split('/').any(|p| !p.is_empty() && p != ".");
-    if !has_non_cur_segment
-        || Path::new(&rel_clean)
-            .components()
-            .any(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir))
-    {
-        return None;
-    }
-    Some(crate::links::normalize_path(folder, &rel_clean))
+    let target = LinkTarget::written(href);
+    let has_non_cur_segment = target.path.split(['/', '\\']).any(|p| !p.is_empty() && p != ".");
+    (target.place == Place::Relative && has_non_cur_segment)
+        .then(|| crate::links::normalize_path(folder, &target.path))
 }
 
 pub(crate) fn entry_default_closed(

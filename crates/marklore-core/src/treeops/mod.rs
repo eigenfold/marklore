@@ -36,7 +36,7 @@ pub(crate) use fs_io::{
 pub use index_text::{
     DropPlace, IndexEdit, IndexEntry, NewIndexChild, ParsedIndex, SubtreeItem, child_name, find_index_file,
     find_index_name, href_for, insert_entry, is_index_name, new_index_text, parse_index,
-    percent_decode, remove_entries_to, remove_entry, rename_in_index, retitle_entry_line,
+    remove_entries_to, remove_entry, rename_in_index, retitle_entry_line,
     starter_index_name_for, subtree_of, title_for,
 };
 pub(crate) use index_text::splice_byte_edits;
@@ -45,7 +45,7 @@ pub use link_rewrite::{
     rewrite_links_preserving_eol,
 };
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, find_destinations, parse_destination, rewrite_destination,
+    DestKind, DestMatch, InlineSpan, find_destinations, rewrite_destination,
 };
 pub use move_undo::{
     BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,

@@ -20,12 +20,13 @@ use gpui::{
 use marklore_core::backlinks::{is_markdown_path, note_stem, parse_line_col_anchor};
 use marklore_core::edit::TextPath;
 use marklore_core::footnotes::FootnoteIndex;
+use marklore_core::linktarget::LinkTarget;
 use marklore_core::{Block, Document};
 
 use crate::dialog::{DialogFocus, ModalDialog};
 use crate::editor::{Editor, OpenDisposition};
 use crate::floating::{Align, FloatSpec, Side, place_floating};
-use crate::links::{HoveredLink, ResolvedLink, resolve_link, split_link};
+use crate::links::{HoveredLink, ResolvedLink, resolve_link};
 use crate::sections::{self, Place};
 use crate::settings::LinkPreviewMode;
 use crate::shell_style::{elevation, layout, motion, space};
@@ -153,7 +154,7 @@ pub fn is_preview_eligible(href: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let (target, _) = split_link(trimmed);
+    let target = LinkTarget::read(trimmed).path;
     if target.is_empty() && trimmed.starts_with('#') {
         return true;
     }
@@ -1449,7 +1450,7 @@ impl NotePeek {
             self.history.clear();
             self.unpinned_rect = None;
         }
-        let (target_str, anchor_opt) = split_link(&hit.dest);
+        let LinkTarget { path: target_str, anchor: anchor_opt, .. } = LinkTarget::read(&hit.dest);
         self.load_task = None;
         self.upgrade_task = None;
         self.leave_timer = None;
@@ -2520,7 +2521,7 @@ impl Editor {
         if already_open {
             return;
         }
-        let (_, anchor_opt) = split_link(&hit.dest);
+        let anchor_opt = LinkTarget::read(&hit.dest).anchor;
         let lib_root = self.library_root.clone();
         self.prose_peek.prefetch_task = pk.update(cx, |p, cx| {
             p.prefetch_disk(path, lib_root, anchor_opt, cx)
@@ -2552,7 +2553,7 @@ impl Editor {
         let Some(pk) = self.note_peek().cloned() else {
             return;
         };
-        let (_, anchor_opt) = split_link(&hit.dest);
+        let anchor_opt = LinkTarget::read(&hit.dest).anchor;
         let need_source = anchor_opt
             .as_deref()
             .is_some_and(|a| parse_line_col_anchor(a).is_some());

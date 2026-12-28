@@ -1,0 +1,19 @@
+href	target	anchor
+100%.md	100%.md	
+50%zz.md	50%zz.md	
+a.md?v=1	a.md	
+a.md?v=1#Part%201	a.md	Part 1
+a%23b.md	a#b.md	
+sub/b%20c.md	sub/b c.md	
+./sub/../a.md#x	a.md	x
+#x	main.md	x
+/a.md		
+%2Fa.md		
+%5Ca.md		
+%2F%2Fserver/a.md		
+//server/share/a.md		
+C%3A/a.md		
+file:///C:/a.md		
+a%00.md		
+mailto:a.md		
+https://example.com/a.md		

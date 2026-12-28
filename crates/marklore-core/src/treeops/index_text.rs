@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::backlinks::has_uri_scheme;
 use crate::i18n::t;
+use crate::index_list;
 use crate::library;
+use crate::linktarget::LinkTarget;
 use super::*;
 
 // ---- Folder index (`desktop/folder-index.mjs`) ----
@@ -246,40 +247,13 @@ pub fn parse_index(text: &str) -> ParsedIndex {
     ParsedIndex { bom, eol, lines, entries }
 }
 
-pub fn percent_decode(s: &str) -> Option<String> {
-    crate::backlinks::percent_decode(s).ok()
-}
-
+/// The file or folder directly in the index's folder that an entry `href`
+/// stands for: `a.md`, `sub`, or `sub/_目录.md` for `sub`.
 pub fn child_name(href: &str) -> Option<String> {
-    let trimmed = href.trim();
-    let mut target = if let Some(rest) = trimmed.strip_prefix('<') {
-        rest.split('>').next()?
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
-    if let Some(cut) = target.find(['#', '?']) {
-        target = &target[..cut];
-    }
-    if target.is_empty() || has_uri_scheme(target) || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    let decoded = percent_decode(target)?;
-    if decoded.is_empty() || decoded.starts_with(['/', '\\']) || has_uri_scheme(&decoded) {
-        return None;
-    }
-    let parts: Vec<&str> = decoded
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
-    if parts.contains(&"..") {
-        return None;
-    }
-    if parts.len() == 1 {
-        Some(parts[0].to_string())
-    } else if parts.len() == 2 && is_index_name(parts[1]) {
-        Some(parts[0].to_string())
-    } else {
-        None
+    match LinkTarget::written(href).parts()?[..] {
+        [name] => Some(name.to_string()),
+        [folder, index] if is_index_name(index) => Some(folder.to_string()),
+        _ => None,
     }
 }
 
@@ -498,15 +472,6 @@ pub enum IndexEdit {
     Outdent,
 }
 
-pub(super) fn folder_entry(entry: &IndexEntry, is_folder: &impl Fn(&str) -> bool) -> bool {
-    let raw = entry.href.trim().trim_matches(['<', '>']);
-    let target = raw.split(|c: char| c.is_whitespace() || c == '#' || c == '?').next().unwrap_or("");
-    let parts: Vec<_> = target.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    target.ends_with(['/', '\\'])
-        || matches!(parts.as_slice(), [_, index] if is_index_name(&percent_decode(index).unwrap_or_else(|| (*index).into())))
-        || child_name(&entry.href).is_some_and(|name| is_folder(&name))
-}
-
 /// Reorder an entry block or insert an unlisted entry, just as the tree's
 /// `editIndex` does. Moving a block also moves its child pages and markers.
 pub(super) fn edit_index_text(
@@ -537,8 +502,8 @@ pub(super) fn edit_index_text(
                 siblings.rfind(|(i, _)| *i < from)?
             };
             let place = if matches!(edit, IndexEdit::Indent) {
-                if folder_entry(&parsed.entries[from], &is_folder)
-                    || folder_entry(&parsed.entries[to], &is_folder)
+                if index_list::folder_entry(&parsed.entries[from].href, &is_folder)
+                    || index_list::folder_entry(&parsed.entries[to].href, &is_folder)
                 {
                     return None;
                 }
