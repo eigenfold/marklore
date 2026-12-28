@@ -461,6 +461,12 @@ fn toolbar_metrics(style: ReadingStyle) -> ToolbarMetrics {
     }
 }
 
+/// The space around code in its card, in the reading style that is set.
+pub(crate) fn code_padding(d: gpui::Div) -> gpui::Div {
+    let m = toolbar_metrics(crate::settings::current().reading_style);
+    d.px(px(m.pre_pad_x)).pt(px(m.pre_pad_t)).pb(px(m.pre_pad_b))
+}
+
 #[cfg(feature = "shot")]
 #[derive(Clone, Debug)]
 pub(crate) struct CodeToolbarSnapshot {
@@ -1256,12 +1262,8 @@ impl RenderOnce for CodeCard {
             ),
             None => read_text.map(|text| text(effective_wrap)),
         };
-        let mut inner = div()
-            .relative()
-            .map(|d| if effective_wrap { d.w_full() } else { d.flex().flex_row().min_w_full().flex_none() })
-            .px(px(m.pre_pad_x))
-            .pt(px(m.pre_pad_t))
-            .pb(px(m.pre_pad_b));
+        let mut inner = code_padding(div().relative())
+            .map(|d| if effective_wrap { d.w_full() } else { d.flex().flex_row().min_w_full().flex_none() });
         if is_diff {
             inner = inner.child(diff_bg_canvas(
                 diff_bg_cache,
