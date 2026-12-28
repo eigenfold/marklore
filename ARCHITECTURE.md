@@ -74,6 +74,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 - `ModeState` (modes.rs) owns the split's target pane and the Source sync state: `last_pane` changes through `set_last_pane`, `source_pending` through `mark_source_pending`, and `source_synced(rev)` clears the pending edit, its start time and records the synced revision together. `edits_pending_since` and `last_synced_doc_rev` are private.
 - A confirmed tree rewrite that changes an open note's file (a move or rename of it or a folder above it, a rewrite of the note, including a folder index rewritten by a sidebar create or trash or an index edit, edited or not; an index create, recycle or restore at or above it, reported as `IndexWritten::changed` even when the index tab closed) makes that note forget its saved identity through `Editor::forget_saved_identity`, so a later save never compares against a stale one.
 - Shell owns the tabs, the layout and the tree write queue (`TreeWriteQueue`).
+- The lists, quotes, folds, columns, formulas and footnotes of a note are drawn in one place, `render_block` (`blockdraw.rs`), for the editor, previews and the review; what differs between them goes through `BlockHost`. (checked: arch-check `block-render` finds a function elsewhere that builds elements for several of these kinds)
 
 ### Write path
 

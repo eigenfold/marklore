@@ -3,7 +3,7 @@
 # budget grows past scripts/arch-baseline.txt; every failure says what to do.
 #   bash scripts/arch-check.sh            check
 #   bash scripts/arch-check.sh --update   rewrite the baseline (only when nothing grew)
-#   ARCH_CHECK_SHOW=1 bash scripts/arch-check.sh   also list the counted core-write and foreign-write lines
+#   ARCH_CHECK_SHOW=1 bash scripts/arch-check.sh   also list the counted core-write, foreign-write and block-render lines
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -568,7 +568,7 @@ BEGIN {
 }
 FNR == 1 {
   pass++; s_blk = 0; s_str = 0; s_raw = 0; in_use = 0; use_buf = ""; in_fn = 0; fn_ret_buf = ""
-  depth = 0; in_ed = 0; pend = 0; pend_let_var = ""
+  depth = 0; in_ed = 0; pend = 0; pend_let_var = ""; draw_on = 0
   for (x in bk) delete bk[x]
   for (x in cw_sh) delete cw_sh[x]
   if (mode == "scan") { for (x in alias) delete alias[x] }
@@ -608,6 +608,33 @@ mode == "scan" || pass == 1 {
     }
   }
   next
+}
+draws {
+  # A function outside the owner that builds elements and tells two or more kinds
+  # of block with content apart draws note blocks a second time; so does one that
+  # shares out columns, and any use of the inks that only those blocks have.
+  # `matches!` only asks about an element that is drawn already.
+  if (!draw_on && s ~ /(^|[^A-Za-z0-9_])fn[[:space:]]+[A-Za-z_]/) {
+    draw_on = 1; draw_open = 0; draw_depth = 0; draw_ui = 0; draw_cols = 0; draw_first = $0
+    for (x in draw_kind) delete draw_kind[x]
+  }
+  if (draw_on) {
+    if (s ~ /(^|[^A-Za-z0-9_])div\(\)|AnyElement|IntoElement|into_any_element/) draw_ui = 1
+    if (s ~ /columns::widths\(/) draw_cols = 1
+    t = s ~ /matches!\(/ ? "" : s
+    while (match(t, /Block::(List|Quote|Details|Columns|MathDisplay)([^A-Za-z0-9_]|$)/)) {
+      m = substr(t, RSTART + 7, RLENGTH - 7); t = substr(t, RSTART + RLENGTH)
+      draw_kind[first_ident(m)] = 1
+    }
+    if (index(s, "{")) draw_open = 1
+    draw_depth += braces(s)
+    if (draw_open ? draw_depth <= 0 : s ~ /;[[:space:]]*$/) {
+      n = 0; for (x in draw_kind) n++
+      if (draw_ui && (n > 1 || draw_cols)) { br++; if (show) print "block-render:" file ": " draw_first > "/dev/stderr" }
+      draw_on = 0
+    }
+  }
+  if (s ~ /\.(bq_bg|task_box_bg|task_check_ink)([^A-Za-z0-9_]|$)/) { br++; if (show) print "block-render:" file ": " $0 > "/dev/stderr" }
 }
 {
   # Core writes: calls, path values (`ops::save_note`), and bare values (`.map(save_note)`).
@@ -822,7 +849,7 @@ END {
     for (x in pub_seen) print "alias", x
     for (x in g_pub) if ((g_fn[x] == "ed" || g_fn[x] == "md") && !(x in generic_fn)) print "fnret", x "=" g_fn[x]
   } else {
-    print cw + 0, fw + 0
+    print cw + 0, fw + 0, br + 0
   }
 }
 '
@@ -856,21 +883,25 @@ else
       if (( 10#$n > 0 )); then
         echo "disk:${f#$ROOT/} $n" >> "$cur" || { say_fail "failed to record disk:${f#$ROOT/}"; continue; }
       fi
-      skipcore=0 ed=1 md=1
+      skipcore=0 ed=1 md=1 draws=1
       [[ "$f" == "$CORE_WRITE_CHANNEL" ]] && skipcore=1
-      # Exact owner paths from AGENTS.md#Mechanism Owners (`editor-state`, `mode-state`).
+      # Exact owner paths from AGENTS.md#Mechanism Owners (`editor-state`, `mode-state`, `block-drawing`).
       [[ "$f" == "$GATE/editor.rs" || "$f" == "$GATE/editor_savebase.rs" ]] && ed=0
       [[ "$f" == "$GATE/modes.rs" ]] && md=0
-      if ! cw_fw="$(awk -v names="$CORE_WRITE_NAMES" -v galias="$pub_aliases" -v gfnret="$pub_fn_rets" -v skipcore="$skipcore" -v ed="$ed" -v md="$md" -v show="${ARCH_CHECK_SHOW:-0}" -v file="${f#$ROOT/}" -f "$awkf" "$tb" "$tb")"; then
+      [[ "$f" == "$GATE/blockdraw.rs" ]] && draws=0
+      if ! counts="$(awk -v names="$CORE_WRITE_NAMES" -v galias="$pub_aliases" -v gfnret="$pub_fn_rets" -v skipcore="$skipcore" -v ed="$ed" -v md="$md" -v draws="$draws" -v show="${ARCH_CHECK_SHOW:-0}" -v file="${f#$ROOT/}" -f "$awkf" "$tb" "$tb")"; then
         say_fail "analyze failed on ${f#$ROOT/}"
         continue
       fi
-      read -r cw fw <<< "$cw_fw"
+      read -r cw fw br <<< "$counts"
       if (( 10#$cw > 0 )); then
         echo "core-write:${f#$ROOT/} $cw" >> "$cur" || { say_fail "failed to record core-write:${f#$ROOT/}"; continue; }
       fi
       if (( 10#$fw > 0 )); then
         echo "foreign-write:${f#$ROOT/} $fw" >> "$cur" || { say_fail "failed to record foreign-write:${f#$ROOT/}"; continue; }
+      fi
+      if (( 10#$br > 0 )); then
+        echo "block-render:${f#$ROOT/} $br" >> "$cur" || { say_fail "failed to record block-render:${f#$ROOT/}"; continue; }
       fi
     done < "$gate_list"
   fi
@@ -946,6 +977,7 @@ hint() {
     disk:*)       echo "UI code does not write to disk directly. Go through the channel in ARCHITECTURE.md \"Side effects\" (core treeops / library::save_note / Settings::save / the cache module)." ;;
     core-write:*) echo "Core's note and tree writes run as a TreeOpJob in the one queue (treedialogs/queue.rs; ARCHITECTURE.md \"Rules (T75)\", Write path), not from other UI code." ;;
     foreign-write:*) echo "Do not write another owner's fields (ARCHITECTURE.md \"Rules (T75)\", Ownership): use Editor's set_dirty/mark_dirty/refresh_dirty/bump_rev*, or ModeState's set_last_pane/mark_source_pending/source_synced." ;;
+    block-render:*) echo "Lists, quotes, folds, columns and formulas of a note are drawn only in crates/marklore-gate/src/blockdraw.rs (AGENTS.md \"Mechanism Owners\", block-drawing). Call render_block and implement BlockHost for what differs in this place; do not match the kinds of block again." ;;
   esac
 }
 
@@ -954,7 +986,7 @@ while read -r k v; do
   b=$(baseline_lookup "$BASE" "$k")
   if [[ -z "$b" ]]; then
     case "$k" in
-      lines:*|disk:*|core-write:*|foreign-write:*) say_fail "$k is new ($v). $(hint "$k")" ;;
+      lines:*|disk:*|core-write:*|foreign-write:*|block-render:*) say_fail "$k is new ($v). $(hint "$k")" ;;
       *) say_fail "$k has no baseline. $(hint "$k")" ;;
     esac
   elif [[ "$k" == lines:* ]] && (( 10#$v > 10#$b && 10#$v <= 10#$b + LINE_SLACK )); then
