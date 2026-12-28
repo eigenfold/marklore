@@ -5720,4 +5720,28 @@ mod suite {
         assert!(!err.contains(r"\\?\"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// The folder contents, the leading heading, the title and both ways of
+    /// renaming agree on where a note's front matter ends.
+    #[test]
+    fn names_and_contents_leave_front_matter_out_and_rules_in() {
+        for (note, end, inner) in crate::properties::front_samples() {
+            assert_eq!(parse_index(&note).entries.iter().any(|e| e.text == "In"), inner, "{note:?}");
+
+            let rest = crate::properties::behind_front(&note);
+            let headed = rest.trim_start().starts_with("# Body");
+            assert_eq!(leading_heading(&note).map(|h| h.title), headed.then(|| "Body".to_string()), "{note:?}");
+            assert_eq!(front_title(&note).map(|t| t.value), (end > 0).then(|| "Front".to_string()), "{note:?}");
+
+            let titled = (end > 0).then(|| note.replacen("title: Front", "title: New", 1));
+            assert_eq!(set_note_name(&note, None, Some("New"), false), titled, "{note:?}");
+
+            // The new heading goes behind the front matter, or in front of a rule.
+            let named = set_note_name(&note, Some("New"), None, true).unwrap();
+            let front = &note[..note.len() - rest.len()];
+            let kept = rest.replacen("# Body", if headed { "# New" } else { "# Body" }, 1);
+            assert!(named.starts_with(front) && named.ends_with(&kept), "{note:?}: {named:?}");
+            assert_eq!(leading_heading(&named).map(|h| h.title).as_deref(), Some("New"), "{named:?}");
+        }
+    }
 }

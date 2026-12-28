@@ -1488,9 +1488,12 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
     }
     let base = parse_baseline(&base_path, &fs::read_to_string(&base_path).map_err(|e| vec![format!("missing baseline {}: {e}", base_path.display())])?).map_err(|e| vec![e])?;
     let mut errs = Vec::new();
-    for (k, &cv) in &current {
-        let bv = base.get(k).copied().unwrap_or(0);
-        if cv > bv {
+    for k in current.keys().chain(base.keys()).collect::<BTreeSet<_>>() {
+        let [cv, bv] = [&current, &base].map(|m| m.get(k).copied().unwrap_or(0));
+        if cv < bv {
+            let fix = if cv == 0 { "delete that line".to_string() } else { format!("change that line to `{k} {cv}`") };
+            errs.push(format!("ARCH AUDIT FAIL: {k} = {cv} (baseline {bv}). The baseline only shrinks: {BASELINE_REL} has the line `{k} {bv}`; {fix}."));
+        } else if cv > bv {
             let hint = if k.starts_with("allow:") { "Do not add guarded #[allow]/#[expect] suppressions; route side effects through AGENTS.md OWNERS." }
                 else if k.starts_with("pat:win-prefix:") { "Route \\\\?\\ and //?/ stripping through AGENTS.md OWNERS 'win-prefix'." }
                 else if k.starts_with("pat:lock-retry:") { "Route sharing/lock-violation (32/33) retries through AGENTS.md OWNERS 'lock-retry'." }
@@ -2007,6 +2010,44 @@ pub fn has_verbatim_str(p: &str) -> bool {
             assert!(errs.contains(BASELINE_REL), "{errs}");
             assert!(errs.contains("duplicate baseline key 'allow:crates/demo/src/owners.rs'"), "{errs}");
         }
+    }
+
+    #[test]
+    fn fixture_count_above_its_baseline_entry_fails() {
+        let repo = ScratchRepo::new("base-low", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "pat:frontmatter:crates/demo/src/other.rs 1\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/other.rs", "pub fn fence(s: &str) -> bool { s == \"---\" || s.starts_with(\"---\") }\n"),
+        ]);
+        let errs = run_arch_audit(&repo.0, false).expect_err("a count above its baseline entry must fail");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("pat:frontmatter:crates/demo/src/other.rs = 2 (baseline 1)"), "{errs:?}");
+        assert!(errs[0].contains("AGENTS.md OWNERS 'frontmatter'"), "{errs:?}");
+    }
+
+    #[test]
+    fn fixture_baseline_entry_above_its_count_fails() {
+        let base = "allow:crates/demo/src/gone.rs 1\npat:frontmatter:crates/demo/src/other.rs 2\npat:lock-retry:crates/demo/src/other.rs 1\n";
+        let repo = ScratchRepo::new("base-high", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, base),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/other.rs", "pub fn fence(s: &str) -> bool { s == \"---\" }\n"),
+        ]);
+        let errs = run_arch_audit(&repo.0, false).expect_err("a baseline entry above its count must fail");
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        for (err, line, fix) in [
+            (&errs[0], "`allow:crates/demo/src/gone.rs 1`", "delete that line"),
+            (&errs[1], "`pat:frontmatter:crates/demo/src/other.rs 2`", "change that line to `pat:frontmatter:crates/demo/src/other.rs 1`"),
+            (&errs[2], "`pat:lock-retry:crates/demo/src/other.rs 1`", "delete that line"),
+        ] {
+            assert!(err.contains(BASELINE_REL) && err.contains(line) && err.contains(fix), "{err}");
+        }
+
+        run_arch_audit(&repo.0, true).unwrap();
+        assert_eq!(run_arch_audit(&repo.0, false), Ok(()));
+        assert_eq!(fs::read_to_string(repo.0.join(BASELINE_REL)).unwrap().lines().skip(1).collect::<Vec<_>>(), ["pat:frontmatter:crates/demo/src/other.rs 1"]);
     }
 
     #[test]

@@ -2922,6 +2922,45 @@ mod tests {
         });
     }
 
+    /// Two fences in a row go to the source and back as written, as two rules;
+    /// a property typed between them there makes them front matter.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn two_fences_in_a_row_are_rules_on_the_way_through_the_source() {
+        use gpui::EntityInputHandler as _;
+
+        let text = "---\n---\n\nBody.\n";
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), text.into(), None, modepin_style(), "test", 18, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        for typed in ["", "a: 1\n"] {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
+            settle_mode_pin(vcx, &ed);
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            vcx.update(|w, cx| {
+                src.update(cx, |s, cx| {
+                    assert_eq!(s.text(), text);
+                    s.go("---\n".len(), false, cx);
+                    if !typed.is_empty() {
+                        s.replace_text_in_range(None, typed, w, cx);
+                    }
+                })
+            });
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+            settle_mode_pin(vcx, &ed);
+            ed.read_with(vcx, |e, _| {
+                assert_eq!(e.note_text(), format!("---\n{typed}---\n\nBody.\n"));
+                assert_eq!(e.doc.has_frontmatter(), !typed.is_empty());
+                assert_eq!(e.doc.blocks.len(), if typed.is_empty() { 3 } else { 2 });
+            });
+        }
+    }
+
     #[test]
     #[cfg(feature = "shot")]
     fn switching_to_source_from_an_empty_item_puts_the_caret_after_its_own_mark() {

@@ -27,7 +27,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 |---|---|---|
 | win-prefix | `crates/marklore-core/src/paths.rs` | Windows verbatim (`\\?\`, `//?/`) prefix stripping (`strip_verbatim_prefix`, `strip_verbatim_path`) |
 | lock-retry | `crates/marklore-core/src/library.rs` | Note save channel and Windows sharing/lock-violation (`32`/`33`) retry loops (`save_note*`, `retry_on_lock*`) |
-| frontmatter | `crates/marklore-core/src/properties.rs` | YAML frontmatter fence (`---`) splitting and property parsing (`split_frontmatter_block`, `read_properties`) |
+| frontmatter | `crates/marklore-core/src/properties.rs` | YAML frontmatter fence (`---`) splitting and property parsing; where a note's front matter begins and ends (`split_front`, `split_frontmatter_block`, `read_properties`) |
 | local-time | `crates/marklore-core/src/localtime.rs` | System local-time and UTC-offset reader (`LocalTime::now`) |
 | heading-outline | `crates/marklore-core/src/slug.rs`, `crates/marklore-core/src/outline.rs` | Heading slug generation and document outline extraction |
 | treeops | `crates/marklore-core/src/treeops/mod.rs`, `crates/marklore-core/src/treeops/fs_io.rs` | Core atomic tree create, rename, move, trash, link-rewrite, and undo operations |

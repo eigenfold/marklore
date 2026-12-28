@@ -8,6 +8,7 @@
 //! tabs or spaces.
 
 use crate::linktarget::{self, LinkTarget};
+use crate::properties::{behind_front, front_lines};
 use crate::treeops;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,19 +116,6 @@ fn is_fence_open(line: &str) -> Option<(char, usize, &str)> {
     (count >= 3).then_some((ch, count, &line[i + count..]))
 }
 
-fn strip_frontmatter_lines(lines: &[&str]) -> usize {
-    if lines.len() < 2 || lines[0].trim_end_matches([' ', '\t']) != "---" {
-        return 0;
-    }
-    for (i, line) in lines.iter().enumerate().skip(1) {
-        let t = line.trim_end_matches([' ', '\t']);
-        if t == "---" || t == "..." {
-            return i + 1;
-        }
-    }
-    0
-}
-
 fn is_atx_heading_line(line: &str) -> bool {
     let b = line.as_bytes();
     let mut i = 0usize;
@@ -172,9 +160,10 @@ fn find_html_comment_open(line: &str) -> Option<usize> {
     None
 }
 
-pub(crate) fn index_skips(lines: &[&str]) -> Vec<bool> {
+/// Which `lines` of `text` hold no list entry: front matter, code and comments.
+pub(crate) fn index_skips(text: &str, lines: &[&str]) -> Vec<bool> {
     let mut skip = vec![false; lines.len()];
-    let mut i = strip_frontmatter_lines(lines);
+    let mut i = front_lines(text);
     for s in &mut skip[..i] {
         *s = true;
     }
@@ -531,7 +520,7 @@ pub fn scan_index(text: &str) -> IndexScan {
     }
 
     let line_refs: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-    let skip = index_skips(&line_refs);
+    let skip = index_skips(text, &line_refs);
     let mut entries: Vec<IndexListEntry> = Vec::new();
     let mut runs: Vec<IndexRun> = Vec::new();
     let mut current_run: Option<usize> = None;
@@ -1107,18 +1096,7 @@ pub fn relink_entry(text: &str, i: usize, href: &str) -> Option<IndexEdit> {
 pub fn comment_blocks(scan: &IndexScan) -> Vec<CommentBlock> {
     let lines = &scan.lines;
     let mut out = Vec::new();
-    let mut i = 0usize;
-    if lines.len() > 1 && scan.skip[0] && lines[0].text.trim_end_matches([' ', '\t']) == "---" {
-        i = 1;
-        while i < lines.len() {
-            let t = lines[i].text.trim_end_matches([' ', '\t']);
-            if t == "---" || t == "..." {
-                break;
-            }
-            i += 1;
-        }
-        i += 1;
-    }
+    let mut i = front_lines(&scan.source);
     let mut fence: Option<(char, usize)> = None;
     while i < lines.len() {
         let text = &lines[i].text;
@@ -1163,27 +1141,7 @@ pub fn comment_blocks(scan: &IndexScan) -> Vec<CommentBlock> {
 }
 
 pub fn note_excerpt(text: &str, title: &str) -> String {
-    let mut body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // Strip leading frontmatter if present.
-    if let Some(after_open) = body.strip_prefix("---") {
-        let after_ws = after_open.trim_start_matches([' ', '\t']);
-        if let Some(rest) = after_ws.strip_prefix("\r\n").or_else(|| after_ws.strip_prefix('\n')) {
-            let mut off = body.len() - rest.len();
-            let mut found_end = None;
-            for seg in rest.split_inclusive('\n') {
-                let stripped = seg.trim_end_matches(['\r', '\n']).trim_end_matches([' ', '\t']);
-                off += seg.len();
-                if stripped == "---" || stripped == "..." {
-                    found_end = Some(off);
-                    break;
-                }
-            }
-            if let Some(end) = found_end {
-                body = &body[end..];
-            }
-        }
-    }
-
+    let body = behind_front(text);
     let mut fence = false;
     let mut comment = false;
     let mut heading: Option<String> = None;
@@ -2507,5 +2465,15 @@ mod tests {
                 ("After", Some("After.md")),
             ]
         );
+    }
+
+    #[test]
+    fn contents_and_excerpt_leave_front_matter_out_and_rules_in() {
+        for (note, _, inner) in crate::properties::front_samples() {
+            let scan = scan_index(&note);
+            assert_eq!(scan.entries.iter().any(|e| e.title == "In"), inner, "{note:?}");
+            assert_eq!(comment_blocks(&scan).len(), usize::from(inner), "{note:?}");
+            assert_eq!(note_excerpt(&note, "").contains("Front"), inner, "{note:?}");
+        }
     }
 }

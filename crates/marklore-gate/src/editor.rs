@@ -2495,7 +2495,7 @@ impl Editor {
             if let Some(front) = marklore_core::properties::split_front(&stamped) {
                 if self.doc.has_frontmatter() {
                     self.doc
-                        .set_frontmatter_source(&TextPath::top(0), stamped[..front.close_end].to_string());
+                        .set_frontmatter_source(&TextPath::top(0), front.source.to_string());
                 }
             }
             if self.modes.verbatim.is_some() {
@@ -2506,7 +2506,7 @@ impl Editor {
             return;
         }
         if let Some(front) = marklore_core::properties::split_front(&stamped) {
-            let new_fm = stamped[..front.close_end].to_string();
+            let new_fm = front.source.to_string();
             let old_fm = self
                 .doc
                 .frontmatter_source(&TextPath::top(0))

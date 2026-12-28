@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use super::link_rewrite::change_lines;
+use crate::properties::front_lines;
 use crate::slug::heading_slug;
 use crate::i18n::t;
 
@@ -231,19 +232,6 @@ pub(crate) fn unescape_md_punct(s: &str) -> String {
     out
 }
 
-fn strip_frontmatter_lines<'a>(lines: &[&'a str]) -> usize {
-    if lines.len() < 3 || lines[0].trim_end_matches([' ', '\t']) != "---" {
-        return 0;
-    }
-    for (i, line) in lines.iter().enumerate().skip(2) {
-        let t = line.trim_end_matches([' ', '\t']);
-        if t == "---" || t == "..." {
-            return i + 1;
-        }
-    }
-    0
-}
-
 pub(super) fn is_not_setext_start(line: &str) -> bool {
     if line.starts_with("    ") || line.starts_with('\t') {
         return true;
@@ -313,7 +301,7 @@ pub fn plain_title(raw: &str) -> String {
 pub fn leading_heading(text: &str) -> Option<LeadingHeading> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let mut i = strip_frontmatter_lines(&lines);
+    let mut i = front_lines(text);
     while i < lines.len() && lines[i].trim().is_empty() {
         i += 1;
     }
@@ -491,7 +479,7 @@ pub(super) fn yaml_value(value: &str) -> String {
 pub fn front_title(text: &str) -> Option<FrontTitle> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let close = strip_frontmatter_lines(&lines);
+    let close = front_lines(text);
     if close == 0 {
         return None;
     }
@@ -582,8 +570,7 @@ fn set_name_in_lines(text: &str, heading: Option<&str>, title: Option<&str>, ins
                 }
             }
         } else if insert && !written.is_empty() {
-            let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
-            let at = strip_frontmatter_lines(&line_refs);
+            let at = front_lines(&body_lf);
             let mut add = vec![format!("# {written}")];
             if at < lines.len() && lines[at..].iter().any(|l| !l.trim().is_empty()) {
                 add.push(String::new());

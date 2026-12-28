@@ -775,21 +775,6 @@ pub fn name_order(a: &str, b: &str) -> Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(b))
 }
 
-fn body(src: &str) -> &str {
-    let src = src.trim_start_matches('\u{feff}');
-    let mut lines = src.split_inclusive('\n');
-    let Some(first) = lines.next() else { return src };
-    if first.trim_end() != "---" { return src; }
-    let mut offset = first.len();
-    for line in lines {
-        offset += line.len();
-        if matches!(line.trim_end(), "---" | "...") {
-            return &src[offset..];
-        }
-    }
-    src
-}
-
 fn heading(src: &str) -> Option<String> {
     crate::treeops::leading_heading(src).map(|h| h.title)
 }
@@ -804,7 +789,7 @@ fn order(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
     entries.push(index);
     let mut parents = Vec::new();
     let mut first = false;
-    for event in Parser::new(body(text)) {
+    for event in Parser::new(crate::properties::behind_front(text)) {
         match event {
             Event::Start(Tag::Item) => { parents.push(false); first = true; }
             Event::End(TagEnd::Item) => { parents.pop(); first = false; }
@@ -833,13 +818,11 @@ pub fn folder_page_count(folder: &Path) -> Option<usize> {
 
 fn needs_more_for_heading(buf: &[u8]) -> bool {
     let text = String::from_utf8_lossy(buf);
-    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    if crate::properties::has_unclosed_front(body) {
+    if crate::properties::has_unclosed_front(&text) {
         return true;
     }
-    let after_front = crate::properties::split_front(body).map_or(0, |front| front.close_end);
     // The last line may be cut off, and a heading may need the line below it.
-    let lines: Vec<&str> = body[after_front..].split('\n').collect();
+    let lines: Vec<&str> = crate::properties::behind_front(&text).split('\n').collect();
     let complete = lines.len() - 1;
     let first = lines[..complete].iter().position(|line| !line.trim().is_empty()).unwrap_or(complete);
     first + 1 >= complete
@@ -2741,5 +2724,14 @@ mod tests {
         assert!(listing.unreadable[0].error.contains("denied"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_order_leaves_front_matter_out_and_rules_in() {
+        for (note, _, inner) in crate::properties::front_samples() {
+            let mut rows = vec![entry("SUMMARY.md", false), entry("a.md", false), entry("in.md", false)];
+            order(&mut rows, Some(("SUMMARY.md", &note)));
+            assert_eq!(rows[1].name == "in.md", inner, "{note:?}");
+        }
     }
 }

@@ -1695,39 +1695,6 @@ mod suite {
     }
 
     #[test]
-    fn with_front_text_inserts_replaces_and_preserves_crlf_and_bom() {
-        let lf = "# Index\n\n- [A](a.md)\n";
-        let added = with_front_text(lf, "");
-        assert_eq!(added, "---\n\n---\n\n# Index\n\n- [A](a.md)\n");
-        let parsed = marklore_core::properties::split_front(&added).unwrap();
-        assert_eq!(parsed.yaml, "");
-
-        let updated = with_front_text(&added, "title: Folder\ntags: [x]");
-        assert_eq!(
-            updated,
-            "---\ntitle: Folder\ntags: [x]\n---\n\n# Index\n\n- [A](a.md)\n"
-        );
-
-        let crlf_bom = "\u{feff}# Index\r\n\r\n- [A](a.md)\r\n";
-        let added_crlf = with_front_text(crlf_bom, "title: Win\ntags: []");
-        assert_eq!(
-            added_crlf,
-            "\u{feff}---\r\ntitle: Win\r\ntags: []\r\n---\r\n\r\n# Index\r\n\r\n- [A](a.md)\r\n"
-        );
-
-        let empty_fence = "---\n---\n\n# Index\n";
-        assert_eq!(
-            with_front_text(empty_fence, "author: Alice"),
-            "---\nauthor: Alice\n---\n\n# Index\n"
-        );
-        assert_eq!(actions::leading_front_range(&added), Some((0, 8)));
-        assert_eq!(actions::leading_front_range(empty_fence), Some((0, 7)));
-        assert_eq!(actions::leading_front_range(&updated), Some((0, 31)));
-        assert_eq!(actions::leading_front_range(&added_crlf), Some((3, 33)));
-        assert_eq!(actions::leading_front_range(lf), None);
-    }
-
-    #[test]
     fn build_index_menu_entries_matches_electron() {
         use crate::ctxmenu::{CtxAction, MenuEntry};
         use crate::ctxprops::AnchorCtx;

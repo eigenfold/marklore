@@ -211,7 +211,7 @@ fn parse_link_item(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
 pub fn parse_folder_index(text: &str) -> Vec<IndexEntry> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let skip = crate::index_list::index_skips(&lines);
+    let skip = crate::index_list::index_skips(text, &lines);
 
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -2250,5 +2250,12 @@ mod tests {
                 ("After", "After.md"),
             ]
         );
+    }
+
+    #[test]
+    fn folder_index_leaves_front_matter_out_and_rules_in() {
+        for (note, _, inner) in crate::properties::front_samples() {
+            assert_eq!(parse_folder_index(&note).iter().any(|e| e.text == "In"), inner, "{note:?}");
+        }
     }
 }

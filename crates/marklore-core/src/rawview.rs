@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::images::{ImageSpec, ImageWidth, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
+use crate::properties::{split_frontmatter_block, split_lines};
 use crate::read;
 
 /// Column or wrapper alignment in a GFM pipe table or HTML wrapper.
@@ -114,23 +115,8 @@ pub fn parse(kind: RawKind, source: &str) -> RawView {
 
 /// Counts top-level YAML keys inside front matter (matching Electron `properties.js`).
 fn count_frontmatter_keys(source: &str) -> usize {
-    let norm = source.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = norm.split('\n').collect();
-    if lines
-        .first()
-        .is_some_and(|l| l.starts_with("---") || l.starts_with("+++"))
-    {
-        lines.remove(0);
-    }
-    if lines.last().is_some_and(|l| {
-        let t = l.trim();
-        t == "---" || t == "..." || t == "+++"
-    }) {
-        lines.pop();
-    }
-
     let mut count = 0usize;
-    for line in lines {
+    for line in split_lines(split_frontmatter_block(source).yaml) {
         if line.trim().is_empty() || line.starts_with([' ', '\t', '#']) {
             continue;
         }
