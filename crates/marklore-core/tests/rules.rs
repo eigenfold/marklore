@@ -1,10 +1,16 @@
 //! Rules that several parts of the app ask about, each as one table in
 //! `fixtures/rules/` that goes through every way in of this crate. The tests of
 //! the index, the AI library and the app read the same tables.
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use marklore_core::treeops::CaseTwins;
 use marklore_core::{backlinks, breadcrumb, export_multi, library, treeops};
+
+fn no_twins() -> CaseTwins {
+    CaseTwins::read::<&Path>([])
+}
 
 fn fresh(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -84,7 +90,8 @@ fn link_targets() {
         let entry = entries.first().map(|e| PathBuf::from(&e.target));
         assert_eq!(entry, other, "{href}");
         // The note moves up a folder: its link still points to the same file.
-        let moved = treeops::rewrite_links(&format!("[x]({href})"), "/lib/main.md", "/lib/notes/main.md", &[], &[]);
+        let text = format!("[x]({href})");
+        let moved = treeops::rewrite_links(&text, "/lib/main.md", "/lib/notes/main.md", &[], &no_twins(), &[]);
         assert_eq!(moved.count, usize::from(other.is_some()), "{href}: {}", moved.text);
         if other.is_some() {
             let written = moved.text.strip_prefix("[x](").and_then(|s| s.strip_suffix(')')).unwrap();
@@ -96,7 +103,7 @@ fn link_targets() {
 #[test]
 fn a_renamed_heading_is_found_behind_a_query() {
     let anchor = treeops::AnchorMove { file: "/lib/a.md".into(), from: "old".into(), to: "new".into() };
-    let done = treeops::rewrite_links("[x](a.md?v=1#Old)", "/lib/main.md", "/lib/main.md", &[], &[anchor]);
+    let done = treeops::rewrite_links("[x](a.md?v=1#Old)", "/lib/main.md", "/lib/main.md", &[], &no_twins(), &[anchor]);
     assert_eq!(done.text, "[x](a.md?v=1#new)");
 }
 
@@ -130,4 +137,48 @@ fn index_children() {
         let sibling = trail.segments.last().unwrap().siblings[0].path.clone().unwrap();
         assert_eq!(sibling.file_name().unwrap(), first, "{href}");
     }
+}
+
+/// Where a path is after `A.md`, `Box` and `Long.md` moved into `Done`, out of
+/// a folder that also holds `a.md` and `box`.
+#[test]
+fn moved_paths() {
+    let table = include_str!("fixtures/rules/moved-paths.tsv");
+    let lib = Path::new("/lib");
+    let twins = no_twins().with(lib, "a.md").with(lib, "box");
+    let steps = ["A.md", "Box", "Long.md"].map(|name| (format!("/lib/{name}"), format!("/lib/Done/{name}")));
+    let mut renames = backlinks::SessionRenames::default();
+    renames.record(&steps.clone().map(|(from, to)| (PathBuf::from(from), PathBuf::from(to))), &twins);
+    for row in rows(table) {
+        let [path, after] = row[..] else { panic!("{row:?}") };
+        let (old, new) = (format!("/lib/{path}"), format!("/lib/{after}"));
+        assert_eq!(twins.moved_path(&old, &steps), new);
+        // A link to it.
+        let text = format!("[x]({path})");
+        let note = "/lib/main.md";
+        assert_eq!(treeops::rewrite_links(&text, note, note, &steps, &twins, &[]).text, format!("[x]({after})"));
+        // The repair of a broken link to it.
+        assert_eq!(renames.lookup(Path::new(&old)), (new != old).then(|| PathBuf::from(&new)), "{path}");
+    }
+}
+
+/// A move on disk reads by itself which names it left behind.
+#[test]
+fn a_move_leaves_the_links_to_a_name_in_other_letter_case() {
+    let dir = fresh("rule-moved-paths");
+    let done = dir.join("Done");
+    fs::create_dir(&done).unwrap();
+    fs::write(dir.join("A.md"), "# A\n").unwrap();
+    let sensitive = fs::File::create_new(dir.join("a.md")).is_ok();
+    let main = dir.join("main.md");
+    fs::write(&main, "[one](A.md) [two](a.md)\n").unwrap();
+    let roots = [dir.clone()];
+    let scope = || treeops::LinkScope { roots: &roots, excluded: &[] };
+    let none = HashMap::new();
+    let plan = treeops::plan_library_move(&dir, &dir.join("A.md"), &done, &none, scope()).unwrap();
+    let backups = dir.join(".backups");
+    let moved = treeops::execute_library_move_with_undo(scope(), &plan, false, true, &none, &backups, None);
+    assert_eq!(moved.unwrap().moves, [(dir.join("A.md"), done.join("A.md"))]);
+    let two = if sensitive { "a.md" } else { "Done/A.md" };
+    assert_eq!(fs::read_to_string(&main).unwrap(), format!("[one](Done/A.md) [two]({two})\n"));
 }

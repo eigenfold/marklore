@@ -41,11 +41,11 @@ pub use index_text::{
 };
 pub(crate) use index_text::{child_of, splice_byte_edits};
 pub use link_rewrite::{
-    AnchorMove, RewriteResult, CaseTwins, is_under, moved_path_of, path_key, rewrite_links,
+    AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links,
     rewrite_links_preserving_eol,
 };
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, find_destinations, rewrite_destination,
+    DestKind, DestMatch, InlineSpan, find_destinations, try_rewrite_links,
 };
 pub use move_undo::{
     BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,

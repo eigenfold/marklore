@@ -2526,7 +2526,7 @@ mod tests {
             let mut s = Shell::new(None, Default::default(), style, "test-contents", 18, settings, w, cx);
             s.sidebar_visible = true;
             let mut tree = crate::tree::Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });
@@ -2965,7 +2965,7 @@ mod tests {
             let mut roots = LibraryRoots::default();
             roots.add(lib);
             let mut tree = crate::tree::Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });

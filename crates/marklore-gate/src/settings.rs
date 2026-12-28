@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use gpui::{App, FontFallbacks, FontStyle, FontWeight, SharedString, font, px};
+use marklore_core::treeops::CaseTwins;
 
 use crate::textblock::TextStyle;
 use crate::theme::Theme;
@@ -1294,7 +1295,7 @@ impl LibraryRoots {
         }
     }
 
-    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) -> bool {
         if moves.is_empty() {
             return false;
         }
@@ -1302,7 +1303,7 @@ impl LibraryRoots {
         let mut changed = false;
         for (path, _) in &mut self.0 {
             let plain_p = marklore_core::paths::strip_verbatim_prefix(&path.to_string_lossy());
-            let moved = marklore_core::treeops::moved_path_of(&plain_p, &plain_moves);
+            let moved = twins.moved_path(&plain_p, &plain_moves);
             if moved != plain_p {
                 let next = PathBuf::from(&moved);
                 *path = next.canonicalize().unwrap_or(next);
@@ -1325,7 +1326,7 @@ fn plain_moves(moves: &[(PathBuf, PathBuf)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)]) -> bool {
+fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)], twins: &CaseTwins) -> bool {
     if list.is_empty() {
         return false;
     }
@@ -1333,7 +1334,7 @@ fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)]) -> b
         .iter()
         .map(|p| {
             let plain = marklore_core::paths::strip_verbatim_prefix(p);
-            marklore_core::treeops::moved_path_of(&plain, moves)
+            twins.moved_path(&plain, moves)
         })
         .collect();
     let normalized = marklore_core::excluded::normalize_excluded(&next);
@@ -1437,13 +1438,13 @@ impl Settings {
 
     /// Updates `search_exclude` and `ai_libraries` after renames or moves,
     /// returning `(excluded_changed, ai_changed)`.
-    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)]) -> (bool, bool) {
+    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) -> (bool, bool) {
         if moves.is_empty() {
             return (false, false);
         }
         let moves_s = plain_moves(moves);
-        let excluded_changed = follow_excluded_list(&mut self.search_exclude, &moves_s);
-        let ai_changed = follow_excluded_list(&mut self.ai_libraries, &moves_s);
+        let excluded_changed = follow_excluded_list(&mut self.search_exclude, &moves_s, twins);
+        let ai_changed = follow_excluded_list(&mut self.ai_libraries, &moves_s, twins);
         (excluded_changed, ai_changed)
     }
 
@@ -2766,13 +2767,14 @@ mod tests {
             PathBuf::from(r"\\?\D:\Vault\Box"),
             PathBuf::from(r"\\?\D:\Vault\BoxRenamed"),
         )];
-        assert_eq!(s.follow_moves(&rename), (true, true));
+        let alone = CaseTwins::read::<&Path>([]);
+        assert_eq!(s.follow_moves(&rename, &alone), (true, true));
         assert_eq!(
             s.search_exclude,
             vec![r"D:\Vault\BoxRenamed\Sub".to_string(), r"D:\Vault\Other".to_string()]
         );
         assert_eq!(s.ai_libraries, vec![r"D:\Vault\BoxRenamed".to_string()]);
-        assert!(roots.follow_moves(&rename));
+        assert!(roots.follow_moves(&rename, &alone));
         let paths: Vec<_> = roots.paths().map(|p| p.to_path_buf()).collect();
         assert_eq!(
             paths,
@@ -2785,7 +2787,7 @@ mod tests {
             PathBuf::from(r"D:\Vault\BoxRenamed"),
             PathBuf::from(r"D:\Vault\Archive\BoxRenamed"),
         )];
-        assert_eq!(s.follow_moves(&mv), (true, true));
+        assert_eq!(s.follow_moves(&mv, &alone), (true, true));
         assert_eq!(
             s.search_exclude,
             vec![
@@ -2804,8 +2806,8 @@ mod tests {
             PathBuf::from(r"D:\Vault\BoxRenamed"),
             PathBuf::from(r"D:\Vault\Box"),
         )];
-        assert_eq!(s.follow_moves(&undo_mv), (true, true));
-        assert_eq!(s.follow_moves(&undo_rn), (true, true));
+        assert_eq!(s.follow_moves(&undo_mv, &alone), (true, true));
+        assert_eq!(s.follow_moves(&undo_rn, &alone), (true, true));
         assert_eq!(
             s.search_exclude,
             vec![r"D:\Vault\Box\Sub".to_string(), r"D:\Vault\Other".to_string()]
@@ -2817,7 +2819,7 @@ mod tests {
             s.follow_moves(&[(
                 PathBuf::from(r"D:\Vault\Unrelated"),
                 PathBuf::from(r"D:\Vault\Moved")
-            )]),
+            )], &alone),
             (false, false)
         );
     }

@@ -3,7 +3,7 @@
 //! `desktop/snippet.mjs`, `desktop/link-rewrite.mjs`, `desktop/note-repair.mjs`,
 //! `src/backlinks.js`, `src/link-picker.js`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -16,7 +16,7 @@ use crate::linktarget::{LinkTarget, Place};
 use crate::model::{Block, RawKind};
 use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
-    find_destinations, rewrite_destination, splice_byte_edits, DestKind, InlineSpan, RewriteResult,
+    find_destinations, splice_byte_edits, try_rewrite_links, CaseTwins, DestKind, InlineSpan, RewriteResult,
 };
 // Which names are notes and folder indexes, as `treeops` decides them.
 pub use crate::treeops::{is_index_name, is_markdown_path, is_note_file};
@@ -700,33 +700,8 @@ pub(crate) fn is_escaped(bytes: &[u8], i: usize) -> bool {
     n % 2 == 1
 }
 
-/// Rewrites links inside `text` after `moves` (`[(old_path, new_path)]`),
-/// matching `desktop/link-rewrite.mjs::rewriteLinks`; None when two edits
-/// overlap (a link inside another's destination).
-pub fn rewrite_links(text: &str, file: &Path, from: &Path, moves: &[(PathBuf, PathBuf)]) -> Option<RewriteResult> {
-    let split = |p: &Path| split_str_path(&p.to_string_lossy());
-    let mut old_dir = split(from);
-    old_dir.parts.pop();
-    let mut new_dir = split(file);
-    new_dir.parts.pop();
-    let key = |dir: &SplitPath| path_key(Path::new(&join_split(dir)));
-    let moved_to = (key(&old_dir) != key(&new_dir)).then_some(&new_dir);
-    let mut mapped_list: Vec<(SplitPath, SplitPath)> = moves.iter().map(|(a, b)| (split(a), split(b))).collect();
-    mapped_list.sort_by(|a, b| b.0.parts.len().cmp(&a.0.parts.len()));
-    let no_anchors = HashMap::new();
-    let edits: Vec<(usize, usize, String)> = find_destinations(text)
-        .into_iter()
-        .filter_map(|d| {
-            let raw = &text[d.from..d.to];
-            rewrite_destination(raw, d.kind, &old_dir, moved_to, &mapped_list, &no_anchors, "")
-                .map(|insert| (d.from, d.to, insert))
-        })
-        .collect();
-    Some(RewriteResult { count: edits.len(), text: splice_byte_edits(text, edits)? })
-}
-
 /// Removes inline links & images pointing to `target`, keeping link label text
-/// (`desktop/link-rewrite.mjs::unlinkTarget`); None as for `rewrite_links`.
+/// (`desktop/link-rewrite.mjs::unlinkTarget`); None as for `try_rewrite_links`.
 pub fn unlink_target(text: &str, file: &Path, target: &Path) -> Option<RewriteResult> {
     let mut dir = split_str_path(&file.to_string_lossy());
     dir.parts.pop();
@@ -786,21 +761,18 @@ const MAX_SESSION_RENAMES: usize = 300;
 /// without a timed watcher.
 #[derive(Debug, Clone, Default)]
 pub struct SessionRenames {
-    entries: Vec<(String, String)>,
+    entries: Vec<((String, String), CaseTwins)>,
 }
 
 impl SessionRenames {
-    pub fn record(&mut self, moves: &[(PathBuf, PathBuf)]) {
+    pub fn record(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) {
         for (from, to) in moves {
             if same_path(from, to) {
                 continue;
             }
-            let from_key = path_key(from);
-            self.entries.retain(|(f, _)| path_key(Path::new(f)) != from_key);
-            self.entries.push((
-                from.to_string_lossy().into_owned(),
-                to.to_string_lossy().into_owned(),
-            ));
+            let (from_key, from) = (path_key(from), from.to_string_lossy().into_owned());
+            self.entries.retain(|((f, _), _)| path_key(Path::new(f)) != from_key || !twins.under(f, &from));
+            self.entries.push(((from, to.to_string_lossy().into_owned()), twins.clone()));
             if self.entries.len() > MAX_SESSION_RENAMES {
                 let excess = self.entries.len() - MAX_SESSION_RENAMES;
                 self.entries.drain(..excess);
@@ -813,8 +785,8 @@ impl SessionRenames {
         let mut seen = HashSet::new();
         loop {
             let mut next = None;
-            for pair in self.entries.iter().rev() {
-                let moved = crate::treeops::moved_path_of(&at, std::slice::from_ref(pair));
+            for (pair, twins) in self.entries.iter().rev() {
+                let moved = twins.moved_path(&at, std::slice::from_ref(pair));
                 if !same_path(Path::new(&moved), Path::new(&at)) {
                     next = Some(moved);
                     break;
@@ -1049,7 +1021,11 @@ pub fn repair_apply_text(
             if !to.exists() {
                 return Err(t("目标不在笔记库中，或已不存在").to_string());
             }
-            rewrite_links(note_text, note, note, &[(target, to.clone())])
+            // The link names a file that is gone, whatever stands beside it.
+            let twins = CaseTwins::read([&target]);
+            let moves = [(target.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
+            let note = note.to_string_lossy();
+            try_rewrite_links(note_text, &note, &note, &moves, &twins, &[])
         }
         RepairAction::Remove => unlink_target(note_text, note, &target),
         RepairAction::Create => return Err("use repair_create_note for create".to_string()),
@@ -1517,7 +1493,9 @@ mod tests {
         let old = dir.join("old.md");
         let new = dir.join("sub").join("old.md");
         let src = "See [Old](./old.md#sec) and `<a href=\"old.md\">` `[x](old.md)`.\n";
-        let rw = rewrite_links(src, &hub, &hub, &[(old.clone(), new.clone())]).unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let moves = [(text(&old), text(&new))];
+        let rw = try_rewrite_links(src, &text(&hub), &text(&hub), &moves, &CaseTwins::read([&old]), &[]).unwrap();
         assert_eq!(rw.count, 1);
         assert_eq!(rw.text, "See [Old](./sub/old.md#sec) and `<a href=\"old.md\">` `[x](old.md)`.\n");
 
@@ -1894,8 +1872,9 @@ mod tests {
         fs::write(&final_target, "# Final\n").unwrap();
 
         let mut mem = SessionRenames::default();
-        mem.record(&[(tmp.join("dir1"), tmp.join("dir2"))]);
-        mem.record(&[(tmp.join("dir2/old.md"), final_target.clone())]);
+        for step in [(tmp.join("dir1"), tmp.join("dir2")), (tmp.join("dir2/old.md"), final_target.clone())] {
+            mem.record(std::slice::from_ref(&step), &CaseTwins::read([&step.0]));
+        }
 
         let opts = repair_options_with_renames(
             [same_name.as_path(), final_target.as_path()],
@@ -1961,7 +1940,7 @@ mod tests {
 
         let excluded = vec![tmp.join("skip").to_string_lossy().into_owned()];
         let mut mem = SessionRenames::default();
-        mem.record(&[(tmp.join("old.md"), skip_md.clone())]);
+        mem.record(&[(tmp.join("old.md"), skip_md.clone())], &CaseTwins::read([tmp.join("old.md")]));
 
         let img_opts = repair_options_with_renames(
             std::iter::empty(),

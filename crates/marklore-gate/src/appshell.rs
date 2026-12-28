@@ -25,7 +25,7 @@ use gpui::{AnyElement, App, Bounds, Context, Entity, KeyBinding, MouseButton, Pi
 use gpui::PathPromptOptions;
 use marklore_core::backlinks::same_path;
 use marklore_core::i18n::{lookup_en, t, tf};
-use marklore_core::treeops;
+use marklore_core::treeops::{self, CaseTwins};
 
 use crate::editor::{Editor, OpenDisposition, OpenTarget};
 use crate::icons::{self, Icon};
@@ -270,14 +270,14 @@ impl Recent {
 
     /// Notes renamed or moved in Marklore keep their place, under the new
     /// path (`[[old, new]]` of notes or folders). Returns whether it changed.
-    pub fn rename(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+    pub fn rename(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) -> bool {
         let moves: Vec<(String, String)> = moves
             .iter()
             .map(|(a, b)| (plain_path(a).to_string_lossy().into_owned(), plain_path(b).to_string_lossy().into_owned()))
             .collect();
         let mut next: Vec<PathBuf> = Vec::new();
         for p in &self.entries {
-            let moved = PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), &moves));
+            let moved = PathBuf::from(twins.moved_path(&p.to_string_lossy(), &moves));
             if !next.iter().any(|e| Self::same(e, &moved)) {
                 next.push(moved);
             }
@@ -408,8 +408,8 @@ impl Shell {
         self.save_recent(cx);
     }
 
-    pub(crate) fn recent_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut App) {
-        if self.recent.rename(moves) {
+    pub(crate) fn recent_moved(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins, cx: &mut App) {
+        if self.recent.rename(moves, twins) {
             self.save_recent(cx);
         }
     }
@@ -1066,7 +1066,7 @@ impl Shell {
         let path = self.active.and_then(|i| self.tabs.get(i))
             .filter(|t| t.is_note_tab() && !t.untitled).map(|t| t.path.as_path());
         if !tree.follow_outside(path, cx) {
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
         }
         if let Some(path) = path { tree.reveal(path, cx); }
         self.save_library_roots(cx);
@@ -2184,9 +2184,10 @@ mod tests {
         for s in [r"D:\lib\a.md", r"D:\lib\Sub\b.md", r"D:\other\c.md"] {
             r.add(&p(s));
         }
-        assert!(r.rename(&[(p(r"\\?\D:\lib\Sub"), p(r"\\?\D:\lib\Moved"))]));
+        let alone = CaseTwins::read::<&Path>([]);
+        assert!(r.rename(&[(p(r"\\?\D:\lib\Sub"), p(r"\\?\D:\lib\Moved"))], &alone));
         assert!(r.entries.contains(&p(r"D:\lib\Moved\b.md")));
-        assert!(!r.rename(&[(p(r"D:\none.md"), p(r"D:\x.md"))]));
+        assert!(!r.rename(&[(p(r"D:\none.md"), p(r"D:\x.md"))], &alone));
         assert!(r.remove_under(&p(r"D:\lib")));
         assert_eq!(r.entries, vec![p(r"D:\other\c.md")]);
         assert!(r.retain_present(|_| false));
@@ -2207,7 +2208,8 @@ mod tests {
         assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
         r.add(&p(r"\\?\UNC\srv\share\a.md"));
         assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
-        assert!(r.rename(&[(p(r"\\?\UNC\srv\share\a.md"), p(r"\\?\UNC\srv\share\sub\a.md"))]));
+        let alone = CaseTwins::read::<&Path>([]);
+        assert!(r.rename(&[(p(r"\\?\UNC\srv\share\a.md"), p(r"\\?\UNC\srv\share\sub\a.md"))], &alone));
         assert_eq!(r.entries[0], p(r"\\srv\share\sub\a.md"));
         assert!(r.remove_under(&p(r"\\?\UNC\srv\share\sub")));
         assert_eq!(r.entries, vec![p(r"D:\b.md")]);
@@ -2452,7 +2454,7 @@ mod tests {
                     let mut roots = crate::settings::LibraryRoots::default();
                     roots.add(lib);
                     let mut tree = crate::tree::Tree::new(roots, cx);
-                    tree.refresh_all(&[], cx);
+                    tree.refresh_all(cx);
                     s.tree = Some(tree);
                     s
                 });
@@ -2566,7 +2568,7 @@ mod tests {
                 std::fs::rename(&from, &to).unwrap();
                 let moves = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
                 self.act(|s, _, cx| {
-                    crate::treedialogs::remap_tabs_for_moves(s, &moves, &Default::default(), &Default::default(), cx);
+                    crate::treedialogs::remap_tabs_for_moves(s, &moves, &CaseTwins::read(moves.iter().map(|(from, _)| from)), &Default::default(), cx);
                 });
             }
 

@@ -340,19 +340,12 @@ pub fn plan(batch: &Batch, roots: &[PathBuf], tabs: &[PathBuf]) -> Plan {
     }
     let mut now = tabs.to_vec();
     for (f, to) in &batch.renames {
+        let step = [(f.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
         let mut took = false;
         for p in &mut now {
-            if p.as_os_str().is_empty() {
-                continue;
-            }
-            if same_path(p, f) {
-                *p = to.clone();
-                took = true;
-            } else if is_within(f, p) {
-                let depth = p.components().count() - f.components().count();
-                let parts: Vec<_> = p.components().collect();
-                let next = parts[parts.len() - depth..].iter().fold(to.clone(), |acc, c| acc.join(c));
-                *p = next;
+            let old = p.to_string_lossy().into_owned();
+            if !old.is_empty() && batch.twins.under(&old, &step[0].0) {
+                *p = PathBuf::from(batch.twins.moved_path(&old, &step));
                 took = true;
             }
         }
@@ -1103,7 +1096,10 @@ impl Shell {
         }
         let mut moved_pairs: Vec<_> = plan.moved.iter().map(|(i, to)| (paths[*i].clone(), to.clone())).collect();
         self.nav_history.follow_moves(|path| {
-            moved_pairs.iter().find(|(from, _)| same_path(from, path)).map(|(_, to)| to.clone())
+            let same = |from: &Path| {
+                same_path(from, path) && batch.twins.under(&path.to_string_lossy(), &from.to_string_lossy())
+            };
+            moved_pairs.iter().find(|(from, _)| same(from)).map(|(_, to)| to.clone())
         });
         plan.moved.retain(|(i, _)| *i < self.tabs.len());
         let mut moved_lazy_index_ids = Vec::new();
@@ -1144,17 +1140,17 @@ impl Shell {
         // One at a time: a second rename may start where the first one ended.
         for (from, to) in &plan.followed {
             let step = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
-            crate::treedialogs::remap_queued_paths(self, &step, &Default::default(), cx);
+            crate::treedialogs::remap_queued_paths(self, &step, &batch.twins, cx);
         }
         for step in &batch.renames {
-            self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(std::slice::from_ref(step), cx));
+            self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(std::slice::from_ref(step), &batch.twins, cx));
         }
         if !moved_pairs.is_empty() {
             if root_changed {
                 self.sync_library_services(cx);
             }
             self.follow_active_tree(cx);
-            self.recent_moved(&moved_pairs, cx);
+            self.recent_moved(&moved_pairs, &batch.twins, cx);
             self.follow_disk(cx);
             self.schedule_session_save(cx);
             cx.notify();
@@ -1168,10 +1164,10 @@ impl Shell {
         if !batch.renames.is_empty() {
             for (f, t) in &batch.renames {
                 let step = [(f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned())];
-                crate::tree::remap_name_prompt(&mut self.tree_dialog, &step);
+                crate::tree::remap_name_prompt(&mut self.tree_dialog, &step, &batch.twins);
             }
             if let Some(tree) = self.tree.as_mut() {
-                moved_tree_dirs = tree.follow_moves(&batch.renames);
+                moved_tree_dirs = tree.follow_moves(&batch.renames, &batch.twins);
             }
         }
         if !plan.relist_all && let Some(tree) = self.tree.as_ref() {
@@ -1206,7 +1202,7 @@ impl Shell {
         if let Some(lib) = self.library_index.clone() {
             if !plan.renames.is_empty() {
                 let renames = plan.renames.clone();
-                lib.update(cx, |l, _| l.record_renames(&renames));
+                lib.update(cx, |l, _| l.record_renames(&renames, &batch.twins));
             }
             if plan.index_rescan {
                 lib.update(cx, |l, cx| l.disk_changed(None, cx));
@@ -1281,9 +1277,10 @@ impl Shell {
             return;
         }
         let ai_store = had_moves.then(|| self.ai_marks.store().clone());
+        let twins = batch.twins;
         let read = cx.background_executor().spawn(async move {
             let ai_err = ai_store
-                .and_then(|s| crate::treedialogs::sync_ai_moves(&s, &moved_pairs, &roots));
+                .and_then(|s| crate::treedialogs::sync_ai_moves(&s, &moved_pairs, &twins, &roots));
             let disks = check.into_iter().map(|(id, p, rev)| (id, read_disk(&p), p, rev)).collect::<Vec<_>>();
             (ai_err, disks)
         });
@@ -1935,7 +1932,7 @@ mod tests {
     fn batch(changes: Vec<Change>) -> Batch {
         let mut pending = None;
         let (changes, renames) = crate::watch::pair_watcher_renames(changes, &mut pending);
-        Batch { changes, renames, rescan: false }
+        Batch { changes, renames, ..Batch::default() }
     }
 
     #[cfg(feature = "shot")]
@@ -2263,7 +2260,7 @@ mod tests {
 
     #[test]
     fn a_lost_batch_looks_at_everything() {
-        let p = plan(&Batch { changes: vec![], renames: vec![], rescan: true }, &[PathBuf::from("/lib")], &[PathBuf::from("/x.md"), PathBuf::from("/y.md")]);
+        let p = plan(&Batch { rescan: true, ..Batch::default() }, &[PathBuf::from("/lib")], &[PathBuf::from("/x.md"), PathBuf::from("/y.md")]);
         assert!(p.relist_all && p.index_rescan);
         assert_eq!(p.check, BTreeSet::from([0, 1]));
     }

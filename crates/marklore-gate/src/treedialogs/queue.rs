@@ -190,7 +190,7 @@ pub(crate) fn remap_queued_paths(
 ) {
     shell.tree_queue.remap_queued_paths(moves, twins);
     for ed in shell.tabs.iter().filter_map(|t| t.editor()) {
-        ed.update(cx, |ed, _| ed.remap_image_jobs(moves));
+        ed.update(cx, |ed, _| ed.remap_image_jobs(moves, twins));
     }
 }
 
@@ -539,12 +539,13 @@ pub(super) fn classify_rewritten_open_note(
 pub(crate) fn sync_ai_moves(
     store: &marklore_ai::store::Store,
     moves: &[(PathBuf, PathBuf)],
+    twins: &treeops::CaseTwins,
     roots: &[PathBuf],
 ) -> Option<String> {
     if moves.is_empty() {
         return None;
     }
-    store.move_notes_with_roots(moves, roots).err().map(|e| {
+    store.move_notes_with_roots(moves, twins, roots).err().map(|e| {
         crate::log(&format!("ai store move failed: {e}"));
         tf!("同步 AI 标记失败：{}", e)
     })
@@ -1187,8 +1188,8 @@ fn apply_parent_index_change(shell: &mut Shell, change: &treeops::ParentIndexCha
     if let Some(patch) = &change.draft {
         shell.apply_draft_patch(patch, cx);
     }
-    if let Some(idx) = &change.rewritten {
-        apply_tree_index_rewrite(shell, idx, None, &change.twins, cx);
+    if let Some((idx, twins)) = &change.rewritten {
+        apply_tree_index_rewrite(shell, idx, None, twins, cx);
     }
 }
 
@@ -1649,7 +1650,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             Some(&lmp_bg),
                         )? {
                             treeops::CommitRenameOutcome::Committed(outcome) => {
-                                let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
+                                let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
                                 let reloads = read_outcome_reloads(&outcome, editors, true);
                                 Ok(PlanOrCommit::Committed(plan, outcome, reloads, ai_err))
                             }
@@ -1723,7 +1724,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             Some(&lmp_bg),
                         )?;
                         let (reloads, ai_err) = if let treeops::CommitRenameOutcome::Committed(ref outcome) = out {
-                            let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
+                            let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
                             (read_outcome_reloads(outcome, editors, true), ai_err)
                         } else {
                             (OutcomeReloads::new(), None)
@@ -1812,7 +1813,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             Some(&lmp_bg),
                         )?;
                         let out = out.map(|(plan, outcome)| {
-                            let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
+                            let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
                             let reloads = read_outcome_reloads(&outcome, editors, false);
                             (plan, outcome, reloads, ai_err)
                         });
@@ -1884,7 +1885,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.tree_dialog_focus.sync(false, &shell.focus, window, cx);
                             shell.sync_dialog_modal_flag(false, window, cx);
                             if let Some(tree) = &mut shell.tree {
-                                tree.refresh_all(&[], cx);
+                                tree.refresh_all(cx);
                                 if is_folder {
                                     tree.reveal(&created_path, cx);
                                 }
@@ -1921,7 +1922,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             refresh_folder_contents(shell, vec![folder.clone()], cx);
                             if !matches!(after, CreateIndexAfter::IndexEdit(_)) {
                                 if let Some(tree) = &mut shell.tree {
-                                    tree.refresh_all(&[], cx);
+                                    tree.refresh_all(cx);
                                 }
                                 if let Some(lib) = shell.library_index.clone() {
                                     let f = folder.clone();
@@ -2098,7 +2099,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             &backups_bg,
                             Some(&lmp_bg),
                         )?;
-                        let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
+                        let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
                         let reloads = read_outcome_reloads(&outcome, editors, true);
                         Ok::<_, treeops::BatchError>((outcome, reloads, ai_err))
                     })
@@ -2330,7 +2331,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             &backups_bg,
                             Some(&lmp_bg),
                         )?;
-                        let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
+                        let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
                         let reloads = read_outcome_reloads(&outcome, editors, true);
                         Ok::<_, treeops::BatchError>((outcome, reloads, changed, ai_err))
                     })
@@ -2506,7 +2507,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             &backups_bg,
                             Some(&lmp_bg),
                         )?;
-                        let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
+                        let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
                         let reloads = read_outcome_reloads(&outcome, editors, true);
                         Ok::<_, String>((outcome, reloads, message, ai_err))
                     })
@@ -2665,7 +2666,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     .spawn(async move {
                         match treeops::undo_last_move_recoverable(&mut batch, &drafts, &backups) {
                             Ok((outcome, skipped)) => {
-                                let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
+                                let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &outcome.case_twins, &ai_roots);
                                 if let Err(e) = treeops::UndoBatch::forget(&last_move_path) {
                                     crate::log(&format!("undone move still kept: {e}"));
                                 }

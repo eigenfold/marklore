@@ -281,20 +281,21 @@ pub(super) enum PreparedNoteLink {
 pub(super) fn prepare_note_link_update(
     file: &Path,
     moves: &[(String, String)],
+    twins: &CaseTwins,
     anchors: &[AnchorMove],
     drafts: &HashMap<String, String>,
 ) -> Option<PreparedNoteLink> {
     let orig_str = file.to_string_lossy().into_owned();
     let key = path_key(&orig_str);
-    let now_str = moved_path_of(&orig_str, moves);
+    let now_str = twins.moved_path(&orig_str, moves);
     let now_path = PathBuf::from(&now_str);
     let is_idx = is_index_path(file);
 
     if let Some(dtext) = drafts.get(&key) {
         let res = if is_idx {
-            rewrite_links_preserving_eol(dtext, &now_str, &orig_str, moves, anchors)
+            rewrite_links_preserving_eol(dtext, &now_str, &orig_str, moves, twins, anchors)
         } else {
-            rewrite_links(dtext, &now_str, &orig_str, moves, anchors)
+            rewrite_links(dtext, &now_str, &orig_str, moves, twins, anchors)
         };
         if res.count == 0 || res.text == *dtext {
             return None;
@@ -315,7 +316,7 @@ pub(super) fn prepare_note_link_update(
     }
 
     let before_bytes = fs::read(file).ok()?;
-    disk_link_update(file, now_path, before_bytes, None, moves, anchors)
+    disk_link_update(file, now_path, before_bytes, None, moves, twins, anchors)
 }
 
 /// `prepare_note_link_update` of a saved note a rename will rewrite. The
@@ -326,12 +327,13 @@ pub(super) fn prepare_note_link_update(
 pub(super) fn prepare_held_note_link_update(
     file: &Path,
     moves: &[(String, String)],
+    twins: &CaseTwins,
     anchors: &[AnchorMove],
 ) -> Result<Option<PreparedNoteLink>, String> {
-    let now_path = PathBuf::from(moved_path_of(&file.to_string_lossy(), moves));
+    let now_path = PathBuf::from(twins.moved_path(&file.to_string_lossy(), moves));
     match read_file_held(file) {
-        Ok((bytes, id, held)) => Ok(disk_link_update(file, now_path, bytes, Some((id, held)), moves, anchors)),
-        Err(_) => match prepare_note_link_update(file, moves, anchors, &HashMap::new()) {
+        Ok((bytes, id, held)) => Ok(disk_link_update(file, now_path, bytes, Some((id, held)), moves, twins, anchors)),
+        Err(_) => match prepare_note_link_update(file, moves, twins, anchors, &HashMap::new()) {
             Some(_) => Err(t("关联文件刚被修改，请重试").to_string()),
             None => Ok(None),
         },
@@ -344,6 +346,7 @@ fn disk_link_update(
     before_bytes: Vec<u8>,
     read: Option<(FileIdentity, HeldFile)>,
     moves: &[(String, String)],
+    twins: &CaseTwins,
     anchors: &[AnchorMove],
 ) -> Option<PreparedNoteLink> {
     let orig_str = file.to_string_lossy().into_owned();
@@ -351,12 +354,12 @@ fn disk_link_update(
     let is_idx = is_index_path(file);
     let (raw_text, bom) = decode_tree_text(&before_bytes).ok()?;
     let (res, final_text) = if is_idx {
-        let res = rewrite_links_preserving_eol(&raw_text, &now_str, &orig_str, moves, anchors);
+        let res = rewrite_links_preserving_eol(&raw_text, &now_str, &orig_str, moves, twins, anchors);
         let text = res.text.clone();
         (res, text)
     } else {
         let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
-        let res = rewrite_links(&normalized, &now_str, &orig_str, moves, anchors);
+        let res = rewrite_links(&normalized, &now_str, &orig_str, moves, twins, anchors);
         if res.count == 0 || res.text == normalized {
             return None;
         }
@@ -395,6 +398,7 @@ pub(super) fn compute_affected_notes(
     skip_index: Option<&str>,
     drafts: &HashMap<String, String>,
 ) -> (Vec<AffectedNote>, Vec<PlannedLinkCheck>) {
+    let twins = CaseTwins::read_present(moves.iter().map(|(from, _)| from));
     let mut affected = Vec::new();
     let mut checks = Vec::new();
     for file in notes {
@@ -402,7 +406,7 @@ pub(super) fn compute_affected_notes(
         if skip_index == Some(key.as_str()) {
             continue;
         }
-        let Some(prep) = prepare_note_link_update(file, moves, anchors, drafts) else {
+        let Some(prep) = prepare_note_link_update(file, moves, &twins, anchors, drafts) else {
             continue;
         };
         let (links, check) = match prep {
@@ -1103,6 +1107,7 @@ pub(super) fn execute_library_rename_with_hooks(
     } else {
         Vec::new()
     };
+    let twins = CaseTwins::read_present([&plan.source]);
 
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
@@ -1110,8 +1115,10 @@ pub(super) fn execute_library_rename_with_hooks(
     let transform_own_index = |idx_str: &str, t: &str| -> Option<(String, bool)> {
         let step1 = rename_in_index_for_kind(
             t,
+            folder,
             &plan.old_name,
             &plan.new_name,
+            &twins,
             plan.directory,
             plan.entry_title.as_deref(),
         );
@@ -1122,6 +1129,7 @@ pub(super) fn execute_library_rename_with_hooks(
                 idx_str,
                 idx_str,
                 &moves_str,
+                &twins,
                 &plan.anchors,
             );
             if res.count > 0 { res.text } else { base.to_string() }
@@ -1213,9 +1221,9 @@ pub(super) fn execute_library_rename_with_hooks(
             let prep = if drafts.contains_key(&key)
                 || disk_writes.iter().any(|w| same_path_ci(&w.orig_path, &note))
             {
-                prepare_note_link_update(&note, &moves_str, &plan.anchors, drafts)
+                prepare_note_link_update(&note, &moves_str, &twins, &plan.anchors, drafts)
             } else {
-                prepare_held_note_link_update(&note, &moves_str, &plan.anchors)?
+                prepare_held_note_link_update(&note, &moves_str, &twins, &plan.anchors)?
             };
             let Some(prep) = prep else {
                 continue;
@@ -1238,6 +1246,7 @@ pub(super) fn execute_library_rename_with_hooks(
                                 &now_str,
                                 &orig_str,
                                 &moves_str,
+                                &twins,
                                 &plan.anchors,
                             )
                         } else {
@@ -1246,6 +1255,7 @@ pub(super) fn execute_library_rename_with_hooks(
                                 &now_str,
                                 &orig_str,
                                 &moves_str,
+                                &twins,
                                 &plan.anchors,
                             )
                         };
@@ -1291,6 +1301,7 @@ pub(super) fn execute_library_rename_with_hooks(
                                 &now_str,
                                 &orig_str,
                                 &moves_str,
+                                &twins,
                                 &plan.anchors,
                             );
                             if res.count > 0 {
@@ -1364,7 +1375,7 @@ pub(super) fn execute_library_rename_with_hooks(
     {
         return Ok(CommitRenameOutcome::Committed(OpOutcome {
             target_path: plan.source.clone(),
-            case_twins: CaseTwins::default(),
+            case_twins: twins,
             moves: Vec::new(),
             rewritten_paths: Vec::new(),
             rewritten_count: 0,

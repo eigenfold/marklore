@@ -225,7 +225,7 @@ impl Shell {
                 }
             }
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             shell.tree = Some(tree);
             if folder.is_some() && !crate::appshell::scripted() {
                 shell.save_library_roots(cx);
@@ -1532,7 +1532,7 @@ impl Shell {
                 self.show_toast(e, false, cx);
             }
             if let Some(tree) = self.tree.as_mut() {
-                tree.refresh_all(&[], cx);
+                tree.refresh_all(cx);
             }
         }
         if excluded_changed {

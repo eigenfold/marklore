@@ -1423,7 +1423,7 @@ mod suite {
                 assert!(pk.is_loading());
                 assert_eq!(pk.active_path(), Some(old.as_path()));
                 std::fs::rename(&old, &moved).unwrap();
-                pk.on_paths_moved(&[(old.clone(), moved.clone())], cx);
+                pk.on_paths_moved(&[(old.clone(), moved.clone())], &marklore_core::treeops::CaseTwins::read([&old]), cx);
             });
         });
         vcx.run_until_parked();

@@ -659,24 +659,37 @@ pub(super) fn index_references(text: &str) -> Vec<&str> {
         .collect()
 }
 
-pub fn rename_in_index(text: &str, from: &str, to: &str, title: Option<&str>) -> Option<String> {
-    rename_in_index_inner(text, from, to, None, title)
+/// The index `text` of `folder` after its entry `from` became `to`; an entry
+/// that `twins` knows as another file stays.
+pub fn rename_in_index(
+    text: &str,
+    folder: &Path,
+    from: &str,
+    to: &str,
+    twins: &CaseTwins,
+    title: Option<&str>,
+) -> Option<String> {
+    rename_in_index_inner(text, folder, from, to, twins, None, title)
 }
 
 pub(super) fn rename_in_index_for_kind(
     text: &str,
+    folder: &Path,
     from: &str,
     to: &str,
+    twins: &CaseTwins,
     directory: bool,
     title: Option<&str>,
 ) -> Option<String> {
-    rename_in_index_inner(text, from, to, Some(directory), title)
+    rename_in_index_inner(text, folder, from, to, twins, Some(directory), title)
 }
 
 fn rename_in_index_inner(
     text: &str,
+    folder: &Path,
     from: &str,
     to: &str,
+    twins: &CaseTwins,
     directory: Option<bool>,
     title: Option<&str>,
 ) -> Option<String> {
@@ -684,20 +697,18 @@ fn rename_in_index_inner(
         .filter(|s| !s.trim().is_empty())
         .map(|t| escape_index_title(t.split_whitespace().collect::<Vec<_>>().join(" ").trim()));
 
+    let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
     let mut next = if from == to {
         text.to_string()
     } else {
-        let folder = "/index-folder";
-        let file = format!("{folder}/_index.md");
-        let moves = vec![(format!("{folder}/{from}"), format!("{folder}/{to}"))];
-        rewrite_links(text, &file, &file, &moves, &[]).text
+        let file = path("_index.md");
+        rewrite_links(text, &file, &file, &[(path(from), path(to))], twins, &[]).text
     };
 
-    let lower_to = to.to_lowercase();
     let scan = crate::index_list::scan_index(&next);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for entry in &scan.entries {
-        if child_name(&entry.href).is_none_or(|c| c.to_lowercase() != lower_to) {
+        if child_name(&entry.href).is_none_or(|c| !twins.under(&path(&c), &path(to))) {
             continue;
         }
         let Some(line_start) = scan.lines.get(entry.line).map(|l| l.start) else {

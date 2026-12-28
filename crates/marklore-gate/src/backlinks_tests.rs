@@ -12,6 +12,7 @@ mod suite {
     use marklore_core::backlinks::{
         AnchorKind, CandidateReason, RepairAction, SessionRenames, path_key, repair_apply_text,
     };
+    use marklore_core::treeops::CaseTwins;
     use marklore_index::store::{Loaded, Note, Store, read_note};
     use std::collections::HashMap;
     use std::fs;
@@ -481,7 +482,8 @@ mod suite {
                 .collect(),
         );
         let mut renames = SessionRenames::default();
-        renames.record(&[(tmp.join("moved.md"), renamed.clone())]);
+        let moved_from = tmp.join("moved.md");
+        renames.record(&[(moved_from.clone(), renamed.clone())], &CaseTwins::read([moved_from]));
 
         let opts = store_repair_options_with_renames(
             &store,
@@ -532,7 +534,7 @@ mod suite {
         let store = Store::default();
         let excluded = vec![tmp.join("skip").to_string_lossy().into_owned()];
         let mut renames = SessionRenames::default();
-        renames.record(&[(tmp.join("old.md"), skip_md)]);
+        renames.record(&[(tmp.join("old.md"), skip_md)], &CaseTwins::read([tmp.join("old.md")]));
 
         let img_opts = store_repair_options_with_renames(
             &store,

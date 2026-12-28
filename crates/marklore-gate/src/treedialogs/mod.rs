@@ -12,7 +12,7 @@
 mod queue;
 mod render;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -2558,7 +2558,7 @@ impl Shell {
         let paths = queue::move_paths(moves);
         queue::remap_tabs_for_moves(self, &paths, twins, rewritten, cx);
         if !paths.is_empty() {
-            crate::tree::remap_name_prompt(&mut self.tree_dialog, &paths);
+            crate::tree::remap_name_prompt(&mut self.tree_dialog, &paths, twins);
             queue::remap_queued_paths(self, &paths, twins, cx);
         }
     }
@@ -2568,14 +2568,14 @@ impl Shell {
         if moves.is_empty() {
             return;
         }
-        let (store, ai_moves) = (self.ai_marks.store().clone(), moves.clone());
+        let (store, ai_moves, twins) = (self.ai_marks.store().clone(), moves.clone(), case_twins.clone());
         self.remap_tree_paths(moves, case_twins, &Default::default(), cx);
-        self.follow_moved_paths(moves, window, cx);
-        self.relist_after_moves(moves, cx);
+        self.follow_moved_paths(moves, case_twins, window, cx);
+        self.relist_after_moves(moves, case_twins, cx);
         // Next in the queue: an operation already waiting may move the same notes again.
         let write: queue::ShellWrite = Box::new(move |roots| {
             // Logged when it fails: the toast says what became of the operation.
-            queue::sync_ai_moves(&store, &ai_moves, &roots);
+            queue::sync_ai_moves(&store, &ai_moves, &twins, &roots);
             Box::new(|shell, window, cx| shell.refresh_ai_marks(window, cx))
         });
         self.tree_queue.push_front(TreeOpJob::AiWrite { write });
@@ -2583,15 +2583,21 @@ impl Shell {
 
     /// Everything beside the tabs that names a path follows `moves`: recent
     /// notes, the preview, the index, the library folders and the settings.
-    fn follow_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)], window: &mut Window, cx: &mut Context<Self>) {
-        self.recent_moved(moves, cx);
-        self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(moves, cx));
+    fn follow_moved_paths(
+        &mut self,
+        moves: &[(PathBuf, PathBuf)],
+        twins: &treeops::CaseTwins,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recent_moved(moves, twins, cx);
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(moves, twins, cx));
         if let Some(lib) = self.library_index.clone() {
-            lib.update(cx, |l, _| l.record_renames(moves));
+            lib.update(cx, |l, _| l.record_renames(moves, twins));
         }
-        let roots_moved = self.tree.as_mut().is_some_and(|t| t.roots.follow_moves(moves));
+        let roots_moved = self.tree.as_mut().is_some_and(|t| t.roots.follow_moves(moves, twins));
         let mut next = crate::settings::current();
-        let (excluded_changed, ai_changed) = next.follow_moves(moves);
+        let (excluded_changed, ai_changed) = next.follow_moves(moves, twins);
         let roots_changed = roots_moved
             && self.tree.as_ref().is_some_and(|t| next.library_roots.as_ref() != Some(&t.roots));
         if roots_changed {
@@ -2604,11 +2610,11 @@ impl Shell {
         self.sync_library_services(cx);
     }
 
-    fn relist_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+    fn relist_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], twins: &treeops::CaseTwins, cx: &mut Context<Self>) {
         let paths: Vec<_> = moves.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
         self.start_contents.update(cx, |sc, cx| sc.on_disk_changes(paths.is_empty(), &paths, &[], cx));
         if let Some(tree) = &mut self.tree {
-            tree.refresh_all(moves, cx);
+            tree.refresh_moved(moves, twins, cx);
         }
         if let Some(lib) = self.library_index.clone() {
             lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
@@ -2625,7 +2631,7 @@ impl Shell {
         let rewritten_keys = queue::outcome_rewritten_keys(&outcome);
         self.remap_tree_paths(&outcome.moves, &outcome.case_twins, &rewritten_keys, cx);
         if !outcome.moves.is_empty() {
-            self.follow_moved_paths(&outcome.moves, window, cx);
+            self.follow_moved_paths(&outcome.moves, &outcome.case_twins, window, cx);
             self.refresh_ai_marks(window, cx);
         }
         let undo = outcome.undo;
@@ -2731,7 +2737,7 @@ impl Shell {
             self.schedule_session_save(cx);
             cx.notify();
         }
-        self.relist_after_moves(&outcome.moves, cx);
+        self.relist_after_moves(&outcome.moves, &outcome.case_twins, cx);
         // Only drafts were to change and none did: the record from before stays, and goes back to
         // disk over the one this operation saved.
         let nothing_changed = patched_count == 0
@@ -2944,17 +2950,10 @@ impl Shell {
     }
 
     /// An index create, recycle or restore changed what is at `path`: notes
-    /// open there or below forget their saved identity, as after a move.
+    /// open there or below forget their saved identity, as after a move. No
+    /// twins are known here, so one in other letter case forgets its own too.
     pub(crate) fn forget_saved_identities_under(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let path_str = path.to_string_lossy();
-        for tab in &self.tabs {
-            if !tab.is_start()
-                && treeops::is_under(&tab.path.to_string_lossy(), &path_str)
-                && let Some(ed) = tab.editor()
-            {
-                ed.update(cx, |ed, _| ed.forget_saved_identity());
-            }
-        }
+        self.forget_saved_identity_of(path, &treeops::CaseTwins::read::<&Path>([]), cx);
     }
     /// A tree write replaced or made what is at `path` on disk: every note open
     /// at or under it, edited or not, forgets its saved identity. A tab spelled with other

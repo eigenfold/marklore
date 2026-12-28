@@ -25,7 +25,7 @@ use marklore_core::imginsert::{
     ImportedImage, MAX_CLIPBOARD_PIXELS, MAX_DROPPED_FILES, MAX_IMAGE_BYTES, import_image_bytes,
     import_image_files, is_image_path,
 };
-use marklore_core::treeops::is_markdown_path;
+use marklore_core::treeops::{CaseTwins, is_markdown_path};
 
 use crate::ctxmenu::{CtxAction, MenuEntry};
 use crate::editor::Editor;
@@ -1052,16 +1052,16 @@ fn image_job_target(queued: &Path, current: &Path, open: bool) -> ImageTarget {
 }
 
 /// The note path of a queued insert after confirmed `moves`.
-fn remapped_note(note: &Path, moves: &[(String, String)]) -> PathBuf {
-    PathBuf::from(marklore_core::treeops::moved_path_of(&note.to_string_lossy(), moves))
+fn remapped_note(note: &Path, moves: &[(String, String)], twins: &CaseTwins) -> PathBuf {
+    PathBuf::from(twins.moved_path(&note.to_string_lossy(), moves))
 }
 
 impl Editor {
     /// A confirmed move was applied: image inserts still waiting in this
     /// editor's own queue follow it, as its queued tree jobs do.
-    pub(crate) fn remap_image_jobs(&mut self, moves: &[(String, String)]) {
+    pub(crate) fn remap_image_jobs(&mut self, moves: &[(String, String)], twins: &CaseTwins) {
         for job in self.img_insert.queue.iter_mut() {
-            job.note_path = remapped_note(&job.note_path, moves);
+            job.note_path = remapped_note(&job.note_path, moves, twins);
         }
     }
 }
@@ -1369,6 +1369,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Which paths go along with a move, for the inserts that wait in their
+    /// own editor.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn waiting_image_inserts_leave_a_name_in_other_letter_case() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-image-moved-{}", std::process::id()));
+        let (moves, twins, rows) = crate::treedialogs::tests::suite::moved_paths(&dir);
+        let steps: Vec<(String, String)> = moves
+            .iter()
+            .map(|(from, to)| (from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned()))
+            .collect();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let waiting: Vec<_> = rows.into_iter().map(|(path, after)| {
+                let ed = s.make_editor(path.clone(), "body".into(), None, cx);
+                s.insert_tab(path.clone(), ed.clone(), false, cx);
+                ed.update(cx, |e, _| {
+                    e.img_insert.enqueue(PendingImageJob {
+                        note_path: path,
+                        kind: ImageJobKind::Files { paths: vec![PathBuf::from("two.png")], read_drop_block: None },
+                    });
+                });
+                (ed, after)
+            }).collect();
+            crate::treedialogs::remap_queued_paths(s, &steps, &twins, cx);
+            for (ed, after) in waiting {
+                assert_eq!(ed.read(cx).img_insert.queue[0].note_path, after);
+            }
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The two places without text a caret can be in: the gap below a table,
     /// and a rule or HTML block selected whole. The images get a line of
     /// their own there, and one undo takes them back.
@@ -1443,11 +1477,12 @@ mod tests {
         let old = Path::new("lib/Old.md");
         let moved = Path::new("lib/Sub/Old.md");
         let moves = vec![("lib/Old.md".to_string(), "lib/Sub/Old.md".to_string())];
-        let target = remapped_note(old, &moves);
+        let alone = CaseTwins::read::<&Path>([]);
+        let target = remapped_note(old, &moves, &alone);
         assert_eq!(target, moved);
         assert_eq!(image_job_target(&target, moved, true), ImageTarget::Note(moved.to_path_buf()));
         // A note the move did not touch keeps its path.
-        assert_eq!(remapped_note(Path::new("lib/Other.md"), &moves), Path::new("lib/Other.md"));
+        assert_eq!(remapped_note(Path::new("lib/Other.md"), &moves, &alone), Path::new("lib/Other.md"));
         // The old path gone is no reason to follow the tab: unmapped, it
         // refuses.
         assert_eq!(image_job_target(old, moved, true), ImageTarget::Retargeted);

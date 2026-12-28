@@ -711,7 +711,8 @@ pub(super) fn try_step(
                     let old = s.note_peek().read(cx).active_path().map(std::path::Path::to_path_buf);
                     if let Some(old_p) = old {
                         let new_p = old_p.with_file_name(new_name);
-                        s.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&[(old_p, new_p)], cx));
+                        let twins = marklore_core::treeops::CaseTwins::read([&old_p]);
+                        s.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&[(old_p, new_p)], &twins, cx));
                     }
                     let pk = s.note_peek().read(cx);
                     format!("title={:?} path={:?}", pk.title(), pk.path_label())

@@ -1,7 +1,140 @@
 #[cfg(test)]
-mod suite {
+pub(crate) mod suite {
     use super::super::*;
     use super::super::queue::*;
+
+    fn no_twins() -> treeops::CaseTwins {
+        treeops::CaseTwins::read::<&Path>([])
+    }
+
+    type Moves = Vec<(PathBuf, PathBuf)>;
+
+    /// The table `moved-paths.tsv` in the folder `lib`: the moves, the names
+    /// in other letter case they leave behind, and each path with where it is
+    /// afterwards.
+    pub(crate) fn moved_paths(lib: &Path) -> (Moves, treeops::CaseTwins, Moves) {
+        let at = |rel: &str| rel.split('/').fold(lib.to_path_buf(), |path, name| path.join(name));
+        let moves = ["A.md", "Box", "Long.md"].map(|name| (at(name), at("Done").join(name))).to_vec();
+        let rows = include_str!("../../../marklore-core/tests/fixtures/rules/moved-paths.tsv")
+            .lines()
+            .skip(1)
+            .map(|row| {
+                let (path, after) = row.split_once('\t').unwrap();
+                (at(path), at(after))
+            })
+            .collect();
+        (moves, no_twins().with(lib, "a.md").with(lib, "box"), rows)
+    }
+
+    /// The table through everything that keeps a path and follows a move.
+    #[test]
+    fn moved_paths_through_all_that_keep_one() {
+        use crate::linkpreview::PeekLocation;
+        use crate::linkpreview::float_win::{PeekHistory, PeekHistoryEntry};
+        use crate::tree::TreeEditing;
+        let lib = marklore_core::paths::canonical_temp_dir().join("marklore-moved-paths");
+        let (moves, twins, rows) = moved_paths(&lib);
+        let steps = move_paths(&moves);
+        for (path, after) in rows {
+            // The write queue: an image insert and an index page write.
+            let mut queue = TreeWriteQueue::new(None);
+            queue.push_back(TreeOpJob::ImportAssets {
+                editor: gpui::WeakEntity::new_invalid(),
+                note: path.clone(),
+                start: Box::new(|_, _, _| unreachable!("only its note is looked at")),
+            });
+            queue.push_back(TreeOpJob::IndexPageEffect {
+                editor: gpui::WeakEntity::new_invalid(),
+                moved: MovedSince::default(),
+                write: Box::new(|_: &MovedSince| unreachable!("only its paths are looked at")),
+            });
+            queue.remap_queued_paths(&steps, &twins);
+            assert!(matches!(queue.pop_front(), Some(TreeOpJob::ImportAssets { note, .. }) if note == after), "{path:?}");
+            assert!(
+                matches!(queue.pop_front(), Some(TreeOpJob::IndexPageEffect { moved, .. }) if moved.path(&path) == after),
+                "{path:?}"
+            );
+            // The renames another program made, as the open notes follow them.
+            let batch = crate::watch::Batch { renames: moves.clone(), twins: twins.clone(), ..Default::default() };
+            let plan = crate::extsync::plan(&batch, std::slice::from_ref(&lib), std::slice::from_ref(&path));
+            let followed = plan.moved.into_iter().next().map(|(_, to)| to);
+            assert_eq!(followed, (after != path).then(|| after.clone()), "{path:?}");
+            // The settings and the library folders.
+            let text = |path: &Path| path.to_string_lossy().into_owned();
+            let mut settings = crate::settings::Settings::default();
+            settings.search_exclude = vec![text(&path)];
+            settings.ai_libraries = vec![text(&path)];
+            settings.follow_moves(&moves, &twins);
+            assert_eq!(settings.search_exclude, [text(&after)]);
+            assert_eq!(settings.ai_libraries, [text(&after)]);
+            let mut roots = crate::settings::LibraryRoots::default();
+            roots.add(path.clone());
+            roots.follow_moves(&moves, &twins);
+            assert_eq!(roots.paths().next(), Some(after.as_path()));
+            // The recent notes.
+            let plain = crate::appshell::plain_path;
+            let mut recent = crate::appshell::Recent { entries: vec![plain(&path)] };
+            recent.rename(&moves, &twins);
+            assert_eq!(recent.entries, [plain(&after)]);
+            // The way back in the floating window.
+            let entry = |path: &Path| PeekHistoryEntry {
+                path: path.to_path_buf(),
+                location: PeekLocation::Top,
+                scroll_item: 0,
+                scroll_offset: 0.0,
+            };
+            let mut history = PeekHistory::default();
+            history.push(entry(&path));
+            history.follow_moves(&steps, &twins);
+            assert_eq!(history.go_back(entry(&lib)), Some(entry(&after)));
+            // The row being renamed in the tree.
+            let mut editing = TreeEditing::Rename(path.clone());
+            editing.remap(&steps, &twins);
+            assert_eq!(editing, TreeEditing::Rename(after));
+        }
+    }
+
+    /// The table through a window: what an operation left behind moves its
+    /// tabs, its recent notes and the image inserts that wait.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn moved_paths_through_the_window() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-moved-window-{}", std::process::id()));
+        let (moves, case_twins, rows) = moved_paths(&dir);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let notes: Moves = rows.into_iter().filter(|(path, _)| path.extension().is_some()).collect();
+            let plain = |path: &PathBuf| crate::appshell::plain_path(path);
+            s.recent.entries = notes.iter().map(|(path, _)| plain(path)).collect();
+            let editors: Vec<_> = notes.iter().map(|(path, _)| {
+                let ed = reload_test_editor(path.clone(), "draft\n", cx);
+                s.insert_tab(path.clone(), ed.clone(), false, cx);
+                s.tree_queue.push_back(TreeOpJob::ImportAssets {
+                    editor: ed.downgrade(),
+                    note: path.clone(),
+                    start: Box::new(|_, _, _| unreachable!("only its note is looked at")),
+                });
+                ed
+            }).collect();
+            show_batch_error(s, treeops::BatchError::Incomplete {
+                message: "rollback".into(),
+                undo: None,
+                moves,
+                case_twins,
+            }, window, cx);
+            assert_eq!(s.recent.entries, notes.iter().map(|(_, after)| plain(after)).collect::<Vec<_>>());
+            assert!(matches!(s.tree_queue.pop_front(), Some(TreeOpJob::AiWrite { .. })));
+            for (ed, (_, after)) in editors.iter().zip(&notes) {
+                assert_eq!(s.tabs[s.index_of(ed.entity_id()).unwrap()].path, *after);
+                assert_eq!(ed.read(cx).file, *after);
+                assert!(matches!(s.tree_queue.pop_front(), Some(TreeOpJob::ImportAssets { note, .. }) if note == *after));
+            }
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn tree_menu_entries_match_electron_for_note_root_and_subfolder() {
@@ -447,7 +580,7 @@ mod suite {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(sync_ai_moves(&store, &[(note_a.clone(), note_b.clone())], &[]), None);
+        assert_eq!(sync_ai_moves(&store, &[(note_a.clone(), note_b.clone())], &no_twins(), &[]), None);
         assert!(store.marks_of(&note_a).unwrap()["marks"].as_array().unwrap().is_empty());
         assert_eq!(store.marks_of(&note_b).unwrap()["marks"][0]["id"], "m1");
 
@@ -464,7 +597,7 @@ mod suite {
         std::fs::create_dir_all(&broken_path).unwrap();
         std::fs::write(broken_path.join("marks"), b"x").unwrap();
         let broken = marklore_ai::store::Store::new(broken_path);
-        let move_err = sync_ai_moves(&broken, &[(note_a, note_b.clone())], &[]).unwrap();
+        let move_err = sync_ai_moves(&broken, &[(note_a, note_b.clone())], &no_twins(), &[]).unwrap();
         assert!(move_err.contains("同步 AI 标记失败"), "unexpected move err: {move_err}");
         let trash_err = sync_ai_trash(&broken, &note_b).unwrap();
         assert!(trash_err.contains("同步 AI 标记失败"), "unexpected trash err: {trash_err}");
@@ -2155,7 +2288,7 @@ mod suite {
 
         let mut moved = MovedSince::default();
         std::fs::rename(&sub, &renamed).unwrap();
-        moved.push(&moves_of(&sub, &renamed), &treeops::CaseTwins::default());
+        moved.push(&moves_of(&sub, &renamed), &no_twins());
         let make = crate::indexview::MissingMake::Folder(Some((index_name.to_string(), "# Sub\n".to_string())));
         let made = crate::indexview::missing_entry_write(&dir, &sub, "Sub", make, &moved);
         let crate::indexview::MissingCreated::Done { path, created } = made else {
@@ -2241,7 +2374,7 @@ mod suite {
         // Chapter moved from library A to B while the create waited.
         std::fs::rename(&chapter, &moved_chapter).unwrap();
         let mut moved = MovedSince::default();
-        moved.push(&moves_of(&chapter, &moved_chapter), &treeops::CaseTwins::default());
+        moved.push(&moves_of(&chapter, &moved_chapter), &no_twins());
         moved.set_roots(vec![lib_a.clone(), lib_b.clone()]);
         let (index_now, folder_now, made) = crate::indexview::new_page_write(
             Some(lib_a.clone()),
@@ -2280,7 +2413,7 @@ mod suite {
     #[test]
     fn open_note_forgets_saved_identity_when_a_tree_rewrite_changes_its_file() {
         let changed = |p: &str, moves: &[(String, String)], keys: &std::collections::HashSet<String>| {
-            open_note_identity_changed(p, &treeops::CaseTwins::default().moved_path(p, moves), keys)
+            open_note_identity_changed(p, &no_twins().moved_path(p, moves), keys)
         };
         let moves = vec![("/lib/A".to_string(), "/lib/B/A".to_string())];
         let rewritten: std::collections::HashSet<String> =
@@ -2509,7 +2642,7 @@ mod suite {
         let mut remaining = batch;
         remaining.links = true;
         let incomplete = |undo| treeops::BatchError::Incomplete {
-            message: "rollback".into(), undo, moves: Vec::new(), case_twins: Default::default(),
+            message: "rollback".into(), undo, moves: Vec::new(), case_twins: no_twins(),
         };
         assert!(q.apply_batch_error(incomplete(Some(Box::new(remaining.clone())))).1);
         assert_eq!(q.last_move(), Some(&remaining));
@@ -2546,7 +2679,7 @@ mod suite {
                 message: "rollback".into(),
                 undo: None,
                 moves: vec![(from, to.clone())],
-                case_twins: treeops::CaseTwins::default().with(&dir, "folder"),
+                case_twins: no_twins().with(&dir, "folder"),
             }, window, cx);
             assert_eq!(s.recent.entries, [recent(to.join("A.md")), recent(dir.join("Restored.md"))]);
             for (ed, expected) in tabs {

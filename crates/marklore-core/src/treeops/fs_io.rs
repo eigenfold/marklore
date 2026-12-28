@@ -94,13 +94,12 @@ pub struct TextPatchEdit {
 
 /// What a tree create or trash did to its folder's index: a patch for the
 /// index's open draft, or the index file rewritten on disk (an open copy's
-/// saved identity is then stale).
+/// saved identity is then stale) and which open spellings of it are other
+/// files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParentIndexChange {
     pub draft: Option<DraftPatch>,
-    pub rewritten: Option<PathBuf>,
-    /// Read with `rewritten`: which open spellings of it are other files.
-    pub twins: CaseTwins,
+    pub rewritten: Option<(PathBuf, CaseTwins)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2750,14 +2749,6 @@ pub fn create_index(root: &Path, folder: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// `CaseTwins::read` of a rewritten index under the name its folder lists:
-/// `find_index_file` may give `_目录.md` where case is ignored and the disk
-/// spells it `_目录.MD`, which must not count as a twin of itself. Create and
-/// trash name the index that way when they select it (`lookup_spelling`).
-pub(super) fn index_twins(idx_path: &Path) -> CaseTwins {
-    CaseTwins::read([disk_spelling(idx_path)])
-}
-
 /// `path` with its last name as its folder lists it: that name if listed,
 /// else the entry equal to it up to letter case.
 pub(super) fn disk_spelling(path: &Path) -> PathBuf {
@@ -2877,8 +2868,7 @@ pub(super) fn rewrite_selected_index(
     let written = rewrite_file_from_read(&on_disk, backups, read, change)?;
     Ok(written.map(|_| ParentIndexChange {
         draft: None,
-        twins: index_twins(&on_disk),
-        rewritten: Some(on_disk),
+        rewritten: Some((on_disk.clone(), CaseTwins::read_present([&on_disk]))),
     }))
 }
 

@@ -346,7 +346,7 @@ pub(crate) mod tests {
             shell
                 .update(cx, |s, _, cx| {
                     let mut tree = crate::tree::Tree::new(lib_roots, cx);
-                    tree.refresh_all(&[], cx);
+                    tree.refresh_all(cx);
                     s.tree = Some(tree);
                     if watch_disk {
                         s.follow_disk(cx);

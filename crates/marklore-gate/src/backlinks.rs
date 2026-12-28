@@ -28,6 +28,7 @@ use marklore_core::backlinks::{
 };
 use marklore_core::edit::{Flat, TextPath};
 use marklore_core::model::RawKind;
+use marklore_core::treeops::CaseTwins;
 use marklore_core::{Block, Document, Inline};
 use marklore_index::paths::path_key as index_path_key;
 use marklore_index::store::{Loaded, Note, Store, load_notes};
@@ -938,8 +939,8 @@ impl LibraryIndex {
         store_link_targets(&store_read(&self.core.store), from)
     }
 
-    pub fn record_renames(&mut self, moves: &[(PathBuf, PathBuf)]) {
-        self.renames.record(moves);
+    pub fn record_renames(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) {
+        self.renames.record(moves, twins);
     }
 
     pub(crate) fn repair_options_for_dialog(

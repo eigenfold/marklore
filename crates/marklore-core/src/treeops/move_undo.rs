@@ -33,9 +33,10 @@ pub(super) fn prepare_move_link_rewrites(
     disk_writes: &mut Vec<PreparedDiskWrite>,
 ) -> Result<HashSet<String>, String> {
     let mut rewritten_drafts = HashSet::new();
+    let twins = CaseTwins::read_present(moves_str.iter().map(|(from, _)| from));
     for note in all_notes {
         let orig_str = note.to_string_lossy().into_owned();
-        let now_str = moved_path_of(&orig_str, moves_str);
+        let now_str = twins.moved_path(&orig_str, moves_str);
         let now_path = PathBuf::from(&now_str);
         let orig_key = path_key(&orig_str);
         let is_idx = is_index_path(&now_path);
@@ -46,9 +47,9 @@ pub(super) fn prepare_move_link_rewrites(
                 .map(|(_, _, cur)| cur.as_str())
                 .unwrap_or(dtext.as_str());
             let res = if is_idx {
-                rewrite_links_preserving_eol(base, &now_str, &orig_str, moves_str, &[])
+                rewrite_links_preserving_eol(base, &now_str, &orig_str, moves_str, &twins, &[])
             } else {
-                rewrite_links(base, &now_str, &orig_str, moves_str, &[])
+                rewrite_links(base, &now_str, &orig_str, moves_str, &twins, &[])
             };
             if res.count > 0 {
                 rewritten_drafts.insert(now_key.clone());
@@ -61,9 +62,9 @@ pub(super) fn prepare_move_link_rewrites(
         } else {
             upsert_prepared_disk_write(disk_writes, &note, now_path, None, true, is_idx, |t| {
                 let res = if is_idx {
-                    rewrite_links_preserving_eol(t, &now_str, &orig_str, moves_str, &[])
+                    rewrite_links_preserving_eol(t, &now_str, &orig_str, moves_str, &twins, &[])
                 } else {
-                    rewrite_links(t, &now_str, &orig_str, moves_str, &[])
+                    rewrite_links(t, &now_str, &orig_str, moves_str, &twins, &[])
                 };
                 (res.count > 0).then_some(res.text)
             })?;
@@ -393,6 +394,8 @@ pub(super) fn build_draft_undos(
         .rev()
         .map(|(f, t)| (t.to_string_lossy().into_owned(), f.to_string_lossy().into_owned()))
         .collect();
+    // Nothing has moved yet: what stands at a new place now is another file.
+    let twins = CaseTwins::read(back_str.iter().map(|(to, _)| to));
     let mut out = Vec::with_capacity(draft_patches.len());
     for patch in draft_patches {
         let before_bytes = patch.base_text.as_bytes();
@@ -401,7 +404,7 @@ pub(super) fn build_draft_undos(
         let after_bytes = patch.text.as_bytes();
         let after_backup = backups::backup(backups, &patch.path, after_bytes)
             .map_err(|e| tf!("无法备份“{name}”，未改动：{e}", name => file_label(&patch.path), e => e))?;
-        let orig_path = PathBuf::from(moved_path_of(&patch.path.to_string_lossy(), &back_str));
+        let orig_path = PathBuf::from(twins.moved_path(&patch.path.to_string_lossy(), &back_str));
         out.push(DraftUndoRecord {
             path: patch.path.clone(),
             before: backups::sha256_hex(before_bytes),
@@ -1110,6 +1113,7 @@ pub(super) fn rollback_undo(
     done_moves: &[DoneMoveEntry],
     restored_disk: &[RestoredDiskEntry],
     back_str: &[(String, String)],
+    twins: &CaseTwins,
     batch: &mut UndoBatch,
 ) -> RollbackReport {
     let mut report = RollbackReport::default();
@@ -1157,14 +1161,14 @@ pub(super) fn rollback_undo(
         }
     }
     for rec in &mut batch.draft_undos {
-        let now_str = moved_path_of(&rec.path.to_string_lossy(), back_str);
+        let now_str = twins.moved_path(&rec.path.to_string_lossy(), back_str);
         let now_path = Path::new(&now_str);
         if let Some((_, new_id)) = rolled_back_ids.iter().find(|(p, _)| same_path_ci(p, now_path)) {
             rec.saved_id = new_id.clone();
         }
     }
     for rec in &mut batch.writes {
-        let now_str = moved_path_of(&rec.path.to_string_lossy(), back_str);
+        let now_str = twins.moved_path(&rec.path.to_string_lossy(), back_str);
         let now_path = Path::new(&now_str);
         if let Some((_, new_id)) = rolled_back_ids.iter().find(|(p, _)| same_path_ci(p, now_path)) {
             rec.after_id = new_id.clone();
@@ -1265,6 +1269,7 @@ pub(super) fn undo_last_move_with_replacer(
         .rev()
         .map(|(f, t)| (t.to_string_lossy().into_owned(), f.to_string_lossy().into_owned()))
         .collect();
+    let twins = CaseTwins::read_present(all_back_str.iter().map(|(from, _)| from));
 
     let inactive_back: Vec<(String, String)> = move_steps
         .iter()
@@ -1285,13 +1290,13 @@ pub(super) fn undo_last_move_with_replacer(
         if backups::sha256_hex(&saved_bytes) != rec.before {
             return Err(tf!("无法撤销：“{name}”的备份内容不一致，未改动任何文件", name => name).into());
         }
-        let now_str = moved_path_of(&rec.path.to_string_lossy(), &all_back_str);
+        let now_str = twins.moved_path(&rec.path.to_string_lossy(), &all_back_str);
         let now_path = PathBuf::from(&now_str);
         let draft_match = drafts
             .get(&path_key(&rec.path.to_string_lossy()))
             .or_else(|| drafts.get(&path_key(&now_str)));
         if let Some(dtext) = draft_match {
-            let cur_disk_path = PathBuf::from(moved_path_of(&rec.path.to_string_lossy(), &inactive_back));
+            let cur_disk_path = PathBuf::from(twins.moved_path(&rec.path.to_string_lossy(), &inactive_back));
             let expected_id = rec.saved_id.as_ref().or(rec.file_id.as_ref());
             if expected_id.is_none() || path_identity(&cur_disk_path).as_ref() != expected_id {
                 let label = file_label(&now_path);
@@ -1359,7 +1364,7 @@ pub(super) fn undo_last_move_with_replacer(
             continue;
         }
         if let Err(e) = relocate_path_checked(from, to, exp_id.as_ref()) {
-            let rb = rollback_undo(&done, &[], &all_back_str, batch);
+            let rb = rollback_undo(&done, &[], &all_back_str, &twins, batch);
             return Err(if rb.is_clean() { e.into() } else { rb.undo_error(from, &e) });
         }
         done.push(DoneMoveEntry {
@@ -1388,7 +1393,7 @@ pub(super) fn undo_last_move_with_replacer(
     let mut disk_rewrites: Vec<(PathBuf, String, String)> = Vec::new();
     let mut notices = Vec::new();
     for rec in batch.writes.iter().rev() {
-        let now_str = moved_path_of(&rec.path.to_string_lossy(), &all_back_str);
+        let now_str = twins.moved_path(&rec.path.to_string_lossy(), &all_back_str);
         let now_path = PathBuf::from(&now_str);
         let now_key = path_key(&now_str);
         if draft_undo_disk_keys.contains(&now_key) {
@@ -1462,7 +1467,7 @@ pub(super) fn undo_last_move_with_replacer(
                 }
             }
             RestoreFileResult::Failed(err) => {
-                let rb = rollback_undo(&done, &restored_disk, &all_back_str, batch);
+                let rb = rollback_undo(&done, &restored_disk, &all_back_str, &twins, batch);
                 return Err(rb.undo_error(&now_path, &err));
             }
         }
@@ -1506,7 +1511,7 @@ pub(super) fn undo_last_move_with_replacer(
                         restored_paths.push(now_path);
                     }
                     Err(err) => {
-                        let rb = rollback_undo(&done, &restored_disk, &all_back_str, batch);
+                        let rb = rollback_undo(&done, &restored_disk, &all_back_str, &twins, batch);
                         return Err(rb.undo_error(&now_path, &err));
                     }
                 }

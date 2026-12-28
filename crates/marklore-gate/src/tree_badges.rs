@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use gpui::Context;
 use marklore_core::backlinks::{is_within, path_key, same_path};
 use marklore_core::library::{self, IndexLink};
+use marklore_core::treeops::CaseTwins;
 
 use super::{FolderRows, Row, Tree, find_folder_rows_in};
 use crate::shell::Shell;
@@ -603,11 +604,11 @@ impl Tree {
 
     /// A row that only moved is selected again when `moves` come after the
     /// listing it was missing from.
-    pub(super) fn reselect_moved(&mut self, moves: &[(String, String)]) {
+    pub(super) fn reselect_moved(&mut self, moves: &[(String, String)], twins: &CaseTwins) {
         let moved = self.selected_place.replaced.as_ref().filter(|(gone, instead)| {
             let gone = gone.to_string_lossy().into_owned();
             self.selected_row.as_ref() == Some(instead)
-                && marklore_core::treeops::moved_path_of(&gone, moves) != gone
+                && twins.moved_path(&gone, moves) != gone
         });
         if let Some(gone) = moved.map(|(gone, _)| gone.clone()) {
             self.selected_row = Some(gone);
@@ -888,16 +889,16 @@ impl Tree {
         self.reveal_unlisted_in_folder(parent, item)
     }
 
-    pub(super) fn remap_unlisted(&mut self, moves_str: &[(String, String)]) {
+    pub(super) fn remap_unlisted(&mut self, moves_str: &[(String, String)], twins: &CaseTwins) {
         self.unlisted_open = self
             .unlisted_open
             .iter()
-            .map(|p| PathBuf::from(marklore_core::treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .map(|p| PathBuf::from(twins.moved_path(&p.to_string_lossy(), moves_str)))
             .collect();
         self.unlisted_closed = self
             .unlisted_closed
             .iter()
-            .map(|p| PathBuf::from(marklore_core::treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .map(|p| PathBuf::from(twins.moved_path(&p.to_string_lossy(), moves_str)))
             .collect();
     }
 

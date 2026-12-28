@@ -28,15 +28,27 @@ pub fn is_under(p: &str, folder: &str) -> bool {
 /// Entries whose path equals that of a moved or trashed entry, or of a
 /// folder above it, up to letter case but that are distinct on disk (a
 /// case-sensitive folder): `(path_key of their folder, exact name)`. Read on
-/// the tree worker right after the operation committed (`read`), so
-/// matching later (`under`, `moved_path`) never touches the disk. A path
-/// spelled with other letter case follows the move or trash unless one of
-/// its differing components names such an entry: where case is ignored there
-/// is none, and the spelling meant the moved entry itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// the thread that moved or trashed them, so matching later (`under`,
+/// `moved_path`) never touches the disk. A path spelled with other letter
+/// case follows the move or trash unless one of its differing components
+/// names such an entry: where case is ignored there is none, and the
+/// spelling meant the moved entry itself.
+///
+/// Which paths go along with a move is asked here only. There is no value
+/// for "nobody looked": where nothing moved, `read` of no entries has
+/// nothing to look at.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseTwins(Vec<(String, String)>);
 
 impl CaseTwins {
+    /// `read` for entries that are still there: one named with other letter
+    /// case than its folder lists is no twin of itself.
+    pub(super) fn read_present<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>) -> Self {
+        Self::read(entries.into_iter().map(|entry| super::fs_io::disk_spelling(entry.as_ref())))
+    }
+
+    /// The twins of `entries` that are gone from their places: moved,
+    /// trashed or missing.
     pub fn read<P: AsRef<Path>>(entries: impl IntoIterator<Item = P>) -> Self {
         let mut twins = Vec::new();
         let mut asked = HashSet::new();
@@ -78,63 +90,50 @@ impl CaseTwins {
         self
     }
 
+    /// These twins and those of other moves.
+    pub fn extend(&mut self, other: &Self) {
+        self.0.extend_from_slice(&other.0);
+    }
+
     /// Whether `p` names something at or inside `folder` on disk.
     pub fn under(&self, p: &str, folder: &str) -> bool {
-        if !is_under(p, folder) {
-            return false;
-        }
-        let mut above = std::path::PathBuf::new();
-        for (pc, fc) in Path::new(p).components().zip(Path::new(folder).components()) {
-            if pc != fc
-                && let std::path::Component::Normal(name) = pc
-            {
-                let (key, name) = (path_key(&above.to_string_lossy()), name.to_string_lossy());
-                if self.0.iter().any(|(k, n)| *k == key && *n == name) {
-                    return false;
-                }
-            }
-            above.push(fc);
-        }
-        true
+        self.reaches(&split_path(p), &split_path(folder))
     }
 
-    /// `moved_path_of` with only the moves `p` was `under`.
+    /// Where `p` is after `moves`: it goes along with the move of itself or
+    /// of the nearest folder above it.
     pub fn moved_path(&self, p: &str, moves: &[(String, String)]) -> String {
-        let own: Vec<(String, String)> = moves.iter().filter(|(from, _)| self.under(p, from)).cloned().collect();
-        moved_path_of(p, &own)
-    }
-}
-
-pub fn moved_path_of(p: &str, moves: &[(String, String)]) -> String {
-    let target = split_path(p);
-    let mut sorted: Vec<(&str, &str)> = moves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-    sorted.sort_by(|a, b| split_path(b.0).parts.len().cmp(&split_path(a.0).parts.len()));
-    for (from, to) in sorted {
-        let source = split_path(from);
-        if source.root.to_lowercase() != target.root.to_lowercase()
-            || source.parts.len() > target.parts.len()
-            || source
-                .parts
-                .iter()
-                .zip(target.parts.iter())
-                .any(|(a, b)| a.to_lowercase() != b.to_lowercase())
-        {
-            continue;
-        }
-        let rest = &target.parts[source.parts.len()..];
+        let target = split_path(p);
+        let moves: Vec<(SplitPath, &str)> = moves.iter().map(|(from, to)| (split_path(from), to.as_str())).collect();
+        let Some((from, to)) = self.taken_by(&target, &moves) else {
+            return p.to_string();
+        };
+        let rest = &target.parts[from.parts.len()..];
         if rest.is_empty() {
             return to.to_string();
         }
-        let sep = if to.contains('\\') || (!to.contains('/') && p.contains('\\')) {
-            '\\'
-        } else {
-            '/'
-        };
-        let base = to.trim_end_matches(['\\', '/']);
-        let joined = rest.join(&sep.to_string());
-        return format!("{base}{sep}{joined}");
+        let sep = if to.contains('\\') || (!to.contains('/') && p.contains('\\')) { "\\" } else { "/" };
+        format!("{}{sep}{}", to.trim_end_matches(['\\', '/']), rest.join(sep))
     }
-    p.to_string()
+
+    fn reaches(&self, p: &SplitPath, folder: &SplitPath) -> bool {
+        p.root.to_lowercase() == folder.root.to_lowercase()
+            && p.parts.len() >= folder.parts.len()
+            && folder.parts.iter().zip(&p.parts).enumerate().all(|(i, (moved, named))| {
+                moved == named
+                    || moved.to_lowercase() == named.to_lowercase() && {
+                        let above = SplitPath { root: folder.root.clone(), parts: folder.parts[..i].to_vec() };
+                        let key = join_split(&above).to_lowercase();
+                        !self.0.iter().any(|(k, n)| *k == key && n == named)
+                    }
+            })
+    }
+
+    /// The move that takes `p` along: of those of `p` or of a folder above
+    /// it, the one deepest down (the first of two moves of one entry).
+    fn taken_by<'m, T>(&self, p: &SplitPath, moves: &'m [(SplitPath, T)]) -> Option<&'m (SplitPath, T)> {
+        moves.iter().rev().filter(|(from, _)| self.reaches(p, from)).max_by_key(|(from, _)| from.parts.len())
+    }
 }
 
 pub(super) struct LinkStyle {
@@ -690,12 +689,14 @@ pub(crate) fn find_destinations(text: &str) -> Vec<DestMatch> {
 
 /// `raw` as it reads after `moves`; `moved_to` is the note's new folder when
 /// the note itself moved (callers compare the folders once per note).
-pub(crate) fn rewrite_destination(
+#[allow(clippy::too_many_arguments)]
+fn rewrite_destination(
     raw: &str,
     kind: DestKind,
     old_dir: &SplitPath,
     moved_to: Option<&SplitPath>,
     moves: &[(SplitPath, SplitPath)],
+    twins: &CaseTwins,
     anchors: &HashMap<String, &AnchorMove>,
     self_key: &str,
 ) -> Option<String> {
@@ -729,20 +730,10 @@ pub(crate) fn rewrite_destination(
         return Some(if angle { format!("<{next}>") } else { next });
     }
     let resolved = link.under(old_dir)?;
-    let mapped = moves.iter().find_map(|(from, to)| {
-        if from.root.to_lowercase() != resolved.root.to_lowercase()
-            || from.parts.len() > resolved.parts.len()
-            || from
-                .parts
-                .iter()
-                .zip(resolved.parts.iter())
-                .any(|(a, b)| a.to_lowercase() != b.to_lowercase())
-        {
-            return None;
-        }
+    let mapped = twins.taken_by(&resolved, moves).map(|(from, to)| {
         let mut parts = to.parts.clone();
-        parts.extend(resolved.parts[from.parts.len()..].iter().cloned());
-        Some(SplitPath { root: to.root.clone(), parts })
+        parts.extend_from_slice(&resolved.parts[from.parts.len()..]);
+        SplitPath { root: to.root.clone(), parts }
     });
     let dest_split = mapped.as_ref().unwrap_or(&resolved);
     let after = new_suffix((!anchors.is_empty()).then(|| path_key(&join_split(dest_split))).as_deref());
@@ -876,33 +867,50 @@ pub fn rewrite_links_preserving_eol(
     file: &str,
     from: &str,
     moves: &[(String, String)],
+    twins: &CaseTwins,
     anchors: &[AnchorMove],
 ) -> RewriteResult {
     if !raw.contains('\r') {
-        return rewrite_links(raw, file, from, moves, anchors);
+        return rewrite_links(raw, file, from, moves, twins, anchors);
     }
-    let res = rewrite_links(&raw.replace("\r\n", "\n").replace('\r', "\n"), file, from, moves, anchors);
+    let res = rewrite_links(&raw.replace("\r\n", "\n").replace('\r', "\n"), file, from, moves, twins, anchors);
     if res.count == 0 {
         return RewriteResult { text: raw.to_string(), count: 0 };
     }
     RewriteResult { text: restore_line_endings(raw, &res.text), count: res.count }
 }
 
+/// `try_rewrite_links`; a note it refuses is left as it is.
 pub fn rewrite_links(
     text: &str,
     file: &str,
     from: &str,
     moves: &[(String, String)],
+    twins: &CaseTwins,
     anchors: &[AnchorMove],
 ) -> RewriteResult {
+    try_rewrite_links(text, file, from, moves, twins, anchors)
+        .unwrap_or_else(|| RewriteResult { text: text.to_string(), count: 0 })
+}
+
+/// The links of `text`, the note `file` that was `from`, as they read after
+/// `moves` (`desktop/link-rewrite.mjs::rewriteLinks`); None when two edits
+/// overlap (a link inside another's destination).
+pub(crate) fn try_rewrite_links(
+    text: &str,
+    file: &str,
+    from: &str,
+    moves: &[(String, String)],
+    twins: &CaseTwins,
+    anchors: &[AnchorMove],
+) -> Option<RewriteResult> {
     let old_dir = dir_of(from);
     let new_dir = dir_of(file);
     let moved_to = (path_key(&join_split(&old_dir)) != path_key(&join_split(&new_dir))).then_some(&new_dir);
-    let mut parsed_moves: Vec<(SplitPath, SplitPath)> = moves
+    let parsed_moves: Vec<(SplitPath, SplitPath)> = moves
         .iter()
         .map(|(a, b)| (split_path(a), split_path(b)))
         .collect();
-    parsed_moves.sort_by(|a, b| b.0.parts.len().cmp(&a.0.parts.len()));
     let anchor_map: HashMap<String, &AnchorMove> =
         anchors.iter().map(|a| (path_key(&a.file), a)).collect();
     let self_key = path_key(file);
@@ -912,16 +920,10 @@ pub fn rewrite_links(
     for dest in dests {
         let raw = &text[dest.from..dest.to];
         if let Some(insert) =
-            rewrite_destination(raw, dest.kind, &old_dir, moved_to, &parsed_moves, &anchor_map, &self_key)
+            rewrite_destination(raw, dest.kind, &old_dir, moved_to, &parsed_moves, twins, &anchor_map, &self_key)
         {
             edits.push((dest.from, dest.to, insert));
         }
     }
-    let count = edits.len();
-    // Two edits over one place (a link inside another's destination): the
-    // note is left as it is.
-    match splice_byte_edits(text, edits) {
-        Some(out) => RewriteResult { text: out, count },
-        None => RewriteResult { text: text.to_string(), count: 0 },
-    }
+    Some(RewriteResult { count: edits.len(), text: splice_byte_edits(text, edits)? })
 }

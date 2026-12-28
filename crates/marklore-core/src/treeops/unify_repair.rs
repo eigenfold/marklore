@@ -292,7 +292,7 @@ pub(super) fn execute_unify_with_undo_hook(
         return Ok((
             OpOutcome {
                 target_path: plan.folder,
-                case_twins: CaseTwins::default(),
+                case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
                 rewritten_paths: Vec::new(),
                 rewritten_count: 0,
@@ -358,11 +358,12 @@ pub(super) fn execute_unify_with_undo_hook(
     for dir in &folder_order {
         let Some(idx_path) = find_index_file(dir) else { continue };
         let changes = &by_folder[dir];
+        let twins = CaseTwins::read_present(changes.iter().map(|change| &change.path));
         let apply_ops = |text: &str| -> Option<String> {
             let mut cur = text.to_string();
             for change in changes {
                 let next = if let Some(to) = &change.to {
-                    rename_in_index(&cur, &change.name, to, Some(&change.title))
+                    rename_in_index(&cur, dir, &change.name, to, &twins, Some(&change.title))
                 } else {
                     let parsed = parse_index(&cur);
                     entry_of(&parsed, &change.name)
@@ -666,13 +667,15 @@ pub(super) fn relocate_index_text(
     let idx_dir = path_key(&join_split(&dir_of(&idx_s)));
     let in_folder = path_key(&join_split(&dir_of(&to_s))) == idx_dir
         && path_key(&join_split(&dir_of(target_str))) == idx_dir;
-    if in_folder {
+    // The entry names a file that is gone, whatever stands beside it.
+    let twins = CaseTwins::read([target_str]);
+    if let Some(folder) = index_file.parent().filter(|_| in_folder) {
         let from_name = split_path(target_str).parts.pop().unwrap_or_default();
         let to_name = split_path(&to_s).parts.pop().unwrap_or_default();
-        rename_in_index(text, &from_name, &to_name, None)
+        rename_in_index(text, folder, &from_name, &to_name, &twins, None)
     } else {
         let moves = vec![(target_str.to_string(), to_s.into_owned())];
-        let res = rewrite_links(text, &idx_s, &idx_s, &moves, &[]);
+        let res = rewrite_links(text, &idx_s, &idx_s, &moves, &twins, &[]);
         (res.count > 0 && res.text != text).then_some(res.text)
     }
 }
@@ -735,7 +738,7 @@ pub fn apply_index_repair(
         return Ok((
             OpOutcome {
                 target_path,
-                case_twins: CaseTwins::default(),
+                case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
                 rewritten_paths: Vec::new(),
                 rewritten_count: 0,
@@ -781,7 +784,7 @@ pub fn apply_index_repair(
         return Ok((
             OpOutcome {
                 target_path: index_file.to_path_buf(),
-                case_twins: CaseTwins::default(),
+                case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
                 rewritten_paths: Vec::new(),
                 rewritten_count: 0,
@@ -818,7 +821,7 @@ pub fn apply_index_repair(
     Ok((
         OpOutcome {
             target_path: index_file.to_path_buf(),
-            case_twins: CaseTwins::default(),
+            case_twins: CaseTwins::read::<&Path>([]),
             moves: Vec::new(),
             rewritten_paths,
             rewritten_count,

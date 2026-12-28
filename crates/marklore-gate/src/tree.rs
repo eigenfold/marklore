@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UniformListScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{is_en, t, tf};
 use marklore_core::library::{self, Entry};
-use marklore_core::treeops::{self, DropPlace, IndexEdit};
+use marklore_core::treeops::{self, CaseTwins, DropPlace, IndexEdit};
 
 use crate::editor::OpenDisposition;
 use crate::icons::{self, Icon};
@@ -659,49 +659,49 @@ impl Tree {
         if self.outside.as_deref() == next { return false; }
         self.outside = next.map(Path::to_owned);
         self.outside_folded = false;
-        self.refresh_all(&[], cx);
+        self.refresh_all(cx);
         true
     }
 
-    fn remap_paths(&mut self, moves_str: &[(String, String)]) {
+    fn remap_paths(&mut self, moves_str: &[(String, String)], twins: &CaseTwins) {
         self.expanded = self
             .expanded
             .iter()
-            .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .map(|p| PathBuf::from(twins.moved_path(&p.to_string_lossy(), moves_str)))
             .collect();
         self.folded_pages = self
             .folded_pages
             .iter()
-            .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .map(|p| PathBuf::from(twins.moved_path(&p.to_string_lossy(), moves_str)))
             .collect();
-        self.remap_unlisted(moves_str);
-        self.reselect_moved(moves_str);
+        self.remap_unlisted(moves_str, twins);
+        self.reselect_moved(moves_str, twins);
         if let Some(sel) = self.selected_row.take() {
-            self.selected_row = Some(PathBuf::from(treeops::moved_path_of(
+            self.selected_row = Some(PathBuf::from(twins.moved_path(
                 &sel.to_string_lossy(),
                 moves_str,
             )));
         }
         if let Some(sel) = self.selected_unlisted.take() {
-            self.selected_unlisted = Some(PathBuf::from(treeops::moved_path_of(
+            self.selected_unlisted = Some(PathBuf::from(twins.moved_path(
                 &sel.to_string_lossy(),
                 moves_str,
             )));
         }
         if let Some(folder) = self.focused_folder.take() {
-            self.focused_folder = Some(PathBuf::from(treeops::moved_path_of(
+            self.focused_folder = Some(PathBuf::from(twins.moved_path(
                 &folder.to_string_lossy(),
                 moves_str,
             )));
         }
         if let Some(editing) = self.editing.as_mut() {
-            editing.remap(moves_str);
+            editing.remap(moves_str, twins);
         }
         let old_children = std::mem::take(&mut self.children);
         for (dir, mut rows) in old_children {
-            let next_dir = PathBuf::from(treeops::moved_path_of(&dir.to_string_lossy(), moves_str));
+            let next_dir = PathBuf::from(twins.moved_path(&dir.to_string_lossy(), moves_str));
             for entry in rows.entries.iter_mut().chain(rows.extra_notes.iter_mut()) {
-                let next = PathBuf::from(treeops::moved_path_of(&entry.path.to_string_lossy(), moves_str));
+                let next = PathBuf::from(twins.moved_path(&entry.path.to_string_lossy(), moves_str));
                 if next != entry.path {
                     if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
                         if entry.label == entry.name {
@@ -715,24 +715,24 @@ impl Tree {
             rows.child_indexes = rows
                 .child_indexes
                 .into_iter()
-                .map(|(k, v)| (PathBuf::from(treeops::moved_path_of(&k.to_string_lossy(), moves_str)), v))
+                .map(|(k, v)| (PathBuf::from(twins.moved_path(&k.to_string_lossy(), moves_str)), v))
                 .collect();
             rows.listed_folders = rows
                 .listed_folders
                 .into_iter()
-                .map(|k| PathBuf::from(treeops::moved_path_of(&k.to_string_lossy(), moves_str)))
+                .map(|k| PathBuf::from(twins.moved_path(&k.to_string_lossy(), moves_str)))
                 .collect();
             self.children.insert(next_dir, rows);
         }
     }
 
-    pub(crate) fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    pub(crate) fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) -> Vec<PathBuf> {
         if moves.is_empty() {
             return Vec::new();
         }
         for (f, t) in moves {
             let step = [(f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned())];
-            self.remap_paths(&step);
+            self.remap_paths(&step, twins);
         }
         self.show_edited_row();
         self.rebuild();
@@ -799,14 +799,17 @@ impl Tree {
         }
     }
 
-    pub fn refresh_all(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Shell>) {
-        if !moves.is_empty() {
-            let moves_str: Vec<(String, String)> = moves
-                .iter()
-                .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
-                .collect();
-            self.remap_paths(&moves_str);
-        }
+    /// `refresh_all` after `moves`, which the rows and folds follow first.
+    pub(crate) fn refresh_moved(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins, cx: &mut Context<Shell>) {
+        let moves_str: Vec<(String, String)> = moves
+            .iter()
+            .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
+            .collect();
+        self.remap_paths(&moves_str, twins);
+        self.refresh_all(cx);
+    }
+
+    pub fn refresh_all(&mut self, cx: &mut Context<Shell>) {
         self.retain_unlisted();
         let roots = &self.roots;
         let outside = self.outside.as_deref();
@@ -1722,7 +1725,7 @@ impl Shell {
     pub(crate) fn refresh_library_tree(&mut self, cx: &mut Context<Self>) {
         self.clear_library_search(cx);
         if let Some(tree) = self.tree.as_mut() {
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
         }
         cx.notify();
     }

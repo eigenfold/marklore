@@ -549,7 +549,7 @@ impl NotePeek {
         });
     }
 
-    pub(crate) fn on_paths_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+    pub(crate) fn on_paths_moved(&mut self, moves: &[(PathBuf, PathBuf)], twins: &treeops::CaseTwins, cx: &mut Context<Self>) {
         if moves.is_empty() {
             return;
         }
@@ -557,9 +557,9 @@ impl NotePeek {
             .iter()
             .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
             .collect();
-        self.history.follow_moves(&moves_str);
+        self.history.follow_moves(&moves_str, twins);
         if let Some((base, _)) = &mut self.href {
-            let moved = treeops::moved_path_of(&base.to_string_lossy(), &moves_str);
+            let moved = twins.moved_path(&base.to_string_lossy(), &moves_str);
             *base = PathBuf::from(moved);
         }
         // Drop cache entries whose paths moved so stale paths are never served.
@@ -573,7 +573,7 @@ impl NotePeek {
             return;
         };
         let old_s = cur.to_string_lossy().into_owned();
-        let next_s = treeops::moved_path_of(&old_s, &moves_str);
+        let next_s = twins.moved_path(&old_s, &moves_str);
         if next_s == old_s {
             return;
         }
