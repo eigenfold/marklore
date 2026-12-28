@@ -32,23 +32,33 @@ pub(super) fn aligned_table_box(frame: AnyElement, wrap: WrapAlign) -> AnyElemen
     d.child(frame).into_any_element()
 }
 
-/// What the editor adds to raw HTML: its texts take a selection, its folds open.
+/// What the editor adds to raw HTML: its texts take a selection.
 #[derive(Clone)]
 pub(crate) struct HtmlSelectCtx {
     pub(crate) editor: Entity<crate::editor::Editor>,
     pub(crate) raw_path: TextPath,
     pub(crate) paint_rev: u64,
-    pub(crate) active_details: Rc<Vec<usize>>,
-    pub(crate) fold_hits: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
+}
+
+/// What the editor adds to every raw block with folds: they open and close.
+#[derive(Clone)]
+pub(crate) struct RawFolds {
+    pub(crate) editor: Entity<crate::editor::Editor>,
+    pub(crate) raw_path: TextPath,
+    pub(crate) paint_rev: u64,
+    /// The folds around the caret.
+    pub(crate) active: Rc<Vec<usize>>,
+    pub(crate) hits: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
 }
 
 impl HtmlSelectCtx {
     /// The text `number` of `texts`; `None` for a line of images, which a
     /// selection passes over.
     fn text(&self, texts: &RawTexts, number: usize, style: &TextStyle, align: TextAlign) -> Option<TextBlock> {
-        let flat = Flat::clone(&texts.slots.get(number)?.flat);
+        let slot = texts.slots.get(number)?;
         let path = Document::raw_html_path(&self.raw_path, number);
-        Some(TextBlock::new(self.editor.clone(), path, style.clone()).with_flat(flat).aligned(align))
+        let text = TextBlock::new(self.editor.clone(), path, style.clone()).with_flat(Rc::clone(&slot.flat));
+        Some(text.with_fn_occ(slot.notes_in(&self.raw_path)).aligned(align))
     }
 }
 
@@ -92,28 +102,28 @@ impl RawHost<'_> {
     /// The fold at `path`, which the source opens or not.
     fn fold<'s>(&self, path: &TextPath, open: bool, style: &'s TextStyle) -> DetailsFrame<'s> {
         let number = self.texts.fold_at(self.raw_path, path);
-        let select = self.parts.html_select.as_ref().zip(number);
+        let folds = self.parts.folds.as_ref().zip(number);
         DetailsFrame {
             key: format!("fold:{}", self.math_id(path)),
             style,
             folded: number.map_or(!open, |number| !self.doc().html_details_is_open(self.raw_path, number, open)),
-            active: select.is_some_and(|(select, number)| select.active_details.contains(&number)),
-            on_toggle: select.map(|(select, number)| {
-                let select = select.clone();
+            active: folds.is_some_and(|(folds, number)| folds.active.contains(&number)),
+            on_toggle: folds.map(|(folds, number)| {
+                let folds = folds.clone();
                 let toggle: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                    select.editor.update(cx, |e, cx| {
-                        if !e.preview_hit_is_stale(select.paint_rev) {
-                            e.toggle_html_details(&select.raw_path, number, open, cx);
+                    folds.editor.update(cx, |e, cx| {
+                        if !e.preview_hit_is_stale(folds.paint_rev) {
+                            e.toggle_html_details(&folds.raw_path, number, open, cx);
                         }
                     });
                 });
                 toggle
             }),
-            marker_hits: select.and_then(|(select, _)| {
+            marker_hits: folds.and_then(|(folds, _)| {
                 let mut summary = path.clone();
                 summary.steps.push(Step::Details(0));
                 let (text, _) = self.text_at(&summary)?;
-                Some((select.fold_hits.clone(), Document::raw_html_path(self.raw_path, text)))
+                Some((folds.hits.clone(), Document::raw_html_path(self.raw_path, text)))
             }),
             motion: None,
             on_rows: None,
@@ -365,6 +375,14 @@ fn split_piece_by_hits<'a>(
         .collect()
 }
 
+/// What a hit in the caption of the image at `at` of its text puts behind the caption.
+fn caption_wash(hits: Option<&[(Vec<HitSpan>, bool)]>, at: usize) -> Option<Hsla> {
+    let in_caption = |spans: &[HitSpan]| spans.iter().any(|s| matches!(s, HitSpan::Atom { flat_at, .. } if *flat_at == at));
+    let mut hits = hits.unwrap_or(&[]).iter().filter(|(spans, _)| in_caption(spans)).map(|(_, current)| *current).peekable();
+    hits.peek()?;
+    Some(if hits.any(|current| current) { current_match_bg() } else { match_bg() })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_html_flow(
     flow: &[HtmlInline],
@@ -377,19 +395,18 @@ fn render_html_flow(
     flow_ix: usize,
 ) -> AnyElement {
     // Pure-image HTML line: single block image or side-by-side `.image-row`.
-    let mut only_imgs: Vec<(&std::sync::Arc<str>, &str, Option<&str>, Option<marklore_core::images::ImageWidth>)> = Vec::new();
-    let mut pure_images = true;
-    for node in flow {
-        match node {
-            HtmlInline::Img { src, alt, title, width } => only_imgs.push((src, alt, title.as_deref(), *width)),
-            HtmlInline::Text { text, .. } if text.trim().is_empty() => {}
-            _ => {
-                pure_images = false;
-                break;
+    if rawview::html_flow_is_pure_images(flow) {
+        let mut only_imgs = Vec::new();
+        let mut at = 0usize;
+        for node in flow {
+            if let HtmlInline::Img { src, alt, title, width } = node {
+                only_imgs.push((src, alt.as_str(), title.as_deref(), *width, caption_wash(hits, at)));
             }
+            at += match node {
+                HtmlInline::Text { text, .. } => text.len(),
+                HtmlInline::Img { .. } | HtmlInline::Break => ATOM.len_utf8(),
+            };
         }
-    }
-    if pure_images && !only_imgs.is_empty() {
         let for_image = |index| images.filter(|ctx| index != 0 && ctx.layout.is_some()).map(|ctx| {
             let mut ctx = ctx.clone();
             if let Some(layout) = ctx.layout.as_mut() {
@@ -397,7 +414,7 @@ fn render_html_flow(
             }
             ctx
         });
-        if only_imgs.len() > 1 && only_imgs.iter().all(|(_, _, _, w)| w.is_some()) {
+        if only_imgs.len() > 1 && only_imgs.iter().all(|(_, _, _, w, _)| w.is_some()) {
             // `.image-row`: `gap: 12px 1.9%`; each image the whole width
             // when the row is 420px or narrower.
             let room = f32::from(bx.room);
@@ -417,20 +434,20 @@ fn render_html_flow(
                 Align::Center | Align::None => row.justify_center(),
             };
             let preview = images.and_then(|ctx| ctx.hits.as_ref()?.row_preview(&ctx.layout.as_ref()?.line));
-            for (index, (src, alt, title, width)) in only_imgs.into_iter().enumerate() {
+            for (index, (src, alt, title, width, wash)) in only_imgs.into_iter().enumerate() {
                 let width = if stacked { Some(marklore_core::images::ImageWidth::Percent(100.0)) } else { width };
                 let width = preview.and_then(|(left, pair)| pair.get(index.checked_sub(left)?).copied())
                     .map(marklore_core::images::ImageWidth::Percent).or(width);
                 row = row.child(crate::images::render_html_image(
-                    src, alt, title, width, align, true, room, false, style, for_image(index).as_ref().or(images), (flow_ix, index),
+                    src, alt, title, wash, width, align, true, room, false, style, for_image(index).as_ref().or(images), (flow_ix, index),
                 ));
             }
             return row.into_any_element();
         }
         let mut col = div().w_full().flex().flex_col();
-        for (index, (src, alt, title, width)) in only_imgs.into_iter().enumerate() {
+        for (index, (src, alt, title, width, wash)) in only_imgs.into_iter().enumerate() {
             col = col.child(crate::images::render_html_image(
-                src, alt, title, width, align, false, f32::from(bx.room), bx.margins, style, for_image(index).as_ref().or(images), (flow_ix, index),
+                src, alt, title, wash, width, align, false, f32::from(bx.room), bx.margins, style, for_image(index).as_ref().or(images), (flow_ix, index),
             ));
         }
         return col.into_any_element();
@@ -479,7 +496,7 @@ fn render_html_flow(
                 cursor += ATOM.len_utf8();
                 wrap = flush_cluster(wrap, &mut cur_cluster);
                 wrap = wrap.child(crate::images::render_html_image(
-                    src, alt, None, *width, align, false, f32::from(bx.room), true, style, images, (flow_ix, cursor),
+                    src, alt, None, None, *width, align, false, f32::from(bx.room), true, style, images, (flow_ix, cursor),
                 ));
             }
             HtmlInline::Text {
@@ -606,9 +623,23 @@ fn render_html_span(
     el.child(text.to_string()).into_any_element()
 }
 
+#[cfg(all(test, feature = "shot"))]
+#[path = "html_tests.rs"]
+mod window_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hit_in_the_caption_of_an_image_is_washed_behind_that_caption_alone() {
+        let atom = |flat_at| vec![HitSpan::Atom { flat_at, sub: 0..2 }];
+        let hits = vec![(atom(0), false), (atom(4), false), (atom(4), true), (vec![HitSpan::Flat(3..4)], true)];
+        assert_eq!(caption_wash(Some(&hits), 0), Some(match_bg()));
+        assert_eq!(caption_wash(Some(&hits), 4), Some(current_match_bg()));
+        assert_eq!(caption_wash(Some(&hits), 3), None);
+        assert_eq!(caption_wash(None, 0), None);
+    }
 
     #[test]
     fn split_piece_ignores_mid_char_cjk_cuts() {

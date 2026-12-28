@@ -362,6 +362,50 @@ function collect_aliases(s, pub,    t, m, a, b) {
     }
   }
 }
+# The names a file gives to `Block` itself (`block_ty`, a pattern) and to its
+# kinds that hold content (`block_kind`), from a `use` or a `type`.
+function collect_block_names(s,    t, m, n, i, part, name, as) {
+  t = s
+  while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")([[:space:]]+as[[:space:]]+[A-Za-z_][A-Za-z0-9_]*|[[:space:]]*;)")) {
+    m = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+    name = ""
+    if (m ~ /[[:space:]]as[[:space:]]/) name = last_ident(m)
+    else if (s ~ /(^|[[:space:]])type[[:space:]]/) { name = s; sub(/^.*type[[:space:]]+/, "", name); name = first_ident(name) }
+    if (name != "" && name != "_") block_ty = block_ty "|" name
+  }
+  t = s
+  while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")::[[:space:]]*([{][^{}]*[}]|[*]|[A-Za-z_][A-Za-z0-9_]*([[:space:]]+as[[:space:]]+[A-Za-z_][A-Za-z0-9_]*)?)")) {
+    m = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+    sub(/^[^A-Za-z0-9_]/, "", m); sub(/^[A-Za-z0-9_]*::/, "", m); gsub(/[{}]/, "", m)
+    n = split(m, part, ",")
+    for (i = 1; i <= n; i++) {
+      name = trim(part[i])
+      if (name == "*") { for (as in BLOCK_KINDS) block_kind[as] = as; continue }
+      if (name == "") continue
+      as = last_ident(name); name = first_ident(name)
+      if (name == "self") { if (as != "self") block_ty = block_ty "|" as }
+      else if (name in BLOCK_KINDS) block_kind[as] = name
+    }
+  }
+}
+# A line without what its `matches!` calls ask, also where a call goes over lines.
+function without_matches(s,    out, i, n, c) {
+  out = ""
+  while (s != "") {
+    if (!asks) {
+      if (!match(s, /(^|[^A-Za-z0-9_])matches!\(/)) return out s
+      out = out substr(s, 1, RSTART + RLENGTH - 1); s = substr(s, RSTART + RLENGTH); asks = 1
+    }
+    n = length(s)
+    for (i = 1; i <= n && asks; i++) {
+      c = substr(s, i, 1)
+      if (c == "(") asks++
+      else if (c == ")") asks--
+    }
+    s = asks ? "" : ")" substr(s, i)
+  }
+  return out
+}
 function record_fn_ret(name, ret, pub,    k) {
   if (name == "") return
   k = (ret == "" ? "" : counted_type(ret))
@@ -558,6 +602,9 @@ BEGIN {
   PASS_METHODS = "^(clone|cloned|copied|as_ref|as_mut|as_deref|as_deref_mut|unwrap|unwrap_or|unwrap_or_else|expect|upgrade|borrow|borrow_mut|deref|deref_mut|ok|ok_or|ok_or_else|map_err|inspect|inspect_err)$"
   n = split("new default clone cloned copied read write entity update get get_mut from into try_from try_into borrow borrow_mut as_ref as_mut deref deref_mut open state build create load take unwrap", gm, " ")
   for (k = 1; k <= n; k++) generic_fn[gm[k]] = 1
+  n = split("List Quote Details Columns MathDisplay", bn, " ")
+  for (k = 1; k <= n; k++) BLOCK_KINDS[bn[k]] = 1
+  block_ty = "Block"
   n = split(galias, ga, " "); for (k = 1; k <= n; k++) if (ga[k] != "") alias[ga[k]] = 1
   n = split(gfnret, gf, " ")
   for (k = 1; k <= n; k++) {
@@ -568,7 +615,7 @@ BEGIN {
 }
 FNR == 1 {
   pass++; s_blk = 0; s_str = 0; s_raw = 0; in_use = 0; use_buf = ""; in_fn = 0; fn_ret_buf = ""
-  depth = 0; in_ed = 0; pend = 0; pend_let_var = ""; draw_on = 0
+  depth = 0; in_ed = 0; pend = 0; pend_let_var = ""; draw_on = 0; asks = 0
   for (x in bk) delete bk[x]
   for (x in cw_sh) delete cw_sh[x]
   if (mode == "scan") { for (x in alias) delete alias[x] }
@@ -590,12 +637,14 @@ FNR == 1 {
     use_buf = (use_buf == "" ? s : use_buf " " s)
     if (index(s, ";")) {
       if (mode == "scan" || pass == 1) collect_aliases(use_buf, use_pub)
+      if (mode != "scan" && pass == 1) collect_block_names(use_buf)
       use_buf = ""; in_use = 0
     }
   }
 }
 mode == "scan" || pass == 1 {
   if (!u) {
+    if (mode != "scan" && s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?type[[:space:]]/) collect_block_names(s)
     if (in_fn) {
       feed_fn(s)
     } else if (s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(const[[:space:]]+|async[[:space:]]+|unsafe[[:space:]]+|extern[[:space:]]+"[^"]*"[[:space:]]+)*fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) {
@@ -609,11 +658,12 @@ mode == "scan" || pass == 1 {
   }
   next
 }
-draws {
+draws && !u {
   # A function outside the owner that builds elements and tells two or more kinds
   # of block with content apart draws note blocks a second time; so does one that
   # shares out columns, and any use of the inks that only those blocks have.
-  # `matches!` only asks about an element that is drawn already.
+  # `matches!` only asks about an element that is drawn already: what stands in
+  # its brackets is not counted, the rest of the line is.
   if (!draw_on && s ~ /(^|[^A-Za-z0-9_])fn[[:space:]]+[A-Za-z_]/) {
     draw_on = 1; draw_open = 0; draw_depth = 0; draw_ui = 0; draw_cols = 0; draw_first = $0
     for (x in draw_kind) delete draw_kind[x]
@@ -621,11 +671,12 @@ draws {
   if (draw_on) {
     if (s ~ /(^|[^A-Za-z0-9_])div\(\)|AnyElement|IntoElement|into_any_element/) draw_ui = 1
     if (s ~ /columns::widths\(/) draw_cols = 1
-    t = s ~ /matches!\(/ ? "" : s
-    while (match(t, /Block::(List|Quote|Details|Columns|MathDisplay)([^A-Za-z0-9_]|$)/)) {
-      m = substr(t, RSTART + 7, RLENGTH - 7); t = substr(t, RSTART + RLENGTH)
-      draw_kind[first_ident(m)] = 1
+    asked = without_matches(s); t = asked
+    while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")::[A-Za-z_][A-Za-z0-9_]*")) {
+      m = last_ident(substr(t, RSTART, RLENGTH)); t = substr(t, RSTART + RLENGTH)
+      if (m in BLOCK_KINDS) draw_kind[m] = 1
     }
+    for (x in block_kind) if (asked ~ ("(^|[^A-Za-z0-9_:.])" x "([^A-Za-z0-9_]|$)")) draw_kind[block_kind[x]] = 1
     if (index(s, "{")) draw_open = 1
     draw_depth += braces(s)
     if (draw_open ? draw_depth <= 0 : s ~ /;[[:space:]]*$/) {

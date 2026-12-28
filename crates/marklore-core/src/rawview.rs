@@ -2009,6 +2009,9 @@ pub struct HtmlTextSlot {
     /// and how many of each came before it there (`FootnoteIndex`); `None`
     /// where the index counts none.
     pub notes: Option<(TextPath, Vec<(String, usize)>)>,
+    /// Whether the source holds this text; not so for the word shown for a
+    /// fold without a summary.
+    pub written: bool,
 }
 
 impl HtmlTextSlot {
@@ -2016,9 +2019,13 @@ impl HtmlTextSlot {
     /// many of each came before it there; `raw` is where its raw block lies.
     pub fn notes_in(&self, raw: &TextPath) -> (Option<TextPath>, Vec<(String, usize)>) {
         self.notes.as_ref().map_or_else(Default::default, |(place, before)| {
-            let steps = raw.steps.iter().chain(&place.steps).copied().collect();
-            (Some(TextPath { block: raw.block, steps, cell: place.cell }), before.clone())
+            (Some(path_of(raw, place)), before.clone())
         })
+    }
+
+    /// Where it is drawn; `raw` is where its raw block lies.
+    pub fn drawn_at(&self, raw: &TextPath) -> TextPath {
+        path_of(raw, &self.place)
     }
 }
 
@@ -2036,6 +2043,11 @@ pub struct RawTexts {
     places: HashMap<TextPath, usize>,
     /// The number of the fold at a place (`Document::html_details_is_open`).
     folds: HashMap<TextPath, usize>,
+}
+
+/// `place` in the raw block at `raw` as a path of the note.
+fn path_of(raw: &TextPath, place: &TextPath) -> TextPath {
+    TextPath { block: raw.block, steps: raw.steps.iter().chain(&place.steps).copied().collect(), cell: place.cell }
 }
 
 /// `path` as steps from the raw block at `raw`, which holds it.
@@ -2062,6 +2074,10 @@ impl RawTexts {
     /// The number of the fold at `path`, which lies in the raw block at `raw`.
     pub fn fold_at(&self, raw: &TextPath, path: &TextPath) -> Option<usize> {
         self.folds.get(&place_in(raw, path)).copied()
+    }
+
+    pub fn has_folds(&self) -> bool {
+        !self.folds.is_empty()
     }
 }
 
@@ -2163,6 +2179,7 @@ impl TextWalk {
             details_summary,
             place: self.place.clone(),
             notes,
+            written: true,
         };
         self.texts.push((slot, selectable));
     }
@@ -2203,9 +2220,11 @@ impl TextWalk {
                 } else {
                     Flat::from_inlines(&html_flow_to_inlines_rich(summary))
                 };
+                let at = self.texts.len();
                 self.fold(*open, Some(flat), |w| {
                     w.inside(Step::Details(1), true, |w| w.html_blocks(body, Align::None, depth));
                 });
+                self.texts[at].0.written = !summary.is_empty();
             }
             HtmlBlock::Blocks(inner) => self.quoted(inner, HtmlSlotKind::Flow { align }, depth),
         }

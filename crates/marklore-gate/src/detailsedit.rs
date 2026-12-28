@@ -407,7 +407,18 @@ impl Editor {
         if self.doc.raw_html_slots(path)?.slots.is_empty() {
             return None;
         }
-        let active_details = if self.editable {
+        Some(crate::rawdraw::html::HtmlSelectCtx {
+            editor: this.clone(),
+            raw_path: path.clone(),
+            paint_rev: self.doc_rev(),
+        })
+    }
+
+    pub(crate) fn raw_folds(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawFolds> {
+        if self.raw_block_open.as_ref() == Some(path) || !self.doc.raw_texts(path)?.has_folds() {
+            return None;
+        }
+        let active = if self.editable {
             self.doc
                 .raw_html_slot_info(&self.caret.path)
                 .filter(|(rp, _, _)| rp == path)
@@ -424,12 +435,12 @@ impl Editor {
         } else {
             Vec::new()
         };
-        Some(crate::rawdraw::html::HtmlSelectCtx {
+        Some(crate::rawdraw::html::RawFolds {
             editor: this.clone(),
             raw_path: path.clone(),
             paint_rev: self.doc_rev(),
-            active_details: Rc::new(active_details),
-            fold_hits: self.fold_hits.clone(),
+            active: Rc::new(active),
+            hits: self.fold_hits.clone(),
         })
     }
 
@@ -446,9 +457,7 @@ impl Editor {
             self.caret = Caret { path: summary, at: 0 };
             self.active = None;
         }
-        if raw_path.block < self.list.item_count() {
-            self.list.remeasure_items(raw_path.block..raw_path.block + 1);
-        }
+        self.remeasure_doc_block(raw_path.block);
         cx.notify();
     }
 

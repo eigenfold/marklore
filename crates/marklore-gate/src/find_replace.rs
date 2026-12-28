@@ -249,16 +249,27 @@ pub struct FindMatch {
 }
 
 impl FindMatch {
-    /// The text of the note the match is in; where a raw block has none of its
-    /// own, the block.
+    /// The text the match is in (`Document::raw_text_at`); in a raw block
+    /// without such texts, the block.
     pub(crate) fn text_path(&self, doc: &marklore_core::Document) -> TextPath {
         if let MatchLocation::Raw { path, slot, .. } = &self.loc {
             let text = marklore_core::Document::raw_html_path(path, *slot);
-            if doc.raw_html_slot(&text).is_some() {
+            if doc.raw_text_at(&text).is_some() {
                 return text;
             }
         }
         self.path().clone()
+    }
+
+    /// Whether it is in a text of a raw block, known by its number there.
+    pub(crate) fn is_raw(&self) -> bool {
+        matches!(self.loc, MatchLocation::Raw { .. })
+    }
+
+    pub(crate) fn spans(&self) -> &[HitSpan] {
+        match &self.loc {
+            MatchLocation::Text { spans, .. } | MatchLocation::Raw { spans, .. } => spans,
+        }
     }
 
     pub(crate) fn path(&self) -> &TextPath {
@@ -697,14 +708,14 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
                 }
             }
         }
-        Block::Raw { kind: marklore_core::RawKind::Html, source }
-            if marklore_core::imglayout::is_html_image_line(source) =>
-        {
-            // A line of images is a text of the note, written as HTML or not.
-            let images = marklore_core::imglayout::html_image_line_inlines(source).unwrap_or_default().0;
-            out.push(IndexedUnit::Text { path: path.clone(), searchable: SearchableFlat::from_flat(&Flat::from_inlines(&images)) });
-        }
         Block::Raw { kind, source } => {
+            // A line of images is a text of the note, written as HTML or not.
+            if *kind == marklore_core::RawKind::Html
+                && let Some((images, _)) = marklore_core::imglayout::html_image_line_inlines(source)
+            {
+                out.push(IndexedUnit::Text { path: path.clone(), searchable: SearchableFlat::from_flat(&Flat::from_inlines(&images)) });
+                return;
+            }
             let texts = rawview::raw_texts_cached(*kind, source);
             // A formula of its own is drawn as a picture, with no letters to show a hit on.
             out.extend(texts.in_order().filter(|(_, text)| text.kind != HtmlSlotKind::Math).map(|(slot, text)| {

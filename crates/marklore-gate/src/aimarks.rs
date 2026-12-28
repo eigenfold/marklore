@@ -287,7 +287,8 @@ pub(crate) struct AiMarks {
     placed: Option<(EntityId, u64, u64, bool)>,
     positions: Option<(EntityId, u64, Positions)>,
     passages: HashMap<String, Vec<(TextPath, Range<usize>)>>,
-    raw_blocks: HashMap<String, TextPath>,
+    /// The first text of a mark that begins in one no selection takes.
+    raw_starts: HashMap<String, TextPath>,
     /// Marks of the active document whose passage is no longer in it.
     lost: HashSet<String>,
     context: Option<ContextTarget>,
@@ -410,7 +411,7 @@ impl AiMarks {
             placed: None,
             positions: None,
             passages: HashMap::new(),
-            raw_blocks: HashMap::new(),
+            raw_starts: HashMap::new(),
             lost: HashSet::new(),
             context: None,
             context_task: None,
@@ -590,7 +591,7 @@ impl Shell {
         if placed != self.ai_marks.placed || file_changed {
             self.ai_marks.placed = placed;
             self.ai_marks.passages.clear();
-            self.ai_marks.raw_blocks.clear();
+            self.ai_marks.raw_starts.clear();
             let was_lost = std::mem::take(&mut self.ai_marks.lost);
             if let (Some(editor), Some((id, _, hidden))) = (&editor, info) {
                 let marks: Vec<_> = self.ai_marks.records.iter().filter(|m| {
@@ -599,7 +600,7 @@ impl Shell {
                 let mut spans: HashMap<TextPath, Vec<Span>> = HashMap::new();
                 let mut raw: HashMap<TextPath, RawMarkMap> = HashMap::new();
                 let mut passages = Vec::new();
-                let mut raw_blocks = Vec::new();
+                let mut raw_starts = Vec::new();
                 let mut lost = HashSet::new();
                 let ed = editor.read(cx);
                 for mark in marks {
@@ -617,7 +618,7 @@ impl Shell {
                             }
                             !selectable
                         });
-                        rich.sort_by_key(|(path, _)| path.block);
+                        rich.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.start.cmp(&y.start)));
                         for (path, range) in &rich {
                             spans.entry(path.clone()).or_default().push(Span {
                                 id: mark.id.clone(),
@@ -625,11 +626,14 @@ impl Shell {
                                 taken,
                             });
                         }
+                        if let Some((raw_path, number, _)) = raw_hits.first() {
+                            let start = marklore_core::Document::raw_html_path(raw_path, *number);
+                            if rich.first().is_none_or(|(path, _)| start < *path) {
+                                raw_starts.push((mark.id.clone(), start));
+                            }
+                        }
                         if !rich.is_empty() {
                             passages.push((mark.id.clone(), rich));
-                        }
-                        if let Some((first_path, _, _)) = raw_hits.first() {
-                            raw_blocks.push((mark.id.clone(), first_path.clone()));
                         }
                         for (path, slot, range) in raw_hits {
                             raw.entry(path).or_default().entry(slot).or_default().push(Span {
@@ -646,8 +650,8 @@ impl Shell {
                 for (id, rich) in passages {
                     self.ai_marks.passages.insert(id, rich);
                 }
-                for (id, path) in raw_blocks {
-                    self.ai_marks.raw_blocks.insert(id, path);
+                for (id, path) in raw_starts {
+                    self.ai_marks.raw_starts.insert(id, path);
                 }
                 if !spans.is_empty() || !ed.ai_marks.spans.is_empty()
                     || !raw.is_empty() || !ed.ai_marks.raw.is_empty()
@@ -806,10 +810,10 @@ impl Shell {
             editor.update(cx, |ed, cx| ed.set_mode(crate::modes::Mode::Read, window, cx));
         }
         self.sync_ai_marks(cx);
-        if let Some((path, range)) = self.ai_marks.passages.get(id).and_then(|p| p.first()).cloned() {
-            editor.update(cx, |ed, cx| ed.reveal_ai_mark(path, range.start, cx));
-        } else if let Some(path) = self.ai_marks.raw_blocks.get(id).cloned() {
+        if let Some(path) = self.ai_marks.raw_starts.get(id).cloned() {
             editor.update(cx, |ed, cx| ed.reveal_ai_raw_mark(path, cx));
+        } else if let Some((path, range)) = self.ai_marks.passages.get(id).and_then(|p| p.first()).cloned() {
+            editor.update(cx, |ed, cx| ed.reveal_ai_mark(path, range.start, cx));
         }
         let id = id.to_owned();
         let shell = cx.weak_entity();
@@ -3383,6 +3387,55 @@ mod tests {
         });
         vcx.run_until_parked();
         vcx.update(|_, cx| check(ed.read(cx), "after the steps", &opened));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The parts of a mark stand in reading order within a block too, raw HTML among them, so
+    /// going to the mark goes to where it begins.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_mark_over_raw_html_in_a_list_begins_at_its_first_text() {
+        use super::{Shell, marks, store_file};
+        use marklore_core::Document;
+        use marklore_core::edit::{Step, TextPath};
+
+        const NOTE: &str = "- one\n\n  <p>two</p>\n\n  three\n\nEnd.\n";
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("a.md");
+        std::fs::write(&note, NOTE).unwrap();
+        let store = Store::new(dir.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        store
+            .change_marks(&store_file(&note), |list| {
+                list.push(serde_json::json!({"id": "m1", "quote": "two</p>\n\n  three", "text": "Explain"}));
+                Ok(())
+            })
+            .unwrap();
+        let snap = marks::snapshot(&store).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::editor::state_tests::test_style();
+        let cfg_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(|window, cx| {
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
+        });
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.take_ai_marks(snap, w, cx);
+                s.open_note_link(note.clone(), None, w, cx);
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let in_item = |child| TextPath { steps: vec![Step::List(0, child)], ..TextPath::top(0) };
+            let two = Document::raw_html_path(&in_item(1), 0);
+            assert_eq!(shell.read(cx).ai_marks.passages["m1"], [(two, 0..3), (in_item(2), 0..5)]);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

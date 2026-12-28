@@ -17,7 +17,7 @@ use gpui::{
     Subscription, TextAlign, Window, actions, canvas, div, fill, linear_color_stop,
     linear_gradient, point, px, relative, size,
 };
-use marklore_core::codeblock::CodeBlock;
+use marklore_core::codeblock::params_lang;
 use marklore_core::diffview::LineKind;
 use marklore_core::edit::{Flat, TextPath};
 use marklore_core::i18n::{t, t_plural};
@@ -334,7 +334,7 @@ fn diff_visual_bands(text: &str, visual_lines: &[Line]) -> Vec<(Pixels, Pixels, 
 
 fn diff_bg_canvas(
     cache: Rc<RefCell<Option<DiffBgCache>>>,
-    flat: Flat,
+    flat: Rc<Flat>,
     highlights: Rc<Vec<CodeSpan>>,
     code_style: TextStyle,
     wrap: bool,
@@ -898,8 +898,9 @@ pub(crate) struct CodeCard {
     pub path: TextPath,
     pub editable: bool,
     pub paint_rev: u64,
-    pub cb: CodeBlock,
-    pub flat: Flat,
+    /// The info string (`CodeBlock::params`).
+    pub params: String,
+    pub flat: Rc<Flat>,
     pub highlights: Rc<Vec<CodeSpan>>,
     pub style: TextStyle,
     /// Without an editor, which draws the text itself.
@@ -913,7 +914,7 @@ impl RenderOnce for CodeCard {
             path,
             editable,
             paint_rev,
-            cb,
+            params,
             flat,
             highlights,
             style,
@@ -947,14 +948,14 @@ impl RenderOnce for CodeCard {
             None => state_wrap,
         };
         let copied = copy_state.read(cx).copied;
-        let lang_label = display_lang_label(&cb.params);
+        let lang_label = display_lang_label(&params);
         let is_mermaid = lang_label.eq_ignore_ascii_case("mermaid");
-        let is_diff = crate::highlight::canonical_lang(cb.lang()) == Some("Diff")
+        let is_diff = crate::highlight::canonical_lang(params_lang(&params)) == Some("Diff")
             && !flat.text.is_empty()
             && flat.text.len() <= 100_000;
         let effective_wrap = is_mermaid || wrap;
         let fold_lines = if !editable && !is_mermaid {
-            code_fold_lines(&cb.text)
+            code_fold_lines(&flat.text)
         } else {
             None
         };
@@ -1014,7 +1015,7 @@ impl RenderOnce for CodeCard {
         } else if editable && let Some(ed) = editor.clone() {
             let st_open = state.clone();
             let p_open = path.clone();
-            let params_open = cb.params.clone();
+            let params_open = params.clone();
             let btn = div()
                 .id((state_id.clone(), "lang"))
                 .relative()
@@ -1221,11 +1222,12 @@ impl RenderOnce for CodeCard {
             actions = actions.child(fold_btn);
         }
 
+        let copy_flat = Rc::clone(&flat);
         let copy_btn = build_copy_button(
             (state_id.clone(), "copy"),
             copied,
             m,
-            cb.text,
+            move |cx| crate::editor::copy_text_or_test(&copy_flat.text, cx),
             copy_state,
             editor.clone(),
             #[cfg(feature = "shot")]
@@ -1255,7 +1257,7 @@ impl RenderOnce for CodeCard {
         let text = match &editor {
             Some(ed) => Some(
                 TextBlock::new(ed.clone(), path.clone(), code_style.clone())
-                    .with_flat(flat.clone())
+                    .with_flat(Rc::clone(&flat))
                     .as_code(highlights.clone())
                     .no_wrap(!effective_wrap)
                     .into_any_element(),
@@ -1387,7 +1389,7 @@ impl RenderOnce for CodeCard {
         let record_shot = {
             let path_shot = path;
             let lang_shot = lang_label;
-            let params_shot = cb.params;
+            let params_shot = params;
             let key_shot = hscroll_key;
             let lb = lang_bounds_cell;
             let wb = wrap_bounds_cell;
@@ -1592,7 +1594,7 @@ fn build_copy_button(
     btn_id: impl Into<ElementId>,
     copied: bool,
     m: ToolbarMetrics,
-    copy_text: String,
+    copy: impl Fn(&mut App) + 'static,
     copy_state: Entity<CopyFeedbackState>,
     editor: Option<Entity<Editor>>,
     #[cfg(feature = "shot")] bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1628,7 +1630,7 @@ fn build_copy_button(
                 .hover(move |s| s.bg(p.code_toolbar_hover_bg).text_color(p.code_toolbar_active_fg))
                 .active(move |s| s.bg(p.code_toolbar_press_bg))
                 .on_click(move |_, window, cx| {
-                    crate::editor::copy_text_or_test(&copy_text, cx);
+                    copy(cx);
                     let copy_gen = copy_state.update(cx, |st, _| {
                         st.copied = true;
                         st.copy_gen = st.copy_gen.wrapping_add(1);
@@ -1947,7 +1949,7 @@ impl RenderOnce for DiagramCodeCard {
                 (self.id.clone(), "copy"),
                 copied,
                 m,
-                copy_text,
+                move |cx| crate::editor::copy_text_or_test(&copy_text, cx),
                 copy_state,
                 self.editor.clone(),
                 #[cfg(feature = "shot")]

@@ -191,7 +191,7 @@ impl Positions {
                 let mut next = 0;
                 for (slot, text) in texts.in_order() {
                     // A formula of its own is drawn as a picture, with no letters to mark.
-                    if text.flat.text.is_empty() || text.kind == HtmlSlotKind::Math {
+                    if !text.written || text.flat.text.is_empty() || text.kind == HtmlSlotKind::Math {
                         continue;
                     }
                     let (map, advanced) = align_segment(&text.flat.text, &glyphs, raw_start, next);
@@ -844,6 +844,15 @@ mod tests {
 
     fn inside(steps: Vec<Step>) -> TextPath {
         TextPath { steps, ..TextPath::top(0) }
+    }
+
+    #[test]
+    fn the_word_shown_for_a_fold_without_a_summary_takes_no_mark() {
+        // The first text is the word "Details" that stands for the summary; the body has it too.
+        let md = "<details>\n<p>Details of the plan</p>\n</details>\n";
+        let at = md.find("Details of").unwrap();
+        let doc = Document::open(md);
+        assert_eq!(Positions::new(&doc).raw_rich(&doc, at..at + 7), vec![(TextPath::top(0), 1, 0..7)]);
     }
 
     #[test]

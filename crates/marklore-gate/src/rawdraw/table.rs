@@ -1182,7 +1182,7 @@ pub(super) fn render_table(
 
     // Inside another block the footnotes of several tables can be counted
     // under one path. A table of the note has its cells' own paths.
-    let noted = texts.as_ref().filter(|_| record.is_none() && cells.is_none() && table.has_inline_footnotes);
+    let noted = texts.as_ref().filter(|_| cells.is_none() && table.has_inline_footnotes);
     let (fn_occ_map, fn_occ_hash) = match noted {
         Some((texts, raw)) => {
             let (map, hash) = cell_notes(table, texts, raw, path);
@@ -1522,8 +1522,11 @@ impl TableHits {
 
     /// Whether `pos` is on a part of cell `path` scrolled out of view.
     pub fn hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
-        if path.cell.is_none() { return false; }
-        let table = TextPath { cell: None, ..path.clone() };
+        let mut table = TextPath { cell: None, ..path.clone() };
+        // A text of raw HTML is known by its number there (`Document::raw_html_path`).
+        if path.cell.is_none() && !matches!(table.steps.pop(), Some(marklore_core::edit::Step::Details(_))) {
+            return false;
+        }
         self.boxes.borrow().get(&table).is_some_and(|b| !b.shows(pos))
     }
 

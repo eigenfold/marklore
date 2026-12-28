@@ -759,27 +759,27 @@ impl Editor {
                 }
             }
         }
-        if !self.editable {
-            let code_path = TextPath { cell: None, ..path.clone() };
-            if let Some(cb) = self.doc.code_at(&code_path)
-                && !crate::rawdraw::codetoolbar::display_lang_label(&cb.params)
-                    .eq_ignore_ascii_case("mermaid")
-                && crate::rawdraw::codetoolbar::code_fold_lines(&cb.text).is_some()
+        // Code open for editing is never cut; that of raw HTML is in every mode.
+        let code_path = TextPath { cell: None, ..path.clone() };
+        if !(self.editable && self.doc.is_code(&code_path))
+            && let Some(cb) = self.doc.code_shown_at(&code_path)
+            && !crate::rawdraw::codetoolbar::display_lang_label(&cb.params)
+                .eq_ignore_ascii_case("mermaid")
+            && crate::rawdraw::codetoolbar::code_fold_lines(&cb.text).is_some()
+        {
+            if self.modes.folds.code_open.insert(code_path.clone()) {
+                remeasure_block = true;
+                changed = true;
+            }
+            if let Some(o) = owner
+                && motion::fold_cancel(o, &motion::FoldKey::Code(code_path)).is_some()
             {
-                if self.modes.folds.code_open.insert(code_path.clone()) {
-                    remeasure_block = true;
-                    changed = true;
-                }
-                if let Some(o) = owner
-                    && motion::fold_cancel(o, &motion::FoldKey::Code(code_path)).is_some()
-                {
-                    remeasure_block = true;
-                    changed = true;
-                }
+                remeasure_block = true;
+                changed = true;
             }
         }
-        if remeasure_block && !sections_changed && path.block < self.list.item_count() {
-            self.list.remeasure_items(path.block..path.block + 1);
+        if remeasure_block && !sections_changed {
+            self.remeasure_doc_block(path.block);
         }
         changed
     }

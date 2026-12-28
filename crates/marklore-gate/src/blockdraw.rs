@@ -28,7 +28,7 @@ use crate::codeedit::CodeBox;
 use crate::images::{IMG_GAP_Y, ImageContext};
 use crate::linkpreview::{PreviewHost, wrap_preview_target};
 use crate::motion::{FoldClip, FoldKey, fold_cancel, fold_record_open_height, fold_state};
-use crate::rawdraw::html::{HtmlSelectCtx, RawHost};
+use crate::rawdraw::html::{HtmlSelectCtx, RawFolds, RawHost};
 use crate::rawdraw::{self, NoteTable, RawHitMap, RawMarksCtx, TableHits, TablePins};
 use crate::shell_style::{radius, space};
 use crate::tablecell::CellBox;
@@ -284,6 +284,7 @@ pub(crate) struct RawParts<'a> {
     pub(crate) cells: Option<CellBox>,
     pub(crate) code: Option<CodeBox>,
     pub(crate) html_select: Option<HtmlSelectCtx>,
+    pub(crate) folds: Option<RawFolds>,
 }
 
 /// A view that shows blocks of a note: its texts, and what a click does. A

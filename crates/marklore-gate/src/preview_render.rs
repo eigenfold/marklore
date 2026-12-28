@@ -267,10 +267,10 @@ impl BlockHost for PreviewHost<'_> {
             && let Some(cb) = self.doc.code_at(path)
         {
             let highlights = crate::codeedit::highlight_code(cb.lang(), &cb.text);
-            let flat = Flat::from_code(&cb.text);
+            let (params, flat) = (cb.params, Rc::new(Flat::from_code(&cb.text)));
             let text = PreviewFlatElement {
                 code_highlights: Some(Rc::clone(&highlights)),
-                ..PreviewFlatElement::new(flat.clone(), path.clone(), style.clone(), self)
+                ..PreviewFlatElement::new(Flat::clone(&flat), path.clone(), style.clone(), self)
             };
             parts.code = Some(Box::new(move |style: &TextStyle| {
                 let shown = PreviewFlatElement {
@@ -283,8 +283,8 @@ impl BlockHost for PreviewHost<'_> {
                     path: text.path.clone(),
                     editable: false,
                     paint_rev: 0,
-                    cb: cb.clone(),
-                    flat: flat.clone(),
+                    params: params.clone(),
+                    flat: Rc::clone(&flat),
                     highlights: Rc::clone(&highlights),
                     style: style.clone(),
                     read_text: Some(Box::new(move |wrap| {

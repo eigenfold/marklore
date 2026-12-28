@@ -24,6 +24,17 @@ fn selected(block: &Block, el: AnyElement, ground: Hsla) -> AnyElement {
     if shell || columns { div().bg(ground).child(el).into_any_element() } else { el }
 }
 
+// The same question over several lines.
+fn has_ground(block: &Block, el: AnyElement) -> AnyElement {
+    let shell = matches!(
+        block,
+        Block::List { .. }
+            | Block::Quote(_)
+            | Block::Details { .. }
+    );
+    if shell { el } else { div().child(el).into_any_element() }
+}
+
 #[cfg(test)]
 mod tests {
     fn drawn(block: &Block) -> AnyElement {

@@ -2688,27 +2688,25 @@ impl Editor {
         }
     }
 
-    fn current_match_band(&self) -> Option<(usize, Pixels, Pixels)> {
+    /// The top and bottom of the current match where it is shown: of its text,
+    /// or of the whole block for a text of a raw block no selection takes.
+    fn current_match_band(&self) -> Option<(Pixels, Pixels)> {
         let f = self.find.as_ref()?;
         let m = f.matches.get(f.current?)?;
-        match &m.loc {
-            MatchLocation::Text { path, spans, .. } => {
-                if let Some((bounds, lay)) = self.painted.get(path) {
-                    if let Some(span) = spans.first() {
-                        if let Some(rect) = lay.span_rects(span).into_iter().next() {
-                            let top = bounds.origin.y + rect.origin.y;
-                            return Some((m.block, top, top + rect.size.height));
-                        }
-                    }
-                    return Some((m.block, bounds.top(), bounds.bottom()));
-                }
-                None
-            }
-            MatchLocation::Raw { slot, .. } => {
-                let item_ix = self.find_match_list_item(m.block, Some(*slot))?;
-                self.list.bounds_for_item(item_ix).map(|b| (item_ix, b.top() + if item_ix == 0 { self.note_top_inset } else { px(0.0) }, b.bottom()))
-            }
+        let text = m.text_path(&self.doc);
+        // A raw block open as its source shows another text than the one found.
+        if let Some((bounds, lay)) = self.painted.get(&text).filter(|_| !m.is_raw() || text != *m.path()) {
+            let hit = m.spans().first().and_then(|span| lay.span_rects(span).into_iter().next());
+            let (top, height) = hit.map_or((px(0.0), bounds.size.height), |hit| (hit.origin.y, hit.size.height));
+            return Some((bounds.top() + top, bounds.top() + top + height));
         }
+        let MatchLocation::Raw { slot, .. } = &m.loc else { return None };
+        if self.doc.raw_html_slot_info(&text).is_some() {
+            return None;
+        }
+        let item_ix = self.find_match_list_item(m.block, Some(*slot))?;
+        let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
+        self.list.bounds_for_item(item_ix).map(|b| (b.top() + inset, b.bottom()))
     }
 
     pub(crate) fn reveal_painted_find_match(&self, window: &mut Window) -> bool {
@@ -2716,26 +2714,32 @@ impl Editor {
         if view.size.height <= px(0.0) {
             return false;
         }
-        let Some((_, top, bottom)) = self.current_match_band() else {
+        let Some((top, bottom)) = self.current_match_band() else {
             return false;
         };
-        let cover = if self.modes.is_read() { px(0.0) } else { px(self.toolbar_note_top(window)) };
-        let clearance = (cover + px(crate::shell_style::space::S4)).max(px(56.0));
-        let min_y = (view.top() + clearance).min(view.bottom());
-        let target_y = (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y);
+        let (min_y, target_y) = self.match_reveal_y(window);
         if top < min_y || bottom > view.bottom() - px(40.0) {
             self.list.scroll_by(top - target_y);
             window.refresh();
         }
         if let Some(m) = self.find.as_ref().and_then(|f| f.matches.get(f.current?))
-            && let MatchLocation::Text { path, spans, .. } = &m.loc
-            && path.cell.is_some()
-            && let Some((bounds, lay)) = self.painted.get(path)
-            && crate::rawdraw::hscroll::reveal_table_match(self.table_hits.scope_id(), path, bounds, spans, lay)
+            && let text = m.text_path(&self.doc)
+            && let Some(cell) = self.doc.cell_path(&text)
+            && let Some((bounds, lay)) = self.painted.get(&text)
+            && crate::rawdraw::hscroll::reveal_table_match(self.table_hits.scope_id(), &cell, bounds, m.spans(), lay)
         {
             window.refresh();
         }
         true
+    }
+
+    /// The highest a match may stand in the view, and where one is brought.
+    fn match_reveal_y(&self, window: &Window) -> (Pixels, Pixels) {
+        let view = self.list.viewport_bounds();
+        let cover = if self.modes.is_read() { px(0.0) } else { px(self.toolbar_note_top(window)) };
+        let clearance = (cover + px(crate::shell_style::space::S4)).max(px(56.0));
+        let min_y = (view.top() + clearance).min(view.bottom());
+        (min_y, (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y))
     }
 
     pub(crate) fn scroll_to_current_match(&mut self, window: &mut Window) {
@@ -2764,19 +2768,13 @@ impl Editor {
             return;
         }
         let mut jumped_to_table_row = false;
-        if let Some((r, _)) = path.cell {
-            let table_path = TextPath { cell: None, ..path.clone() };
-            let view = self.list.viewport_bounds();
-            if view.size.height > px(0.0)
-                && let Some(rb) = self.table_hits.row_bounds(&table_path, r)
-            {
-                let cover = if self.modes.is_read() { px(0.0) } else { px(self.toolbar_note_top(window)) };
-                let clearance = (cover + px(crate::shell_style::space::S4)).max(px(56.0));
-                let min_y = (view.top() + clearance).min(view.bottom());
-                let target_y = (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y);
-                self.list.scroll_by(rb.top() - target_y);
-                jumped_to_table_row = true;
-            }
+        if let Some(cell) = self.doc.cell_path(&path)
+            && let Some((r, _)) = cell.cell
+            && self.list.viewport_bounds().size.height > px(0.0)
+            && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
+        {
+            self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
+            jumped_to_table_row = true;
         }
         if !jumped_to_table_row && (!unfolded || self.list.bounds_for_item(block).is_none()) {
             self.list.scroll_to(ListOffset {
@@ -2914,15 +2912,8 @@ impl Editor {
         if !hits.is_empty() {
             return hits;
         }
-        if let Some((raw_path, slot)) = self.doc.raw_html_slot(path) {
-            return f
-                .hits
-                .raw_hits_for(&raw_path)
-                .and_then(|m| m.get(&slot))
-                .cloned()
-                .unwrap_or_default();
-        }
-        Vec::new()
+        let Some((raw_path, slot)) = self.doc.raw_html_slot(path) else { return Vec::new() };
+        f.hits.raw_hits_for(&raw_path).and_then(|m| m.get(&slot)).cloned().unwrap_or_default()
     }
 
     pub(crate) fn find_raw_hits(&self, path: &TextPath) -> Option<&HashMap<usize, Vec<(Vec<HitSpan>, bool)>>> {

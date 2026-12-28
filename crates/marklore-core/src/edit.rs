@@ -1070,9 +1070,9 @@ impl Document {
         TextPath { block: raw_path.block, steps, cell: None }
     }
 
-    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
-    /// returns `(raw_block_path, slot_index)`.
-    pub fn raw_html_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
+    /// The block and the number `p` names if that block is raw and not open
+    /// as its source (`raw_html_path`).
+    fn raw_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
         if p.cell.is_some() {
             return None;
         }
@@ -1080,24 +1080,47 @@ impl Document {
             return None;
         };
         let parent = TextPath { block: p.block, steps: prefix.to_vec(), cell: None };
-        if self.is_raw_html_atom(&parent) && self.open_raw_block() != Some(&parent) {
-            Some((parent, slot))
-        } else {
-            None
+        (self.open_raw_block() != Some(&parent)).then_some((parent, slot))
+    }
+
+    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
+    /// returns `(raw_block_path, slot_index)`.
+    pub fn raw_html_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
+        self.raw_slot(p).filter(|(raw_path, _)| self.is_raw_html_atom(raw_path))
+    }
+
+    /// The texts of the raw block at `raw_path` when it can hold folds: HTML,
+    /// or a quote kept as its source.
+    pub fn raw_texts(&self, raw_path: &TextPath) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
+        let Block::Raw { kind, source } = self.node(raw_path)? else { return None };
+        if raw_path.cell.is_some() || !(*kind == RawKind::Quote || self.is_raw_html_atom(raw_path)) {
+            return None;
         }
+        Some(crate::read::with_ref_defs_arc(self.ref_defs_arc(), || crate::rawview::raw_texts_cached(*kind, source)))
+    }
+
+    /// The text of a raw block at `p`, whether a selection takes it or not:
+    /// the block, the text's number, and the block's texts.
+    pub fn raw_text_at(&self, p: &TextPath) -> Option<(TextPath, usize, std::rc::Rc<crate::rawview::RawTexts>)> {
+        let (raw_path, number) = self.raw_slot(p)?;
+        let texts = self.raw_texts(&raw_path)?;
+        texts.get(number)?;
+        Some((raw_path, number, texts))
+    }
+
+    /// The table cell that shows the text at `p`: `p` itself for a cell of
+    /// the note, the cell of an HTML table for a text of a raw block.
+    pub fn cell_path(&self, p: &TextPath) -> Option<TextPath> {
+        if p.cell.is_some() {
+            return Some(p.clone());
+        }
+        let (raw_path, number, texts) = self.raw_text_at(p)?;
+        texts.get(number).map(|text| text.drawn_at(&raw_path)).filter(|at| at.cell.is_some())
     }
 
     /// The texts of the raw HTML block at `raw_path`.
     pub fn raw_html_slots(&self, raw_path: &TextPath) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
-        if !self.is_raw_html_atom(raw_path) {
-            return None;
-        }
-        match self.node(raw_path) {
-            Some(Block::Raw { kind: RawKind::Html, source }) => Some(crate::read::with_ref_defs_arc(self.ref_defs_arc(), || {
-                crate::rawview::raw_texts_cached(RawKind::Html, source)
-            })),
-            _ => None,
-        }
+        self.raw_texts(raw_path).filter(|_| self.is_raw_html_atom(raw_path))
     }
 
     pub fn raw_html_slot_info(&self, p: &TextPath) -> Option<(TextPath, usize, crate::rawview::HtmlTextSlot)> {

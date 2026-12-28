@@ -1,4 +1,8 @@
-# Two kinds told apart in one drawing, one that shares out columns, two inks.
-block-render:crates/marklore-gate/src/second_draw.rs 4
+# Two kinds told apart in two drawings (one asks `matches!` on the same line),
+# one that shares out columns, two inks.
+block-render:crates/marklore-gate/src/second_draw.rs 5
+# The kinds under imported names, and under other names of `Block`.
+block-render:crates/marklore-gate/src/imported_kinds.rs 1
+block-render:crates/marklore-gate/src/renamed_block.rs 2
 # Only `blockdraw.rs` of the crate itself is the owner.
 block-render:crates/marklore-gate/src/sub/blockdraw.rs 1

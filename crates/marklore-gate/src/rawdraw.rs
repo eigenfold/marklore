@@ -426,17 +426,17 @@ fn draw_raw_view(
     let (note, pins, cells, code_box) = (parts.note.take(), parts.pins.take(), parts.cells.take(), parts.code.take());
     let view = note.as_ref().map_or_else(|| cached_view(kind, source), |note| Rc::clone(&note.view));
     let read_texts = || rawview::raw_texts_cached(kind, source);
+    // Where a table's rows and columns are laid out is kept for the context menu (`TableHits`).
+    let record = parts.table_hits.map(|sink| (sink.clone(), path.clone()));
     // A table or a code block of the note shows its own texts.
     match (&*view, code_box) {
         (PreparedView::Code { .. }, Some(code_box)) => return code_box(style),
-        (PreparedView::Table(table), _) if parts.table_hits.is_some() || cells.is_some() => {
-            // Where its rows and columns are laid out is kept for the context menu (`TableHits`).
-            let record = parts.table_hits.map(|sink| (sink.clone(), path.clone()));
+        (PreparedView::Table(table), _) if kind == RawKind::Table && host.within_raw().is_none() => {
             let order = note.as_ref().and_then(|note| note.sorted.as_ref()).map(|sorted| Rc::clone(&sorted.order));
-            let numbered = cells.is_none() && (parts.hits.is_some() || parts.marks.is_some());
+            let numbered = cells.is_none().then(|| (read_texts(), path.clone()));
             return render_table(
                 max_width, table, path, style, host.formulas(), parts.hits, parts.marks.as_ref(),
-                numbered.then(|| (read_texts(), path.clone())), record, cells, order,
+                numbered, record, cells, order,
                 cell_images(table, parts.images.as_deref()).as_ref(), pins, wrap,
             );
         }
@@ -450,18 +450,16 @@ fn draw_raw_view(
             &own
         }
     };
-    let text = inside.text_at(path).map(|(number, _)| number);
+    let text = inside.text_at(path).map(|(number, text)| (number, Rc::clone(&text.flat)));
     match (&*view, text) {
-        (PreparedView::Code { lang, code }, Some(number)) => {
-            let mono = crate::codeedit::readonly_code_style(style);
-            let body = inside.selectable(number, &mono, TextAlign::Left).map(|text| text.as_code(Rc::default()));
-            render_code(path, lang.as_deref(), code, body, style, inside.formulas(), inside.hits(number), inside.marks(number))
+        (PreparedView::Code { lang, code }, Some((number, flat))) => {
+            render_code(inside, number, path, lang.as_deref(), code, flat, style)
         }
         // No form of its own, or nested too deep.
-        (_, Some(number)) => render_source(inside, number, source, style),
+        (_, Some((number, _))) => render_source(inside, number, source, style),
         (PreparedView::Table(table), None) => render_table(
             max_width, table, path, style, inside.formulas(), inside.parts.hits, inside.parts.marks.as_ref(),
-            Some((Rc::clone(&inside.texts), inside.raw_path.clone())), None, inside.cells(path), None,
+            Some((Rc::clone(&inside.texts), inside.raw_path.clone())), record, inside.cells(path), None,
             cell_images(table, inside.parts.images.as_deref()).as_ref(), None, wrap,
         ),
         (PreparedView::Quote(blocks), None) => draw_quote(inside, blocks, path, ctx, window),
@@ -1239,18 +1237,38 @@ pub(crate) fn align_to_text_align(align: Align) -> TextAlign {
 
 pub(crate) use codetoolbar::render_code_card;
 
-/// `selectable` is the code where a selection takes it.
-#[allow(clippy::too_many_arguments)]
+/// The code `number` of `inside`, whose text is `flat`.
 fn render_code(
+    inside: &RawHost<'_>,
+    number: usize,
     path: &TextPath,
     lang: Option<&str>,
     code: &SharedString,
-    selectable: Option<crate::textblock::TextBlock>,
+    flat: Rc<Flat>,
     style: &TextStyle,
-    formulas: &Formulas,
-    hits: Option<&[(Vec<HitSpan>, bool)]>,
-    marks: Option<(&[crate::aimarks::Span], RawMarkClick)>,
 ) -> AnyElement {
+    let card = codetoolbar::CodeCard {
+        editor: None,
+        path: path.clone(),
+        editable: false,
+        paint_rev: 0,
+        params: lang.unwrap_or("").to_string(),
+        flat: Rc::clone(&flat),
+        highlights: Rc::default(),
+        style: style.clone(),
+        read_text: None,
+    };
+    // A text of the editor: its card finds the text as the note's own code does.
+    if let Some(select) = &inside.parts.html_select {
+        return codetoolbar::CodeCard {
+            editor: Some(select.editor.clone()),
+            path: marklore_core::doc::Document::raw_html_path(&select.raw_path, number),
+            paint_rev: select.paint_rev,
+            ..card
+        }
+        .into_any_element();
+    }
+    let (hits, marks) = (inside.hits(number), inside.marks(number));
     let p = crate::theme::palette();
     let code_fg = p.code_ink;
     let lh = crate::settings::current().code_line_height();
@@ -1264,7 +1282,7 @@ fn render_code(
         mono_style.line_height = lh;
         mono_style.color = code_fg;
         div().child(
-            MathInlineElement::new(Rc::new(Flat::from_code(code.as_ref())), mono_style, formulas.clone(), TextAlign::Left)
+            MathInlineElement::new(flat, mono_style, inside.formulas().clone(), TextAlign::Left)
                 .with_hits(hits.unwrap_or(&[]).to_vec()).with_ai_marks(ai_marks.to_vec(), click),
         )
     } else if let Some(hits) = hits.filter(|h| !h.is_empty()) {
@@ -1275,9 +1293,6 @@ fn render_code(
     };
     let (own_style, lines) = (style.clone(), code.clone());
     let read_text = move |wrap: bool| {
-        if let Some(text) = selectable {
-            return text.no_wrap(!wrap).into_any_element();
-        }
         let body = if wrap || !allow_unwrapped {
             code_body.w_full()
         } else {
@@ -1293,22 +1308,7 @@ fn render_code(
             .text_color(code_fg)
             .into_any_element()
     };
-    codetoolbar::CodeCard {
-        editor: None,
-        path: path.clone(),
-        editable: false,
-        paint_rev: 0,
-        cb: marklore_core::codeblock::CodeBlock {
-            markup: "```".to_string(),
-            params: lang.unwrap_or("").to_string(),
-            text: code.to_string(),
-        },
-        flat: Flat::from_code(code.as_ref()),
-        highlights: Rc::new(Vec::new()),
-        style: style.clone(),
-        read_text: Some(Box::new(read_text)),
-    }
-    .into_any_element()
+    codetoolbar::CodeCard { read_text: Some(Box::new(read_text)), ..card }.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
