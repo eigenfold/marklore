@@ -13,7 +13,7 @@ use crate::excluded::{excluded_keys, is_excluded_by_keys};
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
     FormulaRenderer, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES, PreparedExport,
-    assemble_html_document, build_toc_with_title, escape_html, front_matter_length, html_too_large,
+    assemble_html_document, build_toc_with_title, escape_html, html_too_large,
     heading_plain_text, is_anchor_only_inline,
     render_markdown_body, render_properties_card_with_title_mode, skip_event, split_tags_and_text,
     unmask, with_export_events,
@@ -34,7 +34,7 @@ use crate::images::ImageGrants;
 use crate::index_list::scan_index;
 use crate::library::{link, name_order, read_text_capped, read_text_capped_limit};
 use crate::linktarget::{LinkTarget, Place};
-use crate::properties::{PropKind, read_properties, split_frontmatter_block};
+use crate::properties::{NoteFront, PropKind, behind_front, read_properties, split_front};
 use crate::treeops::{find_index_file, is_index_name, is_markdown_path};
 
 pub const MULTI_WARN_NOTES: usize = 50;
@@ -278,7 +278,7 @@ fn is_anchor_only_events(inner: &[(Event<'_>, std::ops::Range<usize>)]) -> bool 
 }
 
 fn resolve_note_title(
-    fm_block: &str,
+    front: Option<NoteFront<'_>>,
     leading_h1: Option<String>,
     index_label: Option<&str>,
     fallback_name: &str,
@@ -286,11 +286,8 @@ fn resolve_note_title(
     if let Some(h1) = leading_h1 {
         return NoteTitleSource::LeadingH1(h1);
     }
-    if !fm_block.is_empty() {
-        let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
-        if let Some(fm) = frontmatter_title(parts.yaml) {
-            return NoteTitleSource::Frontmatter(fm);
-        }
+    if let Some(title) = front.and_then(|front| frontmatter_title(front.yaml)) {
+        return NoteTitleSource::Frontmatter(title);
     }
     if let Some(lbl) = index_label.map(str::trim).filter(|s| !s.is_empty()) {
         return NoteTitleSource::Fallback(lbl.to_string());
@@ -299,10 +296,8 @@ fn resolve_note_title(
 }
 
 fn preview_note_title(markdown: &str, index_label: Option<&str>, fallback_name: &str) -> NoteTitleSource {
-    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    let (fm_block, rest_src) = source.split_at(front_matter_length(source));
-    let leading_h1 = with_export_events(rest_src, leading_single_h1_plain);
-    resolve_note_title(fm_block, leading_h1, index_label, fallback_name)
+    let leading_h1 = with_export_events(behind_front(markdown), leading_single_h1_plain);
+    resolve_note_title(split_front(markdown), leading_h1, index_label, fallback_name)
 }
 
 fn preview_note_info(
@@ -1052,7 +1047,6 @@ pub fn filter_plan_by_checked(plan: &MultiExportPlan, checked: &[bool]) -> Multi
 pub(crate) struct PrescannedNote {
     pub(crate) prefix: String,
     pub(crate) markdown: String,
-    pub(crate) fm_len: usize,
     pub(crate) title_source: NoteTitleSource,
     pub(crate) min_body_heading: u8,
     pub(crate) heading_slugs: HashMap<String, String>,
@@ -1136,9 +1130,7 @@ pub(crate) fn prescan_note(
         String::new()
     };
 
-    let source = markdown.strip_prefix('\u{feff}').unwrap_or(&markdown);
-    let fm_len = front_matter_length(source);
-    let rest_src = &source[fm_len..];
+    let (front, rest_src) = (split_front(&markdown), behind_front(&markdown));
     let fallback_name = note
         .path
         .as_deref()
@@ -1146,7 +1138,7 @@ pub(crate) fn prescan_note(
         .unwrap_or_else(|| note.title.clone());
     let (title_source, heading_slugs, authored_ids, min_body_heading) = with_export_events(rest_src, |prep, events| {
         let title_source = resolve_note_title(
-            &source[..fm_len],
+            front,
             leading_single_h1_plain(prep, events),
             note.index_label.as_deref(),
             &fallback_name,
@@ -1204,7 +1196,6 @@ pub(crate) fn prescan_note(
     Ok(PrescannedNote {
         prefix,
         markdown,
-        fm_len,
         title_source,
         min_body_heading,
         heading_slugs,
@@ -1406,12 +1397,7 @@ pub fn export_multi_html_document_with_assets(
                 let body_min_lvl = 2usize.saturating_add(n.depth).min(6) as u8;
                 let shift = body_min_lvl.saturating_sub(pre.min_body_heading);
 
-                let source = pre.markdown.strip_prefix('\u{feff}').unwrap_or(&pre.markdown);
-                let (fm_block, rest_src) = if pre.fm_len > 0 {
-                    (&source[..pre.fm_len], &source[pre.fm_len..])
-                } else {
-                    ("", source)
-                };
+                let (front, rest_src) = (split_front(&pre.markdown), behind_front(&pre.markdown));
 
                 let mut synthesized_heading_html = String::new();
                 let mut synthesized_entry: Option<HeadingEntry> = None;
@@ -1490,14 +1476,13 @@ pub fn export_multi_html_document_with_assets(
                     max_html_bytes: MAX_EXPORT_BYTES,
                     note_label: Some(n.title.clone()),
                     left_out_closers: Vec::new(),
-                    section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
+                    section_spans: crate::export::body_section_spans(&note_opts, &pre.markdown, rest_src),
                 };
 
                 let body_html = render_markdown_body(rest_src, &mut ctx)?;
-                let fm_html = if pre.fm_len > 0 {
-                    let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
+                let fm_html = if let Some(front) = front {
                     render_properties_card_with_title_mode(
-                        parts.yaml,
+                        front.yaml,
                         crate::export::FmTitleMode::Omit,
                         !ctx.interactive_folds(),
                     )
@@ -2752,6 +2737,36 @@ mod tests {
         assert_eq!(err, r"无法读取笔记：D:\missing\note.md");
         assert!(!err.contains(r"\\?\"), "{err}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_export_shows_front_matter_as_a_card_and_rules_as_text() {
+        let dir = std::env::temp_dir().join(format!("marklore-multi-front-{}", std::process::id()));
+        for (note, end, inner) in crate::properties::front_samples() {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("a.md"), &note).unwrap();
+            let plan = plan_folder_export(&dir, false, true, &HashMap::new());
+            let html = export_multi_html_document_with_assets(
+                &plan,
+                &HashMap::new(),
+                &test_multi_opts("Book", &dir),
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+            .unwrap()
+            .html;
+            assert_eq!(html.contains(r#"<details class="front-matter""#), end > 0, "{note:?}");
+            assert_eq!(html.contains(r#"id="n1-in-front""#), inner, "{note:?}");
+
+            // Without a heading of its own the note is called what its properties say.
+            let title = preview_note_title(&note.replace("# Body", "Body"), None, "File");
+            assert_eq!(matches!(&title, NoteTitleSource::Frontmatter(t) if t == "Front"), end > 0, "{note:?}: {title:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

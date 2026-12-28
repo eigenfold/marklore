@@ -1394,7 +1394,7 @@ mod tests {
         let lines = text.lines().map(str::trim_start);
         out.push(("table rows", lines.clone().filter(|l| l.starts_with('|')).count()));
         out.push(("headings", lines.clone().filter(|l| l.starts_with('#') && l.contains("# ")).count()));
-        out.push(("front matter", usize::from(text.starts_with("---"))));
+        out.push(("front matter", usize::from(crate::properties::split_front(text).is_some())));
         out
     }
 

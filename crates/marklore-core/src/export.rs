@@ -25,7 +25,7 @@ use crate::images::{
     ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
     image_density, resolve_image_source,
 };
-use crate::properties::split_frontmatter_block;
+use crate::properties::{behind_front, split_front};
 use crate::slug::Slugger;
 
 #[path = "export_html.rs"]
@@ -552,37 +552,6 @@ impl<'a> ExportDestination<'a> {
         }
         result
     }
-}
-
-// ---------------------------------------------------------------------------
-// Front matter length (card rendering lives in export_html.rs)
-// ---------------------------------------------------------------------------
-
-pub(crate) fn front_matter_length(source: &str) -> usize {
-    if !source.starts_with("---") {
-        return 0;
-    }
-    let Some(first_nl) = source.find('\n') else {
-        return 0;
-    };
-    let first = source[..first_nl].strip_suffix('\r').unwrap_or(&source[..first_nl]);
-    if !first[3..].bytes().all(|b| b == b' ' || b == b'\t') {
-        return 0;
-    }
-    let mut pos = first_nl + 1;
-    let mut line_count = 0usize;
-    while pos < source.len() {
-        let next_nl = source[pos..].find('\n').map_or(source.len(), |k| pos + k);
-        let line = source[pos..next_nl].strip_suffix('\r').unwrap_or(&source[pos..next_nl]);
-        let is_close = (line.starts_with("---") || line.starts_with("..."))
-            && line[3..].bytes().all(|b| b == b' ' || b == b'\t');
-        if is_close && line_count >= 1 {
-            return if next_nl < source.len() { next_nl + 1 } else { next_nl };
-        }
-        line_count += 1;
-        pos = next_nl + 1;
-    }
-    0
 }
 
 /// The spans of `note`'s section headings (`outline::section_headings`, read
@@ -2879,13 +2848,7 @@ pub fn export_html_document_with_assets(
     highlighter: &dyn CodeHighlighter,
     assets: &mut dyn ExportAssets,
 ) -> Result<ExportResult, ExportError> {
-    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    let fm_len = front_matter_length(source);
-    let (fm_block, rest_src) = if fm_len > 0 {
-        (&source[..fm_len], &source[fm_len..])
-    } else {
-        ("", source)
-    };
+    let (front, rest_src) = (split_front(markdown), behind_front(markdown));
 
     let mut ctx = ExportContext {
         opts,
@@ -2916,14 +2879,13 @@ pub fn export_html_document_with_assets(
         max_html_bytes: MAX_EXPORT_BYTES,
         note_label: None,
         left_out_closers: Vec::new(),
-        section_spans: body_section_spans(opts, source, rest_src),
+        section_spans: body_section_spans(opts, markdown, rest_src),
     };
 
     let body_html = render_markdown_body(rest_src, &mut ctx)?;
-    let fm_html = if fm_len > 0 {
-        let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
+    let fm_html = if let Some(front) = front {
         let mode = if ctx.starts_with_h1 { FmTitleMode::KeepAsRow } else { FmTitleMode::ShowAsTitle };
-        render_properties_card_with_title_mode(parts.yaml, mode, !ctx.interactive_folds())
+        render_properties_card_with_title_mode(front.yaml, mode, !ctx.interactive_folds())
     } else {
         String::new()
     };
@@ -4819,5 +4781,14 @@ mod tests {
         assert_eq!(render("<a href=\"drop.md\">text\n\nAfter\n"), ("<p>text</p>\n<p>After</p>\n".to_string(), 1));
         assert_eq!(render("<a href=\"drop.md\">text</a> <a href=\"keep.md\">ok</a>\n"), ("<p>text <a href=\"keep.md\">ok</a></p>\n".to_string(), 1));
         assert_eq!(render("<a href=\"drop.md\"><b>inner\n\nAfter\n"), ("<p><b>inner</b>\n</p>\n<p>After</p>\n".to_string(), 1));
+    }
+
+    #[test]
+    fn export_shows_front_matter_as_a_card_and_rules_as_text() {
+        for (note, end, inner) in crate::properties::front_samples() {
+            let html = export_html_document(&note, &test_opts(), &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html;
+            assert_eq!(html.contains(r#"<details class="front-matter""#), end > 0, "{note:?}");
+            assert_eq!(html.contains(r#"id="in-front""#), inner, "{note:?}");
+        }
     }
 }

@@ -2206,76 +2206,6 @@ pub(super) fn step_index_outline_target(
     }
 }
 
-fn empty_front_close_end(body: &str) -> Option<usize> {
-    let after_open = body.strip_prefix("---")?;
-    let nl = after_open.find('\n')?;
-    if !after_open[..nl]
-        .trim_end_matches('\r')
-        .bytes()
-        .all(|b| b == b' ' || b == b'\t')
-    {
-        return None;
-    }
-    let open_end = 3 + nl + 1;
-    let rest = &body[open_end..];
-    let close_line = rest.split('\n').next()?;
-    let trimmed = close_line
-        .trim_end_matches('\r')
-        .trim_end_matches([' ', '\t']);
-    if trimmed == "---" || trimmed == "..." {
-        Some(open_end + close_line.trim_end_matches('\r').len())
-    } else {
-        None
-    }
-}
-
-/// Inserts or replaces leading YAML front matter matching Electron `src/properties.js::withFront`.
-#[cfg(test)]
-pub(super) fn with_front_text(text: &str, yaml: &str) -> String {
-    let (bom, body) = text
-        .strip_prefix('\u{feff}')
-        .map_or(("", text), |rest| ("\u{feff}", rest));
-    if let Some(front) = marklore_core::properties::split_front(body) {
-        let probe_end = (front.to + 2).min(body.len());
-        let eol = if body[..probe_end].contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let yaml_norm = yaml.replace("\r\n", "\n").replace('\n', eol);
-        return format!("{bom}{}{yaml_norm}{}", &body[..front.from], &body[front.to..]);
-    }
-    if let Some(close_end) = empty_front_close_end(body) {
-        let eol = if body[..close_end].contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let yaml_norm = yaml.replace("\r\n", "\n").replace('\n', eol);
-        return format!("{bom}---{eol}{yaml_norm}{eol}---{}", &body[close_end..]);
-    }
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let yaml_norm = yaml.replace("\r\n", "\n").replace('\n', eol);
-    let head = format!("---{eol}{yaml_norm}{eol}---{eol}");
-    if body.is_empty() {
-        format!("{bom}{head}")
-    } else {
-        format!("{bom}{head}{eol}{body}")
-    }
-}
-
-#[cfg(test)]
-pub(super) fn leading_front_range(text: &str) -> Option<(usize, usize)> {
-    let (bom_len, body) = text
-        .strip_prefix('\u{feff}')
-        .map_or((0, text), |rest| (3, rest));
-    if let Some(front) = marklore_core::properties::split_front(body) {
-        Some((bom_len, bom_len + front.close_end))
-    } else {
-        empty_front_close_end(body).map(|close_end| (bom_len, bom_len + close_end))
-    }
-}
-
 pub(crate) fn build_index_menu_entries(
     anchor: Option<&crate::ctxprops::AnchorCtx>,
     has_front: bool,
@@ -2481,16 +2411,12 @@ fn open_index_ctx_menu_inner(
         })
     }).flatten();
 
-    let text = this_ed.note_text();
-    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let front = marklore_core::properties::split_front(body);
-    let has_front = front.is_some() || empty_front_close_end(body).is_some();
-    let cur_yaml = front.map(|f| f.yaml).unwrap_or("");
     let tpl = crate::settings::current().property_template;
+    let cur_yaml = this_ed.doc.frontmatter_yaml().unwrap_or("");
     let can_add_defaults = marklore_core::ctxanchor::template_has_additions(cur_yaml, &tpl);
     let items = build_index_menu_entries(
         anchor_ctx.as_ref(),
-        has_front,
+        this_ed.doc.has_frontmatter(),
         can_add_defaults,
         this_ed.is_diff(),
         this_ed.is_generated_index(),

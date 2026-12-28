@@ -472,23 +472,17 @@ pub(crate) fn footnote(b: &Buffer) -> Change {
 }
 
 pub(super) fn frontmatter(text: &str) -> (usize, Option<Change>) {
-    let (bom, text) = text
-        .strip_prefix('\u{feff}')
-        .map_or((0, text), |rest| (3, rest));
     if let Some(front) = marklore_core::properties::split_front(text) {
-        return (bom + front.to, None);
+        return (front.to, None);
     }
+    let bom = text.strip_prefix('\u{feff}').map_or(0, |rest| text.len() - rest.len());
     let eol = eol_of(text);
-    let offset = 3 + eol.len();
-    (
-        bom + offset,
-        Some(change(
-            bom..bom,
-            format!("---{eol}{eol}---{eol}{eol}"),
-            offset,
-            0,
-        )),
-    )
+    let open = format!("---{eol}");
+    let place = format!("{open}{eol}---{eol}{eol}");
+    // The place made here before, with nothing written in it yet, is that place.
+    let made = text[bom..].starts_with(&place);
+    let at = bom + open.len();
+    (at, (!made).then(|| change(bom..bom, place, open.len(), 0)))
 }
 
 #[cfg(test)]
@@ -607,6 +601,24 @@ mod tests {
         let (at_existing, c) = frontmatter(&with_front);
         assert_eq!(at_existing, at);
         assert!(c.is_none());
+    }
+
+    /// Pressed again before anything is written there, it goes to the same
+    /// place; what is written there is the front matter.
+    #[test]
+    fn source_properties_find_the_place_they_made() {
+        for text in ["body\n", "---\n---\n\nbody\n", ""] {
+            let (at, c) = frontmatter(text);
+            let made = applied(text, c.unwrap());
+            let (again, c) = frontmatter(&made);
+            assert_eq!(again, at, "{made:?}");
+            assert!(c.is_none(), "{made:?}");
+            let typed = format!("{}a: 1{}", &made[..at], &made[at..]);
+            assert_eq!(marklore_core::properties::split_front(&typed).unwrap().yaml, "a: 1");
+            let (end, c) = frontmatter(&typed);
+            assert_eq!(end, at + "a: 1".len(), "{typed:?}");
+            assert!(c.is_none() && typed.ends_with(text), "{typed:?}");
+        }
     }
 
     #[test]

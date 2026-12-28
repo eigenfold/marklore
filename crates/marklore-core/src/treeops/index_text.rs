@@ -211,7 +211,7 @@ pub fn parse_index(text: &str) -> ParsedIndex {
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect();
     let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
-    let skip = crate::index_list::index_skips(&line_refs);
+    let skip = crate::index_list::index_skips(text, &line_refs);
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     for (at, line) in lines.iter().enumerate() {
