@@ -13,6 +13,7 @@ use crate::editor::{Editor, Redo, Undo};
 use crate::editor::state_tests::test_style;
 use crate::modes::Mode;
 use crate::rawdraw::codetoolbar::shot_toolbar;
+use crate::rawdraw::html::RawEditor;
 use crate::textblock::shared_cache;
 
 fn open<'a>(cx: &'a mut TestAppContext, mode: Mode, text: &str) -> (Entity<Editor>, &'a mut VisualTestContext) {
@@ -478,7 +479,19 @@ fn the_texts_of_raw_html_share_what_was_read_and_number_their_own_footnotes() {
     let (ed, vcx) = open(&mut cx, Mode::Read, COLUMNS);
     vcx.update(|window, cx| {
         let texts = rawview::raw_texts_cached(RawKind::Html, COLUMNS);
-        let select = ed.read(cx).raw_editor(&ed, &TextPath::top(0)).expect("raw editor");
+        // A note reads this source as columns of its own, so the raw block is made here.
+        let select = {
+            let e = ed.read(cx);
+            RawEditor {
+                editor: ed.clone(),
+                raw_path: TextPath::top(0),
+                paint_rev: e.doc_rev(),
+                selectable: true,
+                active: Default::default(),
+                fold_hits: e.fold_hits.clone(),
+                drawn: e.drawn_texts_sink(),
+            }
+        };
         for (number, slot) in texts.slots.iter().enumerate() {
             let text = select.text(&texts, number, &test_style(), gpui::TextAlign::Left).expect("a text a selection takes");
             let (given, layout) = shared_cache::given(&text, window, cx);
