@@ -261,6 +261,16 @@ impl Editor {
             // `.selectedCell::after`: the accent at 16% over the whole cell.
             if selected.as_ref().is_some_and(|s| cell_rect_contains(s, sort_order.as_deref(), row, col)) {
                 cell = cell.child(div().absolute().top_0().left_0().size_full().bg(gpui::Hsla { a: 0.16, ..style.caret }));
+                #[cfg(all(windows, feature = "shot"))]
+                if let Some(rect) = &selected && rect.head == (row, col) {
+                    let owner = editor.entity_id();
+                    let head = rect.cell(rect.head);
+                    cell = cell.child(gpui::canvas(|_, _, _| {}, move |bounds, _, _, _| {
+                        crate::script::latency::painted_head(owner, || (
+                            crate::script::latency::Head::Cells(head.clone()), bounds, true,
+                        ));
+                    }).absolute().inset_0());
+                }
             }
             if row == 0 && sortable {
                 let direction = sorted.filter(|s| s.0 == col).map_or(Default::default(), |s| s.1);
@@ -571,6 +581,12 @@ impl Editor {
             self.cells.press = Some(caret.path.clone());
         }
         false
+    }
+
+    /// Only a hit in the pressed table can start a rectangle.
+    pub(crate) fn drag_cell_at(&self, press: &TextPath, pos: gpui::Point<Pixels>) -> Option<TextPath> {
+        let (table, r, c) = self.table_hits.cell_at(pos)?;
+        (table.block == press.block && table.steps == press.steps).then(|| in_cell(&table, r, c))
     }
 
     /// The pointer over cell `path` with the button down: from the cell the

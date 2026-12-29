@@ -2013,7 +2013,7 @@ pub(crate) struct NoteHoverOverlay {
     owner: EntityId,
     registered_in_active: bool,
     preview_owner: Option<EntityId>,
-    touch_owner: Box<dyn Fn(&App)>,
+    allow_hover: Box<dyn Fn(&App) -> bool>,
     store: Rc<RefCell<OverlayStore>>,
 }
 
@@ -2042,8 +2042,8 @@ pub(crate) fn register_note_hover_owner(owner: EntityId, list: ListState, toolba
     });
 }
 
-pub(crate) fn note_hover_overlay<V: 'static>(
-    owner: &Entity<V>,
+pub(crate) fn note_hover_overlay(
+    owner: &Entity<crate::editor::Editor>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<NoteHoverOverlay> {
@@ -2059,11 +2059,7 @@ pub(crate) fn note_hover_overlay<V: 'static>(
                         owner: owner_id,
                         registered_in_active: true,
                         preview_owner: None,
-                        touch_owner: Box::new(move |cx| {
-                            if let Some(e) = weak.upgrade() {
-                                let _ = e.read(cx);
-                            }
-                        }),
+                        allow_hover: Box::new(move |cx| weak.upgrade().is_some_and(|e| !e.read(cx).dragging)),
                         store: store.clone(),
                     });
                     (view, store)
@@ -2182,10 +2178,12 @@ pub(crate) fn preview_hover_host<V: 'static>(
                         owner: owner_id,
                         registered_in_active: false,
                         preview_owner: Some(owner_id),
-                        touch_owner: Box::new(move |cx| {
+                        allow_hover: Box::new(move |cx| {
                             if let Some(e) = weak.upgrade() {
                                 let _ = e.read(cx);
+                                return true;
                             }
+                            false
                         }),
                         store: store.clone(),
                     });
@@ -2208,8 +2206,8 @@ pub(crate) fn preview_hover_host<V: 'static>(
         .into_any_element()
 }
 
-pub(crate) fn note_hover_overlay_layer<V: 'static>(
-    owner: &Entity<V>,
+pub(crate) fn note_hover_overlay_layer(
+    owner: &Entity<crate::editor::Editor>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -2437,7 +2435,7 @@ fn paint_overlay_entry(
 
 impl gpui::Render for NoteHoverOverlay {
     fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        (self.touch_owner)(cx);
+        let allow_hover = (self.allow_hover)(cx);
         let view_id = cx.entity_id();
         let store_prepaint = self.store.clone();
         let store = self.store.clone();
@@ -2452,7 +2450,7 @@ impl gpui::Render for NoteHoverOverlay {
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
                         store_move.borrow_mut().last_mouse_y = Some(ev.position.y);
-                        if overlay_hover_changed(&store_move, window, cx) {
+                        if allow_hover && overlay_hover_changed(&store_move, window, cx) {
                             cx.notify(view_id);
                         }
                     }
@@ -2461,7 +2459,7 @@ impl gpui::Render for NoteHoverOverlay {
                 window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
                         store_exit.borrow_mut().last_mouse_y = None;
-                        if overlay_hover_changed(&store_exit, window, cx) {
+                        if allow_hover && overlay_hover_changed(&store_exit, window, cx) {
                             cx.notify(view_id);
                         }
                     }
@@ -2479,13 +2477,15 @@ impl gpui::Render for NoteHoverOverlay {
                 let raw_viewport = list.viewport_bounds();
                 let viewport = uncovered_viewport(raw_viewport, toolbar_cover);
                 let sf = window.scale_factor();
-                let animate = enabled(cx);
+                // A selection replaces hover feedback immediately, including
+                // any wash still fading on a row the pointer just left.
+                let animate = allow_hover && enabled(cx);
                 let mut any_running = false;
                 let (tick, mut s) = {
-                    let hovered_ids: &[HitboxId] = if pointer_y_under_toolbar_cover(last_mouse_y, raw_viewport, toolbar_cover) {
-                        &[]
+                    let hovered_ids: &[HitboxId] = if allow_hover {
+                        overlay_hover_ids(&store.borrow(), last_mouse_y, window, cx)
                     } else {
-                        active_hover_ids(window, cx)
+                        &[]
                     };
                     let hitboxes = window.current_frame_hitboxes();
                     let mut s = store.borrow_mut();
@@ -2494,7 +2494,7 @@ impl gpui::Render for NoteHoverOverlay {
                         hovered_ids,
                     );
                     for entry in s.items.values() {
-                        if let Some(trigger_hb) = entry.trigger_hitbox {
+                        if allow_hover && let Some(trigger_hb) = entry.trigger_hitbox {
                             let _ = trigger_hb.is_hovered(window);
                         }
                     }
@@ -3137,5 +3137,25 @@ mod tests {
             snap_back.contains("hovered=[]") && snap_back.contains("lit=[]"),
             "moving back under toolbar cover must clear hover and light: {snap_back}"
         );
+
+        let down = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            e.painted.iter().find(|(p, _)| p.block == 1 && p.cell == Some((4, 0))).unwrap().1.0.center()
+        });
+        vcx.simulate_mouse_down(down, gpui::MouseButton::Left, Modifiers::default());
+        for pos in [visible_pt, down, visible_pt] {
+            vcx.simulate_mouse_move(pos, gpui::MouseButton::Left, Modifiers::default());
+            vcx.update(|w, cx| { w.simulate_next_frame(cx); });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                assert!(ed.read(cx).cells.sel.is_some());
+                let snap = hover_overlay_snapshot(ed.entity_id(), w, cx);
+                assert!(snap.contains("lit=[]"), "no wash over the selection: {snap}");
+            });
+        }
+        vcx.simulate_mouse_up(visible_pt, gpui::MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        let released = vcx.update(|w, cx| hover_overlay_snapshot(ed.entity_id(), w, cx));
+        assert!(!released.contains("lit=[]"), "hover returns on release: {released}");
     }
 }

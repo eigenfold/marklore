@@ -1315,7 +1315,7 @@ impl SourceView {
 
     // --- Mouse ----------------------------------------------------------------
 
-    fn index_at(&self, pos: Point<Pixels>) -> Option<usize> {
+    pub(crate) fn index_at(&self, pos: Point<Pixels>) -> Option<usize> {
         let painted = self.painted.get(self.rev)?;
         let line_h = look(&self.style).line_h;
         let hit = painted
@@ -1567,6 +1567,8 @@ impl SourceView {
         let hit = self.index_at(pos);
         self.commit_composition(cx);
         if let Some(at) = hit {
+            #[cfg(all(windows, feature = "shot"))]
+            crate::script::latency::drag_applied(cx.entity_id(), pos);
             if at != self.buf.head {
                 let reveal = self.reveal;
                 self.buf.move_to(at, true);
@@ -2007,6 +2009,12 @@ impl Element for SourceLine {
             let x = SourceView::x_in_row(&w, &rows, row, rel);
             let caret_h = look.size * CARET_EM;
             let y = bounds.top() + look.line_h * row as f32 + (look.line_h - caret_h) / 2.0;
+            #[cfg(all(windows, feature = "shot"))]
+            crate::script::latency::painted_head(self.view.entity_id(), || (
+                crate::script::latency::Head::Source(head),
+                Bounds::new(point(bounds.left() + x, y), size(px(CARET_W), caret_h)),
+                !sel.is_empty(),
+            ));
             window.paint_quad(fill(Bounds { origin: point(bounds.left() + x, y), size: size(px(CARET_W), caret_h) }, look.ink));
         }
         wrap_w.set(bounds.size.width);

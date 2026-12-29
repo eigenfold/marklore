@@ -2160,6 +2160,78 @@ mod drag {
     }
 
     #[test]
+    fn a_wrapped_selection_paints_the_last_move_without_shaping_again() {
+        const NOTE: &str = include_str!("../../../tests/e2e/fixtures/dragcost/wrapped.md");
+        let paragraph = NOTE.split_once("\n\n").unwrap().1;
+        for mode in [Mode::Read, Mode::Edit] {
+            for (text, cell) in [(NOTE, Some((1, 0))), (paragraph, None)] {
+                in_note(text, mode, |ed, vcx| {
+                    let path = TextPath { cell, ..TextPath::top(0) };
+                    let ink = crate::initial_text_style(&crate::settings::current()).selection;
+                    let (press, far) = vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                        e.style.selection = ink;
+                        let lay = &e.painted.get(&path).unwrap().1;
+                        let press = lay.flat.text.char_indices().nth(2).unwrap().0;
+                        let far = lay.lines[1].range.start;
+                        e.click(Caret { path: path.clone(), at: press }, false, 1, None, w, cx);
+                        (press, far)
+                    }));
+                    vcx.run_until_parked();
+                    crate::trace::reset();
+                    crate::rawdraw::table_work::take();
+                    for last in [far, press, 0, 0, far] {
+                        vcx.update(|w, cx| {
+                            for at in [far, 0, last] {
+                                let pos = position(ed.read(cx), &path, at);
+                                w.dispatch_event(gpui::PlatformInput::MouseMove(movement(pos)), cx);
+                            }
+                            w.simulate_next_frame(cx);
+                        });
+                        vcx.run_until_parked();
+                        vcx.update(|w, cx| {
+                            let e = ed.read(cx);
+                            assert_eq!(e.caret, Caret { path: path.clone(), at: last });
+                            let (bounds, layout) = e.painted.get(&path).unwrap();
+                            let actual: Vec<_> = w.painted_quads().into_iter()
+                                .filter(|q| q.background.as_solid() == Some(ink) && q.bounds.intersects(&bounds.scale(w.scale_factor())))
+                                .map(|q| q.bounds).collect();
+                            if last == press {
+                                assert!(actual.is_empty(), "back at the press");
+                            } else {
+                                let rects = layout.rects(press.min(last)..press.max(last));
+                                assert!(!rects.is_empty());
+                                assert_eq!(actual.len(), rects.len());
+                                for b in rects {
+                                    let start = w.pixel_snap_point(bounds.origin + b.origin);
+                                    let end = w.pixel_snap_point(bounds.origin + b.bottom_right());
+                                    assert!(actual.contains(&gpui::Bounds::from_corners(start, end).scale(w.scale_factor())));
+                                }
+                            }
+                        });
+                    }
+                    let work = crate::rawdraw::table_work::take();
+                    assert_eq!(crate::trace::miss_counts()[2], 0);
+                    assert_eq!(work.rows_measured, 0);
+                    if cell.is_some() { assert!(work.rows_drawn > 0); }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn release_back_in_the_press_cell_preserves_an_unpainted_crossing() {
+        with_note("| left | right |\n| --- | --- |\n| alpha | bravo |\n", Mode::Edit, |ed, w, cx| {
+            let cell = |col| TextPath { cell: Some((1, col)), ..TextPath::top(0) };
+            ed.update(cx, |e, cx| {
+                e.click(Caret { path: cell(0), at: 1 }, false, 1, None, w, cx);
+                e.drag_move(&movement(position(e, &cell(1), 1)), w, cx);
+                e.release_at(&up(position(e, &cell(0), 1)), w, cx);
+                assert_eq!(e.live_cell_sel().unwrap().head, (1, 0));
+            });
+        });
+    }
+
+    #[test]
     fn crossing_a_cell_and_returning_before_draw_still_selects_cells() {
         with_note("| left | right |\n| --- | --- |\n| alpha | bravo |\n", Mode::Edit, |ed, w, cx| {
             let cell = |col| TextPath { cell: Some((1, col)), ..TextPath::top(0) };

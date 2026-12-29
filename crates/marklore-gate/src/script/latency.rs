@@ -234,8 +234,11 @@ pub(super) async fn measure(
         "drag" => continuous_drag(handle, any, DragOver::Text, cx).await,
         "drag-source" => continuous_drag(handle, any, DragOver::Source, cx).await,
         "drag-table" => continuous_drag(handle, any, DragOver::Table, cx).await,
+        "drag-wrapped" => continuous_drag(handle, any, DragOver::WrappedTable, cx).await,
+        "drag-paragraph" => continuous_drag(handle, any, DragOver::WrappedText, cx).await,
         _ => measure_all(root, handle, any, count, cx).await,
     };
+    PROBE.set(None);
     present_stats::set_live_tracking(false);
     result
 }
@@ -248,13 +251,145 @@ enum DragOver {
     Source,
     /// The cells of a table: inside one of them, or from the first to the last.
     Table,
+    WrappedTable,
+    WrappedText,
 }
 
-// Use visible, single-line paragraphs or cells so interpolation stays over text
-// and does not exercise edge scrolling. Re-read after each previous release.
 #[cfg(windows)]
-fn drag_span(handle: ActiveWindow, over: DragOver, across: bool, cx: &App) -> Result<(Point<Pixels>, Point<Pixels>), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Path {
+    Within, Across, Down, Turns, Rows, RowTurns, Empty,
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Head {
+    Text(marklore_core::edit::Caret),
+    Cells(marklore_core::edit::TextPath),
+    Source(usize),
+}
+
+#[cfg(windows)]
+struct Paint {
+    time: i64,
+    head: Head,
+    area: gpui::Bounds<Pixels>,
+    selected: bool,
+}
+
+#[cfg(windows)]
+struct DragProbe {
+    owner: gpui::EntityId,
+    applied: Vec<(i64, Point<Pixels>)>,
+    paints: Vec<Paint>,
+    tables: Vec<(i64, usize)>,
+}
+
+// Identical offsets occur on both legs of a turn and throughout a short
+// cell's empty space. Keep the input actually consumed, even on a no-op.
+#[cfg(windows)]
+pub(crate) fn drag_applied(owner: gpui::EntityId, pos: Point<Pixels>) {
+    PROBE.with_borrow_mut(|slot| {
+        if let Some(probe) = slot && probe.owner == owner {
+            probe.applied.push((gpui_fast_windows::present_stats::qpc_now(), pos));
+        }
+    });
+}
+
+#[cfg(windows)]
+thread_local! {
+    static PROBE: std::cell::RefCell<Option<DragProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+// A present can reuse a scene. Record what the painter used, then join by
+// QPC, carrying the last paint across those presents, even after a reversal.
+#[cfg(windows)]
+pub(crate) fn painted_head(owner: gpui::EntityId, sample: impl FnOnce() -> (Head, gpui::Bounds<Pixels>, bool)) {
+    PROBE.with_borrow_mut(|slot| {
+        if let Some(probe) = slot && probe.owner == owner {
+            let (head, area, selected) = sample();
+            probe.paints.push(Paint { time: gpui_fast_windows::present_stats::qpc_now(), head, area, selected });
+        }
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn table_drawn(rows: usize) {
+    PROBE.with_borrow_mut(|slot| {
+        if let Some(probe) = slot {
+            probe.tables.push((gpui_fast_windows::present_stats::qpc_now(), rows));
+        }
+    });
+}
+
+// Resolve all dispatched points outside the timed loop, on the stationary
+// layout before release. A crossing counts even between two presentations.
+#[cfg(windows)]
+fn expected_heads(ed: &crate::editor::Editor, over: DragOver, points: &[Point<Pixels>], cx: &App) -> Vec<Option<Head>> {
+    use crate::quoteedit::{DragTarget, PointerTarget};
+    let mut crossed = false;
+    points.iter().map(|&pos| {
+        if over == DragOver::Source {
+            return ed.modes.source.as_ref()?.read(cx).index_at(pos).map(Head::Source);
+        }
+        match ed.resolve_drag_target(pos, crossed)? {
+            DragTarget::Cells(p) => {
+                crossed = true;
+                Some(Head::Cells(p))
+            }
+            DragTarget::Place(PointerTarget::Text(c, _)) => Some(Head::Text(c)),
+            _ => None,
+        }
+    }).collect()
+}
+
+// Re-read after each release. The wrapped comparisons travel exactly the
+// same vector in window coordinates, independent of the table's line height.
+#[cfg(windows)]
+fn drag_span(handle: ActiveWindow, over: DragOver, path: Path, cx: &App) -> Result<(Point<Pixels>, Point<Pixels>), String> {
     let ed = handle.read(cx)?;
+    if matches!(over, DragOver::WrappedTable | DragOver::WrappedText) {
+        let view = ed.effective_drag_viewport();
+        let step = ed.style.size * ed.style.line_height;
+        // Each quarter of the turn path covers a body line.
+        let delta = point(step * 4.0, step * 4.0);
+        let mut blocks: Vec<_> = ed.painted.iter().filter(|(p, _)| {
+            p.steps.is_empty() && match over {
+                DragOver::WrappedText => p.cell.is_none(),
+                _ => p.cell.is_some_and(|(r, _)| r != 0),
+            }
+        }).collect();
+        blocks.sort_by_key(|(p, _)| (p.block, p.cell));
+        for (p, (bounds, lay)) in blocks {
+            let Some(first) = lay.lines.first() else { continue };
+            let start = point(bounds.left() + step, bounds.top() + (first.top + first.bottom) * 0.5);
+            let end = start + delta;
+            if !view.contains(&start) || !view.contains(&end) || end.x >= bounds.right() { continue; }
+            match path {
+                Path::Down | Path::Turns if end.y < bounds.bottom() => return Ok((start, end)),
+                Path::Rows | Path::RowTurns | Path::Empty => {
+                    let Some((r, c)) = p.cell else { continue };
+                    let table = marklore_core::edit::TextPath::top(p.block);
+                    let Some(row) = ed.table_hits.row_bounds(&table, r) else { continue };
+                    let seam = row.bottom();
+                    let (a, b) = match path {
+                        Path::Empty if bounds.bottom() + step < seam => (start, point(end.x, seam - step * 0.5)),
+                        Path::Rows => (start, point(end.x, view.bottom() - step)),
+                        Path::RowTurns => (point(start.x, seam - step), point(end.x, seam + step)),
+                        _ => continue,
+                    };
+                    if !view.contains(&a) || !view.contains(&b) { continue; }
+                    if let Some((t, row, col)) = ed.table_hits.cell_at(b)
+                        && t == table && col == c && (row == r) == (path == Path::Empty)
+                    {
+                        return Ok((a, b));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Err(format!("no visible wrapped span over {over:?}"));
+    }
     let mut spans = Vec::new();
     if over == DragOver::Source {
         let src = ed.modes.source.as_ref().ok_or("no Source view")?.read(cx);
@@ -290,7 +425,7 @@ fn drag_span(handle: ActiveWindow, over: DragOver, across: bool, cx: &App) -> Re
     if spans.len() < 3 {
         return Err("need three visible single-line paragraphs or cells of at least 16 bytes".into());
     }
-    Ok((spans[0].1, spans[if across { spans.len() - 1 } else { 0 }].2))
+    Ok((spans[0].1, spans[if path == Path::Across { spans.len() - 1 } else { 0 }].2))
 }
 
 #[cfg(windows)]
@@ -298,38 +433,72 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, over: DragO
     use gpui_fast_windows::present_stats::{qpc_now, qpc_to_ms, take_timings};
 
     fn distribution(name: &str, values: &mut [f64]) -> String {
+        if values.is_empty() { return format!("{name}=unavailable"); }
         values.sort_by(f64::total_cmp);
-        format!("{name}_ms_p50={:.4} {name}_ms_p95={:.4} {name}_ms_max={:.4}",
+        format!("{name}_p50={:.4} {name}_p95={:.4} {name}_max={:.4}",
             median(values), percentile(values, 0.95), values[values.len() - 1])
     }
 
+    use Path::*;
+    let paths: &[(Path, &str)] = match over {
+        DragOver::WrappedTable => &[(Down, "down"), (Turns, "turns"), (Rows, "rows"), (RowTurns, "row-turns"), (Empty, "empty")],
+        DragOver::WrappedText => &[(Down, "down"), (Turns, "turns")],
+        _ => &[(Within, "within"), (Across, "across")],
+    };
     for hz in [125usize, 1000] {
-        for across in [false, true] {
+        for &(path, kind) in paths {
             sleep_ms(cx, SETTLE_MS).await;
-            let (a, b) = cx.update(|cx| drag_span(handle, over, across, cx))?;
-            let kind = if across { "across" } else { "within" };
+            let (a, b) = cx.update(|cx| drag_span(handle, over, path, cx))?;
             let label = format!("LATENCY drag {kind} over={over:?} hz={hz}");
+            let at = |t: f32| point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            let press = match path {
+                Turns => at(0.5),
+                RowTurns => at(0.25),
+                _ => a,
+            };
+            // Short turns *inside* the span, crossing the press or a row
+            // boundary. One quarter cycle takes one drag settling interval.
+            let points: Vec<_> = std::iter::once(press).chain((0..2 * hz).map(|i| {
+                let seconds = i as f32 / hz as f32;
+                let t = match path {
+                    Turns | RowTurns => {
+                        let phase = seconds / Duration::from_millis(DRAG_SETTLE_MS).as_secs_f32();
+                        let shift = if path == Turns { 1.0 } else { 0.0 };
+                        0.75 - ((phase + shift) % 4.0 - 2.0).abs() * 0.25
+                    }
+                    Down | Rows | Empty => i as f32 / (2 * hz - 1) as f32,
+                    Within | Across => 1.0 - ((i % hz) as f32 * 2.0 / hz as f32 - 1.0).abs(),
+                };
+                at(t)
+            })).collect();
+            let owner = cx.update(|cx| -> Result<_, String> {
+                let ed = handle.entity(cx)?;
+                if over == DragOver::Source {
+                    Ok(ed.read(cx).modes.source.as_ref().ok_or("no Source view")?.entity_id())
+                } else {
+                    Ok(ed.entity_id())
+                }
+            })?;
+            PROBE.set(Some(DragProbe { owner, applied: Vec::new(), paints: Vec::new(), tables: Vec::new() }));
             cx.update(|cx| super::send(any, PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left, position: a, modifiers: Modifiers::default(),
+                button: MouseButton::Left, position: press, modifiers: Modifiers::default(),
                 click_count: 1, first_mouse: false,
             }), cx))?;
             sleep_ms(cx, DRAG_SETTLE_MS).await;
             let mut sent = Vec::with_capacity(2 * hz);
             let mut handlers = Vec::with_capacity(2 * hz);
             let mut late = Vec::with_capacity(2 * hz);
-            let mut pos = a;
-            let mut selected = false;
             let _ = take_timings();
+            let before = crate::trace::miss_counts();
+            let begin = qpc_now();
             let start = Instant::now();
             // Absolute deadlines: a busy UI thread dispatches the overdue moves
             // in order, without adding another timer interval after each one.
-            for i in 0..2 * hz {
+            for (i, &pos) in points[1..].iter().enumerate() {
                 let due = Duration::from_micros((i * 1_000_000 / hz) as u64);
                 if let Some(delay) = due.checked_sub(start.elapsed()) {
                     cx.background_executor().timer(delay).await;
                 }
-                let t = 1.0 - ((i % hz) as f32 * 2.0 / hz as f32 - 1.0).abs();
-                pos = point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
                 late.push(start.elapsed().saturating_sub(due).as_secs_f64() * 1000.0);
                 let input = qpc_now();
                 cx.update(|cx| super::send(any, PlatformInput::MouseMove(MouseMoveEvent {
@@ -337,25 +506,29 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, over: DragO
                 }), cx))?;
                 handlers.push(qpc_to_ms(qpc_now() - input));
                 sent.push(input);
-                if i % hz == hz / 2 {
-                    selected |= cx.update(|cx| handle.read(cx).is_ok_and(|ed| {
-                        match over {
-                            DragOver::Source => ed.modes.source.as_ref().is_some_and(|s| s.read(cx).buf.has_sel()),
-                            DragOver::Text => ed.sel().is_some(),
-                            DragOver::Table => ed.sel().is_some() || ed.live_cell_sel().is_some(),
-                        }
-                    }));
-                }
             }
+            let stop = qpc_now();
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
             sleep_ms(cx, DRAG_SETTLE_MS).await;
             let frames = take_timings();
+            let probe = PROBE.take().ok_or("missing drag probe")?;
+            let after = crate::trace::miss_counts();
+            let expected = cx.update(|cx| handle.read(cx).map(|ed| expected_heads(ed, over, &points, cx)))?;
+            let pos = *points.last().expect("press");
             cx.update(|cx| super::send(any, PlatformInput::MouseUp(MouseUpEvent {
                 button: MouseButton::Left, position: pos, modifiers: Modifiers::default(), click_count: 1,
             }), cx))?;
-            // UI dispatch cannot interleave with drawing. Both synchronous and
-            // pre-draw selection use the last dispatch before frame begin.
             // FrameTiming.input_qpc latches the *first* input, not the last.
+            let mut lags = Vec::new();
+            let mut pixels = Vec::new();
+            let mut gaps = Vec::new();
+            let mut unmatched = 0;
+            let mut changes = 0;
+            let mut prior_head = None;
+            let mut selected = false;
+            let mut presented = 0;
+            let mut previous = begin;
+            let mut intervals = Vec::new();
             let mut ages = Vec::new();
             let mut scheduled = Vec::new();
             let mut draws = Vec::new();
@@ -373,7 +546,43 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, over: DragO
                     s.stats_ok && s.shown_present_count == f.present_count && s.sync_qpc >= f.present_begin_qpc
                 }).map(|s| qpc_to_ms(s.sync_qpc - sent[n - 1]));
                 if let Some(ms) = display { shown.push(ms); }
-                log(&format!("{label} present={} move={n} age_ms={age:.4} shown_ms={display:?}", f.present_count));
+                if f.present_end_qpc <= stop { presented += 1; }
+                intervals.push(qpc_to_ms(f.present_end_qpc - previous));
+                previous = f.present_end_qpc;
+                let paint = probe.paints.iter().rev().find(|p| p.time <= f.present_begin_qpc);
+                let detail = if let Some(p) = paint {
+                    selected |= p.selected;
+                    let last = sent.partition_point(|&q| q <= p.time);
+                    if prior_head.replace(&p.head).is_some_and(|prev| prev != &p.head) { changes += 1; }
+                    let applied = probe.applied.iter().rev().find(|(q, _)| *q <= f.present_begin_qpc)
+                        .and_then(|&(q, pos)| (1..=n).rev().find(|&i| sent[i - 1] <= q && points[i] == pos))
+                        .unwrap_or(0);
+                    let matches = |i: usize| expected[i].as_ref() == Some(&p.head)
+                        && (expected[i] != expected[0]) == p.selected;
+                    let belongs = if matches(applied) {
+                        Some(applied)
+                    } else {
+                        (0..=applied).rev().find(|&i| sent.get(i.wrapping_sub(1)).is_none_or(|&q| q <= p.time) && matches(i))
+                    };
+                    let pointer = points[n];
+                    let nearest = Point::clamp(&pointer, &p.area.origin, &p.area.bottom_right());
+                    let gap = (pointer - nearest).magnitude();
+                    gaps.push(gap);
+                    if let Some(k) = belongs {
+                        let lag = n - k;
+                        let px = (pointer - points[k]).magnitude();
+                        lags.push(lag as f64);
+                        pixels.push(px);
+                        format!("applied_move={applied} paint_move={last} head_move={k} lag_moves={lag} lag_px={px:.3} gap_px={gap:.3} head={:?}", p.head)
+                    } else {
+                        unmatched += 1;
+                        format!("unmatched_head={:?} gap_px={gap:.3}", p.head)
+                    }
+                } else {
+                    unmatched += 1;
+                    "missing_paint".into()
+                };
+                log(&format!("{label} present={} move={n} age_ms={age:.4} shown_ms={display:?} {detail}", f.present_count));
                 if n == sent.len() { break; }
             }
             if ages.is_empty() || !selected {
@@ -381,11 +590,20 @@ async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, over: DragO
             }
             let times = handlers.iter().map(|ms| format!("{ms:.4}")).collect::<Vec<_>>().join(",");
             log(&format!("{label} handler_ms_by_move={times}"));
-            let display = if shown.is_empty() { String::new() } else { distribution("shown", &mut shown) };
-            log(&format!("{label} frames={} moves={} elapsed_ms={elapsed:.2} {} {} {} {} {} exact={} {display}",
-                ages.len(), sent.len(), distribution("age", &mut ages),
-                distribution("scheduled_age", &mut scheduled), distribution("handler", &mut handlers),
-                distribution("late", &mut late), distribution("draw", &mut draws), shown.len()));
+            let display = if shown.is_empty() { String::new() } else { distribution("shown_ms", &mut shown) };
+            let tables = &probe.tables[probe.tables.partition_point(|&(q, _)| q < begin)..];
+            let rows: usize = tables.iter().map(|&(_, n)| n).sum();
+            let misses = if crate::trace::enabled() {
+                format!("text_misses={} table_misses={}", after[2] - before[2], after[0] - before[0])
+            } else { "misses=trace_disabled".into() };
+            let fps = presented as f64 * 1000.0 / elapsed;
+            let changes_per_second = changes as f64 * 1000.0 / elapsed;
+            log(&format!("{label} frames={} moves={} elapsed_ms={elapsed:.2} fps={fps:.2} changes_per_second={changes_per_second:.2} {misses} table_draws={} rows_drawn={rows} unmatched={unmatched} {} {} {} {} {} {} {} {} {} exact={} {display} span={a:?}..{b:?}",
+                ages.len(), sent.len(), tables.len(), distribution("age_ms", &mut ages),
+                distribution("lag_moves", &mut lags), distribution("lag_px", &mut pixels),
+                distribution("gap_px", &mut gaps), distribution("interval_ms", &mut intervals),
+                distribution("scheduled_age_ms", &mut scheduled), distribution("handler_ms", &mut handlers),
+                distribution("late_ms", &mut late), distribution("draw_ms", &mut draws), shown.len()));
         }
     }
     Ok("continuous drag complete".into())

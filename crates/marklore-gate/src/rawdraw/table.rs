@@ -1153,6 +1153,8 @@ impl Element for TableBody {
         for row in drawn_rows.iter_mut() {
             row.paint(window, cx);
         }
+        #[cfg(all(windows, feature = "shot"))]
+        crate::script::latency::table_drawn(drawn_rows.len());
     }
 }
 

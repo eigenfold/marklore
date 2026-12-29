@@ -1,0 +1,5 @@
+sleep 800
+latency-measure drag-wrapped
+caret-after 明早从北面的渡口出发
+sleep 1500
+latency-measure drag-paragraph
