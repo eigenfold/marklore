@@ -193,10 +193,11 @@ const NOT_NOTE_NAMES: &[&str] = &[
 ];
 
 /// A string that is a note extension, with or without its dot. `md` alone is
-/// left out: a new note's name is made with it in many places.
+/// left out: a new note's name is made with it in many places. So is
+/// `Markdown`, the name of the format as people read it.
 fn is_note_extension(s: &str) -> bool {
     let ext = s.strip_prefix('.').unwrap_or(s);
-    ["markdown", "mdown", "mkd"].iter().any(|e| e.eq_ignore_ascii_case(ext))
+    s != "Markdown" && ["markdown", "mdown", "mkd"].iter().any(|e| e.eq_ignore_ascii_case(ext))
 }
 
 /// Whether the wheel's step is taken apart at the identifier `toks[i]`: by a
@@ -2550,6 +2551,7 @@ mod tests { const T: &str = \"SUMMARY.md\"; }
 pub fn ok(name: &str, a: &str, b: &str) -> i32 {
     // [\"md\", \"markdown\"]
     let _title = \"a note.markdown\";
+    let _format = \"Markdown\";
     i32::from(name == \"md\" || a.ends_with(\".md\") || b.ends_with(\".md\"))
 }
 #[cfg(test)]

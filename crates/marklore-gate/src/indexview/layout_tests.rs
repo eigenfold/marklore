@@ -859,16 +859,19 @@ mod suite {
                 assert!(te.input.read(cx).focus_handle(cx).is_focused(window));
             });
         });
-        // A disk failure (destination already exists) also restores the field and explains why.
-        std::fs::write(root.join("Beta.md"), "# Existing\n").unwrap();
+        // A disk failure also restores the field and explains why: the name is taken while
+        // the link question is open. (Taken before that, the plan picks the next free name.)
         vcx.update(|window, cx| {
             ed.update(cx, |e, cx| {
                 assert_eq!(take_title(e, false, window, cx), TitleHandIn::Queued);
             });
         });
         vcx.run_until_parked();
+        std::fs::write(root.join("Beta.md"), "# Existing\n").unwrap();
         vcx.update(|window, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(window, cx)));
         vcx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(root.join("Beta.md")).unwrap(), "# Existing\n");
+        assert!(root.join("Alpha.md").exists());
         vcx.update(|window, cx| {
             let te = ed.read(cx).title_edit().expect("field restored after failure");
             assert!(!te.queued);
