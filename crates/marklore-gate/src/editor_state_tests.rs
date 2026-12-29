@@ -2192,15 +2192,30 @@ mod drag {
                             let e = ed.read(cx);
                             assert_eq!(e.caret, Caret { path: path.clone(), at: last });
                             let (bounds, layout) = e.painted.get(&path).unwrap();
-                            let actual: Vec<_> = w.painted_quads().into_iter()
-                                .filter(|q| q.background.as_solid() == Some(ink) && q.bounds.intersects(&bounds.scale(w.scale_factor())))
-                                .map(|q| q.bounds).collect();
+                            // painted_quads() sees only the root. The rounded table clips
+                            // its cells in a child scene, still in window coordinates.
+                            let area = bounds.scale(w.scale_factor());
+                            let mut scenes = vec![w.painted_scene()];
+                            let mut nearby = Vec::new();
+                            while let Some(scene) = scenes.pop() {
+                                nearby.extend(scene.quads.iter()
+                                    .filter(|q| q.bounds.intersects(&area))
+                                    .map(|q| (q.bounds, q.background.as_solid())));
+                                // As in GPUI's Scene::for_each_animation_scene, only
+                                // rounded clips share those coordinates with the parent.
+                                scenes.extend(scene.layers.frames.iter()
+                                    .filter(|frame| frame.tile_size == 0)
+                                    .filter_map(|frame| frame.content.scene()));
+                            }
+                            let actual: Vec<_> = nearby.iter()
+                                .filter_map(|&(b, color)| (color == Some(ink)).then_some(b)).collect();
                             if last == press {
                                 assert!(actual.is_empty(), "back at the press");
                             } else {
                                 let rects = layout.rects(press.min(last)..press.max(last));
                                 assert!(!rects.is_empty());
-                                assert_eq!(actual.len(), rects.len());
+                                assert_eq!(actual.len(), rects.len(),
+                                    "{mode:?} {path:?} press={press} last={last} area={area:?} ink={ink:?} nearby={nearby:?}");
                                 for b in rects {
                                     let start = w.pixel_snap_point(bounds.origin + b.origin);
                                     let end = w.pixel_snap_point(bounds.origin + b.bottom_right());
