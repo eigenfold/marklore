@@ -69,10 +69,10 @@ pub(crate) fn alignment<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> Option<
     let m = b.len() as isize;
     let off = limit as isize + 1;
     let mut v = vec![0isize; 2 * limit + 3];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
+    // What each step `d` reached on its diagonals `-d, -d + 2, …, d`, one step after the other.
+    let mut trace: Vec<isize> = Vec::new();
     let mut found: Option<isize> = None;
     'outer: for d in 0..=limit as isize {
-        trace.push(v.clone());
         let mut k = -d;
         while k <= d {
             let down = k == -d || (k != d && v[(off + k - 1) as usize] < v[(off + k + 1) as usize]);
@@ -89,17 +89,18 @@ pub(crate) fn alignment<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> Option<
             }
             k += 2;
         }
+        trace.extend((0..=d).map(|i| v[(off - d + 2 * i) as usize]));
     }
     let found = found?;
     let mut runs = Vec::new();
     let (mut x, mut y) = (n, m);
     let mut d = found;
     while d > 0 {
-        let prev = &trace[d as usize];
+        let before = |k: isize| trace[(d * (d - 1) / 2 + (k + d - 1) / 2) as usize];
         let k = x - y;
-        let down = k == -d || (k != d && prev[(off + k - 1) as usize] < prev[(off + k + 1) as usize]);
+        let down = k == -d || (k != d && before(k - 1) < before(k + 1));
         let pk = if down { k + 1 } else { k - 1 };
-        let px = prev[(off + pk) as usize];
+        let px = before(pk);
         let py = px - pk;
         let sx = if down { px } else { px + 1 };
         let sy = if down { py + 1 } else { py };
