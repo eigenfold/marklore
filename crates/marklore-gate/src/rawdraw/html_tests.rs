@@ -629,10 +629,15 @@ fn replacing_a_match_with_long_text_reveals_the_next_match() {
     settle(vcx);
     vcx.update(|_, cx| {
         let e = ed.read(cx);
+        let first = e.doc.flat(&TextPath::top(0)).expect("block 0 text").text;
+        assert!(first.contains(&long_replacement), "first match was not replaced");
+        assert!(!first.contains("needle"), "old needle still present in block 0");
         let find = e.find.as_ref().expect("find is open");
+        assert_eq!(find.matches.len(), 1, "only the second match should remain");
         let cur = find.current.expect("next match is selected");
         let found = &find.matches[cur];
         let path = found.text_path(&e.doc);
+        assert_eq!(path, TextPath::top(1), "current match should be in block 1");
         let text = e.drawn_text(&path).expect("next match is drawn");
         let rects: Vec<Bounds<Pixels>> = found.spans().iter().flat_map(|span| text.rects(span)).collect();
         let view = e.list.viewport_bounds();
@@ -646,7 +651,7 @@ fn replacing_a_match_with_long_text_reveals_the_next_match() {
 #[test]
 fn two_sideways_steps_without_settling_bring_the_third_match_into_view() {
     let gap = "word ".repeat(180);
-    let line = format!("hit_one = {gap} hit_two = {gap} hit_three");
+    let line = format!("hit_one = {gap} hit_two = {gap} hit_three = {gap} tail_end");
     let note = format!("Intro.\n\n<div>\n<pre><code>{line}</code></pre>\n</div>\n\nAfter.\n");
     let mut cx = TestAppContext::single();
     let (ed, vcx) = open(&mut cx, Mode::Read, &note);
@@ -677,6 +682,9 @@ fn two_sideways_steps_without_settling_bring_the_third_match_into_view() {
         let text = e.drawn_text(&path).expect("code is drawn");
         let rects = text.rects(&found.spans()[0]);
         let box_bounds = e.table_hits.scroll_box_bounds(&path).expect("scroll box is drawn");
+        let hkey = shot_toolbar(Some(ed.entity_id()), &path).expect("card").hscroll_key;
+        let snap = crate::rawdraw::hscroll::snapshot(&hkey).expect("hscroll snapshot");
+        assert!(snap.shown && snap.offset_x < snap.max_x - 10.0, "third match should not rely on end clamp: {snap:?}");
         assert!(!rects.is_empty());
         assert!(
             rects.iter().all(|r| box_bounds.contains(&r.center()) && r.right() <= box_bounds.right()),
@@ -695,11 +703,62 @@ fn a_match_spanning_two_lines_at_the_lower_edge_is_brought_completely_into_view(
     vcx.simulate_resize(size(px(420.0), px(500.0)));
     vcx.run_until_parked();
     search(vcx, &ed, phrase, 1);
-    let path = step(vcx, &ed, true);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, _| {
+            e.clear_pending_reveal();
+            e.list.scroll_to_reveal_item(40);
+            w.refresh();
+        });
+    });
+    settle(vcx);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let find = e.find.as_ref().expect("find is open");
+            let found = &find.matches[0];
+            let path = found.text_path(&e.doc);
+            let text = e.drawn_text(&path).expect("match text is drawn");
+            let rects: Vec<Bounds<Pixels>> = found.spans().iter().flat_map(|span| text.rects(span)).collect();
+            let view = e.list.viewport_bounds();
+            assert!(rects.len() >= 2, "expected match to wrap across at least two lines, got {rects:?}");
+            // Place the last line slightly below the viewport bottom while keeping the first visible.
+            let target_last_bottom = view.bottom() + rects.last().unwrap().size.height * 0.6;
+            e.list.scroll_by(rects.last().unwrap().bottom() - target_last_bottom);
+            e.forget_paint();
+        });
+    });
+    vcx.update(|w, _| w.refresh());
+    settle(vcx);
+    let mut last_top = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let find = e.find.as_ref().expect("find is open");
+        let found = &find.matches[0];
+        let path = found.text_path(&e.doc);
+        let text = e.drawn_text(&path).expect("match text is drawn");
+        let rects: Vec<Bounds<Pixels>> = found.spans().iter().flat_map(|span| text.rects(span)).collect();
+        let view = e.list.viewport_bounds();
+        assert!(rects[0].top() >= view.top() && rects[0].bottom() <= view.bottom(), "first line should start visible: {rects:?} in {view:?}");
+        assert!(rects.last().unwrap().bottom() > view.bottom(), "last line should overhang bottom: {rects:?} in {view:?}");
+        e.list.logical_scroll_top()
+    });
+    let mut scroll_changes = 0usize;
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.step_find(true, w, cx)));
+    for _ in 0..20 {
+        vcx.run_until_parked();
+        let now_top = vcx.update(|_, cx| ed.read(cx).list.logical_scroll_top());
+        if now_top != last_top {
+            scroll_changes += 1;
+            last_top = now_top;
+        }
+        if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+            break;
+        }
+    }
+    assert_eq!(scroll_changes, 1, "expected exactly one scroll adjustment, saw {scroll_changes}");
     vcx.update(|_, cx| {
         let e = ed.read(cx);
         let find = e.find.as_ref().expect("find is open");
         let found = &find.matches[find.current.expect("current match")];
+        let path = found.text_path(&e.doc);
         let text = e.drawn_text(&path).expect("match text is drawn");
         let rects: Vec<Bounds<Pixels>> = found.spans().iter().flat_map(|span| text.rects(span)).collect();
         let view = e.list.viewport_bounds();
@@ -708,4 +767,270 @@ fn a_match_spanning_two_lines_at_the_lower_edge_is_brought_completely_into_view(
             assert!(at.is_contained_within(&view), "line rect {at:?} outside viewport {view:?}");
         }
     });
+}
+
+#[test]
+fn typing_past_the_right_edge_of_unwrapped_code_and_a_wide_table_follows_the_caret_sideways() {
+    // 1. Unwrapped code block
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "```rust\nlet x = 1;\n```\n");
+    vcx.simulate_resize(size(px(600.0), px(500.0)));
+    vcx.run_until_parked();
+    let code = TextPath::top(0);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.set_code_wrapped(&code, false);
+            e.move_to(Caret { path: code.clone(), at: "let x = 1;".len() }, false, cx);
+            cx.notify();
+        });
+    });
+    settle(vcx);
+    for _ in 0..15 {
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(e, None, "_long_ident", w, cx);
+            });
+        });
+    }
+    settle(vcx);
+    let code_offset_1 = vcx.update(|_, cx| {
+        let key = shot_toolbar(Some(ed.entity_id()), &code).expect("code card").hscroll_key;
+        let snap = crate::rawdraw::hscroll::snapshot(&key).expect("code hscroll snapshot 1");
+        assert!(snap.shown && snap.offset_x > 0.0, "expected code box to scroll right after typing: {snap:?}");
+        snap.offset_x
+    });
+    for _ in 0..5 {
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(e, None, "_long_ident", w, cx);
+            });
+        });
+    }
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let key = shot_toolbar(Some(ed.entity_id()), &code).expect("code card").hscroll_key;
+        let snap = crate::rawdraw::hscroll::snapshot(&key).expect("code hscroll snapshot");
+        assert!(
+            snap.shown && snap.offset_x > code_offset_1,
+            "expected code box to keep following caret sideways ({code_offset_1} -> {}): {snap:?}",
+            snap.offset_x
+        );
+        let box_bounds = e.table_hits.scroll_box_bounds(&code).expect("code scroll box bounds");
+        let (bounds, layout) = e.painted.get(&code).expect("code painted");
+        let caret = layout.caret_rect(e.caret.at, e.upstream);
+        let caret_x = bounds.origin.x + caret.origin.x;
+        assert!(
+            caret_x >= box_bounds.left() && caret_x <= box_bounds.right(),
+            "code caret x={caret_x:?} outside {box_bounds:?}"
+        );
+    });
+
+    // 2. Wide table cell
+    let mut cx = TestAppContext::single();
+    let md = "| C0 | C1 | C2 | C3 | C4 | C5 |\n| --- | --- | --- | --- | --- | --- |\n| start | b | c | d | e | f |\n";
+    let (ed, vcx) = open(&mut cx, Mode::Edit, md);
+    vcx.simulate_resize(size(px(600.0), px(500.0)));
+    vcx.run_until_parked();
+    let table = TextPath::top(0);
+    let cell = TextPath { cell: Some((1, 0)), ..table.clone() };
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.move_to(Caret { path: cell.clone(), at: "start".len() }, false, cx);
+            cx.notify();
+        });
+    });
+    settle(vcx);
+    for _ in 0..15 {
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(e, None, "_widechunk", w, cx);
+            });
+        });
+    }
+    settle(vcx);
+    let table_offset_1 = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let key = format!("table:{}:{table:?}", e.table_hits.scope_id());
+        let snap = crate::rawdraw::hscroll::snapshot(&key).expect("table hscroll snapshot 1");
+        assert!(snap.shown && snap.offset_x > 0.0, "expected table box to scroll right after typing: {snap:?}");
+        snap.offset_x
+    });
+    for _ in 0..5 {
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                gpui::EntityInputHandler::replace_text_in_range(e, None, "_widechunk", w, cx);
+            });
+        });
+    }
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let key = format!("table:{}:{table:?}", e.table_hits.scope_id());
+        let snap = crate::rawdraw::hscroll::snapshot(&key).expect("table hscroll snapshot");
+        assert!(
+            snap.shown && snap.offset_x > table_offset_1,
+            "expected table box to keep following caret sideways ({table_offset_1} -> {}): {snap:?}",
+            snap.offset_x
+        );
+        let box_bounds = e.table_hits.scroll_box_bounds(&table).expect("table scroll box bounds");
+        let (bounds, layout) = e.painted.get(&cell).expect("cell painted");
+        let caret = layout.caret_rect(e.caret.at, e.upstream);
+        let caret_x = bounds.origin.x + caret.origin.x;
+        assert!(
+            caret_x >= box_bounds.left() && caret_x <= box_bounds.right(),
+            "table caret x={caret_x:?} outside {box_bounds:?}"
+        );
+    });
+}
+
+#[test]
+fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
+    let lead: String = (1..=50).map(|i| format!("Spacer {i}.\n\n")).collect();
+    let line = format!("start {} end", "word ".repeat(200));
+    let note = format!("```rust\n{line}\n```\n\n{lead}far_needle\n");
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, &note);
+    let code = TextPath::top(0);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.set_code_wrapped(&code, false);
+            cx.notify();
+        });
+    });
+    settle(vcx);
+    // Manual hscroll invalidates drawn_layout_valid immediately.
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            assert!(e.drawn_layout_valid());
+            e.table_hits.scroll_box_sideways(&code, px(40.0));
+            assert!(!e.drawn_layout_valid(), "manual hscroll should invalidate drawn geometry");
+            cx.notify();
+        });
+    });
+    settle(vcx);
+    // Wrap switch invalidates drawn_layout_valid immediately.
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            assert!(e.drawn_layout_valid());
+            assert!(e.set_code_wrapped(&code, true));
+            assert!(!e.drawn_layout_valid(), "wrap switch should invalidate drawn geometry");
+        });
+    });
+    settle(vcx);
+
+    // Closing, emptying, or invalid regex cancels queued find reveal without scrolling.
+    for action in ["close", "empty", "invalid"] {
+        let top_before = vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) });
+                e.open_find(w, cx);
+                e.find_input.update(cx, |inp, cx| inp.set_text("far_needle", cx));
+                e.refresh_find(true, cx);
+                e.scroll_to_current_match(w);
+                assert!(e.has_pending_reveal(), "{action}: expected queued find reveal");
+                match action {
+                    "close" => e.close_find(w, cx),
+                    "empty" => {
+                        e.find_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        e.on_find_event(crate::find::FindInputEvent::Changed, w, cx);
+                    }
+                    "invalid" => {
+                        e.toggle_find_regex(w, cx);
+                        e.find_input.update(cx, |inp, cx| inp.set_text("[unclosed", cx));
+                        e.on_find_event(crate::find::FindInputEvent::Changed, w, cx);
+                        assert!(e.find.as_ref().is_some_and(|f| f.invalid_regex), "expected invalid regex state");
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(!e.has_pending_reveal(), "{action}: find reveal should be cancelled");
+                e.list.logical_scroll_top()
+            })
+        });
+        settle(vcx);
+        vcx.update(|_, cx| {
+            assert_eq!(ed.read(cx).list.logical_scroll_top(), top_before, "{action}: view should not jump");
+        });
+    }
+
+    // refresh_find must not cancel a queued AI mark reveal.
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            // Opening the search goes to its current hit, so the mark is asked for after that.
+            e.open_find(w, cx);
+            let far = TextPath::top(51);
+            e.ai_marks.spans.insert(far.clone(), vec![crate::aimarks::Span {
+                id: "m-keep".into(),
+                range: 0..10,
+                taken: false,
+            }]);
+            e.reveal_ai_mark_by_id("m-keep".into(), far, 0..10, false, w, cx);
+            assert!(e.has_pending_reveal());
+            e.find_input.update(cx, |inp, cx| inp.set_text("Spacer", cx));
+            e.refresh_find(true, cx);
+            assert!(e.has_pending_reveal(), "refresh_find must keep pending AI mark reveal");
+        });
+    });
+}
+
+#[test]
+fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
+    let lead: String = (1..=40).map(|i| format!("Spacer paragraph {i}.\n\n")).collect();
+    let note = format!("Intro.\n\nText[^1].\n\n{lead}[^1]: unique_foot_term\n");
+    for mode in [Mode::Edit, Mode::Read] {
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, mode, &note);
+        search(vcx, &ed, "unique_foot_term", 1);
+        vcx.update(|w, cx| ed.update(cx, |e, _| e.scroll_to_current_match(w)));
+        settle(vcx);
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let view = e.list.viewport_bounds();
+            if mode == Mode::Read {
+                let b = *e.footnote_bounds.borrow().get(&1).expect("footnote bounds recorded");
+                assert!(b.is_contained_within(&view), "footnote def {b:?} outside {view:?}");
+            } else {
+                let def_block = e.footnotes.entry_by_num(1).expect("footnote 1").def_block;
+                let path = Document::raw_html_path(&TextPath::top(def_block), 0);
+                let text = e.drawn_text(&path).expect("footnote def drawn text in Edit mode");
+                assert!(text.bounds.is_contained_within(&view), "edit footnote def {:?} outside {view:?}", text.bounds);
+            }
+        });
+    }
+
+    // Index page ending with an IndexRun still renders footnotes at the end and scrolls to #fn1.
+    let index_note = format!("# Index\n\nText[^1].\n\n[^1]: index_foot_body\n\n{lead}- [One](one.md)\n");
+    let mut cx = TestAppContext::single();
+    let page = PathBuf::from("Folder").join("_目录.md");
+    let (ed, vcx) = open_file(&mut cx, &page, Mode::Read, &index_note, |e| {
+        e.index_view = Some(crate::indexview::IndexViewState::new());
+    });
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading("fn1", w, cx)));
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert!(e.is_index_view());
+        let b = *e.footnote_bounds.borrow().get(&1).expect("index footnote bounds recorded");
+        let view = e.list.viewport_bounds();
+        assert!(b.is_contained_within(&view), "index footnote {b:?} outside {view:?}");
+    });
+
+    // Requesting a non-existent footnote ends cleanly without looping frames.
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.queue_reveal(
+                crate::links::RevealRequest {
+                    asker: crate::links::RevealAsker::FootnoteLink { num: 99 },
+                    doc_rev: e.doc_rev(),
+                    target: crate::links::RevealTarget::FootnoteDef { num: 99, align_top: true },
+                    tries: 0,
+                    max_tries: crate::find::MAX_REVEAL_TRIES,
+                },
+                w,
+                Some(cx),
+            );
+        });
+    });
+    settle(vcx);
+    vcx.update(|_, cx| assert!(!ed.read(cx).has_pending_reveal()));
 }

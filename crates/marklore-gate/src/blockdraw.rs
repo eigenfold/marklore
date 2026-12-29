@@ -588,19 +588,20 @@ fn draw_leaf(
         Block::Raw { kind: RawKind::FrontMatter, source } => host.frontmatter(path, source, style, window),
         Block::Raw { kind: RawKind::IndexRun, .. } => div().into_any_element(),
         Block::Raw { kind: RawKind::Other, source } if marklore_core::footnotes::is_footnote_def_source(source) => {
-            let size = style.size * 0.85;
-            let lines = source.lines().map(|line| div().child(if line.is_empty() { " " } else { line }.to_string()));
+            let fn_style = TextStyle {
+                font: style.mono.clone(),
+                size: style.size * 0.85,
+                line_height: 1.6,
+                color: style.muted,
+                ..style.clone()
+            };
             let pill = div()
                 .w_full()
                 .rounded(px(radius::SM))
                 .bg(p.reading_ink.opacity(0.04))
                 .px(px(10.0))
                 .py(px(6.0))
-                .font(style.mono.clone())
-                .text_size(size)
-                .line_height(px(f32::from(size) * 1.6))
-                .text_color(style.muted)
-                .children(lines);
+                .child(rawdraw::render_footnote_def_text(host, path, source, fn_style));
             host.wrap_footnote_def(path, pill)
         }
         Block::Raw { kind, source } => {

@@ -1201,7 +1201,10 @@ impl Shell {
             self.disk.forget(ed_id);
             self.drop_proposal_tab(ed_id, cx);
             #[cfg(feature = "shot")]
-            crate::diagram_view::clear_editor_paint_state(ed_id);
+            {
+                crate::diagram_view::clear_editor_paint_state(ed_id);
+                crate::rawdraw::codetoolbar::clear_editor_shot_toolbars(ed_id);
+            }
         }
         self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != closed.id);
     }

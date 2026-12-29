@@ -780,7 +780,7 @@ impl Shell {
             self.make_editor_tab(page.path, ed, false, cx)
         };
         if let (Some(anchor), Some(ed)) = (&anchor, tab.editor()) {
-            ed.update(cx, |ed, _| ed.set_pending_heading(anchor.clone()));
+            ed.update(cx, |ed, _| ed.queue_pending_anchor(anchor.clone()));
         }
         let id = self.place_tab(tab, gives_way, opener, window, cx);
         if anchor.is_some() && self.active_tab().is_some_and(|tab| tab.id == id) {

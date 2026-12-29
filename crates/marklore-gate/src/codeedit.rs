@@ -163,11 +163,16 @@ impl Editor {
     }
 
     pub(crate) fn set_code_open(&mut self, path: &TextPath, open: bool) -> bool {
-        if open {
+        let changed = if open {
             self.modes.folds.code_open.insert(path.clone())
         } else {
             self.modes.folds.code_open.remove(path)
+        };
+        if changed {
+            self.modes.folds.changed();
+            self.forget_paint();
         }
+        changed
     }
 
     pub(crate) fn is_code_wrapped(&self, path: &TextPath) -> bool {
@@ -175,11 +180,16 @@ impl Editor {
     }
 
     pub(crate) fn set_code_wrapped(&mut self, path: &TextPath, wrapped: bool) -> bool {
-        if wrapped {
+        let changed = if wrapped {
             self.modes.folds.code_unwrapped.remove(path)
         } else {
             self.modes.folds.code_unwrapped.insert(path.clone())
+        };
+        if changed {
+            self.modes.folds.changed();
+            self.forget_paint();
         }
+        changed
     }
 
     /// Editable body renderer for a `Block::Raw { kind: RawKind::Code }` block.
