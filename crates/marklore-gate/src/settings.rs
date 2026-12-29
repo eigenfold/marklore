@@ -545,7 +545,15 @@ pub enum TextWeight {
 }
 
 impl TextWeight {
-    pub const STEPS: [u16; 6] = [300, 350, 400, 450, 500, 550];
+    pub const CHOICES: [(Self, &'static str, &'static str); 7] = [
+        (Self::Auto, "auto", "自动（按屏幕）"), // i18n-key
+        (Self::Step(300), "300", "细 300"), // i18n-key
+        (Self::Step(350), "350", "较细 350"), // i18n-key
+        (Self::Step(400), "400", "标准 400"), // i18n-key
+        (Self::Step(450), "450", "适中 450"), // i18n-key
+        (Self::Step(500), "500", "较浓 500"), // i18n-key
+        (Self::Step(550), "550", "浓 550"), // i18n-key
+    ];
 
     pub fn as_setting(self) -> String {
         match self {
@@ -554,16 +562,19 @@ impl TextWeight {
         }
     }
 
-    pub fn from_setting(value: &str) -> Self {
+    pub fn parse_setting(value: &str) -> Option<Self> {
         let trimmed = value.trim();
-        if trimmed == "auto" {
-            return Self::Auto;
+        if trimmed == "600" {
+            return Some(Self::Step(550));
         }
-        match trimmed.parse::<u16>() {
-            Ok(600) => Self::Step(550),
-            Ok(n) if Self::STEPS.contains(&n) => Self::Step(n),
-            _ => Self::Auto,
-        }
+        Self::CHOICES
+            .iter()
+            .find(|&&(_, key, _)| key == trimmed)
+            .map(|&(w, _, _)| w)
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        Self::parse_setting(value).unwrap_or(Self::Auto)
     }
 }
 
@@ -1491,13 +1502,14 @@ impl Settings {
     }
 
     pub fn reset_typography(&mut self) {
-        self.typeface = Typeface::Yahei;
-        self.reading_cjk.clear();
-        self.reading_latin.clear();
-        self.body_size = BODY_SIZE_DEFAULT;
-        self.weight = TextWeight::Auto;
-        self.reading_style = ReadingStyle::Standard;
-        self.column_width = ColumnWidth::Fixed;
+        let d = Self::default();
+        self.typeface = d.typeface;
+        self.reading_cjk = d.reading_cjk;
+        self.reading_latin = d.reading_latin;
+        self.body_size = d.body_size;
+        self.weight = d.weight;
+        self.reading_style = d.reading_style;
+        self.column_width = d.column_width;
     }
 
     pub fn prose_line_height(&self) -> f32 {
@@ -2690,8 +2702,9 @@ mod tests {
         }
 
         // Explicit weight steps stay as chosen in light and dark, low and high DPI.
-        for step in TextWeight::STEPS {
-            s.weight = TextWeight::Step(step);
+        for (weight, _, _) in TextWeight::CHOICES {
+            let TextWeight::Step(step) = weight else { continue };
+            s.weight = weight;
             for theme in [Theme::Light, Theme::Dark] {
                 s.theme = theme;
                 for dpr in [1.0, 1.5, 2.0, 3.5] {
@@ -3107,6 +3120,60 @@ mod tests {
         assert!(reset_s.code_family.is_empty());
         assert_eq!(reset_s.body_size, BODY_SIZE_DEFAULT);
         assert!(!reset_s.cjk_emphasis);
+    }
+
+    #[test]
+    fn reset_typography_matches_default_and_preserves_wide_and_other_settings() {
+        let d = Settings::default();
+        let mut s = Settings {
+            typeface: Typeface::Serif,
+            reading_cjk: "PingFang SC".into(),
+            reading_latin: "Georgia".into(),
+            body_size: 24,
+            weight: TextWeight::Step(500),
+            reading_style: ReadingStyle::Compact,
+            column_width: ColumnWidth::Window,
+            wide: true,
+            theme: Theme::Dark,
+            ui_font: UiFont::System,
+            ui_family: "Microsoft YaHei".into(),
+            code_font: CodeFont::Maple,
+            table_style: TableStyle::Grid,
+            library_placement: LibraryPlacement::Right,
+            ..Settings::default()
+        };
+        s.reset_typography();
+        assert_eq!(s.typeface, d.typeface);
+        assert_eq!(s.reading_cjk, d.reading_cjk);
+        assert_eq!(s.reading_latin, d.reading_latin);
+        assert_eq!(s.body_size, d.body_size);
+        assert_eq!(s.weight, d.weight);
+        assert_eq!(s.reading_style, d.reading_style);
+        assert_eq!(s.column_width, d.column_width);
+        assert!(s.wide);
+        assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.ui_font, UiFont::System);
+        assert_eq!(s.ui_family, "Microsoft YaHei");
+        assert_eq!(s.code_font, CodeFont::Maple);
+        assert_eq!(s.table_style, TableStyle::Grid);
+        assert_eq!(s.library_placement, LibraryPlacement::Right);
+    }
+
+    #[test]
+    fn text_weight_choices_and_legacy_600_parsing() {
+        for (w, key, _) in TextWeight::CHOICES {
+            assert_eq!(w.as_setting(), key);
+            assert_eq!(TextWeight::parse_setting(key), Some(w));
+            assert_eq!(TextWeight::from_setting(key), w);
+        }
+        assert!(!TextWeight::CHOICES.iter().any(|(_, key, _)| *key == "600"));
+        assert_eq!(TextWeight::parse_setting("600"), Some(TextWeight::Step(550)));
+        assert_eq!(TextWeight::parse_setting(" 600 "), Some(TextWeight::Step(550)));
+        assert_eq!(TextWeight::from_setting("600"), TextWeight::Step(550));
+        for bad in ["", "250", "650", "bold"] {
+            assert_eq!(TextWeight::parse_setting(bad), None, "{bad:?}");
+            assert_eq!(TextWeight::from_setting(bad), TextWeight::Auto, "{bad:?}");
+        }
     }
 
     #[test]

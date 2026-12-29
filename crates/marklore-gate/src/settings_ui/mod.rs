@@ -1629,12 +1629,15 @@ mod tests {
         apply_setting_kv(&mut s, "formula-edit", "inline").unwrap();
         assert_eq!(s.formula_edit, crate::settings::FormulaEditMode::Inline);
         assert!(apply_setting_kv(&mut s, "formula-edit", "unknown").is_err());
+        s.wide = true;
         apply_setting_kv(&mut s, "reset-typography", "").unwrap();
-        assert_eq!(s.body_size, BODY_SIZE_DEFAULT);
-        assert_eq!(s.typeface, Typeface::Yahei);
-        assert_eq!(s.weight, TextWeight::Auto);
-        assert_eq!(s.reading_style, ReadingStyle::Standard);
-        assert_eq!(s.column_width, ColumnWidth::Fixed);
+        let def = Settings::default();
+        assert_eq!(s.body_size, def.body_size);
+        assert_eq!(s.typeface, def.typeface);
+        assert_eq!(s.weight, def.weight);
+        assert_eq!(s.reading_style, def.reading_style);
+        assert_eq!(s.column_width, def.column_width);
+        assert!(s.wide);
         // Resetting typography leaves theme, table, and layout settings intact.
         assert_eq!(s.theme, Theme::Dark);
         assert_eq!(s.table_style, TableStyle::Grid);
@@ -2389,6 +2392,28 @@ mod tests {
         panel.open_select = Some(open);
         panel.refresh_open_select();
         assert_eq!(panel.open_select.as_ref().unwrap().highlighted_ix, selected);
+    }
+
+    #[test]
+    fn text_weight_options_and_apply_follow_settings_owner() {
+        let (opts, _) = row_select_options("text-weight", &Settings::default()).unwrap();
+        let got: Vec<&str> = opts.iter().map(|o| o.value.as_ref()).collect();
+        let want: Vec<&str> = TextWeight::CHOICES.iter().map(|(_, val, _)| *val).collect();
+        assert_eq!(got, want);
+        assert!(!got.contains(&"600"));
+
+        let mut s = Settings::default();
+        for key in ["text-weight", "weight"] {
+            for (w, val, _) in TextWeight::CHOICES {
+                apply_setting_kv(&mut s, key, val).unwrap();
+                assert_eq!(s.weight, w, "{key}={val}");
+            }
+            apply_setting_kv(&mut s, key, "600").unwrap();
+            assert_eq!(s.weight, TextWeight::Step(550), "{key}=600");
+            for bad in ["250", "650", ""] {
+                assert!(apply_setting_kv(&mut s, key, bad).is_err(), "{key}={bad:?}");
+            }
+        }
     }
 
     #[cfg(feature = "shot")]
