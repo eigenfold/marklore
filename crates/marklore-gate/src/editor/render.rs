@@ -706,6 +706,21 @@ impl Editor {
             .collect();
         self.focus_origin_subs = Some((handles, subs));
     }
+
+    pub(crate) fn stop_drag_and_autoscroll(&mut self) {
+        self.stop_drag();
+        self.autoscroll_task = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_autoscroll_task(&self) -> bool {
+        self.autoscroll_task.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_composition_before(&self) -> bool {
+        self.composition_before.is_some()
+    }
 }
 
 impl Render for Editor {
@@ -1537,20 +1552,5 @@ impl Render for Editor {
             });
         crate::trace::end(t_render, "render", "");
         out.into_any_element()
-    }
-
-    pub(crate) fn stop_drag_and_autoscroll(&mut self) {
-        self.stop_drag();
-        self.autoscroll_task = None;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_autoscroll_task(&self) -> bool {
-        self.autoscroll_task.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_composition_before(&self) -> bool {
-        self.composition_before.is_some()
     }
 }
