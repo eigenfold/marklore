@@ -1080,10 +1080,17 @@ pub struct App {
 }
 
 #[derive(Clone)]
+enum PendingAnimOp {
+    Drop(crate::ImageId),
+    Prune(Arc<dyn crate::AnimatedImageSource>),
+}
+
+#[derive(Clone)]
 pub(crate) struct WindowUpdateEntry {
     window_id: WindowId,
     display_id: Option<DisplayId>,
     pending_image_drops: Vec<Arc<RenderImage>>,
+    pending_anim_ops: Vec<PendingAnimOp>,
 }
 
 impl App {
@@ -1815,11 +1822,22 @@ impl App {
                         window_id: id,
                         display_id: window.display_id(),
                         pending_image_drops: Vec::new(),
+                        pending_anim_ops: Vec::new(),
                     });
                     let root_view = build_root_view(&mut window, cx);
                     if let Some(entry) = cx.window_update_stack.pop() {
                         for image in entry.pending_image_drops {
                             window.drop_image(image).log_err();
+                        }
+                        for op in entry.pending_anim_ops {
+                            match op {
+                                PendingAnimOp::Drop(image_id) => {
+                                    window.drop_animated_image(image_id);
+                                }
+                                PendingAnimOp::Prune(source) => {
+                                    window.prune_animated_image_frames(source.as_ref());
+                                }
+                            }
                         }
                     }
                     window.root.replace(root_view.into());
@@ -3540,6 +3558,52 @@ impl App {
         }
     }
 
+    /// Removes an animated image source and its uploaded atlas frames on all windows.
+    pub fn drop_animated_image(
+        &mut self,
+        image_id: crate::ImageId,
+        current_window: Option<&mut Window>,
+    ) {
+        for window in self.windows.values_mut().flatten() {
+            window.drop_animated_image(image_id);
+        }
+
+        let current_window_id = current_window.as_ref().map(|window| window.handle.id);
+        for entry in &mut self.window_update_stack {
+            if Some(entry.window_id) != current_window_id {
+                entry.pending_anim_ops.push(PendingAnimOp::Drop(image_id));
+            }
+        }
+
+        if let Some(window) = current_window {
+            window.drop_animated_image(image_id);
+        }
+    }
+
+    /// Removes unretained, undisplayed atlas frames of `source` on all windows.
+    pub fn prune_animated_image_frames(
+        &mut self,
+        source: Arc<dyn crate::AnimatedImageSource>,
+        current_window: Option<&mut Window>,
+    ) {
+        for window in self.windows.values_mut().flatten() {
+            window.prune_animated_image_frames(source.as_ref());
+        }
+
+        let current_window_id = current_window.as_ref().map(|window| window.handle.id);
+        for entry in &mut self.window_update_stack {
+            if Some(entry.window_id) != current_window_id {
+                entry
+                    .pending_anim_ops
+                    .push(PendingAnimOp::Prune(Arc::clone(&source)));
+            }
+        }
+
+        if let Some(window) = current_window {
+            window.prune_animated_image_frames(source.as_ref());
+        }
+    }
+
     /// Sets the renderer for the inspector.
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub fn set_inspector_renderer(&mut self, f: crate::InspectorRenderer) {
@@ -3582,11 +3646,22 @@ impl App {
                 window_id: window.handle.id,
                 display_id: window.display_id(),
                 pending_image_drops: Vec::new(),
+                pending_anim_ops: Vec::new(),
             });
             update(Some((root_view, &mut window, cx)));
             if let Some(entry) = cx.window_update_stack.pop() {
                 for image in entry.pending_image_drops {
                     window.drop_image(image).log_err();
+                }
+                for op in entry.pending_anim_ops {
+                    match op {
+                        PendingAnimOp::Drop(image_id) => {
+                            window.drop_animated_image(image_id);
+                        }
+                        PendingAnimOp::Prune(source) => {
+                            window.prune_animated_image_frames(source.as_ref());
+                        }
+                    }
                 }
             }
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {

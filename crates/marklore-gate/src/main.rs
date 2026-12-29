@@ -49,6 +49,7 @@ mod history;
 mod htmlclip;
 mod htmlstyle;
 mod icons;
+mod imganim;
 mod images;
 mod imgdecode;
 mod imgedit;

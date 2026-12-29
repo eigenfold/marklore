@@ -6,9 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, RenderImage, ScaledPixels, Size,
-    TimedTransformation, bounds_tree::BoundsTree, point,
+    AtlasTextureId, AtlasTile, Background, BackgroundExecutor, Bounds, ContentMask, Corners, Edges,
+    HitboxId, Hsla, ImageId, NativeViewId, Path, PathTiles, Pixels, Point, Radians, RenderImage,
+    ScaledPixels, Size, Task, TimedTransformation, bounds_tree::BoundsTree, point,
 };
 use gpui_scheduler::Instant;
 use smallvec::SmallVec;
@@ -185,11 +185,11 @@ impl Scene {
     }
 
     /// Removes any animated-image entries backed by `image_id` across this scene and child scenes.
-    pub(crate) fn drop_image_animations(&mut self, image_id: crate::ImageId) {
+    pub(crate) fn drop_image_animations(&mut self, image_id: ImageId) {
         self.for_each_animation_scene_mut(&mut |scene| {
             scene
                 .image_animations
-                .retain(|anim| anim.data.id != image_id);
+                .retain(|anim| anim.image_id() != image_id);
         });
     }
 
@@ -218,13 +218,25 @@ impl Scene {
                 if anim.sprite_index >= scene.polychrome_sprites.len() {
                     continue;
                 }
-                let elapsed = anim.elapsed_at(now);
-                let (target, rem) = image_frame_at(&anim.delays, anim.repeat, elapsed);
-                let target = target.min(anim.data.frame_count().saturating_sub(1));
-                let wait = if target != anim.current_frame {
-                    Some(Duration::ZERO)
-                } else {
-                    rem
+                let wait = match &anim.kind {
+                    ImageAnimationKind::Static {
+                        data,
+                        delays,
+                        repeat,
+                        epoch,
+                        base_elapsed,
+                    } => {
+                        let elapsed =
+                            base_elapsed.saturating_add(now.saturating_duration_since(*epoch));
+                        let (target, rem) = image_frame_at(delays, *repeat, elapsed);
+                        let target = target.min(data.frame_count().saturating_sub(1));
+                        if target != anim.current_frame {
+                            Some(Duration::ZERO)
+                        } else {
+                            rem
+                        }
+                    }
+                    ImageAnimationKind::Source(source) => source.next_delay(now),
                 };
                 if let Some(wait) = wait {
                     next = Some(next.map_or(wait, |cur| cur.min(wait)));
@@ -1342,22 +1354,75 @@ pub fn image_frame_at(
     (0, Some(delays[0]))
 }
 
+/// A single frame yielded by an [`AnimatedImageSource`].
+#[derive(Clone)]
+pub struct AnimatedImageFrame {
+    /// Logical frame index within the animation sequence.
+    pub frame_index: usize,
+    /// Decoded pixel buffer holding this frame.
+    pub image: Arc<RenderImage>,
+    /// Frame index inside `image` (typically `0` for single-frame buffers).
+    pub image_frame_index: usize,
+}
+
+/// The result of advancing an [`AnimatedImageSource`] at a given instant.
+pub struct AnimatedImageStep {
+    /// Frame that should be displayed now.
+    pub frame: AnimatedImageFrame,
+    /// Time remaining until the next frame change, or `None` when stopped or waiting on decode.
+    pub next_delay: Option<Duration>,
+    /// Optional task that completes when a background decode finishes.
+    pub decode_ready: Option<Task<()>>,
+}
+
+/// A demand-driven source of animated image frames that the scene can advance
+/// without keeping every decoded frame in memory.
+pub trait AnimatedImageSource: Send + Sync + 'static {
+    /// Stable identifier used as the sprite-atlas key alongside each frame index.
+    fn image_id(&self) -> ImageId;
+
+    /// Returns the frame to display at `now`, optionally scheduling background
+    /// decoding on `executor` when provided.
+    fn step(
+        &self,
+        now: Instant,
+        reduce_motion: bool,
+        executor: Option<&BackgroundExecutor>,
+    ) -> AnimatedImageStep;
+
+    /// Remaining time until the next scheduled frame change, or `None` if stopped.
+    fn next_delay(&self, now: Instant) -> Option<Duration>;
+
+    /// Whether `frame_index` should remain resident in the sprite atlas.
+    fn is_frame_retained(&self, frame_index: usize) -> bool;
+}
+
+#[derive(Clone)]
+pub(crate) enum ImageAnimationKind {
+    Static {
+        data: Arc<RenderImage>,
+        delays: Arc<[Duration]>,
+        repeat: ImageRepeat,
+        epoch: Instant,
+        base_elapsed: Duration,
+    },
+    Source(Arc<dyn AnimatedImageSource>),
+}
+
 #[derive(Clone)]
 pub(crate) struct ImageAnimation {
-    pub(crate) data: Arc<RenderImage>,
-    pub(crate) delays: Arc<[Duration]>,
-    pub(crate) repeat: ImageRepeat,
-    pub(crate) epoch: Instant,
-    pub(crate) base_elapsed: Duration,
+    pub(crate) kind: ImageAnimationKind,
     pub(crate) sub_tile_ratios: Option<[f32; 4]>,
     pub(crate) current_frame: usize,
     pub(crate) sprite_index: usize,
 }
 
 impl ImageAnimation {
-    pub(crate) fn elapsed_at(&self, now: Instant) -> Duration {
-        self.base_elapsed
-            .saturating_add(now.saturating_duration_since(self.epoch))
+    pub(crate) fn image_id(&self) -> ImageId {
+        match &self.kind {
+            ImageAnimationKind::Static { data, .. } => data.id,
+            ImageAnimationKind::Source(source) => source.image_id(),
+        }
     }
 }
 

@@ -327,7 +327,13 @@ gpui-fast crates goes with them.
   `src/fast/layers/scene.rs`, `src/fast/layers/tiles.rs`,
   `src/fast/rounded_clip_scene.rs` (marklore): animated image scheduling
   (`paint_animated_image`, `next_animated_image_frame`, `should_reduce_motion`,
-  `on_reduce_motion_changed`, dynamic texture animation flags).
+  `on_reduce_motion_changed`, dynamic texture animation flags), plus the
+  demand-driven `AnimatedImageSource` / `AnimatedImageFrame` /
+  `AnimatedImageStep` interface (`Window::paint_animated_image_source`,
+  `App`/`Window::{drop_animated_image, prune_animated_image_frames}`,
+  `anim_atlas_frames` eviction of unretained atlas tiles, `image_decode_waiters`
+  for background-decoded frames, and `test-support`
+  `Window::anim_atlas_upload_count`).
 - `src/platform.rs`, `src/window.rs`, `src/text_system.rs`,
   `src/text_system/line_layout.rs`, `src/fast/text.rs` (marklore, `test-support`
   only): `Window::mem_stats()` (`WindowMemStats`) reporting retained records,
