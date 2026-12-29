@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui::{Div, TextAlign};
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::details::Fold;
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::images::ImageAlign;
@@ -9,6 +10,7 @@ use marklore_core::images::ImageAlign;
 use super::*;
 use crate::blockdraw::{BlockHost, DetailsFrame, DrawCtx, FoldOwner, RawParts};
 use crate::linkpreview::PreviewHost;
+use crate::rawdraw::codetoolbar::CodeLook;
 
 /// The editor as a view of `blockdraw`: its texts take the caret, its folds and
 /// boxes change the note, and what is open or selected is drawn so.
@@ -102,8 +104,8 @@ impl BlockHost for EditorHost<'_> {
         }
     }
 
-    fn code_height_cap(&self, path: &TextPath, source: &str, font_px: f32) -> Option<f32> {
-        crate::rawdraw::codetoolbar::code_drawn_height_cap(self.ed, self.this.entity_id(), path, source, font_px)
+    fn code_look(&self, path: &TextPath, block: &CodeBlock, _style: &TextStyle) -> CodeLook {
+        self.ed.code_look(path, block)
     }
 
     fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
@@ -125,11 +127,11 @@ impl BlockHost for EditorHost<'_> {
         let Self { ed, this } = *self;
         match block {
             Block::MathDisplay { tex } => ed.render_edited_math(this, path, tex),
-            Block::Raw { kind: RawKind::FrontMatter, source } if ed.prop_card.source_open == Some(path.block) => {
+            Block::Raw { kind: RawKind::FrontMatter, source, .. } if ed.prop_card.source_open == Some(path.block) => {
                 Some(ed.render_frontmatter_source(this, path, source, style))
             }
-            Block::Raw { kind: RawKind::Html | RawKind::Other, source }
-                if ed.raw_block_open.as_ref() == Some(path) && !ed.doc.is_html_image_line(path) =>
+            Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. }
+                if ed.is_raw_block_open(path) && !ed.doc.is_html_image_line(path) =>
             {
                 Some(ed.render_open_raw_block(this, path, source))
             }
@@ -232,7 +234,7 @@ impl BlockHost for EditorHost<'_> {
             || ed.doc.is_html_image_line(path);
         let core = if ((is_text_shell || columns) && !ed.node_covers(path))
             || ed.is_math_open(path)
-            || ed.raw_block_open.as_ref() == Some(path)
+            || ed.is_raw_block_open(path)
             || ed.prop_card.source_open == Some(path.block)
             || ed.is_diagram_open(path)
         {
@@ -319,6 +321,7 @@ impl Editor {
                 let carries = fn_host == Some(ix);
                 crate::sections::undrawn_row_height(anchor, self.folded_away(ix), drawn_at_end, carries)
             },
+            &|path, block| self.code_look(path, block),
         )
     }
 
@@ -1002,7 +1005,7 @@ impl Render for Editor {
                     e.close_find(window, cx);
                 } else if e.prop_card.source_open.is_some() {
                     e.exit_frontmatter_source(window, cx);
-                } else if e.raw_block_open.is_some() {
+                } else if e.raw_block_open().is_some() {
                     e.exit_raw_block(false, window, cx);
                 } else if e.close_diagram_escape(window, cx) {
                 } else if e.math_pop.is_some() {

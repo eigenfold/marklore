@@ -633,10 +633,7 @@ impl Editor {
                 let text = self.toolbar_block_text(cx);
                 let (source, _) = markdown::code(&language, &text, "\n");
                 let placed = self.insert_toolbar_block(
-                    Block::Raw {
-                        source,
-                        kind: RawKind::Code,
-                    },
+                    Block::raw(source, RawKind::Code),
                     false,
                     cx,
                 );
@@ -669,7 +666,7 @@ impl Editor {
         let Some(new) = markdown::table(shape, "\n") else {
             return;
         };
-        let block = Block::Raw { source: new.markdown.clone(), kind: RawKind::Table };
+        let block = Block::raw(new.markdown.clone(), RawKind::Table);
         if let Some(path) = self.insert_toolbar_block(block, true, cx) {
             self.select_new_table(&path, &new);
         }

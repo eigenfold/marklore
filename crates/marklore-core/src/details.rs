@@ -19,6 +19,8 @@ use std::ops::Range;
 /// part of the note: two folds differing only in it are equal).
 #[derive(Debug, Clone, Eq)]
 pub struct Fold {
+    /// Process-unique identity of this fold block (never written or compared in `PartialEq`/`Hash`).
+    pub id: crate::model::BlockId,
     /// `<details …>` up to and including `<summary …>`.
     pub head: String,
     /// `</summary>` and the spaces after it.
@@ -35,6 +37,7 @@ impl Fold {
     /// Default tags for a newly inserted or wrapped `<details>` block (`<details open>` unset, unfolded in view).
     pub fn new_default() -> Self {
         Self {
+            id: crate::model::BlockId::new(),
             head: "<details>\n<summary>".into(),
             tail: "</summary>".into(),
             close: "</details>".into(),
@@ -229,7 +232,7 @@ fn summary_inlines(src: &str) -> Vec<Inline> {
 
 fn html_text(b: &Block) -> Option<&str> {
     match b {
-        Block::Raw { source, kind: RawKind::Html } => Some(source),
+        Block::Raw { source, kind: RawKind::Html, .. } => Some(source),
         _ => None,
     }
 }
@@ -317,7 +320,7 @@ pub(crate) fn fold_blocks_with_folds(
                     of.push(crate::read::FoldNode::Details(open_tag, all_children));
                 }
                 let close = html_text(&close).unwrap().to_string();
-                out.push(Block::Details { fold: Fold { head, tail, close, open: open_attr, folded: !open_attr }, children });
+                out.push(Block::Details { fold: Fold { id: crate::model::BlockId::new(), head, tail, close, open: open_attr, folded: !open_attr }, children });
                 i = j + 1;
             } else {
                 out.extend(slots[i].take());
@@ -447,7 +450,7 @@ impl Document {
         mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
     ) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
         match self.node(raw_path) {
-            Some(Block::Raw { kind, source })
+            Some(Block::Raw { kind, source, .. })
                 if raw_path.cell.is_none()
                     && !matches!(kind, RawKind::FrontMatter | RawKind::IndexRun | RawKind::Rule) =>
             {
@@ -466,7 +469,7 @@ impl Document {
         read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
     ) -> Option<(TextPath, usize, std::rc::Rc<crate::rawview::RawTexts>)> {
         let (raw_path, number) = Self::split_raw_html_path(p)
-            .filter(|(raw_path, _)| self.open_raw_block() != Some(raw_path))?;
+            .filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))?;
         let texts = self.raw_texts_with(&raw_path, read)?;
         texts.get(number)?;
         Some((raw_path, number, texts))
@@ -492,7 +495,7 @@ impl Document {
         read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
     ) -> Option<(TextPath, usize)> {
         let (raw_path, slot) = Self::split_raw_html_path(p)
-            .filter(|(raw_path, _)| self.open_raw_block() != Some(raw_path))?;
+            .filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))?;
         self.raw_html_slots_with(&raw_path, read)?;
         Some((raw_path, slot))
     }
@@ -503,7 +506,7 @@ impl Document {
         read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
     ) -> Option<(TextPath, usize, crate::rawview::HtmlTextSlot)> {
         let (raw_path, slot) = Self::split_raw_html_path(p)
-            .filter(|(raw_path, _)| self.open_raw_block() != Some(raw_path))?;
+            .filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))?;
         let texts = self.raw_html_slots_with(&raw_path, read)?;
         texts.slots.get(slot).cloned().map(|info| (raw_path, slot, info))
     }
@@ -840,7 +843,7 @@ impl Document {
             }
             let body: Vec<Block> = self.blocks.drain(lo..hi).map(|e| e.block).collect();
             let origin = (lo + 1 == hi && origins.len() == 1).then(|| origins[0]);
-            self.blocks.insert(lo, crate::doc::Entry { block: make_details(body), origin });
+            self.blocks.insert(lo, crate::doc::Entry::new(make_details(body), origin));
             let mut shift = 0;
             if origin.is_none() {
                 for orig in origins.into_iter().rev() {
@@ -1343,7 +1346,11 @@ Body.
         assert_eq!(b.save(), crlf);
         let shape = |d: &Document| {
             let v: Vec<_> = d.blocks.iter().map(|s| s.block.clone()).collect();
-            format!("{v:?}").replace("\\r", "")
+            // The numbers of the folds are never the same in two notes.
+            let text = format!("{v:?}").replace("\\r", "");
+            let mut parts = text.split("BlockId(");
+            let first = parts.next().unwrap_or_default().to_string();
+            parts.fold(first, |out, part| out + part.trim_start_matches(|c: char| c.is_ascii_digit()))
         };
         assert_eq!(shape(&a), shape(&b));
         let Block::Details { fold, children } = &b.blocks[1].block else {
@@ -1465,7 +1472,7 @@ Body.
 
     #[test]
     fn a_new_fold_is_written_as_electron() {
-        let fold = Fold { head: "<details>\n<summary>".into(), tail: "</summary>".into(), close: "</details>".into(), open: false, folded: true };
+        let fold = Fold { id: crate::model::BlockId::new(), head: "<details>\n<summary>".into(), tail: "</summary>".into(), close: "</details>".into(), open: false, folded: true };
         let b = Block::Details {
             fold,
             children: vec![

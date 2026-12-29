@@ -292,7 +292,7 @@ fn preshape_block(block: &Block, ctx: &PrefetchContext) {
                 }
             }
         }
-        Block::Raw { kind: RawKind::Table, source } => {
+        Block::Raw { kind: RawKind::Table, source, .. } => {
             if let RawView::Table(t) = parse_raw(RawKind::Table, source) {
                 let mut cell_style = ctx.style.clone();
                 cell_style.line_height = ctx.cfg.table_line_height();
@@ -316,7 +316,7 @@ fn preshape_block(block: &Block, ctx: &PrefetchContext) {
                 }
             }
         }
-        Block::Raw { kind: RawKind::Quote, source } => {
+        Block::Raw { kind: RawKind::Quote, source, .. } => {
             if let RawView::Quote(blocks) = parse_raw(RawKind::Quote, source) {
                 for b in &blocks {
                     if ctx.cancelled() {
@@ -326,7 +326,7 @@ fn preshape_block(block: &Block, ctx: &PrefetchContext) {
                 }
             }
         }
-        Block::Raw { kind: RawKind::Code, source } => {
+        Block::Raw { kind: RawKind::Code, source, .. } => {
             if let RawView::Code { lang, code } = parse_raw(RawKind::Code, source) {
                 preshape_code(lang.as_deref(), &code, ctx);
             }
@@ -357,7 +357,7 @@ fn preshape_code(lang: Option<&str>, code: &str, ctx: &PrefetchContext) {
     }
     let spans = crate::codeedit::prewarm_highlight_code(lang, code);
     let pal = palette_for(ctx.theme);
-    let code_size = ctx.style.size * 0.84;
+    let code_size = ctx.style.size * crate::codeedit::CODE_SIZE;
     let sw = ctx.cfg.serif_weights_active();
     let probe_run = [make_run(PROBE.len(), ctx.style.mono.clone(), pal.code_ink)];
     if let Some(split) = crate::fonts::apply_serif_cjk_weights(PROBE, &probe_run, sw) {

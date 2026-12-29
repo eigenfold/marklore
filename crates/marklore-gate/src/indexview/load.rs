@@ -19,7 +19,7 @@ pub(super) fn visible_scan_excerpt_targets(
     nested: bool,
     root_entry_count: usize,
     folded: &HashSet<String>,
-    is_dir: impl Fn(&str) -> bool,
+    mut is_dir: impl FnMut(&str) -> bool,
     title_of: impl Fn(Option<&str>, &str) -> String,
 ) -> HashSet<String> {
     pub(super) fn walk(
@@ -30,12 +30,12 @@ pub(super) fn visible_scan_excerpt_targets(
         nested: bool,
         root_entry_count: usize,
         folded: &HashSet<String>,
-        is_dir: &impl Fn(&str) -> bool,
+        is_dir: &mut impl FnMut(&str) -> bool,
         title_of: &impl Fn(Option<&str>, &str) -> String,
         out: &mut HashSet<String>,
     ) {
         let entry = &scan.entries[i];
-        let is_folder = index_list::folder_entry(&entry.href, is_dir);
+        let is_folder = index_list::folder_entry(&entry.href, &mut *is_dir);
         if !is_folder && entry.rest.trim().is_empty() {
             if let Some(name) = &entry.name {
                 out.insert(name.to_lowercase());
@@ -83,7 +83,7 @@ pub(super) fn visible_scan_excerpt_targets(
                 nested,
                 root_entry_count.max(total),
                 folded,
-                &is_dir,
+                &mut is_dir,
                 &title_of,
                 &mut out,
             );
@@ -168,7 +168,18 @@ pub(super) fn scan_has_open_subfolders(
     false
 }
 
-pub(super) fn visible_own_excerpt_targets_cold(
+#[cfg(test)]
+thread_local! {
+    static SYNC_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_sync_dir_reads() -> usize {
+    SYNC_DIR_READS.with(|c| c.replace(0))
+}
+
+pub(super) fn visible_own_excerpt_targets_cold_in(
+    folders: &mut treeops::Listings,
     scan: &IndexScan,
     folded: &HashSet<String>,
     folder_path: &Path,
@@ -182,10 +193,27 @@ pub(super) fn visible_own_excerpt_targets_cold(
         scan.entries.len(),
         folded,
         |n| {
-            resolve_child_in_library(library_root, folder_path, n)
+            resolve_child_in_library_in(folders, library_root, folder_path, n)
+                .one()
                 .is_some_and(|p| p.is_dir())
         },
         |_, fallback| fallback.to_string(),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn visible_own_excerpt_targets_cold(
+    scan: &IndexScan,
+    folded: &HashSet<String>,
+    folder_path: &Path,
+    library_root: Option<&Path>,
+) -> HashSet<String> {
+    visible_own_excerpt_targets_cold_in(
+        &mut treeops::Listings::default(),
+        scan,
+        folded,
+        folder_path,
+        library_root,
     )
 }
 
@@ -268,13 +296,65 @@ pub(super) fn list_folder_sync(
     read_meta_names: Option<&HashSet<String>>,
     open_index_texts: Option<&HashMap<String, String>>,
 ) -> std::io::Result<FolderListResult> {
-    let folder = resolve_library_path(library_root, folder)
+    list_folder_sync_in(
+        &mut treeops::Listings::default(),
+        library_root,
+        folder,
+        include_index,
+        excerpt_names,
+        read_meta_names,
+        open_index_texts,
+    )
+}
+
+pub(super) fn list_folder_sync_in(
+    folders: &mut treeops::Listings,
+    library_root: Option<&Path>,
+    folder: &Path,
+    include_index: bool,
+    excerpt_names: Option<&HashSet<String>>,
+    read_meta_names: Option<&HashSet<String>>,
+    open_index_texts: Option<&HashMap<String, String>>,
+) -> std::io::Result<FolderListResult> {
+    let folder = resolve_library_path_in(folders, library_root, folder)
+        .one()
         .ok_or_else(|| std::io::Error::other("folder outside library or linked"))?;
+    #[cfg(test)]
+    SYNC_DIR_READS.with(|c| c.set(c.get() + 1));
+    let mut raw_entries: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut has_case_temps = false;
+    for entry in fs::read_dir(&folder)? {
+        let entry = entry?;
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy().into_owned();
+        if treeops::is_case_rename_temp_name(&name) {
+            has_case_temps = true;
+        }
+        if marklore_core::library::hidden(&name) || !is_single_normal_component(&raw_name) {
+            continue;
+        }
+        // `folder` was already validated inside `library_root` with disk spelling.
+        let path = folder.join(&raw_name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if marklore_core::library::link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            raw_entries.push((name, path, true));
+        } else if meta.is_file() {
+            raw_entries.push((name, path, false));
+        }
+    }
+
     let index_path = if include_index {
-        treeops::find_index_file(&folder).and_then(|p| {
-            let name = p.file_name()?;
-            resolve_child_in_library(library_root, &folder, name)
-        })
+        let file_names: Vec<&str> = raw_entries
+            .iter()
+            .filter(|(_, _, is_dir)| !*is_dir)
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        treeops::find_index_name(&file_names).map(|n| folder.join(n))
     } else {
         None
     };
@@ -304,30 +384,11 @@ pub(super) fn list_folder_sync(
 
     let mut items = Vec::new();
     let mut all_meta_loaded = true;
-    let mut has_case_temps = false;
-    for entry in fs::read_dir(&folder)? {
-        let entry = entry?;
-        let raw_name = entry.file_name();
-        let name = raw_name.to_string_lossy().into_owned();
-        if treeops::is_case_rename_temp_name(&name) {
-            has_case_temps = true;
-        }
-        if marklore_core::library::hidden(&name) {
-            continue;
-        }
-        let Some(path) = resolve_child_in_library(library_root, &folder, &raw_name) else {
-            continue;
-        };
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if marklore_core::library::link(&meta) {
-            continue;
-        }
-        if meta.is_dir() {
+    for (name, path, is_dir) in raw_entries {
+        if is_dir {
             // A folder's title is its own index's heading (its display name).
             let (page_count, title) = if read_meta_names.is_none_or(|set| set.contains(&name.to_lowercase())) {
-                marklore_core::library::folder_meta(&path, true)
+                marklore_core::library::folder_meta_in(folders, &path, true)
             } else {
                 (None, None)
             };
@@ -340,7 +401,7 @@ pub(super) fn list_folder_sync(
                 excerpt: None,
                 page_count,
             });
-        } else if meta.is_file() && treeops::is_markdown_path(&name) {
+        } else if treeops::is_markdown_path(&name) {
             let lower = name.to_lowercase();
             let need_meta = read_meta_names.is_none_or(|set| set.contains(&lower));
             let need_excerpt = need_meta
@@ -444,16 +505,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     if need_scan {
         // The rows show what is written, a title being typed stands in the row of its entry.
         let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
-        if let Some(te) = this_ed.title_edit_mut() {
-            te.stand_at(te.place_in(&scan), &scan);
-        }
-        // Without its entry a field is there only for the words typed into it or a rename under way.
-        let drop_empty = this_ed
-            .title_edit()
-            .is_some_and(|te| !te.listed && !te.queued && !te.has_typed());
-        if drop_empty {
-            *this_ed.title_edit_slot() = None;
-        }
+        this_ed.relocate_title(Some(&scan), None);
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;
@@ -1427,9 +1479,10 @@ pub(super) struct PreparedIndexSnapshot {
 
 pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIndexSnapshot {
     let library_root = input.library_root.as_deref();
+    let mut folders = treeops::Listings::default();
     let mut info = FolderInfo::new(input.folder_path.clone());
     let mut recovery_folders = Vec::new();
-    if resolve_library_path(library_root, &input.folder_path).is_none() {
+    if resolve_library_path_in(&mut folders, library_root, &input.folder_path).one().is_none() {
         info.status = LoadStatus::Error;
         return PreparedIndexSnapshot {
             info,
@@ -1479,7 +1532,7 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
                     info.excerpts.insert(key, ex.clone());
                 } else if info.asked.len() < EXCERPT_LIMIT {
                     if let Some(valid_path) =
-                        resolve_child_in_library(library_root, &input.folder_path, &c.name)
+                        resolve_child_in_library_in(&mut folders, library_root, &input.folder_path, &c.name).one()
                     {
                         let (_, _, ex_opt) = read_note_meta(&valid_path, true);
                         if let Some(ex) = ex_opt {
@@ -1500,14 +1553,16 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
         let visible_names = if input.is_generated {
             HashSet::new()
         } else {
-            visible_own_excerpt_targets_cold(
+            visible_own_excerpt_targets_cold_in(
+                &mut folders,
                 &input.scan_root,
                 &input.folded,
                 &input.folder_path,
                 library_root,
             )
         };
-        match list_folder_sync(
+        match list_folder_sync_in(
+            &mut folders,
             library_root,
             &input.folder_path,
             false,
@@ -1558,7 +1613,8 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
     let mut subfolders: HashMap<String, SubfolderInfo> = HashMap::new();
     if info.status == LoadStatus::Ready {
         if !input.is_generated {
-            seed_visible_status_checks_with_roots(
+            seed_visible_status_checks_with_roots_in(
+                &mut folders,
                 library_root,
                 &input.watch_roots,
                 &input.scan_root,
@@ -1566,6 +1622,7 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
             );
         }
         prepare_open_subfolders_bg(
+            &mut folders,
             library_root,
             input.is_generated,
             &input.scan_root,
@@ -1583,6 +1640,7 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_open_subfolders_bg(
+    folders: &mut treeops::Listings,
     library_root: Option<&Path>,
     is_generated: bool,
     root_scan: &IndexScan,
@@ -1597,6 +1655,7 @@ pub(super) fn prepare_open_subfolders_bg(
     const MAX_SUB_DEPTH: usize = 8;
     const MAX_PREPARED_SUBS: usize = 32;
     struct PrepState<'a> {
+        folders: &'a mut treeops::Listings,
         library_root: Option<&'a Path>,
         info: &'a mut FolderInfo,
         subfolders: &'a mut HashMap<String, SubfolderInfo>,
@@ -1617,14 +1676,14 @@ pub(super) fn prepare_open_subfolders_bg(
         level_next: usize,
         next_scope: &str,
     ) -> SubfolderInfo {
-        let Some(sub_dir) = resolve_child_in_library(st.library_root, owner_folder, sub_name) else {
+        let Some(sub_dir) = resolve_child_in_library_in(st.folders, st.library_root, owner_folder, sub_name).one() else {
             let mut err = SubfolderInfo::new(sub_dir_fallback.to_path_buf());
             err.status = LoadStatus::Error;
             return err;
         };
-        let index_path = treeops::find_index_file(&sub_dir).and_then(|p| {
+        let index_path = treeops::find_index_in(st.folders, &sub_dir).and_then(|p| {
             let name = p.file_name()?;
-            resolve_child_in_library(st.library_root, &sub_dir, name)
+            resolve_child_in_library_in(st.folders, st.library_root, &sub_dir, name).one()
         });
         let index_text = index_path.as_ref().and_then(|p| {
             st.open_index_texts
@@ -1642,7 +1701,8 @@ pub(super) fn prepare_open_subfolders_bg(
                 st.root_entry_count,
                 st.folded,
                 |n| {
-                    resolve_child_in_library(st.library_root, &sub_dir, n)
+                    resolve_child_in_library_in(st.folders, st.library_root, &sub_dir, n)
+                        .one()
                         .is_some_and(|p| p.is_dir())
                 },
                 |_, fallback| fallback.to_string(),
@@ -1675,7 +1735,7 @@ pub(super) fn prepare_open_subfolders_bg(
                         c.excerpt = Some(index_list::note_excerpt(live, ex_title));
                     } else if c.excerpt.is_none() && preloaded < EXCERPT_LIMIT {
                         if let Some(valid) =
-                            resolve_child_in_library(st.library_root, &sub_dir, &c.name)
+                            resolve_child_in_library_in(st.folders, st.library_root, &sub_dir, &c.name).one()
                         {
                             let (title, _, ex) = read_note_meta(&valid, true);
                             if c.title.is_none() {
@@ -1687,7 +1747,8 @@ pub(super) fn prepare_open_subfolders_bg(
                     }
                 }
                 (children, Some(cache_gen), refreshing)
-            } else if let Ok(listed) = list_folder_sync(
+            } else if let Ok(listed) = list_folder_sync_in(
+                st.folders,
                 st.library_root,
                 &sub_dir,
                 false,
@@ -1947,6 +2008,7 @@ pub(super) fn prepare_open_subfolders_bg(
             .collect::<Vec<_>>()
     });
     let mut st = PrepState {
+        folders,
         library_root,
         info,
         subfolders,
@@ -2006,6 +2068,65 @@ pub(super) fn start_status_checks(this_ed: &mut Editor,
     }
 }
 
+pub(super) struct StatusCheckOutcome {
+    pub(super) key: String,
+    pub(super) probe: TargetProbe,
+    pub(super) via_link: bool,
+    pub(super) linked: Option<LinkedFolder>,
+}
+
+/// Publishes status check outcomes atomically (existence, resolved disk
+/// spelling, via-link flag, and linked folder). Returns `(any_changed, retarget)`.
+pub(super) fn apply_status_check_outcomes(
+    info: &mut FolderInfo,
+    outcomes: Vec<StatusCheckOutcome>,
+    batch_obs_gen: Option<u64>,
+) -> (bool, bool) {
+    let mut any_changed = false;
+    let mut retarget = false;
+    for outcome in outcomes {
+        let StatusCheckOutcome { key, probe, via_link, linked } = outcome;
+        let (status_changed, resolved_changed) = match probe {
+            TargetProbe::Found { path: real, .. } => {
+                let prev_status = info.statuses.insert(key.clone(), true);
+                let prev_resolved = info.resolved_targets.insert(key.clone(), real.clone());
+                (prev_status != Some(true), prev_resolved.as_ref() != Some(&real))
+            }
+            TargetProbe::Missing => {
+                let prev_status = info.statuses.insert(key.clone(), false);
+                let prev_resolved = info.resolved_targets.remove(&key);
+                (prev_status != Some(false), prev_resolved.is_some())
+            }
+            TargetProbe::Ambiguous => {
+                let prev_status = info.statuses.remove(&key);
+                let prev_resolved = info.resolved_targets.remove(&key);
+                (prev_status.is_some(), prev_resolved.is_some())
+            }
+        };
+        let folder_changed = match linked {
+            Some(linked) => {
+                info.linked_folders.insert(key.clone(), linked.clone()).as_ref() != Some(&linked)
+            }
+            None => info.linked_folders.remove(&key).is_some(),
+        };
+        let mut via_changed = false;
+        if let Some(target) = info.status_targets.get_mut(&key) {
+            if let Some(obs_gen) = batch_obs_gen {
+                target.3 = obs_gen;
+            }
+            if target.4 != via_link {
+                target.4 = via_link;
+                via_changed = true;
+            }
+        }
+        retarget |= status_changed || batch_obs_gen.is_some() || via_changed;
+        if status_changed || resolved_changed || via_changed || folder_changed {
+            any_changed = true;
+        }
+    }
+    (any_changed, retarget)
+}
+
 pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     let library_root = this_ed.library_root.clone();
     let shell_weak = this_ed.ai_marks.shell.clone();
@@ -2029,19 +2150,26 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
         let results = cx
             .background_executor()
             .spawn(async move {
+                let mut folders = treeops::Listings::default();
                 let mut link_cache = HashMap::new();
                 batch
                     .into_iter()
                     .map(|(key, path, is_file_only)| {
-                        let (valid, exists, _) =
-                            probe_index_link_target(library_root.as_deref(), &path, is_file_only);
+                        let probe = probe_index_link_target_in(
+                            &mut folders,
+                            library_root.as_deref(),
+                            &path,
+                            is_file_only,
+                        );
                         let via_link =
                             crate::tree::path_via_link(&watch_roots, &path, &mut link_cache);
-                        let linked = valid
-                            .as_deref()
-                            .filter(|_| exists)
-                            .and_then(|valid| checked_folder(&key, valid, is_file_only));
-                        (key, valid, exists, via_link, linked)
+                        let linked = match &probe {
+                            TargetProbe::Found { path: valid, .. } => {
+                                checked_folder_in(&mut folders, &key, valid, is_file_only)
+                            }
+                            TargetProbe::Ambiguous | TargetProbe::Missing => None,
+                        };
+                        StatusCheckOutcome { key, probe, via_link, linked }
                     })
                     .collect::<Vec<_>>()
             })
@@ -2055,36 +2183,9 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
             if path_lower(&info.folder_path) != path_lower(&folder_path) {
                 return;
             }
-            let mut any_changed = false;
-            // A new or changed mark: its target may need polling (#T358).
-            let mut retarget = false;
             let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
-            for (key, valid, exists, via_link, linked) in results {
-                let folder_changed = match linked {
-                    Some(linked) => info.linked_folders.insert(key.clone(), linked.clone()).as_ref() != Some(&linked),
-                    None => info.linked_folders.remove(&key).is_some(),
-                };
-                if let Some(real) = valid.filter(|_| exists) {
-                    info.resolved_targets.insert(key.clone(), real);
-                } else {
-                    info.resolved_targets.remove(&key);
-                }
-                let mut via_changed = false;
-                if let Some(target) = info.status_targets.get_mut(&key) {
-                    if let Some(obs_gen) = batch_obs_gen {
-                        target.3 = obs_gen;
-                    }
-                    if target.4 != via_link {
-                        target.4 = via_link;
-                        via_changed = true;
-                    }
-                }
-                let prev = info.statuses.insert(key, exists);
-                retarget |= prev != Some(exists) || batch_obs_gen.is_some() || via_changed;
-                if !exists || prev == Some(false) || folder_changed {
-                    any_changed = true;
-                }
-            }
+            let (any_changed, retarget) =
+                apply_status_check_outcomes(info, results, batch_obs_gen);
             ix.status_task = None;
             let has_more = !ix.status_queue.is_empty();
             if any_changed {
@@ -2205,11 +2306,12 @@ pub(super) fn pump_excerpt_queue(this_ed: &mut Editor, cx: &mut Context<Editor>)
         let loaded = cx
             .background_executor()
             .spawn(async move {
+                let mut folders = treeops::Listings::default();
                 let mut out = Vec::with_capacity(batch.len());
                 for req in batch {
                     let mut text = String::new();
                     if let Some(valid) =
-                        resolve_library_path(library_root.as_deref(), &req.path)
+                        resolve_library_path_in(&mut folders, library_root.as_deref(), &req.path).one()
                         && let Ok(t) = marklore_core::library::read_text_head(&valid, EXCERPT_READ_BYTES_LIMIT)
                     {
                         text = t;
@@ -2281,9 +2383,26 @@ pub(super) fn seed_visible_status_checks_with_roots(
     scan: &IndexScan,
     info: &mut FolderInfo,
 ) {
+    seed_visible_status_checks_with_roots_in(
+        &mut treeops::Listings::default(),
+        library_root,
+        watch_roots,
+        scan,
+        info,
+    );
+}
+
+pub(super) fn seed_visible_status_checks_with_roots_in(
+    folders: &mut treeops::Listings,
+    library_root: Option<&Path>,
+    watch_roots: &[PathBuf],
+    scan: &IndexScan,
+    info: &mut FolderInfo,
+) {
     const MAX_SYNC_STATUS_CHECKS: usize = 64;
     let folder_path = info.folder_path.clone();
     let mut link_cache = HashMap::new();
+    let mut outcomes = Vec::new();
     let mut checked = 0usize;
     for entry in &scan.entries {
         if checked >= MAX_SYNC_STATUS_CHECKS {
@@ -2310,21 +2429,15 @@ pub(super) fn seed_visible_status_checks_with_roots(
         if explicit_idx.is_none() && index_list::is_attachment(fname) {
             continue;
         }
-        let (valid, exists, _) = probe_index_link_target(library_root, &resolved, explicit_idx.is_some());
+        let probe =
+            probe_index_link_target_in(folders, library_root, &resolved, explicit_idx.is_some());
         let via_link = crate::tree::path_via_link(watch_roots, &resolved, &mut link_cache);
-        match valid
-            .as_deref()
-            .filter(|_| exists)
-            .and_then(|valid| checked_folder(&s_key, valid, explicit_idx.is_some()))
-        {
-            Some(linked) => info.linked_folders.insert(s_key.clone(), linked),
-            None => info.linked_folders.remove(&s_key),
+        let linked = match &probe {
+            TargetProbe::Found { path: valid, .. } => {
+                checked_folder_in(folders, &s_key, valid, explicit_idx.is_some())
+            }
+            TargetProbe::Ambiguous | TargetProbe::Missing => None,
         };
-        if let Some(real) = valid.filter(|_| exists) {
-            info.resolved_targets.insert(s_key.clone(), real);
-        } else {
-            info.resolved_targets.remove(&s_key);
-        }
         info.checking.insert(s_key.clone());
         info.status_targets.insert(
             s_key.clone(),
@@ -2336,9 +2449,10 @@ pub(super) fn seed_visible_status_checks_with_roots(
                 via_link,
             ),
         );
-        info.statuses.insert(s_key, exists);
+        outcomes.push(StatusCheckOutcome { key: s_key, probe, via_link, linked });
         checked += 1;
     }
+    let _ = apply_status_check_outcomes(info, outcomes, None);
 }
 
 /// The folder a checked local link reaches (#T308), at any depth: the folder
@@ -2346,7 +2460,17 @@ pub(super) fn seed_visible_status_checks_with_roots(
 /// a folder. Runs off the paint path, with the status checks. Its pages are not
 /// counted when the address in `key` ([`status_check_key`]) names a direct
 /// child, which the listing counts, or when its index is a large one.
+#[cfg(test)]
 pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Option<LinkedFolder> {
+    checked_folder_in(&mut treeops::Listings::default(), key, valid, index_file)
+}
+
+pub(super) fn checked_folder_in(
+    folders: &mut treeops::Listings,
+    key: &str,
+    valid: &Path,
+    index_file: bool,
+) -> Option<LinkedFolder> {
     let dir = if index_file { valid.parent()? } else { valid };
     let meta = fs::symlink_metadata(dir).ok()?;
     (meta.is_dir() && !marklore_core::library::link(&meta)).then(|| {
@@ -2355,8 +2479,8 @@ pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Optio
         let small = |index: PathBuf| {
             fs::metadata(index).is_ok_and(|m| m.len() <= marklore_core::library::LARGE_INDEX_BYTES)
         };
-        let count = index_file && !listed && treeops::find_index_file(dir).is_some_and(small);
-        let (page_count, heading) = marklore_core::library::folder_meta(dir, count);
+        let count = index_file && !listed && treeops::find_index_in(folders, dir).is_some_and(small);
+        let (page_count, heading) = marklore_core::library::folder_meta_in(folders, dir, count);
         LinkedFolder { name: heading.unwrap_or_else(|| marklore_core::library::path_display_name(dir)), page_count }
     })
 }

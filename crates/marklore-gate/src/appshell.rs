@@ -1294,7 +1294,6 @@ impl Shell {
         wrote_disk: bool,
         saved_id: Option<marklore_core::treeops::FileIdentity>,
         after: Option<crate::shell::AfterClose>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(usize, bool)> {
         let cur_ix = self.index_of(editor_id)?;

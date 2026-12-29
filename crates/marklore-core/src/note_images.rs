@@ -204,7 +204,7 @@ impl Finder<'_> {
                 self.place(&tex);
                 Vec::new()
             }
-            Block::Raw { source, kind } => self.raw(&source, kind),
+            Block::Raw { source, kind, .. } => self.raw(&source, kind),
         }
     }
 

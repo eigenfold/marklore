@@ -328,6 +328,386 @@ mod outside_presses {
     }
 }
 
+fn in_note(
+    text: &str, mode: crate::modes::Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext),
+) {
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = cx.add_window_view(|_, cx| {
+        Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 18, PathBuf::new(), cx)
+    });
+    vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(700.0)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+    vcx.run_until_parked();
+    test(&ed, vcx);
+}
+
+/// Exercise the transfers through the editor, including the source view's
+/// input handler and a second paste before a block with no file slot.
+#[test]
+fn block_state_follows_the_edit() {
+    use crate::editor::{Enter, Redo, Undo};
+    use crate::modes::Mode;
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::{Caret, Step, TextPath};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Replace,
+        SwapText,
+        Paste,
+        PasteTwice,
+        Split,
+        Join,
+        Source,
+        Reload,
+        Proposal,
+        Folds,
+        TypeEqual,
+        ToggleTaskEqual,
+        MergeLists,
+        MergeQuotes,
+        Indent,
+        Outdent,
+        EnterSel,
+        PasteSel,
+        PasteList,
+        TwoEntersOneUndo,
+        RefusedTableThenType,
+    }
+    use Op::*;
+    let top = TextPath::top;
+    let item = |i, k| TextPath { block: 0, steps: vec![Step::List(i, k)], cell: None };
+    let x = "```\nx\n```\n";
+    let pair = "```\nx\n```\n\n```\nxx\n```\n";
+    let twice = "```\nx\n```\n\n```\nx\n```\n";
+    let list = "- ab\n\n  ```\n  x\n  ```\n";
+    let split = "- a\n- b\n\n  ```\n  x\n  ```\n";
+    let details_table = "<details open>\n<summary>Summary</summary>\n\n123.  Item\n\n      ```text\n      sample\n      ```\n\n      After\n\n      ```\n      x\n      ```\n\n</details>\n";
+    let details_table_after = "<details open>\n<summary>Summary</summary>\n\n123.  Item\n\n      ```text\n      sample\n      ```\n\n      After!\n\n      ```\n      x\n      ```\n\n</details>\n";
+    let blocks = |order: Vec<usize>| {
+        order.into_iter().map(|i| format!("```\n{i}\n```\n")).collect::<Vec<_>>().join("\n")
+    };
+    let forward = blocks((0..514).collect());
+    let reverse = blocks((0..514).rev().collect());
+    for (before, op, after, from, to) in [
+        (pair, Replace, "```\nxx\n```\n\n```\nxxxx\n```\n", top(1), top(1)),
+        ("> ```\n> x\n> ```\n>\n> ```\n> xx\n> ```\n", Replace,
+            "> ```\n> xx\n> ```\n>\n> ```\n> xxxx\n> ```\n",
+            TextPath { steps: vec![Step::Quote(1)], ..top(0) },
+            TextPath { steps: vec![Step::Quote(1)], ..top(0) }),
+        ("```\nxy\n```\n\n```\nyx\n```\n", SwapText, "```\nyx\n```\n\n```\nxy\n```\n", top(1), top(1)),
+        (x, Paste, twice, top(0), top(1)),
+        (x, PasteTwice, twice, top(0), top(1)),
+        ("> ```\n> x\n> ```\n", Paste, "> ```\n> x\n> ```\n>\n> ```\n> x\n> ```\n",
+            TextPath { steps: vec![Step::Quote(0)], ..top(0) },
+            TextPath { steps: vec![Step::Quote(1)], ..top(0) }),
+        (list, Split, split, item(0, 1), item(1, 1)),
+        (split, Join, "- a\n\n  b\n\n  ```\n  x\n  ```\n", item(1, 1), item(0, 2)),
+        (pair, Source, "```\nxx\n```\n\n```\nx\n```\n", top(1), top(0)),
+        (twice, Reload, "P\n\n```\nx\n```\n\n```\nx\n```\n", top(1), top(2)),
+        ("- ```\n  x\n  ```\n", Proposal, "- Intro\n\n  ```\n  x\n  ```\n", item(0, 0), item(0, 1)),
+        ("<div>\n<details><summary>A</summary>a</details>\n<details open><summary>B</summary>b</details>\n</div>\n\n```\nx\n```\n",
+            Folds,
+            "<div>\n<details open><summary>B</summary>b</details>\n<details><summary>A</summary>a</details>\n</div>\n\n```\nx\n```\n",
+            top(1), top(1)),
+        ("- A\n\n  ```\n  x\n  ```\n- B\n\n  ```\n  x\n  ```\n", Reload,
+            "- B\n\n  ```\n  x\n  ```\n- A\n\n  ```\n  x\n  ```\n", item(0, 1), item(1, 1)),
+        (forward.as_str(), Reload, reverse.as_str(), top(7), top(506)),
+        ("- ax\n\n  ```\n  x\n  ```\n- a\n\n  ```\n  x\n  ```\n", TypeEqual,
+            "- a\n\n  ```\n  x\n  ```\n- a\n\n  ```\n  x\n  ```\n", item(0, 1), item(0, 1)),
+        ("- [x] a\n\n  ```\n  x\n  ```\n- [ ] a\n\n  ```\n  x\n  ```\n", ToggleTaskEqual,
+            "- [ ] a\n\n  ```\n  x\n  ```\n- [ ] a\n\n  ```\n  x\n  ```\n", item(0, 1), item(0, 1)),
+        ("- a\n\n* b\n\n  ```\n  x\n  ```\n", MergeLists,
+            "- a\n- b\n\n  ```\n  x\n  ```\n",
+            TextPath { block: 1, steps: vec![Step::List(0, 1)], cell: None }, item(1, 1)),
+        ("> a\n\n> b\n>\n> ```\n> x\n> ```\n", MergeQuotes,
+            "> a\n>\n> b\n>\n> ```\n> x\n> ```\n",
+            TextPath { block: 1, steps: vec![Step::Quote(1)], cell: None },
+            TextPath { block: 0, steps: vec![Step::Quote(2)], cell: None }),
+        ("- a\n- b\n\n  ```\n  x\n  ```\n", Indent,
+            "- a\n  - b\n\n    ```\n    x\n    ```\n",
+            item(1, 1), TextPath { block: 0, steps: vec![Step::List(0, 1), Step::List(0, 1)], cell: None }),
+        ("- a\n  - b\n\n    ```\n    x\n    ```\n", Outdent,
+            "- a\n- b\n\n  ```\n  x\n  ```\n",
+            TextPath { block: 0, steps: vec![Step::List(0, 1), Step::List(0, 1)], cell: None }, item(1, 1)),
+        ("- a1\n- b2\n- c3\n- d\n\n  ```\n  x\n  ```\n", EnterSel,
+            "- a\n- 3\n- d\n\n  ```\n  x\n  ```\n", item(3, 1), item(2, 1)),
+        ("- a1\n- b2\n- c\n\n  ```\n  x\n  ```\n", PasteSel,
+            "- aZ2\n- c\n\n  ```\n  x\n  ```\n", item(2, 1), item(1, 1)),
+        ("- a\n\n  ```\n  x\n  ```\n- b\n\n  ```\n  x\n  ```\n", PasteList,
+            "- ap1\n\n  ```\n  x\n  ```\n- p2\n- b\n\n  ```\n  x\n  ```\n", item(1, 1), item(2, 1)),
+        ("- abc\n\n  ```\n  x\n  ```\n- d\n\n  ```\n  x\n  ```\n", TwoEntersOneUndo,
+            "- a\n- \n- bc\n\n  ```\n  x\n  ```\n- d\n\n  ```\n  x\n  ```\n", item(0, 1), item(2, 1)),
+        (details_table, RefusedTableThenType, details_table_after,
+            TextPath { block: 0, steps: vec![Step::Details(1), Step::List(0, 3)], cell: None },
+            TextPath { block: 0, steps: vec![Step::Details(1), Step::List(0, 3)], cell: None }),
+    ] {
+        let initial = if matches!(op, PasteTwice) { "" } else { before };
+        in_note(initial, Mode::Edit, |ed, vcx| {
+            let check = |e: &Editor, expected: &str, at: &TextPath| {
+                let want = Document::open(expected);
+                assert_eq!(e.doc.blocks.len(), want.blocks.len(), "{op:?}");
+                let codes = |doc: &Document| {
+                    let mut out = Vec::new();
+                    let _ = marklore_core::slug::walk_blocks(doc, |p, _, _| {
+                        if let Some(code) = doc.code_at(p) {
+                            out.push((p.clone(), code.params, code.text));
+                        }
+                        None::<()>
+                    });
+                    out
+                };
+                assert_eq!(codes(&e.doc), codes(&want), "{op:?}");
+                for k in 0..want.blocks.len() {
+                    let paths = want.text_paths_in(k);
+                    assert_eq!(e.doc.text_paths_in(k), paths, "{op:?}");
+                    for p in paths {
+                        assert_eq!(e.doc.flat(&p).unwrap().text, want.flat(&p).unwrap().text, "{op:?}");
+                    }
+                }
+                assert!(e.doc.is_code(at), "{op:?} {at:?}");
+                assert!(e.is_code_open(at) && !e.is_code_wrapped(at), "{op:?} {at:?}");
+                assert_eq!(e.modes.folds.code_open.len(), 1, "{op:?}");
+                assert_eq!(e.modes.folds.code_unwrapped.len(), 1, "{op:?}");
+            };
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                if matches!(op, PasteTwice) {
+                    e.paste_text_with_mode(before, true, cx);
+                    assert!(e.doc.blocks[0].origin.is_none());
+                }
+                e.set_code_open(&from, true);
+                e.set_code_wrapped(&from, false);
+                check(e, before, &from);
+                match op {
+                    Replace | SwapText => {
+                        e.open_find_replace(w, cx);
+                        let (query, value) = if matches!(op, SwapText) {
+                            e.toggle_find_regex(w, cx);
+                            ("(.)(.)", "$2$1")
+                        } else {
+                            ("x", "xx")
+                        };
+                        e.find_input.update(cx, |input, cx| input.set_text(query, cx));
+                        e.refresh_find(true, cx);
+                        let replace = e.find.as_ref().unwrap().replace_input.clone();
+                        replace.update(cx, |input, cx| input.set_text(value, cx));
+                        e.replace_all_find(w, cx);
+                    }
+                    Paste | PasteTwice => {
+                        e.caret = Caret { path: from.clone(), at: 0 };
+                        e.block_gap = Some((from.clone(), false));
+                        e.paste_text_with_mode(x, true, cx);
+                    }
+                    Split => {
+                        e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
+                        e.enter(&Enter, w, cx);
+                    }
+                    Join => {
+                        e.move_to(Caret { path: item(1, 0), at: 0 }, false, cx);
+                        e.delete_back(cx);
+                    }
+                    Folds => {
+                        assert!(e.doc.toggle_html_details(&top(0), 0, false));
+                        assert!(!e.doc.toggle_html_details(&top(0), 1, true));
+                        e.apply_document_text(after.into(), false, cx);
+                        let states = e.doc.html_details_overrides(&top(0));
+                        assert_eq!(states.get(&0), Some(&false));
+                        assert_eq!(states.get(&1), Some(&true));
+                    }
+                    Source => e.set_mode(Mode::Source, w, cx),
+                    Reload => e.apply_document_text(after.into(), false, cx),
+                    Proposal => e.apply_proposal_text(after.into(), cx),
+                    TypeEqual => {
+                        e.move_to(Caret { path: item(0, 0), at: 2 }, false, cx);
+                        e.delete_back(cx);
+                    }
+                    ToggleTaskEqual => {
+                        e.toggle_task(&top(0), 0, cx);
+                    }
+                    MergeLists => {
+                        e.move_to(Caret { path: TextPath { block: 1, steps: vec![Step::List(0, 0)], cell: None }, at: 0 }, false, cx);
+                        e.delete_back(cx);
+                    }
+                    MergeQuotes => {
+                        e.move_to(Caret { path: TextPath { block: 1, steps: vec![Step::Quote(0)], cell: None }, at: 0 }, false, cx);
+                        e.delete_back(cx);
+                    }
+                    Indent => {
+                        e.move_to(Caret { path: item(1, 0), at: 0 }, false, cx);
+                        e.handle_tab(false, w, cx);
+                    }
+                    Outdent => {
+                        e.move_to(Caret { path: TextPath { block: 0, steps: vec![Step::List(0, 1), Step::List(0, 0)], cell: None }, at: 0 }, false, cx);
+                        e.handle_tab(true, w, cx);
+                    }
+                    EnterSel => {
+                        e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
+                        e.move_to(Caret { path: item(2, 0), at: 1 }, true, cx);
+                        e.enter(&Enter, w, cx);
+                    }
+                    PasteSel => {
+                        e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
+                        e.move_to(Caret { path: item(1, 0), at: 1 }, true, cx);
+                        e.paste_text_with_mode("Z", true, cx);
+                    }
+                    PasteList => {
+                        e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
+                        e.paste_text_with_mode("- p1\n- p2", true, cx);
+                    }
+                    TwoEntersOneUndo => {
+                        e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
+                        e.enter(&Enter, w, cx);
+                        e.enter(&Enter, w, cx);
+                        assert_eq!(e.undo.past.len(), 1, "two Enters must share one undo group");
+                    }
+                    RefusedTableThenType => {
+                        let after_path = TextPath { block: 0, steps: vec![Step::Details(1), Step::List(0, 2)], cell: None };
+                        e.move_to(Caret { path: after_path.clone(), at: 0 }, false, cx);
+                        e.insert_shaped_table(
+                            crate::editor::toolbar::markdown::TableShape { columns: 2, rows: 2, header: true, row_header: false },
+                            cx,
+                        );
+                        assert_eq!(e.doc.flat(&after_path).unwrap().text, "After");
+                        e.move_to(Caret { path: after_path, at: 5 }, false, cx);
+                        e.replace_text_in_range(None, "!", w, cx);
+                    }
+                }
+            }));
+            if matches!(op, Source) {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| {
+                    let source = ed.read(cx).modes.source.clone().unwrap();
+                    source.update(cx, |s, cx| {
+                        s.select_all_text(cx);
+                        s.replace_text_in_range(None, after, w, cx);
+                    });
+                });
+                vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+            }
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                check(e, after, &to);
+                if matches!(
+                    op,
+                    Replace
+                        | SwapText
+                        | Paste
+                        | PasteTwice
+                        | Split
+                        | Join
+                        | TypeEqual
+                        | ToggleTaskEqual
+                        | MergeLists
+                        | MergeQuotes
+                        | Indent
+                        | Outdent
+                        | EnterSel
+                        | PasteSel
+                        | PasteList
+                        | TwoEntersOneUndo
+                        | RefusedTableThenType
+                ) {
+                    e.undo(&Undo, w, cx);
+                    check(e, before, &from);
+                    e.redo(&Redo, w, cx);
+                    check(e, after, &to);
+                }
+            }));
+        });
+    }
+
+    // Native Block::Details folds survive editing, undo, and a reload swap.
+    let details_note = "<details>\n<summary>A</summary>\n\nBody A\n\n</details>\n\n<details>\n<summary>B</summary>\n\nBody B\n\n</details>\n";
+    let d_body = |b| TextPath { block: b, steps: vec![Step::Details(1)], cell: None };
+    let d_sum = |b| TextPath { block: b, steps: vec![Step::Details(0)], cell: None };
+    in_note(details_note, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            assert!(e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
+            e.toggle_fold(&top(0), cx);
+            assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
+            e.move_to(Caret { path: d_sum(0), at: 1 }, false, cx);
+            e.replace_text_in_range(None, "!", w, cx);
+            assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
+            e.undo(&Undo, w, cx);
+            assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
+            let swapped = "<details>\n<summary>B</summary>\n\nBody B\n\n</details>\n\n<details>\n<summary>A</summary>\n\nBody A\n\n</details>\n";
+            e.apply_document_text(swapped.into(), false, cx);
+            assert!(e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+        }));
+    });
+
+    // Diagram zoom follows its block across Enter, undo, redo, and reload with an equal twin.
+    let mer = "```mermaid\ngraph TD\nA-->B\n```\n";
+    in_note(&format!("Intro\n\n{mer}\n{mer}"), Mode::Edit, |ed, vcx| {
+        let ed_id = ed.entity_id();
+        let zoom_at = |e: &Editor, p: TextPath| {
+            e.doc.node(&p).and_then(marklore_core::Block::id).and_then(|id| crate::diagram_view::inline_zoom(ed_id, id))
+        };
+        vcx.update(|_, cx| crate::diagram_view::set_inline_zoom(ed, &top(2), Some(1.5), cx));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            assert_eq!(zoom_at(e, top(1)), None);
+            assert_eq!(zoom_at(e, top(2)), Some(1.5));
+            e.move_to(Caret { path: top(0), at: 0 }, false, cx);
+            e.enter(&Enter, w, cx);
+            assert_eq!(zoom_at(e, top(2)), None);
+            assert_eq!(zoom_at(e, top(3)), Some(1.5));
+            e.undo(&Undo, w, cx);
+            assert_eq!(zoom_at(e, top(1)), None);
+            assert_eq!(zoom_at(e, top(2)), Some(1.5));
+            e.redo(&Redo, w, cx);
+            assert_eq!(zoom_at(e, top(2)), None);
+            assert_eq!(zoom_at(e, top(3)), Some(1.5));
+            e.apply_document_text(format!("P\n\nIntro\n\n{mer}\n{mer}"), false, cx);
+            assert_eq!(zoom_at(e, top(2)), None);
+            assert_eq!(zoom_at(e, top(3)), Some(1.5));
+        }));
+        crate::diagram_view::clear_editor_diagrams(ed_id);
+    });
+
+    // Open raw block follows front-matter insert, undo, redo, reload, and closes when replaced.
+    in_note("Head\n\n<div>raw</div>\n\n<div>raw</div>\n", Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.open_raw_block(top(1), w, cx);
+            assert_eq!(e.raw_block_open(), Some(top(1)));
+            e.checkpoint_isolated();
+            e.insert_frontmatter_and_open("k: v", cx);
+            assert_eq!(e.raw_block_open(), Some(top(2)));
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.raw_block_open(), Some(top(1)));
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.raw_block_open(), Some(top(2)));
+            e.apply_document_text("New\n\nHead\n\n<div>raw</div>\n\n<div>raw</div>\n".into(), false, cx);
+            assert_eq!(e.raw_block_open(), Some(top(2)));
+            e.apply_document_text("New\n\nHead\n\nParagraph\n".into(), false, cx);
+            assert_eq!(e.raw_block_open(), None);
+        }));
+    });
+
+    // A sorted table beside an equal table stays sorted when the equal copy is edited or pasted,
+    // and loses its sort (including across undo) once its own text changes.
+    let tbl = "| N |\n| --- |\n| c |\n| a |\n| b |\n";
+    in_note(&format!("{tbl}\n{tbl}"), Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.sort_table(&top(1), 0, cx);
+            assert!(e.sorted_order(&top(0)).is_none() && e.sorted_order(&top(1)).is_some());
+            e.move_to(Caret { path: TextPath { block: 0, steps: vec![], cell: Some((1, 0)) }, at: 0 }, false, cx);
+            e.replace_text_in_range(None, "z", w, cx);
+            assert!(e.sorted_order(&top(0)).is_none() && e.sorted_order(&top(1)).is_some());
+            e.caret = Caret { path: top(0), at: 0 };
+            e.block_gap = Some((top(0), false));
+            e.paste_text_with_mode(tbl, true, cx);
+            assert_eq!(e.doc.blocks.len(), 3);
+            assert!(e.sorted_order(&top(0)).is_none() && e.sorted_order(&top(1)).is_none() && e.sorted_order(&top(2)).is_some());
+            e.block_gap = None;
+            e.anchor = None;
+            e.move_to(Caret { path: TextPath { block: 2, steps: vec![], cell: Some((1, 0)) }, at: 0 }, false, cx);
+            e.replace_text_in_range(None, "z", w, cx);
+            assert!(e.sorted_order(&top(2)).is_none());
+            e.undo(&Undo, w, cx);
+            assert!(e.sorted_order(&top(2)).is_none());
+        }));
+    });
+}
+
 mod drag {
     use super::*;
     use crate::modes::Mode;
@@ -339,17 +719,6 @@ mod drag {
 
     fn with_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut Window, &mut App)) {
         in_note(text, mode, |ed, vcx| vcx.update(|w, cx| test(ed, w, cx)));
-    }
-
-    fn in_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext)) {
-        let mut cx = gpui::TestAppContext::single();
-        let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 18, PathBuf::new(), cx)
-        });
-        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
-        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
-        vcx.run_until_parked();
-        test(&ed, vcx);
     }
 
     fn position(ed: &Editor, path: &TextPath, at: usize) -> Point<Pixels> {

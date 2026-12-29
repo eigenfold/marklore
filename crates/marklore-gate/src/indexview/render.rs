@@ -683,7 +683,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 ) -> AnyElement {
     let p = theme::palette();
     let layout = this_ed.index_layout();
-    let excerpt_size = indexrow::excerpt_size(ui.sm.size);
+    let excerpt_metrics = indexrow::excerpt_metrics(f32::from(col_w), row.level.saturating_sub(1), ui);
     let kind = entry_row_kind(row);
     let look = indexrow::row_look(kind, false, ui, p);
     // The excerpt is the note's own text, so it takes the reading font; the names around it stay chrome.
@@ -800,19 +800,18 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     };
 
     // 4. Excerpt text (cleaned of raw Markdown / inline math)
-    let excerpt_text = if row.missing || row.is_folder {
-        String::new()
-    } else if !row.rest.trim().is_empty() {
-        index_list::plain_excerpt_text(row.rest.trim())
-    } else if let Some(ek) = &row.excerpt_key {
-        ix.folder
-            .as_ref()
-            .and_then(|f| f.excerpts.get(ek))
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let cached_excerpt = row
+        .excerpt_key
+        .as_ref()
+        .and_then(|ek| ix.folder.as_ref()?.excerpts.get(ek))
+        .map(String::as_str);
+    let excerpt_text = indexrow::row_excerpt_text(
+        row.missing,
+        row.is_folder,
+        &row.rest,
+        cached_excerpt,
+    )
+    .into_owned();
 
     // 5. Missing tag
     let missing_tag_el = row
@@ -973,7 +972,6 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     }
     let has_tools = !tool_btns.is_empty();
     let ui_ih = ui.index_inner_h;
-    let ui_lh = ui.md.line_height;
     let tools_top = (ui_ih - icons::COMPACT_BOX) * 0.5;
     let tools_cluster = has_tools.then(|| {
         div()
@@ -1150,14 +1148,14 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .flex_col()
             .py(px((ui_ih - look.line_height) * 0.5))
             .child(line1);
-        if should_show_row_excerpt(IndexExcerptMode::Below, !excerpt_text.is_empty(), is_touch) {
+        if should_show_row_excerpt(excerpt_mode, !excerpt_text.is_empty(), is_touch) {
             col = col.child(
                 div()
                     .min_w_0()
                     .mt(px(ix_css::EXCERPT_BELOW_MT))
                     .font(excerpt_font.clone())
-                    .text_size(px(excerpt_size))
-                    .line_height(px(ui_lh))
+                    .text_size(px(excerpt_metrics.font_px))
+                    .line_height(px(excerpt_metrics.line_height))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(p.muted)
                     .child(excerpt_text),
@@ -1174,7 +1172,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             .gap(px(if row.missing { space::S1 } else { ix_css::EXCERPT_HOVER_GAP }))
             .child(title_slot)
             .children(missing_tag_el);
-        if should_show_row_excerpt(IndexExcerptMode::Below, !excerpt_text.is_empty(), is_touch) {
+        if should_show_row_excerpt(excerpt_mode, !excerpt_text.is_empty(), is_touch) {
             let ex_el = div()
                 .flex_1()
                 .min_w_0()
@@ -1182,8 +1180,8 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .font(excerpt_font.clone())
-                .text_size(px(excerpt_size))
-                .line_height(px(ui_lh))
+                .text_size(px(excerpt_metrics.font_px))
+                .line_height(px(excerpt_metrics.line_height))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(p.muted)
                 .child(excerpt_text.clone());

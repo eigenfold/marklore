@@ -457,7 +457,7 @@ fn walk_anchor_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)>
         Block::Paragraph(inlines) => {
             inlines_have_explicit_anchor(inlines, anchor).then(|| (path.clone(), format!("#{anchor}")))
         }
-        Block::Raw { kind: RawKind::Html | RawKind::Other, source } => {
+        Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. } => {
             marklore_core::rawview::html_has_explicit_anchor(source, anchor)
                 .then(|| (path.clone(), format!("#{anchor}")))
         }

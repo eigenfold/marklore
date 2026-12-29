@@ -568,11 +568,16 @@ pub struct MissingIndexEntry {
     pub target: PathBuf,
 }
 
-/// The `checkable_entries` of `folder`'s index, each with the file or folder
-/// it means, once however many mean it: the one its folder lists, else what
-/// the entry spells. Missing entries are deduplicated by their parent folder's
-/// identity on disk (or normalized Windows drive path) and exact last name.
-pub(crate) fn checked_targets(folder: &Path, index_file: &Path, text: &str) -> Vec<(CheckableEntry, PathBuf)> {
+/// The `checkable_entries` of `folder`'s index, each with the three-way match
+/// outcome and path it checked (`real` for `One`, `spelled` for `None` or
+/// `Ambiguous`). Missing entries are deduplicated by their parent folder's
+/// identity on disk (or normalized Windows drive path) and exact last name;
+/// ambiguous matches are never folded into missing.
+pub(crate) fn checked_targets(
+    folder: &Path,
+    index_file: &Path,
+    text: &str,
+) -> Vec<(CheckableEntry, crate::index_list::FolderMatch<PathBuf>, PathBuf)> {
     let mut folders = Listings::default();
     let mut seen_present: HashSet<String> = HashSet::new();
     let mut seen_missing: Vec<(SplitPath, String)> = Vec::new();
@@ -585,10 +590,13 @@ pub(crate) fn checked_targets(folder: &Path, index_file: &Path, text: &str) -> V
         match library::resolve_path_on_disk_in(&mut folders, None, &spelled) {
             crate::index_list::FolderMatch::One(real) => {
                 if seen_present.insert(library::exact_path_key(&real)) {
-                    out.push((item, real));
+                    out.push((item, crate::index_list::FolderMatch::One(real.clone()), real));
                 }
             }
-            crate::index_list::FolderMatch::None | crate::index_list::FolderMatch::Ambiguous => {
+            crate::index_list::FolderMatch::Ambiguous => {
+                out.push((item, crate::index_list::FolderMatch::Ambiguous, spelled));
+            }
+            crate::index_list::FolderMatch::None => {
                 let sp = split_path(&spelled.to_string_lossy());
                 let name = sp.parts.last().cloned().unwrap_or_default();
                 let parent_sp = index_text::parent_split(&sp);
@@ -598,7 +606,7 @@ pub(crate) fn checked_targets(folder: &Path, index_file: &Path, text: &str) -> V
                 });
                 if !dup {
                     seen_missing.push((parent_sp, name));
-                    out.push((item, spelled));
+                    out.push((item, crate::index_list::FolderMatch::None, spelled));
                 }
             }
         }
@@ -607,11 +615,14 @@ pub(crate) fn checked_targets(folder: &Path, index_file: &Path, text: &str) -> V
 }
 
 /// Index entries whose note or folder does not exist on disk (`desktop/files.mjs::missingEntries`).
+/// Entries whose match is ambiguous are never reported as missing.
 pub fn missing_index_entries(folder: &Path, index_file: &Path, text: &str) -> Vec<MissingIndexEntry> {
     checked_targets(folder, index_file, text)
         .into_iter()
-        .filter(|(_, target)| !library::index_link_present(target))
-        .map(|(item, target)| MissingIndexEntry {
+        .filter(|(_, outcome, target)| {
+            matches!(outcome, crate::index_list::FolderMatch::None) && !library::index_link_present(target)
+        })
+        .map(|(item, _, target)| MissingIndexEntry {
             line: item.line,
             title: item.title,
             href: item.href,

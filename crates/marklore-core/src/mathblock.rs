@@ -202,7 +202,7 @@ impl Document {
             return false;
         }
         if p.steps.is_empty() && self.blocks.len() == 1 {
-            self.blocks[0] = Entry { block: Block::empty_paragraph(), origin: None };
+            self.blocks[0] = Entry::new(Block::empty_paragraph(), None);
         } else {
             self.remove_preserving_defs(p);
         }
@@ -319,10 +319,7 @@ impl Document {
                 let next_block = p.block + 1;
                 self.blocks.insert(
                     next_block,
-                    Entry {
-                        block: Block::empty_paragraph(),
-                        origin: None,
-                    },
+                    Entry::new(Block::empty_paragraph(), None),
                 );
                 Some(Caret {
                     path: TextPath::top(next_block),

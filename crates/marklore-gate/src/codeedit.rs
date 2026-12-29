@@ -11,12 +11,13 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, Window, point, px};
-use marklore_core::BlockMoves;
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
 use crate::highlight::{canonical_lang, spans};
 use crate::quoteedit::{CodeClip, PointerTarget};
+use crate::rawdraw::codetoolbar::{CodeLook, foldable_code_lines, folded_code_h};
 use crate::textblock::{BlockLayout, CodeSpan, TextStyle};
 
 const MAX_HIGHLIGHT_CHARS: usize = 100_000;
@@ -122,12 +123,15 @@ pub fn highlight_code(lang: Option<&str>, code: &str) -> Rc<Vec<CodeSpan>> {
     highlighted
 }
 
+/// The size of the code in a card, as a share of the text around the card.
+pub(crate) const CODE_SIZE: f32 = 0.84;
+
 pub(crate) fn readonly_code_style(style: &TextStyle) -> TextStyle {
     let p = crate::theme::palette();
     let hl = crate::theme::code_highlight();
     let mut code_style = style.clone();
     code_style.font = style.mono.clone();
-    code_style.size = style.size * 0.84;
+    code_style.size = style.size * CODE_SIZE;
     code_style.line_height = crate::settings::current().code_line_height();
     code_style.color = p.code_ink;
     code_style.caret = hl.caret;
@@ -136,37 +140,18 @@ pub(crate) fn readonly_code_style(style: &TextStyle) -> TextStyle {
 }
 
 impl Editor {
-    /// Blocks `lo..old_hi` of the note became `lo..new_hi`: what is kept by
-    /// the place of a block goes along with it.
-    pub(crate) fn follow_blocks(&mut self, lo: usize, old_hi: usize, new_hi: usize) -> BlockMoves {
-        let moves = self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
-        self.doc.move_html_details(&moves);
-        self.move_block_states(&moves);
-        moves
-    }
-
-    /// Long code opened or unwrapped, diagrams zoomed, and any open raw block
-    /// source editor stay so where their blocks stand after `moves`.
-    pub(crate) fn move_block_states(&mut self, moves: &BlockMoves) {
-        let folds = &mut self.modes.folds;
-        for paths in [&mut folds.code_open, &mut folds.code_unwrapped] {
-            *paths = std::mem::take(paths).iter().filter_map(|path| moves.path(path)).collect();
-        }
-        self.raw_block_open = self.doc.open_raw_block().cloned();
-        if let Some(owner) = folds.owner_id() {
-            crate::diagram_view::move_editor_diagrams(owner, moves);
-        }
-    }
-
     pub(crate) fn is_code_open(&self, path: &TextPath) -> bool {
-        self.modes.folds.code_open.contains(path)
+        self.doc.code_key(path).is_some_and(|key| self.modes.folds.code_open.contains(&key))
     }
 
     pub(crate) fn set_code_open(&mut self, path: &TextPath, open: bool) -> bool {
+        let Some(key) = self.doc.code_key(path) else {
+            return false;
+        };
         let changed = if open {
-            self.modes.folds.code_open.insert(path.clone())
+            self.modes.folds.code_open.insert(key)
         } else {
-            self.modes.folds.code_open.remove(path)
+            self.modes.folds.code_open.remove(&key)
         };
         if changed {
             self.modes.folds.changed();
@@ -176,20 +161,48 @@ impl Editor {
     }
 
     pub(crate) fn is_code_wrapped(&self, path: &TextPath) -> bool {
-        !self.modes.folds.code_unwrapped.contains(path)
+        !self.doc.code_key(path).is_some_and(|key| self.modes.folds.code_unwrapped.contains(&key))
     }
 
     pub(crate) fn set_code_wrapped(&mut self, path: &TextPath, wrapped: bool) -> bool {
+        let Some(key) = self.doc.code_key(path) else {
+            return false;
+        };
         let changed = if wrapped {
-            self.modes.folds.code_unwrapped.remove(path)
+            self.modes.folds.code_unwrapped.remove(&key)
         } else {
-            self.modes.folds.code_unwrapped.insert(path.clone())
+            self.modes.folds.code_unwrapped.insert(key)
         };
         if changed {
             self.modes.folds.changed();
             self.forget_paint();
         }
         changed
+    }
+
+    /// How the note shows `block`, the code block at `path`.
+    pub(crate) fn code_look(&self, path: &TextPath, block: &CodeBlock) -> CodeLook {
+        let folded = foldable_code_lines(self.editable, &block.params, &block.text).is_some();
+        let cut_h = folded.then(|| {
+            let is_collapsed = !self.is_code_open(path);
+            let key = crate::motion::FoldKey::Code(path.clone());
+            let moving = self
+                .modes
+                .folds
+                .owner_id()
+                .and_then(|owner| crate::motion::fold_state(owner, &key))
+                .filter(|frame| frame.target_expanded != is_collapsed);
+            match moving {
+                Some(frame) => (!frame.need_measure || frame.target_expanded).then_some(frame.cur_h),
+                None => is_collapsed.then(|| folded_code_h(f32::from(self.style.size))),
+            }
+        });
+        CodeLook {
+            wrap: crate::diagram::is_mermaid_info(&block.params) || self.is_code_wrapped(path),
+            cut_h: cut_h.flatten(),
+            viewport_h: (!self.is_diagram_open(path)).then(|| self.viewport_height(None)),
+            page_scale: self.style.page_scale,
+        }
     }
 
     /// Editable body renderer for a `Block::Raw { kind: RawKind::Code }` block.

@@ -1486,7 +1486,6 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 wrote_disk,
                                 saved_id,
                                 after,
-                                window,
                                 cx,
                             ) {
                                 finish_save_as(shell, editor_id, focus, Some(cur_ix), after, draft_unchanged, window, cx);

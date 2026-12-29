@@ -119,10 +119,10 @@ fn a_new_block_is_written_and_separated() {
     let mut doc = Document::open(src);
     doc.blocks.insert(
         1,
-        marklore_core::Entry {
-            block: Block::Paragraph(vec![Inline::Text { text: "new *x*".into(), marks: Marks::default() }]),
-            origin: None,
-        },
+        marklore_core::Entry::new(
+            Block::Paragraph(vec![Inline::Text { text: "new *x*".into(), marks: Marks::default() }]),
+            None,
+        ),
     );
     assert_eq!(doc.save(), "# t\n\nnew \\*x\\*\n\nfirst\n");
 }

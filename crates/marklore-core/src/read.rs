@@ -1103,7 +1103,7 @@ fn raw_kind(tag: &Tag) -> RawKind {
 
 fn raw_block(text: &str, range: &Range<usize>, kind: RawKind) -> Block {
     let to = trim_breaks(text, range.start, range.end.min(text.len()));
-    Block::Raw { source: text[range.start..to].to_string(), kind }
+    Block::raw(&text[range.start..to], kind)
 }
 
 fn math_token_at(start: usize) -> Option<MathToken> {
@@ -1330,12 +1330,7 @@ fn read_block_into(
                 let to = trim_breaks(text, start, range.end.min(text.len()));
                 let outer = &text[start..to];
                 let places = crate::quote::quote_places(outer, &source, start);
-                let map_span = |r: Range<usize>| -> Range<usize> {
-                    let s = places.get(r.start).copied().unwrap_or(start);
-                    let e_ix = r.end.max(r.start + 1).saturating_sub(1);
-                    let e = places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
-                    s..e
-                };
+                let map_span = |r| crate::quote::quote_range(&places, r).unwrap_or(start..start);
                 let raw_tags: Vec<Range<usize>> = crate::rawview::raw_texts_cached(RawKind::Html, &source)
                     .fold_tags()
                     .iter()
@@ -1353,21 +1348,21 @@ fn read_block_into(
                     });
                 }
             }
-            out.push(Block::Raw { source, kind: RawKind::Html });
+            out.push(Block::raw(source, RawKind::Html));
             next
         }
         Event::Start(Tag::CodeBlock(_)) => {
-            out.push(Block::Raw {
-                source: code_block_source(text, range, list_indent),
-                kind: RawKind::Code,
-            });
+            out.push(Block::raw(
+                code_block_source(text, range, list_indent),
+                RawKind::Code,
+            ));
             next
         }
         Event::Start(Tag::Table(_)) => {
-            out.push(Block::Raw {
-                source: code_block_source(text, range, list_indent),
-                kind: RawKind::Table,
-            });
+            out.push(Block::raw(
+                code_block_source(text, range, list_indent),
+                RawKind::Table,
+            ));
             next
         }
         Event::Start(tag) => {
@@ -2224,7 +2219,7 @@ mod tests {
                     other => panic!("expected quote, got {other:?}"),
                 }
                 match &blocks[4] {
-                    Block::Raw { source, kind: RawKind::Code } => {
+                    Block::Raw { source, kind: RawKind::Code, .. } => {
                         assert_eq!(source, "```md\n**定义：**foo\n```");
                     }
                     other => panic!("expected raw code block, got {other:?}"),
@@ -2402,7 +2397,7 @@ mod tests {
                 let list = TextPath { block: 0, steps: steps[..steps.len() - 1].to_vec(), cell: None };
                 let Some(Block::List { items, .. }) = doc.node(&list) else { panic!("{src:?}") };
                 assert_eq!(items[0].blocks.len(), count, "{src:?}");
-                assert!(matches!(&items[0].blocks[count - 2], Block::Raw { source, kind: RawKind::Rule } if source.len() == 3));
+                assert!(matches!(&items[0].blocks[count - 2], Block::Raw { source, kind: RawKind::Rule, .. } if source.len() == 3));
                 doc.insert_text(&Caret { path, at: 1 }, "!");
                 assert_eq!(doc.save(), want.replace('\n', eol));
             }
@@ -2541,7 +2536,7 @@ mod tests {
     fn fenced_code_in_list_strips_continuation_indent_and_round_trips() {
         let code_at_path = |doc: &crate::Document, steps: Vec<crate::edit::Step>| -> String {
             let p = crate::edit::TextPath { block: 0, steps, cell: None };
-            let Block::Raw { source, kind: RawKind::Code } = doc.node(&p).unwrap() else {
+            let Block::Raw { source, kind: RawKind::Code, .. } = doc.node(&p).unwrap() else {
                 panic!("expected raw code block at {p:?}");
             };
             source.clone()
@@ -2607,7 +2602,7 @@ mod tests {
                 assert!(doc.editable(), "not editable: {text:?}");
                 assert_eq!(doc.save(), text);
                 let p = crate::edit::TextPath { block: 0, steps: steps.clone(), cell: None };
-                let Block::Raw { source, kind: RawKind::Code } = doc.node(&p).unwrap() else {
+                let Block::Raw { source, kind: RawKind::Code, .. } = doc.node(&p).unwrap() else {
                     panic!("expected code at {p:?} in {text:?}");
                 };
                 // Quoted blocks are read with LF breaks whatever the file uses.

@@ -623,10 +623,10 @@ pub fn write_with(block: &Block, escaping: bool) -> String {
         Block::Quote(children) => crate::quote::serialize_quote(children, escaping),
         Block::Details { fold, children } => crate::details::serialize(fold, children, escaping),
         Block::Columns(cols) => crate::columns::serialize_columns(cols, escaping),
-        Block::Raw { source, kind: crate::model::RawKind::Code } => {
+        Block::Raw { source, kind: crate::model::RawKind::Code, .. } => {
             crate::strip_eol(source).to_string()
         }
-        Block::Raw { source, kind: crate::model::RawKind::Quote } => {
+        Block::Raw { source, kind: crate::model::RawKind::Quote, .. } => {
             source.split('\0').next().unwrap_or(source).to_string()
         }
         Block::Raw { source, .. } => source.clone(),
@@ -733,10 +733,7 @@ mod tests {
                         tight: true,
                         items: vec![ListItem::new(
                             None,
-                            vec![Block::Raw {
-                                kind: crate::model::RawKind::Rule,
-                                source: "---".into(),
-                            }],
+                            vec![Block::raw("---", crate::model::RawKind::Rule)],
                         )],
                     },
                 ],
@@ -1109,7 +1106,7 @@ mod tests {
                         };
                         let kept = match kind {
                             "quote" => matches!(block, Block::Quote(_)),
-                            "code" => matches!(block, Block::Raw { kind: RawKind::Code, source } if source.contains("    g();")),
+                            "code" => matches!(block, Block::Raw { kind: RawKind::Code, source, .. } if source.contains("    g();")),
                             "heading" => matches!(block, Block::Heading { level: 2, .. }),
                             _ => unreachable!(),
                         };

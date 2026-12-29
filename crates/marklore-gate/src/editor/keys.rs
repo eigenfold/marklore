@@ -104,7 +104,7 @@ impl Editor {
             if self.prop_card.source_open.is_some_and(|b| !self.doc.is_frontmatter(&TextPath::top(b)) || self.caret.path.block != b) {
                 self.close_frontmatter_source_quiet();
             }
-            if self.raw_block_open.as_ref().is_some_and(|p| !self.doc.is_local_raw_block(p) || self.caret.path != *p) {
+            if self.doc.has_open_raw_block_id() && !self.is_raw_block_open(&self.caret.path) {
                 self.leave_raw_block();
             }
             if self.math_edit.open.as_ref().is_some_and(|m| !self.doc.is_math_display(m) || self.caret.path != *m) {
@@ -172,7 +172,7 @@ impl Editor {
             || (self.block_gap.is_none()
                 && ((self.doc.is_math_display(p) && !self.is_math_open(p))
                     || (self.doc.is_frontmatter(p) && self.prop_card.source_open != Some(p.block))
-                    || (self.doc.is_local_raw_block(p) && self.raw_block_open.as_ref() != Some(p))
+                    || (self.doc.is_local_raw_block(p) && !self.is_raw_block_open(p))
                     || matches!(self.doc.node(p), Some(Block::Raw { kind: RawKind::IndexRun, .. }))
                     || self.touches_raw_html_slot()))
     }
@@ -243,7 +243,7 @@ impl Editor {
                 }
                 _ => Block::empty_paragraph(),
             };
-            let old = std::mem::replace(&mut self.doc.blocks, vec![marklore_core::Entry { block, origin: None }]);
+            let old = std::mem::replace(&mut self.doc.blocks, vec![marklore_core::Entry::new(block, None)]);
             self.caret = Caret { path: TextPath::top(0), at: 0 };
             return Some((0, old.len()));
         };
@@ -428,7 +428,7 @@ impl Editor {
         if self.prop_card.source_open.is_some() {
             return self.exit_frontmatter_source(window, cx);
         }
-        if self.raw_block_open.is_some() {
+        if self.raw_block_open().is_some() {
             return self.exit_raw_block(true, window, cx);
         }
         if self.quote_gap.is_some() || self.block_gap.is_some() {
@@ -938,7 +938,7 @@ impl Editor {
                     && !self.doc.is_code(&path)
                     && !self.is_math_open(&path)
                     && self.prop_card.source_open != Some(block)
-                    && self.raw_block_open.as_ref() != Some(&path);
+                    && !self.is_raw_block_open(&path);
                 if atom {
                     self.move_to(Caret { path: path.clone(), at: 0 }, false, cx);
                     self.close_math_quiet();

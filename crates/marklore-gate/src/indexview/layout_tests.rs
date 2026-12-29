@@ -2028,4 +2028,120 @@ mod suite {
             assert_eq!(got, want, "{what}");
         }
     }
+
+    #[test]
+    fn excerpt_height_estimate_agrees_with_drawn_row_in_window() {
+        struct RestoreSettings(crate::settings::Settings);
+        impl Drop for RestoreSettings {
+            fn drop(&mut self) {
+                crate::settings::set(self.0.clone());
+            }
+        }
+        let prev = crate::settings::current();
+        let _restore = RestoreSettings(prev.clone());
+        let mut settings = prev;
+        settings.index_excerpt = IndexExcerptMode::Below;
+        settings.ui_size = 12;
+        settings.column_width = crate::settings::ColumnWidth::Fixed;
+        settings.wide = false;
+        crate::settings::set(settings);
+
+        let folder = PathBuf::from("Folder");
+        let children: Vec<FolderChild> = ["link.md", "twelve.md", "tail.md"]
+            .into_iter()
+            .map(|name| FolderChild {
+                name: name.into(),
+                path: folder.join(name),
+                directory: false,
+                title: None,
+                heading: None,
+                excerpt: None,
+                page_count: None,
+            })
+            .collect();
+        let link_url = format!("https://example.com/{}note.md", "segment/".repeat(45));
+        let twelve = "abcde文".repeat(190);
+        let missing_rest = "abcde文".repeat(60);
+        let text = format!(
+            "# Index\n\n\
+             - [LinkNote](link.md) [短标题]({link_url})\n\
+             - [Twelve](twelve.md) {twelve}\n\
+             - [Gone](missing.md) {missing_rest}\n\
+             - [Tail](tail.md)\n"
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_index(
+            &mut cx,
+            folder.join("_目录.md"),
+            text,
+            view_of(&folder, children),
+            Mode::Read,
+        );
+        vcx.simulate_resize(size(px(1000.0), px(900.0)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ix = e.index_view.as_ref().unwrap();
+            let layout = e.index_layout();
+            let estimates = super::super::slots::estimate_slot_heights(
+                &ix.slots,
+                Some(&e.doc),
+                layout.note_px,
+                crate::settings::current().prose_line_height(),
+                layout.ui,
+                layout.col_w,
+                layout.excerpt_mode,
+                ix.folder.as_ref().map(|f| &f.excerpts),
+            );
+            for (title, expect_missing) in [
+                ("LinkNote", false),
+                ("Twelve", false),
+                ("Gone", true),
+            ] {
+                let (slot_ix, row) = ix
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, s)| match s {
+                        IndexSlot::Entry(r) if r.title == title => Some((i, r.as_ref())),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no row {title}"));
+                assert_eq!(row.missing, expect_missing, "{title}");
+                let est = f32::from(estimates[slot_ix]);
+                let drawn = f32::from(
+                    e.list
+                        .bounds_for_item(slot_ix)
+                        .unwrap_or_else(|| panic!("{title} not drawn"))
+                        .size
+                        .height,
+                );
+                assert!(
+                    (est - drawn).abs() <= layout.ui.md.line_height,
+                    "{title}: est={est}, drawn={drawn}, line_h={}",
+                    layout.ui.md.line_height,
+                );
+                match title {
+                    "LinkNote" => {
+                        let max_one = crate::shell_style::space::S2
+                            + crate::indexrow::row_height(1.0, layout.ui)
+                            + 0.5;
+                        assert!(est <= max_one && drawn <= max_one, "LinkNote: est={est}, drawn={drawn}");
+                    }
+                    "Twelve" => {
+                        let eight = crate::indexrow::row_height(8.0, layout.ui);
+                        assert!(est > eight && drawn > eight, "Twelve: est={est}, drawn={drawn}, eight={eight}");
+                    }
+                    "Gone" => {
+                        assert!((est - layout.ui.row_h).abs() <= 0.5, "Gone est={est}");
+                        assert!((drawn - layout.ui.row_h).abs() <= 0.5, "Gone drawn={drawn}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+    }
 }

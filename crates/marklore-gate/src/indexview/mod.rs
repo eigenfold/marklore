@@ -1307,6 +1307,34 @@ pub(super) fn strip_library_prefix(root: &Path, path: &Path) -> Option<PathBuf> 
     }
 }
 
+/// Three-way result of probing an index-page link target on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TargetProbe {
+    Found { path: PathBuf, is_dir: bool },
+    Ambiguous,
+    Missing,
+}
+
+/// Evaluates an index-page link target on disk using `folders`, keeping
+/// `Ambiguous` distinct from `Missing`.
+pub(super) fn probe_index_link_target_in(
+    folders: &mut treeops::Listings,
+    library_root: Option<&Path>,
+    path: &Path,
+    file_only: bool,
+) -> TargetProbe {
+    match resolve_library_path_in(folders, library_root, path) {
+        index_list::FolderMatch::Ambiguous => TargetProbe::Ambiguous,
+        index_list::FolderMatch::None => TargetProbe::Missing,
+        index_list::FolderMatch::One(valid) => match fs::symlink_metadata(&valid) {
+            Ok(m) if !marklore_core::library::link(&m) && (!file_only || m.is_file()) => {
+                TargetProbe::Found { path: valid, is_dir: m.is_dir() }
+            }
+            _ => TargetProbe::Missing,
+        },
+    }
+}
+
 /// Evaluates an index-page link target on disk: returns `(resolved_valid, exists, is_dir)`.
 /// Checks library scope (`resolve_library_path`) before file/link kind so callers
 /// and target polling share one authoritative rule (#T368).
@@ -1315,20 +1343,22 @@ pub(crate) fn probe_index_link_target(
     path: &Path,
     file_only: bool,
 ) -> (Option<PathBuf>, bool, bool) {
-    let valid = resolve_library_path(library_root, path);
-    let mut is_dir = false;
-    let exists = valid.as_deref().is_some_and(|valid| {
-        fs::symlink_metadata(valid).is_ok_and(|m| {
-            let ok = !marklore_core::library::link(&m) && (!file_only || m.is_file());
-            is_dir = ok && m.is_dir();
-            ok
-        })
-    });
-    (valid, exists, is_dir)
+    match probe_index_link_target_in(&mut treeops::Listings::default(), library_root, path, file_only) {
+        TargetProbe::Found { path, is_dir } => (Some(path), true, is_dir),
+        TargetProbe::Ambiguous | TargetProbe::Missing => (None, false, false),
+    }
+}
+
+pub(super) fn resolve_library_path_in(
+    folders: &mut treeops::Listings,
+    library_root: Option<&Path>,
+    path: &Path,
+) -> index_list::FolderMatch<PathBuf> {
+    marklore_core::library::resolve_path_on_disk_in(folders, library_root, path)
 }
 
 pub(super) fn resolve_library_path(library_root: Option<&Path>, path: &Path) -> Option<PathBuf> {
-    marklore_core::library::resolve_path_on_disk(library_root, path).one()
+    resolve_library_path_in(&mut treeops::Listings::default(), library_root, path).one()
 }
 
 pub(super) fn is_single_normal_component(name: &std::ffi::OsStr) -> bool {
@@ -1339,16 +1369,25 @@ pub(super) fn is_single_normal_component(name: &std::ffi::OsStr) -> bool {
     )
 }
 
+pub(super) fn resolve_child_in_library_in(
+    folders: &mut treeops::Listings,
+    library_root: Option<&Path>,
+    parent_dir: &Path,
+    child_name: impl AsRef<std::ffi::OsStr>,
+) -> index_list::FolderMatch<PathBuf> {
+    let child_name = child_name.as_ref();
+    if !is_single_normal_component(child_name) {
+        return index_list::FolderMatch::None;
+    }
+    resolve_library_path_in(folders, library_root, &parent_dir.join(child_name))
+}
+
 pub(super) fn resolve_child_in_library(
     library_root: Option<&Path>,
     parent_dir: &Path,
     child_name: impl AsRef<std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    let child_name = child_name.as_ref();
-    if !is_single_normal_component(child_name) {
-        return None;
-    }
-    resolve_library_path(library_root, &parent_dir.join(child_name))
+    resolve_child_in_library_in(&mut treeops::Listings::default(), library_root, parent_dir, child_name).one()
 }
 
 
@@ -1385,6 +1424,7 @@ pub(super) fn index_runs_sig(doc: &Document) -> u64 {
         if let Block::Raw {
             kind: RawKind::IndexRun,
             source,
+            ..
         } = &entry.block
         {
             bi.hash(&mut h);
@@ -1443,7 +1483,7 @@ impl Editor {
     /// Blocks `lo..old_hi` of the note became `lo..new_hi`: the list, the
     /// outline and what is kept by a block's place follow.
     pub(crate) fn blocks_edited(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
-        self.follow_blocks(lo, old_hi, new_hi);
+        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
         self.note_outline_touch(lo, old_hi, new_hi);
         self.sync_list_after_doc_edit(lo, old_hi, new_hi);
     }
@@ -1784,7 +1824,7 @@ impl Editor {
         if !self.is_index_view() {
             return false;
         }
-        let raw_open = self.raw_block_open.as_ref().map(|p| p.block);
+        let raw_open = self.raw_block_open().map(|p| p.block);
         let details_sig = details_state_sig(&self.doc);
         let (prev_raw_open, prev_details_sig) = self
             .index_view

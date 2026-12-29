@@ -60,6 +60,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 
 ## Invariants
 
+- **Block identity.** Every live `doc::Entry`, `Block::Raw` (via `TransientId`), and `Block::Details` (`Fold::id`) carries a process-unique `BlockId` that is ignored by structural `PartialEq`/`Hash` and never written to disk. Reader view state (code open/wrap, diagram zoom/scroll/width, HTML fold overrides, open raw block editor, table sort) is keyed by `BlockId`, so edits and undo preserve it without move records. Only a full reparse (`Document::adopt_from`) pairs old and new blocks with `match_seq`, keeping slots and entries aligned on the same IDs; `clone_fresh` assigns new IDs when copying a block into the same note.
 - **Versioned derived data.** Layouts, hit maps, rename plans and caches carry the revision or epoch they were built from and are checked against the live one before use; stale ones are rebuilt or dropped, never applied to newer text. (review)
 - **No reentrancy.** A callback never re-enters the entity that is calling it; defer with `window.defer` / `cx.defer`. (review)
 - **Check, then act on the same object.** File identity is checked at the write, not only in planning. (review)

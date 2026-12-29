@@ -490,9 +490,9 @@ pub struct FoldState {
     /// fold state in the same step (e.g. Fold All), so the moving clip keeps
     /// drawing what was visible inside until the motion ends.
     clip_folded: HashMap<String, Rc<HashSet<String>>>,
-    pub(crate) code_open: HashSet<TextPath>,
+    pub(crate) code_open: HashSet<(marklore_core::BlockId, Option<usize>)>,
     /// The code blocks whose long lines run on instead of wrapping.
-    pub(crate) code_unwrapped: HashSet<TextPath>,
+    pub(crate) code_unwrapped: HashSet<(marklore_core::BlockId, Option<usize>)>,
 }
 
 impl FoldState {
@@ -765,7 +765,9 @@ impl Editor {
         if let Some(cb) = self.code_shown_at_cached(&code_path)
             && crate::rawdraw::codetoolbar::foldable_code_lines(editable_note_code, cb.params(), cb.text()).is_some()
         {
-            if self.modes.folds.code_open.insert(code_path.clone()) {
+            if let Some(key) = self.doc.code_key(&code_path)
+                && self.modes.folds.code_open.insert(key)
+            {
                 remeasure_block = true;
                 changed = true;
             }
@@ -2460,7 +2462,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     size,
                     ed.style.line_height,
                     f32::from(block_w),
-                    &|p, src| crate::rawdraw::codetoolbar::code_drawn_height_cap(ed, ed_id, p, src, size),
+                    &|path, block| ed.code_look(path, block),
                 );
                 Some((el, place.space_above + body_h))
             };

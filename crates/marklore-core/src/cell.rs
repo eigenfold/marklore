@@ -352,7 +352,7 @@ fn collect_places(block: &Block, base: &TextPath, out: &mut Vec<TextPath>) {
                 collect_places(child, &p, out);
             }
         }
-        Block::Raw { source, kind: RawKind::Table } => {
+        Block::Raw { source, kind: RawKind::Table, .. } => {
             if let Some(g) = grid(source).filter(|g| g.editable) {
                 for r in 0..g.table.height() {
                     for c in 0..g.table.width() {
@@ -361,10 +361,10 @@ fn collect_places(block: &Block, base: &TextPath, out: &mut Vec<TextPath>) {
                 }
             }
         }
-        Block::Raw { source, kind: RawKind::Code } if crate::codeblock::parse(source).is_some() => {
+        Block::Raw { source, kind: RawKind::Code, .. } if crate::codeblock::parse(source).is_some() => {
             out.push(base.clone());
         }
-        Block::Raw { source, kind: RawKind::Html } if crate::imglayout::is_html_image_line(source) => {
+        Block::Raw { source, kind: RawKind::Html, .. } if crate::imglayout::is_html_image_line(source) => {
             out.push(base.clone());
         }
         Block::MathDisplay { .. } => out.push(base.clone()),
@@ -462,7 +462,7 @@ impl CellTexts {
 impl Document {
     fn table_source(&self, p: &TextPath) -> Option<&str> {
         match self.node(p) {
-            Some(Block::Raw { source, kind: RawKind::Table }) => Some(source),
+            Some(Block::Raw { source, kind: RawKind::Table, .. }) => Some(source),
             _ => None,
         }
     }
@@ -698,7 +698,7 @@ impl Document {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let pasted_defs = Arc::new(crate::refdefs::extract(&text));
         let blocks = crate::read::with_ref_defs_arc(&pasted_defs, || parse_blocks(&text));
-        let [Block::Raw { source, kind: RawKind::Table }] = &blocks[..] else { return None };
+        let [Block::Raw { source, kind: RawKind::Table, .. }] = &blocks[..] else { return None };
         let g = crate::read::with_ref_defs_arc(&pasted_defs, || grid(source)).filter(|g| g.editable)?;
         Some(
             g.table
@@ -835,7 +835,7 @@ impl Document {
     pub(crate) fn paste_blocks_into_cell(&mut self, caret: &Caret, blocks: Vec<Block>) -> (Caret, Option<CellRect>) {
         match blocks.as_slice() {
             [] => (caret.clone(), None),
-            [Block::Raw { kind: RawKind::Table, source }] => {
+            [Block::Raw { kind: RawKind::Table, source, .. }] => {
                 if let (Some(cells), Some(cell)) = (Document::pasted_cells(source), caret.path.cell) {
                     return self.paste_parsed_cells(&caret.path, cell, cells);
                 }
@@ -913,7 +913,7 @@ impl Document {
             let second = Tree { padded: node.padded, rows: after };
             let text = crate::match_crlf(&original_source, &second.written());
             self.remember_tree(&text, &second);
-            rest.push(Block::Raw { source: text, kind: RawKind::Table });
+            rest.push(Block::raw(text, RawKind::Table));
         }
         self.write_tree(&table, &node);
         self.insert_after_block(&table, rest);
@@ -926,7 +926,7 @@ fn match_block_crlf(template: &str, block: &mut Block) {
         return;
     }
     match block {
-        Block::Raw { source, kind: RawKind::Table | RawKind::Code | RawKind::Html | RawKind::Other } => {
+        Block::Raw { source, kind: RawKind::Table | RawKind::Code | RawKind::Html | RawKind::Other, .. } => {
             *source = crate::match_crlf(template, source);
         }
         Block::List { items, .. } => {

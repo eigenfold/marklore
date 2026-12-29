@@ -268,13 +268,14 @@ impl Editor {
     }
 
     /// Commit a preflighted table paste if it was built from the live document
-    /// revision, keeping `open_raw_block` aligned with `self.raw_block_open`.
+    /// revision, keeping the open raw block ID from the live document.
     pub(crate) fn commit_prepared_table_paste(&mut self, prepared: &mut Option<PreparedTablePaste>) -> bool {
         let Some(ready) = prepared.take().filter(|p| p.doc_rev == self.doc_rev()) else {
             return false;
         };
+        let open = self.doc.open_raw_block();
         self.doc = ready.doc;
-        self.doc.set_open_raw_block(self.raw_block_open.clone());
+        self.doc.set_open_raw_block(open);
         self.caret = ready.caret;
         true
     }
@@ -296,7 +297,7 @@ impl Editor {
         let caret = match node {
             Some(Some(path)) => trial.clear_node(path),
             Some(None) => {
-                trial.blocks = vec![Entry { block: Block::empty_paragraph(), origin: None }];
+                trial.blocks = vec![Entry::new(Block::empty_paragraph(), None)];
                 Caret { path: TextPath::top(0), at: 0 }
             }
             None => {
@@ -352,7 +353,7 @@ impl Editor {
     /// its first cell. Returns the original path on refusal, so the
     /// size form's cell selection also does nothing.
     pub(crate) fn place_new_table(&mut self, source: String, spot_path: &TextPath, cx: &mut Context<Self>) -> TextPath {
-        let block = marklore_core::Block::Raw { source, kind: marklore_core::RawKind::Table };
+        let block = marklore_core::Block::raw(source, marklore_core::RawKind::Table);
         let mut trial = self.doc.clone();
         let Some(path) = trial.place_block_after(spot_path, block) else {
             return spot_path.clone();
@@ -636,10 +637,10 @@ mod tests {
             let p = doc.text_paths().into_iter().last().unwrap();
             assert!(!p.steps.is_empty(), "expected nested path for {src:?}");
             let caret = Caret { path: p.clone(), at: doc.flat(&p).unwrap().text.len() };
-            let block = marklore_core::Block::Raw {
-                source: marklore_core::table::NEW_TABLE.to_string(),
-                kind: marklore_core::RawKind::Table,
-            };
+            let block = marklore_core::Block::raw(
+                marklore_core::table::NEW_TABLE,
+                marklore_core::RawKind::Table,
+            );
             let placed = doc.place_toolbar_block(&caret, block, false).unwrap();
             assert_eq!(placed.block, p.block, "escaped container for {src:?}");
             assert!(!placed.steps.is_empty(), "table escaped top-level for {src:?}");

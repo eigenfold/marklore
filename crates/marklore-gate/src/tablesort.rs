@@ -22,7 +22,7 @@ use gpui::{AnyElement, Context, Entity, MouseButton, SharedString, div, px};
 use marklore_core::edit::TextPath;
 use marklore_core::slug::walk_blocks;
 use marklore_core::tablesort::{Direction, SortedRows, cell_text, click};
-use marklore_core::{Block, Document, RawKind};
+use marklore_core::{Block, BlockId, Document, RawKind};
 
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
@@ -110,19 +110,16 @@ pub(crate) struct SortedTable {
     pub order: Rc<RowOrder>,
 }
 
-/// A table shown sorted, with the text it had when sorted, and which of the
-/// tables of that text in the note it is, counted from 0, of how many.
+/// A table shown sorted, with the text it had when sorted.
 struct Sort {
     text: String,
-    nth: usize,
-    of: usize,
     rows: Rc<SortedTable>,
 }
 
-/// The tables shown sorted, by where they are.
+/// The tables shown sorted, by block ID.
 #[derive(Default)]
 pub(crate) struct TableSorts {
-    sorted: HashMap<TextPath, Sort>,
+    sorted: HashMap<BlockId, Sort>,
     version: u64,
 }
 
@@ -133,41 +130,37 @@ impl TableSorts {
     }
 
     /// Called with each new revision of the note (`Editor::bump_rev`): a sort
-    /// stays with its table while that has the text that was sorted. As many
-    /// tables of that text as before are the same ones, in the same order.
-    /// With more or fewer nothing tells which of them was sorted, and their
-    /// sorts end; an undo does not bring them back (Electron draws a changed
-    /// table anew).
+    /// stays with its table while that table block is still in the note with
+    /// the text that was sorted. Once its text changes or it is deleted, the
+    /// sort ends and an undo does not bring it back.
     pub(crate) fn follow(&mut self, doc: &Document) {
         if self.sorted.is_empty() {
             return;
         }
-        let sorted: Vec<_> = std::mem::take(&mut self.sorted).into_iter().collect();
-        let tables = tables_of(doc, sorted.iter().map(|(_, sort)| sort.text.as_str()));
-        let mut changed = false;
-        for ((path, sort), mut tables) in sorted.into_iter().zip(tables) {
-            if tables.len() != sort.of {
-                changed = true;
-                continue;
+        let mut alive = std::collections::HashSet::with_capacity(self.sorted.len());
+        walk_blocks(doc, |_, block, _| {
+            #[cfg(test)]
+            LOOKED_AT.set(LOOKED_AT.get() + 1);
+            if let Block::Raw { id, kind: RawKind::Table, source } = block
+                && self.sorted.get(&id.get()).is_some_and(|sort| sort.text == *source)
+            {
+                alive.insert(id.get());
             }
-            let now = tables.swap_remove(sort.nth);
-            changed |= now != path;
-            self.sorted.insert(now, sort);
-        }
-        if changed {
+            None::<()>
+        });
+        let before = self.sorted.len();
+        self.sorted.retain(|id, _| alive.contains(id));
+        if self.sorted.len() != before {
             self.version += 1;
         }
     }
 
-    /// Shows the table at `path`, whose text is `text`, sorted as `rows`, or
+    /// Shows the table `id`, whose text is `text`, sorted as `rows`, or
     /// in its own order.
-    fn set(&mut self, doc: &Document, path: &TextPath, text: String, rows: Option<SortedTable>) {
-        self.sorted.remove(path);
+    fn set(&mut self, id: BlockId, text: String, rows: Option<SortedTable>) {
+        self.sorted.remove(&id);
         if let Some(rows) = rows {
-            let tables = tables_of(doc, [text.as_str()].into_iter()).remove(0);
-            if let Some(nth) = tables.iter().position(|at| at == path) {
-                self.sorted.insert(path.clone(), Sort { text, nth, of: tables.len(), rows: Rc::new(rows) });
-            }
+            self.sorted.insert(id, Sort { text, rows: Rc::new(rows) });
         }
         self.version += 1;
     }
@@ -175,32 +168,19 @@ impl TableSorts {
 
 #[cfg(test)]
 thread_local! {
-    /// The blocks `tables_of` looked at.
+    /// The blocks `follow` looked at.
     static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Where the tables written as each of `texts` are, in the order of the note,
-/// from going through it once.
-fn tables_of<'a>(doc: &Document, texts: impl Iterator<Item = &'a str>) -> Vec<Vec<TextPath>> {
-    let mut tables: Vec<_> = texts.map(|text| (text, Vec::new())).collect();
-    walk_blocks(doc, |path, block, _| {
-        #[cfg(test)]
-        LOOKED_AT.set(LOOKED_AT.get() + 1);
-        if let Block::Raw { kind: RawKind::Table, source } = block {
-            for (_, at) in tables.iter_mut().filter(|(text, _)| source == text) {
-                at.push(path.clone());
-            }
-        }
-        None::<()>
-    });
-    tables.into_iter().map(|(_, at)| at).collect()
+fn id_and_source<'a>(doc: &'a Document, table: &TextPath) -> Option<(BlockId, &'a str)> {
+    match doc.node(table) {
+        Some(Block::Raw { id, kind: RawKind::Table, source }) => Some((id.get(), source)),
+        _ => None,
+    }
 }
 
 pub(crate) fn source_of<'a>(doc: &'a Document, table: &TextPath) -> Option<&'a str> {
-    match doc.node(table) {
-        Some(Block::Raw { kind: RawKind::Table, source }) => Some(source),
-        _ => None,
-    }
+    id_and_source(doc, table).map(|(_, source)| source)
 }
 
 /// The row as written (0: the header) shown as row `shown`, the body rows
@@ -235,7 +215,12 @@ pub(crate) fn cell_group(table: &TextPath, column: usize) -> SharedString {
 impl Editor {
     /// How the table at `table` is shown sorted, if it is.
     pub(crate) fn sorted_rows(&self, table: &TextPath) -> Option<Rc<SortedTable>> {
-        self.table_sorts.sorted.get(table).map(|sort| Rc::clone(&sort.rows))
+        let (id, source) = id_and_source(&self.doc, table)?;
+        self.table_sorts
+            .sorted
+            .get(&id)
+            .filter(|sort| sort.text == source)
+            .map(|sort| Rc::clone(&sort.rows))
     }
 
     /// The body rows of the table at `table` in the order shown, if sorted.
@@ -246,7 +231,7 @@ impl Editor {
     /// A click on the sort button of column `column` of the table at
     /// `table` (`sortTable`).
     pub(crate) fn sort_table(&mut self, table: &TextPath, column: usize, cx: &mut Context<Self>) {
-        let Some(source) = source_of(&self.doc, table).map(str::to_string) else { return };
+        let Some((id, source)) = id_and_source(&self.doc, table).map(|(id, s)| (id, s.to_string())) else { return };
         let Some(grid) = marklore_core::cell::grid(&source) else { return };
         if grid.cells.len() < 2 || column >= grid.table.width() {
             return;
@@ -258,7 +243,7 @@ impl Editor {
             direction,
             order: Rc::new(RowOrder::new(order)),
         });
-        self.table_sorts.set(&self.doc, table, source, sorted);
+        self.table_sorts.set(id, source, sorted);
         // Cells selected across rows would no longer be one block of cells.
         if self.cells.sel.as_ref().is_some_and(|s| s.table == *table) {
             self.cells.sel = None;
@@ -366,64 +351,96 @@ mod tests {
     /// Shows the table at block `at` sorted.
     fn sort_names(sorts: &mut TableSorts, doc: &Document, at: usize) {
         let path = TextPath::top(at);
-        let text = source_of(doc, &path).expect("the table").to_string();
+        let (id, text) = id_and_source(doc, &path).expect("the table");
         let rows = SortedTable { column: 0, direction: Direction::Ascending, order: Rc::new(RowOrder::new(vec![1, 2, 0])) };
-        sorts.set(doc, &path, text, Some(rows));
+        sorts.set(id, text.to_string(), Some(rows));
     }
 
     /// The tables shown sorted once the note is `doc`.
     fn sorted(doc: &Document, sorts: &mut TableSorts) -> Vec<TextPath> {
         sorts.follow(doc);
-        let mut paths: Vec<_> = sorts.sorted.keys().cloned().collect();
+        let mut paths = Vec::new();
+        walk_blocks(doc, |path, block, _| {
+            if let Block::Raw { id, kind: RawKind::Table, source } = block
+                && sorts.sorted.get(&id.get()).is_some_and(|s| s.text == *source)
+            {
+                paths.push(path.clone());
+            }
+            None::<()>
+        });
         paths.sort();
         paths
+    }
+
+    fn adopt(old: &mut Document, next: &str) -> Document {
+        let mut doc = Document::open(next);
+        doc.adopt_from(old);
+        doc
     }
 
     /// A sort goes where its table goes, into another block too, and away
     /// with the text that was sorted.
     #[test]
     fn a_sort_follows_its_table() {
-        let doc = Document::open(&format!("Text\n\n{NAMES}"));
+        let mut doc = Document::open(&format!("Text\n\n{NAMES}"));
         let mut sorts = TableSorts::default();
         sort_names(&mut sorts, &doc, 1);
         assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(1)]);
         assert_eq!(sorts.version(), 1);
         // Another table at its old place, before and after its new one.
-        assert_eq!(sorted(&Document::open(&format!("{NAMES}\n{OTHER}")), &mut sorts), [TextPath::top(0)]);
-        assert_eq!(sorted(&Document::open(&format!("{OTHER}\n{NAMES}")), &mut sorts), [TextPath::top(1)]);
-        assert_eq!(sorts.version(), 3);
-        let quoted = Document::open(&format!("> {}\n", NAMES.trim_end().replace('\n', "\n> ")));
-        let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(0) };
-        assert_eq!(sorted(&quoted, &mut sorts), [inside]);
-        assert!(sorted(&Document::open(OTHER), &mut sorts).is_empty());
-        assert_eq!(sorts.version(), 5);
+        doc = adopt(&mut doc, &format!("{NAMES}\n{OTHER}"));
+        assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(0)]);
+        doc = adopt(&mut doc, &format!("{OTHER}\n{NAMES}"));
+        assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(1)]);
+        let table = doc.blocks[1].block.clone();
+        doc.blocks[1].block = Block::Quote(vec![table]);
+        let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(1) };
+        assert_eq!(sorted(&doc, &mut sorts), [inside]);
+        let gone = Document::open(OTHER);
+        assert!(sorted(&gone, &mut sorts).is_empty());
+        assert_eq!(sorts.version(), 2);
     }
 
-    /// Of two tables with the same text, the one that was sorted is sorted.
+    /// Of two tables with the same text, the one that was sorted stays sorted
+    /// even when its equal neighbour is edited, deleted, or copied.
     #[test]
     fn a_sort_does_not_go_to_a_table_of_the_same_text() {
-        let both = Document::open(&format!("{NAMES}\n{NAMES}"));
+        let both_src = format!("{NAMES}\n{NAMES}");
         for at in [0, 1] {
+            let mut both = Document::open(&both_src);
             let mut sorts = TableSorts::default();
             sort_names(&mut sorts, &both, at);
             // With a paragraph before them both have another place.
-            assert_eq!(sorted(&Document::open(&format!("Text\n\n{NAMES}\n{NAMES}")), &mut sorts), [TextPath::top(at + 1)]);
-            assert_eq!(sorted(&both, &mut sorts), [TextPath::top(at)]);
-            // A letter in either, either deleted or a copy pasted: which one
-            // was sorted is not known then, and neither is, nor after an undo.
-            for changed in [
-                format!("{OTHER}\n{NAMES}"),
-                format!("{NAMES}\n{OTHER}"),
-                NAMES.to_string(),
-                format!("{NAMES}\n{NAMES}\n{NAMES}"),
-            ] {
-                sort_names(&mut sorts, &both, at);
-                assert_eq!(sorted(&both, &mut sorts), [TextPath::top(at)]);
-                let version = sorts.version();
-                assert!(sorted(&Document::open(&changed), &mut sorts).is_empty(), "{changed}");
-                assert_eq!(sorts.version(), version + 1);
-                assert!(sorted(&both, &mut sorts).is_empty(), "{changed}");
+            let shifted = adopt(&mut both, &format!("Text\n\n{NAMES}\n{NAMES}"));
+            assert_eq!(sorted(&shifted, &mut sorts), [TextPath::top(at + 1)]);
+            let back = adopt(&mut shifted.clone(), &both_src);
+            assert_eq!(sorted(&back, &mut sorts), [TextPath::top(at)]);
+
+            // Adding a third equal copy does not end the sort.
+            let mut doc = Document::open(&both_src);
+            let mut sorts = TableSorts::default();
+            sort_names(&mut sorts, &doc, at);
+            doc.blocks.insert(0, marklore_core::Entry::new(doc.blocks[0].block.clone_fresh(), None));
+            assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(at + 1)]);
+
+            // Editing the sorted table ends its sort, and restoring does not bring it back.
+            let mut edited = doc.clone();
+            if let Block::Raw { source, .. } = &mut edited.blocks[at + 1].block {
+                *source = OTHER.to_string();
             }
+            let version = sorts.version();
+            assert!(sorted(&edited, &mut sorts).is_empty());
+            assert_eq!(sorts.version(), version + 1);
+            assert!(sorted(&doc, &mut sorts).is_empty());
+
+            // Editing the other equal table leaves the sorted one sorted.
+            let mut doc = Document::open(&both_src);
+            let mut sorts = TableSorts::default();
+            sort_names(&mut sorts, &doc, at);
+            if let Block::Raw { source, .. } = &mut doc.blocks[1 - at].block {
+                *source = OTHER.to_string();
+            }
+            assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(at)]);
         }
     }
 
@@ -435,14 +452,15 @@ mod tests {
         LOOKED_AT.set(0);
         assert!(sorted(&Document::open(NAMES), &mut sorts).is_empty());
         assert_eq!(LOOKED_AT.get(), 0);
-        let doc = Document::open(&format!("{NAMES}\n{NAMES}\n{OTHER}"));
+        let mut doc = Document::open(&format!("{NAMES}\n{NAMES}\n{OTHER}"));
         for at in 0..3 {
             sort_names(&mut sorts, &doc, at);
         }
-        let moved = Document::open(&format!("Text\n\n{NAMES}\n{NAMES}\n{OTHER}"));
+        let moved = adopt(&mut doc, &format!("Text\n\n{NAMES}\n{NAMES}\n{OTHER}"));
         LOOKED_AT.set(0);
-        assert_eq!(sorted(&moved, &mut sorts), [1, 2, 3].map(TextPath::top));
+        sorts.follow(&moved);
         assert_eq!(LOOKED_AT.get(), moved.blocks.len());
+        assert_eq!(sorted(&moved, &mut sorts), [1, 2, 3].map(TextPath::top));
     }
 
     /// A sorted table moves up and another takes its place: what is drawn is

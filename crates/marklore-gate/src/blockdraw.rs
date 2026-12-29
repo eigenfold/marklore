@@ -17,6 +17,7 @@ use gpui::{
     AnyElement, App, Bounds, Div, ElementId, EntityId, FontWeight, Hsla, MouseButton, Pixels, SharedString, TextAlign,
     Window, canvas, div, px, svg,
 };
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Step, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::images::ImageAlign;
@@ -28,6 +29,7 @@ use crate::codeedit::CodeBox;
 use crate::images::{IMG_GAP_Y, ImageContext};
 use crate::linkpreview::{PreviewHost, wrap_preview_target};
 use crate::motion::{FoldClip, FoldKey, fold_cancel, fold_record_open_height, fold_state};
+use crate::rawdraw::codetoolbar::CodeLook;
 use crate::rawdraw::html::{RawEditor, RawHost};
 use crate::rawdraw::{self, NoteTable, RawHitMap, RawMarksCtx, TableHits, TablePins};
 use crate::shell_style::{radius, space};
@@ -269,7 +271,7 @@ fn body_blocks(
     style: &TextStyle,
     width: Pixels,
     room: Option<f32>,
-    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+    code_look: &dyn Fn(&TextPath, &CodeBlock) -> CodeLook,
     mut draw: impl FnMut(usize, &Block, &TextPath) -> AnyElement,
 ) -> Vec<AnyElement> {
     let n = f32::from(style.size);
@@ -285,7 +287,7 @@ fn body_blocks(
         out.push(draw(i, child, &child_path));
         if room.is_some() {
             filled += gap
-                + crate::sections::block_height_hint_for(child, child_path, n, style.line_height, f32::from(width), code_cap);
+                + crate::sections::block_height_hint_for(child, child_path, n, style.line_height, f32::from(width), code_look);
         }
     }
     out
@@ -336,9 +338,9 @@ pub(crate) trait BlockHost {
     }
     /// The fold at `path`: whether it is folded, and what its arrow does.
     fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a>;
-    /// The height a code block is cut at while it is folded.
-    fn code_height_cap(&self, _path: &TextPath, _source: &str, _font_px: f32) -> Option<f32> {
-        None
+    /// How the code block at `path` is shown.
+    fn code_look(&self, _path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+        CodeLook::read_only(block, f32::from(style.size), 0.0, style.page_scale)
     }
     /// The divider being dragged between two columns, and their shares.
     fn dragged_column_shares(&self, _path: &TextPath) -> Option<(usize, [f32; 2])> {
@@ -515,7 +517,7 @@ pub(crate) fn draw_columns(
         let mut below = 0.0f32;
         for (i, (child, wrap)) in blocks.iter().zip(wraps).enumerate() {
             let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
-                || matches!(child, Block::Raw { kind: RawKind::Html, source } if marklore_core::imglayout::is_html_image_line(source));
+                || matches!(child, Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source));
             let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
             let top = if i == 0 { 0.0 } else { above.max(below) };
             let ctx = DrawCtx { max_width: px(w), wrap, ..ctx };
@@ -563,8 +565,8 @@ fn draw_leaf(
                     (own, around) => own.or(around),
                 };
                 let wraps = block_wrapper_aligns(children.get(1..).unwrap_or_default(), wrap);
-                let code_cap = |path: &TextPath, source: &str| host.code_height_cap(path, source, n);
-                body_blocks(children, path, style, ctx.max_width, room, &code_cap, |i, child, path| {
+                let code_look = |path: &TextPath, block: &CodeBlock| host.code_look(path, block, style);
+                body_blocks(children, path, style, ctx.max_width, room, &code_look, |i, child, path| {
                     draw_block(host, child, path, DrawCtx { wrap: wraps[i - 1], ..ctx }, window)
                 })
             })
@@ -585,9 +587,9 @@ fn draw_leaf(
             // `--pad-math-y`: 0.125 em above and below.
             host.wrap_math(path, div().w_full().py(px(n * 0.125)).child(formula))
         }
-        Block::Raw { kind: RawKind::FrontMatter, source } => host.frontmatter(path, source, style, window),
+        Block::Raw { kind: RawKind::FrontMatter, source, .. } => host.frontmatter(path, source, style, window),
         Block::Raw { kind: RawKind::IndexRun, .. } => div().into_any_element(),
-        Block::Raw { kind: RawKind::Other, source } if marklore_core::footnotes::is_footnote_def_source(source) => {
+        Block::Raw { kind: RawKind::Other, source, .. } if marklore_core::footnotes::is_footnote_def_source(source) => {
             let fn_style = TextStyle {
                 font: style.mono.clone(),
                 size: style.size * 0.85,
@@ -604,7 +606,7 @@ fn draw_leaf(
                 .child(rawdraw::render_footnote_def_text(host, path, source, fn_style));
             host.wrap_footnote_def(path, pill)
         }
-        Block::Raw { kind, source } => {
+        Block::Raw { kind, source, .. } => {
             if *kind == RawKind::Html
                 && let Some(image_align) = host.raw_texts(path, *kind, source).image_line_align()
             {
@@ -835,7 +837,8 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let drawn = |room: Option<f32>| {
             let mut paths = Vec::new();
-            let blocks = body_blocks(children, &TextPath::top(0), &style, px(400.0), room, &|_, _| None, |i, _, path| {
+            let look = |_: &TextPath, block: &CodeBlock| CodeLook::read_only(block, 16.0, 0.0, 1.0);
+            let blocks = body_blocks(children, &TextPath::top(0), &style, px(400.0), room, &look, |i, _, path| {
                 assert_eq!(path.steps, vec![Step::Details(i)]);
                 paths.push(i);
                 div().into_any_element()
@@ -878,8 +881,8 @@ mod tests {
         fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
             self.0.details(path, fold, style)
         }
-        fn code_height_cap(&self, path: &TextPath, source: &str, font_px: f32) -> Option<f32> {
-            self.0.code_height_cap(path, source, font_px)
+        fn code_look(&self, path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+            self.0.code_look(path, block, style)
         }
         fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
             self.0.dragged_column_shares(path)
@@ -1186,6 +1189,31 @@ fn main() {}
         (texts.collect(), boxes[&TextPath::top(0)])
     }
 
+    /// The estimate of a card of code beside the card that is drawn. No line here
+    /// wraps: the letters of the test font are not as wide as those of a real one.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_card_of_code_is_as_high_as_estimated() {
+        use crate::settings::{ReadingStyle, Settings};
+        let many = format!("```rust\n{}```", "a\n".repeat(40));
+        let mut cx = gpui::TestAppContext::single();
+        for reading_style in [ReadingStyle::Standard, ReadingStyle::Compact] {
+            crate::settings::set(Settings { reading_style, ..Settings::default() });
+            for source in [
+                "```rust\na\n```",
+                "~~~\na\nb\nc\n~~~",
+                "    a\n    b\n    c",
+                many.as_str(),
+                "```mermaid\ngraph TD\nA-->B\n```",
+            ] {
+                let block = Block::raw(source.to_string(), RawKind::Code);
+                let drawn = f32::from(read_alone(&block, &mut cx).1.size.height);
+                let hint = crate::sections::block_height_hint(&block, 16.0, 1.7, 600.0);
+                assert!((drawn - hint).abs() <= 1.0, "{reading_style:?} {source}: {drawn} drawn, {hint} estimated");
+            }
+        }
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn a_block_in_raw_html_is_drawn_as_it_is_outside() {
@@ -1234,7 +1262,7 @@ fn main() {}
             let outside = read_one(outside);
             assert!(!matches!(outside, Block::Raw { kind: RawKind::Html, .. }), "the {kind} outside is not HTML");
             let (texts, frame) = read_alone(&outside, &mut cx);
-            let raw = Block::Raw { kind: RawKind::Html, source: inside.into() };
+            let raw = Block::raw(inside, RawKind::Html);
             let (raw_texts, raw_frame) = read_alone(&raw, &mut cx);
             assert!(!texts.is_empty(), "the {kind} has texts");
             assert_eq!(texts.len(), raw_texts.len(), "{kind}: {texts:?} outside, {raw_texts:?} inside");
@@ -1250,7 +1278,7 @@ fn main() {}
         let quote = read_one(source);
         assert!(matches!(quote, Block::Quote(_)));
         let (_, frame) = read_alone(&quote, &mut cx);
-        let (_, raw_frame) = read_alone(&Block::Raw { kind: RawKind::Quote, source: source.into() }, &mut cx);
+        let (_, raw_frame) = read_alone(&Block::raw(source, RawKind::Quote), &mut cx);
         assert!(near(frame, raw_frame), "a quote of every kind: {frame:?} as blocks, {raw_frame:?} as raw text");
     }
 
@@ -1263,7 +1291,7 @@ fn main() {}
         let source = format!(
             "<div class=\"columns\">\n<div class=\"column\">\n\nBeside.\n\n</div>\n<div class=\"column\">\n\n{deepest}> > too deep\n\nBelow, not deep.\n\n</div>\n</div>"
         );
-        let raw = Block::Raw { kind: RawKind::Html, source };
+        let raw = Block::raw(source, RawKind::Html);
         let (texts, _) = read_alone(&raw, &mut gpui::TestAppContext::single());
         let texts: Vec<&str> = texts.iter().map(|(text, _)| text.trim_end()).collect();
         assert_eq!(texts, ["Beside.", "> > too deep", "Below, not deep."]);

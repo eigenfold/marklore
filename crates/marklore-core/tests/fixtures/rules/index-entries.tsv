@@ -39,3 +39,13 @@ fence in html comment	<!--␊~~~␊-->␊- [A](a.md)␊	0:a.md:A	a.md:A	z.md
 brackets in label	- [Version [1]](a.md)␊- [B](b.md)␊	0:a.md:Version [1] | 0:b.md:B	a.md:Version [1] | b.md:B	z.md
 image in label	- [![cover](c.png)](a.md)␊- [B](b.md)␊	0:a.md:![cover](c.png) | 0:b.md:B	a.md:![cover](c.png) | b.md:B	z.md
 task mark	- [ ] [no](b.md)␊- [A](a.md)␊	0:a.md:A	a.md:A	b.md | z.md
+same-line nested list	- - [Keep](b.md)␊- [A](a.md)␊	0:a.md:A	a.md:A	b.md | z.md
+continuation text before child	- [A](a.md)␊  note␊  - [B](b.md)␊- [C](c.md)␊	0:a.md:A | 1:b.md:B | 0:c.md:C	a.md:A | b.md:B | c.md:C	z.md
+continuation text on leaf	- [A](a.md)␊  note line␊- [B](b.md)␊	0:a.md:A | 0:b.md:B	a.md:A | b.md:B	z.md
+multiline inline comment in item	- [A](a.md) <!--␊  hidden␊  -->␊- [B](b.md)␊	0:a.md:A | 0:b.md:B	a.md:A | b.md:B	z.md
+closed html comment block in item	- [A](a.md)␊  <!--␊  - [no](b.md)␊  -->␊- [C](c.md)␊	0:a.md:A | 0:c.md:C	a.md:A | c.md:C	b.md | z.md
+unclosed html comment block in item	- [no](b.md)␊  <!--␊  hidden␊- [A](a.md)␊	0:a.md:A	a.md:A	b.md | z.md
+unclosed fence in item	- [no](b.md)␊  ```␊  code␊- [A](a.md)␊	0:a.md:A	a.md:A	b.md | z.md
+long ordered then bullet	1000. [N](n.md)␊      - [D](d.md)␊- [A](a.md)␊- [B](b.md)␊	0:n.md:N | 1:d.md:D | 0:a.md:A | 0:b.md:B	n.md:N | d.md:D | a.md:A | b.md:B	z.md
+tab continuation before child	- [A](a.md)␊␉note␊␉- [B](b.md)␊- [C](c.md)␊	0:a.md:A | 1:b.md:B | 0:c.md:C	a.md:A | b.md:B | c.md:C	z.md
+numbered continuation before child	1. [A](a.md)␊   note␊   1. [B](b.md)␊2. [C](c.md)␊	0:a.md:A | 1:b.md:B | 0:c.md:C	a.md:A | b.md:B | c.md:C	z.md

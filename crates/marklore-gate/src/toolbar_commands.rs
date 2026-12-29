@@ -276,10 +276,7 @@ impl Action {
             }
             Rule => {
                 let _ = e.insert_toolbar_block(
-                    Block::Raw {
-                        source: "---".into(),
-                        kind: RawKind::Rule,
-                    },
+                    Block::raw("---", RawKind::Rule),
                     true,
                     cx,
                 );

@@ -478,7 +478,7 @@ fn text_width(text: &str) -> usize {
 impl Document {
     /// The table at `path` as Electron's tree would hold it now.
     pub fn table_at(&self, path: &TextPath) -> Option<Table> {
-        let Some(Block::Raw { source, kind: RawKind::Table }) = self.node(path) else { return None };
+        let Some(Block::Raw { source, kind: RawKind::Table, .. }) = self.node(path) else { return None };
         self.tables.get(source).cloned().or_else(|| Table::parse(source))
     }
 
@@ -533,7 +533,7 @@ impl Document {
         }
         let (_, restored) = self.remove_preserving_defs(path);
         if self.blocks.is_empty() {
-            self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+            self.blocks.push(Entry::new(Block::empty_paragraph(), None));
         }
         let paths = self.text_paths();
         let cut = TextPath { block: path.block + restored, ..path.clone() };
@@ -554,7 +554,7 @@ impl Document {
     /// Inserts the table written as `source` after block `after`.
     pub fn insert_table_source_after(&mut self, after: usize, source: String) -> usize {
         let at = (after + 1).min(self.blocks.len());
-        self.blocks.insert(at, Entry { block: Block::Raw { source, kind: RawKind::Table }, origin: None });
+        self.blocks.insert(at, Entry::new(Block::raw(source, RawKind::Table), None));
         at
     }
 }

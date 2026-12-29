@@ -74,9 +74,9 @@ pub mod tablewidths;
 pub mod treeops;
 pub mod write;
 
-pub use doc::{BlockMoves, Document, Entry, round_trips};
+pub use doc::{Document, Entry, round_trips};
 pub use htmlmark::HtmlMark;
-pub use model::{Block, Inline, LinkRef, ListItem, Marks, RawKind};
+pub use model::{Block, BlockId, Inline, LinkRef, ListItem, Marks, RawKind, TransientId};
 
 /// Strips one trailing line break (`\r\n` or `\n`), if present.
 pub(crate) fn strip_eol(s: &str) -> &str {

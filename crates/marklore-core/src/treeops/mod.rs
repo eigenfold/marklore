@@ -35,14 +35,16 @@ pub(crate) use fs_io::{
 };
 pub(crate) use index_text::{INDEX_NAMES, child_of, splice_byte_edits};
 pub use index_text::{
-    DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file,
+    DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file, find_index_in,
     find_index_name, href_for, insert_entry, is_index_name, new_index_text,
     remove_entries_to, remove_entry, rename_in_index,
     starter_index_name_for, subtree_of, title_for,
 };
-pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links, edit_lines, unix};
+pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, Listings, is_under, path_key, rewrite_links, edit_lines, unix};
+#[cfg(any(test, feature = "test-support"))]
+pub use link_rewrite::take_folder_reads;
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, Listings, append_fragment, find_destinations, note_eol,
+    DestKind, DestMatch, InlineSpan, append_fragment, find_destinations, note_eol,
     try_rewrite_links,
 };
 pub use move_undo::{
@@ -87,7 +89,7 @@ use fs_io::{
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
-    edit_index_text, find_index_for_rewrite, find_index_in, rename_in_index_for_kind,
+    edit_index_text, find_index_for_rewrite, rename_in_index_for_kind,
 };
 use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{

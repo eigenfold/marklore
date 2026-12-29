@@ -49,6 +49,8 @@ pub(crate) enum Kind {
     LinkedNote(PathBuf),
     /// An index entry whose page is not there.
     Missing,
+    /// An index entry whose target matches more than one entry in letter case.
+    Ambiguous,
     /// The pages an index leaves out.
     Group,
 }
@@ -66,7 +68,7 @@ impl Kind {
         match self {
             Self::Folder(p) => Some((p.clone(), true)),
             Self::Note(p) => Some((p.clone(), false)),
-            Self::LinkedNote(_) | Self::Missing | Self::Group => None,
+            Self::LinkedNote(_) | Self::Missing | Self::Ambiguous | Self::Group => None,
         }
     }
 }
@@ -77,6 +79,7 @@ impl Node {
             Kind::Folder(p) => format!("folder:{}", lower(p)),
             Kind::Note(p) | Kind::LinkedNote(p) => format!("note:{}", lower(p)),
             Kind::Missing => format!("missing:{parent}:{}", self.title),
+            Kind::Ambiguous => format!("ambiguous:{parent}:{}", self.title),
             Kind::Group => format!("group:{parent}"),
         }
     }
@@ -120,41 +123,67 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     let names = FolderNames::new(items.iter().map(|e| e.name.as_str()));
     let mut listed = vec![false; items.len()];
     let mut rows = Vec::new();
-    let text = treeops::find_index_file(folder).and_then(|p| library::read_text_capped(&p).ok());
+    let file_names: Vec<&str> = entries
+        .iter()
+        .filter(|e| !e.directory)
+        .map(|e| e.name.as_str())
+        .collect();
+    let text = treeops::find_index_name(&file_names)
+        .and_then(|name| library::read_text_capped(&folder.join(name)).ok());
     let heading = text
         .as_deref()
         .and_then(treeops::leading_heading)
         .map(|h| h.title)
         .filter(|t| !t.trim().is_empty());
     if let Some(text) = &text {
+        let mut folders = treeops::Listings::default();
         let entries = scan_index(text).entries;
+        #[allow(clippy::too_many_arguments)]
         fn build(
+            folders: &mut treeops::Listings,
             entry: &IndexListEntry, entries: &[IndexListEntry], folder: &Path,
             items: &[&library::Entry], names: &FolderNames, listed: &mut [bool],
             as_node: &dyn Fn(&library::Entry, Option<&str>) -> Node,
         ) -> Node {
             let kids: Vec<Node> = entry.children
                 .iter()
-                .map(|&c| build(&entries[c], entries, folder, items, names, listed, as_node))
+                .map(|&c| build(folders, &entries[c], entries, folder, items, names, listed, as_node))
                 .collect();
-            if let Some(ix) = entry.name.as_deref().and_then(|name| names.find(name)) {
-                listed[ix] = true;
-                let mut node = as_node(items[ix], Some(&entry.title));
-                node.children = kids;
-                return node;
+            if let Some(name) = entry.name.as_deref() {
+                match names.resolve(name) {
+                    marklore_core::index_list::FolderMatch::One(ix) => {
+                        listed[ix] = true;
+                        let mut node = as_node(items[ix], Some(&entry.title));
+                        node.children = kids;
+                        return node;
+                    }
+                    marklore_core::index_list::FolderMatch::Ambiguous => {
+                        return Node { kind: Kind::Ambiguous, title: entry.title.clone(), children: kids, page_count: None };
+                    }
+                    marklore_core::index_list::FolderMatch::None => {}
+                }
             }
             // A folder deeper than a direct child (`a/b/_目录.md`) goes by its
             // own heading, else its disk name; a missing one keeps the entry text.
-            if let Some((dir, name, page_count)) = library::linked_folder_with_count(folder, &entry.href) {
-                return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
+            match library::linked_folder_with_count_in(folders, folder, &entry.href) {
+                marklore_core::index_list::FolderMatch::One((dir, name, page_count)) => {
+                    return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
+                }
+                marklore_core::index_list::FolderMatch::Ambiguous => {
+                    return Node { kind: Kind::Ambiguous, title: entry.title.clone(), children: kids, page_count: None };
+                }
+                marklore_core::index_list::FolderMatch::None => {}
             }
             let title = entry.title.clone();
             let resolved = spelled_note(folder, &entry.address.target).and_then(|spelled| {
-                if let Some(real) = library::resolve_path_on_disk(Some(folder), &spelled)
-                    .one()
-                    .filter(|p| p.is_file())
-                {
-                    return Some(Kind::Note(real));
+                match library::resolve_path_on_disk_in(folders, Some(folder), &spelled) {
+                    marklore_core::index_list::FolderMatch::One(real) if real.is_file() => {
+                        return Some(Kind::Note(real));
+                    }
+                    marklore_core::index_list::FolderMatch::Ambiguous => {
+                        return Some(Kind::Ambiguous);
+                    }
+                    _ => {}
                 }
                 if spelled.is_file() {
                     return Some(Kind::LinkedNote(spelled));
@@ -167,7 +196,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             }
         }
         for root in entries.iter().filter(|e| e.parent.is_none()) {
-            rows.push(build(root, &entries, folder, &items, &names, &mut listed, &as_node));
+            rows.push(build(&mut folders, root, &entries, folder, &items, &names, &mut listed, &as_node));
         }
     }
     // `library::list` already puts folders first, then names in order.
@@ -497,7 +526,7 @@ fn folds_path() -> PathBuf {
 fn node_target(node: &Node) -> Option<String> {
     match &node.kind {
         Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) => Some(library::exact_path_key(p)),
-        Kind::Missing | Kind::Group => None,
+        Kind::Missing | Kind::Ambiguous | Kind::Group => None,
     }
 }
 
@@ -579,7 +608,7 @@ fn flatten_subtree(
             indexrow::closed_count(nested, own, node.page_count, &library::exact_path_key(folder), &listed)
         }
         Kind::Note(_) | Kind::LinkedNote(_) => nested,
-        Kind::Missing => 0,
+        Kind::Missing | Kind::Ambiguous => 0,
     };
     let heading_override = known.and_then(|(heading, _)| heading).filter(|_| level == 1 && !closed);
     let children: Option<Vec<Node>> = if lazy {
@@ -961,7 +990,7 @@ impl StartContents {
                     Kind::Group if row.expandable => {
                         self.set_closed(row.fold_key, !row.closed, cx);
                     }
-                    Kind::Group | Kind::Missing => {}
+                    Kind::Group | Kind::Missing | Kind::Ambiguous => {}
                 }
             }
         }
@@ -1476,7 +1505,7 @@ impl StartContents {
 
         let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(ui, p));
 
-        let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
+        let clickable = !matches!(row.kind, Kind::Missing | Kind::Ambiguous | Kind::Group);
         let (peek, peek_open) = match &row.kind {
             // A note may be listed twice: the place in the list tells the rows apart.
             Kind::Note(note) | Kind::LinkedNote(note) => {
@@ -2149,14 +2178,82 @@ mod tests {
 
     #[test]
     fn deeper_paths_stay_inside() {
-        let f = Path::new("F");
-        let deep = |href: &str| spelled_note(f, &LinkTarget::written(href));
-        assert_eq!(deep("a/b.md"), Some(PathBuf::from("F").join("a").join("b.md")));
-        assert_eq!(deep("<a b/c.md>"), Some(PathBuf::from("F").join("a b").join("c.md")));
-        assert_eq!(deep("../x.md"), None);
-        assert_eq!(deep("https://x.org/a.md"), None);
-        assert_eq!(deep("/a.md"), None);
-        assert_eq!(deep("a/b"), None);
+        let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-deeper-inside-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        let folder = dir.path().join("F");
+        std::fs::create_dir_all(folder.join("a")).unwrap();
+        std::fs::create_dir_all(folder.join("a b")).unwrap();
+        let inside_a = folder.join("a").join("b.md");
+        let inside_b = folder.join("a b").join("c.md");
+        let outside = dir.path().join("x.md");
+        std::fs::write(&inside_a, "# Inside A\n").unwrap();
+        std::fs::write(&inside_b, "# Inside B\n").unwrap();
+        std::fs::write(&outside, "# Outside\n").unwrap();
+        let abs_outside = outside.to_string_lossy().replace('\\', "/");
+        let index = format!(
+            "- [ok1](a/b.md)\n\
+             - [ok2](<a b/c.md>)\n\
+             - [esc](../x.md)\n\
+             - [abs](<{abs_outside}>)\n\
+             - [web](https://x.org/a.md)\n\
+             - [dir](a/b)\n"
+        );
+        std::fs::write(folder.join("_目录.md"), index).unwrap();
+        let rows = folder_data(&folder).unwrap().rows;
+        let find = |title: &str| rows.iter().find(|r| r.title == title).unwrap();
+        assert_eq!(find("ok1").kind, Kind::Note(inside_a));
+        assert_eq!(find("ok2").kind, Kind::Note(inside_b));
+        assert_eq!(find("esc").kind, Kind::Missing);
+        assert_eq!(find("abs").kind, Kind::Missing);
+        assert_eq!(find("web").kind, Kind::Missing);
+        assert_eq!(find("dir").kind, Kind::Missing);
+    }
+
+    #[test]
+    fn folder_data_keeps_ambiguity_distinct_and_lists_sub_once() {
+        let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-ambig-reads-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        let folder = dir.path().join("F");
+        let sub = folder.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut index = String::new();
+        for i in 0..30 {
+            let name = format!("n{i:02}.md");
+            std::fs::write(sub.join(&name), format!("# N{i}\n")).unwrap();
+            index.push_str(&format!("- [n{i}](Sub/{name})\n"));
+        }
+        std::fs::write(folder.join("_目录.md"), &index).unwrap();
+        let _ = treeops::take_folder_reads();
+        let rows = folder_data(&folder).unwrap().rows;
+        // The folder itself is in no entry: it stands in the group behind them.
+        assert_eq!(rows.len(), 31);
+        assert!(rows[..30].iter().all(|r| matches!(r.kind, Kind::Note(_))));
+        assert_eq!(rows[30].kind, Kind::Group);
+        // However many entries there are: `Sub` once for its own row, then `F`
+        // and `Sub` once each for all the entries together.
+        assert_eq!(treeops::take_folder_reads(), 3);
+
+        // On a case-sensitive disk, two spellings differing only in case yield
+        // `Kind::Ambiguous` rather than `Kind::Missing`.
+        std::fs::write(sub.join("Dup.md"), "# Upper\n").unwrap();
+        match std::fs::write(sub.join("dup.md"), "# Lower\n") {
+            Ok(()) if std::fs::symlink_metadata(sub.join("Dup.md")).is_ok()
+                && std::fs::symlink_metadata(sub.join("dup.md")).is_ok() =>
+            {
+                let entries: Vec<String> = std::fs::read_dir(&sub)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                if entries.iter().any(|n| n == "Dup.md") && entries.iter().any(|n| n == "dup.md") {
+                    std::fs::write(folder.join("_目录.md"), "- [d](Sub/DUP.md)\n").unwrap();
+                    let amb_rows = folder_data(&folder).unwrap().rows;
+                    assert_eq!(amb_rows[0].kind, Kind::Ambiguous);
+                }
+            }
+            Ok(()) => {}
+            Err(e) => panic!("write dup.md failed: {e}"),
+        }
     }
 
     #[test]

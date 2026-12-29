@@ -91,6 +91,15 @@ pub fn quote_places(raw: &str, inner: &str, start: usize) -> Vec<usize> {
     places
 }
 
+/// Map a span through `quote_places`. End just after the last byte, before
+/// any prefix skipped on the next line.
+pub fn quote_range(places: &[usize], r: Range<usize>) -> Option<Range<usize>> {
+    let start = *places.get(r.start)?;
+    let last = r.end.saturating_sub(1).max(r.start);
+    let end = places.get(last).map_or(start, |p| p + 1);
+    Some(start..end.max(start))
+}
+
 /// The path of the quote kept as its source inside `block`, walking down
 /// leading editable `Block::Quote` layers.
 pub fn raw_quote_path(doc: &Document, block: usize) -> TextPath {
@@ -135,10 +144,7 @@ fn parse_quote_children_inner(
     let places = want_folds.then(|| quote_places(raw, &inner, 0));
     let map_span = |r: Range<usize>| -> Range<usize> {
         let Some(pl) = places.as_deref() else { return r };
-        let s = pl.get(r.start).copied().unwrap_or(0);
-        let e_ix = r.end.max(r.start + 1).saturating_sub(1);
-        let e = pl.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
-        s..e
+        quote_range(pl, r).unwrap_or(0..0)
     };
     let mut out = Vec::new();
     let mut folds = Vec::new();
@@ -158,13 +164,13 @@ fn parse_quote_children_inner(
                         crate::read::FoldNode::Raw(tags)
                     });
                 }
-                out.push(Block::Raw { source: text.to_string(), kind });
+                out.push(Block::raw(text, kind));
             }
             None => {
                 if want_folds {
                     let (b, mut bf) = crate::read::parse_blocks_depth_with_folds(text, next_depth);
                     if b.is_empty() {
-                        out.push(Block::Raw { source: text.to_string(), kind: RawKind::Other });
+                        out.push(Block::raw(text, RawKind::Other));
                         folds.push(crate::read::FoldNode::None);
                     } else {
                         for f in &mut bf {
@@ -176,7 +182,7 @@ fn parse_quote_children_inner(
                 } else {
                     let b = parse_blocks_depth(text, next_depth);
                     if b.is_empty() {
-                        out.push(Block::Raw { source: text.to_string(), kind: RawKind::Other });
+                        out.push(Block::raw(text, RawKind::Other));
                     } else {
                         out.extend(b);
                     }
@@ -288,7 +294,7 @@ impl PmWriter {
             }
             Block::Quote(sub) => self.render_quote(sub, escaping),
             Block::Details { fold, children } => self.render_details(fold, children, escaping),
-            Block::Raw { source, kind: RawKind::Code }
+            Block::Raw { source, kind: RawKind::Code, .. }
                 if crate::codeblock::parse(source).is_some() =>
             {
                 let cb = crate::codeblock::parse(source).unwrap();
@@ -442,7 +448,7 @@ impl Document {
     /// (`after == true`) top-level block `block` (for `leaveBlock` gap cursor typing).
     pub fn insert_paragraph_beside_quote(&mut self, block: usize, after: bool) -> Caret {
         let ix = if after { (block + 1).min(self.blocks.len()) } else { block.min(self.blocks.len()) };
-        self.blocks.insert(ix, Entry { block: Block::empty_paragraph(), origin: None });
+        self.blocks.insert(ix, Entry::new(Block::empty_paragraph(), None));
         Caret { path: TextPath::top(ix), at: 0 }
     }
 
