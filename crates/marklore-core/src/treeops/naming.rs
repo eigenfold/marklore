@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::link_rewrite::change_lines;
 use crate::properties::front_lines;
-use crate::slug::heading_slug;
+use crate::slug::heading_anchor_of_markdown;
 use crate::i18n::t;
 
 pub const MIN_NAME: usize = 20;
@@ -338,29 +338,7 @@ pub fn heading_text(name: &str) -> String {
 }
 
 pub fn heading_anchor(raw: &str) -> String {
-    // Strip HTML tags like `<tag ...>` or `</tag>`
-    let mut stripped = String::with_capacity(raw.len());
-    let mut chars = raw.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c == '<' {
-            if let Some(&(_, next)) = chars.peek() {
-                if next.is_ascii_alphabetic() || next == '/' {
-                    if let Some(end_rel) = raw[i..].find('>') {
-                        while let Some(&(idx, _)) = chars.peek() {
-                            if idx <= i + end_rel {
-                                chars.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-        stripped.push(c);
-    }
-    heading_slug(&stripped)
+    heading_anchor_of_markdown(raw)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

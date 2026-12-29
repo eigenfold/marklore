@@ -15,7 +15,10 @@ use marklore_core::edit::{Step, TextPath, block_at};
 use marklore_core::i18n::{t, tf};
 use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::model::plain;
-use marklore_core::slug::{Slugger, for_each_heading, heading_text, legacy_heading_slug, walk_blocks};
+use marklore_core::slug::{
+    LegacyHeadingMatch, find_legacy_heading, for_each_heading, heading_anchors, heading_text,
+    legacy_raw_heading_anchors, walk_blocks,
+};
 use marklore_core::treeops::is_markdown_path;
 use marklore_core::{Block, Document, Inline, RawKind};
 
@@ -394,12 +397,12 @@ fn heading_label(content: &[Inline], text: &str) -> String {
 /// document order, else the first heading whose slug matches it ignoring
 /// ASCII case.
 fn walk_anchor_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
-    let mut slugger = Slugger::default();
+    let mut heads = heading_anchors(doc).into_iter();
     let mut ci_match = None;
     let exact = walk_blocks(doc, |path, block, _| match block {
         Block::Heading { content, .. } => {
             let text = heading_text(content);
-            let slug = slugger.next(&text);
+            let slug = heads.next().map(|h| h.id).unwrap_or_default();
             if slug == anchor {
                 return Some((path.clone(), heading_label(content, &text)));
             }
@@ -428,12 +431,16 @@ fn walk_anchor_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)>
 /// headings in the same note, treat the anchor as ambiguous (`None`).
 fn older_heading_form(doc: &Document, raw: &RawHeadings, anchor: &str) -> Option<(TextPath, String)> {
     let raw = raw_line_heading(doc, raw, anchor);
-    let mut slugger = Slugger::default();
-    let legacy = for_each_heading(doc, |path, _, content, _| {
-        let text = heading_text(content);
-        (slugger.number(legacy_heading_slug(&text)).0 == anchor)
-            .then(|| (path.clone(), heading_label(content, &text)))
-    });
+    let legacy = match find_legacy_heading(doc, anchor) {
+        LegacyHeadingMatch::Ambiguous => return None,
+        LegacyHeadingMatch::One(path) => {
+            let Block::Heading { content, .. } = block_at(&doc.blocks[path.block].block, &path.steps)? else {
+                return None;
+            };
+            Some((path, heading_label(content, &heading_text(content))))
+        }
+        LegacyHeadingMatch::None => None,
+    };
     match (raw, legacy) {
         (Some(r), Some(l)) if r.0 != l.0 => None,
         (Some(r), _) => Some(r),
@@ -470,12 +477,7 @@ impl RawHeadings {
         let (text, ranges) = doc.save_with_ranges();
         let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
         let body = &text[bom..];
-        let heads = marklore_index::parse::parse_note(body, "")
-            .anchors
-            .into_iter()
-            .filter(|a| a.heading_kind)
-            .map(|a| (a.line, a.id))
-            .collect();
+        let heads = legacy_raw_heading_anchors(body);
         let starts = marklore_core::properties::line_ranges(body)
             .map(|(line, _)| bom + line.start)
             .collect();

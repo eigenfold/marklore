@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::doc::Document;
 use crate::edit::{Step, TextPath};
 use crate::model::{Block, Inline, Marks, RawKind};
-use crate::slug::{Slugger, for_each_heading, heading_text};
+use crate::slug::{for_each_heading_anchor, heading_text};
 
 /// How explicit anchors (`<a id="..."></a>`) appear in the outline (`outlineAnchors`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,11 +327,9 @@ pub fn extract_outline_with_anchors(
     block_counts: &HashMap<usize, usize>,
 ) -> Vec<OutlineItem> {
     let title_ix = title_block_index(doc);
-    let mut slugger = Slugger::default();
     let mut heading_index = 0usize;
     let mut items = Vec::new();
-    for_each_heading(doc, |path, level, content, in_fold| {
-        let id = slugger.next(&heading_text(content));
+    for_each_heading_anchor(doc, |path, level, content, in_fold, id| {
         let idx = heading_index;
         heading_index += 1;
         if !(path.steps.is_empty() && title_ix == Some(path.block)) {

@@ -813,3 +813,369 @@ fn note_encoding() {
     assert!(!fresh_note.exists());
     assert!(!save_backups.exists());
 }
+
+fn extract_heading_ids(html: &str, prefix: &str) -> Vec<String> {
+    let art = html
+        .split_once("<article>")
+        .and_then(|(_, rest)| rest.split_once("</article>"))
+        .map_or(html, |(body, _)| body);
+    let mut ids = Vec::new();
+    let mut rest = art;
+    while let Some(pos) = rest.find("<h") {
+        let after_h = &rest[pos + 2..];
+        if after_h.as_bytes().first().is_some_and(|b| (b'1'..=b'6').contains(b))
+            && after_h.as_bytes().get(1) == Some(&b' ')
+            && let Some(gt) = after_h.find('>')
+        {
+            let attrs = &after_h[..gt];
+            if let Some(id_pos) = attrs.find("id=\"") {
+                let id_rest = &attrs[id_pos + 4..];
+                if let Some(end) = id_rest.find('"') {
+                    let id = &id_rest[..end];
+                    if !id.ends_with(":title") {
+                        ids.push(id.strip_prefix(prefix).unwrap_or(id).to_string());
+                    }
+                }
+            }
+            rest = &after_h[gt + 1..];
+            continue;
+        }
+        rest = after_h;
+    }
+    ids
+}
+
+fn body_footnote_nums(html: &str, prefix: &str) -> Vec<usize> {
+    let art = html
+        .split_once("<article>")
+        .and_then(|(_, rest)| rest.split_once("</article>"))
+        .map_or(html, |(body, _)| body);
+    let body = art.split("<hr class=\"footnotes-sep\">").next().unwrap_or(art);
+    let needle = format!("<sup class=\"footnote-ref\"><a href=\"#{prefix}fn");
+    body.match_indices(&needle)
+        .map(|(at, _)| {
+            let rest = &body[at + needle.len()..];
+            let end = rest.find('"').unwrap();
+            rest[..end].parse::<usize>().unwrap()
+        })
+        .collect()
+}
+
+fn footnote_items<'a>(html: &'a str, prefix: &str) -> Vec<&'a str> {
+    let Some((_, sec)) = html.split_once("<ol class=\"footnotes-list\">") else {
+        return Vec::new();
+    };
+    let needle = format!("<li id=\"{prefix}fn");
+    let starts: Vec<usize> = sec.match_indices(&needle).map(|(at, _)| at).collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| {
+            let end = starts.get(i + 1).copied().unwrap_or_else(|| sec.find("</ol>").unwrap_or(sec.len()));
+            &sec[at..end]
+        })
+        .collect()
+}
+
+#[test]
+fn heading_anchors() {
+    use marklore_core::{ctxanchor, doc::Document, outline, preview_scan, slug};
+    let table = include_str!("fixtures/rules/heading-anchors.tsv");
+    let mut parts = Vec::new();
+    let mut want = Vec::new();
+    let mut legacy_links: Vec<(String, String)> = Vec::new();
+    let mut row_lines = Vec::new();
+    let mut preview_modes = Vec::new();
+    let mut line_no = 1usize;
+    for row in rows(table) {
+        let [what, md_raw, anchor, leg_idx, leg_exp, leg_rust, preview, standalone] = row[..] else {
+            panic!("{row:?}");
+        };
+        let md = written(md_raw);
+        if standalone == "yes" {
+            let inner = md.strip_prefix("## ").unwrap_or(&md);
+            assert_eq!(treeops::heading_anchor(inner), anchor, "treeops::heading_anchor {what}");
+        }
+        row_lines.push((what, line_no));
+        line_no += md.split('\n').count() + 1;
+        parts.push(md);
+        want.push(anchor.to_string());
+        preview_modes.push((what, anchor.to_string(), preview));
+        for old in [leg_idx, leg_exp, leg_rust] {
+            if old != "-" && old != "none" && old != anchor {
+                if !legacy_links.iter().any(|(o, _)| o == old) {
+                    legacy_links.push((old.to_string(), anchor.to_string()));
+                }
+            }
+        }
+    }
+    let body = format!("{}\n\n[^1]: x\n", parts.join("\n\n"));
+    let doc = Document::open(&body);
+
+    let outline_ids: Vec<String> = outline::extract_outline(&doc).into_iter().map(|i| i.id).collect();
+    assert_eq!(outline_ids, want, "outline");
+
+    let anchors = slug::heading_anchors(&doc);
+    let copied: Vec<String> = anchors
+        .iter()
+        .map(|h| ctxanchor::anchor_at_block(&doc, &h.path).unwrap().id)
+        .collect();
+    assert_eq!(copied, want, "ctxanchor::anchor_at_block");
+
+    let taken = ctxanchor::collect_taken_anchor_ids(&doc);
+    for id in &want {
+        assert!(taken.contains(id), "taken missing {id}");
+    }
+
+    // Single-note HTML export: heading ids match and legacy own-note links rewrite.
+    let link_lines: String = legacy_links
+        .iter()
+        .enumerate()
+        .map(|(i, (old, _))| format!("[l{i}](#{old})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let with_own_links = format!("{body}\n{link_lines}\n");
+    let opts = export::ExportOptions { name: "main.md".into(), ..Default::default() };
+    let single_html =
+        export::export_html_document(&with_own_links, &opts, &mut export::PlainFormulaRenderer, &export::NoopHighlighter)
+            .unwrap()
+            .html;
+    assert_eq!(extract_heading_ids(&single_html, ""), want, "export html");
+    for (i, (old, canon)) in legacy_links.iter().enumerate() {
+        assert!(
+            single_html.contains(&format!("<a href=\"#{canon}\" rel=\"noreferrer\">l{i}</a>")),
+            "single export legacy #{old} -> #{canon}: {single_html}"
+        );
+    }
+
+    // Multi-note single-file HTML export: heading ids match and cross-note legacy links resolve.
+    let cross_links: String = legacy_links
+        .iter()
+        .enumerate()
+        .map(|(i, (old, _))| format!("[c{i}](main.md#{old})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let plan = export_multi::MultiExportPlan {
+        note_count: 2,
+        items: vec![
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from("/lib/main.md")),
+                title: "main".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(body.clone()),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from("/lib/links.md")),
+                title: "links".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(cross_links.clone()),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+        ],
+        ..Default::default()
+    };
+    let mopts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: Vec::new(),
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    let multi_html = export_multi::export_multi_html_document_with_assets(
+        &plan,
+        &HashMap::new(),
+        &mopts,
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .html;
+    assert_eq!(extract_heading_ids(&multi_html, "n1-"), want, "multi export html");
+    for (i, (old, canon)) in legacy_links.iter().enumerate() {
+        assert!(
+            multi_html.contains(&format!("<a href=\"#n1-{canon}\" rel=\"noreferrer\">c{i}</a>")),
+            "multi export legacy #{old} -> #n1-{canon}: {multi_html}"
+        );
+    }
+
+    // Multi-note folder HTML export: heading ids match and relative legacy links resolve.
+    let dir = fresh("rule-heading-anchors-folder");
+    let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("main.md"), &body).unwrap();
+    fs::write(src_dir.join("links.md"), &cross_links).unwrap();
+    let folder_plan = export_multi::MultiExportPlan {
+        note_count: 2,
+        items: vec![
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(src_dir.join("main.md")),
+                title: "main".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(src_dir.join("links.md")),
+                title: "links".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+        ],
+        ..Default::default()
+    };
+    let fopts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![src_dir.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    export_multi::export_multi_html_folder_with_assets(
+        &folder_plan,
+        &HashMap::new(),
+        &out_dir,
+        &fopts,
+        Some(&src_dir),
+        &[],
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    let main_html = fs::read_to_string(out_dir.join("main.html")).unwrap();
+    let links_html = fs::read_to_string(out_dir.join("links.html")).unwrap();
+    assert_eq!(extract_heading_ids(&main_html, ""), want, "folder export html");
+    for (i, (old, canon)) in legacy_links.iter().enumerate() {
+        assert!(
+            links_html.contains(&format!("<a href=\"main.html#{canon}\" rel=\"noreferrer\">c{i}</a>")),
+            "folder export legacy #{old} -> main.html#{canon}: {links_html}"
+        );
+    }
+
+    // Large-note preview scanner agrees on direct rows and falls back on nested/multiline rows.
+    let big = format!("{body}\n{}\n", "filler text ".repeat(preview_scan::PARTIAL_THRESHOLD_BYTES / 12 + 1));
+    for ((what, anchor, mode), (_, line)) in preview_modes.iter().zip(row_lines.iter()) {
+        match (mode.as_ref(), preview_scan::slice_for_preview(&big, Some(anchor))) {
+            ("yes", preview_scan::ScanResult::Slice(s)) => {
+                assert_eq!(s.target_line, Some(*line), "preview_scan {what} ({anchor})");
+            }
+            ("fallback", preview_scan::ScanResult::FallbackFull) => {}
+            (m, other) => panic!("preview_scan {what} ({anchor}, expected {m}): {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn footnote_order() {
+    use marklore_core::{doc::Document, footnotes::FootnoteIndex};
+    let table = include_str!("fixtures/rules/footnote-order.tsv");
+    for row in rows(table) {
+        let [what, md_raw, order_raw, body_raw, backrefs_raw] = row[..] else {
+            panic!("{row:?}");
+        };
+        let md = written(md_raw);
+        let order: Vec<&str> = order_raw.split(',').collect();
+        let body_nums: Vec<usize> = body_raw.split(',').map(|s| s.parse().unwrap()).collect();
+        let backrefs: Vec<usize> = backrefs_raw.split(',').map(|s| s.parse().unwrap()).collect();
+
+        let doc = Document::open(&md);
+        let idx = FootnoteIndex::build(&doc);
+        assert_eq!(idx.entries.len(), order.len(), "{what}: entry count");
+        for (k, (&marker, &bcount)) in order.iter().zip(backrefs.iter()).enumerate() {
+            let n = k + 1;
+            let src = idx.inline_body(n).or_else(|| idx.def_body(n)).unwrap_or("");
+            assert!(src.contains(marker), "{what}: fn{n} ({src:?}) missing {marker:?}");
+            assert_eq!(idx.entries[k].refs.len(), bcount, "{what}: fn{n} refs");
+            assert_eq!(idx.backref_ids(n).len(), bcount, "{what}: fn{n} backref_ids");
+        }
+
+        // Single-note HTML export matches FootnoteIndex order, body numbers, and backrefs.
+        let opts = export::ExportOptions { name: "fn.md".into(), ..Default::default() };
+        let html = export::export_html_document(&md, &opts, &mut export::PlainFormulaRenderer, &export::NoopHighlighter)
+            .unwrap()
+            .html;
+        assert_eq!(body_footnote_nums(&html, ""), body_nums, "{what}: export body nums\n{html}");
+        let items = footnote_items(&html, "");
+        assert_eq!(items.len(), order.len(), "{what}: export item count\n{html}");
+        for (k, (&marker, item)) in order.iter().zip(items.iter()).enumerate() {
+            assert!(item.contains(marker), "{what}: export fn{} missing {marker:?}: {item}", k + 1);
+            for bid in idx.backref_ids(k + 1) {
+                assert!(
+                    item.contains(&format!("href=\"#{bid}\"")),
+                    "{what}: export fn{} missing backref #{bid}: {item}",
+                    k + 1
+                );
+            }
+        }
+
+        // Multi-note HTML export matches FootnoteIndex order, body numbers, and backrefs.
+        let plan = export_multi::MultiExportPlan {
+            note_count: 1,
+            items: vec![export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from("/lib/fn.md")),
+                title: "fn".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(md),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            })],
+            ..Default::default()
+        };
+        let mopts = export_multi::MultiExportOptions {
+            title: "Book".into(),
+            page_breaks: false,
+            paged: false,
+            library_roots: Vec::new(),
+            image_grants: Default::default(),
+            export: Default::default(),
+        };
+        let mhtml = export_multi::export_multi_html_document_with_assets(
+            &plan,
+            &HashMap::new(),
+            &mopts,
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap()
+        .html;
+        assert_eq!(body_footnote_nums(&mhtml, "n1-"), body_nums, "{what}: multi body nums\n{mhtml}");
+        let mitems = footnote_items(&mhtml, "n1-");
+        assert_eq!(mitems.len(), order.len(), "{what}: multi item count\n{mhtml}");
+        for (k, (&marker, item)) in order.iter().zip(mitems.iter()).enumerate() {
+            assert!(item.contains(marker), "{what}: multi fn{} missing {marker:?}: {item}", k + 1);
+            for bid in idx.backref_ids(k + 1) {
+                assert!(
+                    item.contains(&format!("href=\"#n1-{bid}\"")),
+                    "{what}: multi fn{} missing backref #n1-{bid}: {item}",
+                    k + 1
+                );
+            }
+        }
+    }
+}

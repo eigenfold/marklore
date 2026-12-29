@@ -1,0 +1,21 @@
+what	markdown	anchor	legacy_index	legacy_export	legacy_rust	preview_line	standalone
+picture	## P ![Q](x.png)	p	p-qxpng	p-q	-	yes	yes
+link	## See [Foo](bar.md)	see-foo	see-foobarmd	-	-	yes	yes
+code	## Use `fmt::Display`	use-fmtdisplay	-	-	-	yes	yes
+formula	## Energy $E=mc^2$	energy-emc2	-	-	-	yes	yes
+emphasis	## **Bold** and _em_	bold-and-em	bold-and-_em_	-	-	yes	yes
+cjk	## 中文 标题！	中文-标题	-	-	-	yes	yes
+bom_space	## 项目<BOM>概要	项目-概要	-	-	项目概要	yes	yes
+html_tag	## Hello <b>World</b>	hello-world	-	-	-	yes	yes
+only_picture	## ![Logo](logo.png)	section	logologopng	logo	-	yes	yes
+repeat_1	## A	a	-	-	-	yes	yes
+repeat_dash	## A-1	a-1	-	-	-	yes	yes
+repeat_2	## A	a-2	-	-	-	yes	no
+setext	Setext Title␊---	setext-title	-	-	-	yes	no
+sigma	## ΟΔΟΣ	οδος	-	-	οδοσ	yes	yes
+footnote_ref	## Claim[^1]	claim	claim1	-	-	yes	yes
+html_entity	## Tom &amp; Jerry	tom-jerry	tom-amp-jerry	-	-	yes	yes
+emphasis_sigma	## A**Σ**	aς	aσ	-	-	yes	yes
+setext_break	C\␊D␊---	c-d	none	-	-	fallback	no
+quote_heading	> ## A	a-3	none	-	-	fallback	no
+list_heading	- ## A	a-4	none	-	-	fallback	no
