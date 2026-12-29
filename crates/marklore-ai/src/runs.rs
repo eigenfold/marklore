@@ -355,6 +355,7 @@ fn open_marks(store: &Store) -> Result<Vec<Value>> {
     Ok(marks)
 }
 
+#[derive(Debug, PartialEq)]
 enum End {
     Done(String),
     Failed(String),
