@@ -2104,26 +2104,26 @@ mod tests {
     #[test]
     #[cfg(feature = "shot")]
     fn removing_the_last_property_takes_the_front_matter_away() {
-        let src = "---\na: 1\nb: 2\n---\n\n# Title\n\nBody.\n";
+        let src = "---\na: 1\nb: 2\n---\n\n# Title\n\nBody.\n\n```\ncode\n```\n";
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = editing_window(&mut cx, src);
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
             e.caret = Caret { path: TextPath::top(2), at: 3 };
             e.anchor = Some(Caret { path: TextPath::top(1), at: 1 });
-            e.set_code_open(&TextPath::top(2), true);
+            e.set_code_open(&TextPath::top(3), true);
             e.remove_prop_row(0, "a", w, cx);
-            assert_eq!(e.note_text(), "---\nb: 2\n---\n\n# Title\n\nBody.\n");
+            assert_eq!(e.note_text(), "---\nb: 2\n---\n\n# Title\n\nBody.\n\n```\ncode\n```\n");
             e.remove_prop_row(0, "b", w, cx);
-            assert_eq!(e.note_text(), "# Title\n\nBody.\n");
+            assert_eq!(e.note_text(), "# Title\n\nBody.\n\n```\ncode\n```\n");
             assert_eq!(e.caret, Caret { path: TextPath::top(1), at: 3 });
             assert_eq!(e.anchor, Some(Caret { path: TextPath::top(0), at: 1 }));
-            assert!(e.is_code_open(&TextPath::top(1)) && !e.is_code_open(&TextPath::top(2)));
+            assert!(e.is_code_open(&TextPath::top(2)) && !e.is_code_open(&TextPath::top(3)));
             assert_eq!(e.list.item_count(), e.doc.blocks.len());
         }));
         vcx.run_until_parked();
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
             e.undo(&crate::editor::Undo, w, cx);
-            assert_eq!(e.note_text(), "---\nb: 2\n---\n\n# Title\n\nBody.\n");
+            assert_eq!(e.note_text(), "---\nb: 2\n---\n\n# Title\n\nBody.\n\n```\ncode\n```\n");
             assert_eq!(e.caret, Caret { path: TextPath::top(2), at: 3 });
             e.undo(&crate::editor::Undo, w, cx);
             assert_eq!(e.note_text(), src);
