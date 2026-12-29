@@ -14,7 +14,7 @@ use crate::htmlmark::{HIGHLIGHT_COLORS, TEXT_COLORS, parse_css_color};
 use crate::i18n::{t, t_plural, tf};
 use crate::images::{ImageSpec, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, RawKind};
-use crate::properties::{PropIcon, PropKind, format_date, is_technical, kind_icon, known_property, read_properties};
+use crate::properties::{PropIcon, PropKind, card_layout, format_date, kind_icon, known_property};
 use crate::rawview::decode_entities;
 
 #[path = "export_html_tokens.rs"]
@@ -2602,45 +2602,26 @@ pub(crate) fn render_properties_card(yaml: &str, has_leading_h1: bool, open: boo
 }
 
 pub(crate) fn render_properties_card_with_title_mode(yaml: &str, mode: FmTitleMode, open: bool) -> String {
-    let all = read_properties(yaml);
-    let title_ix = all.iter().position(|f| {
-        f.key.eq_ignore_ascii_case("title")
-            && !matches!(f.kind, PropKind::List | PropKind::Bool | PropKind::Complex)
-            && !f.text.trim().is_empty()
-    });
-    let fields: Vec<_> = match (title_ix, mode) {
-        (Some(ix), FmTitleMode::ShowAsTitle | FmTitleMode::Omit) => {
-            all.iter().enumerate().filter(|(i, _)| *i != ix).map(|(_, f)| f).collect()
-        }
-        _ => all.iter().collect(),
-    };
-    let page = match (title_ix, mode) {
-        (Some(ix), FmTitleMode::ShowAsTitle) => format!(
+    let above = card_layout(yaml, true);
+    let page = match &above.title {
+        Some(title) if mode == FmTitleMode::ShowAsTitle => format!(
             r#"<div class="fm-title" role="heading" aria-level="1">{}</div>"#,
-            escape_html(&all[ix].text)
+            escape_html(&title.text)
         ),
         _ => String::new(),
     };
-
-    if fields.is_empty()
-        || (mode == FmTitleMode::KeepAsRow
-            && fields.len() == 1
-            && title_ix.is_some_and(|ix| std::ptr::eq(fields[0], &all[ix])))
-    {
+    // A title alone makes no card.
+    if above.rows().next().is_none() {
         return if page.is_empty() {
             "<div class=\"fm-none\" hidden=\"\"></div>\n".to_string()
         } else {
             format!("{page}\n")
         };
     }
+    let card = if mode == FmTitleMode::KeepAsRow { card_layout(yaml, false) } else { above };
 
-    let when = ["created", "date", "modified", "updated"].iter().find_map(|k| {
-        fields
-            .iter()
-            .find(|f| f.key.eq_ignore_ascii_case(k) && !f.text.is_empty())
-    });
     let mut line = String::new();
-    if let Some(w) = when {
+    if let Some(w) = card.when() {
         let s = if w.kind == PropKind::Date {
             format_date(&w.text, true)
         } else {
@@ -2650,11 +2631,8 @@ pub(crate) fn render_properties_card_with_title_mode(yaml: &str, mode: FmTitleMo
     }
     line.push_str(&format!(
         r#"<span class="fm-count">{}</span>"#,
-        t_plural(fields.len(), "{} 项属性", "{} property", "{} properties")
+        t_plural(card.rows().count(), "{} 项属性", "{} property", "{} properties")
     ));
-
-    let shown: Vec<_> = fields.iter().copied().filter(|f| !is_technical(&f.key)).collect();
-    let tools: Vec<_> = fields.iter().copied().filter(|f| is_technical(&f.key)).collect();
 
     let render_row = |f: &crate::properties::PropertyField| -> String {
         let (label, icon) = match known_property(&f.key) {
@@ -2706,12 +2684,12 @@ pub(crate) fn render_properties_card_with_title_mode(yaml: &str, mode: FmTitleMo
     };
 
     let open_attr = if open { r#" open="""# } else { "" };
-    let mut rows: String = shown.iter().map(|f| render_row(f)).collect();
-    if !tools.is_empty() {
-        let tool_rows: String = tools.iter().map(|f| render_row(f)).collect();
+    let mut rows: String = card.shown.iter().map(render_row).collect();
+    if !card.technical.is_empty() {
+        let tool_rows: String = card.technical.iter().map(render_row).collect();
         rows.push_str(&format!(
             r#"<details class="fm-more"{open_attr}><summary>{}</summary>{}</details>"#,
-            tf!("另 {} 项", tools.len()),
+            tf!("另 {} 项", card.technical.len()),
             tool_rows
         ));
     }

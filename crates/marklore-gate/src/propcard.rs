@@ -23,9 +23,9 @@ use gpui::{
 use marklore_core::Document;
 use marklore_core::edit::{Caret, FM_TITLE_SLOT, Flat, TextPath};
 use marklore_core::properties::{
-    PropIcon, PropKind, PropertyField, add_property, edit_text, format_date, is_technical,
-    kind_icon, known_property, read_properties, remove_property, set_property,
-    split_frontmatter_block, summary_when_field, title_field,
+    CardLayout, PropIcon, PropKind, PropertyField, add_property, card_layout, edit_text,
+    format_date, kind_icon, known_property, read_properties, remove_property, set_property,
+    split_frontmatter_block,
 };
 
 use crate::editor::Editor;
@@ -164,59 +164,68 @@ pub(crate) fn preview_prop_hit(target: &str) -> Option<gpui::Point<Pixels>> {
     Some(point(bounds.left() + px(4.0), bounds.center().y))
 }
 
-pub(crate) fn focus_order(
-    source: &str,
-    has_h1: bool,
+/// The parts of a property card from top to bottom, for drawing it and for the keys.
+enum CardItem<'a> {
+    Title(&'a PropertyField),
+    Summary,
+    Row(usize, &'a PropertyField),
+    /// How many rows stay folded.
+    More(usize),
+    /// A property to add, and the source.
+    Footer,
+}
+
+fn card_items(card: &CardLayout, editable: bool, unfolded: bool, more_open: bool) -> Vec<CardItem<'_>> {
+    let mut items: Vec<_> = card.title.iter().map(CardItem::Title).collect();
+    items.push(CardItem::Summary);
+    if !unfolded {
+        return items;
+    }
+    let open = if more_open { card.rows().count() } else { card.shown.len() };
+    items.extend(card.rows().take(open).enumerate().map(|(ix, f)| CardItem::Row(ix, f)));
+    if !more_open && !card.technical.is_empty() {
+        items.push(CardItem::More(card.technical.len()));
+    }
+    if editable {
+        items.push(CardItem::Footer);
+    }
+    items
+}
+
+/// The stops of the keys on the card of block `block_ix`: a part that is being typed is none.
+fn focus_order(
+    items: &[CardItem<'_>],
+    block_ix: usize,
     editable: bool,
-    unfolded: bool,
-    more_open: bool,
     editing: Option<&PropEdit>,
 ) -> Vec<PropFocusTarget> {
-    let parts = split_frontmatter_block(source);
-    let all = read_properties(parts.yaml);
-    let title_f = (!has_h1).then(|| title_field(&all)).flatten();
     let mut out = Vec::new();
-    if editable && title_f.is_some() && !matches!(editing, Some(PropEdit::Title { .. })) {
-        out.push(PropFocusTarget::Title);
-    }
-    out.push(PropFocusTarget::Summary);
-    if !unfolded {
-        return out;
-    }
-    let fields: Vec<&PropertyField> = all
-        .iter()
-        .filter(|f| title_f.is_none_or(|tf| !std::ptr::eq(*f, tf)))
-        .collect();
-    let push_row = |out: &mut Vec<PropFocusTarget>, f: &PropertyField| {
-        if editable {
-            if !matches!(editing, Some(PropEdit::Value { key, .. }) if key == &f.key) {
-                out.push(PropFocusTarget::Value(f.key.clone()));
+    for item in items {
+        match item {
+            CardItem::Title(_) => {
+                if editable && !matches!(editing, Some(PropEdit::Title { block, .. }) if *block == block_ix) {
+                    out.push(PropFocusTarget::Title);
+                }
             }
-            out.push(PropFocusTarget::Delete(f.key.clone()));
-        } else if f.kind == PropKind::Url {
-            out.push(PropFocusTarget::Url(f.key.clone()));
-        }
-    };
-    for f in fields.iter().copied().filter(|f| !is_technical(&f.key)) {
-        push_row(&mut out, f);
-    }
-    let tools: Vec<&PropertyField> = fields
-        .iter()
-        .copied()
-        .filter(|f| is_technical(&f.key))
-        .collect();
-    if !tools.is_empty() {
-        if !more_open {
-            out.push(PropFocusTarget::More);
-        } else {
-            for f in tools {
-                push_row(&mut out, f);
+            CardItem::Summary => out.push(PropFocusTarget::Summary),
+            CardItem::Row(_, f) if editable => {
+                if !matches!(editing, Some(PropEdit::Value { block, key, .. }) if *block == block_ix && key == &f.key) {
+                    out.push(PropFocusTarget::Value(f.key.clone()));
+                }
+                out.push(PropFocusTarget::Delete(f.key.clone()));
+            }
+            CardItem::Row(_, f) => {
+                if f.kind == PropKind::Url {
+                    out.push(PropFocusTarget::Url(f.key.clone()));
+                }
+            }
+            CardItem::More(_) => out.push(PropFocusTarget::More),
+            CardItem::Footer => {
+                if !matches!(editing, Some(PropEdit::Add { block }) if *block == block_ix) {
+                    out.extend([PropFocusTarget::Add, PropFocusTarget::Source]);
+                }
             }
         }
-    }
-    if editable && !matches!(editing, Some(PropEdit::Add { .. })) {
-        out.push(PropFocusTarget::Add);
-        out.push(PropFocusTarget::Source);
     }
     out
 }
@@ -441,15 +450,9 @@ impl Editor {
             return false;
         }
         let p = TextPath::top(block);
-        let Some(src) = self.doc.frontmatter_source(&p) else {
+        let Some(candidate) = frontmatter_with_yaml(&self.doc, block, next_yaml) else {
             return false;
         };
-        let parts = split_frontmatter_block(src);
-        let candidate =
-            marklore_core::properties::join_frontmatter_block(parts.lead, next_yaml, parts.tail);
-        if candidate == src {
-            return false;
-        }
         self.checkpoint_isolated();
         if self.doc.set_frontmatter_source(&p, candidate) {
             if self.doc.frontmatter_emptied() {
@@ -594,8 +597,7 @@ impl Editor {
             return;
         };
         let yaml = split_frontmatter_block(src).yaml;
-        let fields = read_properties(yaml);
-        let Some(field) = title_field(&fields) else {
+        let Some(field) = card_layout(yaml, true).title else {
             return;
         };
         let key = field.key.clone();
@@ -760,48 +762,19 @@ impl Editor {
         };
         let paths = if matches!(edit, PropEdit::First) { 0..self.doc.blocks.len() } else { block..block };
         self.modes.note_press_change(paths);
-        let mut remeasure = true;
-        match edit {
-            PropEdit::First | PropEdit::Add { .. } => {
-                let key = self.prop_key_input.read(cx).text.clone();
-                let val = self.prop_value_input.read(cx).text.clone();
-                if !key.trim().is_empty() {
-                    if matches!(edit, PropEdit::First) {
-                        let next = add_property("", &key, &val);
-                        self.checkpoint_isolated();
-                        self.insert_frontmatter_and_open(&next, cx);
-                        remeasure = false;
-                    } else if let Some(src) = self.doc.frontmatter_source(&TextPath::top(block)) {
-                        let yaml = split_frontmatter_block(src).yaml;
-                        let next = add_property(yaml, &key, &val);
-                        self.apply_frontmatter_yaml(block, &next, cx);
-                    }
-                }
+        let key = self.prop_key_input.read(cx).text.clone();
+        let val = self.prop_value_input.read(cx).text.clone();
+        let change = resolve_prop_edit(&self.doc, &edit, &key, &val);
+        let remeasure = !matches!(change, Some(PropYamlChange::Insert(_)));
+        match change {
+            Some(PropYamlChange::Insert(yaml)) => {
+                self.checkpoint_isolated();
+                self.insert_frontmatter_and_open(&yaml, cx);
             }
-            PropEdit::Value {
-                key,
-                orig_edit_text,
-                ..
-            } => {
-                let raw_val = self.prop_value_input.read(cx).text.clone();
-                if raw_val != orig_edit_text {
-                    if let Some(src) = self.doc.frontmatter_source(&TextPath::top(block)) {
-                        let yaml = split_frontmatter_block(src).yaml;
-                        let next = set_property(yaml, &key, raw_val.trim());
-                        self.apply_frontmatter_yaml(block, &next, cx);
-                    }
-                }
+            Some(PropYamlChange::Replace { block, yaml }) => {
+                self.apply_frontmatter_yaml(block, &yaml, cx);
             }
-            PropEdit::Title { key, orig_text, .. } => {
-                let trimmed = self.prop_value_input.read(cx).text.trim().to_string();
-                if trimmed != orig_text {
-                    if let Some(src) = self.doc.frontmatter_source(&TextPath::top(block)) {
-                        let yaml = split_frontmatter_block(src).yaml;
-                        let next = set_property(yaml, &key, &trimmed);
-                        self.apply_frontmatter_yaml(block, &next, cx);
-                    }
-                }
-            }
+            None => {}
         }
         if remeasure {
             self.remeasure_doc_block(block);
@@ -1110,14 +1083,11 @@ impl Editor {
         let Some(src) = self.doc.frontmatter_source(&TextPath::top(block_ix)) else {
             return Vec::new();
         };
-        focus_order(
-            src,
-            self.doc.frontmatter_has_leading_h1(block_ix),
-            self.editable,
-            self.prop_card.unfolded,
-            self.prop_card.more_open,
-            self.prop_card.editing.as_ref(),
-        )
+        let title_above = !self.doc.frontmatter_has_leading_h1(block_ix);
+        let card = card_layout(split_frontmatter_block(src).yaml, title_above);
+        let state = &self.prop_card;
+        let items = card_items(&card, self.editable, state.unfolded, state.more_open);
+        focus_order(&items, block_ix, self.editable, state.editing.as_ref())
     }
 
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
@@ -1326,14 +1296,7 @@ impl RenderOnce for PropCardRoot {
         let has_h1 = ed.doc.frontmatter_has_leading_h1(block_ix);
         let state = &ed.prop_card;
         let is_editing = state.editing.is_some() || state.source_open == Some(block_ix);
-        let order = focus_order(
-            &self.source,
-            has_h1,
-            ed.editable,
-            state.unfolded,
-            state.more_open,
-            state.editing.as_ref(),
-        );
+        let order = ed.prop_focus_order(block_ix);
         let focused = (!is_editing && fh.is_focused(window))
             .then(|| state.focused_target.as_ref().filter(|t| order.contains(t)).or_else(|| order.first()))
             .flatten();
@@ -1597,11 +1560,7 @@ pub(crate) fn render_frontmatter(source: &str, style: &TextStyle, view: &PropCar
     let pc = crate::theme::props_card();
     let ui = crate::shell_style::ui_scale();
     let block_ix = view.block_ix;
-    let all = read_properties(split_frontmatter_block(source).yaml);
-    let title_f = (!view.has_h1).then(|| title_field(&all)).flatten();
-    // The card names every property but the title shown above it.
-    let fields: Vec<(usize, &PropertyField)> =
-        all.iter().enumerate().filter(|(_, f)| title_f.is_none_or(|tf| !std::ptr::eq(*f, tf))).collect();
+    let layout = card_layout(split_frontmatter_block(source).yaml, !view.has_h1);
 
     // Where its values are typed.
     let edit = view.editor.as_ref().filter(|e| e.ed.editable);
@@ -1612,14 +1571,12 @@ pub(crate) fn render_frontmatter(source: &str, style: &TextStyle, view: &PropCar
     };
     let (hover_bg, ink) = (p.hover, p.ink);
 
-    let mut root = div().w_full().relative().flex().flex_col().cursor(CursorStyle::Arrow);
-
-    if let Some(tf) = title_f {
+    let page_title = |tf: &PropertyField| -> AnyElement {
         let title = div().relative().w_full().mb(px(0.3 * f32::from(style.size)));
         let typed = edit.filter(|e| {
             matches!(&e.ed.prop_card.editing, Some(PropEdit::Title { block, .. }) if *block == block_ix)
         });
-        root = root.child(if let Some(e) = typed {
+        if let Some(e) = typed {
             let eb = e.ed.prop_card.edit_bounds.clone();
             title
                 .ml(px(-5.0))
@@ -1656,51 +1613,49 @@ pub(crate) fn render_frontmatter(source: &str, style: &TextStyle, view: &PropCar
                     .when(focused(&PropFocusTarget::Title), |d| d.child(focus_ring_overlay())),
             }
             .into_any_element()
-        });
-    }
+        }
+    };
 
     // The line that sums it up: the date, `N 项属性` and the arrow.
-    let field_refs: Vec<&PropertyField> = fields.iter().map(|(_, f)| *f).collect();
-    let when_text = summary_when_field(&field_refs).map(|wf| {
-        if wf.kind == PropKind::Date { format_date(&wf.text, true) } else { wf.text.clone() }
-    });
-    let count_label = marklore_core::i18n::t_plural(fields.len(), "{n} 项属性", "{n} property", "{n} properties");
-    let arrow = if view.unfolded { Icon::ChevronDown } else { Icon::ChevronRight };
-    let summary = div()
-        .id(("fm-summary", block_ix))
-        .relative()
-        .self_start()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(14.0))
-        .gap_y(px(2.0))
-        .px(px(6.0))
-        .py(px(2.0))
-        .ml(px(-6.0))
-        .rounded(px(5.0))
-        .text_size(px(ui.md.size))
-        .text_color(p.muted)
-        .hover(move |s| s.bg(hover_bg).text_color(ink))
-        .children(when_text.map(|when| div().text_color(ink).opacity(0.78).child(when)))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .child(count_label)
-                .child(icon(arrow, 10.0, p.muted).flex_none()),
-        )
-        .when(focused(&PropFocusTarget::Summary), |d| {
-            d.bg(hover_bg).text_color(ink).child(focus_ring_overlay())
-        })
-        .child(record(|h, b| h.summary = Some(b)));
-    root = root.child(pressable(summary, view.on_toggle.clone()));
-    if !view.unfolded {
-        return root.into_any_element();
-    }
+    let summary = || {
+        let when_text = layout.when().map(|wf| {
+            if wf.kind == PropKind::Date { format_date(&wf.text, true) } else { wf.text.clone() }
+        });
+        let count_label = marklore_core::i18n::t_plural(layout.rows().count(), "{n} 项属性", "{n} property", "{n} properties");
+        let arrow = if view.unfolded { Icon::ChevronDown } else { Icon::ChevronRight };
+        let summary = div()
+            .id(("fm-summary", block_ix))
+            .relative()
+            .self_start()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(14.0))
+            .gap_y(px(2.0))
+            .px(px(6.0))
+            .py(px(2.0))
+            .ml(px(-6.0))
+            .rounded(px(5.0))
+            .text_size(px(ui.md.size))
+            .text_color(p.muted)
+            .hover(move |s| s.bg(hover_bg).text_color(ink))
+            .children(when_text.map(|when| div().text_color(ink).opacity(0.78).child(when)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(count_label)
+                    .child(icon(arrow, 10.0, p.muted).flex_none()),
+            )
+            .when(focused(&PropFocusTarget::Summary), |d| {
+                d.bg(hover_bg).text_color(ink).child(focus_ring_overlay())
+            })
+            .child(record(|h, b| h.summary = Some(b)));
+        pressable(summary, view.on_toggle.clone())
+    };
 
     let values = PropValues::new(style, view);
     let row = |row_ix: usize, f: &PropertyField| -> AnyElement {
@@ -1814,20 +1769,7 @@ pub(crate) fn render_frontmatter(source: &str, style: &TextStyle, view: &PropCar
             .into_any_element()
     };
 
-    let (tools, shown): (Vec<_>, Vec<_>) = fields.into_iter().partition(|(_, f)| is_technical(&f.key));
-    let mut rows = div()
-        .w_full()
-        .mt(px(6.0))
-        .pt(px(2.0))
-        .pb(px(6.0))
-        .border_b_1()
-        .border_color(p.line)
-        .flex()
-        .flex_col()
-        .children(shown.into_iter().map(|(ix, f)| row(ix, f)));
-    if view.more_open {
-        rows = rows.children(tools.into_iter().map(|(ix, f)| row(ix, f)));
-    } else if !tools.is_empty() {
+    let more = |folded: usize| {
         let more = div()
             .id(("fm-more", block_ix))
             .relative()
@@ -1840,16 +1782,16 @@ pub(crate) fn render_frontmatter(source: &str, style: &TextStyle, view: &PropCar
             .text_size(px(ui.sm.size))
             .text_color(p.muted)
             .hover(move |s| s.bg(hover_bg))
-            .child(marklore_core::i18n::tf!("另 {} 项", tools.len()))
+            .child(marklore_core::i18n::tf!("另 {} 项", folded))
             .when(focused(&PropFocusTarget::More), |d| d.bg(hover_bg).child(focus_ring_overlay()))
             .child(record(|h, b| h.more = Some(b)));
-        rows = rows.child(pressable(more, view.on_more.clone()));
-    }
+        pressable(more, view.on_more.clone())
+    };
 
-    if let Some(e) = edit {
+    let footer = |e: &PropCardEditor<'_>| -> AnyElement {
         let is_adding =
             matches!(&e.ed.prop_card.editing, Some(PropEdit::Add { block }) if *block == block_ix);
-        rows = rows.child(if is_adding {
+        if is_adding {
             e.ed.render_prop_pair_row(30.0, 6.0, 10.0, p.paper)
         } else {
             let button = |id: &'static str, lit: bool, act: PropAction| {
@@ -1891,106 +1833,225 @@ pub(crate) fn render_frontmatter(source: &str, style: &TextStyle, view: &PropCar
                         .child(record(|h, b| h.source = Some(b))),
                 )
                 .into_any_element()
-        });
-    }
+        }
+    };
 
-    root.child(rows).into_any_element()
+    let mut root = div().w_full().relative().flex().flex_col().cursor(CursorStyle::Arrow);
+    let mut rows = div()
+        .w_full()
+        .mt(px(6.0))
+        .pt(px(2.0))
+        .pb(px(6.0))
+        .border_b_1()
+        .border_color(p.line)
+        .flex()
+        .flex_col();
+    for item in card_items(&layout, edit.is_some(), view.unfolded, view.more_open) {
+        match item {
+            CardItem::Title(f) => root = root.child(page_title(f)),
+            CardItem::Summary => root = root.child(summary()),
+            CardItem::Row(ix, f) => rows = rows.child(row(ix, f)),
+            CardItem::More(folded) => rows = rows.child(more(folded)),
+            CardItem::Footer => rows = rows.children(edit.map(&footer)),
+        }
+    }
+    root.when(view.unfolded, |d| d.child(rows)).into_any_element()
 }
 
-pub(crate) fn apply_pending_prop_to_doc(
-    doc: &Document,
-    edit: &PropEdit,
-    draft_key: &str,
-    draft_val: &str,
-) -> Option<String> {
-    match edit {
-        PropEdit::First => {
-            if draft_key.trim().is_empty() {
-                return None;
-            }
-            let next = add_property("", draft_key, draft_val);
-            let mut cloned = doc.clone();
-            cloned.insert_frontmatter(&next).then(|| cloned.save())
+/// What an edit of the properties makes of the YAML of the note.
+enum PropYamlChange {
+    /// The first property of a note without front matter.
+    Insert(String),
+    Replace { block: usize, yaml: String },
+}
+
+/// What `key` and `val`, as typed in the fields of `edit`, change; `None` when they change nothing.
+fn resolve_prop_edit(doc: &Document, edit: &PropEdit, key: &str, val: &str) -> Option<PropYamlChange> {
+    let yaml_of = |block: usize| Some(split_frontmatter_block(doc.frontmatter_source(&TextPath::top(block))?).yaml);
+    let (block, yaml) = match edit {
+        PropEdit::First | PropEdit::Add { .. } if key.trim().is_empty() => return None,
+        PropEdit::First => return Some(PropYamlChange::Insert(add_property("", key, val))),
+        PropEdit::Add { block } => (*block, add_property(yaml_of(*block)?, key, val)),
+        PropEdit::Value { orig_edit_text, .. } if val == orig_edit_text => return None,
+        PropEdit::Title { orig_text, .. } if val.trim() == orig_text => return None,
+        PropEdit::Value { block, key, .. } | PropEdit::Title { block, key, .. } => {
+            (*block, set_property(yaml_of(*block)?, key, val.trim()))
         }
-        PropEdit::Add { block } => {
-            if draft_key.trim().is_empty() {
-                return None;
-            }
-            let p = TextPath::top(*block);
-            let src = doc.frontmatter_source(&p)?;
-            let parts = split_frontmatter_block(src);
-            let next = add_property(parts.yaml, draft_key, draft_val);
-            let candidate =
-                marklore_core::properties::join_frontmatter_block(parts.lead, &next, parts.tail);
-            if candidate == src {
-                return None;
-            }
-            let mut cloned = doc.clone();
-            cloned
-                .set_frontmatter_source(&p, candidate)
-                .then(|| cloned.save())
+    };
+    Some(PropYamlChange::Replace { block, yaml })
+}
+
+/// The front matter `block` with `yaml` in it; `None` when that is what it holds.
+pub(crate) fn frontmatter_with_yaml(doc: &Document, block: usize, yaml: &str) -> Option<String> {
+    let src = doc.frontmatter_source(&TextPath::top(block))?;
+    let parts = split_frontmatter_block(src);
+    let next = marklore_core::properties::join_frontmatter_block(parts.lead, yaml, parts.tail);
+    (next != src).then_some(next)
+}
+
+/// The text of the note with what is typed in the fields of `edit` taken in, as leaving them
+/// writes it; `None` when nothing changes.
+fn apply_pending_prop_to_doc(doc: &Document, edit: &PropEdit, draft_key: &str, draft_val: &str) -> Option<String> {
+    let mut next = doc.clone();
+    let changed = match resolve_prop_edit(doc, edit, draft_key, draft_val)? {
+        PropYamlChange::Insert(yaml) => next.insert_frontmatter(&yaml),
+        PropYamlChange::Replace { block, yaml } => {
+            let source = frontmatter_with_yaml(doc, block, &yaml)?;
+            next.set_frontmatter_source(&TextPath::top(block), source)
         }
-        PropEdit::Value {
-            block,
-            key,
-            orig_edit_text,
-        } => {
-            if draft_val == orig_edit_text {
-                return None;
-            }
-            let p = TextPath::top(*block);
-            let src = doc.frontmatter_source(&p)?;
-            let parts = split_frontmatter_block(src);
-            let next = set_property(parts.yaml, key, draft_val.trim());
-            let candidate =
-                marklore_core::properties::join_frontmatter_block(parts.lead, &next, parts.tail);
-            if candidate == src {
-                return None;
-            }
-            let mut cloned = doc.clone();
-            cloned
-                .set_frontmatter_source(&p, candidate)
-                .then(|| cloned.save())
-        }
-        PropEdit::Title {
-            block,
-            key,
-            orig_text,
-        } => {
-            let trimmed = draft_val.trim();
-            if trimmed == orig_text {
-                return None;
-            }
-            let p = TextPath::top(*block);
-            let src = doc.frontmatter_source(&p)?;
-            let parts = split_frontmatter_block(src);
-            let next = set_property(parts.yaml, key, trimmed);
-            let candidate =
-                marklore_core::properties::join_frontmatter_block(parts.lead, &next, parts.tail);
-            if candidate == src {
-                return None;
-            }
-            let mut cloned = doc.clone();
-            cloned
-                .set_frontmatter_source(&p, candidate)
-                .then(|| cloned.save())
-        }
-    }
+    };
+    changed.then(|| next.save())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn order(
+        source: &str,
+        has_h1: bool,
+        editable: bool,
+        unfolded: bool,
+        more_open: bool,
+        editing: Option<&PropEdit>,
+    ) -> Vec<PropFocusTarget> {
+        let card = card_layout(split_frontmatter_block(source).yaml, !has_h1);
+        focus_order(&card_items(&card, editable, unfolded, more_open), 0, editable, editing)
+    }
+
+    /// A field of another block that is being typed takes no stop from this card.
+    #[test]
+    fn typing_in_another_block_leaves_the_stops_of_the_card() {
+        let yaml = "---\ntitle: Demo\na: 1\n---";
+        let all = order(yaml, false, true, true, false, None);
+        for edit in [
+            PropEdit::Title { block: 1, key: "title".into(), orig_text: "Demo".into() },
+            PropEdit::Value { block: 1, key: "a".into(), orig_edit_text: "1".into() },
+            PropEdit::Add { block: 1 },
+        ] {
+            assert_eq!(order(yaml, false, true, true, false, Some(&edit)), all, "{edit:?}");
+        }
+    }
+
+    /// The parts are drawn in the order the keys go through them, every one of them.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn the_card_is_drawn_in_the_order_of_its_stops() {
+        let yaml = "---\nuuid: t-1\ntitle: Demo\nsource: https://example.com/a\nsection: s\ndate: 2026-04-01\n---\n\n";
+        for body in ["Body.\n", "# Head\n"] {
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = editing_window(&mut cx, &format!("{yaml}{body}"));
+            for (editable, unfolded, more_open) in [
+                (true, false, false),
+                (true, true, false),
+                (true, true, true),
+                (false, false, false),
+                (false, true, false),
+                (false, true, true),
+            ] {
+                vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                    e.editable = editable;
+                    e.prop_card.unfolded = unfolded;
+                    e.prop_card.more_open = more_open;
+                    e.remeasure_doc_block(0);
+                    cx.notify();
+                }));
+                vcx.run_until_parked();
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    let hits = e.prop_card.hits.borrow();
+                    let row = |key: &String| hits.rows.iter().find(|(k, ..)| k == key).unwrap_or_else(|| panic!("{key}"));
+                    let state = format!("{body:?} {editable} {unfolded} {more_open}");
+                    let stops = e.prop_focus_order(0);
+                    let mut places = Vec::new();
+                    for stop in &stops {
+                        let place = match stop {
+                            PropFocusTarget::Title => hits.title.unwrap(),
+                            PropFocusTarget::Summary => hits.summary.unwrap(),
+                            PropFocusTarget::Value(key) | PropFocusTarget::Url(key) => row(key).1,
+                            PropFocusTarget::Delete(key) => row(key).2,
+                            PropFocusTarget::More => hits.more.unwrap(),
+                            PropFocusTarget::Add => hits.add.unwrap(),
+                            PropFocusTarget::Source => hits.source.unwrap(),
+                        };
+                        places.push((place.center().y, place.left()));
+                    }
+                    assert!(
+                        places.windows(2).all(|w| w[0].0 + px(2.0) < w[1].0 || ((w[0].0 - w[1].0).abs() <= px(2.0) && w[0].1 < w[1].1)),
+                        "{state}: {stops:?} at {places:?}"
+                    );
+                    let rows = match (unfolded, more_open) {
+                        (false, _) => 0,
+                        (true, false) => 2,
+                        (true, true) => 4,
+                    } + usize::from(unfolded && body.starts_with('#'));
+                    assert_eq!(hits.rows.len(), rows, "{state}");
+                    if editable {
+                        let deletes = stops.iter().filter(|s| matches!(s, PropFocusTarget::Delete(_))).count();
+                        assert_eq!(deletes, rows, "{state}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// What is typed in a field is in the text of the note before it is left just as after.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_property_being_typed_reads_as_it_will_be_written() {
+        #[derive(Clone, Copy, Debug)]
+        enum Field {
+            First,
+            Add,
+            Value,
+            Title,
+        }
+        let one = "---\nnote: old\n---\n\nBody.\n";
+        let titled = "---\ntitle: Old\n---\n\nBody.\n";
+        for (field, src, key, val, want) in [
+            (Field::First, "Body.\n", "", "v", "Body.\n"),
+            (Field::First, "Body.\n", "  ", "v", "Body.\n"),
+            (Field::First, "Body.\n", " by ", " Ann ", "---\nby: Ann\n---\n\nBody.\n"),
+            (Field::Add, one, "", "v", one),
+            (Field::Add, one, " by ", " Ann ", "---\nnote: old\nby: Ann\n---\n\nBody.\n"),
+            (Field::Value, one, "", "old", one),
+            (Field::Value, one, "", " new ", "---\nnote: new\n---\n\nBody.\n"),
+            (Field::Value, one, "", " ", "---\nnote:\n---\n\nBody.\n"),
+            (Field::Title, titled, "", "Old", titled),
+            (Field::Title, titled, "", " Old ", titled),
+            (Field::Title, titled, "", " New ", "---\ntitle: New\n---\n\nBody.\n"),
+            (Field::Title, titled, "", "", "---\ntitle:\n---\n\nBody.\n"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = editing_window(&mut cx, src);
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                match field {
+                    Field::First => e.open_prop_pair_editor(0, PropEdit::First, w, cx),
+                    Field::Add => e.start_add_prop(0, w, cx),
+                    Field::Value => e.start_edit_value(0, "note", w, cx),
+                    Field::Title => e.start_edit_title(0, w, cx),
+                }
+                assert!(e.prop_card.editing.is_some(), "{field:?}");
+                e.prop_key_input.update(cx, |input, cx| input.set_text(key, cx));
+                e.prop_value_input.update(cx, |input, cx| input.set_text(val, cx));
+                e.on_prop_key_input_event(FindInputEvent::Changed, w, cx);
+                e.on_prop_value_input_event(FindInputEvent::Changed, w, cx);
+                assert_eq!(e.note_text(), want, "typing: {field:?} {key:?} {val:?}");
+                assert!(e.commit_prop_edit_quiet(cx));
+                assert_eq!(e.note_text(), want, "written: {field:?} {key:?} {val:?}");
+            }));
+        }
+    }
+
     #[test]
     fn prop_card_focus_order_matches_electron_across_read_and_edit() {
         let yaml = "---\ntitle: Demo\ndate: 2026-04-01\nsource: https://example.com/a\ntags: [x]\nuuid: t-1\nhome: https://example.org/b\n---";
         assert_eq!(
-            focus_order(yaml, false, false, false, false, None),
+            order(yaml, false, false, false, false, None),
             vec![PropFocusTarget::Summary]
         );
         assert_eq!(
-            focus_order(yaml, false, false, true, false, None),
+            order(yaml, false, false, true, false, None),
             vec![
                 PropFocusTarget::Summary,
                 PropFocusTarget::Url("source".into()),
@@ -1999,7 +2060,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            focus_order(yaml, false, false, true, true, None),
+            order(yaml, false, false, true, true, None),
             vec![
                 PropFocusTarget::Summary,
                 PropFocusTarget::Url("source".into()),
@@ -2007,7 +2068,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            focus_order(yaml, false, true, true, false, None),
+            order(yaml, false, true, true, false, None),
             vec![
                 PropFocusTarget::Title,
                 PropFocusTarget::Summary,
@@ -2025,7 +2086,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            focus_order(yaml, true, true, true, true, Some(&PropEdit::Value {
+            order(yaml, true, true, true, true, Some(&PropEdit::Value {
                 block: 0,
                 key: "source".into(),
                 orig_edit_text: String::new(),

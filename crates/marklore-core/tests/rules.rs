@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use marklore_core::edit::TextPath;
+use marklore_core::edit::{TextPath, frontmatter_field_texts};
 use marklore_core::linktarget::LinkTarget;
+use marklore_core::properties::{PropertyField, card_layout, read_properties};
 use marklore_core::treeops::CaseTwins;
 use marklore_core::{
     Block, Document, Entry, RawKind, backlinks, breadcrumb, codeblock, export, export_multi,
@@ -298,6 +299,58 @@ fn exported_link(main: &str, places: &[&str]) -> Option<usize> {
     .html;
     // `main.md` is the note `n1`.
     (0..places.len()).find(|ix| html.contains(&format!("<a href=\"#n{}\" rel=\"noreferrer\">x</a>", ix + 2)))
+}
+
+/// What the properties card of a note shows, in the window, in a copy and on an exported page.
+#[test]
+fn prop_card_order() {
+    let keys = |fields: &[PropertyField]| fields.iter().map(|f| f.key.clone()).collect::<Vec<_>>().join(" ");
+    for row in rows(include_str!("fixtures/rules/prop-card-order.tsv")) {
+        let [yaml, heading, title, shown, technical, when, page_card] = row[..] else { panic!("{row:?}") };
+        let yaml = written(yaml);
+        let card = card_layout(&yaml, heading == "no");
+        assert_eq!(card.title.as_ref().map_or("", |f| &f.text), title, "{row:?}");
+        assert_eq!(keys(&card.shown), shown, "{row:?}");
+        assert_eq!(keys(&card.technical), technical, "{row:?}");
+        assert_eq!(card.when().map_or("", |f| &f.key), when, "{row:?}");
+
+        let body = if heading == "yes" { "# Head" } else { "Text." };
+        let note = format!("---\n{yaml}\n---\n\n{body}\n");
+        let fields = read_properties(&yaml);
+        let texts = |keys: &str| -> Vec<String> {
+            let field = |key: &str| fields.iter().find(|f| f.key == key).unwrap();
+            keys.split_whitespace().flat_map(|key| frontmatter_field_texts(field(key))).collect()
+        };
+        let doc = Document::open(&note);
+        for (open, more) in [(false, false), (true, false), (true, true)] {
+            let mut want: Vec<_> = (!title.is_empty()).then(|| title.to_string()).into_iter().collect();
+            want.extend(if open { texts(shown) } else { Vec::new() });
+            want.extend(if more { texts(technical) } else { Vec::new() });
+            let slots: Vec<_> = doc.frontmatter_card_slots(0, open, more).into_iter().map(|s| s.text).collect();
+            assert_eq!(slots, want, "{row:?}");
+        }
+
+        let page = export::export_html_document(
+            &note,
+            &Default::default(),
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+        )
+        .unwrap()
+        .html;
+        let above = format!(r#"<div class="fm-title" role="heading" aria-level="1">{title}</div>"#);
+        assert_eq!(page.contains(&above), !title.is_empty(), "{row:?}");
+        let card = page.split_once(r#"<details class="front-matter""#);
+        assert_eq!(card.is_some(), page_card == "yes", "{row:?}");
+        let Some((_, card)) = card else { continue };
+        let drawn = |part: &str| -> Vec<String> {
+            let key = |rest: &str| rest.split_once('"').unwrap().0.to_string();
+            part.split(r#"<span class="fm-key" title=""#).skip(1).map(key).collect()
+        };
+        let (first, folded) = card.split_once(r#"<details class="fm-more""#).unwrap_or((card, ""));
+        assert_eq!(drawn(first).join(" "), shown, "{row:?}");
+        assert_eq!(drawn(folded).join(" "), technical, "{row:?}");
+    }
 }
 
 include!("fixtures/rules/hold.rs");
