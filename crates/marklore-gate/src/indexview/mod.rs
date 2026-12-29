@@ -479,9 +479,11 @@ pub(crate) struct TitleEditState {
     pub(crate) seen: Rc<index_list::IndexScan>,
     pub(crate) entry_index: usize,
     pub(crate) entry_title: String,
-    /// What the field opened with.
-    pub(crate) orig_title: String,
+    /// What the field opened with, in writable form (`index_list::writable_title`).
+    pub(crate) orig_writable: Option<String>,
     pub(crate) draft: String,
+    /// True while a note/folder rename for this title is queued or awaiting confirmation.
+    pub(crate) queued: bool,
     /// The kind of row the title is in.
     pub(crate) kind: crate::indexrow::RowKind,
     pub(crate) input: Entity<FindInput>,
@@ -507,9 +509,14 @@ impl TitleEditState {
         }
     }
 
-    /// The new title in `typed`; None when it is empty or what the field opened with.
-    pub(super) fn new_title<'a>(&self, typed: &'a str) -> Option<&'a str> {
-        Some(typed.trim()).filter(|t| !t.is_empty() && *t != self.orig_title.as_str())
+    /// The new writable title in `typed`; None when it is empty or folds to what the field opened with.
+    pub(super) fn new_title(&self, typed: &str) -> Option<String> {
+        let next = index_list::writable_title(typed)?;
+        (Some(next.as_str()) != self.orig_writable.as_deref()).then_some(next)
+    }
+
+    pub(super) fn has_typed(&self) -> bool {
+        self.new_title(&self.draft).is_some()
     }
 
     pub(super) fn is_in_row(&self, ix_id: &str) -> bool {
@@ -520,12 +527,27 @@ impl TitleEditState {
 /// What handing in the title being typed came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TitleHandIn {
-    /// Written into the page, or its note's rename started.
+    /// Written into the page's text.
     Written,
     /// Nothing new was typed.
     Nothing,
+    /// A note/folder rename is queued or awaiting confirmation; the field stays open.
+    Queued,
     /// It cannot be written now: the field stays open with the words.
     Held,
+}
+
+/// The state of an unfinished index title in an editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnfinishedTitle {
+    /// A note/folder rename is already queued or waiting for its link confirmation.
+    Renaming,
+    /// Handing it in will queue a note/folder rename.
+    WillRename,
+    /// Cannot be written right now; carries the reason.
+    Held(&'static str),
+    /// Can be written into the index page as a label edit.
+    Label,
 }
 
 pub(crate) struct NewPageState {
@@ -680,7 +702,6 @@ pub(crate) struct IndexViewState {
     pub(crate) relocate_seq: u64,
     pub(crate) relocate_task: Option<Task<()>>,
     pub(crate) focus_line_after: Option<usize>,
-    pub(crate) title_edit: Option<TitleEditState>,
     pub(crate) new_page: Option<NewPageState>,
     pub(crate) last_edit_delta: Option<(u64, u64, index_list::TextChange)>,
     pub(crate) pending_rename: Option<PendingIndexRename>,
@@ -767,7 +788,6 @@ impl IndexViewState {
             relocate_seq: 0,
             relocate_task: None,
             focus_line_after: None,
-            title_edit: None,
             new_page: None,
             last_edit_delta: None,
             pending_rename: None,
@@ -1573,9 +1593,10 @@ impl Editor {
 
     pub(crate) fn index_row_focused(&self) -> bool {
         self.is_index_view()
-            && self.index_view.as_ref().is_some_and(|ix| {
-                ix.focused_ix_id.is_some() || ix.title_edit.is_some() || ix.new_page.is_some()
-            })
+            && (self.title_edit().is_some()
+                || self.index_view.as_ref().is_some_and(|ix| {
+                    ix.focused_ix_id.is_some() || ix.new_page.is_some()
+                }))
     }
 
     pub(crate) fn clear_index_focus(&mut self) {
@@ -1730,7 +1751,8 @@ impl Editor {
         self.clear_image_on_history(cx);
         self.restore(snap, cx);
         if let Some(before) = before {
-            actions::lead_title_edit(self, &before);
+            let change = index_list::difference(&before, &self.written_text());
+            actions::lead_title_edit(self, &before, change.as_ref());
         }
         if let Some(op) = index_page_op {
             here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);
@@ -2769,6 +2791,11 @@ impl Editor {
         marklore_core::properties::line_byte_range(source_text, line)
     }
 
+    pub(crate) fn has_index_inline_edit(&self) -> bool {
+        self.title_edit().is_some()
+            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
+    }
+
     /// Takes what is typed on the page: a title is handed in, a name of a new page is dropped.
     pub(crate) fn commit_index_inline_edits(
         &mut self,
@@ -2778,25 +2805,42 @@ impl Editor {
         actions::commit_active_inline_edits(self, window, cx)
     }
 
-    /// As `commit_index_inline_edits`; true when a title cannot be written now. Its field has
-    /// the focus then, and what was to take its place must not happen.
+    /// As `commit_index_inline_edits`; true when a title cannot be written now or waits for a
+    /// rename. Its field keeps the focus when held, and what was to take its place must not happen.
     pub(crate) fn index_title_keeps(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        actions::commit_active_inline_edits(self, window, cx) == TitleHandIn::Held
-            && actions::focus_open_title(self, window, cx)
+        match actions::commit_active_inline_edits(self, window, cx) {
+            TitleHandIn::Held => actions::focus_open_title(self, window, cx),
+            TitleHandIn::Queued => true,
+            TitleHandIn::Written | TitleHandIn::Nothing => false,
+        }
     }
 
     pub(crate) fn commit_index_title_edit_quiet(&mut self, cx: &mut Context<Self>) {
         actions::hand_in_index_title(self, false, None, cx);
     }
 
-    /// Why the title being typed cannot be written now. None when it can, or none is typed.
-    pub(crate) fn held_index_title(&self) -> Option<&'static str> {
-        actions::held_index_title(self)
+    /// The state of an unfinished title being typed on this page, if any.
+    pub(crate) fn unfinished_index_title(&self) -> Option<UnfinishedTitle> {
+        actions::unfinished_index_title(self)
     }
 
-    /// Whether handing in the title being typed renames its note, which runs after the call.
-    pub(crate) fn index_title_renames_note(&self) -> bool {
-        actions::index_title_renames_note(self)
+    pub(crate) fn has_unfinished_index_title(&self) -> bool {
+        self.unfinished_index_title().is_some()
+    }
+
+    pub(crate) fn reconcile_title_edit_after_replace(&mut self) {
+        actions::reconcile_title_edit_after_replace(self);
+    }
+
+    pub(crate) fn settle_index_rename(
+        &mut self,
+        input_id: gpui::EntityId,
+        committed: bool,
+        focus_field: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        actions::settle_index_rename(self, input_id, committed, focus_field, window, cx)
     }
 
     /// The title being typed whose entry is not in the list, for the place above the list.

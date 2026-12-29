@@ -406,7 +406,9 @@ fn name_box(id: &'static str, after_icon: bool, p: &Palette) -> gpui::Stateful<g
 /// The title being typed whose entry is not in the list: a line above the page with its field
 /// and what became of the entry.
 pub(super) fn render_unlisted_title(this_ed: &Editor, cx: &App) -> Option<AnyElement> {
-    let te = this_ed.index_view.as_ref()?.title_edit.as_ref().filter(|te| !te.listed)?;
+    let te = this_ed
+        .title_edit()
+        .filter(|te| !te.listed || !this_ed.is_index_view())?;
     let p = theme::palette();
     let ui = crate::shell_style::ui_scale();
     let insets = this_ed.chrome_insets.get();
@@ -425,7 +427,7 @@ pub(super) fn render_unlisted_title(this_ed: &Editor, cx: &App) -> Option<AnyEle
             .line_height(px(ui.sm.line_height))
             .text_color(p.muted)
             .child(name_box("ix-unlisted-title-box", true, p).child(te.input.clone()))
-            .child(div().flex_1().min_w_0().child(actions::unlisted_title_text()))
+            .child(div().flex_1().min_w_0().child(actions::unlisted_title_message(this_ed, te)))
             .into_any_element(),
     )
 }
@@ -731,12 +733,10 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let folder_icon_el = row.is_folder.then(|| indexrow::render_folder_icon(ui, p));
 
     // 3. Title (or inline title editor) + tooltip
-    let is_editing_title = ix
-        .title_edit
-        .as_ref()
+    let is_editing_title = this_ed
+        .title_edit()
         .is_some_and(|t| t.is_in_row(&row.ix_id));
     let note = row.child_path.as_deref().filter(|_| !row.is_folder && !row.missing && !is_editing_title);
-    let (peek, peek_open) = note.map_or((None, false), |path| peek_row(this_ed, this, &row.ix_id, path, cx));
     let tip_text = if row.written.is_empty() {
         row.title.clone()
     } else if row.own_folder && !row.missing && ix.mode_is_edit {
@@ -744,9 +744,9 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     } else {
         format!("{}\n{}", row.title, row.written)
     };
-    let title_slot: AnyElement = if let Some(te) = ix
-        .title_edit
-        .as_ref()
+    let (peek, peek_open) = note.map_or((None, false), |path| peek_row(this_ed, this, &row.ix_id, path, cx));
+    let title_slot: AnyElement = if let Some(te) = this_ed
+        .title_edit()
         .filter(|t| t.is_in_row(&row.ix_id))
     {
         name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input.clone()).into_any_element()

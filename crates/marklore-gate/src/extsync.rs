@@ -466,7 +466,7 @@ pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
         e.marked.is_some(),
         e.prop_card.editing.is_some(),
         e.math_pop.is_some(),
-        e.index_view.as_ref().is_some_and(|ix| ix.has_inline_edit()),
+        e.has_index_inline_edit(),
         e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
         e.modes.source_pending(),
     ) || e.image_box_typed(cx)
@@ -1555,6 +1555,10 @@ impl Shell {
         if !self.disk.conflicts.contains_key(&id) {
             return;
         }
+        if ed.read(cx).title_edit().is_some_and(|te| te.queued) {
+            self.show_toast(t("正在改名，暂未加载磁盘版本"), false, cx);
+            return;
+        }
         let weak = cx.weak_entity();
         let weak_ed = ed.downgrade();
         let cancel_ed = ed.downgrade();
@@ -1608,13 +1612,30 @@ impl Shell {
                 shell.disk.manual_refresh_tasks.remove(&id);
                 let Some(ix) = shell.index_of(id) else { return };
                 if !same_path(&shell.tabs[ix].path, &expected_path) {
+                    shell.show_toast(t("文件已改名或移动，未加载磁盘版本"), false, cx);
                     return;
                 }
                 let Some(ed) = shell.tabs[ix].editor().cloned() else { return };
-                let e = ed.read(cx);
-                if revision(e, cx) != confirmed || e.modes.source_pending() || e.has_active_input(cx)
-                    || shell.disk.conflicts.get(&id).is_none_or(|c| c.disk != cached)
-                {
+                let (stale_rev, source_pending, blocked_input, renaming) = {
+                    let e = ed.read(cx);
+                    (
+                        revision(e, cx) != confirmed,
+                        e.modes.source_pending(),
+                        e.has_active_input_blocking_reload(cx),
+                        e.title_edit().is_some_and(|te| te.queued),
+                    )
+                };
+                if stale_rev || source_pending || blocked_input {
+                    let msg = if renaming {
+                        t("正在改名，暂未加载磁盘版本")
+                    } else {
+                        t("内容刚有变动，未加载磁盘版本")
+                    };
+                    shell.show_toast(msg, false, cx);
+                    return;
+                }
+                if shell.disk.conflicts.get(&id).is_none_or(|c| c.disk != cached) {
+                    shell.show_toast(t("磁盘内容又有变化，请重新确认"), false, cx);
                     return;
                 }
                 let text = match disk {

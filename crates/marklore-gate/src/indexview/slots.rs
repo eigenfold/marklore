@@ -537,7 +537,9 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             } else {
                 child
                     .and_then(|c| c.title.clone())
-                    .unwrap_or_else(|| entry.title.clone())
+                    .unwrap_or_else(|| {
+                        index_list::writable_title(&entry.title).unwrap_or_else(|| entry.title.clone())
+                    })
             };
 
             let f_key = fold_key_for(entry.name.as_deref(), &entry.href, &title, scope);

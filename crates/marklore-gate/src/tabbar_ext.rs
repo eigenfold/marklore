@@ -1705,7 +1705,7 @@ impl Shell {
     }
 
     pub(crate) fn continue_batch_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_pending_confirm() || self.has_pending_save_close() {
+        if self.has_pending_confirm() || self.has_pending_save_close() || self.tree_dialog.is_some() {
             return;
         }
         while let Some(next_id) = self.tab_ext.pending_batch_close.pop_front() {
@@ -1714,6 +1714,17 @@ impl Shell {
             };
             if let Some(ed) = self.tabs[ix].editor().cloned() {
                 ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+                if matches!(
+                    ed.read(cx).unfinished_index_title(),
+                    Some(
+                        crate::indexview::UnfinishedTitle::Renaming
+                            | crate::indexview::UnfinishedTitle::WillRename
+                    )
+                ) {
+                    self.tab_ext.pending_batch_close.clear();
+                    self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+                    return;
+                }
                 if ed.read(cx).has_changes() {
                     self.confirm(next_id, AfterClose::Tab, window, cx);
                     return;

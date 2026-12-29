@@ -602,6 +602,7 @@ pub enum NamePromptKind {
 #[derive(Debug, Clone)]
 pub struct IndexRenameOrigin {
     pub editor_id: gpui::EntityId,
+    pub input_id: gpui::EntityId,
     pub folder: PathBuf,
     pub focus_line: usize,
 }
@@ -1528,10 +1529,18 @@ impl Shell {
 
     pub(crate) fn close_tree_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_name_prompt(cx);
-        if self.tree_dialog.take().is_some() {
+        if let Some(dlg) = self.tree_dialog.take() {
             self.tree_dialog_focus.sync(false, &self.focus, window, cx);
             self.sync_dialog_modal_flag(false, window, cx);
-            self.restore_focus_origin(window, cx);
+            if let TreeDialog::AskLinks {
+                pending: PendingLinkOp::Rename(_, Some(orig)),
+                ..
+            } = dlg
+            {
+                self.fail_index_rename(orig, Some(t("已取消改名")), window, cx);
+            } else {
+                self.restore_focus_origin(window, cx);
+            }
             cx.notify();
         }
     }
@@ -1830,15 +1839,8 @@ impl Shell {
         };
         let target = folder.join(fname);
         let root = self.library_root_for(&target).map(Path::to_owned);
-        ed.update(cx, |e, cx| {
-            if should_stamp_save_as_target(&target) {
-                e.commit_prop_edit(false, window, cx);
-                e.prepare_for_save(cx);
-            } else {
-                e.commit_pending_edits(window, cx);
-            }
-        });
-        let text = ed.read(cx).file_text();
+        let stamp = should_stamp_save_as_target(&target);
+        let text = ed.update(cx, |e, cx| e.prepare_for_save_as(stamp, window, cx));
         queue::enqueue_tree_op(self,
             TreeOpJob::SaveAsOther {
                 editor_id: ed_id,
@@ -2847,6 +2849,7 @@ impl Shell {
     pub(crate) fn rename_from_index(
         &mut self,
         editor_id: gpui::EntityId,
+        input_id: gpui::EntityId,
         folder: &Path,
         old_name: &str,
         new_title: &str,
@@ -2854,27 +2857,15 @@ impl Shell {
         focus_line: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else {
-            return;
+    ) -> bool {
+        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else { return false };
+        let origin = IndexRenameOrigin { editor_id, input_id, folder: folder.to_path_buf(), focus_line };
+        let job = TreeOpJob::PlanRename {
+            root, folder: folder.to_path_buf(), old_name: old_name.to_string(),
+            typed: new_title.to_string(), shown: shown.to_string(), origin: Some(origin),
         };
-        let origin = IndexRenameOrigin {
-            editor_id,
-            folder: folder.to_path_buf(),
-            focus_line,
-        };
-        queue::enqueue_tree_op(self, 
-            TreeOpJob::PlanRename {
-                root,
-                folder: folder.to_path_buf(),
-                old_name: old_name.to_string(),
-                typed: new_title.to_string(),
-                shown: shown.to_string(),
-                origin: Some(origin),
-            },
-            window,
-            cx,
-        );
+        queue::enqueue_tree_op(self, job, window, cx);
+        true
     }
 
     pub(crate) fn confirm_move(&mut self, source: &Path, dest: &Path, window: &mut Window, cx: &mut Context<Self>) {

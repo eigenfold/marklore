@@ -299,6 +299,7 @@ pub struct Editor {
     sel_edge: crate::quoteedit::SelEdge,
     pub(crate) footnote_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub(crate) index_view: Option<crate::indexview::IndexViewState>,
+    index_title: Option<crate::indexview::TitleEditState>,
     pub(crate) locate: Option<crate::editsplit::LocationHighlight>,
     drag: crate::quoteedit::DragState,
     last_post_img_state: (bool, u64),
@@ -570,6 +571,7 @@ impl Editor {
             sel_edge: Default::default(),
             footnote_bounds: Default::default(),
             index_view: initial_index_view,
+            index_title: None,
             locate: None,
             drag: Default::default(),
             last_post_img_state: (false, 0),
@@ -2126,8 +2128,12 @@ impl Editor {
 
     pub(crate) fn has_changes(&self) -> bool {
         (self.dirty || self.composition_before.is_some() || self.has_uncommitted_inline_edit())
-            && (self.baseline.differs(&self.note_text()) || self.held_index_title().is_some())
+            && (self.baseline.differs(&self.note_text()) || self.has_unfinished_index_title())
     }
+
+    pub(crate) fn title_edit(&self) -> Option<&crate::indexview::TitleEditState> { self.index_title.as_ref() }
+    pub(crate) fn title_edit_mut(&mut self) -> Option<&mut crate::indexview::TitleEditState> { self.index_title.as_mut() }
+    pub(crate) fn title_edit_slot(&mut self) -> &mut Option<crate::indexview::TitleEditState> { &mut self.index_title }
 
     // --- Save baseline, `dirty` and `doc_rev`: their only writers (editor_savebase.rs) ---
     pub(crate) fn saved_text(&self) -> &String { self.baseline.text() }
@@ -2246,6 +2252,7 @@ impl Editor {
         } else if !want {
             let had_subs = self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty());
             self.index_view = None;
+            self.reconcile_title_edit_after_replace();
             if had_subs {
                 self.notify_shell_follow_disk(cx);
             }
@@ -2281,6 +2288,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
+        self.reconcile_title_edit_after_replace();
         self.places.clear();
         self.places_cache.invalidate();
         self.places_rev = 0;
@@ -2548,6 +2556,29 @@ impl Editor {
         self.leave_image_box(cx);
         self.leave_math_pop(window, cx);
         self.commit_prop_edit(false, window, cx);
+    }
+
+    /// Commits non-title edits before Save As and returns the written text,
+    /// leaving an unfinished index title field open on the page it came from.
+    pub(crate) fn prepare_for_save_as(
+        &mut self,
+        stamp: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        if !self.has_unfinished_index_title() && self.title_edit().is_some() {
+            self.commit_index_inline_edits(window, cx);
+        }
+        self.commit_image_box(cx);
+        self.commit_prop_edit_only(false, window, cx);
+        self.flush_source_before_save(cx);
+        self.finish_composition(cx);
+        self.finish_math_pop(true, cx);
+        self.take_away_emptied_frontmatter(cx);
+        if stamp {
+            self.stamp_modified_before_save(cx);
+        }
+        self.written_text()
     }
 
     pub(crate) fn prepare_for_save(

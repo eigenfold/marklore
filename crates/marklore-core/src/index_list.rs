@@ -69,6 +69,7 @@ pub struct IndexScan {
     pub skip: Vec<bool>,
     pub entries: Vec<IndexListEntry>,
     pub runs: Vec<IndexRun>,
+    pub(crate) headings: Vec<(usize, u8, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,7 @@ pub(crate) struct PageParse {
     pub(crate) comments: Vec<Range<usize>>,
     pub(crate) items: Vec<ParsedEntryItem>,
     pub(crate) destinations: Vec<DestMatch>,
+    pub(crate) headings: Vec<(usize, u8, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,6 +170,11 @@ enum OpenNode {
     },
     CodeBlock {
         start: usize,
+    },
+    Heading {
+        start: usize,
+        level: u8,
+        text: String,
     },
     NonListContainer,
     Other,
@@ -583,6 +590,13 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                             slices: Vec::new(),
                         }
                     }
+                    Tag::Heading { level, .. } if want_items && stack.is_empty() => {
+                        OpenNode::Heading {
+                            start: range.start,
+                            level: level as u8,
+                            text: String::new(),
+                        }
+                    }
                     other => {
                         mark_fresh_item_done(&mut stack);
                         if is_non_list_container(&other) {
@@ -692,6 +706,9 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                         }
                         bump_inline_link(&mut stack, end);
                     }
+                    OpenNode::Heading { start, level, text } => {
+                        parsed.headings.push((start, level, collapse_whitespace(&text)));
+                    }
                     OpenNode::NonListContainer => {
                         non_list_depth = non_list_depth.saturating_sub(1);
                         bump_inline_link(&mut stack, range.end);
@@ -717,6 +734,20 @@ fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations
                     }
                 } else if want_destinations {
                     scan_html_destinations(text, &[range.clone()], &mut seen_dests, &mut parsed.destinations);
+                }
+                bump_inline_link(&mut stack, range.end);
+            }
+            Event::Text(s) | Event::Code(s) => {
+                mark_fresh_item_done(&mut stack);
+                if let Some(OpenNode::Heading { text, .. }) = stack.first_mut() {
+                    text.push_str(&s);
+                }
+                bump_inline_link(&mut stack, range.end);
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                mark_fresh_item_done(&mut stack);
+                if let Some(OpenNode::Heading { text, .. }) = stack.first_mut() {
+                    text.push(' ');
                 }
                 bump_inline_link(&mut stack, range.end);
             }
@@ -1011,6 +1042,7 @@ pub fn scan_index(text: &str) -> IndexScan {
         skip,
         entries,
         runs,
+        headings: parsed.headings,
     }
 }
 
@@ -1094,38 +1126,46 @@ pub fn entry_of(entries: &[IndexListEntry], name: &str) -> Option<usize> {
     first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
 }
 
-/// Where the entry `i` of `before` stands in `now`: in the same place of an
-/// unchanged list, else the only one with its address, else the only one with
-/// its address and title under the same parent. None when neither says for certain.
+fn heading_path(scan: &IndexScan, entry_idx: usize) -> Vec<(u8, &str)> {
+    let pos = scan.lines[scan.entries[entry_idx].line].start;
+    let mut path: Vec<(u8, &str)> = Vec::new();
+    for (at, level, text) in &scan.headings {
+        if *at >= pos {
+            break;
+        }
+        while path.last().is_some_and(|(l, _)| *l >= *level) {
+            path.pop();
+        }
+        path.push((*level, text.as_str()));
+    }
+    path
+}
+
+/// Where the entry `i` of `before` stands in `now`: the same entry in an
+/// identical source, else the only one with its address, title, parent, and
+/// heading above. None when that does not identify it for certain.
 pub fn same_entry(before: &IndexScan, i: usize, now: &IndexScan) -> Option<usize> {
     let entry = before.entries.get(i)?;
-    let unchanged = before.entries.len() == now.entries.len()
-        && before
-            .entries
-            .iter()
-            .zip(&now.entries)
-            .all(|(a, b)| a.href == b.href && a.title == b.title && a.parent == b.parent);
-    if unchanged {
+    if before.source == now.source {
         return Some(i);
-    }
-    let only = |scan: &IndexScan, fits: &dyn Fn(&IndexListEntry) -> bool| -> Option<usize> {
-        let mut fitting = scan.entries.iter().filter(|e| fits(e));
-        let found = fitting.next()?.index;
-        fitting.next().is_none().then_some(found)
-    };
-    let address = |e: &IndexListEntry| e.href == entry.href;
-    if only(before, &address).is_some()
-        && let Some(at) = only(now, &address)
-    {
-        return Some(at);
     }
     let parent = match entry.parent {
         Some(p) => Some(same_entry(before, p, now)?),
         None => None,
     };
-    let alike = |e: &IndexListEntry, under: Option<usize>| address(e) && e.title == entry.title && e.parent == under;
-    only(before, &|e| alike(e, entry.parent))?;
-    only(now, &|e| alike(e, parent))
+    let orig_heading = heading_path(before, i);
+    let only = |scan: &IndexScan, under: Option<usize>| -> Option<usize> {
+        let mut fitting = scan.entries.iter().filter(|e| {
+            e.href == entry.href
+                && e.title == entry.title
+                && e.parent == under
+                && heading_path(scan, e.index) == orig_heading
+        });
+        let found = fitting.next()?.index;
+        fitting.next().is_none().then_some(found)
+    };
+    only(before, entry.parent)?;
+    only(now, parent)
 }
 
 pub fn last_under(scan: &IndexScan, i: usize) -> usize {
@@ -2736,6 +2776,42 @@ mod tests {
         let bom_cr = "\u{feff}- [A](a.md)\r- [B](b.md)";
         assert_eq!(crate::properties::line_byte_range(bom_cr, 0).map(|r| &bom_cr[r]), Some("- [A](a.md)"));
         assert_eq!(crate::properties::line_byte_range(bom_cr, 1).map(|r| &bom_cr[r]), Some("- [B](b.md)"));
+    }
+
+    #[test]
+    fn same_entry_follows_sections_by_heading_and_refuses_ambiguity() {
+        let sec_a = "## 甲\n- [X](https://x) 甲的说明\n\n";
+        let sec_b = "## 乙\n- [X](https://x) 乙的说明\n\n";
+        let before = scan_index(&format!("{sec_a}{sec_b}"));
+        let swapped = scan_index(&format!("{sec_b}{sec_a}"));
+        assert_eq!(same_entry(&before, 0, &swapped), Some(1));
+        assert_eq!(same_entry(&before, 1, &swapped), Some(0));
+
+        // Same headings above equal entries cannot be told apart.
+        let same_h_a = "## 节\n- [X](https://x) 甲\n\n";
+        let same_h_b = "## 节\n- [X](https://x) 乙\n\n";
+        let sh_before = scan_index(&format!("{same_h_a}{same_h_b}"));
+        let sh_swapped = scan_index(&format!("{same_h_b}{same_h_a}"));
+        assert_eq!(same_entry(&sh_before, 0, &sh_swapped), None);
+
+        // No headings above equal entries cannot be told apart.
+        let no_h_a = "- [X](https://x) 甲\n\n";
+        let no_h_b = "- [X](https://x) 乙\n\n";
+        let nh_before = scan_index(&format!("{no_h_a}{no_h_b}"));
+        let nh_swapped = scan_index(&format!("{no_h_b}{no_h_a}"));
+        assert_eq!(same_entry(&nh_before, 0, &nh_swapped), None);
+
+        // Nested headings distinguish sections sharing the same inner heading.
+        let nested_a = "# 一\n## 节\n- [X](https://x)\n\n";
+        let nested_b = "# 二\n## 节\n- [X](https://x)\n\n";
+        let n_before = scan_index(&format!("{nested_a}{nested_b}"));
+        let n_swapped = scan_index(&format!("{nested_b}{nested_a}"));
+        assert_eq!(same_entry(&n_before, 0, &n_swapped), Some(1));
+        assert_eq!(same_entry(&n_before, 1, &n_swapped), Some(0));
+
+        // Renaming the heading above makes the match uncertain.
+        let renamed_h = scan_index(&format!("## 丙\n- [X](https://x) 甲的说明\n\n{sec_b}"));
+        assert_eq!(same_entry(&before, 0, &renamed_h), None);
     }
 
     #[test]

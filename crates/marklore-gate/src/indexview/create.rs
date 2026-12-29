@@ -709,7 +709,8 @@ pub(super) fn insert_new_entry(
         index_list::insert_entry_in_run(&text, title, href, run_idx)
     };
     if let Some(edit) = edit {
-        actions::apply_index_edit(this_ed, edit.text, edit.line, page_op, cx);
+        let focus_line = edit.line;
+        actions::apply_index_edit(this_ed, edit, focus_line, page_op, cx);
     } else {
         cx.notify();
     }

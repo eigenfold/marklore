@@ -1241,6 +1241,91 @@ impl Shell {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_save_as_other(
+        &mut self,
+        editor_id: gpui::EntityId,
+        target: PathBuf,
+        folder: PathBuf,
+        root: Option<PathBuf>,
+        text: String,
+        wrote_disk: bool,
+        saved_id: Option<marklore_core::treeops::FileIdentity>,
+        after: Option<crate::shell::AfterClose>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, bool)> {
+        let cur_ix = self.index_of(editor_id)?;
+        let ed = self.tabs[cur_ix].editor().cloned()?;
+        let old_path = self.tabs[cur_ix].path.clone();
+        let notify_created = |shell: &mut Self, target: &Path, folder: PathBuf, root: &Option<PathBuf>, text: &str, cx: &mut Context<Self>| {
+            if let Some(lib) = shell
+                .library_index
+                .clone()
+                .filter(|_| root.is_some() && crate::treedialogs::should_index_saved_file(target))
+            {
+                lib.update(cx, |l, cx| l.on_file_created(target, text, cx));
+            }
+            if let Some(tree) = shell.tree.as_mut() {
+                tree.relist(Some(vec![folder]), cx);
+            }
+            shell.recent_add(target, cx);
+        };
+        if target != old_path && ed.read(cx).has_unfinished_index_title() {
+            notify_created(self, &target, folder, &root, &text, cx);
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.show_toast(
+                marklore_core::i18n::tf!("已另存副本“{}”；原页的标题尚未写入。", name),
+                false,
+                cx,
+            );
+            return Some((cur_ix, false));
+        }
+        let was_untitled = self.tabs[cur_ix].untitled;
+        let was_shown = self.tabs[cur_ix].nav_target(cx);
+        if matches!(after, Some(crate::shell::AfterClose::Window)) {
+            self.clear_closing_draft(&old_path, was_untitled);
+        }
+        self.tabs[cur_ix].path = target.clone();
+        self.tabs[cur_ix].untitled = false;
+        self.tabs[cur_ix].invalidate_index_heading();
+        let switched_diff = ed.update(cx, |e, cx| {
+            if after.is_some() {
+                e.commit_pending_edits(window, cx);
+            }
+            let was_diff = e.is_diff();
+            e.set_file_path_with_root(target.clone(), root.clone(), cx);
+            if target != old_path {
+                // A copy of an index page: the pages stay the index's own.
+                e.undo.forget_index_effects();
+                if let Some(ix) = &mut e.index_view {
+                    ix.on_document_replaced();
+                }
+            }
+            let switched = was_diff != e.is_diff();
+            e.apply_save_result(&text, wrote_disk.then_some(saved_id.clone()), cx);
+            switched
+        });
+        self.follow_new_target(cur_ix, was_shown, cx);
+        self.tabs[cur_ix].sync_index_heading(cx);
+        self.attach_missing_library_index(&ed, cx);
+        if switched_diff && after.is_none() {
+            self.restore_focus(window, cx);
+        }
+        self.disk.forget(editor_id);
+        notify_created(self, &target, folder, &root, &text, cx);
+        self.follow_active_tree(cx);
+        if let Some(tree) = self.tree.as_mut() {
+            tree.reveal(&target, cx);
+        }
+        self.follow_disk(cx);
+        let draft_unchanged = ed.read(cx).is_all_in(&text);
+        Some((cur_ix, draft_unchanged))
+    }
+
     /// Header slot (Marklore title, action row, recent notes, and library label)
     /// rendered inside `StartContents`'s virtualized list.
     pub(crate) fn render_start_header(

@@ -1973,12 +1973,16 @@ impl crate::shell::Shell {
         if !self.accepting_input() {
             return false;
         }
-        if self.has_pending_save_close() || self.tree_ops_busy() {
+        if self.has_pending_save_close() || self.tree_ops_busy() || self.tree_dialog.is_some() {
             self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
             return false;
         }
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+        if matches!(
+            self.settle_index_titles_before_leaving(window, cx),
+            Some((_, crate::indexview::UnfinishedTitle::Renaming | crate::indexview::UnfinishedTitle::WillRename))
+        ) {
+            self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+            return false;
         }
         let _ = self.flush_session_for_close(cx);
         self.save_window_bounds(window, cx);
@@ -1994,27 +1998,131 @@ impl crate::shell::Shell {
         self.apply_settings(next, window, cx);
     }
 
-    /// The first tab with a title typed on its index page that cannot be written now, and why.
-    pub(crate) fn held_index_title(&self, cx: &gpui::App) -> Option<(crate::tabs::TabId, &'static str)> {
-        self.tabs.iter().find_map(|tab| Some((tab.id, tab.editor()?.read(cx).held_index_title()?)))
+    pub(crate) fn clear_queued_index_title(
+        &mut self,
+        orig: &crate::treedialogs::IndexRenameOrigin,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(ed) = self
+            .tabs
+            .iter()
+            .find(|t| t.editor_id() == Some(orig.editor_id))
+            .and_then(|t| t.editor().cloned())
+        {
+            ed.update(cx, |e, cx| {
+                e.settle_index_rename(orig.input_id, true, false, None, cx);
+            });
+        }
     }
 
-    /// Shows the tab of `held_index_title` and says why it is still open. False when there is none.
-    fn stay_for_index_title(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
-        let Some((id, why)) = self.held_index_title(cx) else { return false };
-        self.close_settings(window, cx);
-        if let Some(ix) = self.index_of_tab(id) {
-            self.activate(ix, window, cx);
+    pub(crate) fn fail_index_rename(
+        &mut self,
+        orig: crate::treedialogs::IndexRenameOrigin,
+        reason: Option<&str>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(msg) = reason {
+            self.show_toast(msg.to_string(), false, cx);
         }
-        self.show_toast(why, false, cx);
-        true
+        let is_active = self.editor().is_some_and(|a| a.entity_id() == orig.editor_id);
+        if let Some(ed) = self
+            .tabs
+            .iter()
+            .find(|t| t.editor_id() == Some(orig.editor_id))
+            .and_then(|t| t.editor().cloned())
+        {
+            ed.update(cx, |e, cx| {
+                e.settle_index_rename(orig.input_id, false, is_active, Some(window), cx);
+            });
+        } else {
+            self.restore_focus_origin(window, cx);
+        }
+    }
+
+    /// The highest-priority unfinished index title across every tab:
+    /// `Renaming` > `WillRename` > `Held` > `Label`.
+    pub(crate) fn any_unfinished_index_title(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<(crate::tabs::TabId, crate::indexview::UnfinishedTitle)> {
+        use crate::indexview::UnfinishedTitle;
+        let rank = |state: UnfinishedTitle| match state {
+            UnfinishedTitle::Renaming => 3u8,
+            UnfinishedTitle::WillRename => 2,
+            UnfinishedTitle::Held(_) => 1,
+            UnfinishedTitle::Label => 0,
+        };
+        let mut best: Option<(crate::tabs::TabId, UnfinishedTitle, u8)> = None;
+        for tab in &self.tabs {
+            let Some(ed) = tab.editor() else { continue };
+            let Some(state) = ed.read(cx).unfinished_index_title() else { continue };
+            let r = rank(state);
+            if best.is_none_or(|(_, _, prev)| r > prev) {
+                best = Some((tab.id, state, r));
+            }
+        }
+        best.map(|(id, state, _)| (id, state))
+    }
+
+    /// Commits pending edits on the active editor and any background tab's index title,
+    /// then reports the highest-priority unfinished index title remaining.
+    pub(crate) fn settle_index_titles_before_leaving(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(crate::tabs::TabId, crate::indexview::UnfinishedTitle)> {
+        let active_id = self.editor().map(|e| e.entity_id());
+        if let Some(editor) = self.editor().cloned() {
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+        }
+        let others: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.editor().cloned())
+            .filter(|ed| Some(ed.entity_id()) != active_id && ed.read(cx).title_edit().is_some())
+            .collect();
+        for ed in others {
+            ed.update(cx, |e, cx| {
+                e.commit_index_inline_edits(window, cx);
+            });
+        }
+        self.any_unfinished_index_title(cx)
+    }
+
+    /// Shows the tab with an unfinished index title (or toasts for a rename under way).
+    /// False when none prevents leaving.
+    fn stay_for_index_title(
+        &mut self,
+        busy_msg: &'static str,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        use crate::indexview::UnfinishedTitle;
+        let Some((id, state)) = self.any_unfinished_index_title(cx) else { return false };
+        match state {
+            UnfinishedTitle::Renaming | UnfinishedTitle::WillRename => {
+                self.close_settings(window, cx);
+                self.show_toast(busy_msg, false, cx);
+                true
+            }
+            UnfinishedTitle::Held(why) => {
+                self.close_settings(window, cx);
+                if let Some(ix) = self.index_of_tab(id) {
+                    self.activate(ix, window, cx);
+                }
+                self.show_toast(why, false, cx);
+                true
+            }
+            UnfinishedTitle::Label => false,
+        }
     }
 
     pub(crate) fn quit_from_pipe(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         if self.disk.closing {
             return;
         }
-        if self.desktop.status.portable_busy || self.has_pending_save_close() || self.tree_ops_busy() {
+        if self.desktop.status.portable_busy || self.has_pending_save_close() || self.tree_ops_busy() || self.tree_dialog.is_some() {
             self.desktop.restore_hidden_window();
             if !self.desktop.dry_run && !crate::appshell::scripted() {
                 window.activate_window();
@@ -2023,13 +2131,18 @@ impl crate::shell::Shell {
             self.request_window_close(window, cx);
             return;
         }
-        let renames = self.editor().is_some_and(|ed| ed.read(cx).index_title_renames_note());
-        if renames || self.held_index_title(cx).is_some() {
+        if matches!(
+            self.any_unfinished_index_title(cx),
+            Some((
+                _,
+                crate::indexview::UnfinishedTitle::Renaming
+                    | crate::indexview::UnfinishedTitle::WillRename
+                    | crate::indexview::UnfinishedTitle::Held(_)
+            ))
+        ) {
             return self.quit_from_tray(window, cx);
         }
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-        }
+        let _ = self.settle_index_titles_before_leaving(window, cx);
         let flush_err = if self.disk.session_on {
             self.flush_session_for_close(cx)
         } else if self.tabs.iter().any(|tab| tab.has_changes(cx)) {
@@ -2089,10 +2202,8 @@ impl crate::shell::Shell {
             return;
         }
         let Some(paths) = portable::paths() else { return };
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-        }
-        if self.stay_for_index_title(window, cx) {
+        let _ = self.settle_index_titles_before_leaving(window, cx);
+        if self.stay_for_index_title(t("文件正在保存，请完成后再切换便携模式"), window, cx) {
             return;
         }
         if let Err(error) = self.flush_session_for_restart(cx) {
@@ -2317,9 +2428,7 @@ impl crate::shell::Shell {
     /// title typed on an index page starts its rename only after this call, so
     /// the restart is decided after that: it waits for a rename under way.
     pub(crate) fn restart_for_update(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-        }
+        let _ = self.settle_index_titles_before_leaving(window, cx);
         cx.defer_in(window, |shell, window, cx| {
             shell.restart_when_saved(window, cx);
         });
@@ -2342,7 +2451,7 @@ impl crate::shell::Shell {
             }
             RestartGate::Proceed => {}
         }
-        if self.stay_for_index_title(window, cx) {
+        if self.stay_for_index_title(t("文件正在保存，请完成后再重新启动"), window, cx) {
             return false;
         }
         if crate::appshell::scripted() && std::env::var_os(RESTART_SCRIPT_ENV).is_none() {

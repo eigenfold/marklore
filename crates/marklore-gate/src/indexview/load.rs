@@ -392,9 +392,8 @@ pub(super) fn folder_entry_row_title(
     folder_name: &str,
     index_heading: Option<&str>,
 ) -> String {
-    let written = entry_title.trim();
-    if !written.is_empty() {
-        return written.to_string();
+    if let Some(written) = index_list::writable_title(entry_title) {
+        return written;
     }
     folder_display_name(folder_name, None, index_heading)
 }
@@ -418,7 +417,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         (l.change_seq(), l.changes_since(seq))
     });
 
-    let (need_scan, scan_changed, mode_changed, fold_changed) = {
+    let (need_scan, scan_changed, mode_changed, fold_changed, nav_size_changed) = {
         let ix = this_ed.index_view.as_mut().unwrap();
         let rev_changed = ix.doc_rev != doc_rev;
         let structure_changed = !ix.list_initialized
@@ -437,22 +436,31 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         } else if rev_changed {
             ix.doc_rev = doc_rev;
         }
-        if ix.layout.replace(layout).is_some_and(|before| before.nav_size != layout.nav_size) {
-            actions::size_name_inputs(ix, layout.ui, cx);
-        }
+        let nav_size_changed = ix
+            .layout
+            .replace(layout)
+            .is_some_and(|before| before.nav_size != layout.nav_size);
         let fold_changed = ix.last_fold_rev != fold_rev;
-        (scan_changed, scan_changed, mode_changed, fold_changed)
+        (scan_changed, scan_changed, mode_changed, fold_changed, nav_size_changed)
     };
+    if nav_size_changed {
+        actions::size_name_inputs(this_ed, layout.ui, cx);
+    }
 
     if need_scan {
         // The rows show what is written, a title being typed stands in the row of its entry.
         let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
-        let ix = this_ed.index_view.as_mut().unwrap();
-        if let Some(te) = &mut ix.title_edit {
+        if let Some(te) = this_ed.title_edit_mut() {
             te.stand_at(te.place_in(&scan), &scan);
         }
-        // Without its entry a field is there only for the words typed into it.
-        ix.title_edit = ix.title_edit.take().filter(|te| te.listed || te.new_title(&te.draft).is_some());
+        // Without its entry a field is there only for the words typed into it or a rename under way.
+        let drop_empty = this_ed
+            .title_edit()
+            .is_some_and(|te| !te.listed && !te.queued && !te.has_typed());
+        if drop_empty {
+            *this_ed.title_edit_slot() = None;
+        }
+        let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;
         ix.mark_dirty();

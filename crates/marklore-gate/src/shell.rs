@@ -1102,11 +1102,21 @@ impl Shell {
     }
 
     pub(super) fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepting_input() || self.has_pending_save_close() || ix >= self.tabs.len() { return; }
+        if !self.accepting_input() || self.has_pending_save_close() || self.tree_dialog.is_some() || ix >= self.tabs.len() { return; }
         let id = self.tabs[ix].id;
         if let Some(ed) = self.tabs[ix].editor().cloned() {
             // A keyboard close can arrive while a field still has focus.
             ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+            if matches!(
+                ed.read(cx).unfinished_index_title(),
+                Some(
+                    crate::indexview::UnfinishedTitle::Renaming
+                        | crate::indexview::UnfinishedTitle::WillRename
+                )
+            ) {
+                self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+                return;
+            }
         }
         let Some(ix) = self.index_of_tab(id) else { return };
         if self.tabs[ix].has_changes(cx) {
@@ -1232,9 +1242,7 @@ impl Shell {
         if self.disk.closing {
             return;
         }
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-        }
+        let _ = self.settle_index_titles_before_leaving(window, cx);
         let _ = self.flush_session_for_close(cx);
         self.save_window_bounds(window, cx);
         self.disk.closing = true;
@@ -1245,7 +1253,7 @@ impl Shell {
             self.show_toast(t("正在迁移数据，完成后重启 Marklore"), false, cx);
             return false;
         }
-        if !self.accepting_input() {
+        if !self.accepting_input() || self.tree_dialog.is_some() {
             return false;
         }
         if self.disk.closing {
@@ -1255,19 +1263,18 @@ impl Shell {
             self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
             return false;
         }
-        let renames = self.editor().is_some_and(|ed| ed.read(cx).index_title_renames_note());
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-        }
-        if renames {
-            // The rename starts after this call and needs the window.
-            self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
-            return false;
-        }
-        if let Some((id, _)) = self.held_index_title(cx) {
-            // A recovery draft has no words of a field, so it is asked about as a closing tab is.
-            self.confirm(id, AfterClose::Window, window, cx);
-            return false;
+        match self.settle_index_titles_before_leaving(window, cx) {
+            Some((_, crate::indexview::UnfinishedTitle::Renaming | crate::indexview::UnfinishedTitle::WillRename)) => {
+                // The rename starts after this call and needs the window.
+                self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+                return false;
+            }
+            Some((id, crate::indexview::UnfinishedTitle::Held(_))) => {
+                // A recovery draft has no words of a field, so it is asked about as a closing tab is.
+                self.confirm(id, AfterClose::Window, window, cx);
+                return false;
+            }
+            Some((_, crate::indexview::UnfinishedTitle::Label)) | None => {}
         }
         let failure = self.flush_session_for_close(cx);
         let dirty = self.tabs.iter().any(|t| t.has_changes(cx));

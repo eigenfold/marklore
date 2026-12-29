@@ -163,8 +163,8 @@ pub(crate) struct TextKey {
     /// What is typed so far and in which field.
     property: Option<(crate::propcard::PropEdit, String, String)>,
     formula: Option<(gpui::EntityId, String)>,
-    /// With what is known of the folder, which says how the title can be written.
-    title: Option<(gpui::EntityId, String, Option<crate::indexview::LoadStatus>)>,
+    /// With what is known of the folder and whether a rename is queued.
+    title: Option<(gpui::EntityId, String, Option<crate::indexview::LoadStatus>, bool)>,
     source: Option<(gpui::EntityId, u64)>,
 }
 
@@ -520,13 +520,25 @@ impl Editor {
         self.marked.is_some()
             || self.prop_card.editing.is_some()
             || self.math_pop.is_some()
-            || self.index_view.as_ref().is_some_and(|ix| ix.has_inline_edit())
+            || self.has_index_inline_edit()
     }
 
     /// A text patch can merge ordinary draft edits, but rebuilding the
     /// document would discard a live input session or its marked range.
     pub(crate) fn has_active_input(&self, cx: &App) -> bool {
         self.has_uncommitted_inline_edit()
+            || self.image_box_typed(cx)
+            || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
+    }
+
+    /// Like `has_active_input`, except a non-queued index title field is allowed
+    /// to survive a confirmed disk reload (it re-matches its entry or moves above the list).
+    pub(crate) fn has_active_input_blocking_reload(&self, cx: &App) -> bool {
+        self.marked.is_some()
+            || self.prop_card.editing.is_some()
+            || self.math_pop.is_some()
+            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
+            || self.title_edit().is_some_and(|te| te.queued)
             || self.image_box_typed(cx)
             || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
     }
@@ -577,7 +589,7 @@ impl Editor {
 
     /// Whether `saved` has everything typed so far, so that closing loses nothing.
     pub(crate) fn is_all_in(&self, saved: &str) -> bool {
-        self.note_text() == saved && self.held_index_title().is_none()
+        self.note_text() == saved && !self.has_unfinished_index_title()
     }
 
     /// Equal keys mean `note_text` and `has_changes` are what they were, a property, formula or
@@ -590,13 +602,14 @@ impl Editor {
             typing: self.has_uncommitted_inline_edit(),
             property: self.prop_card.typed(),
             formula: self.math_pop.as_ref().map(|p| p.typed()),
-            title: self
-                .index_view
-                .as_ref()
-                .and_then(|ix| {
-                    let te = ix.title_edit.as_ref()?;
-                    Some((te.input.entity_id(), te.draft.clone(), ix.folder.as_ref().map(|f| f.status)))
-                }),
+            title: self.title_edit().map(|te| {
+                (
+                    te.input.entity_id(),
+                    te.draft.clone(),
+                    self.index_view.as_ref().and_then(|ix| ix.folder.as_ref()).map(|f| f.status),
+                    te.queued,
+                )
+            }),
             source: self.modes.source.as_ref().map(|s| (s.entity_id(), s.read(cx).edit_revision())),
         }
     }
@@ -1543,6 +1556,7 @@ impl Editor {
                         .child(text),
                 )
             })
+            .children(self.render_unlisted_title(cx))
             .child(div().relative().flex_1().min_h_0().flex().flex_col()
                 .child(div().flex_1().min_h_0().child(src.cached(gpui::StyleRefinement::default().size_full())))
                 .children(entry_probe)

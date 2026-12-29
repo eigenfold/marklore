@@ -1227,6 +1227,9 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let written = writes.len();
     let title_written = writes.iter().any(|w| w.path == target_path);
     let moved = !outcome.moves.is_empty();
+    if let Some(orig) = &origin {
+        this_shell.clear_queued_index_title(orig, cx);
+    }
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
     let recorded_move = applied.recorded_move;
     let move_id = this_shell.tree_queue.last_move_id();
@@ -1553,61 +1556,18 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             if let Some(updated_batch) = updated_undo {
                                 shell.tree_queue.update_last_move_if_matching(last_move_id_snap, updated_batch);
                             }
-                            if let Some(cur_ix) = shell.index_of(editor_id) && let Some(ed) = shell.tabs[cur_ix].editor().cloned() {
-                                let old_path = shell.tabs[cur_ix].path.clone();
-                                let was_untitled = shell.tabs[cur_ix].untitled;
-                                let was_shown = shell.tabs[cur_ix].nav_target(cx);
-                                if matches!(after, Some(crate::shell::AfterClose::Window)) {
-                                    shell.clear_closing_draft(&old_path, was_untitled);
-                                }
-                                shell.tabs[cur_ix].path = target.clone();
-                                shell.tabs[cur_ix].untitled = false;
-                                shell.tabs[cur_ix].invalidate_index_heading();
-                                let switched_diff = ed.update(cx, |e, cx| {
-                                    if after.is_some() {
-                                        e.commit_pending_edits(window, cx);
-                                    }
-                                    let was_diff = e.is_diff();
-                                    e.set_file_path_with_root(target.clone(), root.clone(), cx);
-                                    if target != old_path {
-                                        // A copy of an index page: the pages stay the index's own.
-                                        e.undo.forget_index_effects();
-                                        if let Some(ix) = &mut e.index_view {
-                                            ix.on_document_replaced();
-                                        }
-                                    }
-                                    let switched = was_diff != e.is_diff();
-                                    e.apply_save_result(
-                                        &text,
-                                        wrote_disk.then_some(saved_id.clone()),
-                                        cx,
-                                    );
-                                    switched
-                                });
-                                shell.follow_new_target(cur_ix, was_shown, cx);
-                                shell.tabs[cur_ix].sync_index_heading(cx);
-                                shell.attach_missing_library_index(&ed, cx);
-                                if switched_diff && after.is_none() {
-                                    shell.restore_focus(window, cx);
-                                }
-                                shell.disk.forget(editor_id);
-                                if let Some(lib) = shell
-                                    .library_index
-                                    .clone()
-                                    .filter(|_| root.is_some() && super::should_index_saved_file(&target))
-                                {
-                                    lib.update(cx, |l, cx| {
-                                        l.on_file_created(&target, &text, cx)
-                                    });
-                                }
-                                shell.follow_active_tree(cx);
-                                if let Some(tree) = shell.tree.as_mut() {
-                                    tree.relist(Some(vec![folder]), cx);
-                                    tree.reveal(&target, cx);
-                                }
-                                shell.follow_disk(cx);
-                                shell.recent_add(&target, cx);
-                                let draft_unchanged = ed.read(cx).is_all_in(&text);
+                            if let Some((cur_ix, draft_unchanged)) = shell.finish_save_as_other(
+                                editor_id,
+                                target,
+                                folder,
+                                root,
+                                text,
+                                wrote_disk,
+                                saved_id,
+                                after,
+                                window,
+                                cx,
+                            ) {
                                 finish_after_close(shell, Some(cur_ix), after, draft_unchanged, false, window, cx);
                             } else if closing {
                                 shell.abort_save_close(false, true, window, cx);
@@ -1671,12 +1631,16 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     shell.show_toast(msg, false, cx);
                                 }
                                 shell.open_rename_ask_links(plan, shown, origin, window, cx);
+                            } else if let Some(orig) = origin {
+                                shell.fail_index_rename(orig, Some(t("当前有其他弹窗，未能确认改名")), window, cx);
                             }
                         }
                         Ok(PlanOrCommit::LinksChanged(fresh)) => {
-                            if !shell.tree_dialog.is_some() && !fresh.affected.is_empty() {
+                            if !shell.tree_dialog.is_some() && !fresh.affected.is_empty() && (origin.is_none() || shell.accepting_input()) {
                                 shell.show_toast(t("引用链接已变化，请重新确认"), false, cx);
                                 shell.open_rename_ask_links(fresh, shown, origin, window, cx);
+                            } else if let Some(orig) = origin {
+                                shell.fail_index_rename(orig, Some(t("引用链接已变化，未能完成改名")), window, cx);
                             }
                         }
                         Ok(PlanOrCommit::Committed(plan, outcome, reloads, ai_err)) => {
@@ -1695,7 +1659,12 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                         }
-                        Err(e) => show_batch_error(shell, e, window, cx),
+                        Err(e) => {
+                            show_batch_error(shell, e, window, cx);
+                            if let Some(orig) = origin {
+                                shell.fail_index_rename(orig, None, window, cx);
+                            }
+                        }
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, None, window, cx);
@@ -1706,6 +1675,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
         }
         TreeOpJob::CommitRename { plan, update_links, origin, shown } => {
             let Some(root) = this_shell.tree_root_for(&plan.source).map(Path::to_owned) else {
+                if let Some(orig) = origin {
+                    this_shell.fail_index_rename(orig, Some(t("未能确认文件所在笔记库，未改名")), window, cx);
+                }
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
             };
@@ -1740,10 +1712,13 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 let _ = this.update_in(cx, |shell, window, cx| {
                     match res {
                         Ok((_plan, treeops::CommitRenameOutcome::LinksChanged(fresh), _, _)) => {
-                            shell.show_toast(t("引用链接已变化，请重新确认"), false, cx);
-                            if !fresh.affected.is_empty() {
+                            if !shell.tree_dialog.is_some() && !fresh.affected.is_empty() && (origin.is_none() || shell.accepting_input()) {
+                                shell.show_toast(t("引用链接已变化，请重新确认"), false, cx);
                                 shell.open_rename_ask_links(fresh, shown, origin, window, cx);
+                            } else if let Some(orig) = origin {
+                                shell.fail_index_rename(orig, Some(t("引用链接已变化，未能完成改名")), window, cx);
                             } else {
+                                shell.show_toast(t("引用链接已变化，请重新确认"), false, cx);
                                 cx.notify();
                             }
                         }
@@ -1763,7 +1738,12 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                         }
-                        Err(e) => show_batch_error(shell, e, window, cx),
+                        Err(e) => {
+                            show_batch_error(shell, e, window, cx);
+                            if let Some(orig) = origin {
+                                shell.fail_index_rename(orig, None, window, cx);
+                            }
+                        }
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, None, window, cx);
