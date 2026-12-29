@@ -1027,7 +1027,7 @@ pub fn explicit_folder_index_name(href: &str) -> Option<String> {
 
 /// Whether an entry stands for a folder: it says so (`sub/`), names the index
 /// page of one at any depth (`a/b/_目录.md`), or is a child `is_folder` knows.
-pub fn folder_entry(href: &str, is_folder: impl Fn(&str) -> bool) -> bool {
+pub fn folder_entry(href: &str, mut is_folder: impl FnMut(&str) -> bool) -> bool {
     let LinkTarget { place, path, .. } = LinkTarget::written(href);
     if place != LinkPlace::Relative {
         return false;

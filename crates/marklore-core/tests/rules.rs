@@ -424,9 +424,10 @@ fn index_entries() {
                 let ins_scan = index_list::scan_index(&ins.text);
                 assert_eq!(ins_scan.entries.len(), want.len() + 1, "insert {place:?} {what} [{i}]: {}", ins.text);
                 let ins_idx = ins_scan.entries.iter().position(|e| e.name.as_deref() == Some("ins.md")).unwrap();
-                let want_parent = match place {
-                    index_list::Place::After => entry.parent.and_then(|p| ins.entry_map.map(p)),
-                    index_list::Place::Into => ins.entry_map.map(i),
+                let want_parent = if place == index_list::Place::Into {
+                    ins.entry_map.map(i)
+                } else {
+                    entry.parent.and_then(|p| ins.entry_map.map(p))
                 };
                 assert_eq!(ins_scan.entries[ins_idx].parent, want_parent, "insert {place:?} parent {what} [{i}]: {}", ins.text);
                 assert!(

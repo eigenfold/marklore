@@ -19,7 +19,7 @@ pub(super) fn visible_scan_excerpt_targets(
     nested: bool,
     root_entry_count: usize,
     folded: &HashSet<String>,
-    is_dir: impl Fn(&str) -> bool,
+    mut is_dir: impl FnMut(&str) -> bool,
     title_of: impl Fn(Option<&str>, &str) -> String,
 ) -> HashSet<String> {
     pub(super) fn walk(
@@ -30,12 +30,12 @@ pub(super) fn visible_scan_excerpt_targets(
         nested: bool,
         root_entry_count: usize,
         folded: &HashSet<String>,
-        is_dir: &impl Fn(&str) -> bool,
+        is_dir: &mut impl FnMut(&str) -> bool,
         title_of: &impl Fn(Option<&str>, &str) -> String,
         out: &mut HashSet<String>,
     ) {
         let entry = &scan.entries[i];
-        let is_folder = index_list::folder_entry(&entry.href, is_dir);
+        let is_folder = index_list::folder_entry(&entry.href, &mut *is_dir);
         if !is_folder && entry.rest.trim().is_empty() {
             if let Some(name) = &entry.name {
                 out.insert(name.to_lowercase());
@@ -83,7 +83,7 @@ pub(super) fn visible_scan_excerpt_targets(
                 nested,
                 root_entry_count.max(total),
                 folded,
-                &is_dir,
+                &mut is_dir,
                 &title_of,
                 &mut out,
             );
