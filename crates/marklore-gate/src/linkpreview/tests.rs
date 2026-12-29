@@ -2711,7 +2711,9 @@ mod suite {
         {
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
-            let text = format!("```mermaid\ngraph TD\nA-->B\n```\n\n{}", "a paragraph\n\n".repeat(80));
+            // Text first: a diagram that grows as the first block on screen moves the
+            // page by itself, to keep the text below it in place.
+            let text = format!("before\n\n```mermaid\ngraph TD\nA-->B\n```\n\n{}", "a paragraph\n\n".repeat(80));
             let sp = settings_path.clone();
             let (ed, vcx) = cx.add_window_view(move |_, cx| {
                 let mut style = crate::editor::state_tests::test_style();
@@ -2738,7 +2740,7 @@ mod suite {
             let (spot, block_id, top0) = vcx.update(|_, cx| {
                 let e = ed.read(cx);
                 let b = e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| *b).expect("diagram body");
-                let id = e.doc.node(&TextPath::top(0)).and_then(Block::id).expect("diagram block id");
+                let id = e.doc.node(&TextPath::top(1)).and_then(Block::id).expect("diagram block id");
                 (b.center(), id, list_top(&e.list))
             });
             for (label, delta) in [("touchpad", touchpad), ("sideways", sideways)] {

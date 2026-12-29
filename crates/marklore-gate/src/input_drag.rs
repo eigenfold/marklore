@@ -678,9 +678,14 @@ mod tests {
             }
             cx.simulate_mouse_up(out, Left, Modifiers::default());
             cx.run_until_parked();
-            draw_frame(cx, 32);
-            assert_eq!(item_top(cx), after, "{mode:?}: no scroll after mouse up");
-            assert_eq!(draw_frame(cx, 32), 0, "{mode:?}: no further frame after mouse up");
+            // Other parts may still ask for a frame of their own (reading ahead does
+            // once), but the frames end and none of them scrolls.
+            let settled = (0..10).any(|_| {
+                let ran = draw_frame(cx, 32);
+                assert_eq!(item_top(cx), after, "{mode:?}: no scroll after mouse up");
+                ran == 0
+            });
+            assert!(settled, "{mode:?}: frames go on after mouse up");
             before - after
         }
 
