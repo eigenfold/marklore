@@ -1677,7 +1677,7 @@ mod suite {
         assert_eq!(stream.decoded_frame_count(), 1);
 
         // Bring into view: starts playing and advances.
-        window.update(&mut cx, |v, w, cx| { v.visible = true; w.draw(cx).clear(cx); }).unwrap();
+        window.update(&mut cx, |v, _, cx| { v.visible = true; cx.notify(); }).unwrap();
         drain_anim_tasks(&mut cx);
         cx.executor().advance_clock(Duration::from_millis(100));
         drain_anim_tasks(&mut cx);
