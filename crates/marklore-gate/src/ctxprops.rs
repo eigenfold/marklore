@@ -460,6 +460,7 @@ impl Editor {
     /// before the change). What was in a block that went ends; the caret goes
     /// to the first text.
     fn shift_block_places(&mut self, old_ids: &[marklore_core::BlockId]) {
+        let diagram = self.drag_state_mut().diagram_open.take();
         let block = |b: usize| old_ids.get(b).and_then(|&id| self.doc.block_index(id));
         let path = |p: TextPath| Some(TextPath { block: block(p.block)?, ..p });
         let caret = |c: Caret| Some(Caret { path: path(c.path)?, at: c.at });
@@ -473,8 +474,7 @@ impl Editor {
         self.quote_gap = self.quote_gap.and_then(|(b, side)| Some((block(b)?, side)));
         self.block_gap = self.block_gap.take().and_then(|(p, side)| Some((path(p)?, side)));
         self.math_edit.open = self.math_edit.open.take().and_then(path);
-        let diagram = self.drag_state_mut().diagram_open.take().and_then(path);
-        self.drag_state_mut().diagram_open = diagram;
+        let diagram = diagram.and_then(path);
         self.pressed = self.pressed.take().and_then(|mut r| {
             r.start = caret(r.start)?;
             r.end = caret(r.end)?;
@@ -484,6 +484,7 @@ impl Editor {
             rect.table = path(rect.table)?;
             Some(rect)
         });
+        self.drag_state_mut().diagram_open = diagram;
     }
 
     /// Takes the front-matter block away, as part of the last undo step, and

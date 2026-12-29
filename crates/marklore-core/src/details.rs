@@ -1346,7 +1346,11 @@ Body.
         assert_eq!(b.save(), crlf);
         let shape = |d: &Document| {
             let v: Vec<_> = d.blocks.iter().map(|s| s.block.clone()).collect();
-            format!("{v:?}").replace("\\r", "")
+            // The numbers of the folds are never the same in two notes.
+            let text = format!("{v:?}").replace("\\r", "");
+            let mut parts = text.split("BlockId(");
+            let first = parts.next().unwrap_or_default().to_string();
+            parts.fold(first, |out, part| out + part.trim_start_matches(|c: char| c.is_ascii_digit()))
         };
         assert_eq!(shape(&a), shape(&b));
         let Block::Details { fold, children } = &b.blocks[1].block else {

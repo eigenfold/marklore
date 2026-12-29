@@ -1459,7 +1459,13 @@ mod tests {
             ),
         ];
         for (a, b) in samples {
-            assert_ne!(a.id(), b.id());
+            // A quote has no number of its own, what stands in it has.
+            let own = |b: &Block| match b {
+                Block::Quote(children) => children[0].id(),
+                b => b.id(),
+            };
+            assert!(own(&a).is_some());
+            assert_ne!(own(&a), own(&b));
             assert_eq!(a, b);
             assert_eq!(hash_of(&a), hash_of(&b));
             assert_eq!(write_block(&a), write_block(&b));
