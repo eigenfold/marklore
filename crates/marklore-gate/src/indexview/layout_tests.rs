@@ -867,6 +867,8 @@ mod suite {
             });
         });
         vcx.run_until_parked();
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(window, cx)));
+        vcx.run_until_parked();
         vcx.update(|window, cx| {
             let te = ed.read(cx).title_edit().expect("field restored after failure");
             assert!(!te.queued);
@@ -897,9 +899,10 @@ mod suite {
         let mut cx = TestAppContext::single();
         let (root, shell, ed, vcx) =
             open_index_shell(&mut cx, "save-as-ext-rename", &[("_目录.md", INITIAL)], true);
-        let file = root.join("_目录.md");
-        let copy = root.join("copy.md");
-        let renamed = root.join("notes.md");
+        // Paths in the spelling the tab holds.
+        let file = vcx.update(|_, cx| shell.read(cx).tabs[0].path.clone());
+        let copy = file.with_file_name("copy.md");
+        let renamed = file.with_file_name("notes.md");
 
         // Save As while a listed title is open writes the written text to copy.md and keeps the original tab.
         type_title(vcx, &ed, "Note001");
@@ -912,7 +915,7 @@ mod suite {
         });
 
         // Save As while an unlisted title is open also leaves the tab and draft intact.
-        let copy2 = root.join("copy2.md");
+        let copy2 = file.with_file_name("copy2.md");
         reload_via_conflict_bar(vcx, &shell, &ed, &file, "- [Note000](n000.md)\n");
         vcx.update(|window, cx| shell.update(cx, |s, cx| s.enqueue_save_as_to(0, &copy2, None, None, window, cx)));
         vcx.run_until_parked();
