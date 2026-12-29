@@ -2225,8 +2225,10 @@ mod tests {
         std::fs::write(folder.join("_目录.md"), &index).unwrap();
         let _ = treeops::take_folder_reads();
         let rows = folder_data(&folder).unwrap().rows;
-        assert_eq!(rows.len(), 30);
-        assert!(rows.iter().all(|r| matches!(r.kind, Kind::Note(_))));
+        // The folder itself is in no entry: it stands in the group behind them.
+        assert_eq!(rows.len(), 31);
+        assert!(rows[..30].iter().all(|r| matches!(r.kind, Kind::Note(_))));
+        assert_eq!(rows[30].kind, Kind::Group);
         // Root `F` and child `Sub` are each listed at most once through `Listings`.
         assert!(treeops::take_folder_reads() <= 2);
 

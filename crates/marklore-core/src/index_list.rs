@@ -1582,16 +1582,52 @@ fn placement(scan: &IndexScan, goal: &IndexListEntry, place: Place) -> Spot {
 struct LineBuf {
     text: String,
     eol: String,
+    /// The line an entry begins on.
+    entry: bool,
 }
 
 fn copy_lines(scan: &IndexScan) -> Vec<LineBuf> {
-    scan.lines
+    let mut lines: Vec<LineBuf> = scan
+        .lines
         .iter()
         .map(|l| LineBuf {
             text: l.text.clone(),
             eol: l.eol.clone(),
+            entry: false,
         })
-        .collect()
+        .collect();
+    for e in &scan.entries {
+        lines[e.line].entry = true;
+    }
+    lines
+}
+
+/// The columns an entry line's marker and its text begin at.
+fn entry_columns(text: &str) -> (usize, usize) {
+    let blank = |c: char| c == ' ' || c == '\t';
+    let rest = text.trim_start_matches(blank);
+    let lead = text.len() - rest.len();
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = rest.get(1..).unwrap_or("").trim_start_matches(blank);
+    (column_after(0, &text[..lead]), column_after(0, &text[..text.len() - rest.len()]))
+}
+
+/// A numbered list right under the text of the item it stands in has to begin
+/// with 1; with another number its first line is more of that text and no
+/// entry. The entry that comes first there gets that number, as wide as its old one.
+fn begin_lists_with_one(lines: &mut [LineBuf]) {
+    for k in 1..lines.len() {
+        let text = &lines[k].text;
+        let from = text.len() - text.trim_start().len();
+        let digits = text[from..].bytes().take_while(u8::is_ascii_digit).count();
+        if !lines[k].entry || digits == 0 || number_of(&text[from..]) == 1 {
+            continue;
+        }
+        let above = lines[..k].iter().rev().take_while(|l| !l.text.trim().is_empty()).find(|l| l.entry);
+        if above.is_some_and(|above| entry_columns(text).0 >= entry_columns(&above.text).1) {
+            lines[k].text.replace_range(from..from + digits, &format!("{:0digits$}", 1));
+        }
+    }
 }
 
 pub fn difference(a: &str, b: &str) -> Option<TextChange> {
@@ -1629,6 +1665,7 @@ fn finish(
     line: Option<usize>,
     entry_map: EntryMap,
 ) -> Option<IndexEdit> {
+    begin_lists_with_one(&mut lines);
     let len = lines.len();
     for line_item in lines.iter_mut().take(len.saturating_sub(1)) {
         if line_item.eol.is_empty() {
@@ -1811,10 +1848,12 @@ fn insert_entry_impl(
                 lines.push(LineBuf {
                     text: String::new(),
                     eol: String::new(),
+                    entry: false,
                 });
                 lines.push(LineBuf {
                     text: String::new(),
                     eol: String::new(),
+                    entry: false,
                 });
             } else if lines.len() > 1 && !lines[lines.len() - 2].text.trim().is_empty() {
                 let pos = lines.len() - 1;
@@ -1823,6 +1862,7 @@ fn insert_entry_impl(
                     LineBuf {
                         text: String::new(),
                         eol: String::new(),
+                        entry: false,
                     },
                 );
             }
@@ -1833,6 +1873,7 @@ fn insert_entry_impl(
             LineBuf {
                 text: format!("- {link}"),
                 eol: String::new(),
+                entry: true,
             },
         );
         let inserted_at = scan.entries.iter().filter(|e| e.line < at).count();
@@ -1850,6 +1891,7 @@ fn insert_entry_impl(
         LineBuf {
             text: format!("{}{}{}{}", spot.lead, spot.marker, spot.gap, link),
             eol: String::new(),
+            entry: true,
         },
     );
     let inserted_at = scan.entries.iter().filter(|e| e.line < spot.at).count();
@@ -3029,15 +3071,15 @@ mod tests {
             indent_entry(four, at(four, "C")).unwrap().text,
             "- [A](A.md)\n    - [A1](A1.md)\n- [B](B.md)\n  - [C](C.md)\n"
         );
-        let tab_parent = "\t- [B](B.md)\n\t- [C](C.md)\n";
+        let tab_parent = "- [A](A.md)\n\t- [B](B.md)\n\t- [C](C.md)\n";
         assert_eq!(
             indent_entry(tab_parent, at(tab_parent, "C")).unwrap().text,
-            "\t- [B](B.md)\n\t  - [C](C.md)\n"
+            "- [A](A.md)\n\t- [B](B.md)\n\t  - [C](C.md)\n"
         );
-        let tab_marker_parent = "\t-\t[B](B.md)\n\t- [C](C.md)\n";
+        let tab_marker_parent = "- [A](A.md)\n\t-\t[B](B.md)\n\t- [C](C.md)\n";
         assert_eq!(
             indent_entry(tab_marker_parent, at(tab_marker_parent, "C")).unwrap().text,
-            "\t-\t[B](B.md)\n\t\t- [C](C.md)\n"
+            "- [A](A.md)\n\t-\t[B](B.md)\n\t\t- [C](C.md)\n"
         );
     }
 
