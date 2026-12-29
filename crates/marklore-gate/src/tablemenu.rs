@@ -667,6 +667,7 @@ mod tests {
         });
         vcx.update(|w, cx| {
             ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
                 e.open_raw_block(TextPath::top(1), w, cx);
                 let raw_id = e.doc.open_raw_block_id();
                 assert!(raw_id.is_some());
