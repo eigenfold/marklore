@@ -356,6 +356,10 @@ gpui-fast crates goes with them.
   frame ends, and only then is it marked as not to be drawn again; a copy that
   is undone no longer leaves that mark, or a wrong entry, behind. Drop it when
   the crates move to an upstream main that has it.
+- `src/window.rs` `Window::painted_quads`, `Window::painted_underlines`
+  (marklore, tests only): also give what is drawn inside rounded clips, which
+  has a scene of its own; a test that counted only the root took a drawn table
+  or picture for a missing one.
 
 ## Dropped in the 0.1.24 rebase
 

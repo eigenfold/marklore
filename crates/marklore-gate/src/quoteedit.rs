@@ -54,6 +54,18 @@ pub(crate) enum PointerTarget {
     AfterAtom(TextPath),
 }
 
+pub(crate) enum DragTarget {
+    Place(PointerTarget),
+    Cells(TextPath),
+}
+
+impl PointerTarget {
+    fn text_at(path: &TextPath, bounds: &Bounds<Pixels>, lay: &crate::textblock::BlockLayout, pos: gpui::Point<Pixels>) -> Self {
+        let (at, upstream) = lay.hit_for(pos - bounds.origin);
+        Self::Text(Caret { path: path.clone(), at }, upstream)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct HitEpoch {
     doc_rev: u64,
@@ -1337,18 +1349,35 @@ impl Editor {
         self.hit_in_code_frame(resolve_target_from_items(&text_items, &atom_items, pos), pos)
     }
 
-    pub(crate) fn apply_drag_target(&mut self, target: PointerTarget, cx: &mut Context<Self>) {
+    pub(crate) fn resolve_drag_target(&self, pos: gpui::Point<Pixels>, crossed_cell: bool) -> Option<DragTarget> {
+        if let Some(press) = &self.cells.press {
+            let cell = self.drag_cell_at(press, pos);
+            if crossed_cell || cell.as_ref().is_some_and(|p| p != press) {
+                let table = TextPath { cell: None, ..press.clone() };
+                return cell.or_else(|| self.nearest_cell_in(&table, pos)).map(DragTarget::Cells);
+            }
+            // The press confines a text drag to this layout. hit_for already
+            // uses the first/last line in the space above/below the text.
+            let (bounds, lay) = self.painted.get(press)?;
+            return Some(DragTarget::Place(PointerTarget::text_at(press, bounds, lay, pos)));
+        }
+        self.resolve_pointer_target(pos, true).map(DragTarget::Place)
+    }
+
+    fn apply_drag_target(&mut self, target: DragTarget, cx: &mut Context<Self>) {
+        use DragTarget::{Cells, Place};
         match target {
-            PointerTarget::Text(caret, upstream) => {
+            Cells(path) => self.drag_over_cell(&path, cx),
+            Place(PointerTarget::Text(caret, upstream)) => {
                 self.drag_caret(caret, upstream, cx);
             }
-            PointerTarget::Atom(path) => {
+            Place(PointerTarget::Atom(path)) => {
                 self.drag_over_block(&path, cx);
             }
-            PointerTarget::BeforeAtom(path) => {
+            Place(PointerTarget::BeforeAtom(path)) => {
                 self.drag_atom_edge(&path, true, false, cx);
             }
-            PointerTarget::AfterAtom(path) => {
+            Place(PointerTarget::AfterAtom(path)) => {
                 self.drag_atom_edge(&path, false, true, cx);
             }
         }
@@ -1411,21 +1440,19 @@ impl Editor {
             self.apply_pointer_drag_at(pos, false, cx);
             return;
         }
-        // Once another cell has been entered, returning to the press selects
-        // that cell as a rectangle, even if both moves precede the same draw.
-        let mut crossed_cell = self.drag_state().before_draw.as_ref()
-            .is_some_and(|m| m.rev == self.doc_rev() && m.crossed_cell);
-        if !crossed_cell && self.cells.sel.is_none() && self.cells.press.is_some() {
-            self.sync_cached_hit_positions();
-            if let Some(p) = &self.cells.press
-                && let Some((table, r, c)) = self.table_hits.cell_at(pos)
-            {
-                crossed_cell = p.block == table.block && p.steps == table.steps && p.cell != Some((r, c));
-            }
-        }
-        let before_keys = self.drag_state_mut().before_draw.take().map(|m| m.before_keys)
+        let pending = self.drag_state_mut().before_draw.take();
+        let crossed_cell = pending.as_ref().is_some_and(|m| m.rev == self.doc_rev() && self.crossed_cell(m));
+        let before_keys = pending.map(|m| m.before_keys)
             .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag_move, window, cx));
         self.drag_state_mut().before_draw = Some(DragMove { rev: self.doc_rev(), pos, crossed_cell, before_keys });
+    }
+
+    /// Only a superseded move needs a separate boundary check. A crossing
+    /// followed by a return before paint still selects the pressed cell.
+    fn crossed_cell(&self, m: &DragMove) -> bool {
+        m.crossed_cell || (self.cells.sel.is_none() && self.cells.press.as_ref().is_some_and(|press| {
+            self.drag_cell_at(press, m.pos).is_some_and(|p| p != *press)
+        }))
     }
 
     pub(crate) fn flush_drag_move(&mut self, cx: &mut Context<Self>) {
@@ -1457,7 +1484,8 @@ impl Editor {
                 position: ev.position, pressed_button: Some(ev.button), modifiers: ev.modifiers,
             }, cx);
             if pending.as_ref().is_none_or(|m| m.rev == self.doc_rev()) {
-                self.apply_pointer_drag_at(ev.position, pending.is_some_and(|m| m.crossed_cell), cx);
+                let crossed = pending.is_some_and(|m| m.crossed_cell || (m.pos != ev.position && self.crossed_cell(&m)));
+                self.apply_pointer_drag_at(ev.position, crossed, cx);
             }
         }
         self.release(window, cx);
@@ -1475,34 +1503,12 @@ impl Editor {
         }
         self.sync_cached_hit_positions();
         self.promote_gap_drag_if_needed(pos, cx);
-        if let Some(press) = self.cells.press.clone() {
-            let press_table = TextPath { cell: None, ..press.clone() };
-            if let Some((table, r, c)) = self.table_hits.cell_at(pos)
-                && table == press_table
-            {
-                let cell_path = TextPath { cell: Some((r, c)), ..table };
-                if cell_path != press || crossed_cell || self.cells.sel.is_some() {
-                    self.drag_over_cell(&cell_path, cx);
-                    return;
-                }
-            } else if crossed_cell || self.cells.sel.is_some() {
-                if let Some(cell_path) = self.nearest_cell_in(&press_table, pos) {
-                    self.drag_over_cell(&cell_path, cx);
-                }
-                return;
-            }
-            if let Some((bounds, lay)) = self.painted.get(&press) {
-                let local = pos - bounds.origin;
-                let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
-                let (at, upstream) = lay.hit_for(point(local.x, y));
-                self.drag_caret(Caret { path: press, at }, upstream, cx);
-            }
+        if self.cells.sel.is_some() && self.cells.press.is_none() {
             return;
         }
-        if self.cells.sel.is_some() {
-            return;
-        }
-        if let Some(target) = self.resolve_pointer_target(pos, true) {
+        if let Some(target) = self.resolve_drag_target(pos, crossed_cell || self.cells.sel.is_some()) {
+            #[cfg(all(windows, feature = "shot"))]
+            crate::script::latency::drag_applied(cx.entity_id(), pos);
             self.apply_drag_target(target, cx);
         }
     }
@@ -2454,8 +2460,7 @@ pub(crate) fn resolve_target_from_items<P: std::borrow::Borrow<TextPath> + Ord>(
                 .then_with(|| a.0.cmp(&b.0))
         })
     {
-        let (at, upstream) = lay.hit_for(pos - b.origin);
-        return Some(PointerTarget::Text(Caret { path: p.borrow().clone(), at }, upstream));
+        return Some(PointerTarget::text_at(p.borrow(), b, lay, pos));
     }
 
     if let Some((p, _)) = atom_items

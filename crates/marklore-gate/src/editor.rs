@@ -1885,7 +1885,8 @@ impl Editor {
                 }
             }
         }
-        if was_dragging && self.sel().is_some() {
+        // Restore note hover even after returning to the press or selecting cells.
+        if was_dragging {
             cx.notify();
         }
     }

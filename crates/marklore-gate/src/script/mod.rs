@@ -102,7 +102,7 @@ mod film;
 mod findsource;
 mod fonts;
 mod indexview;
-mod latency;
+pub(crate) mod latency;
 mod media;
 mod mem;
 mod motion;

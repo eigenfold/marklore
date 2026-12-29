@@ -558,7 +558,9 @@ impl Document {
     /// editing (they close as text blocks do once the caret leaves). Each
     /// table is looked up once.
     pub fn open_cells(&self, block: usize) -> Vec<TextPath> {
-        if !self.blocks.get(block).is_some_and(|e| has_tables(&e.block)) {
+        // Only a retained tree can hold source marks. A caret move in an
+        // ordinary note need not enumerate the places of each nearby table.
+        if self.cell_trees.is_empty() || !self.blocks.get(block).is_some_and(|e| has_tables(&e.block)) {
             return Vec::new();
         }
         let places: Vec<TextPath> = self.places_in(block).into_iter().filter(|p| p.cell.is_some()).collect();
@@ -1306,6 +1308,15 @@ mod tests {
         assert!(doc.open_cells(0).is_empty());
         assert_eq!(doc.flat(&p).unwrap().atoms, vec![Inline::math("p|q|r")]);
         assert_eq!(doc.save(), "| a | b |\n| - | - |\n| $p|q|r$ xz | y |\n");
+    }
+
+    #[test]
+    fn looking_for_open_formulas_skips_tables_without_live_trees() {
+        let doc = Document::open(NOTE);
+        let table = cell(&doc, 0, 1, 0).block;
+        table_reads::take();
+        assert!(doc.open_cells(table).is_empty());
+        assert_eq!(table_reads::take(), 0);
     }
 
     #[test]

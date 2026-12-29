@@ -2634,6 +2634,8 @@ impl Element for TextBlock {
                 }
             }
         }
+        #[cfg(all(windows, feature = "shot"))]
+        let mut selection_edge = None;
         if let Some(r) = selected.as_ref().filter(|r| r.start < r.end.min(layout.len())) {
             // This block's part of the selection (it may run on over others).
             let end = r.end.min(layout.len());
@@ -2645,7 +2647,17 @@ impl Element for TextBlock {
             };
             let accent = crate::theme::palette().accent;
             let fill_col = if is_picked_formula { Hsla { a: 0.12, ..accent } } else { self.style.selection };
-            for b in layout.rects(r.start..end) {
+            let rects = layout.rects(r.start..end);
+            #[cfg(all(windows, feature = "shot"))]
+            if active {
+                // The end of the fill at a wrap may be on the preceding line.
+                selection_edge = if caret_at == r.start {
+                    rects.first().copied()
+                } else {
+                    rects.last().copied().map(|mut b| { b.origin.x = b.right(); b })
+                }.map(|mut b| { b.size.width = px(0.0); b });
+            }
+            for b in rects {
                 crate::quoteedit::paint_atom_sel_quad(
                     Bounds { origin: bounds.origin + b.origin, size: b.size },
                     visual,
@@ -2654,6 +2666,14 @@ impl Element for TextBlock {
                     window,
                 );
             }
+        }
+        #[cfg(all(windows, feature = "shot"))]
+        if active && self.editor.read(cx).cells.sel.is_none() {
+            crate::script::latency::painted_head(self.editor.entity_id(), || {
+                let mut end = selection_edge.unwrap_or_else(|| layout.caret_rect(caret_at, upstream));
+                end.origin = bounds.origin + end.origin;
+                (crate::script::latency::Head::Text(Caret { path: self.path.clone(), at: caret_at }), end, selected.is_some())
+            });
         }
         for (spans, is_current) in &find_hits {
             let bg = if *is_current { crate::find::current_match_bg() } else { crate::find::match_bg() };
