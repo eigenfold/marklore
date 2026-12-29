@@ -46,6 +46,13 @@ impl TreeWriteQueue {
         self.active.is_some() || !self.queue.is_empty()
     }
 
+    /// For a script: whether the queue waits for the person, who has to
+    /// answer the open dialog before anything goes on.
+    #[cfg(feature = "shot")]
+    pub(crate) fn is_asking(&self) -> bool {
+        matches!(self.active, Some(Active::Asking { .. }))
+    }
+
     pub(crate) fn begin_pick(&mut self, id: gpui::EntityId) -> bool {
         self.picking.insert(id)
     }
