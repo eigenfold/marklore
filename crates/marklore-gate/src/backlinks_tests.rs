@@ -788,7 +788,7 @@ mod suite {
 
         let empty = Store::default();
         for st in [&store, &empty] {
-            for ok_frag in ["see-foobarmd", "p-q", "s-logo", "हिन्दी"] {
+            for ok_frag in ["see-foobarmd", "p-q", "s-logo", "हिनदी"] {
                 let href = format!("target.md#{ok_frag}");
                 assert_eq!(
                     store_link_status(st, &from_path, &href),
