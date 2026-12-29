@@ -12,16 +12,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-#[cfg(feature = "shot")]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(feature = "shot")]
-static EDITOR_RENDER_COUNT: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static EDITOR_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(feature = "shot")]
 pub(crate) fn editor_render_count() -> u64 {
-    EDITOR_RENDER_COUNT.load(Ordering::Relaxed)
+    EDITOR_RENDER_COUNT.get()
 }
 
 use gpui::prelude::*;
@@ -595,7 +595,7 @@ impl Editor {
     /// where the caret or find went, and updates the outline's fold buttons.
     pub(crate) fn prepare_folds(&mut self, window: &mut Window, cx: &mut App) -> bool {
         #[cfg(feature = "shot")]
-        EDITOR_RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
+        EDITOR_RENDER_COUNT.set(EDITOR_RENDER_COUNT.get() + 1);
         let owner = window.current_view();
         self.modes.folds.set_owner_id(owner);
         let scroll_top_ix = if motion::fold_has_active(owner) {

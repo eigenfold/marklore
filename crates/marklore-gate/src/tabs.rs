@@ -81,11 +81,13 @@ pub(crate) fn shot_topbar_bounds() -> TopbarShotBounds {
 }
 
 #[cfg(feature = "shot")]
-static TAB_STRIP_RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static TAB_STRIP_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(feature = "shot")]
 pub(crate) fn tab_strip_render_count() -> u64 {
-    TAB_STRIP_RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    TAB_STRIP_RENDER_COUNT.get()
 }
 
 #[cfg(feature = "shot")]
@@ -1777,7 +1779,7 @@ impl TabStripView {
 impl Render for TabStripView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "shot")]
-        TAB_STRIP_RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TAB_STRIP_RENDER_COUNT.set(TAB_STRIP_RENDER_COUNT.get() + 1);
         let Some(shell_ent) = self.shell.upgrade() else {
             return div().into_any_element();
         };

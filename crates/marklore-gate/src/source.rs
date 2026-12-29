@@ -48,11 +48,13 @@ pub(crate) fn source_shape_count() -> u64 {
 }
 
 #[cfg(feature = "shot")]
-static SOURCE_RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static SOURCE_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(feature = "shot")]
 pub(crate) fn source_render_count() -> u64 {
-    SOURCE_RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    SOURCE_RENDER_COUNT.get()
 }
 
 /// A number above all earlier ones, for a note's find bar that moves to a
@@ -2035,7 +2037,7 @@ impl Element for SourceLine {
 impl Render for SourceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "shot")]
-        SOURCE_RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SOURCE_RENDER_COUNT.set(SOURCE_RENDER_COUNT.get() + 1);
         if self.leave_subs.is_none() {
             let focus = self.focus.clone();
             let blur = cx.on_blur(&focus, window, |v, window, cx| {

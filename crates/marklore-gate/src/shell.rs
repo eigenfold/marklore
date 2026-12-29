@@ -2337,17 +2337,19 @@ impl Shell {
 }
 
 #[cfg(feature = "shot")]
-static SHELL_RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static SHELL_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(feature = "shot")]
 pub(crate) fn shell_render_count() -> u64 {
-    SHELL_RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    SHELL_RENDER_COUNT.get()
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "shot")]
-        SHELL_RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SHELL_RENDER_COUNT.set(SHELL_RENDER_COUNT.get() + 1);
         self.sync_ai_marks_on_render(cx);
         self.sync_window_title(window);
         let p = crate::theme::palette();
