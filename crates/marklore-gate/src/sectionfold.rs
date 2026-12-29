@@ -2462,7 +2462,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     size,
                     ed.style.line_height,
                     f32::from(block_w),
-                    &|p, src| crate::rawdraw::codetoolbar::code_drawn_height_cap(ed, ed_id, p, src, size),
+                    &|path, block| ed.code_look(path, block),
                 );
                 Some((el, place.space_above + body_h))
             };
