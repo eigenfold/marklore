@@ -1396,6 +1396,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast_image_resize"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12dd43e5011e8d8411a3215a0d57a2ec5c68282fb90eb5d7221fab0113442174"
+dependencies = [
+ "cfg-if",
+ "num-traits",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3013,6 +3024,7 @@ dependencies = [
 name = "marklore-gate"
 version = "0.7.0-preview.4"
 dependencies = [
+ "fast_image_resize",
  "flate2",
  "gpui-fast",
  "gpui-fast-platform",

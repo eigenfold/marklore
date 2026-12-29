@@ -522,39 +522,18 @@ pub(crate) fn resize_bgra_u8(
     dst_w: u32,
     dst_h: u32,
 ) -> Option<image::RgbaImage> {
-    use image::imageops::{FilterType, resize};
+    use fast_image_resize::images::{Image, ImageRef};
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
-    // GPUI uses straight BGRA. Premultiply in u8 during filtering so transparent
-    // edges do not bleed hidden colors without allocating a 4x f32 staging buffer.
-    let mut premul = Vec::with_capacity(bytes.len());
-    for p in bytes.chunks_exact(4) {
-        let a = u16::from(p[3]);
-        if a == 255 {
-            premul.extend_from_slice(p);
-        } else if a == 0 {
-            premul.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            let mul = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
-            premul.extend_from_slice(&[mul(p[0]), mul(p[1]), mul(p[2]), p[3]]);
-        }
-    }
-    let source = image::RgbaImage::from_raw(src_w, src_h, premul)?;
-    let mut resized = resize(&source, dst_w, dst_h, FilterType::Lanczos3);
-    for p in resized.chunks_exact_mut(4) {
-        let a = p[3];
-        if a == 0 {
-            p[0] = 0;
-            p[1] = 0;
-            p[2] = 0;
-        } else if a < 255 {
-            let a16 = u16::from(a);
-            let half = a16 / 2;
-            p[0] = ((u16::from(p[0]) * 255 + half) / a16).min(255) as u8;
-            p[1] = ((u16::from(p[1]) * 255 + half) / a16).min(255) as u8;
-            p[2] = ((u16::from(p[2]) * 255 + half) / a16).min(255) as u8;
-        }
-    }
-    Some(resized)
+    // GPUI uses straight BGRA; `use_alpha` filters it premultiplied, so
+    // transparent edges do not bleed hidden colors.
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+        .use_alpha(true);
+    let source = ImageRef::new(src_w, src_h, bytes, PixelType::U8x4).ok()?;
+    let mut resized = Image::new(dst_w, dst_h, PixelType::U8x4);
+    Resizer::new().resize(&source, &mut resized, &options).ok()?;
+    image::RgbaImage::from_raw(dst_w, dst_h, resized.into_vec())
 }
 
 pub(super) fn downsample(image: &RenderImage, width: u32, height: u32) -> Option<Arc<RenderImage>> {

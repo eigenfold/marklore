@@ -30,6 +30,7 @@ marklore-math = { path = "../marklore-math" }
 ondine-compiler = { path = "../../vendor/ondine-compiler" }
 ratex-katex-fonts.workspace = true
 image = { version = "0.25.1", default-features = false }
+fast_image_resize = { version = "6", features = ["only_u8x4"] }
 flate2 = "1"
 log = "0.4"
 # L9: built on vendored gpui-fast.
