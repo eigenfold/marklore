@@ -176,6 +176,7 @@ pub struct PreviewLoaded {
     pub list: ListState,
     pub user_scrolled: Cell<bool>,
     pub is_footnote_preview: bool,
+    pub footnote_preview_num: Option<usize>,
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
     /// Where the pointer was last seen in this drag.
     drag_pos: Cell<Point<Pixels>>,
@@ -517,7 +518,11 @@ impl PreviewLoaded {
     /// last one for the definition of a footnote.
     fn target_row(&self) -> Option<usize> {
         let block = self.target_block?;
-        if !self.is_footnote_preview && self.footnotes.entry_by_def_block(block).is_some() {
+        let has_def = self.target_path.as_ref().map_or_else(
+            || self.footnotes.entry_by_def_path(&TextPath::top(block)).is_some(),
+            |tp| self.footnotes.entry_by_def_path(tp).is_some(),
+        );
+        if !self.is_footnote_preview && has_def {
             self.last_visible
         } else {
             Some(block)
@@ -1567,6 +1572,7 @@ impl NotePeek {
                 list,
                 user_scrolled: Cell::new(false),
                 is_footnote_preview: true,
+                footnote_preview_num: Some(entry.num),
                 selection: Rc::new(RefCell::new(None)),
                 drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
                 painted_flats: Rc::default(),
@@ -1844,6 +1850,7 @@ impl NotePeek {
             list,
             user_scrolled: Cell::new(user_scrolled_initial),
             is_footnote_preview: false,
+            footnote_preview_num: None,
             selection: Rc::new(RefCell::new(None)),
             drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
             painted_flats: Rc::default(),
@@ -2004,6 +2011,7 @@ impl NotePeek {
             list,
             user_scrolled: Cell::new(prev_user_scrolled),
             is_footnote_preview: old.is_footnote_preview,
+            footnote_preview_num: old.footnote_preview_num,
             selection: old.selection,
             drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
             painted_flats: Rc::default(),

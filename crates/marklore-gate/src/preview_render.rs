@@ -105,6 +105,8 @@ pub(crate) struct PreviewHost<'a> {
     pub(crate) ed_weak: &'a WeakEntity<Editor>,
     pub(crate) images: Option<&'a ImageContext>,
     pub(crate) footnotes: Option<&'a Arc<FootnoteIndex>>,
+    /// `Some(num)` when drawing the body of footnote `num` (`1`-based).
+    pub(crate) in_footnote: Option<usize>,
     /// The folds the reader opened or closed here; any other is as the note has it.
     pub(crate) details_folds: Option<&'a HashMap<TextPath, bool>>,
     pub(crate) prop_unfolded: bool,
@@ -135,6 +137,7 @@ impl<'a> PreviewHost<'a> {
             ed_weak,
             images,
             footnotes,
+            in_footnote: None,
             details_folds: None,
             prop_unfolded: false,
             prop_more_open: false,
@@ -148,12 +151,13 @@ impl<'a> PreviewHost<'a> {
     }
 
     /// The same view for the text of a footnote, `doc`.
-    pub(crate) fn in_footnote<'b>(&self, doc: &'b Document) -> PreviewHost<'b>
+    pub(crate) fn in_footnote<'b>(&self, doc: &'b Document, owner: usize) -> PreviewHost<'b>
     where
         'a: 'b,
     {
         PreviewHost {
             viewport_h: self.viewport_h,
+            in_footnote: Some(owner),
             ..PreviewHost::new(doc, self.formulas, self.note_path, self.ed_weak, self.images, self.footnotes)
         }
     }
@@ -178,6 +182,14 @@ impl BlockHost for PreviewHost<'_> {
 
     fn is_read(&self) -> bool {
         true
+    }
+
+    fn hide_footnote_defs(&self) -> bool {
+        self.in_footnote.is_none()
+    }
+
+    fn footnote_owner(&self) -> Option<usize> {
+        self.in_footnote
     }
 
     fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement {
@@ -318,6 +330,7 @@ struct PreviewFlatElement {
     images: Option<ImageContext>,
     code_highlights: Option<Rc<Vec<crate::textblock::CodeSpan>>>,
     footnotes: Option<Arc<FootnoteIndex>>,
+    in_footnote: Option<usize>,
     ref_defs: Arc<marklore_core::refdefs::RefDefs>,
     align: TextAlign,
     /// Explicit image alignment (`<p align="...">`), if any.
@@ -340,6 +353,7 @@ impl PreviewFlatElement {
             images: host.images.cloned(),
             code_highlights: None,
             footnotes: host.footnotes.cloned(),
+            in_footnote: host.in_footnote,
             ref_defs: Arc::clone(host.doc.ref_defs_arc()),
             align: TextAlign::Left,
             image_align: None,
@@ -352,9 +366,10 @@ impl PreviewFlatElement {
 
     fn lay_out(&self, width: Pixels, window: &mut Window, cx: &App) -> Rc<BlockLayout> {
         marklore_core::read::with_ref_defs_arc(&self.ref_defs, || {
-            crate::textblock::layout_read_only_at(
+            crate::textblock::layout_read_only_in(
                 &self.flat,
                 Some(&self.path),
+                self.in_footnote,
                 &self.style,
                 width,
                 &self.formulas,

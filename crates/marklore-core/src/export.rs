@@ -29,6 +29,10 @@ use crate::linktarget::{LinkTarget, Place, has_drive};
 use crate::properties::{behind_front, split_front};
 use crate::footnotes::FootnoteIndex;
 
+#[path = "export_footnotes.rs"]
+mod export_footnotes;
+pub(crate) use export_footnotes::FootnoteState;
+use export_footnotes::{HtmlCursorResult, render_model_blocks};
 #[path = "export_html.rs"]
 mod export_html;
 #[path = "export_images.rs"]
@@ -616,55 +620,6 @@ pub(crate) enum LinkAction {
     Unwrap,
 }
 
-pub(crate) struct FootnoteDef {
-    events: Vec<(Event<'static>, std::ops::Range<usize>)>,
-    orig_src: Arc<String>,
-    parse_src: Arc<String>,
-    marker: Option<char>,
-    math_tokens: Arc<HashMap<usize, crate::mathdelim::MathToken>>,
-    cjk_map: Vec<(char, char)>,
-    markdown_labels: Arc<HashSet<usize>>,
-}
-
-#[derive(Default)]
-pub(crate) struct FootnoteState {
-    pub(crate) defs: HashMap<String, FootnoteDef>,
-    pub(crate) index: FootnoteIndex,
-    used_refs: Vec<usize>,
-    inline_cursor: usize,
-    pub(crate) ref_defs: Arc<crate::refdefs::RefDefs>,
-    inline_depth: usize,
-    column_depth: usize,
-    quote_depth: usize,
-    quote_reparse_depth: usize,
-    /// The labels the note itself defines, known before the definitions are collected.
-    note_labels: HashSet<String>,
-}
-
-impl FootnoteState {
-    fn init_index(&mut self, index: FootnoteIndex) {
-        self.used_refs = vec![0; index.entries.len()];
-        self.inline_cursor = 0;
-        self.note_labels = index.defined_labels().clone();
-        self.index = index;
-    }
-
-    fn next_named(&mut self, label: &str) -> Option<(usize, String)> {
-        let n = self.index.number_for(label)?;
-        let sub = self.used_refs[n - 1];
-        self.used_refs[n - 1] += 1;
-        Some((n, FootnoteIndex::backref_id(n, sub)))
-    }
-
-    fn next_inline(&mut self) -> Option<(usize, String)> {
-        let idx = (self.inline_cursor..self.index.entries.len())
-            .find(|&i| self.index.inline_body(i + 1).is_some())?;
-        self.inline_cursor = idx + 1;
-        self.used_refs[idx] += 1;
-        Some((idx + 1, FootnoteIndex::backref_id(idx + 1, 0)))
-    }
-}
-
 pub(crate) struct ExportContext<'a> {
     pub(crate) opts: &'a ExportOptions,
     pub(crate) formulas: &'a mut dyn FormulaRenderer,
@@ -1212,14 +1167,26 @@ fn trim_line_breaks_end(src: &str, from: usize, mut to: usize) -> usize {
     to
 }
 
-fn render_columns(cols: &[crate::columns::Column], ctx: &mut ExportContext<'_>) -> Result<String, ExportError> {
+fn render_columns(
+    cols: &[crate::columns::Column],
+    col_blocks: Option<(crate::edit::TextPath, Vec<Vec<crate::model::Block>>)>,
+    ctx: &mut ExportContext<'_>,
+) -> Result<String, ExportError> {
     let mut out = String::from("<div class=\"columns\">\n");
-    for col in cols {
+    for (c, col) in cols.iter().enumerate() {
         if let Some(w) = col.width {
             out.push_str(&format!("<div class=\"column\" style=\"--share: {w}\">\n"));
         } else {
             out.push_str("<div class=\"column\">\n");
         }
+        let pushed = if let Some((base, vecs)) = col_blocks.as_ref()
+            && let Some(blocks) = vecs.get(c)
+        {
+            ctx.footnotes.push_column(base, c, blocks.clone());
+            true
+        } else {
+            false
+        };
         let prev_quote = ctx.footnotes.quote_depth;
         if prev_quote <= crate::quote::MAX_QUOTE_DEPTH {
             ctx.footnotes.quote_depth = 0;
@@ -1228,6 +1195,9 @@ fn render_columns(cols: &[crate::columns::Column], ctx: &mut ExportContext<'_>) 
         let body = render_nested_markdown(&col.body, ctx);
         ctx.footnotes.column_depth -= 1;
         ctx.footnotes.quote_depth = prev_quote;
+        if pushed {
+            ctx.footnotes.pop_cursor();
+        }
         out.push_str(&body?);
         out.push_str("</div>\n");
     }
@@ -1335,7 +1305,8 @@ fn try_columns_block(
     ) else {
         return Ok(None);
     };
-    Ok(Some((render_columns(&cols, ctx)?, next_i)))
+    let col_blocks = ctx.footnotes.take_columns();
+    Ok(Some((render_columns(&cols, col_blocks, ctx)?, next_i)))
 }
 
 /// The source offsets of the HTML blocks that open a fold whose summary the
@@ -1354,76 +1325,6 @@ fn markdown_labels(
         _ => Vec::new(),
     };
     Arc::new(folds.into_iter().map(|i| events[i].1.start).collect())
-}
-
-fn collect_footnote_defs(
-    prep: &PreparedExport,
-    events: &[(Event<'_>, std::ops::Range<usize>)],
-    columns: &ColumnEvents<'_>,
-    labels: &Arc<HashSet<usize>>,
-    ctx: &mut ExportContext<'_>,
-) {
-    let mut i = 0;
-    while i < events.len() {
-        match &events[i].0 {
-            Event::Start(Tag::FootnoteDefinition(label)) => {
-                let end = skip_event(events, i);
-                let key = unmask(label, prep.marker);
-                if !ctx.footnotes.defs.contains_key(&key) {
-                    let owned = events[i + 1..end - 1]
-                        .iter()
-                        .map(|(e, r)| (e.clone().into_static(), r.clone()))
-                        .collect();
-                    ctx.footnotes.defs.insert(
-                        key,
-                        FootnoteDef {
-                            events: owned,
-                            orig_src: Arc::clone(&prep.orig_src),
-                            parse_src: Arc::clone(&prep.parse_src),
-                            marker: prep.marker,
-                            math_tokens: Arc::clone(&prep.math_tokens),
-                            cjk_map: prep.cjk_map.clone(),
-                            markdown_labels: Arc::clone(labels),
-                        },
-                    );
-                }
-                i += 1;
-            }
-            Event::Start(Tag::HtmlBlock) => {
-                if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
-                    && let Some((cols, next_i)) = try_columns_parse(
-                        &prep.parse_src,
-                        &prep.orig_src,
-                        events,
-                        events.len(),
-                        i,
-                        prep.marker,
-                        columns,
-                    )
-                {
-                    for col in cols {
-                        let cprep = prepare_export_source(&col.body);
-                        let prev = EXPORT_CJK_MAP.with(|c| c.replace(cprep.cjk_map.clone()));
-                        let _g = CjkMapGuard(prev);
-                        let cevents = part_events(&cprep, &ctx.footnotes);
-                        let ccolumns = ColumnEvents::new(&cprep.parse_src, &cprep.orig_src, &cevents);
-                        ctx.footnotes.column_depth += 1;
-                        let clabels = if cevents.iter().any(|(e, _)| matches!(e, Event::Start(Tag::FootnoteDefinition(_)))) {
-                            markdown_labels(&cprep, &cevents, &ccolumns, &ctx.footnotes)
-                        } else {
-                            Arc::default()
-                        };
-                        collect_footnote_defs(&cprep, &cevents, &ccolumns, &clabels, ctx);
-                        ctx.footnotes.column_depth -= 1;
-                    }
-                    i = next_i;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
 }
 
 fn parse_nested_events<'a>(
@@ -1484,8 +1385,14 @@ fn validate_inline_markdown(src: &str, markdown_label: bool, ref_defs: &crate::r
         && is_summary_label(&wrapped, &events[1..events.len() - 1], markdown_label)
 }
 
+/// Raw-HTML `<details><summary>` inline check shared with `rawview.rs`.
+pub(crate) fn validate_compact_summary(src: &str) -> bool {
+    validate_inline_markdown(src, false, &crate::refdefs::RefDefs::default())
+}
+
 fn render_inline_markdown(
     src: &str,
+    place: Option<crate::footnotes::RefPlace>,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let src = src.trim();
@@ -1507,9 +1414,11 @@ fn render_inline_markdown(
         columns: &columns,
         markdown_labels: &HashSet::new(),
     };
+    let prev_place = ctx.footnotes.swap_place(place);
     let outer = std::mem::take(&mut ctx.left_out_closers);
     let rendered = render_inlines(&buf, &events[1..events.len() - 1], ctx);
     ctx.left_out_closers = outer;
+    ctx.footnotes.restore_place(prev_place);
     let rendered = rendered?;
     Ok(rendered.strip_prefix("x ").unwrap_or(&rendered).to_string())
 }
@@ -1537,7 +1446,7 @@ fn part_events<'a>(
         let Some(at) = part.rfind("[^") else { continue };
         let Some(label) = crate::footnotes::parse_footnote_ref(&part[at..]) else { continue };
         let key = unmask(label, prep.marker);
-        if (footnotes.defs.contains_key(&key) || footnotes.note_labels.contains(&key)) && known.insert(key) {
+        if footnotes.index.defined_labels().contains(&key) && known.insert(key) {
             input.push_str(&part[at..]);
             input.push_str(": x\n\n");
         }
@@ -1610,12 +1519,13 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         }
         ctx.own_anchor_lookup = Some(crate::slug::HeadingAnchorMap::build(&body_doc, src));
     }
-    ctx.footnotes.init_index(FootnoteIndex::build(&body_doc));
-    ctx.footnotes.note_labels.extend(events.iter().filter_map(|(event, _)| match event {
-        Event::Start(Tag::FootnoteDefinition(label)) => Some(unmask(label, prep.marker)),
-        _ => None,
-    }));
-    collect_footnote_defs(&prep, &events, &columns, &labels, ctx);
+    let fn_index = FootnoteIndex::build(&body_doc);
+    let top_blocks = if fn_index.is_empty() {
+        Vec::new()
+    } else {
+        body_doc.blocks.into_iter().map(|e| e.block).collect()
+    };
+    ctx.footnotes.init(fn_index, top_blocks);
     let buf = ParseBuf {
         in_table_cell: false,
         parse_src: &prep.parse_src,
@@ -1662,9 +1572,12 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
             Event::Start(Tag::Heading { level, .. }) => {
                 let end = skip_event(&events, i);
                 let lvl = *level as u8;
+                let heading_path = ctx.footnotes.take_heading_path();
+                let prev_place = ctx.footnotes.swap_place(heading_path.map(|p| ctx.footnotes.make_place(p)));
                 let outer = std::mem::take(&mut ctx.left_out_closers);
                 let rendered = render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx);
                 let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
+                ctx.footnotes.restore_place(prev_place);
                 let (inner_html, plain_text, toc_label) = rendered?;
                 let slug = ctx.heading_anchors.next().unwrap_or_else(|| crate::slug::heading_slug(&plain_text));
                 let id = ctx.prefix_id(&slug);
@@ -1729,6 +1642,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                 i = end;
             }
             Event::Start(Tag::FootnoteDefinition(_)) => {
+                ctx.footnotes.skip_footnote_def();
                 i = skip_event(&events, i);
             }
             _ => {
@@ -1766,42 +1680,22 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         flush_section(&mut stack, &mut top_out, interactive);
     }
 
+    ctx.footnotes.pop_top_cursor();
     let fn_count = ctx.footnotes.index.entries.len();
     let mut fn_bodies = Vec::with_capacity(fn_count);
     for fn_idx in 0..fn_count {
         let n = fn_idx + 1;
-        let body = if let Some(inline_src) = ctx.footnotes.index.inline_body(n).map(str::to_owned) {
-            ctx.footnotes.inline_depth += 1;
-            let res = render_nested_markdown(&inline_src, ctx);
-            ctx.footnotes.inline_depth -= 1;
+        let body = if ctx.footnotes.index.is_inline(n) {
+            let blocks = ctx.footnotes.index.entries[fn_idx].blocks.clone();
+            render_model_blocks(&blocks, n, ctx)?
+        } else if let Some(def_src) = ctx.footnotes.index.def_body(n).map(str::to_owned) {
+            let blocks = ctx.footnotes.index.entries[fn_idx].blocks.clone();
+            ctx.footnotes.enter_footnote_body(n, blocks);
+            let res = render_nested_markdown(&def_src, ctx);
+            ctx.footnotes.leave_footnote_body();
             res?
         } else {
-            let label = ctx.footnotes.index.entries[fn_idx].label.clone();
-            if let Some(def) = ctx.footnotes.defs.get(&label) {
-                let def_events = def.events.clone();
-                let orig = Arc::clone(&def.orig_src);
-                let parse = Arc::clone(&def.parse_src);
-                let tokens = Arc::clone(&def.math_tokens);
-                let labels = Arc::clone(&def.markdown_labels);
-                let def_cjk = def.cjk_map.clone();
-                let prev_def_cjk = EXPORT_CJK_MAP.with(|c| c.replace(def_cjk));
-                let _def_cjk_guard = CjkMapGuard(prev_def_cjk);
-                let def_columns = ColumnEvents::new(&parse, &orig, &def_events);
-                let def_buf = ParseBuf {
-                    in_table_cell: false,
-                    parse_src: &parse,
-                    orig_src: &orig,
-                    marker: def.marker,
-                    math_tokens: Some(&tokens),
-                    columns: &def_columns,
-                    markdown_labels: &labels,
-                };
-                render_block_sequence(&def_buf, &def_events, ctx)?
-            } else if let Some(def_src) = ctx.footnotes.index.def_body(n).map(str::to_owned) {
-                render_nested_markdown(&def_src, ctx)?
-            } else {
-                String::new()
-            }
+            String::new()
         };
         fn_bodies.push(body);
     }
@@ -1931,18 +1825,25 @@ fn render_split_inlines(
         .filter_map(|(k, (ev, r))| display_math_block_tex(buf, ev, r, k == 0).map(|tex| (k, tex)))
         .collect();
     if splits.is_empty() {
+        let para_path = ctx.footnotes.take_paragraph_path();
         if let Some(img_para) = try_render_image_paragraph(buf, inner_ev, ctx, wrap_p)? {
             return Ok(img_para);
         }
+        let prev_place = ctx.footnotes.swap_place(para_path.map(|p| ctx.footnotes.make_place(p)));
         let mut html_state = HtmlBlockState::default();
-        if wrap_p {
-            let html = render_inlines_with(buf, inner_ev, ctx, &mut html_state, outer_html)?;
-            if is_anchor_only_inline(&html) {
-                return Ok(format!("<p class=\"anchor-only\">{html}</p>\n"));
-            }
-            return Ok(format!("<p>{html}</p>\n"));
-        }
-        return render_inlines_with(buf, inner_ev, ctx, &mut html_state, outer_html);
+        let res = if wrap_p {
+            render_inlines_with(buf, inner_ev, ctx, &mut html_state, outer_html).map(|html| {
+                if is_anchor_only_inline(&html) {
+                    format!("<p class=\"anchor-only\">{html}</p>\n")
+                } else {
+                    format!("<p>{html}</p>\n")
+                }
+            })
+        } else {
+            render_inlines_with(buf, inner_ev, ctx, &mut html_state, outer_html)
+        };
+        ctx.footnotes.restore_place(prev_place);
+        return res;
     }
 
     let mut out = String::new();
@@ -1964,27 +1865,35 @@ fn render_split_inlines(
         }
         if a < b {
             let sub = &slice[a..b];
+            let para_path = ctx.footnotes.take_paragraph_path();
             if let Some(img_para) = try_render_image_paragraph(buf, sub, ctx, wrap_p)? {
                 out.push_str(&img_para);
                 return Ok(());
             }
-            if wrap_p {
-                let html = render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut())?;
-                if is_anchor_only_inline(&html) {
-                    out.push_str(&format!("<p class=\"anchor-only\">{html}</p>\n"));
-                } else {
-                    out.push_str(&format!("<p>{html}</p>\n"));
-                }
+            let prev_place = ctx.footnotes.swap_place(para_path.map(|p| ctx.footnotes.make_place(p)));
+            let res = if wrap_p {
+                render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut()).map(|html| {
+                    if is_anchor_only_inline(&html) {
+                        out.push_str(&format!("<p class=\"anchor-only\">{html}</p>\n"));
+                    } else {
+                        out.push_str(&format!("<p>{html}</p>\n"));
+                    }
+                })
             } else {
-                out.push_str(&render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut())?);
-                out.push('\n');
-            }
+                render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut()).map(|html| {
+                    out.push_str(&html);
+                    out.push('\n');
+                })
+            };
+            ctx.footnotes.restore_place(prev_place);
+            res?;
         }
         Ok(())
     };
 
     for (k, tex) in splits {
         flush_seg(&inner_ev[seg_start..k], &mut out, ctx, &mut html_state, &mut outer_html)?;
+        ctx.footnotes.advance_math_display();
         let f = ctx.formulas.render(tex.trim(), true);
         if let Some(w) = f.warning {
             ctx.push_warning(w);
@@ -2009,10 +1918,11 @@ fn joined_html_block(
     events: &[(Event<'_>, std::ops::Range<usize>)],
     start: usize,
     marker: Option<char>,
-) -> (String, usize) {
+) -> (String, usize, usize) {
     let mut end = skip_event(events, start);
     let mut raw = unmask(&raw_html_block(&events[start + 1..end - 1]), marker);
     let mut last_block_start = 0;
+    let mut joined = 1usize;
     // A blank line can split a details opener from its first child.
     while matches!(events.get(end), Some((Event::Start(Tag::HtmlBlock), _)))
         && ends_with_joinable_details_opener(&raw[last_block_start..])
@@ -2027,8 +1937,9 @@ fn joined_html_block(
         last_block_start = raw.len();
         raw.push_str(next_block.trim_start());
         end = next_end;
+        joined += 1;
     }
-    (raw, end)
+    (raw, end, joined)
 }
 
 fn render_next_block(
@@ -2039,9 +1950,11 @@ fn render_next_block(
     ctx: &mut ExportContext<'_>,
 ) -> Result<(String, usize), ExportError> {
     if matches!(events[start].0, Event::Start(Tag::HtmlBlock)) {
-        let (raw, end) = joined_html_block(events, start, buf.marker);
+        let (raw, end, joined) = joined_html_block(events, start, buf.marker);
         let block = events[start].1.start;
-        return Ok((render_html_block(&raw, block, buf.markdown_labels.contains(&block), html_state, ctx)?, end));
+        let markdown_label = buf.markdown_labels.contains(&block);
+        let cursor = ctx.footnotes.take_html_or_details(&raw, markdown_label, joined);
+        return Ok((render_html_block(&raw, block, markdown_label, html_state, cursor, ctx)?, end));
     }
     let end = skip_event(events, start);
     let outer = std::mem::take(&mut ctx.left_out_closers);
@@ -2080,8 +1993,11 @@ fn render_single_block(
         }
         Event::Start(Tag::Heading { level, .. }) => {
             let lvl = (*level as u8).saturating_add(ctx.heading_shift).min(6);
-            let (inner_html, plain, toc_label) =
-                render_inlines_for_heading(buf, &events[1..events.len() - 1], ctx)?;
+            let heading_path = ctx.footnotes.take_heading_path();
+            let prev_place = ctx.footnotes.swap_place(heading_path.map(|p| ctx.footnotes.make_place(p)));
+            let rendered = render_inlines_for_heading(buf, &events[1..events.len() - 1], ctx);
+            ctx.footnotes.restore_place(prev_place);
+            let (inner_html, plain, toc_label) = rendered?;
             let slug = ctx.heading_anchors.next().unwrap_or_else(|| crate::slug::heading_slug(&plain));
             let id = ctx.prefix_id(&slug);
             if !plain.trim().is_empty() || toc_label.contains("<img") {
@@ -2097,6 +2013,7 @@ fn render_single_block(
             if let Some(html) = try_reparsed_quote(buf, events, 0, events.len(), ctx)? {
                 return Ok(html);
             }
+            let pushed = ctx.footnotes.push_quote(1);
             let sub = &events[1..events.len() - 1];
             let split_cols = ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH;
             let saved = ctx.footnotes.quote_depth;
@@ -2104,7 +2021,7 @@ fn render_single_block(
             let res = run_seq_frames(
                 buf,
                 SeqFrame::Blocks {
-                    events: sub, i: 0, out: String::new(), is_quote: true,
+                    events: sub, i: 0, out: String::new(), is_quote: true, pop_cursor: pushed,
                     html_state: html_block_state(buf, sub, split_cols, &ctx.footnotes.ref_defs),
                 },
                 ctx,
@@ -2113,6 +2030,7 @@ fn render_single_block(
             res
         }
         Event::Start(Tag::CodeBlock(kind)) => {
+            ctx.footnotes.advance_code_or_rule(true);
             let lang = match kind {
                 CodeBlockKind::Fenced(info) => {
                     let first = info.split(|c: char| c.is_ascii_whitespace() || c == ',').next().unwrap_or("");
@@ -2176,29 +2094,43 @@ fn render_single_block(
                 ))
             }
         }
-        Event::Start(Tag::List(start)) => run_seq_frames(
-            buf,
-            SeqFrame::List {
-                start: *start, events: &events[1..events.len() - 1],
-                i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
-            },
-            ctx,
-        ),
-        Event::Start(Tag::Table(aligns)) => {
-            render_table(buf, aligns, &events[1..events.len() - 1], ctx)
+        Event::Start(Tag::List(start)) => {
+            let list_cursor = ctx.footnotes.take_list();
+            run_seq_frames(
+                buf,
+                SeqFrame::List {
+                    start: *start, events: &events[1..events.len() - 1],
+                    i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
+                    list_cursor, item_ix: 0,
+                },
+                ctx,
+            )
         }
-        Event::Rule => Ok("<hr>\n".to_string()),
+        Event::Start(Tag::Table(aligns)) => {
+            let table_path = ctx.footnotes.take_table_path();
+            render_table(buf, aligns, &events[1..events.len() - 1], table_path, ctx)
+        }
+        Event::Rule => {
+            ctx.footnotes.advance_code_or_rule(false);
+            Ok("<hr>\n".to_string())
+        }
         Event::Html(h) => {
             let raw = unmask(h, marker);
-            render_html_block(&raw, events[0].1.start, false, html_state, ctx)
+            let cursor = ctx.footnotes.take_html_or_details(&raw, false, 1);
+            render_html_block(&raw, events[0].1.start, false, html_state, cursor, ctx)
         }
         Event::DisplayMath(tex) => {
+            ctx.footnotes.advance_math_display();
             let raw_tex = unmask(tex, marker);
             let f = ctx.formulas.render(raw_tex.trim(), true);
             if let Some(w) = f.warning {
                 ctx.warnings.push(w);
             }
             Ok(format!("<div class=\"math-block\">{}</div>\n", f.html))
+        }
+        Event::Start(Tag::FootnoteDefinition(_)) => {
+            ctx.footnotes.skip_footnote_def();
+            Ok(String::new())
         }
         _ => Ok(String::new()),
     }
@@ -2230,6 +2162,7 @@ fn render_table(
     buf: &ParseBuf<'_>,
     aligns: &[Alignment],
     events: &[(Event<'_>, std::ops::Range<usize>)],
+    table_path: Option<crate::edit::TextPath>,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     // A blank header row is left out and a row-header first column is
@@ -2240,6 +2173,7 @@ fn render_table(
     let mut head_html = String::new();
     let mut body_html = String::new();
     let mut cell_rows: Vec<Vec<String>> = Vec::new();
+    let mut row_ix = 1usize;
     let mut i = 0;
 
     let align_attr = |col: usize| -> &'static str {
@@ -2266,9 +2200,17 @@ fn render_table(
                         let cell = match try_render_image_paragraph(&cell_buf, cell_events, ctx, false)? {
                             Some(fig) => fig.trim_end().to_string(),
                             None => {
+                                let cell_place = table_path.as_ref().map(|p| {
+                                    ctx.footnotes.make_place(crate::edit::TextPath {
+                                        cell: Some((0, col)),
+                                        ..p.clone()
+                                    })
+                                });
+                                let prev_place = ctx.footnotes.swap_place(cell_place);
                                 let outer = std::mem::take(&mut ctx.left_out_closers);
                                 let res = render_inlines(&cell_buf, cell_events, ctx);
                                 ctx.left_out_closers = outer;
+                                ctx.footnotes.restore_place(prev_place);
                                 res?
                             }
                         };
@@ -2289,6 +2231,8 @@ fn render_table(
             }
             Event::Start(Tag::TableRow) => {
                 let end = skip_event(events, i);
+                let cur_row = row_ix;
+                row_ix += 1;
                 let mut col = 0usize;
                 let mut row_cells = Vec::new();
                 let mut row_html = String::from("<tr>\n");
@@ -2300,9 +2244,17 @@ fn render_table(
                         let cell = match try_render_image_paragraph(&cell_buf, cell_events, ctx, false)? {
                             Some(fig) => fig.trim_end().to_string(),
                             None => {
+                                let cell_place = table_path.as_ref().map(|p| {
+                                    ctx.footnotes.make_place(crate::edit::TextPath {
+                                        cell: Some((cur_row, col)),
+                                        ..p.clone()
+                                    })
+                                });
+                                let prev_place = ctx.footnotes.swap_place(cell_place);
                                 let outer = std::mem::take(&mut ctx.left_out_closers);
                                 let res = render_inlines(&cell_buf, cell_events, ctx);
                                 ctx.left_out_closers = outer;
+                                ctx.footnotes.restore_place(prev_place);
                                 res?
                             }
                         };
@@ -2512,14 +2464,16 @@ fn render_inlines_with(
                 let r_start = events[i].1.start;
                 match buf.math_tokens.and_then(|m| m.get(&r_start)) {
                     Some(tok) if tok.kind == crate::mathdelim::MathTokenKind::InlineFootnote => {
-                        if let Some((n, ref_id)) = ctx.footnotes.next_inline() {
-                            let fn_id = ctx.prefix_id(&FootnoteIndex::note_id(n));
-                            let ref_id = ctx.prefix_id(&ref_id);
+                        let raw_src = unmask(&buf.orig_src[r_start..tok.end], marker);
+                        if let Some(fref) = ctx.footnotes.next_ref_at(&raw_src) {
+                            let fn_id = ctx.prefix_id(&FootnoteIndex::note_id(fref.num));
+                            let ref_id = ctx.prefix_id(&fref.backref_id);
                             out.push_str(&format!(
-                                "<sup class=\"footnote-ref\"><a href=\"#{fn_id}\" id=\"{ref_id}\">[{n}]</a></sup>"
+                                "<sup class=\"footnote-ref\"><a href=\"#{fn_id}\" id=\"{ref_id}\">[{}]</a></sup>",
+                                fref.num
                             ));
                         } else {
-                            out.push_str(&escape_html(&unmask(&buf.orig_src[r_start..tok.end], marker)));
+                            out.push_str(&escape_html(&raw_src));
                         }
                     }
                     Some(tok) if tok.kind == crate::mathdelim::MathTokenKind::InlineParen => {
@@ -2651,14 +2605,16 @@ fn render_inlines_with(
             }
             Event::FootnoteReference(label) => {
                 let key = unmask(label, marker);
-                if let Some((n, ref_id)) = ctx.footnotes.next_named(&key) {
-                    let fn_id = ctx.prefix_id(&FootnoteIndex::note_id(n));
-                    let ref_id = ctx.prefix_id(&ref_id);
+                let raw_src = format!("[^{key}]");
+                if let Some(fref) = ctx.footnotes.next_ref_at(&raw_src) {
+                    let fn_id = ctx.prefix_id(&FootnoteIndex::note_id(fref.num));
+                    let ref_id = ctx.prefix_id(&fref.backref_id);
                     out.push_str(&format!(
-                        "<sup class=\"footnote-ref\"><a href=\"#{fn_id}\" id=\"{ref_id}\">[{n}]</a></sup>"
+                        "<sup class=\"footnote-ref\"><a href=\"#{fn_id}\" id=\"{ref_id}\">[{}]</a></sup>",
+                        fref.num
                     ));
                 } else {
-                    out.push_str(&escape_html(&format!("[^{key}]")));
+                    out.push_str(&escape_html(&raw_src));
                 }
             }
             _ => {}

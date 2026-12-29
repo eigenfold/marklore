@@ -2692,8 +2692,8 @@ impl Editor {
         let m = f.matches.get(cur_idx)?;
         let asker = crate::links::RevealAsker::Find { scan_gen: f.scan_gen, match_index: cur_idx };
         let doc_rev = self.doc_rev();
-        if self.modes.is_read() && m.path().steps.is_empty() && self.footnotes.is_def_block(m.block) {
-            return self.footnotes.entry_by_def_block(m.block).map(|entry| crate::links::RevealRequest {
+        if self.modes.is_read() && self.footnotes.is_def_path(m.path()) {
+            return self.footnotes.entry_by_def_path(m.path()).map(|entry| crate::links::RevealRequest {
                 asker,
                 doc_rev,
                 target: crate::links::RevealTarget::FootnoteDef { num: entry.num, align_top: false },

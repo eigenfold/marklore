@@ -1086,28 +1086,75 @@ fn heading_anchors() {
     }
 }
 
+fn assert_unique_footnote_targets(html: &str, label: &str) {
+    let mut backrefs = 0usize;
+    let mut rest = html;
+    while let Some(at) = rest.find("class=\"footnote-backref\"") {
+        let before = &rest[..at];
+        let href_at = before
+            .rfind("href=\"#")
+            .unwrap_or_else(|| panic!("{label}: backref missing href"));
+        let id = &before[href_at + "href=\"#".len()..];
+        let end = id.find('"').unwrap();
+        let target = &id[..end];
+        let needle = format!("id=\"{target}\"");
+        assert_eq!(
+            html.matches(&needle).count(),
+            1,
+            "{label}: backref target {needle} not unique"
+        );
+        backrefs += 1;
+        rest = &rest[at + "class=\"footnote-backref\"".len()..];
+    }
+    let mut refs = 0usize;
+    let mut rest = html;
+    while let Some(at) = rest.find("<sup class=\"footnote-ref\"><a href=\"#") {
+        let after = &rest[at + "<sup class=\"footnote-ref\"><a href=\"#".len()..];
+        let end = after.find('"').unwrap();
+        let target = &after[..end];
+        let needle = format!("<li id=\"{target}\"");
+        assert_eq!(
+            html.matches(&needle).count(),
+            1,
+            "{label}: ref target {needle} not unique"
+        );
+        refs += 1;
+        rest = &after[end..];
+    }
+    assert_eq!(refs, backrefs, "{label}: ref count != backref count");
+}
+
 #[test]
 fn footnote_order() {
     use marklore_core::{doc::Document, footnotes::FootnoteIndex};
     let table = include_str!("fixtures/rules/footnote-order.tsv");
     for row in rows(table) {
-        let [what, md_raw, order_raw, body_raw, backrefs_raw] = row[..] else {
+        let [what, md_raw, order_raw, body_raw, backrefs_raw, backref_ids_raw] = row[..] else {
             panic!("{row:?}");
         };
         let md = written(md_raw);
         let order: Vec<&str> = order_raw.split(',').collect();
         let body_nums: Vec<usize> = body_raw.split(',').map(|s| s.parse().unwrap()).collect();
         let backrefs: Vec<usize> = backrefs_raw.split(',').map(|s| s.parse().unwrap()).collect();
+        let expected_ids: Vec<Vec<&str>> = backref_ids_raw
+            .split(';')
+            .map(|group| group.split(',').collect())
+            .collect();
 
         let doc = Document::open(&md);
         let idx = FootnoteIndex::build(&doc);
         assert_eq!(idx.entries.len(), order.len(), "{what}: entry count");
-        for (k, (&marker, &bcount)) in order.iter().zip(backrefs.iter()).enumerate() {
+        for (k, ((&marker, &bcount), want_ids)) in order
+            .iter()
+            .zip(backrefs.iter())
+            .zip(expected_ids.iter())
+            .enumerate()
+        {
             let n = k + 1;
             let src = idx.inline_body(n).or_else(|| idx.def_body(n)).unwrap_or("");
             assert!(src.contains(marker), "{what}: fn{n} ({src:?}) missing {marker:?}");
             assert_eq!(idx.entries[k].refs.len(), bcount, "{what}: fn{n} refs");
-            assert_eq!(idx.backref_ids(n).len(), bcount, "{what}: fn{n} backref_ids");
+            assert_eq!(idx.backref_ids(n), *want_ids, "{what}: fn{n} backref_ids");
         }
 
         // Single-note HTML export matches FootnoteIndex order, body numbers, and backrefs.
@@ -1127,6 +1174,10 @@ fn footnote_order() {
                     k + 1
                 );
             }
+        }
+        assert_unique_footnote_targets(&html, &format!("{what} single"));
+        if what == "depth_limit_16" {
+            assert!(html.contains("^[d17]"), "{what}: expected literal ^[d17]\n{html}");
         }
 
         // Multi-note HTML export matches FootnoteIndex order, body numbers, and backrefs.
@@ -1177,6 +1228,123 @@ fn footnote_order() {
                 );
             }
         }
+        assert_unique_footnote_targets(&mhtml, &format!("{what} multi"));
+    }
+}
+
+#[test]
+fn footnote_multi_and_folder_two_notes_same_label() {
+    let one = "First[^n] and ^[one-inline].\n\n[^n]: note-one\n";
+    let two = "Second[^n] and ^[two-inline].\n\n[^n]: note-two\n";
+
+    // Collected multi-note HTML export.
+    let plan = export_multi::MultiExportPlan {
+        note_count: 2,
+        items: vec![
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from("/lib/one.md")),
+                title: "one".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(one.into()),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from("/lib/two.md")),
+                title: "two".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(two.into()),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+        ],
+        ..Default::default()
+    };
+    let mopts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: Vec::new(),
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    let mhtml = export_multi::export_multi_html_document_with_assets(
+        &plan,
+        &HashMap::new(),
+        &mopts,
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .html;
+    assert_unique_footnote_targets(&mhtml, "collected two notes");
+    assert!(mhtml.contains("id=\"n1-fn1\"") && mhtml.contains("id=\"n2-fn1\""), "{mhtml}");
+    assert!(mhtml.contains("id=\"n1-fnref1\"") && mhtml.contains("id=\"n2-fnref1\""), "{mhtml}");
+
+    // Folder HTML export.
+    let dir = fresh("rule-footnotes-folder");
+    let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("one.md"), one).unwrap();
+    fs::write(src_dir.join("two.md"), two).unwrap();
+    let folder_plan = export_multi::MultiExportPlan {
+        note_count: 2,
+        items: vec![
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(src_dir.join("one.md")),
+                title: "one".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(src_dir.join("two.md")),
+                title: "two".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+        ],
+        ..Default::default()
+    };
+    let fopts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![src_dir.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    export_multi::export_multi_html_folder_with_assets(
+        &folder_plan,
+        &HashMap::new(),
+        &out_dir,
+        &fopts,
+        Some(&src_dir),
+        &[],
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    for name in ["one.html", "two.html"] {
+        let html = fs::read_to_string(out_dir.join(name)).unwrap();
+        assert_unique_footnote_targets(&html, name);
     }
 }
 

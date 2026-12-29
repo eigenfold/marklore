@@ -862,6 +862,18 @@ impl Document {
             )
     }
 
+    /// Where a footnote definition `entry` is drawn when jumping to it in Edit mode.
+    pub fn footnote_def_target(&self, entry: &crate::footnotes::FootnoteEntry) -> TextPath {
+        if !entry.label.starts_with('^')
+            && entry.def_path.cell.is_none()
+            && !self.is_raw_block_open(&entry.def_path)
+        {
+            Self::raw_html_path(&entry.def_path, 0)
+        } else {
+            entry.def_path.clone()
+        }
+    }
+
     pub fn is_raw_html_atom(&self, p: &TextPath) -> bool {
         self.raw_html_slots(p).is_some()
     }

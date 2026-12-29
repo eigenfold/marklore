@@ -263,6 +263,7 @@ pub(crate) fn details_frame(
 /// The blocks of the body of the fold at `path` (its children after the
 /// summary), each drawn by `draw` with its index and its path: all of them, or
 /// as many as are needed to fill `room`.
+#[cfg(all(test, feature = "shot"))]
 fn body_blocks(
     children: &[Block],
     path: &TextPath,
@@ -270,6 +271,20 @@ fn body_blocks(
     width: Pixels,
     room: Option<f32>,
     code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+    draw: impl FnMut(usize, &Block, &TextPath) -> AnyElement,
+) -> Vec<AnyElement> {
+    body_blocks_with(children, path, style, width, room, code_cap, |_, _| false, draw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn body_blocks_with(
+    children: &[Block],
+    path: &TextPath,
+    style: &TextStyle,
+    width: Pixels,
+    room: Option<f32>,
+    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+    skip: impl Fn(&Block, &TextPath) -> bool,
     mut draw: impl FnMut(usize, &Block, &TextPath) -> AnyElement,
 ) -> Vec<AnyElement> {
     let n = f32::from(style.size);
@@ -282,6 +297,9 @@ fn body_blocks(
         }
         let mut child_path = path.clone();
         child_path.steps.push(Step::Details(i));
+        if skip(child, &child_path) {
+            continue;
+        }
         out.push(draw(i, child, &child_path));
         if room.is_some() {
             filled += gap
@@ -327,6 +345,15 @@ pub(crate) trait BlockHost {
     }
     /// Footnote numbers read as links.
     fn is_read(&self) -> bool;
+    /// Whether footnote definitions are hidden where written (true in Read view
+    /// and note previews; false inside the footnote list/preview itself).
+    fn hide_footnote_defs(&self) -> bool {
+        self.is_read()
+    }
+    /// `Some(num)` when drawing the body of footnote `num` (`1`-based).
+    fn footnote_owner(&self) -> Option<usize> {
+        None
+    }
 
     /// The text at `path`.
     fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement;
@@ -425,7 +452,15 @@ fn in_note(host: &dyn BlockHost, draw: impl FnOnce() -> AnyElement) -> AnyElemen
     rawdraw::with_doc_ctx(Some(ref_defs), host.footnotes().map(Arc::clone), host.is_read(), draw)
 }
 
-fn draw_block(
+/// Whether the block at `path` is a footnote definition hidden at its inline
+/// site by `host` (shown once in the footnote list at the end instead).
+pub(crate) fn is_hidden_footnote_def(host: &dyn BlockHost, block: &Block, path: &TextPath) -> bool {
+    host.hide_footnote_defs()
+        && matches!(block, Block::Raw { kind: RawKind::Other, source, .. } if marklore_core::footnotes::is_footnote_def_source(source))
+        && host.footnotes().is_some_and(|fns| fns.is_def_path(path))
+}
+
+pub(crate) fn draw_block(
     host: &dyn BlockHost,
     block: &Block,
     path: &TextPath,
@@ -465,12 +500,19 @@ pub(crate) fn draw_quote(
     let inner_w = nested_width(max_width, px(space::S1) + pad_x * 2.0);
     let wraps = block_wrapper_aligns(children, wrap);
     let mut content = div().flex_1().min_w(px(0.0)).py(pad_y).px(pad_x).flex().flex_col().gap(px(n * 0.55));
-    if children.is_empty() {
-        content = content.child(div().h(style.size * style.line_height));
-    }
+    let mut shown = 0usize;
     for (i, (child, wrap)) in children.iter().zip(wraps).enumerate() {
+        let mut child_path = path.clone();
+        child_path.steps.push(Step::Quote(i));
+        if is_hidden_footnote_def(host, child, &child_path) {
+            continue;
+        }
         let ctx = DrawCtx { max_width: inner_w, wrap, ..ctx };
-        content = content.child(draw_child(host, child, path, Step::Quote(i), ctx, window));
+        content = content.child(draw_block(host, child, &child_path, ctx, window));
+        shown += 1;
+    }
+    if shown == 0 {
+        content = content.child(div().h(style.size * style.line_height));
     }
     div()
         .w_full()
@@ -510,18 +552,34 @@ pub(crate) fn draw_columns(
             .min_w(px(0.0))
             .flex()
             .flex_col();
-        let last = blocks.len().saturating_sub(1);
         let wraps = block_wrapper_aligns(blocks, ctx.wrap);
         let mut below = 0.0f32;
+        let mut first_shown = true;
+        let last_shown = blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, child)| {
+                let mut cp = path.clone();
+                cp.steps.push(Step::Column(col_ix, *i));
+                !is_hidden_footnote_def(host, child, &cp)
+            })
+            .map(|(i, _)| i);
         for (i, (child, wrap)) in blocks.iter().zip(wraps).enumerate() {
+            let mut child_path = path.clone();
+            child_path.steps.push(Step::Column(col_ix, i));
+            if is_hidden_footnote_def(host, child, &child_path) {
+                continue;
+            }
             let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
                 || matches!(child, Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source));
             let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
-            let top = if i == 0 { 0.0 } else { above.max(below) };
+            let top = if first_shown { 0.0 } else { above.max(below) };
+            first_shown = false;
             let ctx = DrawCtx { max_width: px(w), wrap, ..ctx };
-            let el = draw_child(host, child, path, Step::Column(col_ix, i), ctx, window);
+            let el = draw_block(host, child, &child_path, ctx, window);
             col = col.child(div().w_full().mt(px(top)).child(el));
-            below = if i == last && !image { 0.0 } else { after };
+            below = if Some(i) == last_shown && !image { 0.0 } else { after };
         }
         if below > 0.0 {
             col = col.child(div().w_full().h(px(below)));
@@ -564,9 +622,18 @@ fn draw_leaf(
                 };
                 let wraps = block_wrapper_aligns(children.get(1..).unwrap_or_default(), wrap);
                 let code_cap = |path: &TextPath, source: &str| host.code_height_cap(path, source, n);
-                body_blocks(children, path, style, ctx.max_width, room, &code_cap, |i, child, path| {
-                    draw_block(host, child, path, DrawCtx { wrap: wraps[i - 1], ..ctx }, window)
-                })
+                body_blocks_with(
+                    children,
+                    path,
+                    style,
+                    ctx.max_width,
+                    room,
+                    &code_cap,
+                    |child, child_path| is_hidden_footnote_def(host, child, child_path),
+                    |i, child, path| {
+                        draw_block(host, child, path, DrawCtx { wrap: wraps[i - 1], ..ctx }, window)
+                    },
+                )
             })
         }
         Block::Columns(cols) => {
@@ -588,6 +655,9 @@ fn draw_leaf(
         Block::Raw { kind: RawKind::FrontMatter, source, .. } => host.frontmatter(path, source, style, window),
         Block::Raw { kind: RawKind::IndexRun, .. } => div().into_any_element(),
         Block::Raw { kind: RawKind::Other, source, .. } if marklore_core::footnotes::is_footnote_def_source(source) => {
+            if is_hidden_footnote_def(host, block, path) {
+                return div().into_any_element();
+            }
             let fn_style = TextStyle {
                 font: style.mono.clone(),
                 size: style.size * 0.85,
@@ -670,10 +740,17 @@ fn draw_list_item(
     };
     let max_width = nested_width(ctx.max_width, px(1.6 * n));
     let mut body = div().flex_1().min_w(px(0.0)).flex().flex_col();
+    let mut prev_shown: Option<&Block> = None;
     for (c, (child, wrap)) in item.blocks.iter().zip(block_wrapper_aligns(&item.blocks, ctx.wrap)).enumerate() {
-        let gap = if c == 0 { 0.0 } else { crate::sections::list_child_gap(&item.blocks[c - 1], child, rs, n) };
-        let el = draw_child(host, child, base, Step::List(i, c), DrawCtx { max_width, wrap, ..ctx }, window);
+        let mut child_path = base.clone();
+        child_path.steps.push(Step::List(i, c));
+        if is_hidden_footnote_def(host, child, &child_path) {
+            continue;
+        }
+        let gap = prev_shown.map_or(0.0, |prev| crate::sections::list_child_gap(prev, child, rs, n));
+        let el = draw_block(host, child, &child_path, DrawCtx { max_width, wrap, ..ctx }, window);
         body = body.child(div().pt(px(gap)).child(el));
+        prev_shown = Some(child);
     }
     div()
         .pt(px(if i == 0 { 0.0 } else { crate::sections::list_item_gap(&items[i - 1], item, rs, n) }))
@@ -722,8 +799,7 @@ pub(crate) fn render_footnotes_section(
     // A card opened for a definition goes to its footnote, and marks it.
     let target = host
         .target_path
-        .filter(|tp| tp.steps.is_empty())
-        .and_then(|tp| footnotes.entry_by_def_block(tp.block))
+        .and_then(|tp| footnotes.entry_by_def_path(tp))
         .map(|entry| entry.num);
     let mut list_col = div()
         .w_full()
@@ -737,12 +813,9 @@ pub(crate) fn render_footnotes_section(
     for entry in &footnotes.entries {
         let num = entry.num;
         let plain = |text: String| Inline::Text { text, marks: Default::default() };
-        let backlinks = (0..entry.refs.len()).flat_map(|k| {
-            let (dest, label) = match k {
-                0 => (format!("#fnref{num}"), "↩".to_string()),
-                _ => (format!("#fnref{num}:{k}"), format!("↩{}", k + 1)),
-            };
-            let link = Inline::Link { dest, title: String::new(), ref_label: None, children: vec![plain(label)] };
+        let backlinks = footnotes.backref_ids(num).into_iter().enumerate().flat_map(|(k, id)| {
+            let label = if k == 0 { "↩".to_string() } else { format!("↩{}", k + 1) };
+            let link = Inline::Link { dest: format!("#{id}"), title: String::new(), ref_label: None, children: vec![plain(label)] };
             [plain(" ".into()), link]
         });
         let mut blocks = entry.blocks.clone();
@@ -751,7 +824,7 @@ pub(crate) fn render_footnotes_section(
             _ => blocks.push(Block::Paragraph(backlinks.collect())),
         }
         let doc = Document::from_blocks_with_refs(blocks, Arc::clone(host.doc.ref_defs_arc()));
-        let body = host.in_footnote(&doc);
+        let body = host.in_footnote(&doc, num);
         let mut body_col = div().flex_1().min_w_0().flex().flex_col().gap(px(fn_n * 0.45));
         for (i, (blk, wrap)) in doc.blocks.iter().zip(entry_wrapper_aligns(&doc.blocks)).enumerate() {
             let ctx = DrawCtx { style: &fn_style, max_width: body_w, wrap, room: None };
@@ -868,6 +941,12 @@ mod tests {
         }
         fn is_read(&self) -> bool {
             self.0.is_read()
+        }
+        fn hide_footnote_defs(&self) -> bool {
+            self.0.hide_footnote_defs()
+        }
+        fn footnote_owner(&self) -> Option<usize> {
+            self.0.footnote_owner()
         }
         fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement {
             self.0.text(path, style, align, image_align)
