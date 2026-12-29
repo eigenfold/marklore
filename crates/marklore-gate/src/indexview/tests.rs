@@ -1846,13 +1846,13 @@ mod suite {
                 (4, "own:10".to_string()),
                 (5, "own:11".to_string()),
                 (7, "unlisted:header".to_string()),
-                (8, "unlisted:extra.md".to_string()),
+                (8, "unlisted:Extra.md".to_string()),
             ]
         );
         assert_eq!(edge_nav_focus(&nav, false), Some((3, "header:0".to_string())));
-        assert_eq!(edge_nav_focus(&nav, true), Some((8, "unlisted:extra.md".to_string())));
+        assert_eq!(edge_nav_focus(&nav, true), Some((8, "unlisted:Extra.md".to_string())));
         assert_eq!(step_nav_focus(&nav, None, 1), Some((3, "header:0".to_string())));
-        assert_eq!(step_nav_focus(&nav, None, -1), Some((8, "unlisted:extra.md".to_string())));
+        assert_eq!(step_nav_focus(&nav, None, -1), Some((8, "unlisted:Extra.md".to_string())));
         assert_eq!(step_nav_focus(&nav, Some("own:10"), -1), Some((3, "header:0".to_string())));
         assert_eq!(step_nav_focus(&nav, Some("own:11"), 1), Some((7, "unlisted:header".to_string())));
         // The header's buttons are the run's new page / new folder actions, in Edit only.
