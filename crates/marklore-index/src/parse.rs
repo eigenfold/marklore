@@ -9,7 +9,7 @@ use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
 use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
-use marklore_core::slug::markdown_headings;
+use marklore_core::slug::{markdown_headings, MarkdownHeading};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -201,6 +201,22 @@ pub struct Parsed {
     pub anchors: Vec<Anchor>,
 }
 
+/// Adds the anchor of heading `h`; the anchors waiting in `pending` belong to it.
+fn push_heading(h: &MarkdownHeading, anchors: &mut Vec<Anchor>, pending: &mut Vec<usize>) {
+    anchors.push(Anchor {
+        id: h.id.clone(),
+        heading_kind: true,
+        level: h.level as u32,
+        line: h.line,
+        label: js::utf16(&h.label),
+        section: String::new(),
+        heading: None,
+    });
+    for a in pending.drain(..) {
+        anchors[a].heading = Some(h.id.clone());
+    }
+}
+
 pub fn parse_note(text: &str, file: &str) -> Parsed {
     let body = front_blanked(text);
     let lines = marklore_core::properties::split_lines(&body);
@@ -245,26 +261,10 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
         let line = lines[i];
         let line_no = i as u32 + 1;
         let mut hit_heading = false;
-        while let Some(h) = headings.get(h_ix)
-            && h.line <= line_no
-        {
-            if h.line == line_no {
-                hit_heading = true;
-            }
-            anchors.push(Anchor {
-                id: h.id.clone(),
-                heading_kind: true,
-                level: h.level as u32,
-                line: h.line,
-                label: js::utf16(&h.label),
-                section: String::new(),
-                heading: None,
-            });
+        while let Some(h) = headings.get(h_ix).filter(|h| h.line <= line_no) {
+            hit_heading |= h.line == line_no;
+            push_heading(h, &mut anchors, &mut pending);
             section = h.label.clone();
-            for &a in &pending {
-                anchors[a].heading = Some(h.id.clone());
-            }
-            pending.clear();
             h_ix += 1;
         }
         let atx = atx(line);
@@ -349,19 +349,7 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
         i += 1;
     }
     for h in &headings[h_ix..] {
-        anchors.push(Anchor {
-            id: h.id.clone(),
-            heading_kind: true,
-            level: h.level as u32,
-            line: h.line,
-            label: js::utf16(&h.label),
-            section: String::new(),
-            heading: None,
-        });
-        for &a in &pending {
-            anchors[a].heading = Some(h.id.clone());
-        }
-        pending.clear();
+        push_heading(h, &mut anchors, &mut pending);
     }
     Parsed { links, anchors }
 }
