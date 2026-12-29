@@ -1645,7 +1645,7 @@ pub fn note_excerpt(text: &str, title: &str) -> String {
         if line.is_empty() || line.starts_with("<!--") {
             continue;
         }
-        if let Some(h) = parse_atx_heading(line) {
+        if let Some(h) = crate::preview_scan::parse_atx_heading(line) {
             if heading.is_none() {
                 heading = Some(h.to_string());
             }
@@ -1668,18 +1668,6 @@ pub fn note_excerpt(text: &str, title: &str) -> String {
         }
     }
     String::new()
-}
-
-fn parse_atx_heading(line: &str) -> Option<&str> {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let after = &line[hashes..];
-    if !after.starts_with([' ', '\t']) {
-        return None;
-    }
-    Some(after.trim_matches([' ', '\t', '#']))
 }
 
 fn is_skipped_excerpt_line(line: &str) -> bool {

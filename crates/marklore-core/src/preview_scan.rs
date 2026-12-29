@@ -211,14 +211,14 @@ fn line_has_explicit_anchor(line: &str, anchor: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ContainerMarker {
+pub(crate) enum ContainerMarker {
     Quote,
     List,
 }
 
 /// Strips one leading blockquote (`>`) or list item (`-`, `*`, `+`, `1.`, `1)`)
 /// marker after up to three leading spaces.
-fn strip_container_marker(line: &str) -> Option<(ContainerMarker, &str)> {
+pub(crate) fn strip_container_marker(line: &str) -> Option<(ContainerMarker, &str)> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return None;
@@ -254,6 +254,58 @@ fn nested_setext_heading(mut row: &str, mut next_row: &str) -> bool {
     let list_body = matches!(strip_container_marker(row), Some((ContainerMarker::List, r)) if !r.trim().is_empty())
         || (row.starts_with([' ', '\t']) && !row.trim().is_empty() && !row.trim_start().starts_with('>'));
     list_body && next_row.starts_with([' ', '\t']) && is_setext_underline(next_row.trim_start())
+}
+
+/// An ATX heading after quote (`>`) or list item (`-`, `*`, `+`, `1.`, `1)`)
+/// markers.
+fn nested_atx_heading(line: &str) -> bool {
+    let mut rest = line;
+    let mut nested = false;
+    while let Some((_, next)) = strip_container_marker(rest) {
+        rest = next;
+        nested = true;
+    }
+    nested && parse_atx_heading(rest).is_some()
+}
+
+/// The text of an ATX heading line, closing `#` left out.
+pub(crate) fn parse_atx_heading(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after = &trimmed[hashes..];
+    if !after.is_empty() && !after.starts_with([' ', '\t']) {
+        return None;
+    }
+    let content = after.trim();
+    // Strip optional CommonMark closing `#` sequence preceded by whitespace.
+    let no_close = content.trim_end_matches('#');
+    let text = if no_close.len() < content.len()
+        && (no_close.is_empty() || no_close.ends_with([' ', '\t']))
+    {
+        no_close.trim()
+    } else {
+        content
+    };
+    Some(text)
+}
+
+pub(crate) fn is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let trimmed = trimmed.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first = trimmed.as_bytes()[0];
+    (first == b'=' || first == b'-') && trimmed.bytes().all(|b| b == first)
 }
 
 /// Whether `s` might hold a Markdown reference link (`[foo]`, `[foo][bar]`),
