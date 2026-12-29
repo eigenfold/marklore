@@ -1829,14 +1829,12 @@ mod tests {
                         // The button is pressed in as in the real window. A rounded ground is
                         // painted in several pieces, none of them outside the button.
                         let button = bounds("settings-preview-width", vcx);
-                        let topbar = bounds("settings-preview-topbar", vcx);
                         let ground = icons::topbar_look(Icon::Width, true).1;
                         assert!(ground.is_some());
-                        let (pressed, diag) = vcx.update(|w, _| {
+                        let pressed = vcx.update(|w, _| {
                             let sf = w.scale_factor();
-                            let quads = w.painted_quads();
-                            let pressed = quads
-                                .iter()
+                            w.painted_quads()
+                                .into_iter()
                                 .filter(|q| q.background.as_solid() == ground)
                                 .map(|q| q.bounds.map(|v| px(v.as_f32() / sf)))
                                 .filter(|b| button.contains(&b.center()))
@@ -1844,39 +1842,9 @@ mod tests {
                                 .is_some_and(|all| {
                                     near(all.size.width.into(), button.size.width.into())
                                         && near(all.size.height.into(), button.size.height.into())
-                                });
-                            let diag = (pressed != wide).then(|| {
-                                let around = button.dilate(px(8.0));
-                                let near_quads: Vec<String> = quads
-                                    .iter()
-                                    .filter_map(|q| {
-                                        let b = q.bounds.map(|v| px(v.as_f32() / sf));
-                                        let m = q.content_mask.bounds.map(|v| px(v.as_f32() / sf));
-                                        b.intersects(&around).then(|| {
-                                            format!(
-                                                "bounds={b:?} mask={m:?} bg={:?} border={:?} radii={:?}",
-                                                q.background.as_solid(),
-                                                q.border_color,
-                                                q.corner_radii
-                                            )
-                                        })
-                                    })
-                                    .collect();
-                                let topbar_ground: Vec<String> = quads
-                                    .iter()
-                                    .filter(|q| q.background.as_solid() == ground)
-                                    .filter_map(|q| {
-                                        let b = q.bounds.map(|v| px(v.as_f32() / sf));
-                                        b.intersects(&topbar).then(|| format!("{b:?}"))
-                                    })
-                                    .collect();
-                                format!(
-                                    "lang={ui_lang:?} wide={wide} sf={sf} button={button:?} ground={ground:?} near_quads={near_quads:?} topbar_ground={topbar_ground:?}"
-                                )
-                            });
-                            (pressed, diag)
+                                })
                         });
-                        assert_eq!(pressed, wide, "{}", diag.unwrap_or_default());
+                        assert_eq!(pressed, wide, "{ui_lang:?}");
                     }
                     assert!(widths[1] > widths[0], "{ui_lang:?}: {widths:?}");
                 }

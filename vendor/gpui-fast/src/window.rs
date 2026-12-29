@@ -3926,13 +3926,21 @@ impl Window {
     /// whose bounds don't intersect their content mask are culled at paint time and won't appear.
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_quads(&self) -> Vec<Quad> {
-        self.rendered_frame.scene.quads.clone()
+        let mut quads = Vec::new();
+        self.rendered_frame
+            .scene
+            .for_each_animation_scene(&mut |scene: &Scene| quads.extend_from_slice(&scene.quads));
+        quads
     }
 
     /// Returns the underlines in the most recently rendered frame's scene.
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_underlines(&self) -> Vec<Underline> {
-        self.rendered_frame.scene.underlines.clone()
+        let mut underlines = Vec::new();
+        self.rendered_frame.scene.for_each_animation_scene(&mut |scene: &Scene| {
+            underlines.extend_from_slice(&scene.underlines)
+        });
+        underlines
     }
 
     /// Returns window and GPU memory statistics for diagnostics/tests.

@@ -351,6 +351,11 @@ gpui-fast crates goes with them.
   the window update that caused it, so a window closed in that update (at quit)
   is gone by then, and the update logged "window not found" as an error.
 
+- `src/window.rs` `Window::painted_quads`, `Window::painted_underlines`
+  (marklore, tests only): also give what is drawn inside rounded clips, which
+  has a scene of its own; a test that counted only the root took a drawn table
+  or picture for a missing one.
+
 ## Dropped in the 0.1.24 rebase
 
 Upstream does these itself now:
