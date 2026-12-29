@@ -9,6 +9,7 @@ use crate::edit::{Caret, Step, TextPath, block_at_mut, sibling_before};
 use crate::merge::splices_apart_paired;
 use crate::model::{Block, RawKind};
 use crate::read::{parse_blocks, parse_blocks_depth, split};
+use std::ops::Range;
 use crate::write::{write_inlines, write_paragraph_inlines, write_with};
 
 /// Maximum nested blockquote depth kept editable (deeper quotes stay `RawKind::Quote`).
@@ -90,35 +91,106 @@ pub fn quote_places(raw: &str, inner: &str, start: usize) -> Vec<usize> {
     places
 }
 
+/// The path of the quote kept as its source inside `block`, walking down
+/// leading editable `Block::Quote` layers.
+pub fn raw_quote_path(doc: &Document, block: usize) -> TextPath {
+    let mut path = TextPath::top(block);
+    while let Some(Block::Quote(_)) = doc.node(&path) {
+        path.steps.push(Step::Quote(0));
+    }
+    path
+}
+
 /// Parses a blockquote's raw Markdown slice into its inner `Block` children.
 pub fn parse_quote_children(raw: &str, col_indent: usize, next_depth: usize) -> Vec<Block> {
+    parse_quote_children_inner(raw, col_indent, next_depth, false).0
+}
+
+pub(crate) fn parse_quote_children_with_folds(
+    raw: &str,
+    col_indent: usize,
+    next_depth: usize,
+) -> (Vec<Block>, Vec<crate::read::FoldNode>) {
+    parse_quote_children_inner(raw, col_indent, next_depth, true)
+}
+
+fn parse_quote_children_inner(
+    raw: &str,
+    col_indent: usize,
+    next_depth: usize,
+    want_folds: bool,
+) -> (Vec<Block>, Vec<crate::read::FoldNode>) {
     let inner = quote_inner(raw, col_indent);
     if inner.trim().is_empty() {
-        return vec![Block::Paragraph(Vec::new())];
+        let b = vec![Block::Paragraph(Vec::new())];
+        let f = if want_folds { vec![crate::read::FoldNode::None] } else { Vec::new() };
+        return (b, f);
     }
     let spans = split(&inner);
     if spans.is_empty() {
-        return vec![Block::Paragraph(Vec::new())];
+        let b = vec![Block::Paragraph(Vec::new())];
+        let f = if want_folds { vec![crate::read::FoldNode::None] } else { Vec::new() };
+        return (b, f);
     }
+    let places = want_folds.then(|| quote_places(raw, &inner, 0));
+    let map_span = |r: Range<usize>| -> Range<usize> {
+        let Some(pl) = places.as_deref() else { return r };
+        let s = pl.get(r.start).copied().unwrap_or(0);
+        let e_ix = r.end.max(r.start + 1).saturating_sub(1);
+        let e = pl.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
+        s..e
+    };
     let mut out = Vec::new();
+    let mut folds = Vec::new();
     for s in spans {
         let text = &inner[s.from..s.to];
         match s.raw {
-            Some(kind) => out.push(Block::Raw { source: text.to_string(), kind }),
+            Some(kind) => {
+                if want_folds {
+                    let tags: Vec<Range<usize>> = crate::rawview::raw_texts_cached(kind, text)
+                        .fold_tags()
+                        .iter()
+                        .map(|r| map_span(s.from + r.start..s.from + r.end))
+                        .collect();
+                    folds.push(if tags.is_empty() {
+                        crate::read::FoldNode::None
+                    } else {
+                        crate::read::FoldNode::Raw(tags)
+                    });
+                }
+                out.push(Block::Raw { source: text.to_string(), kind });
+            }
             None => {
-                let b = parse_blocks_depth(text, next_depth);
-                if b.is_empty() {
-                    out.push(Block::Raw { source: text.to_string(), kind: RawKind::Other });
+                if want_folds {
+                    let (b, mut bf) = crate::read::parse_blocks_depth_with_folds(text, next_depth);
+                    if b.is_empty() {
+                        out.push(Block::Raw { source: text.to_string(), kind: RawKind::Other });
+                        folds.push(crate::read::FoldNode::None);
+                    } else {
+                        for f in &mut bf {
+                            f.map_ranges(&|r| map_span(s.from + r.start..s.from + r.end));
+                        }
+                        folds.extend(bf);
+                        out.extend(b);
+                    }
                 } else {
-                    out.extend(b);
+                    let b = parse_blocks_depth(text, next_depth);
+                    if b.is_empty() {
+                        out.push(Block::Raw { source: text.to_string(), kind: RawKind::Other });
+                    } else {
+                        out.extend(b);
+                    }
                 }
             }
         }
     }
     if out.is_empty() {
         out.push(Block::Paragraph(Vec::new()));
+        if want_folds {
+            folds.push(crate::read::FoldNode::None);
+        }
     }
-    out
+    (out, folds)
 }
 
 // ---------------------------------------------------------------------------

@@ -323,9 +323,6 @@ impl Editor {
                 if let Some(p) = &mut self.math_edit.open {
                     shift_block(&mut p.block);
                 }
-                if let Some(p) = &mut self.raw_block_open {
-                    shift_block(&mut p.block);
-                }
                 if let Some(p) = &mut self.drag_state_mut().diagram_open {
                     shift_block(&mut p.block);
                 }
@@ -482,8 +479,6 @@ impl Editor {
             r.end = caret(r.end)?;
             Some(r)
         });
-        self.raw_block_open = self.raw_block_open.take().and_then(path);
-        self.doc.set_open_raw_block(self.raw_block_open.clone());
         self.cells.sel = self.cells.sel.take().and_then(|mut rect| {
             rect.table = path(rect.table)?;
             Some(rect)

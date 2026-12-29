@@ -32,7 +32,7 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
-    InspectorElementId, KeyBinding, LayoutId, ListOffset, MouseButton, MouseDownEvent,
+    InspectorElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
     UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px,
     size,
@@ -62,6 +62,7 @@ pub(crate) use input_text::committed_input_text;
 
 #[path = "find_incremental.rs"]
 mod incremental;
+pub(crate) use incremental::MAX_FIND_REVEAL_TRIES as MAX_REVEAL_TRIES;
 
 #[path = "search_field.rs"]
 pub(crate) mod search_field;
@@ -94,7 +95,6 @@ pub struct FindState {
     /// typing, F3, Enter, prev/next). Cleared if the user moves/clicks in the
     /// note. On close, only navigated text matches move the editor selection.
     pub navigated: bool,
-    pub reveal: Option<(usize, u8)>,
     pub bar_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub bar_focus: FocusHandle,
     pub focused_control: Option<FindBarFocus>,
@@ -241,7 +241,6 @@ impl FindState {
             replace_open: false,
             replace_input,
             navigated: false,
-            reveal: None,
             bar_bounds: Rc::new(Cell::new(None)),
             bar_focus: cx.focus_handle(),
             focused_control: None,
@@ -1936,7 +1935,6 @@ impl Editor {
                 f.capped = false;
                 f.invalid_regex = false;
                 f.navigated = false;
-                f.reveal = None;
                 if f.source_target {
                     need_src_notify = f.source.as_ref().is_some_and(|s| !s.is_empty());
                     f.source = Some(Rc::new(Vec::new()));
@@ -1971,7 +1969,6 @@ impl Editor {
                 f.capped = false;
                 f.invalid_regex = true;
                 f.navigated = false;
-                f.reveal = None;
                 f.source = None;
                 !f.hits.clear().is_empty()
             } else {
@@ -1989,7 +1986,7 @@ impl Editor {
             let (changed, _) = self.refresh_find_inner(true, &vis_blocks, cx);
             self.scroll_to_current_match(window);
             self.notify_find_bar(cx);
-            if !changed.is_empty() || self.find.as_ref().is_some_and(|f| f.reveal.is_some()) {
+            if !changed.is_empty() || self.has_pending_reveal() {
                 cx.notify();
             }
             return;
@@ -2011,10 +2008,10 @@ impl Editor {
         state.capped = capped;
         state.invalid_regex = false;
         state.navigated = navigated;
-        state.reveal = None;
         state.source = None;
         state.pending_full = true;
         self.find = Some(state);
+        self.clear_pending_reveal();
 
         self.notify_find_bar(cx);
         if !changed.is_empty() {
@@ -2073,7 +2070,6 @@ impl Editor {
                 f.capped = false;
                 f.invalid_regex = true;
                 f.navigated = false;
-                f.reveal = None;
                 let _ = f.hits.clear();
                 f.source = Some(Rc::new(Vec::new()));
                 had
@@ -2128,7 +2124,6 @@ impl Editor {
             f.capped = capped;
             f.invalid_regex = false;
             f.navigated = !vis_hits.is_empty();
-            f.reveal = None;
             let _ = f.hits.clear();
             f.source = Some(Rc::new(vis_hits));
             f.pending_full = true;
@@ -2246,10 +2241,10 @@ impl Editor {
             state.capped = capped;
             state.invalid_regex = invalid_regex;
             state.navigated = navigated;
-            state.reveal = None;
             let changed = state.hits.clear();
             state.source = Some(Rc::new(hits));
             self.find = Some(state);
+            self.clear_pending_reveal();
             return (changed, None);
         }
         let compiled = crate::find_replace::CompiledQuery::compile(&query, opts);
@@ -2272,9 +2267,9 @@ impl Editor {
         state.capped = capped;
         state.invalid_regex = invalid_regex;
         state.navigated = navigated;
-        state.reveal = None;
         state.source = None;
         self.find = Some(state);
+        self.clear_pending_reveal();
         (changed, cur_pos)
     }
 
@@ -2688,98 +2683,25 @@ impl Editor {
         }
     }
 
-    /// The top and bottom of the current match where it is shown: in its text,
-    /// or of the whole block for one that has no such texts.
-    fn current_match_band(&self) -> Option<(Pixels, Pixels)> {
-        let f = self.find.as_ref()?;
-        let m = f.matches.get(f.current?)?;
-        let text = m.text_path(&self.doc);
-        // A raw block open as its source shows another text than the one found.
-        if let Some(shown) = self.drawn_text(&text).filter(|_| !m.is_raw() || text != *m.path()) {
-            let hit = m.spans().first().and_then(|span| shown.rects(span).into_iter().next()).unwrap_or(shown.bounds);
-            return Some((hit.top(), hit.bottom()));
-        }
-        let slot = m.raw_slot().filter(|_| text == *m.path())?;
-        let item_ix = self.find_match_list_item(m.block, Some(slot))?;
-        let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
-        self.list.bounds_for_item(item_ix).map(|b| (b.top() + inset, b.bottom()))
-    }
-
-    pub(crate) fn reveal_painted_find_match(&self, window: &mut Window) -> bool {
-        let view = self.list.viewport_bounds();
-        if view.size.height <= px(0.0) {
-            return false;
-        }
-        let Some((top, bottom)) = self.current_match_band() else {
-            return false;
-        };
-        let (min_y, target_y) = self.match_reveal_y(window);
-        if top < min_y || bottom > view.bottom() - px(40.0) {
-            self.list.scroll_by(top - target_y);
-            window.refresh();
-        }
-        if let Some(m) = self.find.as_ref().and_then(|f| f.matches.get(f.current?))
-            && let text = m.text_path(&self.doc)
-            && let Some(shown) = self.drawn_text(&text)
-            && crate::rawdraw::hscroll::reveal_match(self, &text, &shown, m.spans())
-        {
-            window.refresh();
-        }
-        true
-    }
-
-    /// The highest a match may stand in the view, and where one is brought.
-    fn match_reveal_y(&self, window: &Window) -> (Pixels, Pixels) {
-        let view = self.list.viewport_bounds();
-        let cover = if self.modes.is_read() { px(0.0) } else { px(self.toolbar_note_top(window)) };
-        let clearance = (cover + px(crate::shell_style::space::S4)).max(px(56.0));
-        let min_y = (view.top() + clearance).min(view.bottom());
-        (min_y, (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y))
-    }
-
     pub(crate) fn scroll_to_current_match(&mut self, window: &mut Window) {
         if let Some(f) = self.find.as_mut().filter(|f| f.source.is_some()) {
             f.source_reveal = crate::source::next_find_reveal();
             window.refresh();
             return;
         }
-        let Some((block, path, slot)) = self
+        let Some((path, spans, slot, block_fallback)) = self
             .find
             .as_ref()
             .and_then(|f| f.matches.get(f.current?))
-            .map(|m| (m.block, m.text_path(&self.doc), m.raw_slot()))
+            .map(|m| {
+                let path = m.text_path(&self.doc);
+                let block_fallback = m.raw_slot().is_some() && m.is_raw() && path == *m.path();
+                (path, m.spans().to_vec(), m.raw_slot(), block_fallback)
+            })
         else {
             return;
         };
-        let unfolded = self.reveal_path_for_navigation(&path)
-            | slot.is_some_and(|slot| self.unfold_index_entry_for_find(block, slot));
-        let item_ix = self.find_match_list_item(block, slot).unwrap_or(block);
-        self.smooth_scroll.cancel();
-        if !unfolded && self.reveal_painted_find_match(window) {
-            if let Some(f) = &mut self.find {
-                f.reveal = None;
-            }
-            return;
-        }
-        let mut jumped_to_table_row = false;
-        if let Some(cell) = self.doc.cell_path(&path)
-            && let Some((r, _)) = cell.cell
-            && self.list.viewport_bounds().size.height > px(0.0)
-            && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
-        {
-            self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
-            jumped_to_table_row = true;
-        }
-        if !jumped_to_table_row && (!unfolded || self.list.bounds_for_item(item_ix).is_none()) {
-            self.list.scroll_to(ListOffset {
-                item_ix: item_ix.saturating_sub(2),
-                offset_in_item: px(0.0),
-            });
-        }
-        if let Some(f) = &mut self.find {
-            f.reveal = Some((item_ix, 0));
-        }
-        window.refresh();
+        self.reveal_text_range(path, spans, slot, block_fallback, window);
     }
 
     /// app.js `openSearchResult`: the caret to the hit's line and the find
@@ -2864,40 +2786,6 @@ impl Editor {
             f.navigated = false;
         }
         cx.notify();
-    }
-
-    /// Completes off-screen reveal in the post-list canvas without animating
-    /// from inside list rows.
-    pub(crate) fn step_find_reveal(&mut self, window: &mut Window) {
-        let Some((block, tries)) = self.find.as_ref().and_then(|f| f.reveal) else {
-            return;
-        };
-        let block = self.resolve_find_reveal_item(block);
-        if self.reveal_painted_find_match(window) {
-            if let Some(f) = &mut self.find {
-                f.reveal = None;
-            }
-            // A table that scrolled sideways to the match is painted already.
-            window.request_animation_frame();
-            return;
-        }
-        if tries < incremental::MAX_FIND_REVEAL_TRIES {
-            let target_ix = if tries == 0 {
-                block
-            } else {
-                block.saturating_sub(1)
-            };
-            self.list.scroll_to(ListOffset {
-                item_ix: target_ix,
-                offset_in_item: px(0.0),
-            });
-            if let Some(f) = &mut self.find {
-                f.reveal = Some((block, tries + 1));
-            }
-            window.request_animation_frame();
-        } else if let Some(f) = &mut self.find {
-            f.reveal = None;
-        }
     }
 
     pub(crate) fn find_text_hits(&self, path: &TextPath) -> Vec<(Vec<HitSpan>, bool)> {

@@ -675,23 +675,29 @@ pub(crate) fn render_pdf_html(markdown: &str, opts: &ExportOptions) -> Result<Ex
 
 /// Returns the saved Markdown with each `<details>` start tag's `open`
 /// attribute set to its fold's live state in `doc`. Only those tags change;
-/// every other byte is kept as saved. A top-level block whose start tags do
-/// not pair one to one with its folds is kept as saved.
+/// Returns `doc`'s saved Markdown with each `<details>` opening tag's `open`
+/// attribute rewritten to match the live fold state; every other byte is kept
+/// as saved. Uses the opening tag spans produced by the parser directly.
 pub(crate) fn export_markdown_with_live_folds(doc: &marklore_core::Document) -> String {
     use marklore_core::edit::{Step, TextPath};
     use marklore_core::Block;
 
-    // The wanted `open` state of each `<details>` start tag in `block`, in
-    // source order (`None`: keep as written).
-    fn wanted(doc: &marklore_core::Document, block: &Block, path: &mut TextPath, out: &mut Vec<Option<bool>>) {
-        let child = |step: Step, b: &Block, path: &mut TextPath, out: &mut Vec<Option<bool>>| {
+    // The wanted `open` state of each `<details>` override in `block`:
+    // `(steps, raw_fold_index, open)`.
+    fn wanted(
+        doc: &marklore_core::Document,
+        block: &Block,
+        path: &mut TextPath,
+        out: &mut Vec<(Vec<Step>, Option<usize>, bool)>,
+    ) {
+        let child = |step: Step, b: &Block, path: &mut TextPath, out: &mut Vec<(Vec<Step>, Option<usize>, bool)>| {
             path.steps.push(step);
             wanted(doc, b, path, out);
             path.steps.pop();
         };
         match block {
             Block::Details { fold, children } => {
-                out.push(Some(!fold.folded));
+                out.push((path.steps.clone(), None, !fold.folded));
                 for (i, b) in children.iter().enumerate() {
                     child(Step::Details(i), b, path, out);
                 }
@@ -716,9 +722,9 @@ pub(crate) fn export_markdown_with_live_folds(doc: &marklore_core::Document) -> 
                 }
             }
             Block::Raw { .. } => {
-                if let Some(texts) = doc.raw_texts(path) {
-                    let overrides = doc.html_details_overrides(path);
-                    out.extend((0..texts.fold_count()).map(|i| overrides.get(&i).copied()));
+                let overrides = doc.html_details_overrides(path);
+                for (ix, open) in overrides {
+                    out.push((path.steps.clone(), Some(ix), open));
                 }
             }
             _ => {}
@@ -726,28 +732,52 @@ pub(crate) fn export_markdown_with_live_folds(doc: &marklore_core::Document) -> 
     }
 
     let (saved, ranges) = doc.save_with_ranges();
-    let html_spans = markdown_html_spans(&saved);
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for (ix, entry) in doc.blocks.iter().enumerate() {
         let mut want = Vec::new();
         let mut path = TextPath { block: ix, steps: Vec::new(), cell: None };
         wanted(doc, &entry.block, &mut path, &mut want);
-        let Some(range) = ranges.get(ix).filter(|_| want.iter().any(Option::is_some)) else {
+        let Some(range) = ranges.get(ix).filter(|_| !want.is_empty()) else {
             continue;
         };
-        let tags = details_start_tags(&saved, range.clone(), &html_spans);
-        if tags.len() != want.len() {
-            continue;
-        }
-        for (tag, want) in tags.into_iter().zip(want) {
-            if let Some(new_tag) = want.and_then(|open| set_details_open(&saved[tag.clone()], open)) {
-                edits.push((tag, new_tag));
+        if matches!(entry.block, Block::Raw { .. }) {
+            let Some(texts) = doc.raw_texts(&TextPath::top(ix)) else {
+                continue;
+            };
+            for (_, raw_ix, open) in want {
+                if let Some(raw_ix) = raw_ix
+                    && let Some(local) = texts.fold_tag(raw_ix)
+                {
+                    let tag = range.start + local.start..range.start + local.end;
+                    if let Some(new_tag) = saved.get(tag.clone()).and_then(|s| set_details_open(s, open)) {
+                        edits.push((tag, new_tag));
+                    }
+                }
+            }
+        } else {
+            let Some(block_src) = saved.get(range.clone()) else {
+                continue;
+            };
+            let tags = marklore_core::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+                marklore_core::read::block_fold_tags(block_src)
+            });
+            for (steps, raw_ix, open) in want {
+                if let Some(local) = tags.get(&(steps, raw_ix)) {
+                    let tag = range.start + local.start..range.start + local.end;
+                    if let Some(new_tag) = saved.get(tag.clone()).and_then(|s| set_details_open(s, open)) {
+                        edits.push((tag, new_tag));
+                    }
+                }
             }
         }
     }
+    edits.sort_by_key(|(tag, _)| tag.start);
     let mut out = String::with_capacity(saved.len() + 8 * edits.len());
     let mut copied = 0;
     for (tag, new_tag) in edits {
+        if tag.start < copied {
+            continue;
+        }
         out.push_str(&saved[copied..tag.start]);
         out.push_str(&new_tag);
         copied = tag.end;
@@ -759,6 +789,7 @@ pub(crate) fn export_markdown_with_live_folds(doc: &marklore_core::Document) -> 
 /// Raw HTML spans belonging to one CommonMark block scope (one `HtmlBlock`, or
 /// one block-delimited inline HTML run). Scanning each scope on its own keeps
 /// an unclosed `<!--` or `<script>` from pairing across blocks.
+#[cfg(test)]
 struct HtmlScope {
     range: std::ops::Range<usize>,
     spans: Vec<std::ops::Range<usize>>,
@@ -768,6 +799,7 @@ struct HtmlScope {
 /// the exporter reads them: formulas masked first (same byte length), so a tag
 /// written inside a formula is not HTML, and each column of a container on
 /// its own, so nothing left open in one column reaches into the next.
+#[cfg(test)]
 fn markdown_html_spans(markdown: &str) -> Vec<HtmlScope> {
     let mut scopes = Vec::new();
     push_html_spans(markdown, 0..markdown.len(), 0, &mut scopes);
@@ -775,6 +807,7 @@ fn markdown_html_spans(markdown: &str) -> Vec<HtmlScope> {
 }
 
 /// `markdown_html_spans` of the bytes `at`, which stand in `depth` columns.
+#[cfg(test)]
 fn push_html_spans(markdown: &str, at: std::ops::Range<usize>, depth: usize, scopes: &mut Vec<HtmlScope>) {
     use marklore_core::columns::{Containers, MAX_COL_DEPTH};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -887,6 +920,7 @@ fn push_html_spans(markdown: &str, at: std::ops::Range<usize>, depth: usize, sco
 /// Scans each overlapping scope independently with
 /// `marklore_core::export::scan_html_parts` so fold matching and HTML
 /// sanitization share one scanner and the same block boundaries.
+#[cfg(test)]
 fn details_start_tags(
     text: &str,
     range: std::ops::Range<usize>,

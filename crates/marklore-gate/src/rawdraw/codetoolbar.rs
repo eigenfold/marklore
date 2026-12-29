@@ -58,6 +58,14 @@ pub(crate) fn code_fold_lines(source: &str) -> Option<usize> {
     (lines > FOLD_MAX_LINES || source.encode_utf16().count() > FOLD_MAX_CHARS).then_some(lines)
 }
 
+/// Shared predicate for whether a rendered code box is long enough to fold.
+pub(crate) fn foldable_code_lines(editable: bool, params: &str, text: &str) -> Option<usize> {
+    if editable || display_lang_label(params).eq_ignore_ascii_case("mermaid") {
+        return None;
+    }
+    code_fold_lines(text)
+}
+
 /// Drawn height cap for a code block at `path` when folded (or mid-fold).
 /// Returns `None` when the block is drawn at its full unfolded height.
 pub(crate) fn code_drawn_height_cap(
@@ -67,14 +75,8 @@ pub(crate) fn code_drawn_height_cap(
     source: &str,
     font_px: f32,
 ) -> Option<f32> {
-    if ed.editable {
-        return None;
-    }
     let cb = marklore_core::codeblock::parse(source)?;
-    if display_lang_label(&cb.params).eq_ignore_ascii_case("mermaid") {
-        return None;
-    }
-    code_fold_lines(&cb.text)?;
+    foldable_code_lines(ed.editable, &cb.params, &cb.text)?;
     let is_collapsed = !ed.is_code_open(path);
     let m = toolbar_metrics(crate::settings::current().reading_style);
     let chrome_h = m.min_h.max(m.btn_min_h + m.pad_t + m.pad_b) + 2.0;
@@ -954,11 +956,7 @@ impl RenderOnce for CodeCard {
             && !flat.text.is_empty()
             && flat.text.len() <= 100_000;
         let effective_wrap = is_mermaid || wrap;
-        let fold_lines = if !editable && !is_mermaid {
-            code_fold_lines(&flat.text)
-        } else {
-            None
-        };
+        let fold_lines = foldable_code_lines(editable, &params, &flat.text);
         let is_collapsed = fold_lines.is_some() && collapsed_pref;
         let cfg = crate::settings::current();
         let m = toolbar_metrics(cfg.reading_style);

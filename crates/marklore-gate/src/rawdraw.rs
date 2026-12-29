@@ -420,7 +420,7 @@ fn draw_raw_view(
     let mut parts = host.raw_parts(path, kind, style);
     let (note, cells, code_box) = (parts.note.take(), parts.cells.take(), parts.code.take());
     let view = note.as_ref().map_or_else(|| cached_view(kind, source), |note| Rc::clone(&note.view));
-    let read_texts = || rawview::raw_texts_cached(kind, source);
+    let read_texts = || host.raw_texts(path, kind, source);
     // Where a table's rows and columns are laid out is kept for the context menu (`TableHits`).
     let record = parts.table_hits.map(|sink| (sink.clone(), path.clone()));
     // A table or a code block of the note shows its own texts.
@@ -428,7 +428,11 @@ fn draw_raw_view(
         (PreparedView::Code, Some(code_box)) => return code_box(style),
         (PreparedView::Table(table), _) if kind == RawKind::Table && host.within_raw().is_none() => {
             let order = note.as_ref().and_then(|note| note.sorted.as_ref()).map(|sorted| Rc::clone(&sorted.order));
-            let numbered = cells.is_none().then(|| TableTexts { texts: read_texts(), raw: path.clone(), drawn: None });
+            let numbered = cells.is_none().then(|| TableTexts {
+                texts: read_texts(),
+                raw: path.clone(),
+                drawn: parts.editor.as_ref().map(|editor| editor.drawn.clone()),
+            });
             return render_table(
                 max_width, table, path, style, host.formulas(), parts.hits, parts.marks.as_ref(),
                 numbered, record, cells, order,
@@ -1258,7 +1262,7 @@ pub(crate) use drawn::{DrawnText, DrawnTexts};
 use html::{HtmlBox, RawHost, render_html_blocks};
 use table::{PreparedTable, TableTexts, cell_images, render_table};
 pub use table::{TableBoxes, TableHits, TablePins};
-pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_table};
+pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_raw_texts, note_table};
 #[cfg(test)]
 pub(crate) use table::table_work;
 #[cfg(feature = "shot")]

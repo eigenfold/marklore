@@ -230,11 +230,11 @@ fn read_img_line(text: &str) -> Option<Line> {
 /// A whole HTML block that is a line of images, wrapped for alignment or not.
 fn read_html_line(source: &str) -> Option<Line> {
     let text = source.trim_end();
-    let lower = text.to_ascii_lowercase();
-    for tag in ["p", "div"] {
-        let open = format!("<{tag}");
-        let close = format!("</{tag}>");
-        if !lower.starts_with(&open) || !lower.ends_with(&close) {
+    for (open, close) in [("<p", "</p>"), ("<div", "</div>")] {
+        if text.len() < open.len() + close.len()
+            || !text.as_bytes()[..open.len()].eq_ignore_ascii_case(open.as_bytes())
+            || !text.as_bytes()[text.len() - close.len()..].eq_ignore_ascii_case(close.as_bytes())
+        {
             continue;
         }
         let head_end = text.find('>')?;
@@ -246,7 +246,9 @@ fn read_html_line(source: &str) -> Option<Line> {
             return None;
         }
         let inner = text[head_end + 1..text.len() - close.len()].trim();
-        if inner.is_empty() || inner.to_ascii_lowercase().contains(&close) {
+        if inner.is_empty()
+            || inner.as_bytes().windows(close.len()).any(|w| w.eq_ignore_ascii_case(close.as_bytes()))
+        {
             return None;
         }
         let mut line = read_img_line(inner)?;
@@ -286,6 +288,18 @@ pub fn normalize_link(src: &str) -> String {
 /// Whether an HTML raw block represents a resized or aligned image line.
 pub fn is_html_image_line(source: &str) -> bool {
     read_html_line(source).is_some()
+}
+
+/// If `source` is an HTML image-only block, returns `Some(line_align)` without copying `source`.
+pub fn html_image_line_align(source: &str) -> Option<Option<crate::images::ImageAlign>> {
+    let line = read_html_line(source)?;
+    let align = line_align(&line).and_then(|a| match a {
+        "left" => Some(crate::images::ImageAlign::Left),
+        "center" => Some(crate::images::ImageAlign::Center),
+        "right" => Some(crate::images::ImageAlign::Right),
+        _ => None,
+    });
+    Some(align)
 }
 
 fn push_sep_inlines(out: &mut Vec<Inline>, sep: &str) {

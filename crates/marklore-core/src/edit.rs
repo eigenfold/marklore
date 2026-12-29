@@ -1091,10 +1091,21 @@ impl Document {
         }
     }
 
-    /// The texts of the raw block at `raw_path` when it can hold folds: HTML,
-    /// or a quote kept as its source.
+    /// The texts of the raw block at `raw_path`, whatever its kind (excluding
+    /// front matter, index runs, rules, and HTML image lines).
     pub fn raw_texts(&self, raw_path: &TextPath) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
-        self.raw_reading(raw_path, RawKind::Quote).or_else(|| self.raw_html_slots(raw_path))
+        match self.node(raw_path) {
+            Some(Block::Raw { kind, source })
+                if raw_path.cell.is_none()
+                    && !matches!(kind, RawKind::FrontMatter | RawKind::IndexRun | RawKind::Rule) =>
+            {
+                let texts = crate::read::with_ref_defs_arc(self.ref_defs_arc(), || {
+                    crate::rawview::raw_texts_cached(*kind, source)
+                });
+                (*kind != RawKind::Html || !texts.is_image_line()).then_some(texts)
+            }
+            _ => None,
+        }
     }
 
     /// The text of a raw block at `p`, whether a selection takes it or not:

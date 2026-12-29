@@ -956,7 +956,7 @@ impl Editor {
             || self.heading_refine.is_some()
             || self.outline_target.is_some()
             || self.spy_needs_update()
-            || self.find.as_ref().is_some_and(|f| f.reveal.is_some())
+            || self.has_pending_reveal()
             || self.zoom_pin.is_some()
             || self.reveal > 0
     }
@@ -1638,6 +1638,7 @@ impl Editor {
             let shown = if tp.steps.is_empty() && tp.cell.is_none() { None } else { self.drawn_text(&tp) };
             if let Some(shown) = shown {
                 if crate::rawdraw::hscroll::reveal_match(self, &tp, &shown, &[]) {
+                    self.forget_paint();
                     window.refresh();
                 }
                 let delta = f32::from(shown.bounds.top() - view.top() - self.block_jump_inset());
@@ -1671,6 +1672,174 @@ impl Editor {
             } else {
                 self.heading_refine = None;
             }
+        }
+    }
+
+    pub(crate) fn has_pending_reveal(&self) -> bool {
+        self.drag_state().pending_reveal.is_some()
+    }
+
+    pub(crate) fn clear_pending_reveal(&mut self) {
+        self.drag_state_mut().pending_reveal = None;
+    }
+
+    /// The highest a match or mark may stand in the view, and where one is brought.
+    pub(crate) fn match_reveal_y(&self, window: &Window) -> (Pixels, Pixels) {
+        let view = self.list.viewport_bounds();
+        let cover = if self.modes.is_read() { px(0.0) } else { px(self.toolbar_note_top(window)) };
+        let clearance = (cover + px(crate::shell_style::space::S4)).max(px(56.0));
+        let min_y = (view.top() + clearance).min(view.bottom());
+        (min_y, (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y))
+    }
+
+    /// Unified navigation for find matches and AI marks: reveals `spans` of
+    /// `path`, fitting the union of all range rects when it fits in the view,
+    /// otherwise its start. If drawn geometry is stale or missing, queues the
+    /// request until the list paints the current revision and layout.
+    pub(crate) fn reveal_text_range(
+        &mut self,
+        path: TextPath,
+        spans: Vec<crate::find::HitSpan>,
+        index_slot: Option<usize>,
+        block_fallback: bool,
+        window: &mut Window,
+    ) {
+        let unfolded = self.reveal_path_for_navigation(&path)
+            | index_slot.is_some_and(|slot| self.unfold_index_entry_for_find(path.block, slot));
+        if unfolded {
+            self.forget_paint();
+        }
+        let item_ix = self.find_match_list_item(path.block, index_slot).unwrap_or(path.block);
+        let req = crate::quoteedit::PendingReveal { path, spans, index_slot, block_fallback, tries: 0 };
+        self.smooth_scroll.cancel();
+        if !unfolded && self.drawn_layout_valid() {
+            if self.try_reveal_drawn(&req, window) {
+                self.clear_pending_reveal();
+                return;
+            }
+            let mut jumped_to_table_row = false;
+            if let Some(cell) = self.cell_path_cached(&req.path)
+                && let Some((r, _)) = cell.cell
+                && self.list.viewport_bounds().size.height > px(0.0)
+                && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
+            {
+                self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
+                self.forget_paint();
+                jumped_to_table_row = true;
+            }
+            if !jumped_to_table_row && self.list.bounds_for_item(item_ix).is_none() {
+                self.list.scroll_to(gpui::ListOffset {
+                    item_ix: item_ix.saturating_sub(2),
+                    offset_in_item: px(0.0),
+                });
+                self.forget_paint();
+            }
+        }
+        self.drag_state_mut().pending_reveal = Some(req);
+        window.refresh();
+    }
+
+    fn try_reveal_drawn(&mut self, req: &crate::quoteedit::PendingReveal, window: &mut Window) -> bool {
+        if !self.drawn_layout_valid() {
+            return false;
+        }
+        let view = self.list.viewport_bounds();
+        if view.size.height <= px(0.0) {
+            return false;
+        }
+        let (min_y, target_y) = self.match_reveal_y(window);
+        let max_y = (view.bottom() - px(40.0)).max(min_y);
+        if req.block_fallback {
+            let Some(item_ix) = self.find_match_list_item(req.path.block, req.index_slot) else {
+                return false;
+            };
+            let Some(b) = self.list.bounds_for_item(item_ix) else {
+                return false;
+            };
+            let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
+            let (top, bottom) = (b.top() + inset, b.bottom());
+            if top < min_y || bottom > max_y {
+                self.list.scroll_by(top - target_y);
+                self.forget_paint();
+                window.refresh();
+                window.request_animation_frame();
+            }
+            return true;
+        }
+        let Some(shown) = self.drawn_text(&req.path) else {
+            return false;
+        };
+        let rects: Vec<Bounds<Pixels>> = if req.spans.is_empty() {
+            vec![shown.bounds]
+        } else {
+            req.spans.iter().flat_map(|span| shown.rects(span)).collect()
+        };
+        if rects.is_empty() {
+            return false;
+        }
+        let first = rects[0];
+        let all = rects.iter().copied().reduce(|acc, at| acc.union(&at)).unwrap_or(first);
+        let (top, bottom, want_top) = if all.size.height <= max_y - min_y {
+            let want = target_y.min(max_y - all.size.height).max(min_y);
+            (all.top(), all.bottom(), want)
+        } else {
+            (first.top(), first.bottom(), target_y)
+        };
+        let mut moved = false;
+        if top < min_y || bottom > max_y {
+            self.list.scroll_by(top - want_top);
+            moved = true;
+        }
+        if crate::rawdraw::hscroll::reveal_match_rects(self, &req.path, &rects) {
+            moved = true;
+        }
+        if moved {
+            self.forget_paint();
+            window.refresh();
+            window.request_animation_frame();
+        }
+        true
+    }
+
+    /// Completes a queued find or AI-mark reveal after the list paints the
+    /// current revision and layout.
+    pub(crate) fn step_pending_reveal(&mut self, window: &mut Window) {
+        let Some(mut req) = self.drag_state_mut().pending_reveal.take() else {
+            return;
+        };
+        if self.try_reveal_drawn(&req, window) {
+            return;
+        }
+        if req.tries < crate::find::MAX_REVEAL_TRIES {
+            if self.drawn_layout_valid()
+                && let Some(cell) = self.cell_path_cached(&req.path)
+                && let Some((r, _)) = cell.cell
+                && self.list.viewport_bounds().size.height > px(0.0)
+                && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
+            {
+                self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
+                self.forget_paint();
+                req.tries += 1;
+                self.drag_state_mut().pending_reveal = Some(req);
+                window.request_animation_frame();
+                return;
+            }
+            let item_ix = self.find_match_list_item(req.path.block, req.index_slot).unwrap_or(req.path.block);
+            let target_ix = if req.tries == 0 {
+                item_ix.saturating_sub(2)
+            } else if req.tries == 1 {
+                item_ix
+            } else {
+                item_ix.saturating_sub(1)
+            };
+            self.list.scroll_to(gpui::ListOffset {
+                item_ix: target_ix,
+                offset_in_item: px(0.0),
+            });
+            self.forget_paint();
+            req.tries += 1;
+            self.drag_state_mut().pending_reveal = Some(req);
+            window.request_animation_frame();
         }
     }
 

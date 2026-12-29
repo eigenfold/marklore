@@ -2803,6 +2803,13 @@ fn snippet_inlines(block: Block) -> Option<Vec<Inline>> {
     }
     match block {
         Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => Some(inlines),
+        Block::Details { children, .. } => {
+            let (summary, _) = marklore_core::details::parts(&children);
+            match missing_summary(&Flat::from_inlines(summary)) {
+                Some(word) => Some(vec![Inline::Text { text: word.to_string(), marks: Default::default() }]),
+                None => Some(summary.to_vec()),
+            }
+        }
         Block::Raw { kind, source } => match marklore_core::rawview::parse(kind, &source) {
             RawView::Html(blocks) => {
                 let mut out = Vec::new();

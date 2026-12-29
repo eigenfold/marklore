@@ -145,13 +145,14 @@ impl Editor {
         moves
     }
 
-    /// Long code opened or unwrapped, and diagrams zoomed, stay so where their
-    /// blocks stand after `moves`.
+    /// Long code opened or unwrapped, diagrams zoomed, and any open raw block
+    /// source editor stay so where their blocks stand after `moves`.
     pub(crate) fn move_block_states(&mut self, moves: &BlockMoves) {
         let folds = &mut self.modes.folds;
         for paths in [&mut folds.code_open, &mut folds.code_unwrapped] {
             *paths = std::mem::take(paths).iter().filter_map(|path| moves.path(path)).collect();
         }
+        self.raw_block_open = self.doc.open_raw_block().cloned();
         if let Some(owner) = folds.owner_id() {
             crate::diagram_view::move_editor_diagrams(owner, moves);
         }
