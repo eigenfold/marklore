@@ -1043,6 +1043,12 @@ mod suite {
             ("Move.md", "# Move\n"), ("Dest/Page.md", "# Page\n"),
             ("Link.md", "[one](Alpha.md)\n[two](Move.md)\n"),
         ], true);
+        // The library in the spelling the app gives every folder it opens.
+        let library = root.canonicalize().unwrap();
+        vcx.update(|_, cx| shell.update(cx, |s, _| {
+            let tree = s.tree.as_mut().unwrap();
+            tree.roots = tree.roots.clone().canonicalized();
+        }));
         type_title_text(vcx, &ed, "Alpha", "Beta");
         vcx.update(|w, cx| {
             let id = ed.entity_id();
@@ -1055,8 +1061,8 @@ mod suite {
             });
             ed.update(cx, |e, cx| assert_eq!(take_title(e, false, w, cx), TitleHandIn::Queued));
             let shell = shell.clone();
-            let from = root.join("Move.md");
-            let to = root.join("Dest");
+            let from = library.join("Move.md");
+            let to = library.join("Dest");
             w.defer(cx, move |w, cx| shell.update(cx, |s, cx| s.confirm_move(&from, &to, w, cx)));
         });
         for expected in [AskLinksKind::Rename, AskLinksKind::Move] {
