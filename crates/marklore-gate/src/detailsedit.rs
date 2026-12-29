@@ -419,61 +419,31 @@ impl Editor {
     /// Cached reading of the raw block at `raw_path` (excluding front matter,
     /// index runs, rules, and HTML image lines).
     pub(crate) fn raw_texts_cached(&self, raw_path: &TextPath) -> Option<Rc<marklore_core::rawview::RawTexts>> {
-        match self.doc.node(raw_path) {
-            Some(Block::Raw { kind, source })
-                if raw_path.cell.is_none()
-                    && !matches!(
-                        kind,
-                        marklore_core::RawKind::FrontMatter
-                            | marklore_core::RawKind::IndexRun
-                            | marklore_core::RawKind::Rule
-                    ) =>
-            {
-                let texts = self.raw_texts_any(raw_path, *kind, source);
-                (*kind != marklore_core::RawKind::Html || !texts.is_image_line()).then_some(texts)
-            }
-            _ => None,
-        }
+        self.doc.raw_texts_with(raw_path, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
     pub(crate) fn raw_html_slots_cached(&self, raw_path: &TextPath) -> Option<Rc<marklore_core::rawview::RawTexts>> {
-        match self.doc.node(raw_path) {
-            Some(Block::Raw { kind: marklore_core::RawKind::Html, .. }) => self.raw_texts_cached(raw_path),
-            _ => None,
-        }
+        self.doc.raw_html_slots_with(raw_path, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
     pub(crate) fn raw_html_slot_cached(&self, p: &TextPath) -> Option<(TextPath, usize)> {
-        let (raw_path, slot) = marklore_core::Document::split_raw_html_path(p)?;
-        if self.raw_block_open.as_ref() == Some(&raw_path) {
-            return None;
-        }
-        self.raw_html_slots_cached(&raw_path)?;
-        Some((raw_path, slot))
+        self.doc.raw_html_slot_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn raw_html_slot_info_cached(&self, p: &TextPath) -> Option<(TextPath, usize, marklore_core::rawview::HtmlTextSlot)> {
+        self.doc.raw_html_slot_info_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
     pub(crate) fn cell_path_cached(&self, p: &TextPath) -> Option<TextPath> {
-        if p.cell.is_some() {
-            return Some(p.clone());
-        }
-        let (raw_path, number) = marklore_core::Document::split_raw_html_path(p)?;
-        if self.raw_block_open.as_ref() == Some(&raw_path) {
-            return None;
-        }
-        let texts = self.raw_texts_cached(&raw_path)?;
-        texts.get(number).map(|t| t.drawn_at(&raw_path)).filter(|at| at.cell.is_some())
+        self.doc.cell_path_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
     pub(crate) fn code_shown_at_cached(&self, p: &TextPath) -> Option<marklore_core::codeblock::CodeShown> {
-        if let Some(cb) = self.doc.code_at(p) {
-            return Some(marklore_core::codeblock::CodeShown::from_block(cb));
-        }
-        let (raw_path, number) = marklore_core::Document::split_raw_html_path(p)?;
-        if self.raw_block_open.as_ref() == Some(&raw_path) {
-            return None;
-        }
-        let texts = self.raw_texts_cached(&raw_path)?;
-        marklore_core::codeblock::CodeShown::from_raw(texts, number)
+        self.doc.code_shown_at_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
+    }
+
+    pub(crate) fn is_folded_away_cached(&self, p: &TextPath) -> bool {
+        self.doc.is_folded_away_with(p, |rp, kind, source| self.raw_texts_any(rp, kind, source))
     }
 
     pub(crate) fn raw_editor(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawEditor> {
@@ -484,8 +454,7 @@ impl Editor {
         let selectable = matches!(self.doc.node(path), Some(Block::Raw { kind: marklore_core::RawKind::Html, .. }))
             && !texts.slots.is_empty();
         let active = if self.editable {
-            self.doc
-                .raw_html_slot_info(&self.caret.path)
+            self.raw_html_slot_info_cached(&self.caret.path)
                 .filter(|(rp, _, _)| rp == path)
                 .map(|(_, _, info)| {
                     let mut ids: Vec<usize> = info.enclosing_details.iter().map(|&(ix, _)| ix).collect();
@@ -515,7 +484,7 @@ impl Editor {
         let now_open = self.doc.toggle_html_details(raw_path, detail_index, default_open);
         self.modes.folds.changed();
         self.forget_paint();
-        if !now_open && (self.doc.is_folded_away(&self.caret.path) || self.anchor.as_ref().is_some_and(|a| self.doc.is_folded_away(&a.path))) {
+        if !now_open && (self.is_folded_away_cached(&self.caret.path) || self.anchor.as_ref().is_some_and(|a| self.is_folded_away_cached(&a.path))) {
             let summary = self
                 .doc
                 .raw_html_slots(raw_path)

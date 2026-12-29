@@ -668,12 +668,23 @@ impl Document {
     }
 
     /// A code block of the note, or a code box lent from a raw block's reading.
-    pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeShown> {
+    pub fn code_shown_at_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<CodeShown> {
         if let Some(cb) = self.code_at(p) {
             return Some(CodeShown::from_block(cb));
         }
-        let (_, number, texts) = self.raw_text_at(p)?;
+        let (_, number, texts) = self.raw_text_at_with(p, read)?;
         CodeShown::from_raw(texts, number)
+    }
+
+    /// A code block of the note, or a code box lent from a raw block's reading.
+    pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeShown> {
+        self.code_shown_at_with(p, |_, kind, source| {
+            crate::read::with_ref_defs_arc(self.ref_defs_arc(), || crate::rawview::raw_texts_cached(kind, source))
+        })
     }
 
     pub(crate) fn code_flat(&self, p: &TextPath) -> Option<Flat> {

@@ -141,6 +141,7 @@ pub(crate) struct NoteVersion {
 struct NoteRead {
     table: Option<(NoteVersion, Rc<NoteTable>)>,
     texts: Option<((u64, bool), Rc<RawTexts>)>,
+    view: Option<((u64, u8, u64), Rc<PreparedView>)>,
 }
 
 /// The table at `path` of the note drawn into `hits`, read once for each
@@ -198,6 +199,34 @@ pub(crate) fn note_raw_texts(
         keep_entry(&mut c.borrow_mut().notes, place).texts = Some((version, Rc::clone(&texts)));
     });
     texts
+}
+
+/// The parsed view of the raw block at `path` of the note drawn into `hits`,
+/// kept by `(doc_rev, kind_tag, ref_hash)` and path so painting neither hashes
+/// nor compares `source`.
+pub(super) fn note_raw_view(
+    hits: &TableHits,
+    path: &TextPath,
+    version: (u64, u8, u64),
+    read: impl FnOnce() -> Rc<PreparedView>,
+) -> Rc<PreparedView> {
+    let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
+    let kept = TABLE_CACHE.with(|c| {
+        c.borrow()
+            .notes
+            .get(&place)
+            .and_then(|n| n.view.as_ref())
+            .filter(|(v, _)| *v == version)
+            .map(|(_, view)| Rc::clone(view))
+    });
+    if let Some(view) = kept {
+        return view;
+    }
+    let view = read();
+    TABLE_CACHE.with(|c| {
+        keep_entry(&mut c.borrow_mut().notes, place).view = Some((version, Rc::clone(&view)));
+    });
+    view
 }
 
 #[derive(Clone, Default)]
@@ -347,17 +376,19 @@ thread_local! {
     static TABLE_CACHE: RefCell<TableCache> = RefCell::default();
 }
 
-fn keep_entry<K: Eq + Hash, V: Default>(map: &mut HashMap<K, V>, key: K) -> &mut V {
-    if map.len() >= 128 && !map.contains_key(&key) {
+fn cap_cache<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: &K) {
+    if map.len() >= 128 && !map.contains_key(key) {
         map.clear();
     }
+}
+
+fn keep_entry<K: Eq + Hash, V: Default>(map: &mut HashMap<K, V>, key: K) -> &mut V {
+    cap_cache(map, &key);
     map.entry(key).or_default()
 }
 
 fn keep<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
-    if map.len() >= 128 && !map.contains_key(&key) {
-        map.clear();
-    }
+    cap_cache(map, &key);
     map.insert(key, value);
 }
 
@@ -419,11 +450,7 @@ pub(super) fn cell_images(table: &PreparedTable, images: Option<&ImageContext>) 
 struct OwnedTableMarks {
     raw_path: TextPath,
     spans: crate::aimarks::RawMarkMap,
-    editor: gpui::Entity<crate::editor::Editor>,
-    popup: Rc<Cell<Option<Bounds<Pixels>>>>,
-    rects: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    pressed: Rc<RefCell<Option<String>>>,
-    has_dialog: bool,
+    click: RawMarkClick,
 }
 
 impl OwnedTableMarks {
@@ -431,27 +458,13 @@ impl OwnedTableMarks {
         Self {
             raw_path: m.raw_path.clone(),
             spans: m.spans.clone(),
-            editor: m.editor.clone(),
-            popup: m.popup.clone(),
-            rects: m.rects.clone(),
-            pressed: m.pressed.clone(),
-            has_dialog: m.has_dialog,
+            click: m.base_click(),
         }
     }
 
     fn for_slot(&self, slot: usize) -> Option<(&[crate::aimarks::Span], RawMarkClick)> {
         let spans = self.spans.get(&slot).filter(|s| !s.is_empty())?;
-        Some((
-            spans.as_slice(),
-            RawMarkClick {
-                path: marklore_core::Document::raw_html_path(&self.raw_path, slot),
-                editor: self.editor.clone(),
-                popup: self.popup.clone(),
-                rects: self.rects.clone(),
-                pressed: self.pressed.clone(),
-                has_dialog: self.has_dialog,
-            },
-        ))
+        Some((spans.as_slice(), self.click.at_slot(&self.raw_path, slot)))
     }
 }
 
@@ -1518,6 +1531,13 @@ impl TableHits {
 
     pub(super) fn scroll_box(&self, path: &TextPath) -> Option<hscroll::ScrollBox> {
         self.scroll_boxes.borrow().get(path).cloned()
+    }
+
+    pub(crate) fn any_hscroll_moved(&self) -> bool {
+        self.scroll_boxes
+            .borrow()
+            .values()
+            .any(|sb| f32::from(sb.handle.offset().x - sb.painted_x).abs() >= 0.5)
     }
 
     #[cfg(test)]
