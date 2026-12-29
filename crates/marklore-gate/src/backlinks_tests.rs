@@ -693,6 +693,7 @@ mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let para = marklore_core::Block::Paragraph(Vec::new());
         let h1 = marklore_core::Block::Heading { level: 1, content: Vec::new() };

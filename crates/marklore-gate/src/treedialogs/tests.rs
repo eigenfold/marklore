@@ -860,6 +860,7 @@ pub(crate) mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             crate::shell::Shell::new(
@@ -1109,6 +1110,7 @@ pub(crate) mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         cx.new(|cx| crate::editor::Editor::from_text(path, text.into(), None, style, "test", 18, PathBuf::new(), cx))
     }
@@ -3050,6 +3052,7 @@ pub(crate) mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             crate::shell::Shell::new(
@@ -3155,6 +3158,7 @@ pub(crate) mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-pickfolder-pin-{}.cfg",
@@ -3449,6 +3453,7 @@ pub(crate) mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-pickfolder-reveal-{}.cfg",

@@ -1506,7 +1506,7 @@ impl Editor {
         });
         if link_target
             .as_ref()
-            .is_some_and(|t| (t.path.cell.is_some() || cell_path.is_some()) && cell_path.as_ref() != Some(&t.path))
+            .is_some_and(|t| (t.path.cell.is_some() || cell_path.is_some()) && cell_path != self.doc.cell_path(&t.path))
         {
             link_target = None;
             can_add_link = false;
@@ -2733,6 +2733,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 

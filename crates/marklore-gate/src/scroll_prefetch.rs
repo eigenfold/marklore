@@ -756,6 +756,7 @@ mod tests {
             line_height: 1.7,
             cjk: SharedString::from(SERIF_CJK),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 

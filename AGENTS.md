@@ -51,6 +51,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | ai-access | `crates/marklore-ai/src/library.rs` | Which files an AI may read, notes and pictures alike (`Access::holds`) |
 | raster-cache | `crates/marklore-gate/src/raster_cache.rs` | Which cached image or diagram raster matches the current version |
 | chrome-tokens | `crates/marklore-gate/src/theme.rs`, `crates/marklore-gate/src/shell_style.rs`, `crates/marklore-gate/src/icons.rs` | What color, spacing, radius, elevation, motion token, or icon the chrome uses |
+| block-drawing | `crates/marklore-gate/src/blockdraw.rs` | How a note's lists, quotes, folds, columns, formulas and footnotes are drawn, in the editor, previews and the review alike (`render_block`); each place implements `BlockHost` for what differs |
 | overlays-dialogs | `crates/marklore-gate/src/dialog.rs`, `crates/marklore-gate/src/floating.rs`, `crates/marklore-gate/src/tooltip.rs`, `crates/marklore-gate/src/ctxmenu.rs` | How modal frames, anchored popovers, tooltips, and context menus open and close |
 | i18n | `crates/marklore-core/src/i18n.rs`, `crates/marklore-core/locales/en.tsv` | What localized text a UI key resolves to |
 | input-drag | `crates/marklore-gate/src/input_drag.rs` | How text field drag selection, edge scrolling, and single-line caret reveal behave |

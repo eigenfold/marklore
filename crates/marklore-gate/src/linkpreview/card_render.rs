@@ -1463,6 +1463,7 @@ mod tests {
                 line_height: 1.7,
                 cjk: "".into(),
                 dpr: 1.0,
+                page_scale: 1.0,
             };
             let host = super::super::NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),
@@ -1562,6 +1563,7 @@ mod tests {
                 line_height: 1.7,
                 cjk: "".into(),
                 dpr: 1.0,
+                page_scale: 1.0,
             };
             let host = NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),
@@ -1781,6 +1783,7 @@ mod tests {
                 line_height: 1.7,
                 cjk: "".into(),
                 dpr: 1.0,
+                page_scale: 1.0,
             };
             let host = NotePeekHost {
                 on_open_tab_doc: Rc::new(|_, _, _| None),

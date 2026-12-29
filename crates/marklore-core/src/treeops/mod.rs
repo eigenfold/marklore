@@ -33,7 +33,7 @@ pub(crate) use fs_io::{
     FileCheck, IdentityPolicy, check_file_unchanged_with,
     create_file_atomic_no_replace_with_id_locked, file_identity_from_file, lock_tree_writes,
 };
-pub(crate) use index_text::{child_of, splice_byte_edits};
+pub(crate) use index_text::{INDEX_NAMES, child_of, splice_byte_edits};
 pub use index_text::{
     DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file,
     find_index_name, href_for, insert_entry, is_index_name, new_index_text,

@@ -84,6 +84,7 @@ fn an_index_section_with_a_footnote_definition_animates_on_its_first_fold() {
         line_height: 1.7,
         cjk: "".into(),
         dpr: 1.0,
+        page_scale: 1.0,
     };
     let src = "## Top\n\np\n\n### Sub\n\nq[^a]\n\n[^a]: note\n\n---\n\n## Next\n\nr\n";
     let mut cx = gpui::TestAppContext::single();
@@ -172,6 +173,7 @@ fn nested_section_fold_keeps_index_row_width_equal_to_rest() {
         line_height: 1.7,
         cjk: "".into(),
         dpr: 1.0,
+        page_scale: 1.0,
     };
     let folder = PathBuf::from("Folder");
     let src = "## Top\n\n### Sub\n\n- [Page A](a.md)\n\n#### Deep\n\n- [Page B](b.md)\n";

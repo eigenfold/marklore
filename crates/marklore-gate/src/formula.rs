@@ -366,6 +366,7 @@ pub(crate) fn display_formula(f: Rc<Formula>, style: &TextStyle, max_width: Pixe
         inner_w,
         inner: div().w(inner_w).flex_none().p(pad).child(el).into_any_element(),
         ink: crate::theme::palette().reading_ink,
+        page_scale: style.page_scale,
         clip: None,
     })
 }

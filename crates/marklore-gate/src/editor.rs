@@ -3060,6 +3060,7 @@ mod outline_jump_tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 

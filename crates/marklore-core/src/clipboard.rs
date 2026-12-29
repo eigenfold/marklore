@@ -385,11 +385,11 @@ fn collect_raw_html_slices(
     end_slot: Option<(usize, usize)>,
 ) -> (String, String) {
     use crate::rawview::HtmlSlotKind;
-    let Some(slots) = doc.raw_html_slots(raw_path) else {
+    let Some(texts) = doc.raw_html_slots(raw_path) else {
         return (String::new(), String::new());
     };
     let mut emitted: Vec<(HtmlSlotKind, String, String, bool)> = Vec::new();
-    for (slot_ix, slot) in slots.iter().enumerate() {
+    for (slot_ix, slot) in texts.slots.iter().enumerate() {
         if slot_ix < start_slot || end_slot.is_some_and(|(es, _)| slot_ix > es) {
             continue;
         }
@@ -406,11 +406,11 @@ fn collect_raw_html_slices(
             continue;
         }
         let whole = from == 0 && to == orig_len;
-        let (h, t) = if slot.kind == HtmlSlotKind::Code {
+        let (h, t) = if matches!(slot.kind, HtmlSlotKind::Code | HtmlSlotKind::Math) {
             let slice = &slot.flat.text[from..to];
             (escape_html(slice), slice.to_string())
         } else {
-            let mut f = slot.flat.clone();
+            let mut f = crate::edit::Flat::clone(&slot.flat);
             f.delete(to, orig_len);
             f.delete(0, from);
             let mut inlines = f.to_inlines();
@@ -429,7 +429,7 @@ fn collect_raw_html_slices(
     }
     if emitted.len() == 1 {
         let (kind, h, t, whole) = emitted.into_iter().next().unwrap();
-        let html = if kind == HtmlSlotKind::Code {
+        let html = if matches!(kind, HtmlSlotKind::Code | HtmlSlotKind::Math) {
             if whole || t.contains('\n') {
                 format!("<pre><code>{h}</code></pre>")
             } else {
@@ -496,7 +496,7 @@ fn collect_raw_html_slices(
             },
             HtmlSlotKind::ListItem => html.push_str(&format!("<li>{h}</li>")),
             HtmlSlotKind::Quote => html.push_str(&format!("<blockquote><p>{h}</p></blockquote>")),
-            HtmlSlotKind::Code => html.push_str(&format!("<pre><code>{h}</code></pre>")),
+            HtmlSlotKind::Code | HtmlSlotKind::Math => html.push_str(&format!("<pre><code>{h}</code></pre>")),
             HtmlSlotKind::TableCell { .. } => {}
         }
         i += 1;
@@ -950,6 +950,11 @@ fn render_table_rendered(source: &str, row_order: Option<&[usize]>) -> RenderedC
     render_table_rows_html_and_text(crate::export::table_first_column_is_row_header(&grid.table), header.as_deref(), &body)
 }
 
+/// A fold's summary; none when it is empty, so that a browser shows its own word for it.
+fn summary_html(inner: &str) -> String {
+    if inner.is_empty() { String::new() } else { format!("<summary>{inner}</summary>") }
+}
+
 fn render_html_inlines_rendered(runs: &[HtmlInline], html: &mut String, text: &mut String) {
     for run in runs {
         match run {
@@ -1008,7 +1013,7 @@ fn render_html_blocks_rendered(blocks: &[HtmlBlock], html: &mut String, text_par
                 let mut bt = Vec::new();
                 render_html_blocks_rendered(body, &mut bh, &mut bt);
                 let open_attr = if *open { " open" } else { "" };
-                html.push_str(&format!("<details{open_attr}><summary>{sh}</summary>{bh}</details>"));
+                html.push_str(&format!("<details{open_attr}>{}{bh}</details>", summary_html(&sh)));
                 if !st.is_empty() {
                     text_parts.push(st);
                 }
@@ -1146,7 +1151,7 @@ fn render_block_rendered(
                         let mut sh = String::new();
                         let mut st = String::new();
                         render_inlines_rendered(inl, &mut sh, &mut st);
-                        html.push_str(&format!("<summary>{sh}</summary>"));
+                        html.push_str(&summary_html(&sh));
                         if !st.is_empty() {
                             parts.push(st);
                         }

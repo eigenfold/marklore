@@ -12,7 +12,7 @@ use super::*;
 // ---- Folder index (`desktop/folder-index.mjs`) ----
 
 /// The names an index page may have, the usual one first: the only such list.
-const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
+pub(crate) const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 
 pub fn is_index_name(name: &str) -> bool {
     INDEX_NAMES.iter().any(|k| k.eq_ignore_ascii_case(name))

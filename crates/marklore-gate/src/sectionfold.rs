@@ -759,27 +759,27 @@ impl Editor {
                 }
             }
         }
-        if !self.editable {
-            let code_path = TextPath { cell: None, ..path.clone() };
-            if let Some(cb) = self.doc.code_at(&code_path)
-                && !crate::rawdraw::codetoolbar::display_lang_label(&cb.params)
-                    .eq_ignore_ascii_case("mermaid")
-                && crate::rawdraw::codetoolbar::code_fold_lines(&cb.text).is_some()
+        // Code open for editing is never cut; that of raw HTML is in every mode.
+        let code_path = TextPath { cell: None, ..path.clone() };
+        if !(self.editable && self.doc.is_code(&code_path))
+            && let Some(cb) = self.doc.code_shown_at(&code_path)
+            && !crate::rawdraw::codetoolbar::display_lang_label(&cb.params)
+                .eq_ignore_ascii_case("mermaid")
+            && crate::rawdraw::codetoolbar::code_fold_lines(&cb.text).is_some()
+        {
+            if self.modes.folds.code_open.insert(code_path.clone()) {
+                remeasure_block = true;
+                changed = true;
+            }
+            if let Some(o) = owner
+                && motion::fold_cancel(o, &motion::FoldKey::Code(code_path)).is_some()
             {
-                if self.modes.folds.code_open.insert(code_path.clone()) {
-                    remeasure_block = true;
-                    changed = true;
-                }
-                if let Some(o) = owner
-                    && motion::fold_cancel(o, &motion::FoldKey::Code(code_path)).is_some()
-                {
-                    remeasure_block = true;
-                    changed = true;
-                }
+                remeasure_block = true;
+                changed = true;
             }
         }
-        if remeasure_block && !sections_changed && path.block < self.list.item_count() {
-            self.list.remeasure_items(path.block..path.block + 1);
+        if remeasure_block && !sections_changed {
+            self.remeasure_doc_block(path.block);
         }
         changed
     }
@@ -1773,7 +1773,7 @@ impl gpui::Render for SectionRailView {
                     *prepaint_state.last_view_hitbox.borrow_mut() = Some(view_hitbox.clone());
                 }
                 let (col_left, col_right) =
-                    compute_column_x(viewport, col_w, crate::shell_style::space::S6);
+                    compute_column_x(viewport, col_w, crate::shell_style::layout::NOTE_PAD_X);
                 let sf = window.scale_factor();
                 if let Some((r, sr, ib, bc, inner_top)) = prepaint_state.head0_inner_top.take()
                     && r == doc_rev
@@ -2377,7 +2377,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             let size = f32::from(ed.style.size);
             let layout = ed.index_layout();
             let col_w = px(layout.col_w);
-            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::space::S6 * 2.0);
+            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::layout::NOTE_PAD_X * 2.0);
             let eff_col_w = if win_w > px(120.0) { col_w.min(win_w) } else { col_w };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
             let budget_h = if self.frame.need_measure {
@@ -2694,7 +2694,7 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
     let vis = ed.list.laid_out_item_range();
     let body_px = f32::from(ed.style.size);
     let col_w = px(crate::settings::current().column_width_px(body_px));
-    let (col_left, col_right) = compute_column_x(viewport, col_w, crate::shell_style::space::S6);
+    let (col_left, col_right) = compute_column_x(viewport, col_w, crate::shell_style::layout::NOTE_PAD_X);
     if viewport.size.height <= px(0.0) || vis.is_empty() || !ed.modes.is_read() {
         return (viewport, col_left, col_right, vis, Vec::new());
     }
@@ -3276,6 +3276,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 
@@ -3955,6 +3956,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let mut cx = gpui::TestAppContext::single();
         let (host, vcx) = cx.add_window_view(move |_, cx| {

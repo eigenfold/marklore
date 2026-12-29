@@ -11,6 +11,7 @@ use crate::doc::{Document, Entry};
 use crate::edit::{Caret, Flat, Step, TextPath, block_at_mut};
 use crate::merge::splices;
 use crate::model::{Block, RawKind};
+use crate::rawview::HtmlSlotKind;
 use crate::read::parse_blocks;
 
 /// Parsed code block attributes and body text.
@@ -21,14 +22,18 @@ pub struct CodeBlock {
     pub text: String,
 }
 
+/// First token of an info string (`CodeBlock::params`), if non-empty.
+pub fn params_lang(params: &str) -> Option<&str> {
+    params
+        .trim()
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
 impl CodeBlock {
-    /// First token of the info string (`params`), if non-empty.
     pub fn lang(&self) -> Option<&str> {
-        self.params
-            .trim()
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .next()
-            .filter(|s| !s.is_empty())
+        params_lang(&self.params)
     }
 
     /// Fence string lengthened past any run of its character starting a line of `self.text`.
@@ -621,6 +626,19 @@ impl Document {
         }
     }
 
+    /// The code drawn at `p`: a code block of the note, or a code box of a
+    /// raw HTML block, which has no info string.
+    pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeBlock> {
+        self.code_at(p).or_else(|| {
+            let (_, _, slot) = self.raw_html_slot_info(p)?;
+            (slot.kind == HtmlSlotKind::Code).then(|| CodeBlock {
+                markup: String::new(),
+                params: String::new(),
+                text: slot.flat.text.clone(),
+            })
+        })
+    }
+
     pub(crate) fn code_flat(&self, p: &TextPath) -> Option<Flat> {
         Some(Flat::from_code(&self.code_at(p)?.text))
     }
@@ -843,6 +861,28 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_in_raw_html_is_shown_as_code_and_a_cell_there_knows_its_table() {
+        let doc = Document::open(
+            "<div>\n<p>Text</p>\n<pre><code>let x = 1;</code></pre>\n<table><tr><th>A</th></tr><tr><td>cell</td></tr></table>\n</div>\n",
+        );
+        let raw = TextPath::top(0);
+        let texts = doc.raw_texts(&raw).expect("its texts");
+        let path_of = |text: &str| {
+            let (number, _) = texts.in_order().find(|(_, t)| t.flat.text == text).expect("a text of it");
+            Document::raw_html_path(&raw, number)
+        };
+        let code = path_of("let x = 1;");
+        assert_eq!(doc.code_shown_at(&code).expect("code").text, "let x = 1;");
+        // It is not code of the note: nothing edits it.
+        assert!(doc.code_at(&code).is_none() && !doc.is_code(&code));
+        assert_eq!(doc.code_shown_at(&path_of("Text")), None);
+        assert_eq!(doc.cell_path(&path_of("Text")), None);
+        let cell = doc.cell_path(&path_of("cell")).expect("a cell");
+        assert_eq!(cell.cell, Some((1, 0)));
+        assert!(cell.steps.starts_with(&raw.steps) && cell.steps.len() > raw.steps.len());
+    }
 
     #[test]
     fn parses_fenced_and_indented_code_blocks() {

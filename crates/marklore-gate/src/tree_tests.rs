@@ -1562,7 +1562,7 @@ mod suite {
 
             assert_eq!((crate::shell_style::ui_scale().row_h, css::STEP, css::GUIDE), (28.0, 12.0, 1.0));
             assert!(!tree.row_bounds.borrow().contains_key(&p_root_unlisted));
-            let step_px = css::STEP + css::GUIDE;
+            let step_px = crate::indexrow::indent_px(1);
             let rb = tree.row_bounds.borrow();
             let ub = tree.unlisted_bounds.borrow();
             let indent_of = |b: &Bounds<Pixels>| f32::from(b.origin.x - list_b.origin.x);

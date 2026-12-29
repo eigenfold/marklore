@@ -2213,6 +2213,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let dir = std::env::temp_dir().join(format!("marklore-keep-window-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

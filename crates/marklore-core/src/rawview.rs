@@ -2,9 +2,13 @@
 //! rendering. Keeps `Block::Raw` untouched in the document tree so files round-trip
 //! byte-for-byte.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::edit::{Flat, Step, TextPath};
 use crate::images::{ImageSpec, ImageWidth, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
 use crate::properties::{split_frontmatter_block, split_lines};
@@ -67,6 +71,7 @@ pub enum HtmlBlock {
     },
     Details {
         open: bool,
+        /// Empty when none is written: what is shown for it is `TextWalk::fold`'s.
         summary: Vec<HtmlInline>,
         body: Vec<HtmlBlock>,
     },
@@ -1116,12 +1121,7 @@ impl HtmlParser {
         if self_close {
             return Some(HtmlBlock::Details {
                 open: false,
-                summary: vec![HtmlInline::Text {
-                    text: "Details".to_string(),
-                    marks: Marks::default(),
-                    sub: false,
-                    sup: false,
-                }],
+                summary: Vec::new(),
                 body: Vec::new(),
             });
         }
@@ -1172,15 +1172,7 @@ impl HtmlParser {
                 Token::Close { name } if name == "details" => {
                     self.pos += 1;
                     flush_flow(&mut body_blocks, &mut flow);
-                    let sum = summary.unwrap_or_else(|| {
-                        vec![HtmlInline::Text {
-                            text: "Details".to_string(),
-                            marks: Marks::default(),
-                            sub: false,
-                            sup: false,
-                        }]
-                    });
-                    return Some((sum, body_blocks));
+                    return Some((summary.unwrap_or_default(), body_blocks));
                 }
                 Token::Close { .. } => return None,
                 Token::Comment => {
@@ -1739,11 +1731,7 @@ impl<'a> Conv<'a> {
                     self.pos += 1;
                     self.inlines("summary", Marks::default(), &mut summary)?;
                 }
-                let summary = match tidy(summary) {
-                    s if s.is_empty() => vec![Inline::Text { text: "Details".into(), marks: Marks::default() }],
-                    s => s,
-                };
-                let mut children = vec![Block::Paragraph(summary)];
+                let mut children = vec![Block::Paragraph(tidy(summary))];
                 children.extend(self.blocks(Some("details"))?);
                 let open = attr(attrs, "open").is_some();
                 let fold = crate::details::Fold { head: String::new(), tail: String::new(), close: String::new(), open, folded: !open };
@@ -1967,7 +1955,7 @@ impl<'a> Conv<'a> {
     }
 }
 
-/// Visual role of a selectable text run extracted from a raw HTML block.
+/// Visual role of a text extracted from a raw block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HtmlSlotKind {
     Flow { align: Align },
@@ -1975,19 +1963,98 @@ pub enum HtmlSlotKind {
     Heading(u8),
     TableCell { row: usize, col: usize, header: bool },
     Code,
+    /// The TeX of a display formula.
+    Math,
     ListItem,
     Quote,
 }
 
-/// One selectable text run inside a `RawKind::Html` block, in visual pre-order.
+/// One text of a raw block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HtmlTextSlot {
-    pub flat: crate::edit::Flat,
+    pub flat: Rc<Flat>,
     pub kind: HtmlSlotKind,
     /// Enclosing `<details>` folds `(detail_index, default_open)` from outer to inner.
     pub enclosing_details: Vec<(usize, bool)>,
     /// Set on `<summary>` slots: `(detail_index, default_open)`.
     pub details_summary: Option<(usize, bool)>,
+    /// The steps to it from the raw block, whose own `block` is 0 here
+    /// (`RawTexts::at`).
+    pub place: TextPath,
+    /// Where its inline footnotes are counted, as steps from the raw block,
+    /// and how many of each came before it there (`FootnoteIndex`); `None`
+    /// where the index counts none.
+    pub notes: Option<(TextPath, Vec<(String, usize)>)>,
+    /// Whether the source holds this text; not so for the word shown for a
+    /// fold without a summary.
+    pub written: bool,
+}
+
+impl HtmlTextSlot {
+    /// Under which path of the note its inline footnotes are counted, and how
+    /// many of each came before it there; `raw` is where its raw block lies.
+    pub fn notes_in(&self, raw: &TextPath) -> (Option<TextPath>, Vec<(String, usize)>) {
+        self.notes.as_ref().map_or_else(Default::default, |(place, before)| {
+            (Some(path_of(raw, place)), before.clone())
+        })
+    }
+
+    /// Where it is drawn; `raw` is where its raw block lies.
+    pub fn drawn_at(&self, raw: &TextPath) -> TextPath {
+        path_of(raw, &self.place)
+    }
+}
+
+/// The texts of a raw block, read once (`raw_texts_cached`). Find, AI marks,
+/// the selection and the drawing all know a text by its number here.
+#[derive(Debug, Default)]
+pub struct RawTexts {
+    /// The texts a selection takes, in reading order: a text's number is its
+    /// index, as in `Document::raw_html_path`.
+    pub slots: Vec<HtmlTextSlot>,
+    /// Lines of images, which a selection passes over: numbered after `slots`.
+    image_lines: Vec<HtmlTextSlot>,
+    /// Every number, in reading order.
+    order: Vec<usize>,
+    places: HashMap<TextPath, usize>,
+    /// The number of the fold at a place (`Document::html_details_is_open`).
+    folds: HashMap<TextPath, usize>,
+}
+
+/// `place` in the raw block at `raw` as a path of the note.
+fn path_of(raw: &TextPath, place: &TextPath) -> TextPath {
+    TextPath { block: raw.block, steps: raw.steps.iter().chain(&place.steps).copied().collect(), cell: place.cell }
+}
+
+/// `path` as steps from the raw block at `raw`, which holds it.
+fn place_in(raw: &TextPath, path: &TextPath) -> TextPath {
+    TextPath { block: 0, steps: path.steps[raw.steps.len()..].to_vec(), cell: path.cell }
+}
+
+impl RawTexts {
+    pub fn get(&self, number: usize) -> Option<&HtmlTextSlot> {
+        self.slots.get(number).or_else(|| self.image_lines.get(number.checked_sub(self.slots.len())?))
+    }
+
+    /// Every text and its number, in reading order.
+    pub fn in_order(&self) -> impl Iterator<Item = (usize, &HtmlTextSlot)> {
+        self.order.iter().filter_map(|&number| Some((number, self.get(number)?)))
+    }
+
+    /// The text at `path`, which lies in the raw block at `raw`.
+    pub fn at(&self, raw: &TextPath, path: &TextPath) -> Option<(usize, &HtmlTextSlot)> {
+        let number = *self.places.get(&place_in(raw, path))?;
+        Some((number, self.get(number)?))
+    }
+
+    /// The number of the fold at `path`, which lies in the raw block at `raw`.
+    pub fn fold_at(&self, raw: &TextPath, path: &TextPath) -> Option<usize> {
+        self.folds.get(&place_in(raw, path)).copied()
+    }
+
+    pub fn has_folds(&self) -> bool {
+        !self.folds.is_empty()
+    }
 }
 
 /// Whether an [`HtmlInline`] flow contains only images and whitespace (no selectable text).
@@ -2049,187 +2116,229 @@ pub fn html_flow_to_inlines_rich(flow: &[HtmlInline]) -> Vec<Inline> {
     out
 }
 
-struct SlotCollector {
-    slots: Vec<HtmlTextSlot>,
-    detail_index: usize,
+/// Reads the texts of one raw block, going the way its drawing goes: the
+/// steps it takes are the paths of the blocks drawn.
+struct TextWalk {
+    /// The texts in reading order, and whether a selection takes them.
+    texts: Vec<(HtmlTextSlot, bool)>,
+    folds: HashMap<TextPath, usize>,
     details_stack: Vec<(usize, bool)>,
+    place: TextPath,
+    /// `place` as the footnote index has it: without the columns of a raw
+    /// columns block, and none below other HTML.
+    noted: Option<TextPath>,
+    /// Inline footnotes met so far, by the path they are counted under.
+    notes: HashMap<(TextPath, String), usize>,
 }
 
-impl SlotCollector {
-    fn push_slot(&mut self, flat: crate::edit::Flat, kind: HtmlSlotKind, details_summary: Option<(usize, bool)>) {
-        self.slots.push(HtmlTextSlot {
-            flat,
+impl TextWalk {
+    fn inside(&mut self, step: Step, noted: bool, read: impl FnOnce(&mut Self)) {
+        self.place.steps.push(step);
+        let noted = self.noted.as_mut().filter(|_| noted).map(|p| p.steps.push(step)).is_some();
+        read(self);
+        self.place.steps.pop();
+        if noted && let Some(p) = &mut self.noted {
+            p.steps.pop();
+        }
+    }
+
+    fn text(&mut self, flat: Flat, kind: HtmlSlotKind, details_summary: Option<(usize, bool)>, selectable: bool) {
+        let notes = self.noted.as_ref().and_then(|at| {
+            let at = TextPath { cell: self.place.cell, ..at.clone() };
+            let (path, before) = crate::footnotes::fn_occ_for_flat(&flat, &at, &mut self.notes);
+            path.map(|path| (path, before))
+        });
+        let slot = HtmlTextSlot {
+            flat: Rc::new(flat),
             kind,
             enclosing_details: self.details_stack.clone(),
             details_summary,
-        });
+            place: self.place.clone(),
+            notes,
+            written: true,
+        };
+        self.texts.push((slot, selectable));
     }
 
-    fn collect_html_blocks(&mut self, blocks: &[HtmlBlock], align: Align, depth: usize) {
-        for block in blocks {
-            match block {
-                HtmlBlock::CommentOnly => {}
-                HtmlBlock::Flow(flow) => {
-                    if !html_flow_is_pure_images(flow) {
-                        let inlines = html_flow_to_inlines_rich(flow);
-                        self.push_slot(crate::edit::Flat::from_inlines(&inlines), HtmlSlotKind::Flow { align }, None);
-                    }
-                }
-                HtmlBlock::Aligned { align: inner_align, blocks: inner } => {
-                    self.collect_html_blocks(inner, *inner_align, depth);
-                }
-                HtmlBlock::Details { open, summary, body } => {
-                    let my_ix = self.detail_index;
-                    self.detail_index += 1;
-                    let sum_flow = if summary.is_empty() {
-                        vec![HtmlInline::Text {
-                            text: "Details".to_string(),
-                            marks: Marks::default(),
-                            sub: false,
-                            sup: false,
-                        }]
-                    } else {
-                        summary.clone()
-                    };
-                    let inlines = html_flow_to_inlines_rich(&sum_flow);
-                    self.push_slot(crate::edit::Flat::from_inlines(&inlines), HtmlSlotKind::Summary, Some((my_ix, *open)));
-                    self.details_stack.push((my_ix, *open));
-                    self.collect_html_blocks(body, Align::None, depth);
-                    self.details_stack.pop();
-                }
-                HtmlBlock::Blocks(inner) => {
-                    for b in inner {
-                        self.collect_block(b, HtmlSlotKind::Flow { align }, depth);
-                    }
-                }
-            }
+    fn inlines(&mut self, inlines: &[Inline], kind: HtmlSlotKind) {
+        self.text(Flat::from_inlines(inlines), kind, None, true);
+    }
+
+    /// A fold: its summary's text at its first step, and its body. An empty
+    /// summary shows the word a browser shows for it.
+    fn fold(&mut self, open: bool, summary: Option<Flat>, body: impl FnOnce(&mut Self)) {
+        let fold = (self.folds.len(), open);
+        self.folds.insert(self.place.clone(), fold.0);
+        if let Some(flat) = summary {
+            let at = self.texts.len();
+            let written = !flat.text.is_empty();
+            let flat = if written { flat } else { Flat::from_code("Details") };
+            self.inside(Step::Details(0), true, |w| w.text(flat, HtmlSlotKind::Summary, Some(fold), true));
+            self.texts[at].0.written = written;
+        }
+        self.details_stack.push(fold);
+        body(self);
+        self.details_stack.pop();
+    }
+
+    fn html_blocks(&mut self, blocks: &[HtmlBlock], align: Align, depth: usize) {
+        for (i, block) in blocks.iter().enumerate() {
+            self.inside(Step::Quote(i), true, |w| w.html_block(block, align, depth));
         }
     }
 
-    fn collect_table(&mut self, tv: &TableView) {
-        if !tv.header.is_empty() {
-            for (col, cell) in tv.header.iter().enumerate() {
-                self.push_slot(crate::edit::Flat::from_inlines(cell), HtmlSlotKind::TableCell { row: 0, col, header: true }, None);
+    fn html_block(&mut self, block: &HtmlBlock, align: Align, depth: usize) {
+        match block {
+            HtmlBlock::CommentOnly => {}
+            HtmlBlock::Flow(flow) => {
+                let flat = Flat::from_inlines(&html_flow_to_inlines_rich(flow));
+                self.text(flat, HtmlSlotKind::Flow { align }, None, !html_flow_is_pure_images(flow));
             }
-        }
-        for (r, row) in tv.rows.iter().enumerate() {
-            for (col, cell) in row.iter().enumerate() {
-                self.push_slot(crate::edit::Flat::from_inlines(cell), HtmlSlotKind::TableCell { row: r + 1, col, header: false }, None);
+            HtmlBlock::Aligned { align, blocks } => self.html_blocks(blocks, *align, depth),
+            HtmlBlock::Details { open, summary, body } => {
+                let flat = Flat::from_inlines(&html_flow_to_inlines_rich(summary));
+                self.fold(*open, Some(flat), |w| {
+                    w.inside(Step::Details(1), true, |w| w.html_blocks(body, Align::None, depth));
+                });
             }
+            HtmlBlock::Blocks(inner) => self.quoted(inner, HtmlSlotKind::Flow { align }, depth),
         }
     }
 
-    fn collect_block(&mut self, block: &Block, para_kind: HtmlSlotKind, depth: usize) {
+    /// Blocks one below the other.
+    fn quoted(&mut self, blocks: &[Block], para_kind: HtmlSlotKind, depth: usize) {
+        for (i, block) in blocks.iter().enumerate() {
+            self.inside(Step::Quote(i), true, |w| w.block(block, para_kind, depth));
+        }
+    }
+
+    fn table(&mut self, tv: &TableView) {
+        for (row, cells) in std::iter::once(&tv.header).chain(&tv.rows).enumerate() {
+            for (col, cell) in cells.iter().enumerate() {
+                self.place.cell = Some((row, col));
+                self.inlines(cell, HtmlSlotKind::TableCell { row, col, header: row == 0 });
+            }
+        }
+        self.place.cell = None;
+    }
+
+    fn block(&mut self, block: &Block, para_kind: HtmlSlotKind, depth: usize) {
+        let flow = HtmlSlotKind::Flow { align: Align::None };
         match block {
             Block::Paragraph(inl) => {
-                if !crate::images::is_image_line(inl) {
-                    self.push_slot(crate::edit::Flat::from_inlines(inl), para_kind, None);
-                }
+                self.text(Flat::from_inlines(inl), para_kind, None, !crate::images::is_image_line(inl));
             }
-            Block::Heading { level, content } => {
-                self.push_slot(crate::edit::Flat::from_inlines(content), HtmlSlotKind::Heading(*level), None);
-            }
+            Block::Heading { level, content } => self.inlines(content, HtmlSlotKind::Heading(*level)),
             Block::List { items, .. } => {
-                for item in items {
-                    for b in &item.blocks {
-                        self.collect_block(b, HtmlSlotKind::ListItem, depth);
+                for (i, item) in items.iter().enumerate() {
+                    for (c, b) in item.blocks.iter().enumerate() {
+                        self.inside(Step::List(i, c), true, |w| w.block(b, HtmlSlotKind::ListItem, depth));
                     }
                 }
             }
-            Block::Quote(children) => {
-                for b in children {
-                    self.collect_block(b, HtmlSlotKind::Quote, depth + 1);
-                }
-            }
+            Block::Quote(children) => self.quoted(children, HtmlSlotKind::Quote, depth + 1),
             Block::Details { fold, children } => {
-                let my_ix = self.detail_index;
-                self.detail_index += 1;
-                let (first, rest) = children.split_first().map_or((None, &[][..]), |(f, r)| (Some(f), r));
-                if let Some(sum_block) = first {
-                    let flat = match sum_block {
-                        Block::Paragraph(inl) | Block::Heading { content: inl, .. } => crate::edit::Flat::from_inlines(inl),
-                        _ => crate::edit::Flat::default(),
-                    };
-                    self.push_slot(flat, HtmlSlotKind::Summary, Some((my_ix, fold.open)));
-                }
-                self.details_stack.push((my_ix, fold.open));
-                for b in rest {
-                    self.collect_block(b, HtmlSlotKind::Flow { align: Align::None }, depth);
-                }
-                self.details_stack.pop();
+                let summary = children.first().map(|first| match first {
+                    Block::Paragraph(inl) | Block::Heading { content: inl, .. } => Flat::from_inlines(inl),
+                    _ => Flat::default(),
+                });
+                self.fold(fold.open, summary, |w| {
+                    for (i, b) in children.iter().enumerate().skip(1) {
+                        w.inside(Step::Details(i), true, |w| w.block(b, flow, depth));
+                    }
+                });
             }
             Block::Columns(cols) => {
-                for c in cols {
-                    for b in &c.blocks {
-                        self.collect_block(b, HtmlSlotKind::Flow { align: Align::None }, depth);
+                for (c, col) in cols.iter().enumerate() {
+                    for (i, b) in col.blocks.iter().enumerate() {
+                        self.inside(Step::Column(c, i), true, |w| w.block(b, flow, depth));
                     }
                 }
             }
-            Block::MathDisplay { tex } => {
-                self.push_slot(crate::edit::Flat::from_code(tex), HtmlSlotKind::Code, None);
-            }
+            Block::MathDisplay { tex } => self.text(Flat::from_code(tex), HtmlSlotKind::Math, None, true),
             Block::Raw { kind, source } => {
-                if depth >= 8 && matches!(kind, RawKind::Quote | RawKind::Html) {
-                    self.push_slot(crate::edit::Flat::from_code(source), HtmlSlotKind::Code, None);
-                    return;
+                if *kind == RawKind::Html
+                    && let Some((images, _)) = crate::imglayout::html_image_line_inlines(source)
+                {
+                    self.text(Flat::from_inlines(&images), para_kind, None, false);
+                } else if depth >= crate::quote::MAX_QUOTE_DEPTH && matches!(kind, RawKind::Quote | RawKind::Html) {
+                    // Nested too deep: shown as its source, which its text here
+                    // tells the drawing.
+                    self.text(Flat::from_code(source), HtmlSlotKind::Code, None, true);
+                } else {
+                    self.raw(*kind, source, depth + 1);
                 }
-                self.collect_raw(*kind, source, depth + 1);
             }
         }
     }
 
-    fn collect_raw(&mut self, kind: RawKind, source: &str, depth: usize) {
-        match parse(kind, source) {
-            RawView::Html(blocks) => self.collect_html_blocks(&blocks, Align::None, depth),
-            RawView::Table(tv) => self.collect_table(&tv),
-            RawView::Quote(blocks) => {
-                for b in &blocks {
-                    self.collect_block(b, HtmlSlotKind::Quote, depth);
-                }
-            }
-            RawView::Code { code, .. } => {
-                self.push_slot(crate::edit::Flat::from_code(&code), HtmlSlotKind::Code, None);
-            }
+    fn raw(&mut self, kind: RawKind, source: &str, depth: usize) {
+        let view = parse(kind, source);
+        // Of HTML the footnote index reads columns alone.
+        let noted = if kind == RawKind::Html && !matches!(view, RawView::Columns(_)) { self.noted.take() } else { None };
+        match view {
+            RawView::Html(blocks) => self.html_blocks(&blocks, Align::None, depth),
+            RawView::Table(tv) => self.table(&tv),
+            RawView::Quote(blocks) => self.quoted(&blocks, HtmlSlotKind::Quote, depth),
+            RawView::Code { code, .. } => self.text(Flat::from_code(&code), HtmlSlotKind::Code, None, true),
             RawView::Columns(cols) => {
-                for (_, bs) in &cols {
-                    for b in bs {
-                        self.collect_block(b, HtmlSlotKind::Flow { align: Align::None }, depth);
+                for (c, (_, blocks)) in cols.iter().enumerate() {
+                    for (i, b) in blocks.iter().enumerate() {
+                        self.inside(Step::Column(c, i), false, |w| w.block(b, HtmlSlotKind::Flow { align: Align::None }, depth));
                     }
                 }
             }
-            RawView::Fallback => {
-                self.push_slot(crate::edit::Flat::from_code(source), HtmlSlotKind::Code, None);
-            }
+            RawView::Fallback => self.text(Flat::from_code(source), HtmlSlotKind::Code, None, true),
             RawView::Rule | RawView::FrontMatter(_) => {}
         }
+        if noted.is_some() {
+            self.noted = noted;
+        }
     }
 }
 
-/// Extracts all selectable text slots inside a `RawKind::Html` block in visual pre-order.
-pub fn html_text_slots(source: &str) -> Vec<HtmlTextSlot> {
-    let mut c = SlotCollector { slots: Vec::new(), detail_index: 0, details_stack: Vec::new() };
-    c.collect_raw(RawKind::Html, source, 1);
-    c.slots
+/// Reads the texts of a raw block.
+fn raw_texts(kind: RawKind, source: &str) -> RawTexts {
+    let mut walk = TextWalk {
+        texts: Vec::new(),
+        folds: HashMap::new(),
+        details_stack: Vec::new(),
+        place: TextPath::top(0),
+        noted: Some(TextPath::top(0)),
+        notes: HashMap::new(),
+    };
+    walk.raw(kind, source, 1);
+    let selectable = walk.texts.iter().filter(|(_, selectable)| *selectable).count();
+    let mut read = RawTexts { folds: walk.folds, ..RawTexts::default() };
+    for (slot, selectable_text) in walk.texts {
+        let number = if selectable_text { read.slots.len() } else { selectable + read.image_lines.len() };
+        read.order.push(number);
+        read.places.insert(slot.place.clone(), number);
+        let texts = if selectable_text { &mut read.slots } else { &mut read.image_lines };
+        texts.push(slot);
+    }
+    read
 }
 
-/// Bounded thread-local cache of [`html_text_slots`] keyed by raw HTML source.
-pub fn html_text_slots_cached(source: &str) -> std::sync::Arc<Vec<HtmlTextSlot>> {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
+/// The texts of a raw block, kept by its source and what the reading depends
+/// on: the reference definitions in force and how emphasis is read.
+pub fn raw_texts_cached(kind: RawKind, source: &str) -> Rc<RawTexts> {
+    type Read = HashMap<String, Rc<RawTexts>>;
     thread_local! {
-        static CACHE: RefCell<HashMap<String, Arc<Vec<HtmlTextSlot>>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<HashMap<(RawKind, u64, bool), Read>> = RefCell::new(HashMap::new());
     }
-    CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if let Some(hit) = map.get(source) {
-            return Arc::clone(hit);
+    let read_as = (kind, crate::read::active_ref_defs_hash(), crate::read::cjk_emphasis());
+    CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&read_as).and_then(|read| read.get(source)) {
+            return Rc::clone(hit);
         }
-        if map.len() >= 256 {
-            map.clear();
+        let texts = Rc::new(raw_texts(kind, source));
+        let mut cache = cache.borrow_mut();
+        if cache.values().map(HashMap::len).sum::<usize>() >= 256 {
+            cache.clear();
         }
-        let arc = Arc::new(html_text_slots(source));
-        map.insert(source.to_string(), Arc::clone(&arc));
-        arc
+        cache.entry(read_as).or_default().insert(source.to_string(), Rc::clone(&texts));
+        texts
     })
 }
 
@@ -2604,6 +2713,11 @@ mod tests {
         let gdocs = r#"<b style="font-weight:normal" id="docs-internal-guid-1"><span style="font-style:italic">note</span></b>"#;
         let md = write_all(&parse_clipboard_html(gdocs).unwrap());
         assert_eq!(md, "*note*");
+    }
+
+    /// The texts of an HTML block a selection takes.
+    fn html_text_slots(source: &str) -> Vec<HtmlTextSlot> {
+        raw_texts(RawKind::Html, source).slots
     }
 
     #[test]

@@ -1,27 +1,18 @@
 //! Chrome design tokens (`DESIGN.md` §3–§9) and legacy layout constants.
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use gpui::{App, BoxShadow, Font, FontFallbacks, Hsla, Styled, TextRun, Window, font, point, px};
+use gpui::{App, BoxShadow, Font, FontFallbacks, Hsla, Styled, TextRun, TextSystem, Window, font, point, px};
 use marklore_core::font_catalog::{
     FAMILY_SANS_SC, UI_MACOS_STACK, UI_WINDOWS_FALLBACKS, UI_WINDOWS_LATIN,
 };
 
 use crate::theme::{Theme, palette_for};
 
-static UI_FONT_CACHE: OnceLock<Mutex<Option<((u64, u64), Font)>>> = OnceLock::new();
-
-/// Returns the cached UI font if `ui_font` has already resolved it for the current
-/// settings/font revisions (read-only contexts without `&App`).
-pub(crate) fn cached_ui_font() -> Option<Font> {
-    let rev = (crate::settings::revision(), crate::fonts::revision());
-    UI_FONT_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|(cached_rev, _)| *cached_rev == rev)
-        .map(|(_, f)| f.clone())
+thread_local! {
+    /// The interface font, for the revisions of the settings and the fonts it was resolved for.
+    static UI_FONT: RefCell<Option<((u64, u64), Font)>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn ui_font_candidates(
@@ -64,11 +55,16 @@ pub(crate) fn ui_font_candidates(
 /// UI font stack (`DESIGN.md` §4): `"Segoe UI"` + `"Microsoft YaHei"` on Windows,
 /// `"PingFang SC"` on macOS, plus downloaded `Noto Sans SC` or custom family.
 pub(crate) fn ui_font(cx: &App) -> Font {
+    ui_font_in(cx.text_system())
+}
+
+/// `ui_font` where a window is at hand but no `App`.
+pub(crate) fn ui_font_in(text_system: &TextSystem) -> Font {
     let rev = (crate::settings::revision(), crate::fonts::revision());
-    if let Some((cached_rev, font)) = UI_FONT_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap().as_ref()
-        && *cached_rev == rev
+    if let Some(font) =
+        UI_FONT.with_borrow(|c| c.as_ref().filter(|(of, _)| *of == rev).map(|(_, font)| font.clone()))
     {
-        return font.clone();
+        return font;
     }
 
     let s = crate::settings::current();
@@ -80,7 +76,7 @@ pub(crate) fn ui_font(cx: &App) -> Font {
         crate::fonts::is_ready("noto-sans-sc"),
     );
 
-    let installed = cx.text_system().all_font_names();
+    let installed = text_system.all_font_names();
     let mut available = stack
         .into_iter()
         .filter(|name| installed.iter().any(|f| f.eq_ignore_ascii_case(name)));
@@ -89,7 +85,7 @@ pub(crate) fn ui_font(cx: &App) -> Font {
     if !rest.is_empty() {
         ui.fallbacks = Some(FontFallbacks::from_fonts(rest));
     }
-    *UI_FONT_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((rev, ui.clone()));
+    UI_FONT.set(Some((rev, ui.clone())));
     ui
 }
 
@@ -397,6 +393,9 @@ pub(crate) mod layout {
     pub const SETTINGS_SIDEBAR_W: f32 = 168.0;
     pub const SETTINGS_SIDEBAR_NARROW_W: f32 = 128.0;
     pub const SETTINGS_CONTROL_W: f32 = 224.0;
+    pub const SETTINGS_PREVIEW_H: f32 = 192.0;
+    pub const NOTE_PAD_X: f32 = super::space::S6;
+    pub const NOTE_MIN_COL_W: f32 = 120.0;
     pub const DIALOG_W: f32 = 440.0;
     pub const SPLIT_DIVIDER_W: f32 = 5.0;
 
@@ -460,6 +459,16 @@ pub(crate) fn left_toggle_clearance(count: usize, ui: UiScale) -> f32 {
 
 pub(crate) fn right_toggle_clearance(count: usize, ui: UiScale) -> f32 {
     toggle_clearance(true, count, ui)
+}
+
+/// The pieces a panel's title is drawn in, `UiScale::header_tracking` apart: the
+/// letters of a Chinese title, an English one whole.
+pub(crate) fn header_pieces(title: &str) -> Vec<String> {
+    if marklore_core::i18n::is_en() {
+        vec![title.to_string()]
+    } else {
+        title.chars().map(|c| c.to_string()).collect()
+    }
 }
 
 pub(crate) fn sidebar_header_insets(right_side: bool, toggle_count: usize, ui: UiScale) -> (f32, f32) {
@@ -942,6 +951,8 @@ pub(super) mod breadcrumb {
     pub const MENU_MAX_W: f32 = 300.;
     pub const MENU_MAX_H: f32 = 360.;
     pub const CLOSE_GRACE_MS: u64 = super::motion::SLOW_MS;
+    pub const BTN_OPACITY: f32 = 0.72;
+    pub const STATIC_OPACITY: f32 = 0.52;
     #[allow(dead_code)]
     pub const MENU_ICON: f32 = 13.;
 }

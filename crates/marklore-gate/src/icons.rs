@@ -397,6 +397,25 @@ pub fn standard_icon_box(id: impl Into<ElementId>, name: Icon, color: Hsla) -> S
     standard_icon_box_for(id, name, color, crate::shell_style::ui_scale())
 }
 
+/// How a button of the top bar looks while nothing points at it: its glyph's
+/// colour, and the ground of a switch that is `on`.
+pub(crate) fn topbar_look(name: Icon, on: bool) -> (Hsla, Option<Hsla>) {
+    let p = crate::theme::palette();
+    if on {
+        (p.accent, Some(p.hover))
+    } else if name == Icon::Save {
+        (p.accent, None)
+    } else {
+        (p.muted, None)
+    }
+}
+
+/// A button of the top bar in its [`topbar_look`].
+pub(crate) fn topbar_icon_box(id: impl Into<ElementId>, name: Icon, on: bool) -> Stateful<Div> {
+    let (ink, ground) = topbar_look(name, on);
+    standard_icon_box(id, name, ink).when_some(ground, |d, ground| d.bg(ground))
+}
+
 /// Standard hit box for a glyph the caller draws, reading the current interface scale.
 pub fn standard_hit_box(id: impl Into<ElementId>) -> Stateful<Div> {
     standard_hit_box_for(id, crate::shell_style::ui_scale())

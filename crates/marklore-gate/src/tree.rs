@@ -8,14 +8,14 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UniformListScrollHandle, Window, canvas, div, px};
-use marklore_core::i18n::{is_en, t, tf};
-use marklore_core::index_list::{FolderNames, scan_index};
+use marklore_core::i18n::{t, tf};
+use marklore_core::index_list::scan_index;
 use marklore_core::library::{self, Entry};
 use marklore_core::treeops::{self, CaseTwins, DropPlace, IndexEdit};
 
 use crate::editor::OpenDisposition;
 use crate::icons::{self, Icon};
-use crate::indexrow::{Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep};
+use crate::indexrow::{self, Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep};
 use crate::linkpreview::{
     ListPeek, PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekTrigger, list_peek_hover_blocked,
     wait_to_peek,
@@ -88,7 +88,7 @@ fn project_rows(rows: &[Row], is_expanded: impl Fn(&Row) -> bool) -> Vec<Hierarc
         } else {
             (path.into_owned(), RowRole::Item)
         };
-        let expandable = !r.input && (r.separator || r.entry.directory || r.has_pages);
+        let expandable = !r.input && (r.separator || indexrow::entry_expandable(r.entry.directory, r.has_pages));
         let disclosure = Disclosure::from_state(expandable, !is_expanded(r));
         let fold_key = expandable.then(|| id.clone());
         HierarchyRow::node(id.clone(), id, r.depth, disclosure, fold_key, role)
@@ -162,12 +162,7 @@ impl FolderRows {
                 match library::read_text_capped(&index_path) {
                     Ok(text) => {
                         let heading = treeops::leading_heading(&text).map(|h| h.title);
-                        let rows: Vec<&str> = entries.iter().chain(&extra_notes).map(|e| e.name.as_str()).collect();
-                        let names = FolderNames::new(rows.iter().copied());
-                        let listed = scan_index(&text).entries.iter()
-                            .filter_map(|entry| names.find(entry.name.as_deref()?))
-                            .map(|row| rows[row].to_string())
-                            .collect();
+                        let listed = library::listed_names(&scan_index(&text).entries, entries.iter().chain(&extra_notes));
                         own_links = library::index_links(folder, &index_path, &text);
                         (Some(listed), heading)
                     }
@@ -205,9 +200,7 @@ impl FolderRows {
     }
 
     fn is_unlisted(&self, entry: &Entry) -> bool {
-        self.listed.as_ref().is_some_and(|names| {
-            !treeops::is_index_name(&entry.name) && !names.contains(&entry.name)
-        })
+        self.listed.as_ref().is_some_and(|names| library::left_out(names, entry))
     }
 }
 
@@ -949,7 +942,7 @@ impl Tree {
                     expanded.contains(&entry.path), sub.map(|f| f.entries.as_slice()), entry.page_count,
                 );
             } else {
-                row.has_pages = entries.get(ix + 1).is_some_and(|next| next.depth > entry.depth);
+                row.has_pages = indexrow::has_pages(entry.depth, entries.get(ix + 1).map(|next| next.depth));
                 row.closed_count = hidden;
             }
             rows.push(row);
@@ -2262,6 +2255,22 @@ pub(super) fn resize_handle(tree: &Tree, edge: f32, window: &Window, cx: &Contex
     handle.into_any_element()
 }
 
+/// Height, label line height, and right padding of a library tree row.
+pub(crate) fn row_dimensions(
+    ui: crate::shell_style::UiScale,
+    directory: bool,
+    reserve_index_btn: bool,
+) -> (f32, f32, f32) {
+    let right_pad = if !directory {
+        css::NOTE_RIGHT
+    } else if reserve_index_btn {
+        icons::COMPACT_BOX + space::S1
+    } else {
+        css::FOLDER_RIGHT
+    };
+    (ui.row_h, ui.md.line_height, right_pad)
+}
+
 fn render_tree_row(
     shell: &Entity<Shell>,
     state: &Shell,
@@ -2329,11 +2338,7 @@ fn render_tree_row(
     let has_status = outside || (directory && excluded);
     let show_closed = row.closed_count.filter(|_| !has_status);
     let hover_pad = icons::COMPACT_BOX + space::S1;
-    let folder_right_pad = if has_idx_btn && (focused || show_closed.is_some()) {
-        hover_pad
-    } else {
-        css::FOLDER_RIGHT
-    };
+    let (_, row_lh, right_pad) = row_dimensions(ui, directory, has_idx_btn && (focused || show_closed.is_some()));
     let hover_expands_pad = has_idx_btn && !focused && show_closed.is_none();
     let drop = tree.drag.as_ref().and_then(|drag| drag.drop.as_ref())
         .filter(|drop| drop.target == entry.path).map(|drop| drop.place);
@@ -2389,8 +2394,8 @@ fn render_tree_row(
         .text_size(px(ctx.nav_size))
         .font_weight(css::ROW_WEIGHT)
         .text_color(if current { p.accent } else if excluded { p.muted } else { p.ink })
-        .when(directory, |d| d.pr(px(folder_right_pad)).line_height(px(ui.md.line_height)))
-        .when(!directory, |d| d.pr(px(css::NOTE_RIGHT)).line_height(px(ui.md.line_height)))
+        .pr(px(right_pad))
+        .line_height(px(row_lh))
         .when(current || drop_into || row_hovered, |d| d.bg(p.hover))
         .when(hover_expands_pad && row_hovered, |d| d.pr(px(hover_pad)))
         .when_some(leading, |d, el| d.child(el))
@@ -2513,7 +2518,7 @@ fn title_cell(
         .sum::<f32>()
         * ctx.nav_size;
     let min_box_w = tree.dock.shown
-        - tree.hierarchy.row_indent_px(ix, 0.0, css::STEP + css::GUIDE, None)
+        - indexrow::indent_px(tree.hierarchy.row(ix).map_or(0, |r| r.depth))
         - css::ROW_LEFT
         - css::ARROW_COL
         - css::ARROW_GAP
@@ -2829,8 +2834,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, toggle_count
             .pr(px(header_right))
             .gap(px(ui.header_tracking))
             .text_size(px(ui.xs.size)).font_weight(css::HEADER_WEIGHT).text_color(p.muted)
-            .when(is_en(), |d| d.child(t("笔记库")))
-            .when(!is_en(), |d| d.children(t("笔记库").chars().map(|c| c.to_string())))
+            .children(super::shell_style::header_pieces(t("笔记库")))
             .child(div().flex_1())
             .child(
                 div()

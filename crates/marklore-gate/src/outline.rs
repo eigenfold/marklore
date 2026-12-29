@@ -95,6 +95,48 @@ impl OutlineNavKey {
     }
 }
 
+/// Whether headings of more than one level are listed.
+pub(crate) fn is_nested(items: &[OutlineItem]) -> bool {
+    items.iter().any(|i| i.depth > 0)
+}
+
+/// The sign before the name of an anchor, `size` high.
+pub(crate) fn anchor_mark(size: f32) -> gpui::Div {
+    div().flex_none().text_size(px(size)).opacity(0.75).child("◇")
+}
+
+/// The backlink count pill on an outline row, scaled by `scale`.
+pub(crate) fn count_badge(count: usize, ui: crate::shell_style::UiScale, scale: f32) -> gpui::Div {
+    let p = crate::theme::palette();
+    div()
+        .flex_none()
+        .px(px(crate::shell_style::space::S1 * scale))
+        .rounded(px(crate::shell_style::radius::PILL * scale))
+        .bg(p.backlink_badge_bg)
+        .text_color(p.backlink_badge_fg)
+        .text_size(px(ui.xs.size * scale))
+        .line_height(px(ui.xs.line_height * scale))
+        .font_features(crate::shell_style::tabular_nums())
+        .child(count.to_string())
+}
+
+/// The colour of a row's text; `nested` is [`is_nested`] of the whole list.
+pub(crate) fn row_ink(item: &OutlineItem, current: bool, nested: bool) -> gpui::Hsla {
+    let p = crate::theme::palette();
+    let nc = crate::theme::nav_chrome();
+    if current {
+        p.accent
+    } else if item.is_anchor {
+        p.muted
+    } else if nested && item.depth == 0 {
+        nc.outline_top
+    } else if item.depth >= 2 {
+        nc.outline_deep
+    } else {
+        p.muted
+    }
+}
+
 fn project_outline_rows(items: &[OutlineItem]) -> Vec<HierarchyRow> {
     items
         .iter()
@@ -404,7 +446,6 @@ impl Render for OutlineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         bind_keys(cx);
         let p = crate::theme::palette();
-        let nc = crate::theme::nav_chrome();
         if self.items.is_empty() {
             if let Some(fh) = self.list_focus.borrow().as_ref() {
                 let _ = fh.clone().tab_stop(false);
@@ -446,7 +487,7 @@ impl Render for OutlineView {
         let nav_size = ui.sm.size;
         let row_h = ui.row_h;
         self.row_h.set(row_h);
-        let nested = self.items.iter().any(|i| i.depth > 0);
+        let nested = is_nested(&self.items);
         let active = self.active_index();
         let items = self.items.clone();
         let view = cx.entity();
@@ -528,17 +569,7 @@ impl Render for OutlineView {
                             let is_focused_row = focused_row == Some(ix);
                             let indent = hierarchy.row_indent_px(ix, ocss::INDENT_BASE, ocss::INDENT_STEP, None);
                             let weight = css::ROW_WEIGHT;
-                            let text_color = if is_current {
-                                p.accent
-                            } else if item.is_anchor {
-                                p.muted
-                            } else if nested && item.depth == 0 {
-                                nc.outline_top
-                            } else if item.depth >= 2 {
-                                nc.outline_deep
-                            } else {
-                                p.muted
-                            };
+                            let text_color = row_ink(item, is_current, nested);
                             let entity = view.clone();
                             let element = div()
                                 .id(("outline-row", ix))
@@ -576,15 +607,7 @@ impl Render for OutlineView {
                                         .items_center()
                                         .gap(px(crate::shell_style::space::S1))
                                         .overflow_hidden()
-                                        .when(item.is_anchor, |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_size(px(ui.xs.size))
-                                                    .opacity(0.75)
-                                                    .child("◇"),
-                                            )
-                                        })
+                                        .when(item.is_anchor, |d| d.child(anchor_mark(ui.xs.size)))
                                         .child(match &item.rich {
                                             // Formatting, code and formulas drawn (`renderHeadingLabel`).
                                             Some(rich) => div().flex_1().min_w_0().overflow_hidden().child(InlineLabel {
@@ -603,20 +626,7 @@ impl Render for OutlineView {
                                                 .child(item.label.clone()),
                                         }),
                                 )
-                                .when(item.count > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .px(px(crate::shell_style::space::S1))
-                                            .rounded(px(crate::shell_style::radius::PILL))
-                                            .bg(p.backlink_badge_bg)
-                                            .text_color(p.backlink_badge_fg)
-                                            .text_size(px(ui.xs.size))
-                                            .line_height(px(ui.xs.line_height))
-                                            .font_features(crate::shell_style::tabular_nums())
-                                            .child(item.count.to_string()),
-                                    )
-                                });
+                                .when(item.count > 0, |d| d.child(count_badge(item.count, ui, 1.0)));
                             let idle = if is_current || is_focused_row {
                                 p.hover
                             } else {
@@ -686,10 +696,7 @@ pub(super) fn outline_panel_section(
                         .text_size(px(ui.xs.size))
                         .font_weight(css::HEADER_WEIGHT)
                         .text_color(p.muted)
-                        .when(marklore_core::i18n::is_en(), |d| d.child(outline_header))
-                        .when(!marklore_core::i18n::is_en(), |d| {
-                            d.children(outline_header.chars().map(|c| c.to_string()))
-                        }),
+                        .children(crate::shell_style::header_pieces(outline_header)),
                 )
                 .child(
                     div()
@@ -1454,6 +1461,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let open_note = note_path.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -1877,6 +1885,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             let mut s = Shell::new(

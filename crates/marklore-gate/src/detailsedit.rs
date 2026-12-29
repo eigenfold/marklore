@@ -404,11 +404,21 @@ impl Editor {
         if self.raw_block_open.as_ref() == Some(path) {
             return None;
         }
-        let slots = self.doc.raw_html_slots(path)?;
-        if slots.is_empty() {
+        if self.doc.raw_html_slots(path)?.slots.is_empty() {
             return None;
         }
-        let active_details = if self.editable {
+        Some(crate::rawdraw::html::HtmlSelectCtx {
+            editor: this.clone(),
+            raw_path: path.clone(),
+            paint_rev: self.doc_rev(),
+        })
+    }
+
+    pub(crate) fn raw_folds(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawFolds> {
+        if self.raw_block_open.as_ref() == Some(path) || !self.doc.raw_texts(path)?.has_folds() {
+            return None;
+        }
+        let active = if self.editable {
             self.doc
                 .raw_html_slot_info(&self.caret.path)
                 .filter(|(rp, _, _)| rp == path)
@@ -425,14 +435,12 @@ impl Editor {
         } else {
             Vec::new()
         };
-        Some(crate::rawdraw::html::HtmlSelectCtx {
+        Some(crate::rawdraw::html::RawFolds {
             editor: this.clone(),
             raw_path: path.clone(),
             paint_rev: self.doc_rev(),
-            slots,
-            open_overrides: Rc::new(self.doc.html_details_overrides(path)),
-            active_details: Rc::new(active_details),
-            fold_hits: self.fold_hits.clone(),
+            active: Rc::new(active),
+            hits: self.fold_hits.clone(),
         })
     }
 
@@ -442,16 +450,14 @@ impl Editor {
             let summary = self
                 .doc
                 .raw_html_slots(raw_path)
-                .and_then(|slots| slots.iter().position(|s| s.details_summary.is_some_and(|(ix, _)| ix == detail_index)))
+                .and_then(|texts| texts.slots.iter().position(|s| s.details_summary.is_some_and(|(ix, _)| ix == detail_index)))
                 .map(|slot| marklore_core::doc::Document::raw_html_path(raw_path, slot))
                 .unwrap_or_else(|| raw_path.clone());
             self.anchor = None;
             self.caret = Caret { path: summary, at: 0 };
             self.active = None;
         }
-        if raw_path.block < self.list.item_count() {
-            self.list.remeasure_items(raw_path.block..raw_path.block + 1);
-        }
+        self.remeasure_doc_block(raw_path.block);
         cx.notify();
     }
 

@@ -24,6 +24,7 @@ struct HtmlImageElement {
     src: Arc<str>,
     alt: String,
     title: Option<String>,
+    caption_wash: Option<gpui::Hsla>,
     width: Option<ImageWidth>,
     align: Align,
     is_row_item: bool,
@@ -209,7 +210,7 @@ impl Element for HtmlImageElement {
                     }
                 };
                 fig.child(built)
-                    .child(super::caption::render_caption_canvas(cap))
+                    .child(super::caption::render_caption_canvas(cap, self.caption_wash))
                     .on_children_prepainted(move |b, _, _| {
                         if let Some(img_b) = b.first() {
                             hits.record(image.clone(), *img_b, b.get(1).copied(), room, row);
@@ -229,7 +230,7 @@ impl Element for HtmlImageElement {
                     }
                 };
                 fig.child(built)
-                    .child(super::caption::render_caption_canvas(cap))
+                    .child(super::caption::render_caption_canvas(cap, self.caption_wash))
                     .into_any_element()
             }
             (None, Some((hits, image))) => {
@@ -378,6 +379,7 @@ pub fn render_html_image(
     src: &Arc<str>,
     alt: &str,
     title: Option<&str>,
+    caption_wash: Option<gpui::Hsla>,
     width: Option<ImageWidth>,
     align: Align,
     is_row_item: bool,
@@ -391,6 +393,7 @@ pub fn render_html_image(
         src: src.clone(),
         alt: alt.to_string(),
         title: title.map(str::to_string),
+        caption_wash,
         width,
         align,
         is_row_item,

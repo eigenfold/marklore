@@ -929,7 +929,7 @@ pub(crate) fn heading(src: &str) -> Option<String> {
 /// Puts `entries` in the order of the folder's index page, given by its name
 /// and what it lists: each child once, as deep as the entries above it that
 /// have a row of their own; what it leaves out follows.
-fn order(entries: &mut Vec<Entry>, index: Option<(&str, &[IndexListEntry])>) {
+pub fn order_entries(entries: &mut Vec<Entry>, index: Option<(&str, &[IndexListEntry])>) {
     entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| name_order(&a.name, &b.name)));
     let Some((name, listed)) = index else { return };
     let names = FolderNames::new(entries.iter().map(|e| e.name.as_str()));
@@ -947,6 +947,21 @@ fn order(entries: &mut Vec<Entry>, index: Option<(&str, &[IndexListEntry])>) {
         entries.extend(row.map(|row| Entry { depth, ..row }));
     }
     entries.extend(rows.into_iter().flatten());
+}
+
+/// The names of the `rows` of a folder that its index page lists.
+pub fn listed_names<'a>(listed: &[IndexListEntry], rows: impl IntoIterator<Item = &'a Entry>) -> HashSet<String> {
+    let rows: Vec<&str> = rows.into_iter().map(|row| row.name.as_str()).collect();
+    let names = FolderNames::new(rows.iter().copied());
+    listed.iter()
+        .filter_map(|entry| names.find(entry.name.as_deref()?))
+        .map(|row| rows[row].to_string())
+        .collect()
+}
+
+/// Whether the index that lists `names` leaves out `entry`, whose row then waits under "not in the contents".
+pub fn left_out(names: &HashSet<String>, entry: &Entry) -> bool {
+    !crate::treeops::is_index_name(&entry.name) && !names.contains(&entry.name)
 }
 
 /// Lightweight page count for a closed subfolder without reading child notes:
@@ -1365,7 +1380,7 @@ fn list_with_diffs_and_extras_with_meta(
             entries.push(entry);
         }
     }
-    order(&mut entries, index.as_ref().map(|(name, _)| (name.as_str(), index_entries.as_slice())));
+    order_entries(&mut entries, index.as_ref().map(|(name, _)| (name.as_str(), index_entries.as_slice())));
     extra_notes.sort_by(|a, b| name_order(&a.name, &b.name));
     Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
 }
@@ -1389,7 +1404,7 @@ mod tests {
     #[test]
     fn plain_folder_order_is_folders_first_and_numeric() {
         let mut rows = vec![entry("a10.md", false), entry("b", true), entry("a2.md", false)];
-        order(&mut rows, None);
+        order_entries(&mut rows, None);
         assert_eq!(rows.iter().map(|e| &*e.name).collect::<Vec<_>>(), ["b", "a2.md", "a10.md"]);
         assert!(hidden(".private") && hidden("node_modules") && note(Path::new("A.MD")));
         assert!(resolve(Path::new("."), Path::new("../outside")).is_err());
@@ -1399,7 +1414,7 @@ mod tests {
     fn index_orders_each_child_once_and_preserves_nesting() {
         let mut rows = vec![entry("other", true), entry("SUMMARY.md", false), entry("A 1.md", false), entry("B.md", false)];
         let index = scan_index("- [B](b.md)\n  - [A](A%201.md)\n- [duplicate](B.md)\n- [external](../other)\n");
-        order(&mut rows, Some(("SUMMARY.md", &index.entries[..])));
+        order_entries(&mut rows, Some(("SUMMARY.md", &index.entries[..])));
         assert_eq!(rows.iter().map(|e| (&*e.name,e.depth)).collect::<Vec<_>>(),
             [("SUMMARY.md",0),("B.md",0),("A 1.md",1),("other",0)]);
     }
@@ -2852,7 +2867,7 @@ mod tests {
     fn index_order_leaves_front_matter_out_and_rules_in() {
         for (note, _, inner) in crate::properties::front_samples() {
             let mut rows = vec![entry("SUMMARY.md", false), entry("a.md", false), entry("in.md", false)];
-            order(&mut rows, Some(("SUMMARY.md", &scan_index(&note).entries[..])));
+            order_entries(&mut rows, Some(("SUMMARY.md", &scan_index(&note).entries[..])));
             assert_eq!(rows[1].name == "in.md", inner, "{note:?}");
         }
     }

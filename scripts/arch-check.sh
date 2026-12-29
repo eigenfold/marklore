@@ -3,7 +3,7 @@
 # budget grows past scripts/arch-baseline.txt; every failure says what to do.
 #   bash scripts/arch-check.sh            check
 #   bash scripts/arch-check.sh --update   rewrite the baseline (only when nothing grew)
-#   ARCH_CHECK_SHOW=1 bash scripts/arch-check.sh   also list the counted core-write and foreign-write lines
+#   ARCH_CHECK_SHOW=1 bash scripts/arch-check.sh   also list the counted core-write, foreign-write and block-render lines
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -362,6 +362,50 @@ function collect_aliases(s, pub,    t, m, a, b) {
     }
   }
 }
+# The names a file gives to `Block` itself (`block_ty`, a pattern) and to its
+# kinds that hold content (`block_kind`), from a `use` or a `type`.
+function collect_block_names(s,    t, m, n, i, part, name, as) {
+  t = s
+  while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")([[:space:]]+as[[:space:]]+[A-Za-z_][A-Za-z0-9_]*|[[:space:]]*;)")) {
+    m = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+    name = ""
+    if (m ~ /[[:space:]]as[[:space:]]/) name = last_ident(m)
+    else if (s ~ /(^|[[:space:]])type[[:space:]]/) { name = s; sub(/^.*type[[:space:]]+/, "", name); name = first_ident(name) }
+    if (name != "" && name != "_") block_ty = block_ty "|" name
+  }
+  t = s
+  while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")::[[:space:]]*([{][^{}]*[}]|[*]|[A-Za-z_][A-Za-z0-9_]*([[:space:]]+as[[:space:]]+[A-Za-z_][A-Za-z0-9_]*)?)")) {
+    m = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
+    sub(/^[^A-Za-z0-9_]/, "", m); sub(/^[A-Za-z0-9_]*::/, "", m); gsub(/[{}]/, "", m)
+    n = split(m, part, ",")
+    for (i = 1; i <= n; i++) {
+      name = trim(part[i])
+      if (name == "*") { for (as in BLOCK_KINDS) block_kind[as] = as; continue }
+      if (name == "") continue
+      as = last_ident(name); name = first_ident(name)
+      if (name == "self") { if (as != "self") block_ty = block_ty "|" as }
+      else if (name in BLOCK_KINDS) block_kind[as] = name
+    }
+  }
+}
+# A line without what its `matches!` calls ask, also where a call goes over lines.
+function without_matches(s,    out, i, n, c) {
+  out = ""
+  while (s != "") {
+    if (!asks) {
+      if (!match(s, /(^|[^A-Za-z0-9_])matches!\(/)) return out s
+      out = out substr(s, 1, RSTART + RLENGTH - 1); s = substr(s, RSTART + RLENGTH); asks = 1
+    }
+    n = length(s)
+    for (i = 1; i <= n && asks; i++) {
+      c = substr(s, i, 1)
+      if (c == "(") asks++
+      else if (c == ")") asks--
+    }
+    s = asks ? "" : ")" substr(s, i)
+  }
+  return out
+}
 function record_fn_ret(name, ret, pub,    k) {
   if (name == "") return
   k = (ret == "" ? "" : counted_type(ret))
@@ -558,6 +602,9 @@ BEGIN {
   PASS_METHODS = "^(clone|cloned|copied|as_ref|as_mut|as_deref|as_deref_mut|unwrap|unwrap_or|unwrap_or_else|expect|upgrade|borrow|borrow_mut|deref|deref_mut|ok|ok_or|ok_or_else|map_err|inspect|inspect_err)$"
   n = split("new default clone cloned copied read write entity update get get_mut from into try_from try_into borrow borrow_mut as_ref as_mut deref deref_mut open state build create load take unwrap", gm, " ")
   for (k = 1; k <= n; k++) generic_fn[gm[k]] = 1
+  n = split("List Quote Details Columns MathDisplay", bn, " ")
+  for (k = 1; k <= n; k++) BLOCK_KINDS[bn[k]] = 1
+  block_ty = "Block"
   n = split(galias, ga, " "); for (k = 1; k <= n; k++) if (ga[k] != "") alias[ga[k]] = 1
   n = split(gfnret, gf, " ")
   for (k = 1; k <= n; k++) {
@@ -568,7 +615,7 @@ BEGIN {
 }
 FNR == 1 {
   pass++; s_blk = 0; s_str = 0; s_raw = 0; in_use = 0; use_buf = ""; in_fn = 0; fn_ret_buf = ""
-  depth = 0; in_ed = 0; pend = 0; pend_let_var = ""
+  depth = 0; in_ed = 0; pend = 0; pend_let_var = ""; draw_on = 0; asks = 0
   for (x in bk) delete bk[x]
   for (x in cw_sh) delete cw_sh[x]
   if (mode == "scan") { for (x in alias) delete alias[x] }
@@ -590,12 +637,14 @@ FNR == 1 {
     use_buf = (use_buf == "" ? s : use_buf " " s)
     if (index(s, ";")) {
       if (mode == "scan" || pass == 1) collect_aliases(use_buf, use_pub)
+      if (mode != "scan" && pass == 1) collect_block_names(use_buf)
       use_buf = ""; in_use = 0
     }
   }
 }
 mode == "scan" || pass == 1 {
   if (!u) {
+    if (mode != "scan" && s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?type[[:space:]]/) collect_block_names(s)
     if (in_fn) {
       feed_fn(s)
     } else if (s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(const[[:space:]]+|async[[:space:]]+|unsafe[[:space:]]+|extern[[:space:]]+"[^"]*"[[:space:]]+)*fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) {
@@ -608,6 +657,35 @@ mode == "scan" || pass == 1 {
     }
   }
   next
+}
+draws && !u {
+  # A function outside the owner that builds elements and tells two or more kinds
+  # of block with content apart draws note blocks a second time; so does one that
+  # shares out columns, and any use of the inks that only those blocks have.
+  # `matches!` only asks about an element that is drawn already: what stands in
+  # its brackets is not counted, the rest of the line is.
+  if (!draw_on && s ~ /(^|[^A-Za-z0-9_])fn[[:space:]]+[A-Za-z_]/) {
+    draw_on = 1; draw_open = 0; draw_depth = 0; draw_ui = 0; draw_cols = 0; draw_first = $0
+    for (x in draw_kind) delete draw_kind[x]
+  }
+  if (draw_on) {
+    if (s ~ /(^|[^A-Za-z0-9_])div\(\)|AnyElement|IntoElement|into_any_element/) draw_ui = 1
+    if (s ~ /columns::widths\(/) draw_cols = 1
+    asked = without_matches(s); t = asked
+    while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")::[A-Za-z_][A-Za-z0-9_]*")) {
+      m = last_ident(substr(t, RSTART, RLENGTH)); t = substr(t, RSTART + RLENGTH)
+      if (m in BLOCK_KINDS) draw_kind[m] = 1
+    }
+    for (x in block_kind) if (asked ~ ("(^|[^A-Za-z0-9_:.])" x "([^A-Za-z0-9_]|$)")) draw_kind[block_kind[x]] = 1
+    if (index(s, "{")) draw_open = 1
+    draw_depth += braces(s)
+    if (draw_open ? draw_depth <= 0 : s ~ /;[[:space:]]*$/) {
+      n = 0; for (x in draw_kind) n++
+      if (draw_ui && (n > 1 || draw_cols)) { br++; if (show) print "block-render:" file ": " draw_first > "/dev/stderr" }
+      draw_on = 0
+    }
+  }
+  if (s ~ /\.(bq_bg|task_box_bg|task_check_ink)([^A-Za-z0-9_]|$)/) { br++; if (show) print "block-render:" file ": " $0 > "/dev/stderr" }
 }
 {
   # Core writes: calls, path values (`ops::save_note`), and bare values (`.map(save_note)`).
@@ -822,7 +900,7 @@ END {
     for (x in pub_seen) print "alias", x
     for (x in g_pub) if ((g_fn[x] == "ed" || g_fn[x] == "md") && !(x in generic_fn)) print "fnret", x "=" g_fn[x]
   } else {
-    print cw + 0, fw + 0
+    print cw + 0, fw + 0, br + 0
   }
 }
 '
@@ -856,21 +934,25 @@ else
       if (( 10#$n > 0 )); then
         echo "disk:${f#$ROOT/} $n" >> "$cur" || { say_fail "failed to record disk:${f#$ROOT/}"; continue; }
       fi
-      skipcore=0 ed=1 md=1
+      skipcore=0 ed=1 md=1 draws=1
       [[ "$f" == "$CORE_WRITE_CHANNEL" ]] && skipcore=1
-      # Exact owner paths from AGENTS.md#Mechanism Owners (`editor-state`, `mode-state`).
+      # Exact owner paths from AGENTS.md#Mechanism Owners (`editor-state`, `mode-state`, `block-drawing`).
       [[ "$f" == "$GATE/editor.rs" || "$f" == "$GATE/editor_savebase.rs" ]] && ed=0
       [[ "$f" == "$GATE/modes.rs" ]] && md=0
-      if ! cw_fw="$(awk -v names="$CORE_WRITE_NAMES" -v galias="$pub_aliases" -v gfnret="$pub_fn_rets" -v skipcore="$skipcore" -v ed="$ed" -v md="$md" -v show="${ARCH_CHECK_SHOW:-0}" -v file="${f#$ROOT/}" -f "$awkf" "$tb" "$tb")"; then
+      [[ "$f" == "$GATE/blockdraw.rs" ]] && draws=0
+      if ! counts="$(awk -v names="$CORE_WRITE_NAMES" -v galias="$pub_aliases" -v gfnret="$pub_fn_rets" -v skipcore="$skipcore" -v ed="$ed" -v md="$md" -v draws="$draws" -v show="${ARCH_CHECK_SHOW:-0}" -v file="${f#$ROOT/}" -f "$awkf" "$tb" "$tb")"; then
         say_fail "analyze failed on ${f#$ROOT/}"
         continue
       fi
-      read -r cw fw <<< "$cw_fw"
+      read -r cw fw br <<< "$counts"
       if (( 10#$cw > 0 )); then
         echo "core-write:${f#$ROOT/} $cw" >> "$cur" || { say_fail "failed to record core-write:${f#$ROOT/}"; continue; }
       fi
       if (( 10#$fw > 0 )); then
         echo "foreign-write:${f#$ROOT/} $fw" >> "$cur" || { say_fail "failed to record foreign-write:${f#$ROOT/}"; continue; }
+      fi
+      if (( 10#$br > 0 )); then
+        echo "block-render:${f#$ROOT/} $br" >> "$cur" || { say_fail "failed to record block-render:${f#$ROOT/}"; continue; }
       fi
     done < "$gate_list"
   fi
@@ -946,6 +1028,7 @@ hint() {
     disk:*)       echo "UI code does not write to disk directly. Go through the channel in ARCHITECTURE.md \"Side effects\" (core treeops / library::save_note / Settings::save / the cache module)." ;;
     core-write:*) echo "Core's note and tree writes run as a TreeOpJob in the one queue (treedialogs/queue.rs; ARCHITECTURE.md \"Rules (T75)\", Write path), not from other UI code." ;;
     foreign-write:*) echo "Do not write another owner's fields (ARCHITECTURE.md \"Rules (T75)\", Ownership): use Editor's set_dirty/mark_dirty/refresh_dirty/bump_rev*, or ModeState's set_last_pane/mark_source_pending/source_synced." ;;
+    block-render:*) echo "Lists, quotes, folds, columns and formulas of a note are drawn only in crates/marklore-gate/src/blockdraw.rs (AGENTS.md \"Mechanism Owners\", block-drawing). Call render_block and implement BlockHost for what differs in this place; do not match the kinds of block again." ;;
   esac
 }
 
@@ -954,7 +1037,7 @@ while read -r k v; do
   b=$(baseline_lookup "$BASE" "$k")
   if [[ -z "$b" ]]; then
     case "$k" in
-      lines:*|disk:*|core-write:*|foreign-write:*) say_fail "$k is new ($v). $(hint "$k")" ;;
+      lines:*|disk:*|core-write:*|foreign-write:*|block-render:*) say_fail "$k is new ($v). $(hint "$k")" ;;
       *) say_fail "$k has no baseline. $(hint "$k")" ;;
     esac
   elif [[ "$k" == lines:* ]] && (( 10#$v > 10#$b && 10#$v <= 10#$b + LINE_SLACK )); then

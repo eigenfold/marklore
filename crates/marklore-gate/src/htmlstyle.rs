@@ -221,6 +221,7 @@ mod tests {
             line_height: 1.8,
             cjk: "Microsoft YaHei".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 

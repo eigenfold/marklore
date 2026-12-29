@@ -637,6 +637,44 @@ pub(super) struct TabFaceSpec {
     pub(super) text: Option<String>,
 }
 
+/// Idle colours and label weight of a tab (`bright` is active or pressed).
+pub(crate) struct TabLook {
+    pub(crate) bg: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) ink: Hsla,
+    pub(crate) icon: Hsla,
+    pub(crate) weight: gpui::FontWeight,
+}
+
+pub(crate) fn tab_look(bright: bool, active: bool, focused: bool) -> TabLook {
+    let p = crate::theme::palette();
+    let focused_inactive = !bright && !active && focused;
+    TabLook {
+        bg: if bright {
+            p.tab_active
+        } else if focused_inactive {
+            p.tab_inactive_hover
+        } else {
+            p.tab_inactive
+        },
+        border: if bright { p.line } else { p.ink.opacity(0.) },
+        ink: if bright || focused_inactive { p.ink } else { p.muted },
+        icon: if bright || focused { p.ink } else { p.muted },
+        weight: if bright { css::ACTIVE_WEIGHT } else { css::LABEL_WEIGHT },
+    }
+}
+
+/// The room left and right of the name in a tab `width` wide inside.
+pub(super) fn label_pads(width: f32) -> (f32, f32) {
+    if width <= css::INITIAL_ONLY {
+        (0.0, 0.0)
+    } else if width <= css::NARROW {
+        (css::NARROW_LEFT, css::NARROW_RIGHT)
+    } else {
+        (css::LABEL_LEFT, css::LABEL_RIGHT)
+    }
+}
+
 pub(super) fn tab_face_spec(
     tab_icon: Option<Icon>,
     name: &str,
@@ -1154,7 +1192,9 @@ fn tab_element(
     let content_group = group.clone();
     let offset = Rc::new(Cell::new(px(0.0)));
     let content_offset = offset.clone();
-    let icon_color = if bright || focused { p.ink } else { p.muted };
+    let look = tab_look(bright, active, focused);
+    let icon_color = look.icon;
+    let label_weight = look.weight;
     let content = container_query(move |size, _, _| {
         let width = f32::from(size.width);
         let narrow = width <= css::NARROW;
@@ -1167,13 +1207,12 @@ fn tab_element(
         let mut label = div().relative().min_w_0().h_full().flex_1().flex().items_center()
             .overflow_hidden().border_1().border_color(p.ink.opacity(0.))
             .text_size(px(tab_font)).line_height(px(tab_line))
-            .font_weight(if bright { css::ACTIVE_WEIGHT } else { css::LABEL_WEIGHT });
+            .font_weight(label_weight);
         if initial {
             label = label.justify_center().text_size(px(initial_font)).line_height(px(initial_line));
         } else {
-            label = label.py(px(css::LABEL_Y))
-                .pl(px(if narrow { css::NARROW_LEFT } else { css::LABEL_LEFT }))
-                .pr(px(if narrow { css::NARROW_RIGHT } else { css::LABEL_RIGHT }));
+            let (left, right) = label_pads(width);
+            label = label.py(px(css::LABEL_Y)).pl(px(left)).pr(px(right));
         }
         let face = tab_face_spec(tab_icon, &name, dirty, draft_over_cap, width);
         let indicator_el = match face.indicator {
@@ -1326,11 +1365,10 @@ fn tab_element(
         .flex_initial().flex_basis(px(css::BASIS)).w(px(css::BASIS))
         .min_w(px(css::min_width(active, viewport)))
         .h(px(crate::shell_style::ui_scale().control_h)).rounded(px(css::RADIUS)).border_1().cursor_pointer()
-        .border_color(if bright { p.line } else { p.ink.opacity(0.) })
-        .bg(if bright { p.tab_active } else { p.tab_inactive })
-        .text_color(if bright { p.ink } else { p.muted })
+        .border_color(look.border)
+        .bg(look.bg)
+        .text_color(look.ink)
         .when(dragged_this, |d| d.opacity(css::DISABLED_OPACITY))
-        .when(!bright && !active && focused, |d| d.bg(p.tab_inactive_hover).text_color(p.ink))
         .on_mouse_down(MouseButton::Left, cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
             let preview_view = {
                 let s = sh_down.read(cx);
@@ -2370,6 +2408,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let path = std::env::temp_dir().join(format!("marklore-topbar-width-test-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {

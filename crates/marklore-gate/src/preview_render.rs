@@ -209,7 +209,7 @@ impl BlockHost for PreviewHost<'_> {
         format!("preview-math:{}:{path:?}", self.note_path.display())
     }
 
-    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle) -> AnyElement {
+    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle, window: &Window) -> AnyElement {
         let block_ix = path.block;
         let act = |act: fn(&mut NotePeek, usize, &mut gpui::Context<NotePeek>)| {
             self.peek().map(|peek| {
@@ -229,6 +229,7 @@ impl BlockHost for PreviewHost<'_> {
             on_toggle: act(NotePeek::toggle_prop_unfolded),
             on_more: act(NotePeek::toggle_prop_more),
             text: Some(&text),
+            font: crate::shell_style::ui_font_in(window.text_system()),
             hits: crate::propcard::preview_hits(),
             editor: None,
         })
@@ -267,10 +268,10 @@ impl BlockHost for PreviewHost<'_> {
             && let Some(cb) = self.doc.code_at(path)
         {
             let highlights = crate::codeedit::highlight_code(cb.lang(), &cb.text);
-            let flat = Flat::from_code(&cb.text);
+            let (params, flat) = (cb.params, Rc::new(Flat::from_code(&cb.text)));
             let text = PreviewFlatElement {
                 code_highlights: Some(Rc::clone(&highlights)),
-                ..PreviewFlatElement::new(flat.clone(), path.clone(), style.clone(), self)
+                ..PreviewFlatElement::new(Flat::clone(&flat), path.clone(), style.clone(), self)
             };
             parts.code = Some(Box::new(move |style: &TextStyle| {
                 let shown = PreviewFlatElement {
@@ -283,8 +284,8 @@ impl BlockHost for PreviewHost<'_> {
                     path: text.path.clone(),
                     editable: false,
                     paint_rev: 0,
-                    cb: cb.clone(),
-                    flat: flat.clone(),
+                    params: params.clone(),
+                    flat: Rc::clone(&flat),
                     highlights: Rc::clone(&highlights),
                     style: style.clone(),
                     read_text: Some(Box::new(move |wrap| {
@@ -441,6 +442,8 @@ impl Element for PreviewFlatElement {
         if let Some(pf) = &self.painted_flats {
             pf.borrow_mut().record((self.path.clone(), bounds, lay.clone(), window.content_mask().bounds));
         }
+        #[cfg(all(test, feature = "shot"))]
+        crate::blockdraw::painted::record(&self.path, bounds, &self.style, &lay, window);
         lay.paint_backgrounds(bounds.origin, lay.width, TextAlign::Left, window, cx);
         if let Some(sel_rc) = &self.selection
             && let Some(sel) = sel_rc.borrow().as_ref()

@@ -201,10 +201,8 @@ impl HierarchyList {
     }
 
     pub(crate) fn row_indent_steps_px(&self, ix: usize, base: f32, first_step: f32, step: f32, max_depth: Option<usize>) -> f32 {
-        match self.row(ix).map_or(0, |r| max_depth.map_or(r.depth, |m| r.depth.min(m))) {
-            0 => base,
-            d => base + first_step + ((d - 1) as f32) * step,
-        }
+        let depth = self.row(ix).map_or(0, |r| max_depth.map_or(r.depth, |m| r.depth.min(m)));
+        indent_steps_px(depth, base, first_step, step)
     }
 
     pub(crate) fn index_of_id(&self, id: &str) -> Option<usize> {
@@ -530,6 +528,25 @@ impl HierarchyList {
         let base = scroll.0.borrow().base_handle.clone();
         (uniform_list(id, self.len(), render_rows).track_scroll(&scroll), base)
     }
+}
+
+/// The left room of a row at `depth` in a list that starts at `base`.
+pub(crate) fn indent_steps_px(depth: usize, base: f32, first_step: f32, step: f32) -> f32 {
+    match depth {
+        0 => base,
+        d => base + first_step + ((d - 1) as f32) * step,
+    }
+}
+
+/// Whether an entry at `depth` has pages under it, given the depth of the entry
+/// after it in the folder's list.
+pub(crate) fn has_pages(depth: usize, next: Option<usize>) -> bool {
+    next.is_some_and(|next| next > depth)
+}
+
+/// Whether the row of a library entry has an arrow.
+pub(crate) fn entry_expandable(directory: bool, has_pages: bool) -> bool {
+    directory || has_pages
 }
 
 pub(crate) fn indent_px(depth: usize) -> f32 {

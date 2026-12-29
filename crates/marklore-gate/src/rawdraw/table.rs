@@ -4,7 +4,7 @@ use std::rc::Weak;
 
 use gpui::{AvailableSpace, Style};
 use marklore_core::cell::CellTexts;
-use marklore_core::rawview::TableView;
+use marklore_core::rawview::{RawTexts, TableView, WrapAlign};
 
 use crate::tablesort::{RowOrder, SortedTable};
 use crate::tablewidths::{Columns, RowMeasure};
@@ -28,10 +28,6 @@ pub(crate) struct PreparedTable {
     footnotes: BTreeMap<(usize, usize), Vec<String>>,
     /// The body rows in the order written.
     written: Rc<RowOrder>,
-    /// The slot of each body row's first cell and the count of slots, from
-    /// the table's first slot: find's hits are numbered in the rows' own order.
-    row_slots: Vec<usize>,
-    slots: usize,
 }
 
 impl std::ops::Deref for PreparedTable {
@@ -54,12 +50,6 @@ impl PreparedTable {
                 }
             }
         }
-        let mut slots = view.header.len().min(ncols);
-        let mut row_slots = Vec::with_capacity(view.rows.len());
-        for row in &view.rows {
-            row_slots.push(slots);
-            slots += row.len().min(ncols);
-        }
         Self {
             has_images: view.header.iter().chain(view.rows.iter().flatten()).any(|cell| crate::tablewidths::holds_image(cell)),
             header_is_blank: shape.is_some_and(|t| t.header_is_blank()),
@@ -70,16 +60,8 @@ impl PreparedTable {
                 .any(|source: &String| marklore_core::footnotes::parse_inline_footnote(source).is_some()),
             footnotes,
             written: Rc::new(RowOrder::written(view.rows.len())),
-            row_slots,
-            slots,
             view,
         }
-    }
-
-    /// The slot of the first cell of row `row` (0: the header), from the
-    /// table's first.
-    fn row_slot(&self, row: usize) -> usize {
-        row.checked_sub(1).map_or(0, |r| self.row_slots[r])
     }
 
     /// The same table with `header` and `rows` as its cells.
@@ -254,6 +236,7 @@ struct TableLayoutContext {
     mono: Font,
     strong_weight_bits: u32,
     dpr_bits: u32,
+    page_scale_bits: u32,
     image_scope: Option<TableImageScope>,
     fn_occ_hash: u64,
 }
@@ -426,10 +409,8 @@ impl OwnedTableMarks {
 
 /// Runs `f` with what the drawing of a note reads from around it: what
 /// `gpui` calls later (`render`, `prepaint`) runs outside of it.
-fn in_doc_ctx<R>(ctx: &RawDocCtx, wrap: marklore_core::rawview::WrapAlign, f: impl FnOnce() -> R) -> R {
-    with_doc_ctx(ctx.ref_defs.clone(), ctx.footnotes.clone(), ctx.is_read, || {
-        with_active_ref_defs(|| html::with_wrap_align(wrap, f))
-    })
+fn in_doc_ctx<R>(ctx: &RawDocCtx, f: impl FnOnce() -> R) -> R {
+    with_doc_ctx(ctx.ref_defs.clone(), ctx.footnotes.clone(), ctx.is_read, || with_active_ref_defs(f))
 }
 
 /// Where the numbering of a cell's inline footnotes starts, for tables drawn
@@ -476,16 +457,12 @@ fn render_prepared_cell(
     marks: Option<(&[crate::aimarks::Span], RawMarkClick)>,
     images: Option<&ImageContext>,
 ) -> AnyElement {
-    let flat = match (cell, marks.is_some()) {
-        (PreparedCell::Runs(..), true) if raw_inlines.is_some() => {
-            Rc::new(Flat::from_inlines(raw_inlines.unwrap()))
-        }
+    // Hits and marks are places in the flat text.
+    let shows_places = marks.is_some() || hits.is_some_and(|hits| !hits.is_empty());
+    let flat = match (cell, raw_inlines) {
+        (PreparedCell::Runs(..), Some(inlines)) if shows_places => Rc::new(Flat::from_inlines(inlines)),
         (PreparedCell::Runs(text, runs), _) => {
-            let runs = hits
-                .filter(|h| !h.is_empty())
-                .map(|h| apply_highlights_to_runs(runs, h))
-                .unwrap_or_else(|| runs.clone());
-            return styled_text_from_runs(text.clone(), runs, style, align);
+            return styled_text_from_runs(text.clone(), runs.clone(), style, align);
         }
         (PreparedCell::Math(flat), _) => Rc::clone(flat),
     };
@@ -513,13 +490,15 @@ fn footnote_numbers(
     };
     for (&(row, col), sources) in &table.footnotes {
         let cell_path = TextPath { cell: Some((row, col)), ..path.clone() };
-        let before: &[(String, usize)] =
-            fn_occ_map.and_then(|m| m.get(&(row, col))).map_or(&[][..], |(_, before)| before.as_slice());
+        let (at, before): (_, &[(String, usize)]) = match fn_occ_map.and_then(|m| m.get(&(row, col))) {
+            Some((at, before)) => (at.as_ref(), before.as_slice()),
+            None => (Some(&cell_path), &[][..]),
+        };
         let shown = numbers.entry(row).or_default();
         for (i, source) in sources.iter().enumerate() {
             let earlier = before.iter().find(|(s, _)| s == source).map_or(0, |(_, n)| *n)
                 + sources[..i].iter().filter(|s| *s == source).count();
-            shown.push(index.number_for_raw(Some(&cell_path), source, earlier));
+            shown.push(index.number_for_raw(at, source, earlier));
         }
     }
     numbers
@@ -570,7 +549,7 @@ struct TableElement {
     formulas: Formulas,
     hits: Option<RawHitMap>,
     marks: Option<OwnedTableMarks>,
-    first_slot: usize,
+    texts: Option<(Rc<RawTexts>, TextPath)>,
     order: Rc<RowOrder>,
     record: Option<(TableHits, TextPath)>,
     cells: Option<crate::tablecell::CellBox>,
@@ -578,7 +557,7 @@ struct TableElement {
     fn_occ_map: Option<Rc<FnOccMap>>,
     fn_occ_hash: u64,
     doc_ctx: RawDocCtx,
-    wrap: marklore_core::rawview::WrapAlign,
+    wrap: WrapAlign,
     pins: TablePins,
 }
 
@@ -601,7 +580,7 @@ impl TableElement {
         let (pad_x, pad_y) = (columns.pad_x, columns.pad_y);
         // A header cell keeps room at its end for the sort button.
         let end = if row == 0 { columns.pad_end } else { pad_x };
-        let align = html::table_cell_align(row, table.align[col]);
+        let align = html::table_cell_align(row, table.align[col], self.wrap);
         let mut cell_div = div()
             .flex_none()
             .w(columns.boxes[col])
@@ -618,10 +597,10 @@ impl TableElement {
         if let Some(f) = &self.cells {
             return cell_div.child(f(row, col, cstyle, align_to_text_align(align), (pad_x, pad_y, end))).into_any_element();
         }
-        let slot = self.first_slot + table.row_slot(row) + col;
-        let hits = self.hits.as_ref().filter(|_| place.is_some()).and_then(|m| m.get(&slot)).map(Vec::as_slice);
-        let marks = self.marks.as_ref().filter(|_| place.is_some()).and_then(|m| m.for_slot(slot));
         let cell_path = TextPath { cell: Some((row, col)), ..self.path.clone() };
+        let number = self.texts.as_ref().filter(|_| place.is_some()).and_then(|(texts, raw)| Some(texts.at(raw, &cell_path)?.0));
+        let hits = self.hits.as_ref().zip(number).and_then(|(m, number)| m.get(&number)).map(Vec::as_slice);
+        let marks = self.marks.as_ref().zip(number).and_then(|(m, number)| m.for_slot(number));
         let occ = match &self.fn_occ_map {
             Some(m) => m.get(&(row, col)).cloned().unwrap_or_default(),
             None if table.footnotes.contains_key(&(row, col)) => (Some(cell_path.clone()), Vec::new()),
@@ -684,6 +663,7 @@ impl TableElement {
             mono: cell_style.mono.clone(),
             strong_weight_bits: cfg.emphasis_font_weight(cell_style.dpr).0.to_bits(),
             dpr_bits: cell_style.dpr.to_bits(),
+            page_scale_bits: cell_style.page_scale.to_bits(),
             image_scope: self.cell_images.as_ref().map(|images| TableImageScope {
                 store: images.store.entity_id(),
                 revision: images.store.read(cx).rev(),
@@ -824,7 +804,7 @@ impl TableElement {
 impl RenderOnce for TableElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (doc_ctx, wrap) = (self.doc_ctx.clone(), self.wrap);
-        in_doc_ctx(&doc_ctx, wrap, || {
+        in_doc_ctx(&doc_ctx, || {
             let cfg = crate::settings::current();
             let mut cell_style = self.style.clone();
             cell_style.line_height = cfg.table_line_height();
@@ -834,7 +814,9 @@ impl RenderOnce for TableElement {
             let is_grid = matches!(table_style, crate::settings::TableStyle::Grid);
             let border_extra = if is_plain { px(0.0) } else { px(2.0) };
             let max_width = self.max_width;
-            let max_table_w = (max_width - border_extra).max(px(120.0));
+            let k = self.style.page_scale;
+            let max_table_w = (max_width - border_extra).max(px(120.0 * k));
+            let radius = 8.0 * k;
             let p = crate::theme::palette();
             let look = TableLook {
                 cell_style,
@@ -845,6 +827,8 @@ impl RenderOnce for TableElement {
                     self.table.first_col_row_header,
                     self.doc_ctx.is_read,
                     table_style,
+                    // Inside the frame's line of 1 px.
+                    px(radius - 1.0),
                 ),
                 row_divider: if is_grid { p.line } else { table_row_line_color() },
                 line_color: p.line,
@@ -867,7 +851,7 @@ impl RenderOnce for TableElement {
             frame = match table_style {
                 _ if shows_nothing => frame,
                 crate::settings::TableStyle::Soft => frame
-                    .rounded(px(8.0))
+                    .rounded(px(radius))
                     .border_1()
                     .border_color(table_border_color())
                     .bg(table_paper_bg()),
@@ -898,6 +882,7 @@ impl RenderOnce for TableElement {
                     inner_w,
                     inner: inner.into_any_element(),
                     ink: p.reading_ink,
+                    page_scale: k,
                     clip,
                 })
             } else {
@@ -917,7 +902,7 @@ impl RenderOnce for TableElement {
                         crate::motion::HoverVisual::Frame {
                             idle_border: p.table_border,
                             hover_border: p.table_hover_border,
-                            radius: if soft { 8.0 } else { 0.0 },
+                            radius: if soft { radius } else { 0.0 },
                             plain_tb,
                             soft_shadow: soft,
                             details_shadow: false,
@@ -938,7 +923,7 @@ impl RenderOnce for TableElement {
             } else {
                 frame.into_any_element()
             };
-            html::aligned_table_box(frame_el)
+            html::aligned_table_box(frame_el, wrap)
         })
     }
 }
@@ -989,7 +974,7 @@ impl Element for TableBody {
     ) -> Vec<AnyElement> {
         let Self { table: drawn, look, layout, row_ys, motion_id } = &*self;
         let TableElement { table, order, record, pins, .. } = drawn;
-        in_doc_ctx(&drawn.doc_ctx, drawn.wrap, || {
+        in_doc_ctx(&drawn.doc_ctx, || {
             let total_w = layout.total_w;
             let header_h = layout.heights[0];
             let has_header = !table.header.is_empty();
@@ -1167,40 +1152,17 @@ impl Element for TableBody {
     }
 }
 
-fn compute_fn_occ_map(
-    table: &PreparedTable,
-    path: &TextPath,
-    order: &RowOrder,
-    fn_occ: &mut HashMap<(TextPath, String), usize>,
-) -> (FnOccMap, u64) {
-    let ncols = table.align.len();
-    let mut map: FnOccMap = HashMap::new();
+/// How the inline footnotes in the cells of the table at `path` are counted;
+/// `texts` are those of the raw block at `raw` it is in.
+fn cell_notes(table: &PreparedTable, texts: &RawTexts, raw: &TextPath, path: &TextPath) -> (FnOccMap, u64) {
+    let mut map = FnOccMap::new();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut record_cell_occ = |row: usize, j: usize, inlines: &[Inline]| {
-        if cell_has_inline_footnote(inlines) {
-            let flat = Flat::from_inlines(inlines);
-            let cell_path = TextPath { cell: Some((row, j)), ..path.clone() };
-            let occ = fn_occ_for_flat(&flat, &cell_path, fn_occ);
-            row.hash(&mut h);
-            j.hash(&mut h);
-            occ.0.hash(&mut h);
-            occ.1.hash(&mut h);
-            map.insert((row, j), occ);
-        }
-    };
-    if !table.header.is_empty() {
-        for j in 0..ncols {
-            if let Some(cell) = table.header.get(j) {
-                record_cell_occ(0, j, cell);
-            }
-        }
-    }
-    for &r_ix in order.iter() {
-        for j in 0..ncols {
-            if let Some(cell) = table.rows[r_ix].get(j) {
-                record_cell_occ(r_ix + 1, j, cell);
-            }
-        }
+    for &(row, col) in table.footnotes.keys() {
+        let cell = TextPath { cell: Some((row, col)), ..path.clone() };
+        let Some((_, text)) = texts.at(raw, &cell) else { continue };
+        let notes = text.notes_in(raw);
+        (row, col, &notes).hash(&mut h);
+        map.insert((row, col), notes);
     }
     (map, h.finish())
 }
@@ -1214,32 +1176,29 @@ pub(super) fn render_table(
     formulas: &Formulas,
     hits: Option<&RawHitMap>,
     marks: Option<&RawMarksCtx<'_>>,
-    slot: &mut usize,
-    fn_occ: &mut HashMap<(TextPath, String), usize>,
+    texts: Option<(Rc<RawTexts>, TextPath)>,
     record: Option<(TableHits, TextPath)>,
     cells: Option<crate::tablecell::CellBox>,
     order: Option<Rc<RowOrder>>,
     cell_images: Option<&ImageContext>,
     table_pins: Option<TablePins>,
-    _window: &mut Window,
+    wrap: WrapAlign,
 ) -> AnyElement {
     // The body rows in the order shown (`tablesort.rs`).
     let order = order.filter(|o| o.len() == table.rows.len()).unwrap_or_else(|| Rc::clone(&table.written));
-    let first_slot = *slot;
-    *slot += table.slots;
 
-    // Inside another block several tables share the block's path: their
-    // footnotes are counted on, in the order shown. A table of the note has
-    // its cells' own paths.
-    let (fn_occ_map, fn_occ_hash) = if record.is_none() && cells.is_none() && table.has_inline_footnotes {
-        let (map, hash) = compute_fn_occ_map(table, path, &order, fn_occ);
-        (Some(Rc::new(map)), hash)
-    } else {
-        (None, 0)
+    // Inside another block the footnotes of several tables can be counted
+    // under one path. A table of the note has its cells' own paths.
+    let noted = texts.as_ref().filter(|_| cells.is_none() && table.has_inline_footnotes);
+    let (fn_occ_map, fn_occ_hash) = match noted {
+        Some((texts, raw)) => {
+            let (map, hash) = cell_notes(table, texts, raw, path);
+            (Some(Rc::new(map)), hash)
+        }
+        None => (None, 0),
     };
 
     let doc_ctx = RAW_DOC_CTX.with(|c| c.borrow().clone());
-    let wrap = html::wrap_align();
     let owned_hits = if cells.is_none() { hits.cloned() } else { None };
     let owned_marks = if cells.is_none() { marks.map(OwnedTableMarks::from_ctx) } else { None };
 
@@ -1251,7 +1210,7 @@ pub(super) fn render_table(
         formulas: formulas.clone(),
         hits: owned_hits,
         marks: owned_marks,
-        first_slot,
+        texts,
         order,
         record,
         cells,
@@ -1570,8 +1529,11 @@ impl TableHits {
 
     /// Whether `pos` is on a part of cell `path` scrolled out of view.
     pub fn hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
-        if path.cell.is_none() { return false; }
-        let table = TextPath { cell: None, ..path.clone() };
+        let mut table = TextPath { cell: None, ..path.clone() };
+        // A text of raw HTML is known by its number there (`Document::raw_html_path`).
+        if path.cell.is_none() && !matches!(table.steps.pop(), Some(marklore_core::edit::Step::Details(_))) {
+            return false;
+        }
         self.boxes.borrow().get(&table).is_some_and(|b| !b.shows(pos))
     }
 
@@ -2122,7 +2084,7 @@ mod tests {
 
     #[cfg(feature = "shot")]
     impl gpui::Render for DefsProbe {
-        fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
             let PreparedView::Table(table) = &*self.table else {
                 panic!("expected table");
             };
@@ -2141,14 +2103,13 @@ mod tests {
                     &Formulas::default(),
                     None,
                     None,
-                    &mut 0,
-                    &mut HashMap::new(),
+                    None,
                     Some((self.hits.clone(), path.clone())),
                     Some(cells),
                     None,
                     None,
                     None,
-                    window,
+                    WrapAlign::default(),
                 )
             })
         }
@@ -2310,9 +2271,8 @@ mod tests {
         let PreparedView::Table(prepared) = &*table_view else {
             panic!("expected table");
         };
-        let order = RowOrder::written(prepared.rows.len());
-        let mut tracker = HashMap::new();
-        let (occ_map, _) = compute_fn_occ_map(prepared, &TextPath::top(0), &order, &mut tracker);
+        let texts = rawview::raw_texts_cached(RawKind::Table, &md);
+        let (occ_map, _) = cell_notes(prepared, &texts, &TextPath::top(0), &TextPath::top(0));
         let row900_path = TextPath { cell: Some((900, 1)), ..TextPath::top(0) };
         let (occ_path, offsets) = occ_map.get(&(900, 1)).expect("row 900 footnote offsets");
         assert_eq!(occ_path.as_ref(), Some(&row900_path));

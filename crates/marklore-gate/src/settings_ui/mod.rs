@@ -7,15 +7,16 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, KeyDownEvent, MouseButton, Pixels, ScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{is_en, lookup_en, t, tf};
-use crate::settings::Settings;
+use crate::settings::{LayoutChange, Settings};
 use crate::desktop::AssociationStatus;
 use crate::dialog::{DialogFocus, ModalFrame, ModalPlacement};
 use crate::shell::Shell;
 use crate::shell_style::ui_font;
+use crate::textblock::TextStyle;
 use crate::find::{FindInput, SearchField};
 use crate::icons::{self, Icon};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -27,6 +28,7 @@ mod focus;
 mod layout;
 mod navigation;
 mod overlays;
+mod preview;
 mod reading;
 mod shortcuts;
 mod template_input;
@@ -455,8 +457,13 @@ pub struct SettingsPanelState {
     pub info_anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     pub info_timer: Option<gpui::Task<()>>,
     pub template_input: Option<Entity<TemplateInput>>,
+    /// The picture above the rows.
+    picture: Option<Entity<preview::SettingsPicture>>,
+    /// Scrolls the rows, whether the wheel turns over them or over the head.
+    pane_wheel: Option<crate::smooth_scroll::SharedWheel>,
     pub expanded_groups: HashSet<&'static str>,
     focus: RefCell<focus::FocusState>,
+    last_header_h: Cell<Option<f32>>,
 }
 
 impl SettingsPanelState {
@@ -477,8 +484,41 @@ impl SettingsPanelState {
             info_anchors: Rc::new(RefCell::new(HashMap::new())),
             info_timer: None,
             template_input: None,
+            picture: None,
+            pane_wheel: None,
             expanded_groups: HashSet::new(),
             focus: RefCell::new(focus::FocusState::default()),
+            last_header_h: Cell::new(None),
+        }
+    }
+
+    /// Opens `page` with its picture at the start.
+    pub(crate) fn show_page(&mut self, page: PageId, cx: &mut App) {
+        self.active_page = page;
+        self.last_header_h.set(None);
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.show_page(page, cx));
+        }
+    }
+
+    /// Draws the picture for the settings just set, at what `change` acts on.
+    pub(crate) fn show_change(&self, change: LayoutChange, cx: &mut App) {
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.show_change(change, cx));
+        }
+    }
+
+    /// Shows the text of the sample note in the picture.
+    fn show_text(&self, cx: &mut App) {
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.show_text(cx));
+        }
+    }
+
+    /// The text style of the shell changed.
+    pub(crate) fn set_note_style(&self, style: &TextStyle, cx: &mut App) {
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.set_style(style.clone(), cx));
         }
     }
 
@@ -522,12 +562,20 @@ impl SettingsPanelState {
         }
     }
 
-    pub fn init_controls(&mut self, cx: &mut Context<Shell>) {
+    pub(crate) fn init_controls(&mut self, note_style: &TextStyle, cx: &mut Context<Shell>) {
         if self.template_input.is_none() {
             let shell_weak = cx.weak_entity();
             let font = template_input_font(cx);
             let text = crate::settings::current().property_template;
             self.template_input = Some(cx.new(|cx| TemplateInput::new(shell_weak, text, font, cx)));
+        }
+        if self.picture.is_none() {
+            let page = self.active_page;
+            let style = note_style.clone();
+            self.picture = Some(cx.new(|cx| preview::SettingsPicture::new(page, style, cx)));
+        }
+        if self.pane_wheel.is_none() {
+            self.pane_wheel = Some(crate::smooth_scroll::SharedWheel::new(self.pane_scroll.clone(), cx));
         }
     }
 
@@ -689,6 +737,20 @@ fn row_control(
     }
 }
 
+fn render_page_title(page: PageId) -> AnyElement {
+    let p = crate::theme::palette();
+    let md = crate::shell_style::ui_scale().md;
+    div()
+        .w_full()
+        .pb(px(crate::shell_style::space::S2))
+        .text_size(px(md.size))
+        .line_height(px(md.line_height))
+        .font_weight(md.weight_strong)
+        .text_color(p.ink)
+        .child(t(page.label()))
+        .into_any_element()
+}
+
 fn render_page(
     page: PageId,
     panel: &SettingsPanelState,
@@ -699,22 +761,8 @@ fn render_page(
     cx: &Context<Shell>,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let md = crate::shell_style::ui_scale().md;
     let xs = crate::shell_style::ui_scale().xs;
-    let mut body = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .w_full()
-                .pb(px(crate::shell_style::space::S2))
-                .text_size(px(md.size))
-                .line_height(px(md.line_height))
-                .font_weight(md.weight_strong)
-                .text_color(p.ink)
-                .child(t(page.label())),
-        );
+    let mut body = div().w_full().flex().flex_col();
 
     let mut visible_group_ix = 0usize;
     for group in GROUPS.iter().filter(|g| g.page == page) {
@@ -833,9 +881,6 @@ fn render_page(
                 .gap(px(crate::shell_style::space::S1));
             for row in group_rows {
                 rows_col = rows_col.child(render_row(row, panel, s, assoc, narrow, focus, cx));
-                if page == PageId::Appearance && row.key == "outline-placement" {
-                    rows_col = rows_col.child(layout::render_layout_sample(s));
-                }
             }
             section = section.child(rows_col);
         }
@@ -983,7 +1028,7 @@ pub fn render_modal(
     assoc: &crate::desktop::AssociationStatus,
     window: &mut Window,
     cx: &Context<Shell>,
-) -> AnyElement {
+) -> (AnyElement, bool) {
     let p = crate::theme::palette();
     let s = crate::settings::current();
     let viewport = window.viewport_size();
@@ -1143,22 +1188,74 @@ pub fn render_modal(
     };
     focus_col.finish(panel, window);
 
+    let ui = crate::shell_style::ui_scale();
+    let border = crate::shell_style::elevation::depth(
+        crate::shell_style::elevation::Elevation::L3,
+        crate::theme::current(),
+    )
+    .border_px;
+    let picture = panel.picture.as_ref().filter(|_| {
+        !searching
+            && preview::has_preview(panel.active_page)
+            && preview::preview_fits(modal_h - 2.0 * border, ui)
+    });
+    let header_h = preview::pane_header_height(searching, picture.is_some(), ui);
+    let header_changed = panel
+        .last_header_h
+        .replace(Some(header_h))
+        .is_some_and(|prev| (prev - header_h).abs() > 0.5);
+    let mut close_popups = false;
+    if header_changed {
+        let need_scroll = panel.pending_scroll_row.borrow().is_none();
+        if need_scroll
+            && let Some(key) = panel.focus.borrow().focused_row_key()
+        {
+            *panel.pending_scroll_row.borrow_mut() = Some(key);
+        }
+        close_popups = panel.open_select.is_some() || panel.info_open.is_some();
+    }
+    let pane_header = (!searching).then(|| {
+        div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .px(px(crate::shell_style::space::S5))
+            .pt(px(crate::shell_style::space::S5))
+            .flex()
+            .flex_col()
+            .child(render_page_title(panel.active_page))
+            .children(picture.map(|picture| {
+                let size = gpui::StyleRefinement::default()
+                    .w_full()
+                    .h(px(crate::shell_style::layout::SETTINGS_PREVIEW_H));
+                div()
+                    .w_full()
+                    .pb(px(crate::shell_style::space::S3))
+                    .child(picture.clone().cached(size))
+            }))
+            .children(
+                panel
+                    .pane_wheel
+                    .as_ref()
+                    .map(|w| w.wheel("settings-header-wheel", Some(hide_info_hook.clone())).over_element()),
+            )
+            .into_any_element()
+    });
+
     let pane = div()
         .id("settings-pane")
         .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
-        .h_full()
+        .w_full()
         .overflow_y_scroll()
         .track_scroll(&panel.pane_scroll)
         .on_scroll(cx.listener(|shell, _, _, cx| shell.hide_all_settings_info(cx)))
-        .p(px(crate::shell_style::space::S5))
-        .child(crate::smooth_scroll::wheel_for_handle(
-            "settings-pane-smooth",
-            panel.pane_scroll.clone(),
-            Some(hide_info_hook),
-        ))
+        .px(px(crate::shell_style::space::S5))
+        .pb(px(crate::shell_style::space::S5))
+        .when(searching, |d| d.pt(px(crate::shell_style::space::S5)))
+        .children(panel.pane_wheel.as_ref().map(|w| w.wheel("settings-pane-smooth", Some(hide_info_hook))))
         .child(pane_content)
         .child(
             canvas(
@@ -1187,6 +1284,16 @@ pub fn render_modal(
             .size_0(),
         );
 
+    let pane_col = div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .children(pane_header)
+        .child(pane);
+
     let body = div()
         .flex_1()
         .min_h_0()
@@ -1194,7 +1301,7 @@ pub fn render_modal(
         .flex()
         .flex_row()
         .child(sidebar)
-        .child(pane);
+        .child(pane_col);
 
     let card = crate::shell_style::elevation::apply_depth(
         div()
@@ -1240,7 +1347,9 @@ pub fn render_modal(
             d
         });
 
-    let popup = if let Some(sel) = &panel.open_select {
+    let popup = if header_changed {
+        None
+    } else if let Some(sel) = &panel.open_select {
         Some(render_select_popup(sel, viewport, cx))
     } else {
         panel
@@ -1248,10 +1357,13 @@ pub fn render_modal(
             .and_then(|key| render_info_tooltip(key, panel, &s, assoc, viewport, window, cx))
     };
 
-    ModalFrame::new("settings-dialog", ModalPlacement::Centered, card)
-        .on_click(cx.listener(|shell, _, window, cx| shell.close_settings(window, cx)))
-        .children(popup)
-        .into_any_element()
+    (
+        ModalFrame::new("settings-dialog", ModalPlacement::Centered, card)
+            .on_click(cx.listener(|shell, _, window, cx| shell.close_settings(window, cx)))
+            .children(popup)
+            .into_any_element(),
+        close_popups,
+    )
 }
 
 #[cfg(test)]
@@ -1866,6 +1978,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-settings-frame-test-{}.cfg",
@@ -2131,6 +2244,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings = std::env::temp_dir().join(format!("marklore-settings-keys-{}.cfg", std::process::id()));
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
@@ -2302,6 +2416,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-settings-search-pin-{}.cfg",

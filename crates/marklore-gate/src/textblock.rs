@@ -55,6 +55,10 @@ pub struct TextStyle {
     pub cjk: SharedString,
     /// Display scale factor used when resolving `auto` optical weights.
     pub dpr: f32,
+    /// How much smaller than itself the page is drawn: 1, except in the picture on a
+    /// settings page (`settings_ui/preview.rs`). `size` is scaled already; sizes in pixels take it from here,
+    /// where they are defined, for measuring and drawing alike. Only a line of 1 px stays 1 px: a thinner one is not drawn evenly.
+    pub page_scale: f32,
 }
 
 impl TextStyle {
@@ -2101,7 +2105,10 @@ pub struct TextBlock {
     /// Explicit image alignment (`<p align="...">`), if any.
     image_align: Option<marklore_core::images::ImageAlign>,
     /// The text when the caller has it (a table's cells, read once).
-    flat: Option<Flat>,
+    flat: Option<Rc<Flat>>,
+    /// Where its inline footnotes are counted when that is not `path`, and how many of each
+    /// came before it there (`HtmlTextSlot::notes_in`).
+    fn_occ: Option<(Option<TextPath>, Vec<(String, usize)>)>,
     /// Syntax highlights when drawing a code block (`codeedit.rs`).
     code_highlights: Option<Rc<Vec<CodeSpan>>>,
     /// When `true`, lays out lines without wrapping at container width (for horizontal scroll).
@@ -2110,11 +2117,16 @@ pub struct TextBlock {
 
 impl TextBlock {
     pub fn new(editor: Entity<Editor>, path: TextPath, style: TextStyle) -> TextBlock {
-        TextBlock { editor, path, style, cell: Rc::new(RefCell::new(None)), align: TextAlign::Left, image_align: None, flat: None, code_highlights: None, no_wrap: false }
+        TextBlock { editor, path, style, cell: Rc::new(RefCell::new(None)), align: TextAlign::Left, image_align: None, flat: None, fn_occ: None, code_highlights: None, no_wrap: false }
     }
 
-    pub fn with_flat(mut self, flat: Flat) -> TextBlock {
-        self.flat = Some(flat);
+    pub fn with_flat(mut self, flat: impl Into<Rc<Flat>>) -> TextBlock {
+        self.flat = Some(flat.into());
+        self
+    }
+
+    pub fn with_fn_occ(mut self, fn_occ: (Option<TextPath>, Vec<(String, usize)>)) -> TextBlock {
+        self.fn_occ = Some(fn_occ);
         self
     }
 
@@ -2141,7 +2153,7 @@ impl TextBlock {
     fn lay_out(&self, width: Pixels, window: &mut Window, cx: &mut App) -> Rc<BlockLayout> {
         build(
             &self.editor, &self.path, &self.style, self.align, self.image_align, self.flat.as_ref(),
-            self.code_highlights.as_ref(), width, window, cx,
+            self.fn_occ.as_ref(), self.code_highlights.as_ref(), width, window, cx,
         )
     }
 }
@@ -2155,7 +2167,7 @@ pub(crate) mod shared_cache {
     use std::rc::Rc;
 
     use gpui::{App, Entity, TextAlign, Window, px};
-    use marklore_core::edit::TextPath;
+    use marklore_core::edit::{Flat, TextPath};
 
     use super::BlockLayout;
     use crate::editor::Editor;
@@ -2176,7 +2188,12 @@ pub(crate) mod shared_cache {
     /// Top-level block `block` of `editor`, laid out 600 px wide.
     pub(crate) fn layout(editor: &Entity<Editor>, block: usize, window: &mut Window, cx: &mut App) -> Rc<BlockLayout> {
         let style = editor.read(cx).style.clone();
-        super::build(editor, &TextPath::top(block), &style, TextAlign::Left, None, None, None, px(600.0), window, cx)
+        super::build(editor, &TextPath::top(block), &style, TextAlign::Left, None, None, None, None, px(600.0), window, cx)
+    }
+
+    /// The text given to `block`, and its layout, 600 px wide.
+    pub(crate) fn given(block: &super::TextBlock, window: &mut Window, cx: &mut App) -> (Option<Rc<Flat>>, Rc<BlockLayout>) {
+        (block.flat.clone(), block.lay_out(px(600.0), window, cx))
     }
 }
 
@@ -2218,14 +2235,16 @@ fn align_image_lines(lines: &mut [Line], width: Pixels, align: marklore_core::im
     }
 }
 
-/// The layout of the text block at `path` of `editor`.
+/// The layout of the text block at `path` of `editor`; `preset` and `fn_occ` as in `TextBlock`.
+#[allow(clippy::too_many_arguments)]
 fn build(
     editor: &Entity<Editor>,
     path: &TextPath,
     style: &TextStyle,
     align: TextAlign,
     image_align: Option<marklore_core::images::ImageAlign>,
-    preset: Option<&Flat>,
+    preset: Option<&Rc<Flat>>,
+    fn_occ: Option<&(Option<TextPath>, Vec<(String, usize)>)>,
     code_highlights: Option<&Rc<Vec<CodeSpan>>>,
     width: Pixels,
     window: &mut Window,
@@ -2235,7 +2254,7 @@ fn build(
         let ed = editor.read(cx);
         let flat = ed.preview_flat(
             path,
-            preset.cloned().or_else(|| ed.doc.flat(path)).unwrap_or_else(|| Flat::from_inlines(&[])),
+            preset.cloned().unwrap_or_else(|| Rc::new(ed.doc.flat(path).unwrap_or_else(|| Flat::from_inlines(&[])))),
         );
         let images = has_image_atom(&flat).then(|| {
             let mut ctx = ed.image_context(path.block);
@@ -2257,10 +2276,15 @@ fn build(
             std::sync::Arc::clone(ed.doc.ref_defs_arc()),
         )
     };
+    let image_align = effective_image_align(Some(path), align, image_align, images.is_some());
+    let (noted, occ_offsets): (Option<&TextPath>, &[(String, usize)]) = match fn_occ {
+        Some((noted, before)) => (noted.as_ref(), before.as_slice()),
+        None => (Some(path), Default::default()),
+    };
     marklore_core::read::with_ref_defs_arc(&ref_defs, || {
         cached_layout(
             &flat,
-            Some(path),
+            noted,
             style,
             width,
             is_read,
@@ -2270,7 +2294,7 @@ fn build(
             code_highlights,
             broken,
             Some((&*footnotes, is_read)),
-            &[],
+            occ_offsets,
             align,
             image_align,
             window,
@@ -2279,7 +2303,7 @@ fn build(
     })
 }
 
-fn has_image_atom(flat: &Flat) -> bool {
+pub(crate) fn has_image_atom(flat: &Flat) -> bool {
     flat.atoms.iter().any(|a| matches!(a, Inline::Raw { source } if marklore_core::images::is_image_raw(source)))
 }
 
@@ -2327,6 +2351,7 @@ fn cached_layout(
         note: ctx.note_path.clone(),
         library: ctx.library_root.clone(),
         row: ctx.block_ix,
+        page_scale: style.page_scale.to_bits(),
         preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(&ctx.layout.as_ref()?.line))
             .map(|(left, pair)| (left, pair.map(f32::to_bits))),
     });
@@ -2571,7 +2596,10 @@ impl Element for TextBlock {
                             }
                         }
                     }
-                    if self.path.cell.is_some() && crate::rawdraw::hscroll::reveal_table_caret(self.editor.read(cx).table_hits.scope_id(), &self.path, bounds.origin.x, &c, selected.as_ref(), &layout) {
+                    let ed = self.editor.read(cx);
+                    if let Some(cell) = ed.doc.cell_path(&self.path)
+                        && crate::rawdraw::hscroll::reveal_table_caret(ed.table_hits.scope_id(), &cell, bounds.origin.x, &c, selected.as_ref(), &layout)
+                    {
                         window.request_animation_frame();
                     }
                     self.editor.update(cx, |e, _| e.reveal = 0);
@@ -2880,6 +2908,7 @@ mod tests {
             line_height: 1.8,
             cjk: SharedString::from("Microsoft YaHei"),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (sz, px_pad, py_pad) = inline_code_metrics(&style);
         assert!((f32::from(sz) - 16.0 * 0.88).abs() < 1e-4);
@@ -2904,6 +2933,7 @@ mod tests {
             line_height: 1.8,
             cjk: SharedString::from("Microsoft YaHei"),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         assert_eq!(style.heading_for_cfg(1, &cfg).font.weight, gpui::FontWeight(650.0));
         style.dpr = 1.5;
@@ -3006,6 +3036,7 @@ mod tests {
             line_height: 1.7,
             cjk: SharedString::from(crate::fonts::SERIF_LATIN),
             dpr: 2.0,
+            page_scale: 1.0,
         };
         style.font.weight = auto.body_font_weight_px(2.0);
         let flat = Flat::from_inlines(&[Inline::Text { text: "bold".into(), marks: marklore_core::Marks { strong: true, ..Default::default() } }]);
@@ -3318,7 +3349,7 @@ mod tests {
             let flat = ed.read(cx).doc.flat(&path).expect("the cell");
             shared_cache::clear();
             for (own, expected) in [(None, 0.5), (Some(ImageAlign::Left), 0.0), (Some(ImageAlign::Right), 1.0)] {
-                let read = build(&ed, &path, &style, TextAlign::Center, own, None, None, px(2000.0), window, cx);
+                let read = build(&ed, &path, &style, TextAlign::Center, own, None, None, None, px(2000.0), window, cx);
                 let shown = layout_read_only_at(
                     &flat, Some(&path), &style, px(2000.0), &Formulas::default(), Some(&images), None,
                     Some((&*footnotes, true)), &[], TextAlign::Center, own, window, cx,

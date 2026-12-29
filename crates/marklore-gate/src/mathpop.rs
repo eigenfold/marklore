@@ -170,15 +170,14 @@ pub(crate) fn math_pop_changes(before: &[marklore_core::Entry], after: &[marklor
 impl Editor {
     /// The source the page draws for the inline formula at `path`, offset
     /// `at`, while it is being edited.
-    pub(crate) fn preview_flat(&self, path: &TextPath, mut flat: Flat) -> Flat {
-        if let Some(pop) = &self.math_pop {
-            if let PopTarget::Inline { path: p, at } = &pop.target {
-                if p == path {
-                    if let Some(Inline::Math { tex, .. }) = flat.atom_index(*at).and_then(|i| flat.atoms.get_mut(i)) {
-                        tex.clone_from(&pop.preview);
-                    }
-                }
-            }
+    pub(crate) fn preview_flat(&self, path: &TextPath, mut flat: Rc<Flat>) -> Rc<Flat> {
+        if let Some(pop) = &self.math_pop
+            && let PopTarget::Inline { path: p, at } = &pop.target
+            && p == path
+            && let Some(i) = flat.atom_index(*at)
+            && let Some(Inline::Math { tex, .. }) = Rc::make_mut(&mut flat).atoms.get_mut(i)
+        {
+            tex.clone_from(&pop.preview);
         }
         flat
     }
