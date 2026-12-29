@@ -901,11 +901,12 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
     settle(vcx);
     // Manual hscroll invalidates drawn_layout_valid immediately.
     vcx.update(|_, cx| {
-        let e = ed.read(cx);
-        assert!(e.drawn_layout_valid());
-        let sb = e.table_hits.scroll_box(&code).expect("scroll box");
-        sb.handle.set_offset(point(px(-40.0), px(0.0)));
-        assert!(!e.drawn_layout_valid(), "manual hscroll should invalidate drawn geometry");
+        ed.update(cx, |e, cx| {
+            assert!(e.drawn_layout_valid());
+            e.table_hits.scroll_box_sideways(&code, px(40.0));
+            assert!(!e.drawn_layout_valid(), "manual hscroll should invalidate drawn geometry");
+            cx.notify();
+        });
     });
     settle(vcx);
     // Wrap switch invalidates drawn_layout_valid immediately.
@@ -955,6 +956,8 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
     // refresh_find must not cancel a queued AI mark reveal.
     vcx.update(|w, cx| {
         ed.update(cx, |e, cx| {
+            // Opening the search goes to its current hit, so the mark is asked for after that.
+            e.open_find(w, cx);
             let far = TextPath::top(51);
             e.ai_marks.spans.insert(far.clone(), vec![crate::aimarks::Span {
                 id: "m-keep".into(),
@@ -963,7 +966,6 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
             }]);
             e.reveal_ai_mark_by_id("m-keep".into(), far, 0..10, false, w, cx);
             assert!(e.has_pending_reveal());
-            e.open_find(w, cx);
             e.find_input.update(cx, |inp, cx| inp.set_text("Spacer", cx));
             e.refresh_find(true, cx);
             assert!(e.has_pending_reveal(), "refresh_find must keep pending AI mark reveal");

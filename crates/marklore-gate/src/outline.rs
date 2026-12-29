@@ -46,6 +46,16 @@ actions!(
 struct OutlineKeysBound;
 impl gpui::Global for OutlineKeysBound {}
 
+#[cfg(feature = "shot")]
+thread_local! {
+    static OUTLINE_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn outline_render_count() -> u64 {
+    OUTLINE_RENDER_COUNT.get()
+}
+
 pub(crate) fn bind_keys(cx: &mut App) {
     if cx.has_global::<OutlineKeysBound>() {
         return;
@@ -259,6 +269,12 @@ impl OutlineView {
         -f32::from(self.scroll.0.borrow().base_handle.offset().y)
     }
 
+    /// Scrolls the panel in one step, without a wheel's easing.
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn scroll_to_offset_y(&self, y: f32) {
+        self.scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.0), px(-y)));
+    }
+
     /// Whether entry `ix` shows whole in the panel (Electron `inView`).
     fn in_view(&self, ix: usize) -> bool {
         let state = self.scroll.0.borrow();
@@ -444,6 +460,8 @@ impl OutlineView {
 
 impl Render for OutlineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "shot")]
+        OUTLINE_RENDER_COUNT.set(OUTLINE_RENDER_COUNT.get() + 1);
         bind_keys(cx);
         let p = crate::theme::palette();
         if self.items.is_empty() {

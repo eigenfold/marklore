@@ -125,6 +125,8 @@ mod motion;
 mod source;
 mod sourcebuf;
 mod sourceedit;
+#[cfg(test)]
+mod splice_layer_tests;
 mod startcontents;
 mod textblock;
 #[cfg_attr(windows, allow(unsafe_code))]

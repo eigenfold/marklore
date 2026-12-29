@@ -1549,6 +1549,17 @@ impl TableHits {
             .map(|sb| sb.view.unwrap_or_else(|| sb.handle.bounds()))
     }
 
+    /// Scrolls the box around `path` sideways by `dx`, as a wheel over it does.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn scroll_box_sideways(&self, path: &TextPath, dx: Pixels) {
+        let boxes = self.scroll_boxes.borrow();
+        let handle = &boxes.get(path).expect("scroll box").handle;
+        let mut offset = handle.offset();
+        offset.x -= dx;
+        handle.set_offset(offset);
+    }
+
     fn viewport(&self) -> Option<TableViewport> {
         self.virtuals.borrow().viewport
     }
