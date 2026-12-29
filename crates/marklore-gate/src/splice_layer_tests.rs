@@ -9,8 +9,8 @@ mod suite {
 
     #[cfg(feature = "shot")]
     use gpui::{
-        AppContext as _, Bounds, Entity, Modifiers, MouseButton, ScrollDelta, ScrollEvent,
-        TouchPhase, VisualTestContext, Window, point, px, size,
+        AppContext as _, Bounds, Entity, Modifiers, MouseButton, VisualTestContext, Window, point,
+        px, size,
     };
     #[cfg(feature = "shot")]
     use marklore_core::edit::TextPath;
@@ -401,8 +401,14 @@ mod suite {
         vcx.run_until_parked();
 
         // Settle motion and verify painted output matches a fresh unlayered redraw.
+        // The switch itself takes a frame or two: tabs and toolbar go to their
+        // end places on the frames after it.
+        vcx.update(|_, cx| cx.set_reduce_motion(true));
+        for _ in 0..4 {
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        }
         vcx.update(|w, cx| {
-            cx.set_reduce_motion(true);
             w.draw(cx).clear(cx);
             let quads = quad_snapshot(w);
             let sprites = w.painted_sprites();
@@ -452,8 +458,9 @@ mod suite {
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
 
-        let (ed, src) = vcx.update(|_, cx| {
+        let (ed, src) = vcx.update(|w, cx| {
             let ed = shell.read(cx).editor().expect("active editor").clone();
+            ed.update(cx, |e, cx| e.apply_edit_split_settings(w, cx));
             let src = ed
                 .read(cx)
                 .modes
@@ -462,6 +469,8 @@ mod suite {
                 .expect("split mode creates SourceView");
             (ed, src)
         });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
 
         // Keep focus on `ed.focus` (not `src.focus`) so blurring to `card_focus`
         // does not flush pending Source edits synchronously.
@@ -593,15 +602,14 @@ mod suite {
 
             // Promote OutlineView's `uniform_list` to a scroll layer.
             let before_promote = gpui::scroll_layer_decisions();
-            for _ in 0..6 {
-                vcx.simulate_event(ScrollEvent {
-                    position: point(px(1200.0), px(200.0)),
-                    delta: ScrollDelta::Pixels(point(px(0.0), px(-48.0))),
-                    modifiers: Modifiers::default(),
-                    touch_phase: TouchPhase::Moved,
-                    source: Default::default(),
+            // The offset is set directly: a wheel event draws a frame of its
+            // own, and a still frame after it breaks the row of scrolled
+            // frames a layer needs.
+            for i in 1..=6 {
+                vcx.update(|w, cx| {
+                    shell.read(cx).outline_view.read(cx).scroll_to_offset_y(48.0 * i as f32);
+                    w.draw(cx).clear(cx);
                 });
-                vcx.update(|w, cx| w.draw(cx).clear(cx));
                 vcx.run_until_parked();
             }
             let after_promote = gpui::scroll_layer_decisions();

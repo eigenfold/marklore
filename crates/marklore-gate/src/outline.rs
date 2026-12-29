@@ -225,6 +225,12 @@ impl OutlineView {
         -f32::from(self.scroll.0.borrow().base_handle.offset().y)
     }
 
+    /// Scrolls the panel in one step, without a wheel's easing.
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn scroll_to_offset_y(&self, y: f32) {
+        self.scroll.0.borrow().base_handle.set_offset(gpui::point(px(0.0), px(-y)));
+    }
+
     /// Whether entry `ix` shows whole in the panel (Electron `inView`).
     fn in_view(&self, ix: usize) -> bool {
         let state = self.scroll.0.borrow();
