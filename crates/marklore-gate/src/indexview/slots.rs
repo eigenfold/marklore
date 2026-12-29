@@ -34,11 +34,13 @@ fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
                 unlisted_hdr = None;
                 HierarchyRow::meta("", format!("prose:{block_ix}"), 0, RowRole::Prose { block_ix: *block_ix })
             }
-            IndexSlot::RunHeader { run_idx, count, expandable, any_open, show_add, .. } => {
+            IndexSlot::RunHeader { run_idx, show_add, .. } => {
                 unlisted_hdr = None;
                 HierarchyRow::meta(
                     run_header_focus_id(*run_idx),
-                    format!("run-hdr:{run_idx}:{count}:{expandable}:{any_open}:{show_add}"),
+                    // Not its count or fold button: a key that changes with a fold below takes
+                    // every row down to that fold, and the scroll place with them.
+                    format!("run-hdr:{run_idx}:{show_add}"),
                     0,
                     RowRole::Header { navigable: *show_add },
                 )
