@@ -1005,15 +1005,12 @@ impl Document {
             return Vec::new();
         };
         let yaml = crate::properties::split_frontmatter_block(src).yaml;
-        let all = crate::properties::read_properties(yaml);
-        let title_f = (!self.frontmatter_has_leading_h1(block))
-            .then(|| crate::properties::title_field(&all))
-            .flatten();
+        let card = crate::properties::card_layout(yaml, !self.frontmatter_has_leading_h1(block));
         let mut out = Vec::new();
-        if let Some(tf) = title_f {
+        if let Some(title) = card.title {
             out.push(FrontMatterSlot {
                 slot: FM_TITLE_SLOT,
-                text: tf.text.clone(),
+                text: title.text,
                 is_title: true,
                 row_break: true,
             });
@@ -1021,12 +1018,9 @@ impl Document {
         if !include_values {
             return out;
         }
-        let fields: Vec<&crate::properties::PropertyField> = all
-            .iter()
-            .filter(|f| title_f.is_none_or(|tf| !std::ptr::eq(*f, tf)))
-            .collect();
-        let mut next_slot = 1usize;
-        let mut push_field = |f: &crate::properties::PropertyField| {
+        let more = if include_more { card.technical } else { Vec::new() };
+        let mut next_slot = FM_TITLE_SLOT + 1;
+        for f in card.shown.iter().chain(&more) {
             for (ix, text) in frontmatter_field_texts(f).into_iter().enumerate() {
                 out.push(FrontMatterSlot {
                     slot: next_slot,
@@ -1035,14 +1029,6 @@ impl Document {
                     row_break: ix == 0,
                 });
                 next_slot += 1;
-            }
-        };
-        for f in fields.iter().copied().filter(|f| !crate::properties::is_technical(&f.key)) {
-            push_field(f);
-        }
-        if include_more {
-            for f in fields.iter().copied().filter(|f| crate::properties::is_technical(&f.key)) {
-                push_field(f);
             }
         }
         out

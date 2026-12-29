@@ -572,7 +572,7 @@ pub fn kind_icon(kind: PropKind) -> PropIcon {
 }
 
 /// Keys kept for tools (folded under "另 N 项").
-pub fn is_technical(key: &str) -> bool {
+fn is_technical(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     matches!(
         k.as_str(),
@@ -638,27 +638,44 @@ fn format_date_for(value: &str, weekday: bool, locale: Lang) -> String {
     }
 }
 
-/// The `title` property when it holds a single non-empty line of text.
-pub fn title_field(fields: &[PropertyField]) -> Option<&PropertyField> {
-    fields.iter().find(|f| {
+/// The properties of a note as its card shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardLayout {
+    /// The title that stands above the card.
+    pub title: Option<PropertyField>,
+    pub shown: Vec<PropertyField>,
+    /// Those kept for tools, folded under "另 N 项".
+    pub technical: Vec<PropertyField>,
+}
+
+impl CardLayout {
+    /// The rows of the card from top to bottom, with those that start folded.
+    pub fn rows(&self) -> impl Iterator<Item = &PropertyField> {
+        self.shown.iter().chain(&self.technical)
+    }
+
+    /// The date shown in the line that sums the card up (`when` in `propertiesCard`).
+    pub fn when(&self) -> Option<&PropertyField> {
+        ["created", "date", "modified", "updated"].iter().find_map(|key| {
+            self.rows().find(|f| f.key.eq_ignore_ascii_case(key) && !f.text.is_empty())
+        })
+    }
+}
+
+/// What the properties card of a note shows, in which order. With `title_above`, when no
+/// heading of the note names it, the `title` property that is a line of text stands above the
+/// card instead of in it.
+pub fn card_layout(yaml: &str, title_above: bool) -> CardLayout {
+    let mut fields = read_properties(yaml);
+    let is_title = |f: &PropertyField| {
         f.key.eq_ignore_ascii_case("title")
             && !matches!(f.kind, PropKind::List | PropKind::Bool | PropKind::Complex)
             && !f.text.trim().is_empty()
-    })
-}
-
-/// The date/time property shown in the folded summary line (`when` in `propertiesCard`).
-pub fn summary_when_field<'a>(fields: &[&'a PropertyField]) -> Option<&'a PropertyField> {
-    for target in ["created", "date", "modified", "updated"] {
-        if let Some(f) = fields
-            .iter()
-            .copied()
-            .find(|f| f.key.eq_ignore_ascii_case(target) && !f.text.is_empty())
-        {
-            return Some(f);
-        }
-    }
-    None
+    };
+    let title_ix = if title_above { fields.iter().position(is_title) } else { None };
+    let title = title_ix.map(|ix| fields.remove(ix));
+    let (technical, shown) = fields.into_iter().partition(|f| is_technical(&f.key));
+    CardLayout { title, shown, technical }
 }
 
 // ---- Changing the YAML, line by line (matching `src/properties.js`) ----

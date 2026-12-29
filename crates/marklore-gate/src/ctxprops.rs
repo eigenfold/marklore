@@ -416,18 +416,9 @@ impl Editor {
                 }
             } else {
                 let p = TextPath::top(0);
-                let Some(src) = self.doc.frontmatter_source(&p) else {
+                let Some(candidate) = crate::propcard::frontmatter_with_yaml(&self.doc, 0, &merged) else {
                     return;
                 };
-                let parts = marklore_core::properties::split_frontmatter_block(src);
-                let candidate = marklore_core::properties::join_frontmatter_block(
-                    parts.lead,
-                    &merged,
-                    parts.tail,
-                );
-                if candidate == src {
-                    return;
-                }
                 let snap = self.read_or_isolated_snapshot();
                 if !self.doc.set_frontmatter_source(&p, candidate) {
                     return;
