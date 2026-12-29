@@ -320,9 +320,10 @@ pub(crate) fn find_destinations(text: &str) -> Vec<DestMatch> {
 
 /// `raw`, a link of the note that was `from`, as it reads after `moves`;
 /// `moved_to` is the note's new folder when the note itself moved (callers
-/// compare the folders once per note).
+/// compare the folders once per note). `new_anchor` gives the new name of an
+/// anchor from the note's path key and the old name.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn rewrite_destination(
+pub(super) fn rewrite_destination<'a>(
     raw: &str,
     kind: DestKind,
     from: &SplitPath,
@@ -330,21 +331,23 @@ pub(super) fn rewrite_destination(
     moved_to: Option<&SplitPath>,
     moves: &[(SplitPath, SplitPath)],
     twins: &CaseTwins,
-    anchors: &HashMap<String, &AnchorMove>,
     self_key: &str,
+    new_anchor: Option<&dyn Fn(&str, &str) -> Option<&'a str>>,
 ) -> Option<String> {
     let (angle, target, suffix, anchor_at) = parse_destination(raw, kind);
     let link = LinkTarget::found(raw, kind);
     let new_suffix = |key: Option<&str>| -> String {
-        let Some(anchor) = key.and_then(|k| anchors.get(k)) else {
+        let Some(at) = anchor_at else {
             return suffix.to_string();
         };
-        let names = |fragment: &String| fragment.to_lowercase() == anchor.from.to_lowercase();
-        let Some(at) = anchor_at.filter(|_| link.anchor.as_ref().is_some_and(names)) else {
+        let Some(fragment) = link.anchor.as_deref() else {
+            return suffix.to_string();
+        };
+        let Some(to) = key.zip(new_anchor).and_then(|(key, find)| find(key, fragment)) else {
             return suffix.to_string();
         };
         let enc = encode_segment(
-            &anchor.to,
+            to,
             &LinkStyle {
                 angle,
                 bare: !angle && kind != DestKind::Html,
@@ -370,7 +373,7 @@ pub(super) fn rewrite_destination(
         SplitPath { root: to.root.clone(), parts }
     });
     let dest_split = mapped.as_ref().unwrap_or(&resolved);
-    let after = new_suffix((!anchors.is_empty()).then(|| path_key(&join_split(dest_split))).as_deref());
+    let after = new_suffix(new_anchor.map(|_| path_key(&join_split(dest_split))).as_deref());
 
     // A link from the root or a drive says the same in another folder.
     let absolute = link.place == Place::Absolute;
@@ -571,15 +574,36 @@ pub(crate) fn try_rewrite_links(
         .iter()
         .map(|(a, b)| (split_path(a), split_path(b)))
         .collect();
-    let anchor_map: HashMap<String, &AnchorMove> =
-        anchors.iter().map(|a| (path_key(&a.file), a)).collect();
+    let mut anchor_map: HashMap<String, Vec<&AnchorMove>> = HashMap::new();
+    for a in anchors {
+        anchor_map.entry(path_key(&a.file)).or_default().push(a);
+    }
+    let new_anchor = |key: &str, fragment: &str| -> Option<&str> {
+        let moves = anchor_map.get(key)?;
+        if let Some(m) = moves.iter().find(|m| m.from == fragment) {
+            return Some(m.to.as_str());
+        }
+        let lower = fragment.to_lowercase();
+        moves
+            .iter()
+            .find(|m| m.from.to_lowercase() == lower)
+            .map(|m| m.to.as_str())
+    };
     let self_key = path_key(file);
 
     let mut edits = Vec::new();
     for dest in find_destinations(text) {
         let raw = &text[dest.from..dest.to];
         let insert = rewrite_destination(
-            raw, dest.kind, &from, &old_dir, moved_to, &parsed_moves, twins, &anchor_map, &self_key,
+            raw,
+            dest.kind,
+            &from,
+            &old_dir,
+            moved_to,
+            &parsed_moves,
+            twins,
+            &self_key,
+            if anchor_map.is_empty() { None } else { Some(&new_anchor) },
         );
         if let Some(insert) = insert {
             edits.push((dest.from, dest.to, insert));

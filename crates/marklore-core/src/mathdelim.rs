@@ -489,14 +489,7 @@ fn skip_uri_autolink(src: &str, lt: usize, end: usize) -> Option<usize> {
 }
 
 fn is_atx_heading(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let lead = bytes.iter().take(4).take_while(|&&b| b == b' ').count();
-    if lead > 3 {
-        return false;
-    }
-    let hashes = bytes[lead..].iter().take(7).take_while(|&&b| b == b'#').count();
-    (1..=6).contains(&hashes)
-        && bytes.get(lead + hashes).is_none_or(|&b| matches!(b, b' ' | b'\t'))
+    crate::slug::parse_atx_line(raw).is_some()
 }
 
 fn is_thematic_break(raw: &str) -> bool {

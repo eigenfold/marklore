@@ -94,11 +94,15 @@ pub(super) fn plan_saved_rename_inner(
     let mut plan = plan_rename_with(root, folder, &name, heading, &HashMap::new(), None, true)?;
     plan.keep_heading = true;
     plan.anchors.clear();
-    if let (false, Some(h)) = (previous.is_empty(), plan.heading.as_deref()) {
-        let (from, to) = (heading_anchor(previous), heading_anchor(h));
-        if from != to {
-            plan.anchors.push(AnchorMove { file: plan.target.to_string_lossy().into_owned(), from, to });
-        }
+    if !previous.is_empty()
+        && let Ok(after_text) = library::read_text_capped(note)
+    {
+        let before_text = replace_leading_heading_raw(&after_text, previous);
+        plan.anchors = leading_heading_anchor_moves(
+            &before_text,
+            &after_text,
+            &plan.target.to_string_lossy(),
+        );
     }
     plan.source_id = Some(expected.clone());
     Ok(Some(plan))
@@ -203,18 +207,18 @@ pub(super) fn plan_rename_with(
             .get(&path_key(&source.to_string_lossy()))
             .cloned()
             .or_else(|| library::read_text_capped(&source).ok());
-        if let Some(found) = text.as_deref().and_then(leading_heading) {
+        if let Some(before_text) = text.as_deref()
+            && leading_heading(before_text).is_some()
+        {
             let h = crate::index_list::collapse_whitespace(title);
             let et = plain_title(&h);
-            let from_a = heading_anchor(&found.raw);
-            let to_a = heading_anchor(&h);
-            if from_a != to_a {
-                anchors.push(AnchorMove {
-                    file: target.to_string_lossy().into_owned(),
-                    from: from_a,
-                    to: to_a,
-                });
-            }
+            let after_text = set_note_name(before_text, Some(&h), None, false)
+                .unwrap_or_else(|| before_text.to_string());
+            anchors = leading_heading_anchor_moves(
+                before_text,
+                &after_text,
+                &target.to_string_lossy(),
+            );
             heading = Some(h);
             entry_title = Some(et);
         } else {

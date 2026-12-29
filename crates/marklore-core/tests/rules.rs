@@ -883,13 +883,23 @@ fn heading_anchors() {
     let table = include_str!("fixtures/rules/heading-anchors.tsv");
     let mut parts = Vec::new();
     let mut want = Vec::new();
+    let mut want_lines: Vec<(u32, u32)> = Vec::new();
     let mut legacy_links: Vec<(String, String)> = Vec::new();
+    let mut shadowed_links: Vec<(String, String)> = Vec::new();
+    let mut ambiguous_links: Vec<String> = Vec::new();
     let mut row_lines = Vec::new();
     let mut preview_modes = Vec::new();
     let mut line_no = 1usize;
     for row in rows(table) {
-        let [what, md_raw, anchor, leg_idx, leg_exp, leg_rust, preview, standalone] = row[..] else {
+        let [what, md_raw, lines_raw, anchor, leg_idx, leg_exp, leg_rust, ambig, preview, standalone] = row[..] else {
             panic!("{row:?}");
+        };
+        let (want_start, want_end): (u32, u32) = match lines_raw.split_once('-') {
+            Some((a, b)) => (a.parse().unwrap(), b.parse().unwrap()),
+            None => {
+                let n = lines_raw.parse().unwrap();
+                (n, n)
+            }
         };
         let md = written(md_raw);
         if standalone == "yes" {
@@ -900,23 +910,54 @@ fn heading_anchors() {
         line_no += md.split('\n').count() + 1;
         parts.push(md);
         want.push(anchor.to_string());
+        want_lines.push((want_start, want_end));
         preview_modes.push((what, anchor.to_string(), preview));
         for old in [leg_idx, leg_exp, leg_rust] {
-            if old != "-" && old != "none" && old != anchor {
+            if let Some(shadow_target) = old.strip_prefix("shadow:") {
+                if !shadowed_links.iter().any(|(o, _)| o == shadow_target) {
+                    shadowed_links.push((shadow_target.to_string(), shadow_target.to_string()));
+                }
+            } else if old != "-" && old != "none" && old != anchor {
                 if !legacy_links.iter().any(|(o, _)| o == old) {
                     legacy_links.push((old.to_string(), anchor.to_string()));
                 }
             }
         }
+        if ambig != "-" && !ambiguous_links.iter().any(|a| a == ambig) {
+            ambiguous_links.push(ambig.to_string());
+        }
     }
-    let body = format!("{}\n\n[^1]: x\n", parts.join("\n\n"));
+    let body = format!("{}\n\n[^1]: x\n[r]: bar.md\n[Logo]: logo.png\n", parts.join("\n\n"));
     let doc = Document::open(&body);
+
+    let htable = slug::HeadingTable::from_doc_and_source(&doc, &body);
+    let got_ids_lines: Vec<(String, u32, u32)> = htable
+        .headings()
+        .iter()
+        .map(|h| (h.id.clone(), h.line, h.end_line))
+        .collect();
+    let expected_ids_lines: Vec<(String, u32, u32)> = want
+        .iter()
+        .zip(want_lines.iter())
+        .map(|(id, &(a, b))| (id.clone(), a, b))
+        .collect();
+    assert_eq!(got_ids_lines, expected_ids_lines, "HeadingTable ids and lines");
+    for (old, canon) in &legacy_links {
+        assert_eq!(htable.resolve(old).map(|h| h.id.as_str()), Some(canon.as_str()), "resolve {old}");
+    }
+    for (old, owner) in &shadowed_links {
+        assert_eq!(htable.resolve(old).map(|h| h.id.as_str()), Some(owner.as_str()), "shadow {old}");
+    }
+    for amb in &ambiguous_links {
+        assert_eq!(htable.resolve(amb), None, "ambiguous {amb}");
+        assert!(htable.is_ambiguous_legacy(amb), "is_ambiguous_legacy {amb}");
+    }
 
     let outline_ids: Vec<String> = outline::extract_outline(&doc).into_iter().map(|i| i.id).collect();
     assert_eq!(outline_ids, want, "outline");
 
-    let anchors = slug::heading_anchors(&doc);
-    let copied: Vec<String> = anchors
+    let copied: Vec<String> = htable
+        .headings()
         .iter()
         .map(|h| ctxanchor::anchor_at_block(&doc, &h.path).unwrap().id)
         .collect();
@@ -927,14 +968,20 @@ fn heading_anchors() {
         assert!(taken.contains(id), "taken missing {id}");
     }
 
-    // Single-note HTML export: heading ids match and legacy own-note links rewrite.
+    // Single-note HTML export: Markdown links, raw HTML `<a href>`, real footnote
+    // `#fn1` preserved while `#fn-q` rewrites, shadowed and ambiguous links.
     let link_lines: String = legacy_links
         .iter()
         .enumerate()
-        .map(|(i, (old, _))| format!("[l{i}](#{old})"))
+        .map(|(i, (old, _))| format!("[l{i}](#{old}) <a href=\"#{old}\">h{i}</a>"))
         .collect::<Vec<_>>()
         .join(" ");
-    let with_own_links = format!("{body}\n{link_lines}\n");
+    let extra_links: String = std::iter::once("[rfn](#fn1) <a href=\"#fn1\">hfn</a>".to_string())
+        .chain(shadowed_links.iter().enumerate().map(|(i, (s, _))| format!("[s{i}](#{s})")))
+        .chain(ambiguous_links.iter().enumerate().map(|(i, a)| format!("[a{i}](#{a}) <a href=\"#{a}\">ah{i}</a>")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let with_own_links = format!("{body}\n{link_lines} {extra_links}\n");
     let opts = export::ExportOptions { name: "main.md".into(), ..Default::default() };
     let single_html =
         export::export_html_document(&with_own_links, &opts, &mut export::PlainFormulaRenderer, &export::NoopHighlighter)
@@ -944,15 +991,29 @@ fn heading_anchors() {
     for (i, (old, canon)) in legacy_links.iter().enumerate() {
         assert!(
             single_html.contains(&format!("<a href=\"#{canon}\" rel=\"noreferrer\">l{i}</a>")),
-            "single export legacy #{old} -> #{canon}: {single_html}"
+            "single export md legacy #{old} -> #{canon}: {single_html}"
         );
+        assert!(
+            single_html.contains(&format!("<a href=\"#{canon}\">h{i}</a>")),
+            "single export html legacy #{old} -> #{canon}: {single_html}"
+        );
+    }
+    assert!(single_html.contains("<a href=\"#fn1\" rel=\"noreferrer\">rfn</a>"), "{single_html}");
+    assert!(single_html.contains("<a href=\"#fn1\">hfn</a>"), "{single_html}");
+    for (i, (s, owner)) in shadowed_links.iter().enumerate() {
+        assert!(single_html.contains(&format!("<a href=\"#{owner}\" rel=\"noreferrer\">s{i}</a>")), "shadow {s}");
+    }
+    for (i, a) in ambiguous_links.iter().enumerate() {
+        assert!(single_html.contains(&format!("<a href=\"#{a}\" rel=\"noreferrer\">a{i}</a>")), "ambig md {a}");
+        assert!(single_html.contains(&format!("<a href=\"#{a}\">ah{i}</a>")), "ambig html {a}");
     }
 
     // Multi-note single-file HTML export: heading ids match and cross-note legacy links resolve.
     let cross_links: String = legacy_links
         .iter()
         .enumerate()
-        .map(|(i, (old, _))| format!("[c{i}](main.md#{old})"))
+        .map(|(i, (old, _))| format!("[c{i}](main.md#{old}) <a href=\"main.md#{old}\">ch{i}</a>"))
+        .chain(ambiguous_links.iter().enumerate().map(|(i, a)| format!("[ca{i}](main.md#{a})")))
         .collect::<Vec<_>>()
         .join(" ");
     let plan = export_multi::MultiExportPlan {
@@ -1007,14 +1068,27 @@ fn heading_anchors() {
             multi_html.contains(&format!("<a href=\"#n1-{canon}\" rel=\"noreferrer\">c{i}</a>")),
             "multi export legacy #{old} -> #n1-{canon}: {multi_html}"
         );
+        assert!(
+            multi_html.contains(&format!("<a href=\"#n1-{canon}\">ch{i}</a>")),
+            "multi export html legacy #{old} -> #n1-{canon}: {multi_html}"
+        );
+    }
+    for (i, a) in ambiguous_links.iter().enumerate() {
+        assert!(multi_html.contains(&format!("<a href=\"#n1-{a}\" rel=\"noreferrer\">ca{i}</a>")), "multi ambig {a}");
     }
 
-    // Multi-note folder HTML export: heading ids match and relative legacy links resolve.
+    // Multi-note folder HTML export: heading ids match, relative legacy links and
+    // folder index.html own-page legacy links resolve.
     let dir = fresh("rule-heading-anchors-folder");
     let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
     fs::create_dir_all(&src_dir).unwrap();
     fs::write(src_dir.join("main.md"), &body).unwrap();
     fs::write(src_dir.join("links.md"), &cross_links).unwrap();
+    fs::write(
+        src_dir.join("_目录.md"),
+        "# Book\n\n## Fn ![Q](x.png)\n\n[idx-old](#fn-q) <a href=\"#fn-q\">idx-html</a>\n\n- [main](main.md)\n- [links](links.md)\n",
+    )
+    .unwrap();
     let folder_plan = export_multi::MultiExportPlan {
         note_count: 2,
         items: vec![
@@ -1065,13 +1139,23 @@ fn heading_anchors() {
     .unwrap();
     let main_html = fs::read_to_string(out_dir.join("main.html")).unwrap();
     let links_html = fs::read_to_string(out_dir.join("links.html")).unwrap();
+    let index_html = fs::read_to_string(out_dir.join("index.html")).unwrap();
     assert_eq!(extract_heading_ids(&main_html, ""), want, "folder export html");
     for (i, (old, canon)) in legacy_links.iter().enumerate() {
         assert!(
             links_html.contains(&format!("<a href=\"main.html#{canon}\" rel=\"noreferrer\">c{i}</a>")),
             "folder export legacy #{old} -> main.html#{canon}: {links_html}"
         );
+        assert!(
+            links_html.contains(&format!("<a href=\"main.html#{canon}\">ch{i}</a>")),
+            "folder export html legacy #{old} -> main.html#{canon}: {links_html}"
+        );
     }
+    for (i, a) in ambiguous_links.iter().enumerate() {
+        assert!(links_html.contains(&format!("<a href=\"main.html#{a}\" rel=\"noreferrer\">ca{i}</a>")), "folder ambig {a}");
+    }
+    assert!(index_html.contains("<a href=\"#fn\" rel=\"noreferrer\">idx-old</a>"), "index md: {index_html}");
+    assert!(index_html.contains("<a href=\"#fn\">idx-html</a>"), "index html: {index_html}");
 
     // Large-note preview scanner agrees on direct rows and falls back on nested/multiline rows.
     let big = format!("{body}\n{}\n", "filler text ".repeat(preview_scan::PARTIAL_THRESHOLD_BYTES / 12 + 1));
@@ -1084,6 +1168,165 @@ fn heading_anchors() {
             (m, other) => panic!("preview_scan {what} ({anchor}, expected {m}): {other:?}"),
         }
     }
+}
+
+#[test]
+fn rename_rewrites_all_unique_heading_names_and_ref_links() {
+    let base = fresh("rule-rename-heading-names");
+    let root = base.join("lib");
+    let backups = base.join("backups");
+    fs::create_dir_all(&root).unwrap();
+    let scope = treeops::LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+
+    // 1. Manual rename of `# A ![B](x.png)` rewrites `#a`, `#a-b`, and `#a-bxpng`.
+    fs::write(root.join("Pic.md"), "# A ![B](x.png)\n\nBody.\n").unwrap();
+    fs::write(root.join("Ref.md"), "[c](Pic.md#a) [e](Pic.md#a-b) [i](Pic.md#a-bxpng)\n").unwrap();
+    let plan = treeops::plan_library_rename(&root, &root, "Pic.md", "New", &HashMap::new(), scope).unwrap();
+    let _ = treeops::execute_library_rename(&root, scope, &plan, true, &HashMap::new(), &backups, None).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("Ref.md")).unwrap(),
+        "[c](New.md#new) [e](New.md#new) [i](New.md#new)\n"
+    );
+
+    // 2. Manual rename of `# See [Foo][r]` with `[r]: bar.md` rewrites `#see-foo` and `#see-foor`.
+    fs::write(root.join("LinkNote.md"), "# See [Foo][r]\n\n[r]: bar.md\n").unwrap();
+    fs::write(root.join("Ref2.md"), "[c](LinkNote.md#see-foo) [i](LinkNote.md#see-foor)\n").unwrap();
+    let plan = treeops::plan_library_rename(&root, &root, "LinkNote.md", "Changed", &HashMap::new(), scope).unwrap();
+    let _ = treeops::execute_library_rename(&root, scope, &plan, true, &HashMap::new(), &backups, None).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("Ref2.md")).unwrap(),
+        "[c](Changed.md#changed) [i](Changed.md#changed)\n"
+    );
+
+    // 3. Saved heading rename with ref link and image alt rewrites all previous unique names.
+    let saved_path = root.join("Saved.md");
+    fs::write(&saved_path, "# After\n\n[r]: bar.md\n").unwrap();
+    fs::write(root.join("Ref3.md"), "[c](Saved.md#see-foo) [i](Saved.md#see-foor)\n").unwrap();
+    let id = treeops::file_identity(&saved_path);
+    let _ = treeops::execute_saved_heading_rename(
+        &root,
+        &saved_path,
+        "After",
+        "See [Foo][r]",
+        id.as_ref(),
+        scope,
+        true,
+        &HashMap::new(),
+        &backups,
+        None,
+    )
+    .unwrap()
+    .expect("saved rename");
+    assert_eq!(
+        fs::read_to_string(root.join("Ref3.md")).unwrap(),
+        "[c](After.md#after) [i](After.md#after)\n"
+    );
+}
+
+#[test]
+fn picture_only_leading_h1_counts_as_note_heading() {
+    for (name, md, want_title) in [
+        ("alt.md", "# ![Logo](logo.png)\n\nBody\n", "Logo"),
+        ("empty.md", "# ![](logo.png)\n\nBody\n", "empty"),
+    ] {
+        let plan = export_multi::MultiExportPlan {
+            note_count: 1,
+            items: vec![export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from(format!("/lib/{name}"))),
+                title: name.trim_end_matches(".md").into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(md.into()),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            })],
+            ..Default::default()
+        };
+        let mopts = export_multi::MultiExportOptions {
+            title: "Book".into(),
+            page_breaks: false,
+            paged: false,
+            library_roots: Vec::new(),
+            image_grants: Default::default(),
+            export: Default::default(),
+        };
+        let multi = export_multi::export_multi_html_document_with_assets(
+            &plan, &HashMap::new(), &mopts, &mut export::PlainFormulaRenderer, &export::NoopHighlighter, &mut (), None, |_, _| {},
+        ).unwrap().html;
+        assert_eq!(multi.matches("<h1 ").count(), 1, "{name}: {multi}");
+        assert!(multi.contains("id=\"n1-section\""), "{name}: {multi}");
+        assert!(!multi.contains("id=\"n1:title\""), "{name}: {multi}");
+        if name == "alt.md" {
+            assert!(multi.contains("Logo"), "{name}: {multi}");
+        }
+
+        let dir = fresh(&format!("rule-pic-h1-{name}"));
+        let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join(name), md).unwrap();
+        let fplan = export_multi::MultiExportPlan {
+            note_count: 1,
+            items: vec![export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(src_dir.join(name)),
+                title: name.trim_end_matches(".md").into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            })],
+            ..Default::default()
+        };
+        let fopts = export_multi::MultiExportOptions {
+            title: "Book".into(),
+            page_breaks: false,
+            paged: false,
+            library_roots: vec![src_dir.clone()],
+            image_grants: Default::default(),
+            export: Default::default(),
+        };
+        export_multi::export_multi_html_folder_with_assets(
+            &fplan, &HashMap::new(), &out_dir, &fopts, Some(&src_dir), &[], &mut export::PlainFormulaRenderer, &export::NoopHighlighter, &mut (), None, |_, _| {},
+        ).unwrap();
+        let page = fs::read_to_string(out_dir.join(name.replace(".md", ".html"))).unwrap();
+        assert_eq!(page.matches("<h1 ").count(), 1, "{name}: {page}");
+        assert!(page.contains("id=\"section\""), "{name}: {page}");
+        assert!(!page.contains("id=\"note:title\""), "{name}: {page}");
+        assert!(page.contains(&format!("<title>{want_title}</title>")), "{name}: {page}");
+    }
+}
+
+#[test]
+fn footnote_headings_get_no_id_and_lone_cr_quotes_keep_lines() {
+    use marklore_core::slug::HeadingTable;
+    let fn_md = "## A\n\nBody[^1].\n\n[^1]: Foot\n\n    ## A\n";
+    let html = export::export_html_document(
+        fn_md,
+        &export::ExportOptions { name: "fn.md".into(), ..Default::default() },
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+    )
+    .unwrap()
+    .html;
+    assert_eq!(html.matches("id=\"a\"").count(), 1, "{html}");
+    assert!(html.contains("<h2>A</h2>"), "{html}");
+
+    let cr_md = "> Alpha\r> Beta\r> ---\r\r>     ## Fake\r>\r> ## Target\r";
+    let table = HeadingTable::from_markdown(cr_md);
+    let got: Vec<(&str, u32, u32)> = table.headings().iter().map(|h| (h.id.as_str(), h.line, h.end_line)).collect();
+    assert_eq!(got, vec![("alpha-beta", 1, 3), ("target", 7, 7)]);
+    let cr_html = export::export_html_document(
+        cr_md,
+        &export::ExportOptions { name: "cr.md".into(), ..Default::default() },
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+    )
+    .unwrap()
+    .html;
+    assert!(cr_html.contains("id=\"alpha-beta\""), "{cr_html}");
+    assert!(cr_html.contains("id=\"target\""), "{cr_html}");
 }
 
 #[test]

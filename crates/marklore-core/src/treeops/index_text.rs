@@ -337,7 +337,6 @@ fn rename_in_index_inner(
         let old_dir = dir_of(&index_file);
         let from_split = split_str_path(&index_file);
         let parsed_moves = vec![(split_str_path(&moved), split_str_path(&path(to)))];
-        let anchors: HashMap<String, &AnchorMove> = HashMap::new();
         let self_key = path_key(&index_file);
         for dest in &parsed.destinations {
             seen_dests.insert(dest.from);
@@ -350,8 +349,8 @@ fn rename_in_index_inner(
                 None,
                 &parsed_moves,
                 twins,
-                &anchors,
                 &self_key,
+                None,
             ) {
                 rewritten_dests.insert(dest.from);
                 edits.push((dest.from, dest.to, insert));

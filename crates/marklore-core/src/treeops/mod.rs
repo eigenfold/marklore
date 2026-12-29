@@ -58,7 +58,7 @@ pub use naming::{
     note_extension, numbered_name, openable_extension, plain_title, safe_base, safe_file_name,
     set_note_name, validate_single_child_name,
 };
-pub(crate) use naming::is_md_punct;
+pub(crate) use naming::{is_md_punct, leading_heading_anchor_moves, replace_leading_heading_raw};
 pub(crate) use rename::try_lock_exclusive;
 pub use rename::{
     CaseRecoveryReport, CommitRenameOutcome, PlannedLinkCheck, PreparedDiskWrite, RenamePlan,

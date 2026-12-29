@@ -20,20 +20,50 @@ fn index_matches_heading_anchors_rule_table() {
     let table = include_str!("../../marklore-core/tests/fixtures/rules/heading-anchors.tsv");
     let mut parts = Vec::new();
     let mut want = Vec::new();
+    let mut legacies = Vec::new();
+    let mut ambigs = Vec::new();
     for line in table.lines().skip(1) {
         let cols: Vec<&str> = line.split('\t').collect();
         let md = cols[1].replace("␊", "\n").replace("<BOM>", "\u{feff}");
+        let start_line: u32 = cols[2].split('-').next().unwrap().parse().unwrap();
         parts.push(md);
-        want.push(cols[2]);
+        want.push((cols[3].to_string(), start_line));
+        for old in [cols[4], cols[5], cols[6]] {
+            if let Some(target) = old.strip_prefix("shadow:") {
+                legacies.push(target.to_string());
+            } else if old != "-" && old != "none" {
+                legacies.push(old.to_string());
+            }
+        }
+        if cols[7] != "-" {
+            ambigs.push(cols[7].to_string());
+        }
     }
-    let src = format!("{}\n\n[^1]: x\n", parts.join("\n\n"));
-    let ids: Vec<String> = parse_note(&src, "n.md")
+    let src = format!("{}\n\n[^1]: x\n[r]: bar.md\n[Logo]: logo.png\n", parts.join("\n\n"));
+    let parsed = parse_note(&src, "n.md");
+    let got: Vec<(String, u32)> = parsed
         .anchors
-        .into_iter()
+        .iter()
         .filter(|a| a.heading_kind)
-        .map(|a| a.id)
+        .map(|a| (a.id.clone(), a.line))
         .collect();
-    assert_eq!(ids, want);
+    assert_eq!(got, want, "index heading ids and lines");
+    for old in legacies {
+        assert!(parsed.has_anchor(&old), "index has_anchor missing {old}");
+    }
+    for amb in ambigs {
+        assert!(!parsed.has_anchor(&amb), "index has_anchor accepted ambiguous {amb}");
+    }
+
+    // Lone-CR quote headings preserve line numbers.
+    let cr_parsed = parse_note("> Alpha\r> Beta\r> ---\r\r>     ## Fake\r>\r> ## Target\r", "cr.md");
+    let cr_got: Vec<(&str, u32)> = cr_parsed
+        .anchors
+        .iter()
+        .filter(|a| a.heading_kind)
+        .map(|a| (a.id.as_str(), a.line))
+        .collect();
+    assert_eq!(cr_got, vec![("alpha-beta", 1), ("target", 7)]);
 }
 
 /// `desktop/slug.mjs::headingSlug` written with the JS regular expressions.
@@ -59,4 +89,11 @@ fn heading_slug_matches_js_for_every_assigned_character() {
         let text = format!("A{c}b {c}");
         assert_eq!(heading_slug(&text), js_slug(&text, &strip, &spaces), "U+{cp:04X}");
     }
+}
+
+#[test]
+fn links_in_headings_of_quotes_and_lists_are_kept() {
+    let parsed = parse_note("- ## One [x](b.md)\n\n> ## Two [y](c.md)\n", "n.md");
+    let targets: Vec<_> = parsed.links.iter().map(|l| marklore_index::paths::basename(&l.target)).collect();
+    assert_eq!(targets, ["b.md", "c.md"]);
 }

@@ -1,21 +1,34 @@
-what	markdown	anchor	legacy_index	legacy_export	legacy_rust	preview_line	standalone
-picture	## P ![Q](x.png)	p	p-qxpng	p-q	-	yes	yes
-link	## See [Foo](bar.md)	see-foo	see-foobarmd	-	-	yes	yes
-code	## Use `fmt::Display`	use-fmtdisplay	-	-	-	yes	yes
-formula	## Energy $E=mc^2$	energy-emc2	-	-	-	yes	yes
-emphasis	## **Bold** and _em_	bold-and-em	bold-and-_em_	-	-	yes	yes
-cjk	## 中文 标题！	中文-标题	-	-	-	yes	yes
-bom_space	## 项目<BOM>概要	项目-概要	-	-	项目概要	yes	yes
-html_tag	## Hello <b>World</b>	hello-world	-	-	-	yes	yes
-only_picture	## ![Logo](logo.png)	section	logologopng	logo	-	yes	yes
-repeat_1	## A	a	-	-	-	yes	yes
-repeat_dash	## A-1	a-1	-	-	-	yes	yes
-repeat_2	## A	a-2	-	-	-	yes	no
-setext	Setext Title␊---	setext-title	-	-	-	yes	no
-sigma	## ΟΔΟΣ	οδος	-	-	οδοσ	yes	yes
-footnote_ref	## Claim[^1]	claim	claim1	-	-	yes	yes
-html_entity	## Tom &amp; Jerry	tom-jerry	tom-amp-jerry	-	-	yes	yes
-emphasis_sigma	## A**Σ**	aς	aσ	-	-	yes	yes
-setext_break	C\␊D␊---	c-d	none	-	-	fallback	no
-quote_heading	> ## A	a-3	none	-	-	fallback	no
-list_heading	- ## A	a-4	none	-	-	fallback	no
+what	markdown	lines	anchor	legacy_index	legacy_export	legacy_rust	ambiguous	preview_line	standalone
+picture	## P ![Q](x.png)	1	p	p-qxpng	p-q	-	-	yes	yes
+link	## See [Foo](bar.md)	3	see-foo	see-foobarmd	-	-	-	yes	yes
+code	## Use `fmt::Display`	5	use-fmtdisplay	-	-	-	-	yes	yes
+formula	## Energy $E=mc^2$	7	energy-emc2	-	-	-	-	yes	yes
+emphasis	## **Bold** and _em_	9	bold-and-em	bold-and-_em_	-	-	-	yes	yes
+cjk	## 中文 标题！	11	中文-标题	-	-	-	-	yes	yes
+bom_space	## 项目<BOM>概要	13	项目-概要	-	-	项目概要	-	yes	yes
+html_tag	## Hello <b>World</b>	15	hello-world	-	-	-	-	yes	yes
+only_picture	## ![Logo](logo.png)	17	section	logologopng	logo	-	-	yes	yes
+repeat_1	## A	19	a	-	-	-	-	yes	yes
+repeat_dash	## A-1	21	a-1	-	-	-	-	yes	yes
+repeat_2	## A	23	a-2	-	-	-	-	yes	no
+setext	Setext Title␊---	25-26	setext-title	-	-	-	-	yes	no
+sigma	## ΟΔΟΣ	28	οδος	-	-	οδοσ	-	yes	yes
+footnote_ref	## Claim[^1]	30	claim	claim1	-	-	-	yes	yes
+html_entity	## Tom &amp; Jerry	32	tom-jerry	tom-amp-jerry	-	-	-	yes	yes
+emphasis_sigma	## A**Σ**	34	aς	aσ	-	-	-	yes	yes
+setext_break	C\␊D␊---	36-38	c-d	none	-	-	-	fallback	no
+quote_heading	> ## A	40	a-3	none	-	-	-	fallback	no
+list_heading	- ## A	42	a-4	none	-	-	-	fallback	no
+ref_link	## See [Foo][r]	44	see-foo-1	see-foor	-	-	-	fallback	no
+shortcut_image	## [S](x) ![Logo]	46	s	sx-logo	s-logo	-	-	fallback	no
+quote_setext	> Alpha␊> Beta␊> ---	48-50	alpha-beta	none	-	-	-	fallback	no
+quote_after_code	>     ## Fake␊>␊> ## Target	54	target	none	-	-	-	fallback	no
+column_heading	<div class="columns">␊<div class="column">␊␊## In Col␊␊</div>␊</div>	59	in-col	none	-	-	-	fallback	no
+multiline_setext	Top Alpha␊Top Beta␊---	64-66	top-alpha-top-beta	top-beta	-	-	-	fallback	no
+hindi_base	## हनद	68	हनद	-	-	-	-	fallback	yes
+hindi_old	## हिन्दी	70	हनद-1	-	-	हिन्दी	-	fallback	no
+fn_prefix	## Fn ![Q](x.png)	72	fn	fn-qxpng	fn-q	-	-	fallback	yes
+new_wins_old	## Plan ![sketch](sketch.png)	74	plan	plan-sketchsketchpng	shadow:plan-sketch	-	-	fallback	yes
+new_wins_target	## Plan sketch	76	plan-sketch	-	-	-	-	fallback	yes
+conflict_1	## ΚΟΣΜΟΣ	78	κοσμος	-	-	-	κοσμοσ	fallback	yes
+conflict_2	## ΚΟΣΜΟ**Σ**	80	κοσμος-1	-	-	-	κοσμοσ	fallback	no

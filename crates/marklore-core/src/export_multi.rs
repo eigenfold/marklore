@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pulldown_cmark::{Event, HeadingLevel, Tag};
@@ -11,13 +12,13 @@ use crate::backlinks::{MAX_BYTES as PLAN_INDEX_MAX_BYTES, MAX_DIRS, is_environme
 use crate::excluded::{excluded_keys, is_excluded_by_keys};
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
-    FormulaRenderer, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES, PreparedExport,
-    assemble_html_document, build_toc_with_title, escape_html, html_too_large,
-    heading_plain_text, is_anchor_only_inline,
-    render_markdown_body, render_properties_card_with_title_mode, skip_event, split_tags_and_text,
-    unmask, with_export_events,
+    FormulaRenderer, FragmentResolution, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES,
+    PreparedExport, assemble_html_document, build_toc_with_title, escape_html, html_too_large,
+    heading_plain_text, is_anchor_only_inline, is_footnote_anchor_in_counts,
+    render_markdown_body, render_properties_card_with_title_mode, resolve_exported_fragment,
+    skip_event, split_tags_and_text, unmask, with_export_events,
 };
-use crate::slug::HeadingAnchorMap;
+use crate::slug::HeadingTable;
 
 #[path = "export_folder.rs"]
 mod export_folder;
@@ -171,10 +172,15 @@ impl NoteTitleSource {
     }
 }
 
+enum LeadingH1 {
+    Text(String),
+    ImageOnly,
+}
+
 fn leading_single_h1_plain(
     prep: &PreparedExport,
     events: &[(Event<'_>, std::ops::Range<usize>)],
-) -> Option<String> {
+) -> Option<LeadingH1> {
     let mut h1_count = 0usize;
     let mut first_h1_range: Option<(usize, usize)> = None;
     let mut first_non_anchor_is_h1: Option<bool> = None;
@@ -238,7 +244,13 @@ fn leading_single_h1_plain(
         let plain = heading_plain_text(&events[from..to], prep.marker, Some(&prep.math_tokens));
         let trimmed = plain.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            return Some(LeadingH1::Text(trimmed.to_string()));
+        }
+        if events[from..to]
+            .iter()
+            .any(|(ev, _)| matches!(ev, Event::Start(Tag::Image { .. })))
+        {
+            return Some(LeadingH1::ImageOnly);
         }
     }
     None
@@ -262,20 +274,29 @@ fn is_anchor_only_events(inner: &[(Event<'_>, std::ops::Range<usize>)]) -> bool 
 
 fn resolve_note_title(
     front: Option<NoteFront<'_>>,
-    leading_h1: Option<String>,
+    leading_h1: Option<LeadingH1>,
     index_label: Option<&str>,
     fallback_name: &str,
 ) -> NoteTitleSource {
-    if let Some(h1) = leading_h1 {
-        return NoteTitleSource::LeadingH1(h1);
+    let fallback_title = || {
+        front
+            .and_then(|f| frontmatter_title(f.yaml))
+            .or_else(|| index_label.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .unwrap_or_else(|| fallback_name.to_string())
+    };
+    match leading_h1 {
+        Some(LeadingH1::Text(h1)) => NoteTitleSource::LeadingH1(h1),
+        Some(LeadingH1::ImageOnly) => NoteTitleSource::LeadingH1(fallback_title()),
+        None => {
+            if let Some(title) = front.and_then(|front| frontmatter_title(front.yaml)) {
+                return NoteTitleSource::Frontmatter(title);
+            }
+            if let Some(lbl) = index_label.map(str::trim).filter(|s| !s.is_empty()) {
+                return NoteTitleSource::Fallback(lbl.to_string());
+            }
+            NoteTitleSource::Fallback(fallback_name.to_string())
+        }
     }
-    if let Some(title) = front.and_then(|front| frontmatter_title(front.yaml)) {
-        return NoteTitleSource::Frontmatter(title);
-    }
-    if let Some(lbl) = index_label.map(str::trim).filter(|s| !s.is_empty()) {
-        return NoteTitleSource::Fallback(lbl.to_string());
-    }
-    NoteTitleSource::Fallback(fallback_name.to_string())
 }
 
 fn preview_note_title(markdown: &str, index_label: Option<&str>, fallback_name: &str) -> NoteTitleSource {
@@ -1014,7 +1035,9 @@ pub(crate) struct PrescannedNote {
     pub(crate) markdown: String,
     pub(crate) title_source: NoteTitleSource,
     pub(crate) min_body_heading: u8,
-    pub(crate) heading_anchors: HeadingAnchorMap,
+    pub(crate) heading_table: Arc<HeadingTable>,
+    pub(crate) doc: Option<crate::Document>,
+    pub(crate) footnote_ref_counts: Vec<usize>,
     pub(crate) authored_ids: HashSet<String>,
 }
 
@@ -1101,8 +1124,13 @@ pub(crate) fn prescan_note(
         .as_deref()
         .and_then(note_fallback_name)
         .unwrap_or_else(|| note.title.clone());
-    let body_doc = crate::slug::open_body_doc(rest_src);
-    let heading_anchors = HeadingAnchorMap::build(&body_doc, rest_src);
+    let doc = crate::Document::open(&markdown);
+    let heading_table = Arc::new(HeadingTable::from_doc_and_source(&doc, &markdown));
+    let footnote_ref_counts: Vec<usize> = crate::footnotes::FootnoteIndex::build(&doc)
+        .entries
+        .iter()
+        .map(|e| e.refs.len())
+        .collect();
     let (title_source, authored_ids, min_body_heading) = with_export_events(rest_src, |prep, events| {
         let title_source = resolve_note_title(
             front,
@@ -1156,7 +1184,9 @@ pub(crate) fn prescan_note(
         markdown,
         title_source,
         min_body_heading,
-        heading_anchors,
+        heading_table,
+        doc: Some(doc),
+        footnote_ref_counts,
         authored_ids,
     })
 }
@@ -1170,13 +1200,18 @@ pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) ->
     if trimmed.is_empty() {
         return target.prefix.clone();
     }
-    if target.authored_ids.contains(trimmed) {
-        return format!("{}-{trimmed}", target.prefix);
+    match resolve_exported_fragment(
+        &target.authored_ids,
+        |a| is_footnote_anchor_in_counts(&target.footnote_ref_counts, a),
+        &target.heading_table,
+        trimmed,
+    ) {
+        FragmentResolution::Exact(id) => format!("{}-{id}", target.prefix),
+        FragmentResolution::Ambiguous => format!("{}-{trimmed}", target.prefix),
+        FragmentResolution::Unresolved => {
+            format!("{}-{}", target.prefix, crate::slug::heading_slug(trimmed))
+        }
     }
-    if let Some(real) = target.heading_anchors.resolve(trimmed) {
-        return format!("{}-{real}", target.prefix);
-    }
-    format!("{}-{}", target.prefix, crate::slug::heading_slug(trimmed))
 }
 
 pub(crate) fn resolve_local_target_keys(base_file: Option<&Path>, link: &LinkTarget) -> Vec<String> {
@@ -1284,6 +1319,7 @@ pub fn export_multi_html_document_with_assets(
         }
     }
 
+    let mut note_docs: Vec<Option<crate::Document>> = notes.iter_mut().map(|n| n.doc.take()).collect();
     let mut article_html = String::new();
     let mut all_headings: Vec<HeadingEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -1399,13 +1435,19 @@ pub fn export_multi_html_document_with_assets(
                     LinkAction::Unwrap
                 };
 
+                let doc = note_docs[note_idx]
+                    .take()
+                    .unwrap_or_else(|| crate::Document::open(&pre.markdown));
+                let section_spans =
+                    crate::export::body_section_spans_from_doc(&note_opts, &doc, &pre.markdown, rest_src);
                 let mut ctx = ExportContext {
                     opts: &note_opts,
                     formulas,
                     highlighter,
                     assets,
-                    heading_anchors: Vec::new().into_iter(),
-                    own_anchor_lookup: None,
+                    heading_table: Some(Arc::clone(&pre.heading_table)),
+                    body_line_base: crate::properties::front_lines(&pre.markdown),
+                    note_doc: Some(doc),
                     own_authored_ids: HashSet::new(),
                     headings: Vec::new(),
                     warnings: std::mem::take(&mut warnings),
@@ -1430,7 +1472,7 @@ pub fn export_multi_html_document_with_assets(
                     max_html_bytes: MAX_EXPORT_BYTES,
                     note_label: Some(n.title.clone()),
                     left_out_closers: Vec::new(),
-                    section_spans: crate::export::body_section_spans(&note_opts, &pre.markdown, rest_src),
+                    section_spans,
                 };
 
                 let body_html = render_markdown_body(rest_src, &mut ctx)?;

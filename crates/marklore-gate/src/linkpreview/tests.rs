@@ -2421,22 +2421,30 @@ mod suite {
         let mut parts = Vec::new();
         let mut want = Vec::new();
         let mut legacies: Vec<(usize, String)> = Vec::new();
+        let mut shadows: Vec<(String, String)> = Vec::new();
+        let mut ambigs: Vec<String> = Vec::new();
         for (k, line) in table.lines().skip(1).enumerate() {
             let cols: Vec<&str> = line.split('\t').collect();
             let md = cols[1].replace("␊", "\n").replace("<BOM>", "\u{feff}");
             parts.push(md);
-            want.push(cols[2].to_string());
-            for old in [cols[3], cols[4], cols[5]] {
-                if old != "-" && old != "none" && old != cols[2] {
+            want.push(cols[3].to_string());
+            for old in [cols[4], cols[5], cols[6]] {
+                if let Some(target) = old.strip_prefix("shadow:") {
+                    shadows.push((target.to_string(), target.to_string()));
+                } else if old != "-" && old != "none" && old != cols[3] {
                     legacies.push((k, old.to_string()));
                 }
             }
+            if cols[7] != "-" && !ambigs.iter().any(|a| a == cols[7]) {
+                ambigs.push(cols[7].to_string());
+            }
         }
-        let src = format!("{}\n\n[^1]: x\n", parts.join("\n\n"));
+        let src = format!("{}\n\n[^1]: x\n[r]: bar.md\n[Logo]: logo.png\n", parts.join("\n\n"));
         let doc = Document::open(&src);
         let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
         let places = sections::places(&refs, 16.0);
-        let heads = marklore_core::slug::heading_anchors(&doc);
+        let htable = marklore_core::slug::HeadingTable::from_doc_and_source(&doc, &src);
+        let heads = htable.headings();
         assert_eq!(heads.len(), want.len());
 
         for (k, (head, anchor)) in heads.iter().zip(want.iter()).enumerate() {
@@ -2452,6 +2460,15 @@ mod suite {
             let (found, _) = crate::links::find_anchor_path(&doc, &old)
                 .unwrap_or_else(|| panic!("legacy anchor missing: {old}"));
             assert_eq!(found, heads[k].path, "legacy anchor {old}");
+        }
+        for (old, owner) in shadows {
+            let owner_head = heads.iter().find(|h| h.id == owner).unwrap();
+            let (found, _) = crate::links::find_anchor_path(&doc, &old)
+                .unwrap_or_else(|| panic!("shadow anchor missing: {old}"));
+            assert_eq!(found, owner_head.path, "shadow anchor {old} should hit {owner}");
+        }
+        for amb in ambigs {
+            assert_eq!(crate::links::find_anchor_path(&doc, &amb), None, "ambiguous {amb}");
         }
         let picker = crate::linkpicker::live_self_target(Path::new("n.md"), &src);
         let picker_ids: Vec<&str> = picker

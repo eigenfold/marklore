@@ -32,8 +32,8 @@ pub struct Slot {
     /// Byte span of this block's text in the opened source string.
     pub span: Range<usize>,
     /// For a container block read as one slot, the source byte span in `text`
-    /// of each nested `Block::Heading` in `for_each_heading` order (`None` for
-    /// headings inside reparsed containers such as quotes or columns).
+    /// of each nested `Block::Heading` in `for_each_heading` order (including
+    /// headings inside quotes, lists, folds and columns).
     pub(crate) heading_spans: Vec<Option<Range<usize>>>,
 }
 

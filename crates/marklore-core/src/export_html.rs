@@ -6,8 +6,8 @@ use std::ops::Range;
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 use super::{
-    ExportContext, ExportError, ExportReadingStyle, LinkAction, escape_html, read_options,
-    render_columns, render_inline_markdown, validate_inline_markdown,
+    ExportContext, ExportError, ExportOptions, ExportReadingStyle, LinkAction, escape_html,
+    read_options, render_inline_markdown, render_nested_markdown, validate_inline_markdown,
 };
 use crate::export_css::EXPORT_CSS;
 use crate::htmlmark::{HIGHLIGHT_COLORS, TEXT_COLORS, parse_css_color};
@@ -149,19 +149,20 @@ fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -
         return format!("</{tag}>");
     }
     let has_link_resolver = ctx.link_resolver.is_some();
+    let id_prefix = ctx.id_prefix.clone();
+    let force = force_open || !ctx.interactive_folds();
+    let mut resolve_cb = |href: &str| ctx.resolve_href(href);
+    let cb_opt: Option<&mut dyn FnMut(&str) -> LinkAction> = if tag == "a" {
+        Some(&mut resolve_cb)
+    } else {
+        None
+    };
     let (attrs, unwrap_link) = sanitize_tag_attrs_with(
         &tag,
         rest,
-        ctx.id_prefix.as_deref(),
-        force_open || !ctx.interactive_folds(),
-        if tag == "a" {
-            match ctx.link_resolver.as_mut() {
-                Some(r) => Some(&mut **r),
-                None => None,
-            }
-        } else {
-            None
-        },
+        id_prefix.as_deref(),
+        force,
+        cb_opt,
     );
     if tag == "a" && has_link_resolver && unwrap_link {
         ctx.out_of_set_links += 1;
@@ -932,6 +933,7 @@ fn holds_whole_folds(raw: &str, details_depth: &mut usize, label: Option<Range<u
 pub(super) fn render_html_block(
     raw: &str,
     block: usize,
+    block_line_base: Option<usize>,
     markdown_label: bool,
     state: &mut HtmlBlockState,
     ctx: &mut ExportContext<'_>,
@@ -957,7 +959,24 @@ pub(super) fn render_html_block(
     if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
         && let Some(cols) = crate::columns::parse(trimmed)
     {
-        return render_columns(&cols, ctx);
+        let leading_breaks = raw[..raw.len() - raw.trim_start().len()]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let col_offsets = crate::columns::Containers::new(trimmed).whole().unwrap_or_default();
+        let cols_with_base: Vec<(crate::columns::Column, Option<usize>)> = cols
+            .into_iter()
+            .enumerate()
+            .map(|(k, col)| {
+                let base = block_line_base.and_then(|bb| {
+                    let range = col_offsets.get(k)?;
+                    let extra = trimmed[..range.start].bytes().filter(|&b| b == b'\n').count();
+                    Some(bb + leading_breaks + extra)
+                });
+                (col, base)
+            })
+            .collect();
+        return render_columns(&cols_with_base, ctx);
     }
 
     let ref_defs = std::sync::Arc::clone(&ctx.footnotes.ref_defs);
@@ -1177,8 +1196,9 @@ pub(super) struct ColumnEvents<'a> {
     pub(super) containers: crate::columns::Containers<'a>,
     indexes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ColumnEventIndex>>,
     /// By the offset of a container opening in a list item: where it ends,
-    /// and its columns without the item's indent.
-    pub(super) list_columns: HashMap<usize, (usize, Vec<crate::columns::Column>)>,
+    /// and its columns (with each column's start offset in the outer source)
+    /// without the item's indent.
+    pub(super) list_columns: HashMap<usize, (usize, Vec<(crate::columns::Column, usize)>)>,
 }
 
 impl<'a> ColumnEvents<'a> {
@@ -1252,11 +1272,19 @@ impl<'a> ColumnEvents<'a> {
             let row = lines.partition_point(|&(at, _, _)| at <= start) - 1;
             let offset = lines[row].1;
             if let Some(len) = containers.len_at(offset)
-                && let Some(cols) = containers.parse_at(offset, &original)
+                && let Some(cols) = containers.parse_at_with_offsets(offset, &original)
             {
+                let cols_outer = cols
+                    .into_iter()
+                    .map(|(col, col_off)| {
+                        let col_row = lines.partition_point(|&(_, pos, _)| pos <= col_off).saturating_sub(1);
+                        let outer_col_start = lines[col_row].0 + col_off.saturating_sub(lines[col_row].1);
+                        (col, outer_col_start)
+                    })
+                    .collect();
                 let last = lines.partition_point(|&(_, pos, _)| pos < offset + len) - 1;
                 through = lines[last].2;
-                self.list_columns.insert(start, (through, cols));
+                self.list_columns.insert(start, (through, cols_outer));
             }
         }
     }
@@ -1744,10 +1772,17 @@ pub(super) fn try_reparsed_quote(
     } else {
         HashSet::new()
     };
+    let inner_line_starts = if buf.line_base.is_some() {
+        super::source_line_starts(&prep.parse_src)
+    } else {
+        Vec::new()
+    };
     let inner_buf = super::ParseBuf {
         in_table_cell: false, parse_src: &prep.parse_src, orig_src: &prep.orig_src,
         marker: prep.marker, math_tokens: Some(&prep.math_tokens),
         columns: &columns, markdown_labels: &labels,
+        line_starts: &inner_line_starts,
+        line_base: buf.whole_note_line(start_off).map(|l| (l - 1) as usize),
     };
     let rendered = render_block_sequence(&inner_buf, &inner_events, ctx);
     ctx.footnotes.quote_depth = prev_qdepth;
@@ -2718,6 +2753,127 @@ pub(crate) fn render_properties_card_with_title_mode(yaml: &str, mode: FmTitleMo
     format!(
         "{page}<details class=\"front-matter\"{open_attr}><summary>{line}</summary><div class=\"fm-rows\">{rows}</div></details>\n"
     )
+}
+
+/// The spans of `note`'s section headings (`outline::section_headings`, read
+/// from the whole note as the editor reads it) moved into `body`, the part of
+/// `note` after its front matter, with CRLF and lone CR read as LF. Empty when
+/// no section is folded for this export or when the spans do not move over
+/// exactly (no heading folds are applied then).
+pub(crate) fn body_section_spans_from_doc(
+    opts: &ExportOptions,
+    doc: &crate::Document,
+    note: &str,
+    body: &str,
+) -> Vec<Range<usize>> {
+    if !opts.interactive_folds() || opts.folded_headings.is_empty() {
+        return Vec::new();
+    }
+    let Some(fm_raw) = note.len().checked_sub(body.len()).filter(|&fm| note.get(fm..) == Some(body)) else {
+        return Vec::new();
+    };
+    let Some(spans) = crate::outline::section_heading_spans_from_doc(doc, note) else {
+        return Vec::new();
+    };
+    if !spans.iter().all(|r| r.start >= fm_raw) {
+        return Vec::new();
+    }
+    if !note.contains('\r') {
+        return spans.into_iter().map(|r| r.start - fm_raw..r.end - fm_raw).collect();
+    }
+    let mut to_norm = Vec::with_capacity(note.len() + 1);
+    let bytes = note.as_bytes();
+    let mut n_pos = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        to_norm.push(n_pos);
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            to_norm.push(n_pos);
+            i += 2;
+        } else {
+            i += 1;
+        }
+        n_pos += 1;
+    }
+    to_norm.push(n_pos);
+    let fm_norm = to_norm[fm_raw];
+    spans
+        .into_iter()
+        .filter_map(|r| {
+            let s = *to_norm.get(r.start)?;
+            let e = *to_norm.get(r.end)?;
+            (s >= fm_norm).then_some(s - fm_norm..e - fm_norm)
+        })
+        .collect()
+}
+
+pub(crate) enum FragmentResolution {
+    Exact(String),
+    Ambiguous,
+    Unresolved,
+}
+
+pub(crate) fn is_footnote_anchor_in_counts(ref_counts: &[usize], anchor: &str) -> bool {
+    if let Some(rest) = anchor.strip_prefix("fnref") {
+        let (n_s, occ) = match rest.split_once(':') {
+            Some((n, k)) => match k.parse::<usize>() {
+                Ok(k) => (n, k),
+                Err(_) => return false,
+            },
+            None => (rest, 0),
+        };
+        let Ok(n) = n_s.parse::<usize>() else { return false };
+        return n >= 1 && ref_counts.get(n - 1).is_some_and(|&cnt| occ < cnt);
+    }
+    if let Some(rest) = anchor.strip_prefix("fn") {
+        let Ok(n) = rest.parse::<usize>() else { return false };
+        return n >= 1 && n <= ref_counts.len();
+    }
+    false
+}
+
+pub(crate) fn resolve_exported_fragment(
+    authored_ids: &HashSet<String>,
+    is_footnote: impl Fn(&str) -> bool,
+    table: &crate::slug::HeadingTable,
+    anchor: &str,
+) -> FragmentResolution {
+    if authored_ids.contains(anchor) || is_footnote(anchor) {
+        return FragmentResolution::Exact(anchor.to_string());
+    }
+    if let Some(h) = table.resolve(anchor) {
+        return FragmentResolution::Exact(h.id.clone());
+    }
+    if table.is_ambiguous_legacy(anchor) {
+        return FragmentResolution::Ambiguous;
+    }
+    FragmentResolution::Unresolved
+}
+
+pub(super) fn render_columns(
+    cols: &[(crate::columns::Column, Option<usize>)],
+    ctx: &mut ExportContext<'_>,
+) -> Result<String, ExportError> {
+    let mut out = String::from("<div class=\"columns\">\n");
+    for (col, col_line_base) in cols {
+        if let Some(w) = col.width {
+            out.push_str(&format!("<div class=\"column\" style=\"--share: {w}\">\n"));
+        } else {
+            out.push_str("<div class=\"column\">\n");
+        }
+        let prev_quote = ctx.footnotes.quote_depth;
+        if prev_quote <= crate::quote::MAX_QUOTE_DEPTH {
+            ctx.footnotes.quote_depth = 0;
+        }
+        ctx.footnotes.column_depth += 1;
+        let body = render_nested_markdown(&col.body, *col_line_base, ctx);
+        ctx.footnotes.column_depth -= 1;
+        ctx.footnotes.quote_depth = prev_quote;
+        out.push_str(&body?);
+        out.push_str("</div>\n");
+    }
+    out.push_str("</div>\n");
+    Ok(out)
 }
 
 #[cfg(test)]

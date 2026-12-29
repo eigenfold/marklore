@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::doc::Document;
 use crate::edit::{Step, TextPath};
 use crate::model::{Block, Inline, Marks, RawKind};
-use crate::slug::{for_each_heading_anchor, heading_text};
+use crate::slug::{HeadingTable, heading_text};
 
 /// How explicit anchors (`<a id="..."></a>`) appear in the outline (`outlineAnchors`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,8 +315,17 @@ pub fn section_headings(doc: &Document) -> Vec<(usize, u8, String)> {
 /// note, or `None` when the note does not save back to `src` byte for byte.
 pub fn section_heading_spans(src: &str) -> Option<Vec<std::ops::Range<usize>>> {
     let doc = Document::open(src);
+    section_heading_spans_from_doc(&doc, src)
+}
+
+/// [`section_heading_spans`] reusing an already-opened [`Document`].
+pub(crate) fn section_heading_spans_from_doc(
+    doc: &Document,
+    src: &str,
+) -> Option<Vec<std::ops::Range<usize>>> {
     let (saved, ranges) = doc.save_with_ranges();
-    (saved == src).then(|| section_headings(&doc).into_iter().filter_map(|(b, _, _)| ranges.get(b).cloned()).collect())
+    (saved == src)
+        .then(|| section_headings(doc).into_iter().filter_map(|(b, _, _)| ranges.get(b).cloned()).collect())
 }
 
 /// Extracts outline items including heading backlink counts and `◇` anchored blocks
@@ -327,29 +336,30 @@ pub fn extract_outline_with_anchors(
     block_counts: &HashMap<usize, usize>,
 ) -> Vec<OutlineItem> {
     let title_ix = title_block_index(doc);
-    let mut heading_index = 0usize;
+    let table = HeadingTable::from_doc(doc);
     let mut items = Vec::new();
-    for_each_heading_anchor(doc, |path, level, content, in_fold, id| {
-        let idx = heading_index;
-        heading_index += 1;
-        if !(path.steps.is_empty() && title_ix == Some(path.block)) {
-            items.push(OutlineItem {
-                path: path.clone(),
-                level,
-                depth: 0,
-                label: heading_display_label(content),
-                id,
-                heading_index: idx,
-                in_fold,
-                is_anchor: false,
-                rich: rich_label(content),
-                anchor_math: None,
-                count: 0,
-                is_index_entry: false,
-            });
+    for (idx, h) in table.headings().iter().enumerate() {
+        if h.path.steps.is_empty() && title_ix == Some(h.path.block) {
+            continue;
         }
-        None::<()>
-    });
+        let Some(Block::Heading { content, .. }) = doc.node(&h.path) else {
+            continue;
+        };
+        items.push(OutlineItem {
+            path: h.path.clone(),
+            level: h.level,
+            depth: 0,
+            label: heading_display_label(content),
+            id: h.id.clone(),
+            heading_index: idx,
+            in_fold: h.in_fold,
+            is_anchor: false,
+            rich: rich_label(content),
+            anchor_math: None,
+            count: 0,
+            is_index_entry: false,
+        });
+    }
     if let Some(top) = items.iter().map(|item| item.level).min() {
         for item in &mut items {
             item.depth = (item.level - top) as usize;

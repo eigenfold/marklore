@@ -19,6 +19,8 @@
 //! The container is read as one block kept byte for byte; each column's
 //! Markdown is read on its own for drawing.
 
+use std::ops::Range;
+
 use crate::model::{Block, ColumnBlock};
 use crate::read::parse_blocks;
 use crate::write::write_with;
@@ -354,6 +356,21 @@ impl<'a> Containers<'a> {
             })
             .collect()
     }
+
+    /// `parse_at`, also returning each column body's start byte offset in the scanned text.
+    pub(crate) fn parse_at_with_offsets(&self, from: usize, body_src: &str) -> Option<Vec<(Column, usize)>> {
+        let mut scan = self.0.borrow_mut();
+        let (columns, _, _) = scan.container(from)?;
+        columns
+            .into_iter()
+            .map(|(open, close, width)| {
+                let range = scan.body(open, close);
+                let start = range.start;
+                let body = body_src.get(range)?.to_owned();
+                Some((Column { width, body }, start))
+            })
+            .collect()
+    }
 }
 
 /// The columns of a container that is the whole of `source` (blank lines
@@ -419,6 +436,19 @@ thread_local! {
 
 /// Parses a complete `<div class="columns">` source into an editable `Block::Columns`.
 pub fn parse_block(source: &str) -> Option<Block> {
+    parse_block_inner(source, false).map(|(b, _)| b)
+}
+
+/// Parses a complete `<div class="columns">` source into `Block::Columns` and
+/// returns the source byte span in `source` of each nested `Block::Heading`.
+pub(crate) fn parse_block_with_heading_spans(source: &str) -> Option<(Block, Vec<Option<Range<usize>>>)> {
+    parse_block_inner(source, true)
+}
+
+fn parse_block_inner(
+    source: &str,
+    want_headings: bool,
+) -> Option<(Block, Vec<Option<Range<usize>>>)> {
     if COL_DEPTH.get() >= MAX_COL_DEPTH {
         return None;
     }
@@ -433,18 +463,29 @@ pub fn parse_block(source: &str) -> Option<Block> {
 
     let mut scan = Scan::new(source);
     let columns = scan.whole()?;
+    let mut heading_spans = Vec::new();
     let out = columns
         .into_iter()
         .map(|(open, close, _)| {
             let width = column_open_raw(scan.lines[open].1).flatten();
-            let mut blocks = parse_blocks(&source[scan.body(open, close)]);
+            let body_range = scan.body(open, close);
+            let mut blocks = if want_headings {
+                let (b, spans) =
+                    crate::read::parse_blocks_with_heading_spans(&source[body_range.clone()]);
+                heading_spans.extend(spans.into_iter().map(|opt| {
+                    opt.map(|r| body_range.start + r.start..body_range.start + r.end)
+                }));
+                b
+            } else {
+                parse_blocks(&source[body_range])
+            };
             if blocks.is_empty() {
                 blocks.push(Block::empty_paragraph());
             }
             ColumnBlock { width, blocks }
         })
         .collect();
-    Some(Block::Columns(out))
+    Some((Block::Columns(out), heading_spans))
 }
 
 fn serialize_column_body(blocks: &[Block], escaping: bool) -> String {

@@ -19,7 +19,7 @@ use crate::properties::{
     split_frontmatter_block, split_lines,
 };
 use crate::rawview::missing_summary;
-use crate::slug::{for_each_heading_anchor, heading_slug, heading_text, walk_blocks};
+use crate::slug::{HeadingTable, heading_slug, heading_text, walk_blocks};
 
 /// Default template from `desktop/settings-schema.mjs::DEFAULT_TEMPLATE`.
 pub const DEFAULT_PROPERTY_TEMPLATE: &str = "title: {title}\ncreated: {datetime}\ntags: []";
@@ -470,15 +470,19 @@ pub enum AnchorInsertEffect {
 pub const ANCHOR_ID_MAX_CHARS: usize = 60;
 
 fn resolve_heading_anchor(doc: &Document, target: &TextPath) -> Option<AnchorTarget> {
-    for_each_heading_anchor(doc, |path, _, content, _, id| {
-        (path == target).then(|| {
-            let raw = heading_text(content);
-            let label = crate::index_list::collapse_whitespace(&raw).replace(['[', ']'], "");
-            let label =
-                if label.is_empty() { crate::index_list::collapse_whitespace(&plain(content)).replace(['[', ']'], "") } else { label };
-            AnchorTarget { id, label }
-        })
-    })
+    let table = HeadingTable::from_doc(doc);
+    let h = table.headings().iter().find(|h| &h.path == target)?;
+    let Block::Heading { content, .. } = doc.node(&h.path)? else {
+        return None;
+    };
+    let raw = heading_text(content);
+    let label = crate::index_list::collapse_whitespace(&raw).replace(['[', ']'], "");
+    let label = if label.is_empty() {
+        crate::index_list::collapse_whitespace(&plain(content)).replace(['[', ']'], "")
+    } else {
+        label
+    };
+    Some(AnchorTarget { id: h.id.clone(), label })
 }
 
 fn preceding_anchor_id(doc: &Document, path: &TextPath) -> Option<String> {
@@ -678,10 +682,9 @@ fn collect_inline_anchor_ids(inlines: &[Inline], taken: &mut HashSet<String>) {
 /// (`src/link-here.js::collectRichIds`).
 pub fn collect_taken_anchor_ids(doc: &Document) -> HashSet<String> {
     let mut taken = HashSet::new();
-    for_each_heading_anchor(doc, |_, _, _, _, id| {
-        taken.insert(id);
-        None::<()>
-    });
+    for h in HeadingTable::from_doc(doc).headings() {
+        taken.insert(h.id.clone());
+    }
     walk_blocks(doc, |_, block, _| {
         match block {
             Block::Heading { content, .. } => collect_inline_anchor_ids(content, &mut taken),

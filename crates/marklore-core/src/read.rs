@@ -753,12 +753,29 @@ impl FoldNode {
 }
 
 /// Parses `text` as [`parse_blocks`] and records the source byte span in `text`
-/// of each parsed `Block::Heading` in `for_each_heading` order (`None` for
-/// headings inside reparsed containers such as quotes or columns).
+/// of each parsed `Block::Heading` in `for_each_heading` order (including
+/// headings inside quotes, lists, folds and columns).
 pub(crate) fn parse_blocks_with_heading_spans(text: &str) -> (Vec<Block>, Vec<Option<Range<usize>>>) {
     let mut spans = Vec::new();
     let blocks = parse_blocks_depth_inner(text, 0, Some(&mut spans), None);
     (blocks, spans)
+}
+
+pub(crate) fn parse_blocks_depth_with_spans(
+    text: &str,
+    quote_depth: usize,
+    want_headings: bool,
+    want_folds: bool,
+) -> (Vec<Block>, Vec<Option<Range<usize>>>, Vec<FoldNode>) {
+    let mut spans = Vec::new();
+    let mut folds = Vec::new();
+    let blocks = parse_blocks_depth_inner(
+        text,
+        quote_depth,
+        want_headings.then_some(&mut spans),
+        want_folds.then_some(&mut folds),
+    );
+    (blocks, spans, folds)
 }
 
 pub(crate) fn parse_blocks_depth_with_folds(text: &str, quote_depth: usize) -> (Vec<Block>, Vec<FoldNode>) {
@@ -819,24 +836,19 @@ pub(crate) fn parse_blocks_depth(text: &str, quote_depth: usize) -> Vec<Block> {
     parse_blocks_depth_inner(text, quote_depth, None, None)
 }
 
-fn count_headings_in_block(block: &Block) -> usize {
-    let mut count = 0;
-    crate::slug::for_each_heading_in_block(block, 0, |_, _, _, _| {
-        count += 1;
-        None::<()>
-    });
-    count
-}
-
 fn parse_blocks_depth_inner(
     text: &str,
     quote_depth: usize,
     mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
     mut fold_nodes: Option<&mut Vec<FoldNode>>,
 ) -> Vec<Block> {
-    if let Some(cols) = crate::columns::parse_block(text) {
+    if let Some((cols, cspans)) = if heading_spans.is_some() {
+        crate::columns::parse_block_with_heading_spans(text)
+    } else {
+        crate::columns::parse_block(text).map(|b| (b, Vec::new()))
+    } {
         if let Some(spans) = heading_spans.as_deref_mut() {
-            spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
+            spans.extend(cspans);
         }
         if let Some(folds) = fold_nodes.as_deref_mut() {
             let bodies = crate::columns::Containers::new(text).whole().unwrap_or_default();
@@ -1275,23 +1287,30 @@ fn read_block_into(
         }
         Event::Start(Tag::BlockQuote(_)) if quote_depth < crate::quote::MAX_QUOTE_DEPTH => {
             let start = range.start.min(text.len());
-            let line_start = text[..start].rfind('\n').map_or(0, |k| k + 1);
+            let line_start = text[..start].rfind(['\n', '\r']).map_or(0, |k| k + 1);
             let col_indent = start.saturating_sub(line_start);
             let to = trim_breaks(text, start, range.end.min(text.len()));
-            let children = if let Some(fn_out) = fold_nodes {
-                let (children, mut cf) =
-                    crate::quote::parse_quote_children_with_folds(&text[start..to], col_indent, quote_depth + 1);
+            let want_h = heading_spans.is_some();
+            let want_f = fold_nodes.is_some();
+            let (children, hspans, mut cf) = crate::quote::parse_quote_children_with_spans(
+                &text[start..to],
+                col_indent,
+                quote_depth + 1,
+                want_h,
+                want_f,
+            );
+            if let Some(fn_out) = fold_nodes {
                 for f in &mut cf {
                     f.map_ranges(&|r| start + r.start..start + r.end);
                 }
                 fn_out.push(FoldNode::Quote(cf));
-                children
-            } else {
-                crate::quote::parse_quote_children(&text[start..to], col_indent, quote_depth + 1)
-            };
+            }
             if let Some(spans) = heading_spans {
-                let n: usize = children.iter().map(count_headings_in_block).sum();
-                spans.extend(std::iter::repeat_n(None, n));
+                spans.extend(
+                    hspans
+                        .into_iter()
+                        .map(|opt| opt.map(|r| start + r.start..start + r.end)),
+                );
             }
             out.push(Block::Quote(children));
             next
@@ -1299,10 +1318,18 @@ fn read_block_into(
         Event::Start(Tag::HtmlBlock) => {
             let start = range.start.min(text.len());
             if let Some((end, after)) = cx.container_at(text, events, i)
-                && let Some(cols) = crate::columns::parse_block(&text[start..end])
+                && let Some((cols, cspans)) = if heading_spans.is_some() {
+                    crate::columns::parse_block_with_heading_spans(&text[start..end])
+                } else {
+                    crate::columns::parse_block(&text[start..end]).map(|b| (b, Vec::new()))
+                }
             {
                 if let Some(spans) = heading_spans {
-                    spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
+                    spans.extend(
+                        cspans
+                            .into_iter()
+                            .map(|opt| opt.map(|r| start + r.start..start + r.end)),
+                    );
                 }
                 if let Some(fn_out) = fold_nodes {
                     let bodies = cx

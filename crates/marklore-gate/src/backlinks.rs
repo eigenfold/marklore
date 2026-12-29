@@ -1464,7 +1464,7 @@ impl Editor {
             .collect();
         // An entry can change even when the badge counts stay the same.
         self.stop_backlinks_wait();
-        let anchors = AnchorLookup::new(&self.doc);
+        let anchors = self.anchor_lookup();
         self.backlinks.targets = resolve_backlink_targets(&anchors, &incoming);
         let next_counts: Vec<(usize, usize)> = self
             .backlinks

@@ -748,6 +748,35 @@ pub fn html_has_explicit_anchor(s: &str, anchor: &str) -> bool {
     false
 }
 
+/// Collects every `id` or `name` attribute value from HTML open tags in `s`
+/// in single-pass O(n) time.
+pub fn html_explicit_anchor_ids(s: &str, out: &mut Vec<String>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = s[i..].find('<') else {
+            break;
+        };
+        i += rel;
+        if starts_open_tag(bytes, i) {
+            let Some((gt, _, attrs)) = read_open_tag_header(s, i) else {
+                break;
+            };
+            let _ = visit_attrs(attrs, |name, val| {
+                if (name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name"))
+                    && let Some(v) = val
+                {
+                    out.push(v.to_string());
+                }
+                false
+            });
+            i = gt + 1;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 fn starts_open_tag(bytes: &[u8], lt: usize) -> bool {
     bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic)
 }

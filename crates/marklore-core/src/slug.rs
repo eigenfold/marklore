@@ -1,12 +1,13 @@
-//! Heading anchors (`#some-heading`). Every place that makes one or looks one
-//! up (outline, link picker, "copy link to here", folds, export, the link
-//! index, rename) goes through [`heading_slug`] and [`Slugger`], so a link
-//! made in one resolves in all the others. Port of Electron `desktop/slug.mjs`,
-//! whose anchors are the ones already written in notes. Those that number a
-//! note's headings from its tree walk them with [`for_each_heading`], so they
-//! count the same headings in the same order.
+//! Heading anchors (`#some-heading`). [`HeadingTable`] builds the single
+//! table of a note's headings (document path, full source range and lines,
+//! level, canonical anchor, legacy forms and display text) and resolves links
+//! against it in one fixed order. Port of Electron `desktop/slug.mjs`, whose
+//! anchors are the ones already written in notes.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use crate::doc::Document;
 use crate::edit::{Step, TextPath};
@@ -189,57 +190,406 @@ pub fn for_each_heading<B>(
     doc.blocks.iter().enumerate().find_map(|(ix, entry)| for_each_heading_in_block(&entry.block, ix, &mut f))
 }
 
-/// One heading of a document with its finished, deduplicated anchor id.
+/// One heading of a document with its document path, full source range and
+/// 1-based line span, level, canonical anchor id, duplicate flag, and
+/// display text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeadingAnchor {
+pub struct HeadingInfo {
     pub path: TextPath,
+    pub range: Range<usize>,
+    pub line: u32,
+    pub end_line: u32,
     pub level: u8,
     pub in_fold: bool,
     pub id: String,
     pub duplicate: bool,
+    pub display: String,
 }
 
-/// One heading read from raw Markdown source with its 1-based line and anchor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MarkdownHeading {
-    pub line: u32,
-    pub level: u8,
-    pub id: String,
-    pub label: String,
+/// Statistics recorded when building legacy heading names from a live `Document`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacyBuildStats {
+    pub reparsed_blocks: usize,
 }
 
-/// Result of resolving an anchor against older heading slug rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LegacyHeadingMatch {
-    None,
-    One(TextPath),
-    Ambiguous,
+/// Single table of all headings in a note, shared by outline, copy-link,
+/// export, link index, rename, and the editor window.
+#[derive(Debug, Clone, Default)]
+pub struct HeadingTable {
+    headings: Vec<HeadingInfo>,
+    exact: HashMap<String, usize>,
+    legacy: OnceLock<HashMap<String, Option<usize>>>,
 }
 
-/// Visits every heading of `doc` in [`for_each_heading`] order with its
-/// finished, deduplicated anchor id. Stops at the first `Some`.
-pub fn for_each_heading_anchor<B>(
-    doc: &Document,
-    mut f: impl FnMut(&TextPath, u8, &[Inline], bool, String) -> Option<B>,
-) -> Option<B> {
-    let mut slugger = Slugger::default();
-    for_each_heading(doc, |path, level, content, in_fold| {
-        let id = slugger.next(&heading_text(content));
-        f(path, level, content, in_fold, id)
-    })
+fn block_has_heading(block: &Block) -> bool {
+    match block {
+        Block::Heading { .. } => true,
+        Block::Quote(children) | Block::Details { children, .. } => {
+            children.iter().any(block_has_heading)
+        }
+        Block::List { items, .. } => {
+            items.iter().any(|it| it.blocks.iter().any(block_has_heading))
+        }
+        Block::Columns(cols) => cols.iter().any(|c| c.blocks.iter().any(block_has_heading)),
+        _ => false,
+    }
 }
 
-/// Returns every heading of `doc` in [`for_each_heading`] order with its
-/// finished, deduplicated anchor id and duplicate flag.
-pub fn heading_anchors(doc: &Document) -> Vec<HeadingAnchor> {
-    let mut slugger = Slugger::default();
-    let mut out = Vec::new();
-    for_each_heading(doc, |path, level, content, in_fold| {
-        let (id, duplicate) = slugger.next_repeat(&heading_text(content));
-        out.push(HeadingAnchor { path: path.clone(), level, in_fold, id, duplicate });
-        None::<()>
-    });
+fn heading_display_text(inlines: &[Inline]) -> String {
+    fn push(inlines: &[Inline], out: &mut String) {
+        for i in inlines {
+            match i {
+                Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
+                Inline::Math { tex, .. } => {
+                    out.push('$');
+                    out.push_str(tex);
+                    out.push('$');
+                }
+                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
+                Inline::Raw { source } => {
+                    if source.trim_start().starts_with("![")
+                        && let Some(spec) = crate::images::parse_inline_image(source)
+                    {
+                        out.push_str(&spec.alt);
+                    } else if !source.trim_start().starts_with('<') {
+                        out.push_str(source);
+                    }
+                }
+                Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+            }
+        }
+    }
+    let mut out = String::new();
+    push(inlines, &mut out);
+    crate::index_list::collapse_whitespace(&out)
+}
+
+fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
+    fn push(inlines: &[Inline], out: &mut String) {
+        for i in inlines {
+            match i {
+                Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
+                Inline::Math { tex, .. } => out.push_str(tex),
+                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
+                Inline::Raw { source } => {
+                    if source.trim_start().starts_with("![")
+                        && let Some(spec) = crate::images::parse_inline_image(source)
+                    {
+                        out.push_str(&spec.alt);
+                    }
+                }
+                Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+            }
+        }
+    }
+    let mut out = String::new();
+    push(inlines, &mut out);
     out
+}
+
+fn build_canonical(
+    doc: &Document,
+) -> (Vec<HeadingInfo>, HashMap<String, usize>) {
+    let mut slugger = Slugger::default();
+    let mut headings = Vec::new();
+    let mut exact = HashMap::new();
+    crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+        for_each_heading(doc, |path, level, content, in_fold| {
+            let (id, duplicate) = slugger.next_repeat(&heading_text(content));
+            let display = heading_display_text(content);
+            let idx = headings.len();
+            exact.entry(id.clone()).or_insert(idx);
+            headings.push(HeadingInfo {
+                path: path.clone(),
+                range: 0..0,
+                line: 0,
+                end_line: 0,
+                level,
+                in_fold,
+                id,
+                duplicate,
+                display,
+            });
+            None::<()>
+        });
+    });
+    (headings, exact)
+}
+
+/// Each block's bytes in `src`, the text `doc` was opened from.
+fn opened_ranges(doc: &Document, src: &str) -> Vec<Range<usize>> {
+    let slots = doc.slots();
+    let untouched = doc.editable()
+        && slots.len() == doc.blocks.len()
+        && doc.blocks.iter().zip(slots).enumerate().all(|(ix, (entry, slot))| {
+            entry.origin == Some(ix) && slot.node == entry.block && slot.span.end <= src.len()
+        });
+    if untouched {
+        slots.iter().map(|s| s.span.clone()).collect()
+    } else {
+        crate::srcmap::block_source_ranges(doc, src)
+    }
+}
+
+/// Fills in where each heading stands in `src`, whose blocks take `ranges`.
+/// Returns how many blocks were parsed again for it.
+fn locate_headings(
+    doc: &Document,
+    src: &str,
+    ranges: &[Range<usize>],
+    headings: &mut [HeadingInfo],
+) -> usize {
+    if headings.is_empty() {
+        return 0;
+    }
+    let line_starts: Vec<usize> = crate::properties::line_ranges(src).map(|(r, _)| r.start).collect();
+    let line_of = |byte: usize| -> u32 {
+        line_starts.partition_point(|&s| s <= byte).max(1) as u32
+    };
+    let mut reparsed_blocks = 0usize;
+    let mut head_ix = 0usize;
+    for (ix, (entry, block_range)) in doc.blocks.iter().zip(ranges).enumerate() {
+        if !block_has_heading(&entry.block) {
+            continue;
+        }
+        let block_range = block_range.start.min(src.len())..block_range.end.min(src.len());
+        let block_text = src.get(block_range.clone()).unwrap_or("");
+        let is_top_heading = matches!(entry.block, Block::Heading { .. });
+        let spans: Option<Cow<'_, [Option<Range<usize>>]>> = if is_top_heading {
+            None
+        } else if let Some(cached) = doc.slot_heading_spans_matching(ix, block_text) {
+            Some(Cow::Borrowed(cached))
+        } else {
+            reparsed_blocks += 1;
+            Some(doc.block_heading_spans(ix, block_text))
+        };
+        let mut local_ix = 0usize;
+        while head_ix < headings.len() && headings[head_ix].path.block == ix {
+            let range = if is_top_heading {
+                block_range.clone()
+            } else if let Some(Some(span)) = spans.as_deref().and_then(|s| s.get(local_ix)) {
+                let a = (block_range.start + span.start).min(src.len());
+                let b = (block_range.start + span.end).min(src.len()).max(a);
+                a..b
+            } else {
+                block_range.clone()
+            };
+            let line = line_of(range.start);
+            let end_byte = if range.end > range.start { range.end - 1 } else { range.start };
+            let end_line = line_of(end_byte).max(line);
+            headings[head_ix].range = range;
+            headings[head_ix].line = line;
+            headings[head_ix].end_line = end_line;
+            head_ix += 1;
+            local_ix += 1;
+        }
+    }
+    reparsed_blocks
+}
+
+fn build_legacy(
+    doc: &Document,
+    src: &str,
+    headings: &[HeadingInfo],
+    exact: &HashMap<String, usize>,
+) -> HashMap<String, Option<usize>> {
+    let mut legacy = HashMap::new();
+    let insert = |legacy: &mut HashMap<String, Option<usize>>, key: String, idx: usize| {
+        if exact.contains_key(&key) || exact.contains_key(&key.to_lowercase()) {
+            return;
+        }
+        match legacy.get(&key) {
+            None => {
+                legacy.insert(key, Some(idx));
+            }
+            Some(Some(prev)) if *prev == idx => {}
+            Some(_) => {
+                legacy.insert(key, None);
+            }
+        }
+    };
+    let mut rust_slugger = Slugger::default();
+    let mut export_slugger = Slugger::default();
+    let mut k = 0usize;
+    crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+        for_each_heading(doc, |_, _, content, _| {
+            if k < headings.len() {
+                let old_rust = rust_slugger.number(legacy_heading_slug(&heading_text(content))).0;
+                if old_rust != headings[k].id {
+                    insert(&mut legacy, old_rust, k);
+                }
+                let old_export = export_slugger.next(&heading_text_with_image_alt(content));
+                if old_export != headings[k].id {
+                    insert(&mut legacy, old_export, k);
+                }
+            }
+            k += 1;
+            None::<()>
+        });
+    });
+    for (line, old_raw) in legacy_raw_heading_anchors(src) {
+        let pos = headings.partition_point(|h| h.line <= line);
+        if let Some(idx) = pos.checked_sub(1)
+            && line <= headings[idx].end_line
+            && old_raw != headings[idx].id
+        {
+            insert(&mut legacy, old_raw, idx);
+        }
+    }
+    legacy
+}
+
+fn build_legacy_from_doc(
+    doc: &Document,
+    headings: &[HeadingInfo],
+    exact: &HashMap<String, usize>,
+) -> (HashMap<String, Option<usize>>, LegacyBuildStats) {
+    let (saved, ranges) = doc.save_with_ranges();
+    let mut located = headings.to_vec();
+    let reparsed_blocks = locate_headings(doc, &saved, &ranges, &mut located);
+    (build_legacy(doc, &saved, &located, exact), LegacyBuildStats { reparsed_blocks })
+}
+
+impl HeadingTable {
+    /// Builds the canonical heading table for `doc`. Source ranges and legacy
+    /// names stay unpopulated until [`Self::resolve_in_doc`] needs them.
+    pub fn from_doc(doc: &Document) -> Self {
+        let (headings, exact) = build_canonical(doc);
+        Self { headings, exact, legacy: OnceLock::new() }
+    }
+
+    /// Builds the full heading table (including source ranges, 1-based line
+    /// spans, and legacy names) from `doc` and the full note source `src` it
+    /// was opened from.
+    pub fn from_doc_and_source(doc: &Document, src: &str) -> Self {
+        let (mut headings, exact) = build_canonical(doc);
+        locate_headings(doc, src, &opened_ranges(doc, src), &mut headings);
+        let legacy = OnceLock::from(build_legacy(doc, src, &headings, &exact));
+        Self { headings, exact, legacy }
+    }
+
+    /// Opens the whole note `src` (exactly as the editor opens it) and builds
+    /// its full [`HeadingTable`].
+    pub fn from_markdown(src: &str) -> Self {
+        let doc = Document::open(src);
+        Self::from_doc_and_source(&doc, src)
+    }
+
+    /// All headings in document order.
+    pub fn headings(&self) -> &[HeadingInfo] {
+        &self.headings
+    }
+
+    /// The heading starting on 1-based `line`.
+    pub fn by_line(&self, line: u32) -> Option<&HeadingInfo> {
+        let pos = self.headings.partition_point(|h| h.line < line);
+        self.headings.get(pos).filter(|h| h.line == line)
+    }
+
+    /// Exact canonical anchor match.
+    pub fn resolve_exact(&self, anchor: &str) -> Option<&HeadingInfo> {
+        self.exact.get(anchor).map(|&idx| &self.headings[idx])
+    }
+
+    /// Canonical anchor match ignoring case (an anchor is lower case itself).
+    pub fn resolve_ci(&self, anchor: &str) -> Option<&HeadingInfo> {
+        self.resolve_exact(&anchor.to_lowercase())
+    }
+
+    /// Resolves `anchor` using the single shared priority order:
+    /// 1. exact new anchor;
+    /// 2. new anchor ignoring case;
+    /// 3. exact legacy name (an ambiguous legacy name returns `None` immediately);
+    /// 4. loose comparison (`heading_slug(anchor)` against exact new anchors).
+    ///
+    /// A new anchor always wins over an old name, so an old link whose name now
+    /// belongs to another heading opens that heading. The input is never turned
+    /// into a new slug before legacy names are consulted.
+    fn resolve_with_legacy(
+        &self,
+        anchor: &str,
+        legacy: Option<&HashMap<String, Option<usize>>>,
+    ) -> Option<&HeadingInfo> {
+        if anchor.trim().is_empty() {
+            return None;
+        }
+        if let Some(h) = self.resolve_exact(anchor) {
+            return Some(h);
+        }
+        if let Some(h) = self.resolve_ci(anchor) {
+            return Some(h);
+        }
+        if let Some(map) = legacy
+            && let Some(hit) = map.get(anchor)
+        {
+            return hit.map(|idx| &self.headings[idx]);
+        }
+        let loose = heading_slug(anchor);
+        self.resolve_exact(&loose)
+    }
+
+    /// Resolves `anchor` against this table (legacy names are already loaded
+    /// when built via [`Self::from_markdown`] or [`Self::from_doc_and_source`]).
+    pub fn resolve(&self, anchor: &str) -> Option<&HeadingInfo> {
+        self.resolve_with_legacy(anchor, self.legacy.get())
+    }
+
+    /// Resolves `anchor` against this table, lazily building legacy names from
+    /// `doc` only when exact and case-insensitive canonical matches miss.
+    pub fn resolve_in_doc(&self, doc: &Document, anchor: &str) -> Option<&HeadingInfo> {
+        self.resolve_in_doc_with_stats(doc, anchor).0
+    }
+
+    /// Like [`Self::resolve_in_doc`], also reporting build statistics on the
+    /// call that first initializes the legacy map.
+    pub fn resolve_in_doc_with_stats(
+        &self,
+        doc: &Document,
+        anchor: &str,
+    ) -> (Option<&HeadingInfo>, Option<LegacyBuildStats>) {
+        if anchor.trim().is_empty() {
+            return (None, None);
+        }
+        if let Some(h) = self.resolve_exact(anchor).or_else(|| self.resolve_ci(anchor)) {
+            return (Some(h), None);
+        }
+        let mut built = None;
+        let legacy = self.legacy.get_or_init(|| {
+            let (map, stats) = build_legacy_from_doc(doc, &self.headings, &self.exact);
+            built = Some(stats);
+            map
+        });
+        (self.resolve_with_legacy(anchor, Some(legacy)), built)
+    }
+
+    /// Whether `anchor` names multiple distinct headings under legacy rules
+    /// and is not claimed by any canonical new anchor.
+    pub fn is_ambiguous_legacy(&self, anchor: &str) -> bool {
+        !self.exact.contains_key(anchor)
+            && !self.exact.contains_key(&anchor.to_lowercase())
+            && self
+                .legacy
+                .get()
+                .is_some_and(|m| matches!(m.get(anchor), Some(None)))
+    }
+
+    /// The canonical anchor and every unambiguous legacy name that resolves to
+    /// heading `heading_ix`.
+    pub fn unique_names_for(&self, heading_ix: usize) -> Vec<String> {
+        let Some(h) = self.headings.get(heading_ix) else {
+            return Vec::new();
+        };
+        let mut out = vec![h.id.clone()];
+        if let Some(legacy) = self.legacy.get() {
+            let mut old: Vec<String> = legacy
+                .iter()
+                .filter_map(|(k, v)| (*v == Some(heading_ix)).then(|| k.clone()))
+                .collect();
+            old.sort();
+            out.extend(old);
+        }
+        out
+    }
 }
 
 fn heading_text_of_markdown(raw: &str) -> String {
@@ -294,203 +644,49 @@ impl HeadingLineAnchor {
     }
 }
 
-/// Opens a note body (already behind any YAML front matter) without allowing
-/// a leading `---` or `+++` rule to be re-parsed as YAML front matter.
-pub(crate) fn open_body_doc(body: &str) -> Document {
-    let stripped = body.strip_prefix('\u{feff}').unwrap_or(body);
-    if stripped.starts_with("---") || stripped.starts_with("+++") {
-        let mut buf = String::with_capacity(stripped.len() + 1);
-        buf.push('\n');
-        buf.push_str(stripped);
-        Document::open(&buf)
+/// Parses an ATX heading line (0..=3 leading spaces, 1..=6 `#`, empty or
+/// space/tab after, optional closing `#` preceded by space/tab).
+/// Returns `(level, trimmed_body)`.
+pub(crate) fn parse_atx_line(line: &str) -> Option<(u8, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after = &trimmed[hashes..];
+    if after.is_empty() {
+        return Some((hashes as u8, ""));
+    }
+    if !after.starts_with([' ', '\t']) {
+        return None;
+    }
+    let body = after.trim_matches([' ', '\t']);
+    let no_close = body.trim_end_matches('#');
+    let text = if no_close.len() < body.len()
+        && (no_close.is_empty() || no_close.ends_with([' ', '\t']))
+    {
+        no_close.trim_end_matches([' ', '\t'])
     } else {
-        Document::open(stripped)
-    }
-}
-
-fn strip_nested_markers(mut line: &str) -> &str {
-    while let Some((_, next)) = crate::preview_scan::strip_container_marker(line) {
-        line = next;
-    }
-    line.trim_start_matches([' ', '\t'])
-}
-
-fn find_nested_heading_byte(block_text: &str, from: usize, level: u8) -> Option<(usize, usize)> {
-    let mut lines = Vec::new();
-    let mut pos = from.min(block_text.len());
-    for raw in block_text[pos..].split('\n') {
-        let end = (pos + raw.len() + 1).min(block_text.len());
-        lines.push((pos, raw.trim_end_matches('\r'), end));
-        pos = end;
-    }
-    let mut fence: Option<(u8, usize)> = None;
-    for i in 0..lines.len() {
-        let (at, raw, end) = lines[i];
-        let inner = strip_nested_markers(raw);
-        if let Some((ch, flen)) = fence {
-            if crate::preview_scan::is_closing_fence(inner, ch, flen) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some((ch, flen)) = crate::preview_scan::fence_marker(inner) {
-            fence = Some((ch, flen));
-            continue;
-        }
-        if crate::preview_scan::parse_atx_heading(inner).is_some()
-            && inner.bytes().take_while(|&b| b == b'#').count() == level as usize
-        {
-            return Some((at, end));
-        }
-        if !inner.is_empty() && (level == 1 || level == 2) && i + 1 < lines.len() {
-            let next_inner = strip_nested_markers(lines[i + 1].1);
-            let ch = if level == 1 { '=' } else { '-' };
-            if next_inner.starts_with(ch) && crate::preview_scan::is_setext_underline(next_inner) {
-                return Some((at, lines[i + 1].2));
-            }
-        }
-    }
-    None
-}
-
-fn doc_heading_entries(doc: &Document, line_bias: usize) -> Vec<(TextPath, u32, u8, String, String)> {
-    let (saved, ranges) = doc.save_with_ranges();
-    let line_starts: Vec<usize> = crate::properties::line_ranges(&saved).map(|(line, _)| line.start).collect();
-    let line_of = |byte: usize| -> u32 {
-        line_starts
-            .partition_point(|&s| s <= byte)
-            .saturating_sub(line_bias)
-            .max(1) as u32
+        body
     };
-    let mut slugger = Slugger::default();
-    let mut out = Vec::new();
-    for (ix, entry) in doc.blocks.iter().enumerate() {
-        let Some(range) = ranges.get(ix) else { continue };
-        let block_text = saved.get(range.clone()).unwrap_or("");
-        let spans = if matches!(entry.block, Block::Heading { .. }) {
-            None
-        } else {
-            Some(doc.block_heading_spans(ix, block_text))
-        };
-        let mut h_ix = 0usize;
-        let mut nested_cursor = 0usize;
-        for_each_heading_in_block(&entry.block, ix, |path, level, content, _| {
-            let id = slugger.next(&heading_text(content));
-            let label = crate::index_list::collapse_whitespace(
-                &crate::outline::heading_display_label(content),
-            );
-            let byte_in_doc = if path.steps.is_empty() {
-                range.start
-            } else if let Some(Some(span)) = spans.as_deref().and_then(|s| s.get(h_ix)) {
-                nested_cursor = nested_cursor.max(span.end);
-                range.start + span.start
-            } else if let Some((at, next_at)) = find_nested_heading_byte(block_text, nested_cursor, level) {
-                nested_cursor = next_at;
-                range.start + at
-            } else {
-                range.start
-            };
-            h_ix += 1;
-            out.push((path.clone(), line_of(byte_in_doc), level, id, label));
-            None::<()>
-        });
-    }
-    out
+    Some((hashes as u8, text))
 }
 
-/// Parses `text` (skipping YAML front matter while keeping line numbers intact)
-/// and returns every heading with its 1-based line, level, canonical anchor id,
-/// and collapsed display label.
-pub fn markdown_headings(text: &str) -> Vec<MarkdownHeading> {
-    let norm = if text.contains('\r') {
-        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
+/// Whether `line` is a Setext heading underline (0..=3 leading spaces,
+/// non-empty run of all `=` or all `-`, optional trailing whitespace).
+pub(crate) fn is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let trimmed = trimmed.trim_end();
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
     };
-    let blanked = crate::properties::front_blanked(&norm);
-    let lead = blanked.trim_start_matches('\u{feff}');
-    let (doc, line_bias) = if lead.starts_with("---") || lead.starts_with("+++") {
-        let mut buf = String::with_capacity(blanked.len() + 1);
-        buf.push('\n');
-        buf.push_str(&blanked);
-        (Document::open(&buf), 1usize)
-    } else {
-        (Document::open(&blanked), 0usize)
-    };
-    doc_heading_entries(&doc, line_bias)
-        .into_iter()
-        .map(|(_, line, level, id, label)| MarkdownHeading { line, level, id, label })
-        .collect()
-}
-
-fn markdown_image_alt(raw: &str) -> Option<&str> {
-    let rest = raw.strip_prefix("![")?;
-    let bytes = rest.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => i += 2,
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' if depth > 0 => {
-                depth -= 1;
-                i += 1;
-            }
-            b']' => {
-                if matches!(bytes.get(i + 1), Some(b'(' | b'[')) {
-                    return Some(&rest[..i]);
-                }
-                return None;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn heading_text_with_image_alt(inlines: &[Inline]) -> String {
-    fn push(inlines: &[Inline], out: &mut String) {
-        for i in inlines {
-            match i {
-                Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
-                Inline::Math { tex, .. } => out.push_str(tex),
-                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
-                Inline::Raw { source } => {
-                    if let Some(alt) = markdown_image_alt(source) {
-                        out.push_str(&heading_text_of_markdown(alt));
-                    }
-                }
-                Inline::SoftBreak | Inline::HardBreak => out.push(' '),
-            }
-        }
-    }
-    let mut out = String::new();
-    push(inlines, &mut out);
-    out
-}
-
-/// Resolves `anchor` against older heading slug forms that did not use the
-/// canonical rule: Marklore's old Rust character classes ([`legacy_heading_slug`])
-/// and the old HTML export rule (which included image alt text).
-pub fn find_legacy_heading(doc: &Document, anchor: &str) -> LegacyHeadingMatch {
-    let mut rust_slugger = Slugger::default();
-    let legacy_rust = for_each_heading(doc, |path, _, content, _| {
-        let slug = rust_slugger.number(legacy_heading_slug(&heading_text(content))).0;
-        (slug == anchor).then(|| path.clone())
-    });
-    let mut export_slugger = Slugger::default();
-    let legacy_export = for_each_heading(doc, |path, _, content, _| {
-        let slug = export_slugger.next(&heading_text_with_image_alt(content));
-        (slug == anchor).then(|| path.clone())
-    });
-    match (legacy_rust, legacy_export) {
-        (Some(r), Some(e)) if r != e => LegacyHeadingMatch::Ambiguous,
-        (Some(p), _) | (_, Some(p)) => LegacyHeadingMatch::One(p),
-        (None, None) => LegacyHeadingMatch::None,
-    }
+    (first == b'=' || first == b'-') && trimmed.bytes().all(|b| b == first)
 }
 
 fn legacy_fence_len(line: &str) -> Option<(u8, usize)> {
@@ -506,31 +702,6 @@ fn legacy_fence_len(line: &str) -> Option<(u8, usize)> {
     (count >= 3).then_some((first, count))
 }
 
-fn legacy_atx_text(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let after = &trimmed[hashes..];
-    if after.is_empty() {
-        return Some("");
-    }
-    if !after.starts_with([' ', '\t']) {
-        return None;
-    }
-    let body = after.trim_matches([' ', '\t']);
-    let no_close = body.trim_end_matches('#');
-    if no_close.len() < body.len() && (no_close.is_empty() || no_close.ends_with([' ', '\t'])) {
-        Some(no_close.trim_end_matches([' ', '\t']))
-    } else {
-        Some(body)
-    }
-}
-
 fn legacy_is_listlike(line: &str) -> bool {
     let s = line.trim_start_matches(is_js_space);
     if let Some(r) = s.strip_prefix(['-', '*', '+', '>', '|']) {
@@ -543,6 +714,7 @@ fn legacy_is_listlike(line: &str) -> bool {
             .is_some_and(|r| r.starts_with(is_js_space))
 }
 
+// Historical JS parity: old raw-line link index trimmed with JS `\s` rather than Rust `trim_end`.
 fn legacy_is_setext(line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
@@ -555,15 +727,18 @@ fn legacy_is_setext(line: &str) -> bool {
     (first == b'=' || first == b'-') && trimmed.bytes().all(|b| b == first)
 }
 
-fn legacy_strip_html_tags(raw: &str) -> std::borrow::Cow<'_, str> {
+fn legacy_strip_html_tags(raw: &str) -> Cow<'_, str> {
+    let Some(last_gt) = raw.rfind('>') else {
+        return Cow::Borrowed(raw);
+    };
     let bytes = raw.as_bytes();
-    let has_html = bytes.iter().enumerate().any(|(i, &b)| {
+    let has_html = bytes[..last_gt].iter().enumerate().any(|(i, &b)| {
         b == b'<'
             && bytes.get(i + 1).is_some_and(|&n| n.is_ascii_alphabetic() || n == b'/')
-            && raw[i + 2..].contains('>')
+            && i + 2 <= last_gt
     });
     if !has_html {
-        return std::borrow::Cow::Borrowed(raw);
+        return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -578,16 +753,13 @@ fn legacy_strip_html_tags(raw: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     out.push_str(rest);
-    std::borrow::Cow::Owned(out)
+    Cow::Owned(out)
 }
 
-fn legacy_raw_heading_anchors_inner(body: &str, blank_front: bool) -> Vec<(u32, String)> {
-    let body = if blank_front {
-        crate::properties::front_blanked(body)
-    } else {
-        std::borrow::Cow::Borrowed(body)
-    };
-    let lines = crate::properties::split_lines(&body);
+fn legacy_raw_heading_anchors(src: &str) -> Vec<(u32, String)> {
+    let blanked = crate::properties::front_blanked(src);
+    let body = blanked.strip_prefix('\u{feff}').unwrap_or(&blanked);
+    let lines = crate::properties::split_lines(body);
     let n = lines.len();
     let mut code = vec![false; n];
     let mut fence: Option<(u8, usize)> = None;
@@ -617,7 +789,7 @@ fn legacy_raw_heading_anchors_inner(body: &str, blank_front: bool) -> Vec<(u32, 
             continue;
         }
         let line = lines[i];
-        let atx = legacy_atx_text(line);
+        let atx = parse_atx_line(line).map(|(_, t)| t);
         let setext = atx.is_none()
             && i + 1 < n
             && !code[i + 1]
@@ -634,95 +806,6 @@ fn legacy_raw_heading_anchors_inner(body: &str, blank_front: bool) -> Vec<(u32, 
         i += 1;
     }
     out
-}
-
-/// Returns `(line_1based, slug)` pairs as the older raw-line link index computed
-/// them, so links written from that index still resolve.
-pub fn legacy_raw_heading_anchors(body: &str) -> Vec<(u32, String)> {
-    legacy_raw_heading_anchors_inner(body, true)
-}
-
-/// Lookup table from canonical and unambiguous legacy heading anchors to the
-/// canonical anchor id emitted on the exported page.
-#[derive(Debug, Clone, Default)]
-pub struct HeadingAnchorMap {
-    exact: HashSet<String>,
-    ci: HashMap<String, String>,
-    legacy: HashMap<String, Option<String>>,
-}
-
-impl HeadingAnchorMap {
-    fn insert_legacy(legacy: &mut HashMap<String, Option<String>>, key: String, target: &str) {
-        match legacy.get(&key) {
-            None => {
-                legacy.insert(key, Some(target.to_string()));
-            }
-            Some(Some(prev)) if prev == target => {}
-            Some(_) => {
-                legacy.insert(key, None);
-            }
-        }
-    }
-
-    /// Builds the lookup map for `doc` (parsed from `body_src`, which lies
-    /// behind any YAML front matter).
-    pub fn build(doc: &Document, body_src: &str) -> Self {
-        let stripped = body_src.strip_prefix('\u{feff}').unwrap_or(body_src);
-        let line_bias = usize::from(stripped.starts_with("---") || stripped.starts_with("+++"));
-        let entries = doc_heading_entries(doc, line_bias);
-        let mut exact = HashSet::with_capacity(entries.len());
-        let mut ci = HashMap::with_capacity(entries.len());
-        let mut by_line = HashMap::with_capacity(entries.len());
-        let mut canonical_ids = Vec::with_capacity(entries.len());
-        for (_, line, _, id, _) in entries {
-            exact.insert(id.clone());
-            ci.entry(id.to_ascii_lowercase()).or_insert_with(|| id.clone());
-            by_line.entry(line).or_insert_with(|| id.clone());
-            canonical_ids.push(id);
-        }
-        let mut legacy = HashMap::new();
-        let mut rust_slugger = Slugger::default();
-        let mut export_slugger = Slugger::default();
-        let mut k = 0usize;
-        for_each_heading(doc, |_, _, content, _| {
-            if let Some(target) = canonical_ids.get(k) {
-                let old_rust = rust_slugger.number(legacy_heading_slug(&heading_text(content))).0;
-                if old_rust != *target {
-                    Self::insert_legacy(&mut legacy, old_rust, target);
-                }
-                let old_export = export_slugger.next(&heading_text_with_image_alt(content));
-                if old_export != *target {
-                    Self::insert_legacy(&mut legacy, old_export, target);
-                }
-            }
-            k += 1;
-            None::<()>
-        });
-        for (line, old_raw) in legacy_raw_heading_anchors_inner(body_src, false) {
-            if let Some(target) = by_line.get(&line)
-                && old_raw != *target
-            {
-                Self::insert_legacy(&mut legacy, old_raw, target);
-            }
-        }
-        Self { exact, ci, legacy }
-    }
-
-    /// Resolves `anchor` to the page's canonical heading id, accepting canonical
-    /// exact, ASCII case-insensitive, slugged, and unambiguous legacy forms.
-    pub fn resolve(&self, anchor: &str) -> Option<&str> {
-        if let Some(id) = self.exact.get(anchor) {
-            return Some(id.as_str());
-        }
-        if let Some(id) = self.ci.get(&anchor.to_ascii_lowercase()) {
-            return Some(id.as_str());
-        }
-        let slug = heading_slug(anchor);
-        if let Some(id) = self.exact.get(&slug) {
-            return Some(id.as_str());
-        }
-        self.legacy.get(anchor).and_then(Option::as_deref)
-    }
 }
 
 /// Headings (inline Markdown) and the slugs they must get, in order in one

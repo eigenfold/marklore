@@ -237,33 +237,12 @@ pub(super) fn is_not_setext_start(line: &str) -> bool {
 }
 
 pub(super) fn parse_atx1(line: &str) -> Option<(&str, String)> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'#') || bytes.get(i + 1) == Some(&b'#') {
+    let (level, text) = crate::slug::parse_atx_line(line)?;
+    if level != 1 {
         return None;
     }
-    let lead = &line[..i + 1];
-    let mut rest = line[i + 1..].trim_end_matches([' ', '\t']);
-    if !rest.is_empty() {
-        let first = rest.as_bytes()[0];
-        if first != b' ' && first != b'\t' {
-            return None;
-        }
-        rest = rest.trim_start_matches([' ', '\t']);
-    }
-    // Optional closing `#` sequence preceded by space/tab.
-    let without_hashes = rest.trim_end_matches('#');
-    if without_hashes.len() < rest.len() {
-        if without_hashes.is_empty() {
-            rest = "";
-        } else if without_hashes.ends_with([' ', '\t']) {
-            rest = without_hashes.trim_end_matches([' ', '\t']);
-        }
-    }
-    Some((lead, rest.trim().to_string()))
+    let i = line.bytes().take(4).take_while(|&b| b == b' ').count();
+    Some((&line[..i + 1], text.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +318,70 @@ pub fn heading_text(name: &str) -> String {
 
 pub fn heading_anchor(raw: &str) -> String {
     heading_anchor_of_markdown(raw)
+}
+
+/// Replaces `text`'s leading heading line with `raw_heading` verbatim, keeping
+/// BOM, front matter, reference definitions, and all other lines intact.
+pub(crate) fn replace_leading_heading_raw(text: &str, raw_heading: &str) -> String {
+    let Some(found) = leading_heading(text) else {
+        return text.to_string();
+    };
+    let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+    let body = &text[bom.len()..];
+    let Some((range, _)) = crate::properties::line_ranges(body).nth(found.line) else {
+        return text.to_string();
+    };
+    let line = &body[range.clone()];
+    let replacement = if found.setext {
+        let lead_spaces: String = line.chars().take_while(|&c| c == ' ').collect();
+        format!("{lead_spaces}{raw_heading}")
+    } else if let Some((lead, _)) = parse_atx1(line) {
+        format!("{lead} {raw_heading}")
+    } else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    out.push_str(bom);
+    out.push_str(&body[..range.start]);
+    out.push_str(&replacement);
+    out.push_str(&body[range.end..]);
+    out
+}
+
+/// Computes `AnchorMove`s for every name that uniquely resolved to the leading
+/// heading in `before_text` (canonical and legacy) pointing to the new
+/// canonical anchor of the leading heading in `after_text`.
+pub(crate) fn leading_heading_anchor_moves(
+    before_text: &str,
+    after_text: &str,
+    target_file: &str,
+) -> Vec<super::AnchorMove> {
+    let (Some(before_h), Some(after_h)) = (leading_heading(before_text), leading_heading(after_text)) else {
+        return Vec::new();
+    };
+    if before_h.raw == after_h.raw {
+        return Vec::new();
+    }
+    let before_table = crate::slug::HeadingTable::from_markdown(before_text);
+    let after_table = crate::slug::HeadingTable::from_markdown(after_text);
+    let before_line = before_h.line as u32 + 1;
+    let after_line = after_h.line as u32 + 1;
+    let Some(before_ix) = before_table.headings().iter().position(|h| h.line == before_line) else {
+        return Vec::new();
+    };
+    let Some(to) = after_table.by_line(after_line).map(|h| h.id.clone()) else {
+        return Vec::new();
+    };
+    before_table
+        .unique_names_for(before_ix)
+        .into_iter()
+        .filter(|from| *from != to)
+        .map(|from| super::AnchorMove {
+            file: target_file.to_string(),
+            from,
+            to: to.clone(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

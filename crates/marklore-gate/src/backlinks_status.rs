@@ -79,7 +79,7 @@ pub(super) fn link_probe(store: &Store, from: &Path, href: &str) -> Option<LinkP
         frag
     };
     let indexed = (!anchor.is_empty())
-        .then(|| store.get(&file.to_string_lossy()).map(|n| n.anchors.iter().any(|a| a.id == anchor)))
+        .then(|| store.get(&file.to_string_lossy()).map(|n| n.has_anchor(&anchor)))
         .flatten();
     Some(LinkProbe { href: href.to_string(), file, anchor, indexed })
 }
@@ -103,7 +103,7 @@ impl LinkProbe {
         if let Ok(text) = marklore_core::library::read_text_capped(&self.file) {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             let parsed = marklore_index::parse::parse_note(text, &self.file.to_string_lossy());
-            return if parsed.anchors.iter().any(|a| a.id == self.anchor) {
+            return if parsed.has_anchor(&self.anchor) {
                 LinkStatus::Ok
             } else {
                 LinkStatus::MissingAnchor

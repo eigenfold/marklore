@@ -260,42 +260,11 @@ fn nested_atx_heading(line: &str) -> bool {
 
 /// The text of an ATX heading line, closing `#` left out.
 pub(crate) fn parse_atx_heading(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let after = &trimmed[hashes..];
-    if !after.is_empty() && !after.starts_with([' ', '\t']) {
-        return None;
-    }
-    let content = after.trim();
-    // Strip optional CommonMark closing `#` sequence preceded by whitespace.
-    let no_close = content.trim_end_matches('#');
-    let text = if no_close.len() < content.len()
-        && (no_close.is_empty() || no_close.ends_with([' ', '\t']))
-    {
-        no_close.trim()
-    } else {
-        content
-    };
-    Some(text)
+    crate::slug::parse_atx_line(line).map(|(_, text)| text)
 }
 
 pub(crate) fn is_setext_underline(line: &str) -> bool {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return false;
-    }
-    let trimmed = trimmed.trim_end();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let first = trimmed.as_bytes()[0];
-    (first == b'=' || first == b'-') && trimmed.bytes().all(|b| b == first)
+    crate::slug::is_setext_underline(line)
 }
 
 /// Whether `s` might hold a Markdown reference link (`[foo]`, `[foo][bar]`),

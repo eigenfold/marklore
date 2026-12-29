@@ -4,16 +4,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::backlinks::{MAX_DIRS, is_note_file, note_stem, path_key};
 use crate::backups::sha256_hex;
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportDestination,
-    ExportError, FmTitleMode, FootnoteState, FormulaRenderer, HeadingEntry, LinkAction,
-    MAX_EXPORT_BYTES, build_export_css, build_toc_with_title, collect_used_text,
-    escape_html, render_markdown_body, render_properties_card,
-    render_properties_card_with_title_mode, validate_css,
+    ExportError, FmTitleMode, FootnoteState, FormulaRenderer, FragmentResolution, HeadingEntry,
+    LinkAction, MAX_EXPORT_BYTES, build_export_css, build_toc_with_title, collect_used_text,
+    escape_html, is_footnote_anchor_in_counts, render_markdown_body, render_properties_card,
+    render_properties_card_with_title_mode, resolve_exported_fragment, unmask, validate_css,
+    with_export_events,
 };
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
@@ -979,9 +981,10 @@ pub(crate) fn stage_html_folder_with_assets(
         if let PlanItem::Note(n) = item {
             note_seq += 1;
             let mut pre: PrescannedNote = prescan_note(n, note_seq, open_drafts)?;
-            // Drop markdown from Pass 1 immediately to keep RAM bounded on large trees.
+            // Drop markdown and parsed doc from Pass 1 immediately to keep RAM bounded on large trees.
             pre.markdown = String::new();
             pre.prefix = String::new();
+            pre.doc = None;
             let idx = notes_meta.len();
             if let Some(ref p) = n.path {
                 in_set_notes.insert(path_key(p), idx);
@@ -1085,13 +1088,17 @@ pub(crate) fn stage_html_folder_with_assets(
         };
 
         assets.set_note_prefix("");
+        let doc = crate::Document::open(&markdown);
+        let section_spans =
+            crate::export::body_section_spans_from_doc(&note_opts, &doc, &markdown, rest_src);
         let mut ctx = ExportContext {
             opts: &note_opts,
             formulas,
             highlighter,
             assets,
-            heading_anchors: Vec::new().into_iter(),
-            own_anchor_lookup: None,
+            heading_table: Some(Arc::clone(&meta.stub.heading_table)),
+            body_line_base: crate::properties::front_lines(&markdown),
+            note_doc: Some(doc),
             own_authored_ids: HashSet::new(),
             headings: Vec::new(),
             warnings: std::mem::take(&mut warnings),
@@ -1116,7 +1123,7 @@ pub(crate) fn stage_html_folder_with_assets(
             max_html_bytes: MAX_EXPORT_BYTES,
             note_label: Some(meta.note.title.clone()),
             left_out_closers: Vec::new(),
-            section_spans: crate::export::body_section_spans(&note_opts, &markdown, rest_src),
+            section_spans,
         };
 
         let body_html = render_markdown_body(rest_src, &mut ctx)?;
@@ -1214,6 +1221,22 @@ pub(crate) fn stage_html_folder_with_assets(
         let mut nav_html = String::new();
         let article_html = if let Some((idx_path, idx_md)) = idx_source {
             let (front, rest_src) = (split_front(&idx_md), behind_front(&idx_md));
+            let idx_doc = crate::Document::open(&idx_md);
+            let idx_table = Arc::new(crate::slug::HeadingTable::from_doc_and_source(&idx_doc, &idx_md));
+            let idx_fn_counts: Vec<usize> = crate::footnotes::FootnoteIndex::build(&idx_doc)
+                .entries
+                .iter()
+                .map(|e| e.refs.len())
+                .collect();
+            let idx_authored_ids = with_export_events(rest_src, |prep, events| {
+                let mut ids = HashSet::new();
+                for (ev, _) in events {
+                    if let pulldown_cmark::Event::Html(h) | pulldown_cmark::Event::InlineHtml(h) = ev {
+                        super::collect_authored_ids_from_html(&unmask(h, prep.marker), &mut ids);
+                    }
+                }
+                ids
+            });
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
                 let link = LinkTarget::read(raw_href);
@@ -1221,6 +1244,17 @@ pub(crate) fn stage_html_folder_with_assets(
                     return LinkAction::Keep(raw_href.to_string());
                 }
                 if link.place == Place::Own {
+                    let trimmed = link.anchor.as_deref().unwrap_or_default().trim();
+                    if !trimmed.is_empty()
+                        && let FragmentResolution::Exact(id) = resolve_exported_fragment(
+                            &idx_authored_ids,
+                            |a| is_footnote_anchor_in_counts(&idx_fn_counts, a),
+                            &idx_table,
+                            trimmed,
+                        )
+                    {
+                        return LinkAction::Keep(format!("#{id}"));
+                    }
                     return LinkAction::Keep(LinkTarget::address(raw_href).to_string());
                 }
                 let keys = resolve_local_target_keys(cur_idx_path, &link);
@@ -1255,13 +1289,16 @@ pub(crate) fn stage_html_folder_with_assets(
                 media_state.store(bytes, orig_name, mime)
             };
             assets.set_note_prefix("");
+            let idx_section_spans =
+                crate::export::body_section_spans_from_doc(&idx_opts, &idx_doc, &idx_md, rest_src);
             let mut ctx = ExportContext {
                 opts: &idx_opts,
                 formulas,
                 highlighter,
                 assets,
-                heading_anchors: Vec::new().into_iter(),
-                own_anchor_lookup: None,
+                heading_table: Some(Arc::clone(&idx_table)),
+                body_line_base: crate::properties::front_lines(&idx_md),
+                note_doc: Some(idx_doc),
                 own_authored_ids: HashSet::new(),
                 headings: Vec::new(),
                 warnings: std::mem::take(&mut warnings),
@@ -1286,7 +1323,7 @@ pub(crate) fn stage_html_folder_with_assets(
                 max_html_bytes: MAX_EXPORT_BYTES,
                 note_label: Some(fm.title.clone()),
                 left_out_closers: Vec::new(),
-                section_spans: crate::export::body_section_spans(&idx_opts, &idx_md, rest_src),
+                section_spans: idx_section_spans,
             };
             let body_html = render_markdown_body(rest_src, &mut ctx)?;
             unique_image_reads = ctx.unique_image_reads;

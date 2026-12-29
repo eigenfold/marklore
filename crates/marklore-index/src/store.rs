@@ -132,9 +132,17 @@ pub struct Note {
     pub links: Vec<Link>,
     pub link_keys: Vec<String>,
     pub anchors: Vec<Anchor>,
+    pub heading_table: marklore_core::slug::HeadingTable,
 }
 
 impl Note {
+    /// Whether `anchor` resolves to an explicit anchor or heading (canonical
+    /// or unambiguous legacy) in this note.
+    pub fn has_anchor(&self, anchor: &str) -> bool {
+        self.anchors.iter().any(|a| !a.heading_kind && a.id == anchor)
+            || self.heading_table.resolve(anchor).is_some()
+    }
+
     /// Builds an in-memory indexed note holding its text (used by synthetic unit tests).
     pub fn new(path: &str, mtime: f64, text: String) -> Note {
         let text = text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text);
@@ -159,6 +167,7 @@ impl Note {
             link_keys: parsed.links.iter().map(|l| path_key(&l.target)).collect(),
             links: parsed.links,
             anchors: parsed.anchors,
+            heading_table: parsed.heading_table,
         }
     }
 
@@ -186,6 +195,7 @@ impl Note {
             link_keys: parsed.links.iter().map(|l| path_key(&l.target)).collect(),
             links: parsed.links,
             anchors: parsed.anchors,
+            heading_table: parsed.heading_table,
         }
     }
 
@@ -211,6 +221,7 @@ impl Note {
             links: Vec::new(),
             link_keys: Vec::new(),
             anchors: Vec::new(),
+            heading_table: marklore_core::slug::HeadingTable::default(),
         }
     }
 
@@ -236,6 +247,7 @@ impl Note {
             links: Vec::new(),
             link_keys: Vec::new(),
             anchors: Vec::new(),
+            heading_table: marklore_core::slug::HeadingTable::default(),
         }
     }
 

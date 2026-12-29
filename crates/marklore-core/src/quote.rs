@@ -22,14 +22,15 @@ fn strip_col_indent(source: &str, col_indent: usize) -> String {
         return source.to_string();
     }
     let mut out = String::with_capacity(source.len());
-    for (idx, line) in source.split('\n').enumerate() {
+    for (idx, (r, next)) in crate::properties::line_ranges(source).enumerate() {
+        let line = &source[r.clone()];
         if idx > 0 {
-            out.push('\n');
             let spaces = line.bytes().take(col_indent).take_while(|&b| b == b' ').count();
             out.push_str(&line[spaces..]);
         } else {
             out.push_str(line);
         }
+        out.push_str(&source[r.end..next]);
     }
     out
 }
@@ -37,11 +38,11 @@ fn strip_col_indent(source: &str, col_indent: usize) -> String {
 /// Strips one CommonMark blockquote prefix layer (`<= 3` spaces, `>`, optional space/tab).
 fn strip_quote_layer(source: &str) -> String {
     let mut inner = String::new();
-    for (idx, line) in source.split('\n').enumerate() {
+    for (idx, (r, _next)) in crate::properties::line_ranges(source).enumerate() {
         if idx > 0 {
             inner.push('\n');
         }
-        let line = line.strip_suffix('\r').unwrap_or(line);
+        let line = &source[r];
         let trimmed = line.trim_start_matches(' ');
         let indent = line.len() - trimmed.len();
         if indent <= 3 {
@@ -76,18 +77,22 @@ pub fn quote_inner(raw: &str, col_indent: usize) -> String {
 
 /// For every byte of `inner`, and for its end, the byte it stands at when `raw`
 /// stands at `start`. Each line of `inner` is the end of that line of `raw`,
-/// with its `\r` or without, as [`quote_inner`] gives them.
+/// handling CRLF, lone CR and LF via [`crate::properties::line_ranges`].
 pub fn quote_places(raw: &str, inner: &str, start: usize) -> Vec<usize> {
     let mut places = Vec::with_capacity(inner.len() + 1);
-    let mut line_start = start;
-    for (outer, line) in raw.split('\n').zip(inner.split('\n')) {
-        let kept = if line.ends_with('\r') { outer } else { outer.strip_suffix('\r').unwrap_or(outer) };
-        let end = line_start + kept.len();
+    for ((outer_r, outer_next), (inner_r, inner_next)) in
+        crate::properties::line_ranges(raw).zip(crate::properties::line_ranges(inner))
+    {
+        let outer_start = start + outer_r.start;
+        let outer_end = start + outer_r.end;
+        let inner_len = inner_r.len();
         // Only the start of a line was taken away, so both end together.
-        places.extend((0..line.len()).map(|i| (end + i).saturating_sub(line.len()).max(line_start)));
-        line_start += outer.len() + 1;
-        places.push(line_start - 1);
+        places.extend((0..inner_len).map(|i| (outer_end + i).saturating_sub(inner_len).max(outer_start)));
+        // So do the line endings: the `\n` read for a CRLF is its last byte.
+        let ending = inner_next - inner_r.end;
+        places.extend((0..ending).map(|k| (start + outer_next + k).saturating_sub(ending).max(outer_end)));
     }
+    places.push(start + raw.len());
     places
 }
 
@@ -95,7 +100,10 @@ pub fn quote_places(raw: &str, inner: &str, start: usize) -> Vec<usize> {
 /// any prefix skipped on the next line.
 pub fn quote_range(places: &[usize], r: Range<usize>) -> Option<Range<usize>> {
     let start = *places.get(r.start)?;
-    let last = r.end.saturating_sub(1).max(r.start);
+    if r.start == r.end {
+        return Some(start..start);
+    }
+    let last = r.end - 1;
     let end = places.get(last).map_or(start, |p| p + 1);
     Some(start..end.max(start))
 }
@@ -112,7 +120,7 @@ pub fn raw_quote_path(doc: &Document, block: usize) -> TextPath {
 
 /// Parses a blockquote's raw Markdown slice into its inner `Block` children.
 pub fn parse_quote_children(raw: &str, col_indent: usize, next_depth: usize) -> Vec<Block> {
-    parse_quote_children_inner(raw, col_indent, next_depth, false).0
+    parse_quote_children_inner(raw, col_indent, next_depth, false, false).0
 }
 
 pub(crate) fn parse_quote_children_with_folds(
@@ -120,33 +128,46 @@ pub(crate) fn parse_quote_children_with_folds(
     col_indent: usize,
     next_depth: usize,
 ) -> (Vec<Block>, Vec<crate::read::FoldNode>) {
-    parse_quote_children_inner(raw, col_indent, next_depth, true)
+    let (blocks, _, folds) = parse_quote_children_inner(raw, col_indent, next_depth, false, true);
+    (blocks, folds)
+}
+
+pub(crate) fn parse_quote_children_with_spans(
+    raw: &str,
+    col_indent: usize,
+    next_depth: usize,
+    want_headings: bool,
+    want_folds: bool,
+) -> (Vec<Block>, Vec<Option<Range<usize>>>, Vec<crate::read::FoldNode>) {
+    parse_quote_children_inner(raw, col_indent, next_depth, want_headings, want_folds)
 }
 
 fn parse_quote_children_inner(
     raw: &str,
     col_indent: usize,
     next_depth: usize,
+    want_headings: bool,
     want_folds: bool,
-) -> (Vec<Block>, Vec<crate::read::FoldNode>) {
+) -> (Vec<Block>, Vec<Option<Range<usize>>>, Vec<crate::read::FoldNode>) {
     let inner = quote_inner(raw, col_indent);
     if inner.trim().is_empty() {
         let b = vec![Block::Paragraph(Vec::new())];
         let f = if want_folds { vec![crate::read::FoldNode::None] } else { Vec::new() };
-        return (b, f);
+        return (b, Vec::new(), f);
     }
     let spans = split(&inner);
     if spans.is_empty() {
         let b = vec![Block::Paragraph(Vec::new())];
         let f = if want_folds { vec![crate::read::FoldNode::None] } else { Vec::new() };
-        return (b, f);
+        return (b, Vec::new(), f);
     }
-    let places = want_folds.then(|| quote_places(raw, &inner, 0));
+    let places = (want_headings || want_folds).then(|| quote_places(raw, &inner, 0));
     let map_span = |r: Range<usize>| -> Range<usize> {
         let Some(pl) = places.as_deref() else { return r };
         quote_range(pl, r).unwrap_or(0..0)
     };
     let mut out = Vec::new();
+    let mut heading_spans = Vec::new();
     let mut folds = Vec::new();
     for s in spans {
         let text = &inner[s.from..s.to];
@@ -167,16 +188,26 @@ fn parse_quote_children_inner(
                 out.push(Block::raw(text, kind));
             }
             None => {
-                if want_folds {
-                    let (b, mut bf) = crate::read::parse_blocks_depth_with_folds(text, next_depth);
+                if want_headings || want_folds {
+                    let (b, bh, mut bf) =
+                        crate::read::parse_blocks_depth_with_spans(text, next_depth, want_headings, want_folds);
                     if b.is_empty() {
                         out.push(Block::raw(text, RawKind::Other));
-                        folds.push(crate::read::FoldNode::None);
-                    } else {
-                        for f in &mut bf {
-                            f.map_ranges(&|r| map_span(s.from + r.start..s.from + r.end));
+                        if want_folds {
+                            folds.push(crate::read::FoldNode::None);
                         }
-                        folds.extend(bf);
+                    } else {
+                        if want_headings {
+                            heading_spans.extend(bh.into_iter().map(|opt| {
+                                opt.map(|r| map_span(s.from + r.start..s.from + r.end))
+                            }));
+                        }
+                        if want_folds {
+                            for f in &mut bf {
+                                f.map_ranges(&|r| map_span(s.from + r.start..s.from + r.end));
+                            }
+                            folds.extend(bf);
+                        }
                         out.extend(b);
                     }
                 } else {
@@ -196,7 +227,7 @@ fn parse_quote_children_inner(
             folds.push(crate::read::FoldNode::None);
         }
     }
-    (out, folds)
+    (out, heading_spans, folds)
 }
 
 // ---------------------------------------------------------------------------
@@ -924,5 +955,15 @@ mod tests {
             doc.insert_text(&Caret { path: in_path, at: 5 }, "!");
             assert_eq!(doc.save(), "> - a!\n>   > inner!\n>\n> _rest_\n".replace('\n', eol));
         }
+    }
+
+    #[test]
+    fn a_line_ending_stands_where_the_whole_ending_ends() {
+        let raw = "> ab\r\n> c\r\n";
+        let places = quote_places(raw, "ab\nc\n", 0);
+        assert_eq!(places, [2, 3, 5, 8, 10, 11]);
+        // The first line with its ending, all of it.
+        assert_eq!(quote_range(&places, 0..3), Some(2..6));
+        assert_eq!(quote_places(raw, "ab\r\nc\r\n", 0), [2, 3, 4, 5, 8, 9, 10, 11]);
     }
 }

@@ -761,6 +761,57 @@ mod suite {
         assert_eq!(next_backlink_selection(Some(0), true, 3), Some(1));
         assert_eq!(next_backlink_selection(Some(2), true, 3), Some(2));
     }
+
+    #[test]
+    fn cross_note_dead_link_check_uses_shared_heading_rules() {
+        let dir = std::env::temp_dir().join(format!("marklore-cross-note-anchors-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target_md = concat!(
+            "## See [Foo](bar.md)\n\n",
+            "## P ![Q](x.png)\n\n",
+            "## [S](x) ![Logo]\n\n",
+            "## हनद\n\n",
+            "## हिन्दी\n\n",
+            "## ΚΟΣΜΟΣ\n\n",
+            "## ΚΟΣΜΟ**Σ**\n\n",
+            "[Logo]: logo.png\n",
+        );
+        let from_path = dir.join("from.md");
+        let target_path = dir.join("target.md");
+        fs::write(&from_path, "# From\n").unwrap();
+        fs::write(&target_path, target_md).unwrap();
+
+        let mut store = Store::default();
+        let loaded = read_note(&target_path.to_string_lossy(), true, None);
+        store.apply(vec![loaded]);
+
+        let empty = Store::default();
+        for st in [&store, &empty] {
+            for ok_frag in ["see-foobarmd", "p-q", "s-logo", "हिन्दी"] {
+                let href = format!("target.md#{ok_frag}");
+                assert_eq!(
+                    store_link_status(st, &from_path, &href),
+                    LinkStatus::Ok,
+                    "expected Ok for {href}"
+                );
+            }
+            for bad_frag in ["κοσμοσ", "missing"] {
+                let href = format!("target.md#{bad_frag}");
+                assert_eq!(
+                    store_link_status(st, &from_path, &href),
+                    LinkStatus::MissingAnchor,
+                    "expected MissingAnchor for {href}"
+                );
+            }
+        }
+        // Completion offers canonical new anchors only.
+        let targets = store_link_targets(&store, &from_path);
+        let target_note = targets.iter().find(|t| t.name == "target.md").unwrap();
+        let picker_ids: Vec<&str> = target_note.anchors.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(picker_ids, vec!["see-foo", "p", "s", "हनद", "हनद-1", "κοσμος", "κοσμος-1"]);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 /// Render does no disk I/O: the backlinks sync render calls checks links to

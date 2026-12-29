@@ -1,7 +1,7 @@
 //! Editor link resolution, Ctrl+click opening, same-note heading scroll, and
 //! delayed hover tooltips matching the Marklore Electron editor.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -11,14 +11,11 @@ use gpui::{
     AnyElement, App, Bounds, Context, MouseMoveEvent, Pixels, Point,
     Subscription, Task, Window, px,
 };
-use marklore_core::edit::{Step, TextPath, block_at};
+use marklore_core::edit::{Step, TextPath};
 use marklore_core::i18n::{t, tf};
 use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::model::plain;
-use marklore_core::slug::{
-    LegacyHeadingMatch, find_legacy_heading, for_each_heading, heading_anchors, heading_text,
-    legacy_raw_heading_anchors, walk_blocks,
-};
+use marklore_core::slug::{HeadingTable, heading_text, walk_blocks};
 use marklore_core::treeops::is_markdown_path;
 use marklore_core::{Block, Document, Inline, RawKind};
 
@@ -422,271 +419,148 @@ pub(crate) fn resolve_target(base_file: &Path, link: LinkTarget) -> ResolvedLink
     }
 }
 
-fn inlines_have_explicit_anchor(inlines: &[Inline], anchor: &str) -> bool {
-    inlines.iter().any(|i| match i {
-        Inline::Raw { source } => marklore_core::rawview::html_has_explicit_anchor(source, anchor),
-        Inline::Link { children, .. } | Inline::Html { children, .. } => {
-            inlines_have_explicit_anchor(children, anchor)
-        }
-        _ => false,
-    })
-}
-
-/// A heading's label in link tooltips and backlink groups: its text with
-/// whitespace collapsed, or its plain text when that is empty.
-fn heading_label(content: &[Inline], text: &str) -> String {
-    let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if label.is_empty() { plain(content) } else { label }
-}
-
-/// The first heading (by its slug) or explicit `<a id>` named `anchor` in
-/// document order, else the first heading whose slug matches it ignoring
-/// ASCII case.
-fn walk_anchor_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
-    let mut heads = heading_anchors(doc).into_iter();
-    let mut ci_match = None;
-    let exact = walk_blocks(doc, |path, block, _| match block {
-        Block::Heading { content, .. } => {
-            let text = heading_text(content);
-            let slug = heads.next().map(|h| h.id).unwrap_or_default();
-            if slug == anchor {
-                return Some((path.clone(), heading_label(content, &text)));
+fn collect_inline_anchor_ids(inlines: &[Inline], out: &mut Vec<String>) {
+    for i in inlines {
+        match i {
+            Inline::Raw { source } => marklore_core::rawview::html_explicit_anchor_ids(source, out),
+            Inline::Link { children, .. } | Inline::Html { children, .. } => {
+                collect_inline_anchor_ids(children, out);
             }
-            if ci_match.is_none() && slug.eq_ignore_ascii_case(anchor) {
-                ci_match = Some((path.clone(), heading_label(content, &text)));
-            }
-            None
+            _ => {}
         }
-        Block::Paragraph(inlines) => {
-            inlines_have_explicit_anchor(inlines, anchor).then(|| (path.clone(), format!("#{anchor}")))
-        }
-        Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. } => {
-            marklore_core::rawview::html_has_explicit_anchor(source, anchor)
-                .then(|| (path.clone(), format!("#{anchor}")))
-        }
-        _ => None,
-    });
-    exact.or(ci_match)
-}
-
-/// A heading named `anchor` in a form earlier versions wrote, for a fragment
-/// no heading or anchor has now: Electron's link picker took its slug from
-/// the heading's Markdown line ([`raw_line_heading`]), Marklore's own copies
-/// before they followed Electron's pattern from Rust's character classes
-/// ([`legacy_heading_slug`]). When the two compatibility forms name different
-/// headings in the same note, treat the anchor as ambiguous (`None`).
-fn older_heading_form(doc: &Document, raw: &RawHeadings, anchor: &str) -> Option<(TextPath, String)> {
-    let raw = raw_line_heading(doc, raw, anchor);
-    let legacy = match find_legacy_heading(doc, anchor) {
-        LegacyHeadingMatch::Ambiguous => return None,
-        LegacyHeadingMatch::One(path) => {
-            let Block::Heading { content, .. } = block_at(&doc.blocks[path.block].block, &path.steps)? else {
-                return None;
-            };
-            Some((path, heading_label(content, &heading_text(content))))
-        }
-        LegacyHeadingMatch::None => None,
-    };
-    match (raw, legacy) {
-        (Some(r), Some(l)) if r.0 != l.0 => None,
-        (Some(r), _) => Some(r),
-        (None, Some(l)) => Some(l),
-        (None, None) => None,
     }
+}
+
+fn block_id_suffix(inlines: &[Inline]) -> Option<String> {
+    let text = plain(inlines);
+    let trimmed = text.trim_end();
+    let token = trimmed
+        .rfind(char::is_whitespace)
+        .map_or(trimmed, |ws| trimmed[ws..].trim_start());
+    let id = token.strip_prefix('^')?;
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How often this thread read a whole note's heading lines, and reparsed
-    /// one list for its headings (tests only).
+    /// How often this thread built legacy heading names from a note, and
+    /// reparsed container blocks for their headings (tests only).
     pub(crate) static HEADING_READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
-/// What [`raw_line_heading`] needs from the whole note, whichever anchor it
-/// looks for: the note's text and the headings the link index reads in it.
-struct RawHeadings {
-    text: String,
-    /// Each top-level block's bytes in `text`.
-    ranges: Vec<Range<usize>>,
-    /// Line and slug of each heading the index reads.
-    heads: Vec<(u32, String)>,
-    /// Where each line starts in `text`; lines count from after a byte order mark.
-    starts: Vec<usize>,
-    /// Heading spans of the lists reparsed so far, by block.
-    reparsed: RefCell<HashMap<usize, Vec<Option<Range<usize>>>>>,
+/// Cached per-document anchor table combining [`HeadingTable`] with explicit
+/// `<a id|name>` anchors and `^block-id` suffixes collected in one walk.
+pub(crate) struct DocAnchorTable {
+    headings: HeadingTable,
+    heading_orders: Vec<usize>,
+    explicit: HashMap<String, (usize, TextPath)>,
+    block_ids: HashMap<String, TextPath>,
 }
 
-impl RawHeadings {
-    fn new(doc: &Document) -> Self {
+impl DocAnchorTable {
+    pub(crate) fn build(doc: &Document) -> Self {
+        let headings = HeadingTable::from_doc(doc);
+        let mut heading_orders = Vec::with_capacity(headings.headings().len());
+        let mut explicit = HashMap::new();
+        let mut block_ids = HashMap::new();
+        let mut order = 0usize;
+        let mut ids = Vec::new();
+        walk_blocks(doc, |path, block, _| {
+            let cur = order;
+            order += 1;
+            match block {
+                Block::Heading { content, .. } => {
+                    heading_orders.push(cur);
+                    if let Some(id) = block_id_suffix(content) {
+                        block_ids.entry(id).or_insert_with(|| path.clone());
+                    }
+                }
+                Block::Paragraph(inlines) => {
+                    ids.clear();
+                    collect_inline_anchor_ids(inlines, &mut ids);
+                    for id in ids.drain(..) {
+                        explicit.entry(id).or_insert_with(|| (cur, path.clone()));
+                    }
+                    if let Some(id) = block_id_suffix(inlines) {
+                        block_ids.entry(id).or_insert_with(|| path.clone());
+                    }
+                }
+                Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. } => {
+                    ids.clear();
+                    marklore_core::rawview::html_explicit_anchor_ids(source, &mut ids);
+                    for id in ids.drain(..) {
+                        explicit.entry(id).or_insert_with(|| (cur, path.clone()));
+                    }
+                }
+                _ => {}
+            }
+            None::<()>
+        });
+        Self { headings, heading_orders, explicit, block_ids }
+    }
+
+    pub(crate) fn path_exact(&self, anchor: &str) -> Option<(TextPath, String)> {
+        let h_exact = self.headings.resolve_exact(anchor).and_then(|h| {
+            let ix = self.headings.headings().iter().position(|x| x.path == h.path)?;
+            Some((self.heading_orders[ix], h))
+        });
+        let e_exact = self.explicit.get(anchor);
+        match (h_exact, e_exact) {
+            (Some((ho, h)), Some((eo, ep))) => {
+                if ho <= *eo {
+                    return Some((h.path.clone(), h.display.clone()));
+                }
+                return Some((ep.clone(), format!("#{anchor}")));
+            }
+            (Some((_, h)), None) => return Some((h.path.clone(), h.display.clone())),
+            (None, Some((_, ep))) => return Some((ep.clone(), format!("#{anchor}"))),
+            (None, None) => {}
+        }
+        if let Some(h) = self.headings.resolve_ci(anchor) {
+            return Some((h.path.clone(), h.display.clone()));
+        }
+        if let Some(id) = anchor.strip_prefix('^').filter(|s| !s.is_empty()) {
+            if let Some(p) = self.block_ids.get(id) {
+                return Some((p.clone(), format!("#{anchor}")));
+            }
+            return self.path_exact(id);
+        }
+        None
+    }
+
+    pub(crate) fn path(&self, doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
+        if let Some(hit) = self.path_exact(anchor) {
+            return Some(hit);
+        }
+        let (found, stats) = self.headings.resolve_in_doc_with_stats(doc, anchor);
         #[cfg(test)]
-        HEADING_READS.with(|n| n.set((n.get().0 + 1, n.get().1)));
-        let (text, ranges) = doc.save_with_ranges();
-        let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
-        let body = &text[bom..];
-        let heads = legacy_raw_heading_anchors(body);
-        let starts = marklore_core::properties::line_ranges(body)
-            .map(|(line, _)| bom + line.start)
-            .collect();
-        Self { text, ranges, heads, starts, reparsed: RefCell::default() }
-    }
-}
-
-/// The heading Electron's link picker would have named `anchor`. The picker
-/// takes its anchors from the link index, which slugs each heading's
-/// Markdown line (inline HTML tags left out) and numbers repeats over the
-/// lines it reads as headings: not those after `>` or a list marker. So `See
-/// [A](a.md)` gives `see-aamd` and `A**Σ**` gives `aσ` there.
-fn raw_line_heading(doc: &Document, raw: &RawHeadings, anchor: &str) -> Option<(TextPath, String)> {
-    let RawHeadings { text, ranges, heads, starts, reparsed } = raw;
-    let hit = heads.iter().position(|(_, id)| id == anchor)?;
-    let line_start = |line: u32| starts.get((line as usize).checked_sub(1)?).copied();
-    let block_of = |line| {
-        let at = line_start(line)?;
-        ranges.iter().position(|r| r.start <= at && at < r.end)
-    };
-    let block = block_of(heads[hit].0)?;
-    let mut paths = Vec::new();
-    for_each_heading(doc, |path, _, _, _| {
-        if path.block == block {
-            paths.push(path.clone());
+        if let Some(s) = stats {
+            HEADING_READS.with(|n| n.set((n.get().0 + 1, n.get().1 + s.reparsed_blocks)));
         }
-        (path.block > block).then_some(())
-    });
-    if paths.is_empty() {
-        return None;
-    }
-    let mut reparsed = reparsed.borrow_mut();
-    let path = if matches!(doc.blocks[block].block, Block::Heading { .. }) {
-        paths.into_iter().next()?
-    } else {
-        let block_range = &ranges[block];
-        let block_text = &text[block_range.clone()];
-        let spans = if let Some(cached) = doc.slot_heading_spans_matching(block, block_text) {
-            Some(cached)
-        } else if paths.len() > 1
-            && paths.iter().any(|p| p.steps.iter().any(|s| matches!(s, Step::List(..))))
-        {
-            let spans = reparsed.entry(block).or_insert_with(|| {
-                #[cfg(test)]
-                HEADING_READS.with(|n| n.set((n.get().0, n.get().1 + 1)));
-                doc.block_heading_spans(block, block_text).into_owned()
-            });
-            Some(spans.as_slice())
-        } else {
-            None
-        };
-        if let Some(spans) = spans
-            && spans.len() == paths.len()
-            && spans.iter().any(Option::is_some)
-        {
-            // Reuse the document parse's heading byte spans to match the exact
-            // indexed line without reparsing the container or snapping nearby.
-            let start = line_start(heads[hit].0)?;
-            let end = text[start..block_range.end]
-                .find(['\r', '\n'])
-                .map_or(block_range.end, |nl| start + nl);
-            let rel_start = start.saturating_sub(block_range.start);
-            let rel_end = end.saturating_sub(block_range.start);
-            paths
-                .into_iter()
-                .zip(spans.iter())
-                .find_map(|(p, span)| {
-                    let s = span.as_ref()?;
-                    (s.start < rel_end && s.end > rel_start).then_some(p)
-                })?
-        } else {
-            let nth = heads[..hit].iter().filter(|(line, _)| block_of(*line) == Some(block)).count();
-            paths
-                .into_iter()
-                .filter(|p| {
-                    // The index skips headings after a quote or list marker and
-                    // headings indented at least four spaces in a nested list.
-                    let lists: Vec<&Step> = p.steps.iter().filter(|s| matches!(s, Step::List(..))).collect();
-                    !p.steps.iter().any(|s| matches!(s, Step::Quote(_)))
-                        && match lists[..] {
-                            [] => true,
-                            [Step::List(_, c)] => *c > 0,
-                            _ => false,
-                        }
-                })
-                .nth(nth)?
-        }
-    };
-    let Block::Heading { content, .. } = block_at(&doc.blocks[block].block, &path.steps)? else {
-        return None;
-    };
-    Some((path, heading_label(content, &heading_text(content))))
-}
-
-fn find_block_id_suffix_path(block: &Block, path: &TextPath, id: &str) -> Option<TextPath> {
-    match block {
-        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
-            let text = plain(inlines);
-            let trimmed = text.trim_end();
-            let suffix = format!("^{id}");
-            let matched = trimmed == suffix
-                || trimmed
-                    .strip_suffix(&suffix)
-                    .is_some_and(|prefix| prefix.ends_with(char::is_whitespace));
-            matched.then(|| path.clone())
-        }
-        Block::List { items, .. } => items.iter().enumerate().find_map(|(ii, item)| {
-            item.blocks.iter().enumerate().find_map(|(ci, child)| {
-                let mut cp = path.clone();
-                cp.steps.push(Step::List(ii, ci));
-                find_block_id_suffix_path(child, &cp, id)
-            })
-        }),
-        Block::Quote(children) => children.iter().enumerate().find_map(|(ci, child)| {
-            let mut cp = path.clone();
-            cp.steps.push(Step::Quote(ci));
-            find_block_id_suffix_path(child, &cp, id)
-        }),
-        Block::Details { children, .. } => children.iter().enumerate().find_map(|(ci, child)| {
-            let mut cp = path.clone();
-            cp.steps.push(Step::Details(ci));
-            find_block_id_suffix_path(child, &cp, id)
-        }),
-        Block::Columns(cols) => cols.iter().enumerate().find_map(|(ci, col)| {
-            col.blocks.iter().enumerate().find_map(|(bi, child)| {
-                let mut cp = path.clone();
-                cp.steps.push(Step::Column(ci, bi));
-                find_block_id_suffix_path(child, &cp, id)
-            })
-        }),
-        _ => None,
+        let _ = stats;
+        found.map(|h| (h.path.clone(), h.display.clone()))
     }
 }
 
 /// Exact anchor lookup (rendered heading slugs, explicit `<a id="...">`,
 /// and `^block-id` suffixes), without compatibility fallbacks.
 pub(crate) fn find_anchor_path_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
-    if let Some(found) = walk_anchor_exact(doc, anchor) {
-        return Some(found);
-    }
-    if let Some(id) = anchor.strip_prefix('^').filter(|s| !s.is_empty()) {
-        for (ix, entry) in doc.blocks.iter().enumerate() {
-            if let Some(p) = find_block_id_suffix_path(&entry.block, &TextPath::top(ix), id) {
-                return Some((p, format!("#{anchor}")));
-            }
-        }
-        return walk_anchor_exact(doc, id);
-    }
-    None
+    DocAnchorTable::build(doc).path_exact(anchor)
 }
 
-/// Looks up any number of anchors in one document. The older heading forms
-/// need the whole note's text: it is written and read once, for the first
-/// anchor that has no exact match, and kept for the others. The document
-/// stays borrowed, so a lookup never outlives an edit.
+/// Looks up any number of anchors in one document using one [`DocAnchorTable`].
 pub(crate) struct AnchorLookup<'a> {
     doc: &'a Document,
-    raw: OnceCell<RawHeadings>,
+    table: Rc<DocAnchorTable>,
 }
 
 impl<'a> AnchorLookup<'a> {
     pub(crate) fn new(doc: &'a Document) -> Self {
-        Self { doc, raw: OnceCell::new() }
+        Self { doc, table: Rc::new(DocAnchorTable::build(doc)) }
+    }
+
+    pub(crate) fn from_cached(doc: &'a Document, table: Rc<DocAnchorTable>) -> Self {
+        Self { doc, table }
     }
 
     pub(crate) fn doc(&self) -> &'a Document {
@@ -695,10 +569,7 @@ impl<'a> AnchorLookup<'a> {
 
     /// [`find_anchor_path`] in this document.
     pub(crate) fn path(&self, anchor: &str) -> Option<(TextPath, String)> {
-        find_anchor_path_exact(self.doc, anchor).or_else(|| {
-            let raw = self.raw.get_or_init(|| RawHeadings::new(self.doc));
-            older_heading_form(self.doc, raw, anchor)
-        })
+        self.table.path(self.doc, anchor)
     }
 
     /// [`find_heading_block`] in this document.
@@ -794,6 +665,7 @@ pub(crate) struct LinkHoverState {
     tip: Option<TipData>,
     last_origin: Rc<Cell<Option<Point<Pixels>>>>,
     _keystroke_sub: Option<Subscription>,
+    anchor_cache: RefCell<Option<(u64, Rc<DocAnchorTable>)>>,
 }
 
 impl LinkHoverState {
@@ -918,7 +790,7 @@ impl Editor {
                         danger: false,
                     }
                 } else {
-                    match find_heading_block(&self.doc, &anchor) {
+                    match self.anchor_lookup().block(&anchor) {
                         Some((_, heading)) => TipData {
                             title: Some(heading),
                             target: format!("#{anchor}"),
@@ -1352,6 +1224,21 @@ impl Editor {
         self.scroll_to_heading_internal(anchor, true, window, cx);
     }
 
+    /// Cached anchor lookup for the editor's current `doc_rev`.
+    pub(crate) fn anchor_lookup(&self) -> AnchorLookup<'_> {
+        let rev = self.doc_rev();
+        let mut cache = self.link_hover.anchor_cache.borrow_mut();
+        let table = match cache.as_ref() {
+            Some((r, t)) if *r == rev => Rc::clone(t),
+            _ => {
+                let built = Rc::new(DocAnchorTable::build(&self.doc));
+                *cache = Some((rev, Rc::clone(&built)));
+                built
+            }
+        };
+        AnchorLookup::from_cached(&self.doc, table)
+    }
+
     pub(crate) fn scroll_to_heading_internal(
         &mut self,
         anchor: &str,
@@ -1409,7 +1296,7 @@ impl Editor {
             if self.modes.source_pending() {
                 self.commit_pending_source(cx);
             }
-            if let Some((path, _)) = find_anchor_path(&self.doc, anchor)
+            if let Some((path, _)) = self.anchor_lookup().path(anchor)
                 && self.jump_in_diff_source(path.block, window, cx)
             {
                 if is_script_mode() {
@@ -1441,7 +1328,7 @@ impl Editor {
             }
             hit.map(|(block_ix, _)| (block_ix, self.block_to_list_item(block_ix).unwrap_or(block_ix)))
         } else if self.is_index_view() {
-            if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
+            if let Some((path, _)) = self.anchor_lookup().path(anchor) {
                 let block_ix = path.block;
                 unfolded = self.reveal_path_for_navigation(&path);
                 if !path.steps.is_empty() || path.cell.is_some() {
@@ -1451,7 +1338,7 @@ impl Editor {
             } else {
                 None
             }
-        } else if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
+        } else if let Some((path, _)) = self.anchor_lookup().path(anchor) {
             let ix = path.block;
             unfolded = self.reveal_path_for_navigation(&path);
             if !path.steps.is_empty() || path.cell.is_some() {
@@ -2444,7 +2331,7 @@ mod tests {
 
         // An empty indexed list heading must not snap to `First`.
         let empty = Document::open("- ## First\n\n  ##\n");
-        let got = raw_line_heading(&empty, &RawHeadings::new(&empty), "section");
+        let got = find_anchor_path(&empty, "section");
         assert_ne!(
             got.as_ref().map(|(p, _)| p),
             Some(&TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None }),
@@ -2457,7 +2344,7 @@ mod tests {
 
         // An unrendered heading inside raw HTML in a list must not snap to `First`.
         let ghost = Document::open("- ## First\n\n  <div>\n  ## Ghost\n  </div>\n");
-        assert_eq!(raw_line_heading(&ghost, &RawHeadings::new(&ghost), "ghost"), None);
+        assert_eq!(find_anchor_path(&ghost, "ghost"), None);
     }
 
     /// One lookup shared by many anchors answers as a lookup of its own for each,

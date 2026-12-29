@@ -9,7 +9,7 @@ use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
 use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
-use marklore_core::slug::{markdown_headings, MarkdownHeading};
+use marklore_core::slug::{HeadingInfo, HeadingTable};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -37,8 +37,6 @@ static SPACES: LazyLock<Regex> = LazyLock::new(|| js::re(r"\s+"));
 static BOLD_LEAD: LazyLock<Regex> =
     LazyLock::new(|| js::re(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s*)?\*\*(.+?)\*\*"));
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| js::re(r"[。．.:：，,；;]+$"));
-static LISTLIKE: LazyLock<Regex> = LazyLock::new(|| js::re(r"^\s*([-*+>|]|\d+[.)])\s"));
-static SETEXT: LazyLock<Regex> = LazyLock::new(|| js::re(r"^ {0,3}(=+|-+)\s*$"));
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
@@ -199,16 +197,26 @@ fn snippet_around(paragraph: &str, start: i64, end: i64, hit: &str) -> Vec<u16> 
 pub struct Parsed {
     pub links: Vec<Link>,
     pub anchors: Vec<Anchor>,
+    pub heading_table: HeadingTable,
+}
+
+impl Parsed {
+    /// Whether `anchor` resolves to an explicit anchor or heading (canonical
+    /// or unambiguous legacy) in this note.
+    pub fn has_anchor(&self, anchor: &str) -> bool {
+        self.anchors.iter().any(|a| !a.heading_kind && a.id == anchor)
+            || self.heading_table.resolve(anchor).is_some()
+    }
 }
 
 /// Adds the anchor of heading `h`; the anchors waiting in `pending` belong to it.
-fn push_heading(h: &MarkdownHeading, anchors: &mut Vec<Anchor>, pending: &mut Vec<usize>) {
+fn push_heading(h: &HeadingInfo, anchors: &mut Vec<Anchor>, pending: &mut Vec<usize>) {
     anchors.push(Anchor {
         id: h.id.clone(),
         heading_kind: true,
         level: h.level as u32,
         line: h.line,
-        label: js::utf16(&h.label),
+        label: js::utf16(&h.display),
         section: String::new(),
         heading: None,
     });
@@ -223,14 +231,29 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
     let n = lines.len();
     let mut links = Vec::new();
     let mut anchors: Vec<Anchor> = Vec::new();
-    let headings = markdown_headings(text);
+    let heading_table = HeadingTable::from_markdown(text);
+    let headings = heading_table.headings();
+    let mut heading_lines = vec![false; n];
+    // Those of headings that stand in no quote, list, fold or column.
+    let mut own_lines = vec![false; n];
+    for h in headings {
+        let a = (h.line as usize).saturating_sub(1);
+        let b = (h.end_line as usize).saturating_sub(1).min(n.saturating_sub(1));
+        if a < n {
+            heading_lines[a..=b].fill(true);
+            if h.path.steps.is_empty() {
+                own_lines[a..=b].fill(true);
+            }
+        }
+    }
     let mut h_ix = 0usize;
     let mut section = String::new();
     let mut pending: Vec<usize> = Vec::new();
     // Paragraph boundaries for snippets: blank lines, headings and fences.
     let bound: Vec<bool> = lines
         .iter()
-        .map(|l| trim(l).is_empty() || atx(l).is_some() || fence_open(l).is_some())
+        .enumerate()
+        .map(|(i, l)| trim(l).is_empty() || heading_lines[i] || fence_open(l).is_some())
         .collect();
     let boundary = |i: usize| i >= n || bound[i];
     let mut code = vec![false; n];
@@ -260,24 +283,12 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
         }
         let line = lines[i];
         let line_no = i as u32 + 1;
-        let mut hit_heading = false;
         while let Some(h) = headings.get(h_ix).filter(|h| h.line <= line_no) {
-            hit_heading |= h.line == line_no;
             push_heading(h, &mut anchors, &mut pending);
-            section = h.label.clone();
+            section = h.display.clone();
             h_ix += 1;
         }
-        let atx = atx(line);
-        let setext = atx.is_none()
-            && i + 1 < n
-            && !code[i + 1]
-            && !trim(line).is_empty()
-            && !LISTLIKE.is_match(line).unwrap()
-            && SETEXT.is_match(lines[i + 1]).unwrap();
-        if hit_heading && (atx.is_some() || setext) {
-            if setext {
-                i += 1;
-            }
+        if own_lines[i] {
             i += 1;
             continue;
         }
@@ -351,7 +362,7 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
     for h in &headings[h_ix..] {
         push_heading(h, &mut anchors, &mut pending);
     }
-    Parsed { links, anchors }
+    Parsed { links, anchors, heading_table }
 }
 
 #[cfg(test)]

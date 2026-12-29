@@ -42,13 +42,14 @@ use export_html::{
     ColumnEvents, HtmlBlockState, SeqFrame, append_fold_css, closed_inline_folds, container_folds,
     ends_with_joinable_details_opener, has_fold_or_raw_text_html, is_pdf_kept_href,
     is_safe_href, is_summary_label, linkify_bare_urls, markdown_summary_folds,
-    parse_export_img_tag, render_block_sequence, render_html_block, run_seq_frames,
-    starts_with_summary_opener, try_reparsed_quote,
+    parse_export_img_tag, render_block_sequence, render_columns, render_html_block,
+    run_seq_frames, starts_with_summary_opener, try_reparsed_quote,
 };
 pub use export_html::{HtmlPart, restore_raw_html_math, scan_html_parts};
 pub(crate) use export_html::{
-    FmTitleMode, is_anchor_only_inline, render_properties_card,
-    render_properties_card_with_title_mode, split_tags_and_text, strip_pdf_local_links,
+    FmTitleMode, FragmentResolution, body_section_spans_from_doc, is_anchor_only_inline,
+    is_footnote_anchor_in_counts, render_properties_card, render_properties_card_with_title_mode,
+    resolve_exported_fragment, split_tags_and_text, strip_pdf_local_links,
 };
 #[cfg(test)]
 use export_html::parse_aligned_img_block;
@@ -555,26 +556,6 @@ impl<'a> ExportDestination<'a> {
     }
 }
 
-/// The spans of `note`'s section headings (`outline::section_headings`, read
-/// from the whole note as the editor reads it) moved into `body`, the part of
-/// `note` after its front matter, with CRLF read as LF. Empty when no section
-/// is folded for this export or when the spans do not move over exactly (no
-/// heading folds are applied then).
-pub(crate) fn body_section_spans(opts: &ExportOptions, note: &str, body: &str) -> Vec<std::ops::Range<usize>> {
-    if !opts.interactive_folds() || opts.folded_headings.is_empty() {
-        return Vec::new();
-    }
-    let note = note.replace("\r\n", "\n");
-    let body = body.replace("\r\n", "\n");
-    let Some(fm) = note.len().checked_sub(body.len()).filter(|&fm| note.get(fm..) == Some(body.as_str())) else {
-        return Vec::new();
-    };
-    match crate::outline::section_heading_spans(&note) {
-        Some(spans) if spans.iter().all(|r| r.start >= fm) => spans.into_iter().map(|r| r.start - fm..r.end - fm).collect(),
-        _ => Vec::new(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Image resolution & embedding
 // ---------------------------------------------------------------------------
@@ -670,8 +651,9 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) formulas: &'a mut dyn FormulaRenderer,
     pub(crate) highlighter: &'a dyn CodeHighlighter,
     pub(crate) assets: &'a mut dyn ExportAssets,
-    pub(crate) heading_anchors: std::vec::IntoIter<String>,
-    pub(crate) own_anchor_lookup: Option<crate::slug::HeadingAnchorMap>,
+    pub(crate) heading_table: Option<Arc<crate::slug::HeadingTable>>,
+    pub(crate) body_line_base: usize,
+    pub(crate) note_doc: Option<crate::Document>,
     pub(crate) own_authored_ids: HashSet<String>,
     pub(crate) headings: Vec<HeadingEntry>,
     pub(crate) warnings: Vec<String>,
@@ -786,6 +768,29 @@ impl<'a> ExportContext<'a> {
             Some(prefix) => format!("{prefix}-{raw}"),
             None => raw.to_string(),
         }
+    }
+
+    pub(crate) fn resolve_href(&mut self, raw_href: &str) -> LinkAction {
+        if let Some(resolver) = self.link_resolver.as_deref_mut() {
+            return resolver(raw_href);
+        }
+        let link = LinkTarget::read(raw_href);
+        if link.place == Place::Own
+            && let Some(anchor) = link.anchor.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(table) = self.heading_table.as_deref()
+        {
+            let fn_index = &self.footnotes.index;
+            let res = resolve_exported_fragment(
+                &self.own_authored_ids,
+                |a| fn_index.entry_by_anchor(a).is_some() || fn_index.ref_target_by_anchor(a).is_some(),
+                table,
+                anchor,
+            );
+            if let FragmentResolution::Exact(real) = res {
+                return LinkAction::Keep(format!("#{real}"));
+            }
+        }
+        LinkAction::Keep(raw_href.to_string())
     }
 
     /// `msg` with the note it is about, in an export of several.
@@ -1212,29 +1217,6 @@ fn trim_line_breaks_end(src: &str, from: usize, mut to: usize) -> usize {
     to
 }
 
-fn render_columns(cols: &[crate::columns::Column], ctx: &mut ExportContext<'_>) -> Result<String, ExportError> {
-    let mut out = String::from("<div class=\"columns\">\n");
-    for col in cols {
-        if let Some(w) = col.width {
-            out.push_str(&format!("<div class=\"column\" style=\"--share: {w}\">\n"));
-        } else {
-            out.push_str("<div class=\"column\">\n");
-        }
-        let prev_quote = ctx.footnotes.quote_depth;
-        if prev_quote <= crate::quote::MAX_QUOTE_DEPTH {
-            ctx.footnotes.quote_depth = 0;
-        }
-        ctx.footnotes.column_depth += 1;
-        let body = render_nested_markdown(&col.body, ctx);
-        ctx.footnotes.column_depth -= 1;
-        ctx.footnotes.quote_depth = prev_quote;
-        out.push_str(&body?);
-        out.push_str("</div>\n");
-    }
-    out.push_str("</div>\n");
-    Ok(out)
-}
-
 struct ParseBuf<'a> {
     in_table_cell: bool,
     parse_src: &'a str,
@@ -1244,6 +1226,22 @@ struct ParseBuf<'a> {
     columns: &'a ColumnEvents<'a>,
     /// `markdown_labels` of the source.
     markdown_labels: &'a HashSet<usize>,
+    /// Line start byte offsets of `parse_src`.
+    line_starts: &'a [usize],
+    /// 0-based whole-note line offset preceding `parse_src` (`None` inside footnotes).
+    line_base: Option<usize>,
+}
+
+impl ParseBuf<'_> {
+    pub(crate) fn whole_note_line(&self, byte_off: usize) -> Option<u32> {
+        let base = self.line_base?;
+        let rel = self.line_starts.partition_point(|&s| s <= byte_off).max(1);
+        Some((base + rel) as u32)
+    }
+}
+
+pub(crate) fn source_line_starts(src: &str) -> Vec<usize> {
+    crate::properties::line_ranges(src).map(|(r, _)| r.start).collect()
 }
 
 pub(crate) struct PreparedExport {
@@ -1263,7 +1261,7 @@ impl PreparedExport {
 fn prepare_export_source(src: &str) -> PreparedExport {
     let normalized;
     let work = if src.contains('\r') {
-        normalized = src.replace("\r\n", "\n");
+        normalized = src.replace("\r\n", "\n").replace('\r', "\n");
         normalized.as_str()
     } else {
         src
@@ -1294,7 +1292,7 @@ fn try_columns_parse(
     i: usize,
     marker: Option<char>,
     columns: &ColumnEvents<'_>,
-) -> Option<(Vec<crate::columns::Column>, usize)> {
+) -> Option<(Vec<(crate::columns::Column, usize)>, usize)> {
     if !matches!(events[i].0, Event::Start(Tag::HtmlBlock)) {
         return None;
     }
@@ -1307,9 +1305,9 @@ fn try_columns_parse(
     let next_i = columns.closing_sibling(parse_src, events, scope_end, i, start, end_off)?;
     let mut cols = match item {
         Some((_, cols)) => cols.clone(),
-        None => columns.containers.parse_at(start, orig_src)?,
+        None => columns.containers.parse_at_with_offsets(start, orig_src)?,
     };
-    for col in &mut cols {
+    for (col, _) in &mut cols {
         col.body = unmask(&col.body, marker);
     }
     Some((cols, next_i))
@@ -1335,7 +1333,14 @@ fn try_columns_block(
     ) else {
         return Ok(None);
     };
-    Ok(Some((render_columns(&cols, ctx)?, next_i)))
+    let cols_with_base: Vec<(crate::columns::Column, Option<usize>)> = cols
+        .into_iter()
+        .map(|(col, col_start)| {
+            let base = buf.whole_note_line(col_start).map(|l| (l - 1) as usize);
+            (col, base)
+        })
+        .collect();
+    Ok(Some((render_columns(&cols_with_base, ctx)?, next_i)))
 }
 
 /// The source offsets of the HTML blocks that open a fold whose summary the
@@ -1401,7 +1406,7 @@ fn collect_footnote_defs(
                         columns,
                     )
                 {
-                    for col in cols {
+                    for (col, _) in cols {
                         let cprep = prepare_export_source(&col.body);
                         let prev = EXPORT_CJK_MAP.with(|c| c.replace(cprep.cjk_map.clone()));
                         let _g = CjkMapGuard(prev);
@@ -1506,6 +1511,8 @@ fn render_inline_markdown(
         math_tokens: Some(&prep.math_tokens),
         columns: &columns,
         markdown_labels: &HashSet::new(),
+        line_starts: &[],
+        line_base: None,
     };
     let outer = std::mem::take(&mut ctx.left_out_closers);
     let rendered = render_inlines(&buf, &events[1..events.len() - 1], ctx);
@@ -1556,7 +1563,11 @@ fn part_events<'a>(
         .collect()
 }
 
-fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<String, ExportError> {
+pub(super) fn render_nested_markdown(
+    src: &str,
+    line_base: Option<usize>,
+    ctx: &mut ExportContext<'_>,
+) -> Result<String, ExportError> {
     if src.trim().is_empty() {
         return Ok(String::new());
     }
@@ -1566,6 +1577,11 @@ fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<Stri
     let events = part_events(&prep, &ctx.footnotes);
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &events);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
+    let line_starts = if line_base.is_some() {
+        source_line_starts(&prep.parse_src)
+    } else {
+        Vec::new()
+    };
     let buf = ParseBuf {
         in_table_cell: false,
         parse_src: &prep.parse_src,
@@ -1574,6 +1590,8 @@ fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<Stri
         math_tokens: Some(&prep.math_tokens),
         columns: &columns,
         markdown_labels: &labels,
+        line_starts: &line_starts,
+        line_base,
     };
     render_block_sequence(&buf, &events, ctx)
 }
@@ -1596,26 +1614,31 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
-    let body_doc = crate::slug::open_body_doc(src);
-    ctx.heading_anchors = crate::slug::heading_anchors(&body_doc)
-        .into_iter()
-        .map(|h| h.id)
-        .collect::<Vec<_>>()
-        .into_iter();
+    let owned_doc;
+    let body_doc = match ctx.note_doc.as_ref() {
+        Some(d) => d,
+        None => {
+            owned_doc = crate::Document::open(src);
+            &owned_doc
+        }
+    };
+    if ctx.heading_table.is_none() {
+        ctx.heading_table = Some(Arc::new(crate::slug::HeadingTable::from_doc_and_source(body_doc, src)));
+    }
     if ctx.link_resolver.is_none() {
         for (ev, _) in &events {
             if let Event::Html(h) | Event::InlineHtml(h) = ev {
                 crate::export_multi::collect_authored_ids_from_html(&unmask(h, prep.marker), &mut ctx.own_authored_ids);
             }
         }
-        ctx.own_anchor_lookup = Some(crate::slug::HeadingAnchorMap::build(&body_doc, src));
     }
-    ctx.footnotes.init_index(FootnoteIndex::build(&body_doc));
+    ctx.footnotes.init_index(FootnoteIndex::build(body_doc));
     ctx.footnotes.note_labels.extend(events.iter().filter_map(|(event, _)| match event {
         Event::Start(Tag::FootnoteDefinition(label)) => Some(unmask(label, prep.marker)),
         _ => None,
     }));
     collect_footnote_defs(&prep, &events, &columns, &labels, ctx);
+    let line_starts = source_line_starts(&prep.parse_src);
     let buf = ParseBuf {
         in_table_cell: false,
         parse_src: &prep.parse_src,
@@ -1624,6 +1647,8 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         math_tokens: Some(&prep.math_tokens),
         columns: &columns,
         markdown_labels: &labels,
+        line_starts: &line_starts,
+        line_base: Some(ctx.body_line_base),
     };
 
     // Count top-level H1s for Electron's markTitle rule.
@@ -1666,9 +1691,16 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                 let rendered = render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx);
                 let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
                 let (inner_html, plain_text, toc_label) = rendered?;
-                let slug = ctx.heading_anchors.next().unwrap_or_else(|| crate::slug::heading_slug(&plain_text));
-                let id = ctx.prefix_id(&slug);
                 let at = events[i].1.start;
+                let id = buf
+                    .whole_note_line(at)
+                    .and_then(|ln| {
+                        ctx.heading_table
+                            .as_deref()
+                            .and_then(|t| t.by_line(ln))
+                            .map(|h| h.id.clone())
+                    })
+                    .map(|slug| ctx.prefix_id(&slug));
                 let folded = section_spans.iter().position(|r| r.contains(&at)).is_some_and(|k| ctx.opts.folded_headings.contains(&k));
                 let is_leading = !html_state.has_open_wrappers() && !ctx.seen_first_non_anchor && stack.is_empty();
                 if is_leading && lvl == 1 {
@@ -1683,28 +1715,33 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     (lvl.saturating_add(ctx.heading_shift)).min(6)
                 };
 
-                if !plain_text.trim().is_empty() || toc_label.contains("<img") {
+                if let Some(ref hid) = id
+                    && (!plain_text.trim().is_empty() || toc_label.contains("<img"))
+                {
                     ctx.headings.push(HeadingEntry {
-                        id: id.clone(),
+                        id: hid.clone(),
                         level: out_lvl,
                         label_html: toc_label,
                     });
                 }
+                let id_attr = id
+                    .as_deref()
+                    .map(|hid| format!(" id=\"{}\"", escape_html(hid)))
+                    .unwrap_or_default();
 
                 if is_note_title {
                     for a in pending_anchors.drain(..) {
                         top_out.push_str(&a);
                     }
                     top_out.push_str(&format!(
-                        "<h{out_lvl} id=\"{}\" class=\"note-title\">{}</h{out_lvl}>\n",
-                        escape_html(&id),
+                        "<h{out_lvl}{id_attr} class=\"note-title\">{}</h{out_lvl}>\n",
                         inner_html
                     ));
                 } else if html_state.has_open_wrappers() {
                     for a in pending_anchors.drain(..) {
                         emit_block_html(&mut stack, &mut top_out, &a);
                     }
-                    let mut html = format!("<h{out_lvl} id=\"{}\">{inner_html}</h{out_lvl}>\n", escape_html(&id));
+                    let mut html = format!("<h{out_lvl}{id_attr}>{inner_html}</h{out_lvl}>\n");
                     close_after_text(closers, &mut html_state, &mut html);
                     emit_block_html(&mut stack, &mut top_out, &html);
                 } else {
@@ -1718,7 +1755,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                         emit_block_html(&mut stack, &mut top_out, &a);
                     }
                     let heading_html =
-                        format!("<h{out_lvl} id=\"{}\">{inner_html}</h{out_lvl}>", escape_html(&id));
+                        format!("<h{out_lvl}{id_attr}>{inner_html}</h{out_lvl}>");
                     stack.push(SectionFrame {
                         level: lvl,
                         folded,
@@ -1772,7 +1809,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         let n = fn_idx + 1;
         let body = if let Some(inline_src) = ctx.footnotes.index.inline_body(n).map(str::to_owned) {
             ctx.footnotes.inline_depth += 1;
-            let res = render_nested_markdown(&inline_src, ctx);
+            let res = render_nested_markdown(&inline_src, None, ctx);
             ctx.footnotes.inline_depth -= 1;
             res?
         } else {
@@ -1795,10 +1832,12 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     math_tokens: Some(&tokens),
                     columns: &def_columns,
                     markdown_labels: &labels,
+                    line_starts: &[],
+                    line_base: None,
                 };
                 render_block_sequence(&def_buf, &def_events, ctx)?
             } else if let Some(def_src) = ctx.footnotes.index.def_body(n).map(str::to_owned) {
-                render_nested_markdown(&def_src, ctx)?
+                render_nested_markdown(&def_src, None, ctx)?
             } else {
                 String::new()
             }
@@ -2041,7 +2080,8 @@ fn render_next_block(
     if matches!(events[start].0, Event::Start(Tag::HtmlBlock)) {
         let (raw, end) = joined_html_block(events, start, buf.marker);
         let block = events[start].1.start;
-        return Ok((render_html_block(&raw, block, buf.markdown_labels.contains(&block), html_state, ctx)?, end));
+        let block_line_base = buf.whole_note_line(block).map(|l| (l - 1) as usize);
+        return Ok((render_html_block(&raw, block, block_line_base, buf.markdown_labels.contains(&block), html_state, ctx)?, end));
     }
     let end = skip_event(events, start);
     let outer = std::mem::take(&mut ctx.left_out_closers);
@@ -2082,16 +2122,30 @@ fn render_single_block(
             let lvl = (*level as u8).saturating_add(ctx.heading_shift).min(6);
             let (inner_html, plain, toc_label) =
                 render_inlines_for_heading(buf, &events[1..events.len() - 1], ctx)?;
-            let slug = ctx.heading_anchors.next().unwrap_or_else(|| crate::slug::heading_slug(&plain));
-            let id = ctx.prefix_id(&slug);
-            if !plain.trim().is_empty() || toc_label.contains("<img") {
+            let at = events[0].1.start;
+            let id = buf
+                .whole_note_line(at)
+                .and_then(|ln| {
+                    ctx.heading_table
+                        .as_deref()
+                        .and_then(|t| t.by_line(ln))
+                        .map(|h| h.id.clone())
+                })
+                .map(|slug| ctx.prefix_id(&slug));
+            if let Some(ref hid) = id
+                && (!plain.trim().is_empty() || toc_label.contains("<img"))
+            {
                 ctx.headings.push(HeadingEntry {
-                    id: id.clone(),
+                    id: hid.clone(),
                     level: lvl,
                     label_html: toc_label,
                 });
             }
-            Ok(format!("<h{lvl} id=\"{}\">{inner_html}</h{lvl}>\n", escape_html(&id)))
+            let id_attr = id
+                .as_deref()
+                .map(|hid| format!(" id=\"{}\"", escape_html(hid)))
+                .unwrap_or_default();
+            Ok(format!("<h{lvl}{id_attr}>{inner_html}</h{lvl}>\n"))
         }
         Event::Start(Tag::BlockQuote(_)) => {
             if let Some(html) = try_reparsed_quote(buf, events, 0, events.len(), ctx)? {
@@ -2190,7 +2244,9 @@ fn render_single_block(
         Event::Rule => Ok("<hr>\n".to_string()),
         Event::Html(h) => {
             let raw = unmask(h, marker);
-            render_html_block(&raw, events[0].1.start, false, html_state, ctx)
+            let block = events[0].1.start;
+            let block_line_base = buf.whole_note_line(block).map(|l| (l - 1) as usize);
+            render_html_block(&raw, block, block_line_base, false, html_state, ctx)
         }
         Event::DisplayMath(tex) => {
             let raw_tex = unmask(tex, marker);
@@ -2364,12 +2420,8 @@ pub(crate) fn heading_plain_text(
     math_tokens: Option<&HashMap<usize, crate::mathdelim::MathToken>>,
 ) -> String {
     let mut plain = String::new();
-    let mut img_depth = 0usize;
     for (ev, r) in events {
         match ev {
-            Event::Start(Tag::Image { .. }) => img_depth += 1,
-            Event::End(TagEnd::Image) => img_depth = img_depth.saturating_sub(1),
-            _ if img_depth > 0 => {}
             Event::Text(t) | Event::Code(t) | Event::InlineMath(t) => {
                 plain.push_str(&unmask(t, marker));
             }
@@ -2562,34 +2614,21 @@ fn render_inlines_with(
                 let t = unmask(title, marker);
                 let raw_href = if *link_type == LinkType::Email && !dest.starts_with("mailto:") {
                     format!("mailto:{dest}")
-                } else if ctx.link_resolver.is_none() {
-                    let link = LinkTarget::read(&dest);
-                    if link.place == Place::Own
-                        && let Some(anchor) = link.anchor.as_deref()
-                        && !anchor.is_empty()
-                        && !anchor.starts_with("fn")
-                        && !ctx.own_authored_ids.contains(anchor)
-                        && let Some(real) = ctx.own_anchor_lookup.as_ref().and_then(|m| m.resolve(anchor))
-                    {
-                        format!("#{real}")
-                    } else {
-                        dest
-                    }
                 } else {
                     dest
                 };
-                let resolved = if let Some(resolver) = ctx.link_resolver.as_deref_mut() {
-                    match resolver(&raw_href) {
-                        LinkAction::Keep(h) => Some(h),
-                        LinkAction::Unwrap => {
-                            ctx.out_of_set_links += 1;
+                let resolved = match ctx.resolve_href(&raw_href) {
+                    LinkAction::Keep(h) => {
+                        if ctx.link_resolver.is_none() && ctx.opts.pdf && !is_pdf_kept_href(&h) {
                             None
+                        } else {
+                            Some(h)
                         }
                     }
-                } else if ctx.opts.pdf && !is_pdf_kept_href(&raw_href) {
-                    None
-                } else {
-                    Some(raw_href)
+                    LinkAction::Unwrap => {
+                        ctx.out_of_set_links += 1;
+                        None
+                    }
                 };
                 if let Some(href) = resolved {
                     link_emitted.push(true);
@@ -2851,14 +2890,19 @@ pub fn export_html_document_with_assets(
     assets: &mut dyn ExportAssets,
 ) -> Result<ExportResult, ExportError> {
     let (front, rest_src) = (split_front(markdown), behind_front(markdown));
+    let doc = crate::Document::open(markdown);
+    let heading_table = Arc::new(crate::slug::HeadingTable::from_doc_and_source(&doc, markdown));
+    let section_spans = body_section_spans_from_doc(opts, &doc, markdown, rest_src);
+    let body_line_base = crate::properties::front_lines(markdown);
 
     let mut ctx = ExportContext {
         opts,
         formulas,
         highlighter,
         assets,
-        heading_anchors: Vec::new().into_iter(),
-        own_anchor_lookup: None,
+        heading_table: Some(heading_table),
+        body_line_base,
+        note_doc: Some(doc),
         own_authored_ids: HashSet::new(),
         headings: Vec::new(),
         warnings: Vec::new(),
@@ -2883,7 +2927,7 @@ pub fn export_html_document_with_assets(
         max_html_bytes: MAX_EXPORT_BYTES,
         note_label: None,
         left_out_closers: Vec::new(),
-        section_spans: body_section_spans(opts, markdown, rest_src),
+        section_spans,
     };
 
     let body_html = render_markdown_body(rest_src, &mut ctx)?;
@@ -3036,9 +3080,10 @@ mod tests {
     #[test]
     fn slugger_matches_electron_desktop_slug() {
         let md = "## A\n\n## A-1\n\n## A\n\n## 中文 标题!\n\n## !!!\n\n## ???\n";
-        let ids: Vec<String> = crate::slug::heading_anchors(&crate::Document::open(md))
-            .into_iter()
-            .map(|h| h.id)
+        let ids: Vec<String> = crate::slug::HeadingTable::from_doc(&crate::Document::open(md))
+            .headings()
+            .iter()
+            .map(|h| h.id.clone())
             .collect();
         assert_eq!(ids, ["a", "a-1", "a-2", "中文-标题", "section", "section-1"]);
     }
@@ -4320,8 +4365,8 @@ mod tests {
 
     #[test]
     fn folded_headings_match_by_position_not_by_slug() {
-        // The editor keys the second heading `plan-sketch`, which is the
-        // export slug of the first one (its image alt counts).
+        // Image alt text does not count in heading slugs, so the first heading
+        // gets `plan` and the second gets `plan-sketch` (position 1).
         let md = "## Plan ![sketch](sketch.png)\n\nOne\n\n## Plan sketch\n\nTwo\n";
         let mut opts = test_opts();
         opts.pdf = true;
@@ -4367,7 +4412,7 @@ mod tests {
         for src in [md.to_string(), md.replace('\n', "\r\n")] {
             let html = export_html_document(&src, &opts, &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html;
             let art = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
-            assert!(art.contains(r#"<details class="note-section" open=""><summary class="section-head"><h2 id="a">A</h2>"#), "{art}");
+            assert!(art.contains(r#"<details class="note-section" open=""><summary class="section-head"><h2>A</h2>"#), "{art}");
             assert!(art.contains(r#"<details class="note-section"><summary class="section-head"><h2 id="b">B</h2>"#), "{art}");
             assert!(art.contains("A body") && art.contains("B body"), "{art}");
         }
@@ -4752,8 +4797,9 @@ mod tests {
                 formulas: &mut formulas,
                 highlighter: &hl,
                 assets: &mut assets,
-                heading_anchors: Vec::new().into_iter(),
-                own_anchor_lookup: None,
+                heading_table: None,
+                body_line_base: 0,
+                note_doc: None,
                 own_authored_ids: HashSet::new(),
                 headings: Vec::new(),
                 warnings: Vec::new(),
