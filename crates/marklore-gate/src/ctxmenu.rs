@@ -1329,7 +1329,7 @@ impl Editor {
         self.ctx_menu = None;
         self.finish_composition(cx);
         self.end_source_composition(cx);
-        self.stop_drag_and_autoscroll();
+        self.stop_drag();
         if let Some(src) = self.modes.source.clone() {
             src.update(cx, |s, _| s.end_drag());
         }
@@ -4223,7 +4223,7 @@ mod tests {
                 e.close_ctx_menu(false, w, cx);
             }));
 
-            // 12. drag + autoscroll + autoscroll_task
+            // 12. drag + autoscroll and its next frame
             vcx.update(|w, cx| ed.update(cx, |e, cx| {
                 e.click(Caret { path: p1.clone(), at: 0 }, false, 1, None, w, cx);
                 let view = e.effective_drag_viewport();

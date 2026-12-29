@@ -1297,12 +1297,33 @@ pub(crate) fn wheel_dy(delta: gpui::ScrollDelta, page: Size<Pixels>) -> Option<(
     (dy != 0.0 && dy.abs() >= dx.abs()).then_some((-dy, motion))
 }
 
-/// The body text size step for a wheel event with Ctrl held: 1 px a mouse-wheel
-/// notch. A touchpad (`Pixels`: a pinch, or two fingers moving while Ctrl is
-/// held) changes nothing, as Electron's page, whose pinch zoom is off.
-pub(crate) fn ctrl_wheel_zoom(delta: gpui::ScrollDelta) -> Option<i16> {
-    let dy = f32::from(delta.pixel_delta(px(1.0)).y);
-    (!delta.precise() && dy != 0.0).then_some(if dy > 0.0 { 1 } else { -1 })
+/// What a wheel or touchpad event means for Ctrl+wheel zooming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CtrlWheel {
+    /// Ctrl is not held: normal scrolling proceeds.
+    Pass,
+    /// Ctrl is held, but the delta is not a vertical wheel notch (e.g. touchpad
+    /// `Pixels`, horizontal wheel, or zero delta): swallow without zooming or
+    /// closing floating popups.
+    Swallow,
+    /// Ctrl is held with a vertical wheel notch: zoom by one step (`+1` or `-1`).
+    Zoom(i16),
+}
+
+/// Decides from a scroll event whether to pass it on, swallow it, or zoom by
+/// one step (`+1` / `-1`). Mouse-wheel notches (`Lines`/`Pages` with non-zero
+/// vertical delta) zoom; touchpad input (`Pixels`) and horizontal/zero deltas
+/// with Ctrl held are swallowed without zooming or dismissing popups.
+pub(crate) fn ctrl_wheel_action(ev: &gpui::ScrollEvent) -> CtrlWheel {
+    if !crate::keys::primary_or_ctrl(&ev.modifiers) {
+        return CtrlWheel::Pass;
+    }
+    let dy = f32::from(ev.delta.pixel_delta(px(1.0)).y);
+    if !ev.delta.precise() && dy != 0.0 {
+        CtrlWheel::Zoom(if dy > 0.0 { 1 } else { -1 })
+    } else {
+        CtrlWheel::Swallow
+    }
 }
 
 /// Phase-aware handler helper so `DispatchPhase::Capture` filters cleanly.
@@ -1317,15 +1338,16 @@ pub(crate) fn on_ctrl_wheel_zoom(
     on_step: impl Fn(i16, &mut Window, &mut App) + 'static,
 ) {
     window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
-        if !is_capture(phase)
-            || !crate::keys::primary_or_ctrl(&ev.modifiers)
-            || !hit.should_handle_scroll(window)
-        {
+        if !is_capture(phase) || !hit.should_handle_scroll(window) {
             return;
         }
-        cx.stop_propagation();
-        if let Some(step) = ctrl_wheel_zoom(ev.delta) {
-            on_step(step, window, cx);
+        match ctrl_wheel_action(ev) {
+            CtrlWheel::Pass => {}
+            CtrlWheel::Swallow => cx.stop_propagation(),
+            CtrlWheel::Zoom(step) => {
+                cx.stop_propagation();
+                on_step(step, window, cx);
+            }
         }
     });
 }
@@ -1416,7 +1438,7 @@ impl PanelScroller {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if crate::keys::primary_or_ctrl(&ev.modifiers) {
+        if ctrl_wheel_action(ev) != CtrlWheel::Pass {
             return false;
         }
         let Some((delta, motion)) = wheel_dy(ev.delta, target.viewport_bounds().size) else {
@@ -1772,19 +1794,44 @@ pub(crate) fn smooth_div(id: impl Into<ElementId>, inner: Stateful<Div>) -> Smoo
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameInputs, FrameReason, FrameRecord, InputKind, InputTag, Motion, State,
-        bring_into_view_shift, ctrl_wheel_zoom, format_frame_record, way, wheel_dy,
+        CtrlWheel, FrameInputs, FrameReason, FrameRecord, InputKind, InputTag, Motion, State,
+        bring_into_view_shift, ctrl_wheel_action, format_frame_record, way, wheel_dy,
     };
-    use gpui::{Pixels, ScrollDelta, point, px, size};
+    use gpui::{Modifiers, Pixels, ScrollDelta, ScrollEvent, point, px, size};
 
     #[test]
-    fn ctrl_wheel_zooms_on_notches_only() {
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, 1.0))), Some(1));
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, -1.0))), Some(-1));
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(1.0, 0.0))), None);
-        // A touchpad with Ctrl held: pinch or a two-finger move.
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(3.0)))), None);
-        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(-40.0)))), None);
+    fn ctrl_wheel_rule_table() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/ctrl-wheel.tsv");
+        for line in table.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [case, ctrl, kind, dx, dy, want] = cols[..] else {
+                panic!("bad row: {line}");
+            };
+            let dx: f32 = dx.parse().unwrap();
+            let dy: f32 = dy.parse().unwrap();
+            let delta = match kind {
+                "lines" => ScrollDelta::Lines(point(dx, dy)),
+                "pages" => ScrollDelta::Pages(point(dx, dy)),
+                "pixels" => ScrollDelta::Pixels(point(px(dx), px(dy))),
+                other => panic!("{case}: unknown kind {other}"),
+            };
+            let want = match want {
+                "pass" => CtrlWheel::Pass,
+                "swallow" => CtrlWheel::Swallow,
+                "zoom:+1" => CtrlWheel::Zoom(1),
+                "zoom:-1" => CtrlWheel::Zoom(-1),
+                other => panic!("{case}: unknown action {other}"),
+            };
+            let ev = ScrollEvent {
+                delta,
+                modifiers: Modifiers {
+                    control: ctrl == "yes",
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert_eq!(ctrl_wheel_action(&ev), want, "{case}");
+        }
     }
 
     const FRAME: f64 = 1000.0 / 60.0;
@@ -2298,7 +2345,17 @@ mod tests {
         assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0))), page), Some((6.0, Motion::Touchpad)));
         let notch = ScrollDelta::Pages(point(0.0, -1.0));
         assert_eq!(wheel_dy(notch, page), Some((600.0, Motion::Wheel)), "a screen a notch");
-        assert_eq!(ctrl_wheel_zoom(notch), Some(-1));
+        assert_eq!(
+            ctrl_wheel_action(&ScrollEvent {
+                delta: notch,
+                modifiers: Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            CtrlWheel::Zoom(-1),
+        );
     }
 
     #[test]

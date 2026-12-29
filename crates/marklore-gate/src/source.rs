@@ -1437,6 +1437,12 @@ impl SourceView {
         }
     }
 
+    fn drag_viewport(&self) -> Bounds<Pixels> {
+        let view = self.list.viewport_bounds();
+        let top = (view.top() + self.toolbar_cover).min(view.bottom());
+        Bounds::new(point(view.left(), top), size(view.size.width, (view.bottom() - top).max(px(0.0))))
+    }
+
     /// Every move in the window during a drag, also outside the view and the
     /// window, where no element of the view sees it: the selection's end follows,
     /// and held at or past the top or bottom edge the page scrolls that way.
@@ -1445,10 +1451,9 @@ impl SourceView {
             return;
         }
         self.mouse_move(ev, window, cx);
-        let view = self.list.viewport_bounds();
-        let top = (view.top() + self.toolbar_cover).min(view.bottom());
-        let y = ev.position.y;
-        let held = self.dragging && view.size.height > px(0.0) && (y < top + px(1.0) || y >= view.bottom() - px(1.0));
+        let view = self.drag_viewport();
+        let held = self.dragging
+            && crate::find::input_drag::edge_overshoot(ev.position.y, view.top(), view.bottom()).is_some();
         self.edge_drag = held.then_some(ev.position);
         self.edge_scroll(0.0, window, cx);
     }
@@ -1458,31 +1463,24 @@ impl SourceView {
     /// for the time since the last frame; the selection's end follows after the paint.
     fn edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.edge_drag.filter(|_| self.dragging) else { return };
-        let view = self.list.viewport_bounds();
-        let top = (view.top() + self.toolbar_cover).min(view.bottom());
-        let up = pos.y < top + px(1.0);
-        let out = if up { (pos.y - top).min(px(-1.0)) } else { (pos.y - view.bottom()).max(px(1.0)) };
-        let step = crate::find::input_drag::step(out, seconds);
-        let (_, content, shown) = self.list.estimated_scroll_metrics();
-        let at_end = |list: &ListState| {
-            let t = list.logical_scroll_top();
-            if up { t.item_ix == 0 && t.offset_in_item <= px(0.0) } else {
-                content <= shown || list.is_scrolled_to_end() == Some(true) || t.item_ix >= list.item_count()
-            }
-        };
-        if at_end(&self.list) {
-            self.edge_drag = None;
-        } else if step != px(0.0) {
-            let before = self.list.logical_scroll_top();
+        let view = self.drag_viewport();
+        match crate::find::input_drag::step_list_edge(&self.list, view, pos.y, seconds, || {
             self.stop_scrolling();
-            self.list.scroll_by(step);
-            if self.list.logical_scroll_top() == before || at_end(&self.list) {
+        }) {
+            crate::find::input_drag::EdgeStep::Inside | crate::find::input_drag::EdgeStep::AtEnd => {
                 self.edge_drag = None;
+                return;
             }
-            if !self.following_scroll {
-                self.follow_scroll(None, window, cx);
+            crate::find::input_drag::EdgeStep::Wait => {}
+            crate::find::input_drag::EdgeStep::Scrolled { more } => {
+                if !more {
+                    self.edge_drag = None;
+                }
+                if !self.following_scroll {
+                    self.follow_scroll(None, window, cx);
+                }
+                cx.notify();
             }
-            cx.notify();
         }
         if self.edge_drag.is_none() || self.edge_frame {
             return;
@@ -2257,9 +2255,12 @@ impl Render for SourceView {
                         let zoomer = post.read(cx).editor.clone();
                         crate::smooth_scroll::on_ctrl_wheel_zoom(window, hit, move |step, window, cx| {
                             let _ = zoomer.update(cx, |e, cx| {
-                                e.dismiss_link_preview(false, cx);
-                                e.close_ctx_menu(true, window, cx);
+                                let before = e.body_size;
                                 e.step_body_size(step, cx);
+                                if e.body_size != before {
+                                    e.dismiss_link_preview(false, cx);
+                                    e.close_ctx_menu(true, window, cx);
+                                }
                             });
                         });
                         let focus = post.read(cx).focus.clone();

@@ -168,7 +168,7 @@ pub struct Editor {
     /// Where the pointer is while a drag is above or below the note's view
     /// (the view scrolls that way, the selection following).
     pub(crate) autoscroll: Option<Point<Pixels>>,
-    autoscroll_task: Option<gpui::Task<()>>,
+    autoscroll_frame: bool,
     /// The IME composition in the caret's block.
     pub marked: Option<Range<usize>>,
     composition_before: Option<Composition>,
@@ -449,7 +449,7 @@ impl Editor {
             picked_inline: false,
             dragging: false,
             autoscroll: None,
-            autoscroll_task: None,
+            autoscroll_frame: false,
             reveal: 0,
             upstream: false,
             places,
@@ -749,7 +749,6 @@ impl Editor {
         self.bubble.clear_shown();
         self.dragging = false;
         self.autoscroll = None;
-        self.autoscroll_task = None;
         self.outline_target = None;
         self.outline_dirty = true;
         if self.stop_scrolling() {
@@ -1804,7 +1803,6 @@ impl Editor {
         self.dragging = false;
         self.cells.press = None;
         self.autoscroll = None;
-        self.autoscroll_task = None;
         self.drag.last_pos = None;
         self.drag.follows_page = false;
         self.drag.gap_origin = None;
@@ -1853,17 +1851,17 @@ impl Editor {
         }
     }
 
-    /// The pointer moved with a drag going on: past the top or bottom of the
-    /// view, scroll that way (as a browser does) until it comes back.
-    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+    /// The pointer moved with a drag going on: at or past the top or bottom
+    /// edge, scroll that way frame by frame until it comes back, the button is
+    /// let go, or the note ends.
+    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
             self.autoscroll = None;
             return;
         }
         self.note_drag_position(ev, cx);
         let view = self.effective_drag_viewport();
-        let y = ev.position.y;
-        if y >= view.top() && y < view.bottom() {
+        if crate::find::input_drag::edge_overshoot(ev.position.y, view.top(), view.bottom()).is_none() {
             self.autoscroll = None;
             self.drag.pending_drag_sample = None;
             self.drag_pointer_in_viewport(ev.position, window, cx);
@@ -1877,67 +1875,53 @@ impl Editor {
         if self.smooth_scroll.is_animating() {
             self.smooth_scroll.cancel();
         }
-        if self.autoscroll_task.is_none() {
-            self.autoscroll_task = Some(cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                    let go = this.update(cx, |e, cx| e.autoscroll_step(cx)).unwrap_or(false);
-                    if !go {
-                        break;
-                    }
-                }
-            }));
-        }
+        self.step_edge_scroll(0.0, window, cx);
     }
 
-    /// One frame of autoscroll: scroll by how far the pointer is outside,
-    /// then schedule post-paint selection extension against the presented frame.
-    fn autoscroll_step(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(pos) = self.autoscroll.filter(|_| self.dragging) else {
-            self.autoscroll_task = None;
-            return false;
-        };
+    /// One frame of edge drag scroll using the real elapsed time since the last
+    /// frame; post-paint selection extension runs against the newly drawn frame.
+    fn step_edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.autoscroll.filter(|_| self.dragging) else { return };
         let view = self.effective_drag_viewport();
-        if view.size.height <= px(0.0) || (pos.y >= view.top() && pos.y < view.bottom()) {
-            self.autoscroll = None;
-            self.autoscroll_task = None;
-            return false;
+        match crate::find::input_drag::step_list_edge(&self.list, view, pos.y, seconds, || {
+            if self.smooth_scroll.is_animating() {
+                self.smooth_scroll.cancel();
+            }
+        }) {
+            crate::find::input_drag::EdgeStep::Inside => {
+                self.autoscroll = None;
+                return;
+            }
+            crate::find::input_drag::EdgeStep::AtEnd => {
+                self.drag.pending_drag_sample = Some(pos);
+                self.autoscroll = None;
+                cx.notify();
+                return;
+            }
+            crate::find::input_drag::EdgeStep::Wait => {}
+            crate::find::input_drag::EdgeStep::Scrolled { more } => {
+                self.outline_target = None;
+                self.outline_dirty = true;
+                self.drag.pending_drag_sample = Some(pos);
+                cx.notify();
+                if !more {
+                    self.autoscroll = None;
+                    return;
+                }
+            }
         }
-        let up = pos.y < view.top();
-        let out = if up { pos.y - view.top() } else { pos.y - view.bottom() };
-        let step = (f32::from(out) / 3.0).clamp(-60.0, 60.0);
-        let step = if up { step.min(-2.0) } else { step.max(2.0) };
-        self.outline_target = None;
-        self.outline_dirty = true;
-        if self.smooth_scroll.is_animating() {
-            self.smooth_scroll.cancel();
+        if self.autoscroll.is_none() || self.autoscroll_frame {
+            return;
         }
-        let before_top = self.list.logical_scroll_top();
-        // A note that fits has no end to be scrolled to (`None`).
-        let (_, content, shown) = self.list.estimated_scroll_metrics();
-        let already_clamped = (up && before_top.item_ix == 0 && before_top.offset_in_item <= px(0.0))
-            || (!up && (content <= shown || self.list.is_scrolled_to_end() == Some(true)));
-        if already_clamped {
-            self.drag.pending_drag_sample = Some(pos);
-            cx.notify();
-            self.autoscroll = None;
-            self.autoscroll_task = None;
-            return false;
-        }
-        self.list.scroll_by(px(step));
-        let after_top = self.list.logical_scroll_top();
-        let at_clamp = (up && after_top.item_ix == 0 && after_top.offset_in_item <= px(0.0))
-            || (!up && (self.list.is_scrolled_to_end() == Some(true) || after_top.item_ix >= self.list.item_count()))
-            || after_top == before_top;
-        self.drag.pending_drag_sample = Some(pos);
-        cx.notify();
-        if at_clamp {
-            self.autoscroll = None;
-            self.autoscroll_task = None;
-            false
-        } else {
-            true
-        }
+        self.autoscroll_frame = true;
+        let (this, since) = (cx.weak_entity(), cx.background_executor().now());
+        window.on_next_frame(move |window, cx| {
+            let _ = this.update(cx, |e, cx| {
+                e.autoscroll_frame = false;
+                let dt = (cx.background_executor().now() - since).as_secs_f32();
+                e.step_edge_scroll(dt, window, cx);
+            });
+        });
     }
 
     /// Deletes the selection, if any; gives the top-level blocks it was in.
@@ -2288,7 +2272,6 @@ impl Editor {
         self.composition_before = None;
         self.anchor = None;
         self.quote_gap = None;
-        self.autoscroll_task = None;
         self.reset_pointer_and_hit_state();
         if !self.editable {
             self.clear_raw_block_open();

@@ -2381,7 +2381,7 @@ mod drag {
                     let y = if above { view.top() - px(30.0) } else { view.bottom() + px(30.0) };
                     let out = point(view.center().x, y);
                     e.drag_move(&movement(out), w, cx);
-                    assert!(!e.autoscroll_step(cx), "nothing to scroll");
+                    assert!(e.autoscroll.is_none() && !e.has_autoscroll_task(), "nothing to scroll");
                     out
                 }));
                 vcx.run_until_parked();

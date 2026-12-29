@@ -81,6 +81,11 @@ impl TemplateInput {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn scroll_handle(&self) -> &gpui::ScrollHandle {
+        &self.scroll
+    }
+
     fn current_step(&self, ui: crate::shell_style::UiScale) -> crate::shell_style::typography::TypeStep {
         match self.kind {
             InputKind::Template => ui.sm,

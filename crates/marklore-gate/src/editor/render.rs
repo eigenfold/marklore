@@ -710,19 +710,55 @@ impl Editor {
         self.focus_origin_subs = Some((handles, subs));
     }
 
-    pub(crate) fn stop_drag_and_autoscroll(&mut self) {
-        self.stop_drag();
-        self.autoscroll_task = None;
-    }
-
     #[cfg(test)]
     pub(crate) fn has_autoscroll_task(&self) -> bool {
-        self.autoscroll_task.is_some()
+        self.autoscroll.is_some() && self.autoscroll_frame
     }
 
     #[cfg(test)]
     pub(crate) fn has_composition_before(&self) -> bool {
         self.composition_before.is_some()
+    }
+}
+
+fn dismiss_floating_on_editor_scroll(zoomer: &Entity<Editor>, window: &mut Window, cx: &mut App) {
+    if zoomer.read(cx).has_peek_wait() {
+        zoomer.update(cx, |e, cx| e.stop_peek_waits(cx));
+    }
+    if {
+        let e = zoomer.read(cx);
+        e.link_hover.is_pointer_active()
+            || e.is_preview_visible(cx)
+            || e.backlinks.card.as_ref().is_some_and(|c| !c.pinned)
+    } {
+        zoomer.update(cx, |e, cx| {
+            e.dismiss_link_tooltip(false, cx);
+            e.dismiss_link_preview(false, cx);
+            if e.backlinks.card.as_ref().is_some_and(|c| !c.pinned) {
+                e.close_backlinks_card(cx);
+            }
+        });
+    }
+    if zoomer.read(cx).ctx_menu.is_some() {
+        zoomer.update(cx, |e, cx| e.close_ctx_menu(true, window, cx));
+    }
+    if zoomer.read(cx).breadcrumb.has_open_menu() {
+        zoomer.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
+    }
+    if zoomer.read(cx).link_box.is_some() {
+        zoomer.update(cx, |e, cx| e.close_link_box(true, window, cx));
+    }
+    if zoomer.read(cx).color_picker.open.is_some() {
+        zoomer.update(cx, |e, cx| e.close_color_picker(true, window, cx));
+    }
+    if zoomer.read(cx).bubble.is_shown() {
+        zoomer.update(cx, |e, cx| {
+            if e.bubble.focus.is_focused(window) {
+                window.focus(&e.focus, cx);
+            }
+            e.bubble.clear_shown();
+            cx.notify();
+        });
     }
 }
 
@@ -1229,7 +1265,10 @@ impl Render for Editor {
                             if !crate::smooth_scroll::is_capture(phase) {
                                 return;
                             }
-                            if zoomer.read(cx).has_peek_wait() {
+                            let wheel = crate::smooth_scroll::ctrl_wheel_action(ev);
+                            if wheel == crate::smooth_scroll::CtrlWheel::Pass
+                                && zoomer.read(cx).has_peek_wait()
+                            {
                                 zoomer.update(cx, |e, cx| e.stop_peek_waits(cx));
                             }
                             // The diagram viewer takes the wheel itself (zoom).
@@ -1250,71 +1289,55 @@ impl Render for Editor {
                             {
                                 return;
                             }
-                            let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
-                            if ctrl
+                            if wheel != crate::smooth_scroll::CtrlWheel::Pass
                                 && zoomer.update(cx, |e, _| {
                                     e.sync_cached_hit_positions();
                                     let bodies = e.drag_state().diagram_bodies.borrow();
-                                    crate::diagram_view::diagram_takes_scroll(&bodies, ev.position, ctrl)
+                                    crate::diagram_view::diagram_takes_scroll(&bodies, ev.position, true)
                                 })
                             {
                                 return;
                             }
-                            if {
-                                let e = zoomer.read(cx);
-                                e.link_hover.is_pointer_active()
-                                    || e.is_preview_visible(cx)
-                                    || e.backlinks.card.as_ref().is_some_and(|c| !c.pinned)
-                            } {
-                                zoomer.update(cx, |e, cx| {
-                                    e.dismiss_link_tooltip(false, cx);
-                                    e.dismiss_link_preview(false, cx);
-                                    if e.backlinks.card.as_ref().is_some_and(|c| !c.pinned) {
-                                        e.close_backlinks_card(cx);
+                            match wheel {
+                                crate::smooth_scroll::CtrlWheel::Swallow => {
+                                    // The narrow library overlays this editor. Its wheel must reach the tree.
+                                    if editor_hit.should_handle_scroll(window) {
+                                        cx.stop_propagation();
                                     }
-                                });
-                            }
-                            if zoomer.read(cx).ctx_menu.is_some() {
-                                zoomer.update(cx, |e, cx| e.close_ctx_menu(true, window, cx));
-                            }
-                            if zoomer.read(cx).breadcrumb.has_open_menu() {
-                                zoomer.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
-                            }
-                            if zoomer.read(cx).link_box.is_some() {
-                                zoomer.update(cx, |e, cx| e.close_link_box(true, window, cx));
-                            }
-                            if zoomer.read(cx).color_picker.open.is_some() {
-                                zoomer.update(cx, |e, cx| e.close_color_picker(true, window, cx));
-                            }
-                            if zoomer.read(cx).bubble.is_shown() {
-                                zoomer.update(cx, |e, cx| {
-                                    if e.bubble.focus.is_focused(window) {
-                                        window.focus(&e.focus, cx);
+                                }
+                                crate::smooth_scroll::CtrlWheel::Zoom(step) => {
+                                    if !editor_hit.should_handle_scroll(window) {
+                                        return;
                                     }
-                                    e.bubble.clear_shown();
-                                    cx.notify();
-                                });
-                            }
-                            // The narrow library overlays this editor. Its wheel must reach the tree.
-                            if !editor_hit.should_handle_scroll(window) { return; }
-                            if crate::keys::primary_or_ctrl(&ev.modifiers) {
-                                cx.stop_propagation();
-                                if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
-                                    zoomer.update(cx, |e, cx| e.step_body_size(step, cx));
-                                }
-                            } else {
-                                let view = zoomer.read(cx).list.viewport_bounds();
-                                if !view.contains(&ev.position) {
-                                    return;
-                                }
-                                // Wheel notches glide on the spring; touchpad
-                                // input is smoothed to an even pace per frame
-                                // (Electron's setting 触控板、滚轮与滚动条).
-                                if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
                                     cx.stop_propagation();
-                                    let smooth = zoomer.read(cx).smooth_scroll.clone();
-                                    zoomer.update(cx, |e, cx| e.note_manual_scroll(cx));
-                                    smooth.scroll_wheel(delta, motion, window, cx);
+                                    let changed = zoomer.update(cx, |e, cx| {
+                                        let before = e.body_size;
+                                        e.step_body_size(step, cx);
+                                        e.body_size != before
+                                    });
+                                    if changed {
+                                        dismiss_floating_on_editor_scroll(&zoomer, window, cx);
+                                    }
+                                }
+                                crate::smooth_scroll::CtrlWheel::Pass => {
+                                    dismiss_floating_on_editor_scroll(&zoomer, window, cx);
+                                    // The narrow library overlays this editor. Its wheel must reach the tree.
+                                    if !editor_hit.should_handle_scroll(window) {
+                                        return;
+                                    }
+                                    let view = zoomer.read(cx).list.viewport_bounds();
+                                    if !view.contains(&ev.position) {
+                                        return;
+                                    }
+                                    // Wheel notches glide on the spring; touchpad
+                                    // input is smoothed to an even pace per frame
+                                    // (Electron's setting 触控板、滚轮与滚动条).
+                                    if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
+                                        cx.stop_propagation();
+                                        let smooth = zoomer.read(cx).smooth_scroll.clone();
+                                        zoomer.update(cx, |e, cx| e.note_manual_scroll(cx));
+                                        smooth.scroll_wheel(delta, motion, window, cx);
+                                    }
                                 }
                             }
                         });
