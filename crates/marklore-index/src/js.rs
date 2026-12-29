@@ -22,7 +22,7 @@ pub fn trim(s: &str) -> &str {
 }
 
 pub fn len16(s: &str) -> usize {
-    s.chars().map(char::len_utf16).sum()
+    marklore_core::utf16::utf16_len(s)
 }
 
 pub fn utf16(s: &str) -> Vec<u16> {
@@ -55,14 +55,7 @@ pub fn byte_at16(s: &str, pos: i64) -> usize {
     if pos <= 0 {
         return 0;
     }
-    let mut at = 0i64;
-    for (b, c) in s.char_indices() {
-        if at >= pos {
-            return b;
-        }
-        at += c.len_utf16() as i64;
-    }
-    s.len()
+    marklore_core::utf16::utf16_to_byte(s, usize::try_from(pos).unwrap_or(usize::MAX))
 }
 
 /// `String.prototype.slice` on UTF-16 code units.
@@ -325,6 +318,24 @@ mod tests {
         assert_eq!(slice16(&u, 1, 2).len(), 1);
         assert_eq!(len16("a🙂b"), 4);
         assert_eq!(trim(" \u{3000}x\u{feff}"), "x");
+    }
+
+    #[test]
+    fn utf16_table_matches_core() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/utf16-offsets.tsv");
+        for line in table.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [_case, kind, text, in_a, _in_b, out_a, _out_b] = cols[..] else {
+                panic!("{cols:?}");
+            };
+            if kind == "from16" {
+                let a: i64 = in_a.parse().unwrap();
+                let want: usize = out_a.parse().unwrap();
+                assert_eq!(byte_at16(text, a), want, "{line}");
+            }
+        }
+        assert_eq!(byte_at16("a中😀b", -1), 0);
+        assert_eq!(len16("a中😀b"), 5);
     }
 
     #[test]

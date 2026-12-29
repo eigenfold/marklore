@@ -9,6 +9,8 @@
 
 #[path = "wrapgeom.rs"]
 pub(crate) mod wrapgeom;
+#[path = "bufime.rs"]
+pub(crate) mod bufime;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -66,7 +68,9 @@ pub fn bind_keys(cx: &mut App) {
         gpui::KeyBinding::new("ctrl-s", SourceSave, c),
     ]);
 }
-use crate::sourcebuf::{Buffer, Splice, clamp_char_boundary, clamp_range};
+use crate::sourcebuf::{Buffer, Splice};
+use marklore_core::utf16::clamp_range;
+use bufime::{BufIme, MarkStep};
 use crate::textblock::TextStyle;
 
 /// `.cm-editor { font-size: calc(var(--note-size) * 0.87) }`.
@@ -389,7 +393,7 @@ fn inline_attrs(line: &str, from: usize, a: &mut [Attr]) {
             }
             b'<' => {
                 // An autolink.
-                let lim = clamp_char_boundary(line, i + INLINE_LOOKAHEAD);
+                let lim = line.floor_char_boundary(i + INLINE_LOOKAHEAD);
                 let end = line[i..lim].find('>').map(|k| i + k);
                 match end {
                     Some(e) if line[i + 1..e].contains("://") && !line[i + 1..e].contains(' ') => {
@@ -410,12 +414,12 @@ fn inline_attrs(line: &str, from: usize, a: &mut [Attr]) {
                     i += 1;
                     continue;
                 }
-                let lim1 = clamp_char_boundary(line, open + INLINE_LOOKAHEAD);
+                let lim1 = line.floor_char_boundary(open + INLINE_LOOKAHEAD);
                 let Some(close) = line[open..lim1].find("](").map(|k| open + k) else {
                     i += 1;
                     continue;
                 };
-                let lim2 = clamp_char_boundary(line, close + 2 + INLINE_LOOKAHEAD);
+                let lim2 = line.floor_char_boundary(close + 2 + INLINE_LOOKAHEAD);
                 let Some(end) = line[close + 2..lim2].find(')').map(|k| close + 2 + k) else {
                     i += 1;
                     continue;
@@ -492,11 +496,7 @@ pub struct SourceView {
     /// The text, for the editor to read without this view (saving, tabs).
     shared: Rc<RefCell<String>>,
     pub marked: Option<Range<usize>>,
-    /// A composition under way: where it started, what it replaced, the
-    /// selection before it.
-    compose: Option<(usize, String, (usize, usize))>,
-    #[cfg(windows)]
-    native_preedit: Option<crate::win_ime::Composition>,
+    ime: BufIme,
     goal_x: Option<Pixels>,
     pub list: ListState,
     top_inset: Pixels,
@@ -567,9 +567,7 @@ impl SourceView {
             buf,
             shared,
             marked: None,
-            compose: None,
-            #[cfg(windows)]
-            native_preedit: None,
+            ime: BufIme::default(),
             goal_x: None,
             list,
             top_inset: px(0.0),
@@ -650,8 +648,8 @@ impl SourceView {
         self.buf = Buffer::with_shared(text, self.shared.clone());
         self.buf.move_to(anchor, false);
         self.buf.move_to(head, true);
-        self.marked = None;
-        self.compose = None;
+        self.ime.end_native_preedit(&self.marked, cx);
+        self.ime.clear(&mut self.marked);
         self.kinds.clear();
         self.fence_after.clear();
         self.shaped.borrow_mut().clear();
@@ -706,7 +704,7 @@ impl SourceView {
     /// Shows the line holding `at` and places the caret at `at` (clamped to char boundary).
     pub fn show_caret_at(&mut self, at: usize) {
         self.commit();
-        let clamped = clamp_char_boundary(&self.buf.text, at);
+        let clamped = self.buf.text.floor_char_boundary(at);
         let line = self.buf.line_of(clamped);
         self.buf.move_to(clamped, false);
         self.goal_x = None;
@@ -774,8 +772,8 @@ impl SourceView {
     pub(crate) fn apply_from_rich(&mut self, text: &str, cx: &mut Context<Self>) {
         self.sync = None;
         if let Some(s) = self.buf.sync_from_rich(text) {
-            self.marked = None;
-            self.compose = None;
+            self.ime.end_native_preedit(&self.marked, cx);
+            self.ime.clear(&mut self.marked);
             self.reveal_center = false;
             self.splice(s);
             self.rev += 1;
@@ -804,8 +802,8 @@ impl SourceView {
             }
         }
         if changed {
-            self.marked = None;
-            self.compose = None;
+            self.ime.end_native_preedit(&self.marked, cx);
+            self.ime.clear(&mut self.marked);
             self.reveal_center = false;
             self.rev += 1;
             cx.notify();
@@ -999,11 +997,11 @@ impl SourceView {
                 self.splice(s);
             }
             if let Some((a, h)) = next_sel {
-                self.buf.anchor = clamp_char_boundary(&self.buf.text, a);
-                self.buf.head = clamp_char_boundary(&self.buf.text, h);
+                self.buf.anchor = self.buf.text.floor_char_boundary(a);
+                self.buf.head = self.buf.text.floor_char_boundary(h);
             }
-            self.marked = None;
-            self.compose = None;
+            self.ime.end_native_preedit(&self.marked, cx);
+            self.ime.clear(&mut self.marked);
             self.rev += 1;
             self.goal_x = None;
             self.reveal = true;
@@ -2276,154 +2274,36 @@ impl Render for SourceView {
 
 // --- The input method, on the caret's line ----------------------------------------
 
-pub(crate) fn to16(s: &str, at: usize) -> usize {
-    s[..clamp_char_boundary(s, at)].encode_utf16().count()
-}
-
-pub(crate) fn from16(s: &str, u: usize) -> usize {
-    let mut n = 0;
-    for (i, c) in s.char_indices() {
-        if n >= u {
-            return i;
-        }
-        n += c.len_utf16();
-    }
-    s.len()
-}
-
-pub(crate) fn ime_compose_into(
-    buf: &mut Buffer,
-    compose: &mut Option<(usize, String, (usize, usize))>,
-    r: Range<usize>,
-    s: &str,
-) -> (Range<usize>, Splice) {
-    let r = clamp_range(&buf.text, r);
-    if compose.is_none() {
-        *compose = Some((r.start, buf.text[r.clone()].to_string(), (buf.anchor, buf.head)));
-    }
-    let new_r = r.start..r.start + s.len();
-    let splice = buf.replace_raw(r, s);
-    (new_r, splice)
-}
-
-pub(crate) fn ime_commit(
-    buf: &mut Buffer,
-    marked: &mut Option<Range<usize>>,
-    compose: &mut Option<(usize, String, (usize, usize))>,
-) -> bool {
-    if marked.is_none() && compose.is_none() {
-        return false;
-    }
-    if let Some((at, old, before)) = compose.take() {
-        let new = marked
-            .take()
-            .map(|m| {
-                let m = clamp_range(&buf.text, m);
-                buf.text[m].to_string()
-            })
-            .unwrap_or_default();
-        let at = clamp_char_boundary(&buf.text, at);
-        let before = (clamp_char_boundary(&buf.text, before.0), clamp_char_boundary(&buf.text, before.1));
-        buf.record_composition(at, old, new, before, Instant::now());
-    }
-    *marked = None;
-    true
-}
-
-pub(crate) fn ime_cancel(
-    buf: &mut Buffer,
-    marked: &mut Option<Range<usize>>,
-    compose: &mut Option<(usize, String, (usize, usize))>,
-) -> Option<Splice> {
-    if marked.is_none() && compose.is_none() {
-        return None;
-    }
-    let m = marked.take();
-    let c = compose.take();
-    match (m, c) {
-        (Some(m), Some((_, old, (orig_anchor, orig_head)))) => {
-            let m = clamp_range(&buf.text, m);
-            let splice = buf.replace_raw(m, &old);
-            buf.anchor = clamp_char_boundary(&buf.text, orig_anchor);
-            buf.head = clamp_char_boundary(&buf.text, orig_head);
-            Some(splice)
-        }
-        (None, Some((at, old, (orig_anchor, orig_head)))) => {
-            let at = clamp_char_boundary(&buf.text, at);
-            let splice = buf.replace_raw(at..at, &old);
-            buf.anchor = clamp_char_boundary(&buf.text, orig_anchor);
-            buf.head = clamp_char_boundary(&buf.text, orig_head);
-            Some(splice)
-        }
-        (Some(m), None) => {
-            let m = clamp_range(&buf.text, m);
-            Some(buf.replace_raw(m, ""))
-        }
-        (None, None) => None,
-    }
-}
-
 impl SourceView {
-    /// The line the input method sees: the composition's, else the caret's.
-    fn ime_line(&self) -> Range<usize> {
-        let at = self.marked.as_ref().map(|m| m.start).unwrap_or(self.buf.head);
-        let at = clamp_char_boundary(&self.buf.text, at);
-        self.buf.line_range(self.buf.line_of(at))
-    }
-
-    fn abs(&self, r16: &Range<usize>) -> Range<usize> {
-        let l = self.ime_line();
-        let s = &self.buf.text[l.clone()];
-        l.start + from16(s, r16.start)..l.start + from16(s, r16.end)
-    }
-
-    fn rel16(&self, r: &Range<usize>) -> Range<usize> {
-        let l = self.ime_line();
-        let s = &self.buf.text[l.clone()];
-        to16(s, r.start.clamp(l.start, l.end) - l.start)..to16(s, r.end.clamp(l.start, l.end) - l.start)
-    }
-
-    fn compose_into(&mut self, r: Range<usize>, s: &str) -> Range<usize> {
-        let (new_r, splice) = ime_compose_into(&mut self.buf, &mut self.compose, r, s);
-        self.splice(splice);
-        new_r
-    }
-
     fn take_ime_edit(&self) -> Option<SourceCompositionEdit> {
-        let (at, old, before_sel) = self.compose.as_ref()?;
+        let c = self.ime.compose_state()?;
         let new_range = self
             .marked
             .as_ref()
             .map(|m| clamp_range(&self.buf.text, m.clone()))
             .unwrap_or_else(|| {
-                let c = clamp_char_boundary(&self.buf.text, *at);
-                c..c
+                let at = self.buf.text.floor_char_boundary(c.at);
+                at..at
             });
         let new = &self.buf.text[new_range.clone()];
-        if old == new {
+        if c.old == new {
             return None;
         }
         let mut before_text = self.buf.text.clone();
-        before_text.replace_range(new_range, old);
-        let kind = if old.is_empty() {
+        before_text.replace_range(new_range, &c.old);
+        let kind = if c.old.is_empty() {
             crate::sourcebuf::Kind::Typing
         } else {
             crate::sourcebuf::Kind::Other
         };
         Some(SourceCompositionEdit {
             kind,
-            at: clamp_char_boundary(&self.buf.text, *at),
-            old_len: old.len(),
+            at: self.buf.text.floor_char_boundary(c.at),
+            old_len: c.old.len(),
             new_len: new.len(),
-            before_sel: *before_sel,
+            before_sel: c.before,
             before_text,
         })
-    }
-
-    fn commit(&mut self) -> bool {
-        #[cfg(windows)]
-        { self.native_preedit = None; }
-        ime_commit(&mut self.buf, &mut self.marked, &mut self.compose)
     }
 
     /// Commits the open composition as one edit with its undo step. When
@@ -2431,7 +2311,7 @@ impl SourceView {
     /// a composition was committed.
     fn commit_edit(&mut self, always: bool, cx: &mut Context<Self>) -> bool {
         let ime = self.take_ime_edit();
-        if !self.commit() {
+        if !self.ime.commit(&mut self.buf, &mut self.marked) {
             if always {
                 self.edit(None, |_| {}, cx);
             }
@@ -2450,26 +2330,15 @@ impl SourceView {
         true
     }
 
-    // Only local commits end the OS preedit. A native result or unmark
-    // already ended it and goes straight to commit_edit.
-    #[cfg(windows)]
-    fn end_native_preedit(&mut self, cx: &mut Context<Self>) {
-        if self.marked.is_some() && let Some(ime) = self.native_preedit.take() {
-            cx.spawn(async move |_, _| ime.cancel()).detach();
-        }
-    }
-
     pub(crate) fn commit_composition(&mut self, cx: &mut Context<Self>) -> bool {
-        #[cfg(windows)]
-        self.end_native_preedit(cx);
+        self.ime.end_native_preedit(&self.marked, cx);
         self.commit_edit(false, cx)
     }
 
     pub(crate) fn commit_composition_for_editor(&mut self, cx: &mut Context<Self>) -> Option<SourceCompositionEdit> {
-        #[cfg(windows)]
-        self.end_native_preedit(cx);
+        self.ime.end_native_preedit(&self.marked, cx);
         let edit = self.take_ime_edit();
-        if self.commit() {
+        if self.ime.commit(&mut self.buf, &mut self.marked) {
             self.rev += 1;
             self.sync = None;
             cx.notify();
@@ -2480,9 +2349,7 @@ impl SourceView {
     }
 
     pub(crate) fn cancel_composition(&mut self, cx: &mut Context<Self>) -> bool {
-        #[cfg(windows)]
-        { self.native_preedit = None; }
-        if let Some(splice) = ime_cancel(&mut self.buf, &mut self.marked, &mut self.compose) {
+        if let Some(splice) = self.ime.cancel_local(&mut self.buf, &mut self.marked, cx) {
             self.splice(splice);
             self.edit(None, |_| {}, cx);
             true
@@ -2490,24 +2357,29 @@ impl SourceView {
             false
         }
     }
+
+    #[cfg(all(windows, test, feature = "shot"))]
+    pub(crate) fn seed_native_preedit_for_test(&mut self) {
+        self.ime.seed_native_preedit_for_test();
+    }
+
+    #[cfg(all(windows, test, feature = "shot"))]
+    pub(crate) fn has_native_preedit_for_test(&self) -> bool {
+        self.ime.has_native_preedit_for_test()
+    }
 }
 
 impl EntityInputHandler for SourceView {
     fn text_for_range(&mut self, r16: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        let r = clamp_range(&self.buf.text, self.abs(&r16));
-        actual.replace(self.rel16(&r));
-        Some(self.buf.text[r].to_string())
+        bufime::text_for_range(&self.buf, &self.marked, r16, actual)
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let l = self.ime_line();
-        let sel = self.buf.sel();
-        let r = if sel.start >= l.start && sel.end <= l.end { sel } else { self.buf.head..self.buf.head };
-        Some(UTF16Selection { range: self.rel16(&r), reversed: self.buf.anchor > self.buf.head })
+        Some(bufime::selected_text_range(&self.buf, &self.marked))
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|m| self.rel16(m))
+        bufime::marked_text_range(&self.buf, &self.marked)
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -2520,12 +2392,9 @@ impl EntityInputHandler for SourceView {
         // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
         self.dragging = false;
-        let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
-        let r = clamp_range(&self.buf.text, r);
-        if self.compose.is_some() {
-            let text = self.buf.normalize(text);
-            let new_r = self.compose_into(r, &text);
-            self.marked = Some(new_r);
+        let r = bufime::target_range(&self.buf, &self.marked, r16);
+        if let Some(splice) = self.ime.finish_replace(&mut self.buf, &mut self.marked, r.clone(), text) {
+            self.splice(splice);
             self.commit_edit(true, cx);
             return;
         }
@@ -2543,41 +2412,24 @@ impl EntityInputHandler for SourceView {
         // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
         self.dragging = false;
-        let text = text.replace(['\r', '\n'], " ");
-        if text.is_empty() {
-            self.cancel_composition(cx);
-            return;
+        match self.ime.replace_and_mark(&mut self.buf, &mut self.marked, r16, text, new_sel) {
+            MarkStep::Cancelled(Some(splice)) | MarkStep::Updated(splice) => {
+                self.splice(splice);
+                self.edit(None, |_| {}, cx);
+            }
+            MarkStep::Cancelled(None) => {}
         }
-        let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
-        #[cfg(windows)]
-        { self.native_preedit = crate::win_ime::Composition::current(); }
-        let new_r = self.compose_into(r, &text);
-        self.marked = Some(new_r.clone());
-        if let Some(ns) = new_sel {
-            let s = &text;
-            let a = new_r.start + from16(s, ns.start);
-            let b = new_r.start + from16(s, ns.end);
-            self.buf.anchor = a;
-            self.buf.head = b;
-        }
-        self.edit(None, |_| {}, cx);
     }
 
     fn bounds_for_range(&mut self, r16: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let painted = self.painted.get(self.rev)?;
-        let r = self.abs(&r16);
-        let line = self.buf.line_of(r.start);
-        let (b, w) = painted.get(&line).cloned()?;
-        drop(painted);
         let line_h = look(&self.style).line_h;
-        let p = w.position_for_index(r.start - self.buf.starts[line], line_h)?;
-        Some(Bounds { origin: b.origin + p, size: size(px(2.0), line_h) })
+        bufime::bounds_for_range(&self.buf, &self.marked, r16, line_h, |line| painted.get(&line).cloned())
     }
 
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        let at = self.index_at(p)?;
-        let l = self.ime_line();
-        (at >= l.start && at <= l.end).then(|| to16(&self.buf.text[l.clone()], at - l.start))
+        let at = self.index_at(p);
+        bufime::character_index_for_point(&self.buf, &self.marked, at)
     }
 }
 
@@ -2792,7 +2644,7 @@ impl Editor {
 /// 1-based `(line, col)` of the caret in `buf` (character count on the line).
 #[cfg_attr(not(feature = "shot"), allow(dead_code))]
 pub fn caret_line_col(buf: &Buffer) -> (usize, usize) {
-    let head = clamp_char_boundary(&buf.text, buf.head);
+    let head = buf.text.floor_char_boundary(buf.head);
     let line = buf.line_of(head);
     let start = buf.starts[line];
     let col = buf.text[start..head].chars().count() + 1;
@@ -2861,10 +2713,11 @@ mod tests {
 
     #[test]
     fn utf16_offsets_round_trip() {
+        use marklore_core::utf16::{byte_to_utf16, utf16_to_byte};
         let s = "a中😀b";
-        assert_eq!(to16(s, s.len()), 5);
-        assert_eq!(from16(s, 2), 4);
-        assert_eq!(from16(s, 4), 8);
+        assert_eq!(byte_to_utf16(s, s.len()), 5);
+        assert_eq!(utf16_to_byte(s, 2), 4);
+        assert_eq!(utf16_to_byte(s, 4), 8);
     }
 
     #[test]
@@ -2950,38 +2803,39 @@ mod tests {
 
     #[test]
     fn ime_cancel_restores_replaced_cjk_selection_and_to16_snaps_boundaries() {
+        use marklore_core::utf16::byte_to_utf16;
         let s = "a中😀b";
-        assert_eq!(to16(s, 2), 1);
-        assert_eq!(to16(s, 6), 2);
-        assert_eq!(to16(s, 99), 5);
+        assert_eq!(byte_to_utf16(s, 2), 1);
+        assert_eq!(byte_to_utf16(s, 6), 2);
+        assert_eq!(byte_to_utf16(s, 99), 5);
 
         let mut b = Buffer::new("前缀甲乙后缀".to_string());
         let sel_start = "前缀".len();
         let sel_end = "前缀甲乙".len();
         b.move_to(sel_start, false);
         b.move_to(sel_end, true);
-        let mut compose = None;
+        let mut ime = BufIme::default();
 
         // Start composing over selected "甲乙".
         let sel = b.sel();
-        let (r1, _) = ime_compose_into(&mut b, &mut compose, sel, "zh");
-        let (r2, _) = ime_compose_into(&mut b, &mut compose, r1, "zhong");
+        let (r1, _) = ime.compose_into(&mut b, sel, "zh");
+        let (r2, _) = ime.compose_into(&mut b, r1, "zhong");
         let mut marked = Some(r2);
         assert_eq!(b.text, "前缀zhong后缀");
 
         // Cancel composition: must restore "甲乙" and original selection without pushing an undo step.
-        assert!(ime_cancel(&mut b, &mut marked, &mut compose).is_some());
+        assert!(ime.cancel(&mut b, &mut marked).is_some());
         assert_eq!(b.text, "前缀甲乙后缀");
         assert_eq!((b.anchor, b.head), (sel_start, sel_end));
         assert_eq!(marked, None);
-        assert_eq!(compose, None);
+        assert!(ime.compose_state().is_none());
         assert!(!b.can_undo());
 
         // Mid-UTF-8 marked range during commit must clamp rather than panic.
         b.move_to(sel_end, false);
-        let (r3, _) = ime_compose_into(&mut b, &mut compose, sel_end..sel_end, "文");
+        let (r3, _) = ime.compose_into(&mut b, sel_end..sel_end, "文");
         marked = Some(r3.start + 1..r3.end + 1);
-        assert!(ime_commit(&mut b, &mut marked, &mut compose));
+        assert!(ime.commit(&mut b, &mut marked));
         assert_eq!(marked, None);
         assert_eq!(b.text, "前缀甲乙文后缀");
         assert!(b.undo().is_some());
@@ -2990,10 +2844,10 @@ mod tests {
         // Shared buffer holds preedit immediately so flushing before save sees committed text.
         let shared = Rc::new(RefCell::new(String::from("abc")));
         let mut sb = Buffer::with_shared("abc".to_string(), shared.clone());
-        let mut s_compose = None;
-        let (sr, _) = ime_compose_into(&mut sb, &mut s_compose, 3..3, "你好");
+        let mut s_ime = BufIme::default();
+        let (sr, _) = s_ime.compose_into(&mut sb, 3..3, "你好");
         let mut s_marked = Some(sr);
-        assert!(ime_commit(&mut sb, &mut s_marked, &mut s_compose));
+        assert!(s_ime.commit(&mut sb, &mut s_marked));
         assert_eq!(s_marked, None);
         assert_eq!(*shared.borrow(), "abc你好");
     }

@@ -83,7 +83,7 @@ impl LineStarts {
         let Some(row) = self.line_slice(source, line) else {
             return false;
         };
-        col <= row.encode_utf16().count() + 1
+        col <= crate::utf16::utf16_len(row) + 1
     }
 
     /// Byte offset inside the BOM-stripped body for 1-based `(line, col)` (UTF-16 units), matching
@@ -92,17 +92,7 @@ impl LineStarts {
         let body = &source[self.bom_len..];
         let line_1 = line.max(1).min(self.offsets.len());
         let (start, end) = self.line_body_range(body, line_1)?;
-        let row = &body[start..end];
-        let mut units = 0usize;
-        let mut off = 0usize;
-        for ch in row.chars() {
-            if units + 1 >= col.max(1) {
-                break;
-            }
-            units += ch.len_utf16();
-            off += ch.len_utf8();
-        }
-        Some(start + off)
+        Some(start + crate::utf16::utf16_to_byte(&body[start..end], col.saturating_sub(1)))
     }
 
     /// Returns the 1-based line containing `body_byte`.

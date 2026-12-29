@@ -39,7 +39,7 @@ mod suite {
             0.0
         };
         let raw = r.start + ((span as f32) * f).round() as usize;
-        floor_char_boundary(text, raw.clamp(r.start, r.end))
+        text.floor_char_boundary(raw.clamp(r.start, r.end))
     }
 
     /// Maps a source byte range in `source_text` to a preview location.

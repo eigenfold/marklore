@@ -1,5 +1,6 @@
 use super::*;
 use crate::htmlclip::{MARKLORE_MD_MARKER, write_rich_clipboard};
+use marklore_core::utf16::{byte_to_utf16, range_from_utf16, range_to_utf16, utf16_to_byte};
 
 impl Editor {
     pub(super) fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
@@ -1116,27 +1117,6 @@ impl Editor {
         self.show_toast(marklore_core::i18n::t("已复制"), cx);
     }
 
-    // --- UTF-16 offsets for the input method (the caret's block) -------------
-
-    pub(super) fn to_utf16(text: &str, at: usize) -> usize {
-        text[..clamp_char_boundary(text, at)].encode_utf16().count()
-    }
-
-    fn from_utf16(text: &str, u: usize) -> usize {
-        let mut n = 0;
-        for (i, c) in text.char_indices() {
-            if n >= u {
-                return i;
-            }
-            n += c.len_utf16();
-        }
-        text.len()
-    }
-
-    fn range_from_utf16(text: &str, r: &Range<usize>) -> Range<usize> {
-        Self::from_utf16(text, r.start)..Self::from_utf16(text, r.end)
-    }
-
     pub(crate) fn finish_composition(&mut self, cx: &mut Context<Self>) {
         if let Some(range) = self.marked.clone() {
             let text = self.flat().text[range].to_string();
@@ -1233,7 +1213,7 @@ impl Editor {
     fn input_range(&mut self, range_utf16: Option<Range<usize>>) -> (Range<usize>, (usize, usize)) {
         let block = self.caret.path.block;
         if let Some(r) = range_utf16 {
-            return (Self::range_from_utf16(&self.flat().text, &r), (block, block + 1));
+            return (range_from_utf16(&self.flat().text, r), (block, block + 1));
         }
         if let Some(m) = self.marked.clone() {
             return (m, (block, block + 1));
@@ -1246,8 +1226,8 @@ impl Editor {
 impl EntityInputHandler for Editor {
     fn text_for_range(&mut self, range_utf16: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         let f = self.flat();
-        let r = Self::range_from_utf16(&f.text, &range_utf16);
-        actual.replace(Self::to_utf16(&f.text, r.start)..Self::to_utf16(&f.text, r.end));
+        let r = range_from_utf16(&f.text, range_utf16);
+        actual.replace(range_to_utf16(&f.text, r.clone()));
         Some(f.text[r].to_string())
     }
 
@@ -1256,14 +1236,14 @@ impl EntityInputHandler for Editor {
         // A selection over several blocks shows the input method the caret.
         let r = self.sel_in_block().unwrap_or(self.caret.at..self.caret.at);
         Some(UTF16Selection {
-            range: Self::to_utf16(&f.text, r.start)..Self::to_utf16(&f.text, r.end),
+            range: range_to_utf16(&f.text, r),
             reversed: self.anchor.as_ref().is_some_and(|a| (&a.path, a.at) > (&self.caret.path, self.caret.at)),
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let f = self.flat();
-        self.marked.as_ref().map(|m| Self::to_utf16(&f.text, m.start)..Self::to_utf16(&f.text, m.end))
+        self.marked.as_ref().map(|m| range_to_utf16(&f.text, m.clone()))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1396,12 +1376,12 @@ impl EntityInputHandler for Editor {
         let end = marklore_core::rules::insert_text_with_marks(&mut self.doc, &Caret { path: path.clone(), at: r.start }, &clean, self.stored_marks).at;
         self.marked = Some(r.start..end);
         let caret_at = match &new_selected_utf16 {
-            Some(sel) => r.start + Self::from_utf16(&clean, sel.end),
+            Some(sel) => r.start + utf16_to_byte(&clean, sel.end),
             None => end,
         };
         self.caret = Caret { path, at: caret_at.min(end) };
         self.anchor = new_selected_utf16
-            .map(|sel| Caret { path: self.caret.path.clone(), at: r.start + Self::from_utf16(&clean, sel.start) })
+            .map(|sel| Caret { path: self.caret.path.clone(), at: r.start + utf16_to_byte(&clean, sel.start) })
             .filter(|anchor| *anchor != self.caret);
         self.edited_span(lo, hi, cx);
     }
@@ -1409,7 +1389,7 @@ impl EntityInputHandler for Editor {
     fn bounds_for_range(&mut self, range_utf16: Range<usize>, _element: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let (bounds, lay) = self.active.as_ref()?;
         let f = self.flat();
-        let r = Self::range_from_utf16(&f.text, &range_utf16);
+        let r = range_from_utf16(&f.text, range_utf16);
         let rect = lay.rects(r.clone()).into_iter().next().unwrap_or_else(|| lay.caret_rect(r.start, self.upstream));
         Some(Bounds { origin: bounds.origin + rect.origin, size: rect.size })
     }
@@ -1417,7 +1397,7 @@ impl EntityInputHandler for Editor {
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         let (bounds, lay) = self.active.as_ref()?;
         let at = lay.index_for(p - bounds.origin);
-        Some(Self::to_utf16(&self.flat().text, at))
+        Some(byte_to_utf16(&self.flat().text, at))
     }
 }
 

@@ -38,12 +38,11 @@ use crate::editor::{
     ToggleItalic, Undo, Up, WordLeft, WordRight,
 };
 use crate::editor::hitmap::HitMap;
-use crate::settings_ui::TemplateInput;
 use crate::floating::{Align, AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::shell_style::{layout, radius, space};
 use crate::find::input_drag::{Drag, DragInput, Field};
+use crate::source::bufime::{self, BufIme, MarkStep};
 use crate::source::wrapgeom::{self, PaintedLine, painted_index_at, row_edge_offset, vertical_target};
-use crate::source::{from16, to16};
 use crate::sourcebuf::{Buffer, Kind, Splice};
 use crate::textblock::{BlockLayout, formula};
 
@@ -985,9 +984,8 @@ pub struct MathInput {
     pub focus: FocusHandle,
     pub buf: Buffer,
     pub marked: Option<Range<usize>>,
-    /// A composition under way: where it started, what it replaced, the
-    /// selection before it.
-    compose: Option<(usize, String, (usize, usize))>,
+    ime: BufIme,
+    blur_sub: Option<gpui::Subscription>,
     /// Several lines (a display formula); else Enter commits and line
     /// breaks typed or pasted become spaces.
     multiline: bool,
@@ -1026,7 +1024,8 @@ impl MathInput {
             focus: cx.focus_handle(),
             buf,
             marked: None,
-            compose: None,
+            ime: BufIme::default(),
+            blur_sub: None,
             multiline,
             goal_x: None,
             font,
@@ -1071,7 +1070,8 @@ impl MathInput {
     }
 
     fn go(&mut self, at: usize, select: bool, cx: &mut Context<Self>) {
-        TemplateInput::ime_move_to(&mut self.buf, &mut self.marked, &mut self.compose, at, select);
+        self.commit_composition(cx);
+        self.buf.move_to(at, select);
         self.goal_x = None;
         cx.notify();
     }
@@ -1079,7 +1079,7 @@ impl MathInput {
     fn finish(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked.is_some() {
             if !commit
-                && TemplateInput::cancel_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose)
+                && self.ime.cancel_local(&mut self.buf, &mut self.marked, cx).is_some()
             {
                 self.changed(cx);
             }
@@ -1096,7 +1096,7 @@ impl MathInput {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_composition();
+        self.commit_composition(cx);
         let ed = self.editor.clone();
         window.defer(cx, move |window, cx| {
             let _ = ed.update(cx, |e, cx| {
@@ -1109,13 +1109,15 @@ impl MathInput {
     }
 
     fn sideways(&mut self, right: bool, select: bool, cx: &mut Context<Self>) {
-        TemplateInput::ime_sideways(&mut self.buf, &mut self.marked, &mut self.compose, right, select);
+        self.commit_composition(cx);
+        self.ime.sideways(&mut self.buf, &mut self.marked, right, select);
         self.goal_x = None;
         cx.notify();
     }
 
     fn word(&mut self, right: bool, select: bool, cx: &mut Context<Self>) {
-        TemplateInput::ime_word(&mut self.buf, &mut self.marked, &mut self.compose, right, select);
+        self.commit_composition(cx);
+        self.ime.word(&mut self.buf, &mut self.marked, right, select);
         self.goal_x = None;
         cx.notify();
     }
@@ -1123,7 +1125,7 @@ impl MathInput {
     /// Up or Down a shown row; past the first or last, to the text's start
     /// or end.
     fn vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
-        let committed = TemplateInput::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
+        let committed = self.commit_composition(cx);
         let painted = self.painted.get(self.rev);
         let Some((at, x)) = vertical_target(&self.buf, self.goal_x, painted.as_deref().map(|v| &v[..]), down) else {
             if committed {
@@ -1138,7 +1140,7 @@ impl MathInput {
     }
 
     fn row_edge(&mut self, end: bool, select: bool, cx: &mut Context<Self>) {
-        TemplateInput::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
+        self.commit_composition(cx);
         let at = {
             let painted = self.painted.get(self.rev);
             row_edge_offset(&self.buf, painted.as_deref().map(|v| &v[..]), end)
@@ -1155,17 +1157,16 @@ impl MathInput {
         cx.stop_propagation();
         self.drag.stop();
         window.focus(&self.focus, cx);
-        let committed = TemplateInput::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
+        let committed = self.commit_composition(cx);
         let Some(at) = self.index_at(ev.position) else {
             if committed {
                 cx.notify();
             }
             return;
         };
-        let (_, start_drag) = TemplateInput::ime_mouse_click(
+        let (_, start_drag) = self.ime.mouse_click(
             &mut self.buf,
             &mut self.marked,
-            &mut self.compose,
             at,
             ev.click_count,
             ev.modifiers.shift,
@@ -1235,67 +1236,61 @@ impl MathInput {
 
     // --- The input method, on the caret's line ----------------------------------
 
-    fn ime_line(&self) -> Range<usize> {
-        let at = self.marked.as_ref().map(|m| m.start).unwrap_or(self.buf.head);
-        self.buf.line_range(self.buf.line_of(at))
-    }
-
-    fn abs(&self, r16: &Range<usize>) -> Range<usize> {
-        let l = self.ime_line();
-        let s = &self.buf.text[l.clone()];
-        l.start + from16(s, r16.start)..l.start + from16(s, r16.end)
-    }
-
-    fn rel16(&self, r: &Range<usize>) -> Range<usize> {
-        let l = self.ime_line();
-        let s = &self.buf.text[l.clone()];
-        to16(s, r.start.clamp(l.start, l.end) - l.start)..to16(s, r.end.clamp(l.start, l.end) - l.start)
-    }
-
-    fn compose_into(&mut self, r: Range<usize>, s: &str) {
-        if self.compose.is_none() {
-            self.compose = Some((r.start, self.buf.text[r.clone()].to_string(), (self.buf.anchor, self.buf.head)));
+    fn commit_composition(&mut self, cx: &mut Context<Self>) -> bool {
+        let committed = self.ime.commit_local(&mut self.buf, &mut self.marked, cx);
+        if committed {
+            *self.draft.borrow_mut() = self.buf.text.clone();
         }
-        self.buf.replace_raw(r, s);
+        committed
     }
 
-    fn commit_composition(&mut self) {
-        TemplateInput::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
-        *self.draft.borrow_mut() = self.buf.text.clone();
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn first_line_origin_for_test(&self) -> Option<Point<Pixels>> {
+        self.painted.get(self.rev).and_then(|p| p.first().cloned().flatten().map(|(b, _)| b.origin))
+    }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn reset_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.buf = Buffer::new(text.to_string());
+        self.ime.clear(&mut self.marked);
+        self.invalidate_painted();
+        cx.notify();
+    }
+
+    #[cfg(all(windows, test, feature = "shot"))]
+    pub(crate) fn seed_native_preedit_for_test(&mut self) {
+        self.ime.seed_native_preedit_for_test();
+    }
+
+    #[cfg(all(windows, test, feature = "shot"))]
+    pub(crate) fn has_native_preedit_for_test(&self) -> bool {
+        self.ime.has_native_preedit_for_test()
     }
 }
 
 impl EntityInputHandler for MathInput {
     fn text_for_range(&mut self, r16: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
-        let r = self.abs(&r16);
-        actual.replace(self.rel16(&r));
-        Some(self.buf.text[r].to_string())
+        bufime::text_for_range(&self.buf, &self.marked, r16, actual)
     }
 
     fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
-        let l = self.ime_line();
-        let sel = self.buf.sel();
-        let r = if sel.start >= l.start && sel.end <= l.end { sel } else { self.buf.head..self.buf.head };
-        Some(UTF16Selection { range: self.rel16(&r), reversed: self.buf.anchor > self.buf.head })
+        Some(bufime::selected_text_range(&self.buf, &self.marked))
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|m| self.rel16(m))
+        bufime::marked_text_range(&self.buf, &self.marked)
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.commit_composition();
+        self.ime.commit(&mut self.buf, &mut self.marked);
         self.changed(cx);
     }
 
     fn replace_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
+        let r = bufime::target_range(&self.buf, &self.marked, r16);
         let text = self.clean(text);
-        if self.compose.is_some() {
-            let text = self.buf.normalize(&text);
-            self.compose_into(r.clone(), &text);
-            self.marked = Some(r.start..r.start + text.len());
-            self.commit_composition();
+        if self.ime.finish_replace(&mut self.buf, &mut self.marked, r.clone(), &text).is_some() {
+            self.ime.commit(&mut self.buf, &mut self.marked);
             self.changed(cx);
             return;
         }
@@ -1331,34 +1326,20 @@ impl EntityInputHandler for MathInput {
     }
 
     fn replace_and_mark_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
-        let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
-        let text = text.replace(['\r', '\n'], " ");
-        self.compose_into(r.clone(), &text);
-        self.marked = (!text.is_empty()).then(|| r.start..r.start + text.len());
-        if let Some(ns) = new_sel {
-            self.buf.anchor = r.start + from16(&text, ns.start);
-            self.buf.head = r.start + from16(&text, ns.end);
+        match self.ime.replace_and_mark(&mut self.buf, &mut self.marked, r16, text, new_sel) {
+            MarkStep::Cancelled(Some(_)) | MarkStep::Updated(_) => self.changed(cx),
+            MarkStep::Cancelled(None) => {}
         }
-        if text.is_empty() {
-            self.commit_composition();
-        }
-        self.changed(cx);
     }
 
     fn bounds_for_range(&mut self, r16: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let painted = self.painted.get(self.rev)?;
-        let r = self.abs(&r16);
-        let line = self.buf.line_of(r.start);
-        let (b, w) = painted.get(line).cloned().flatten()?;
-        drop(painted);
-        let p = w.position_for_index(r.start - self.buf.starts[line], self.line_h)?;
-        Some(Bounds { origin: b.origin + p, size: size(px(2.0), self.line_h) })
+        bufime::bounds_for_range(&self.buf, &self.marked, r16, self.line_h, |line| painted.get(line).cloned().flatten())
     }
 
     fn character_index_for_point(&mut self, p: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        let at = self.index_at(p)?;
-        let l = self.ime_line();
-        (at >= l.start && at <= l.end).then(|| to16(&self.buf.text[l.clone()], at - l.start))
+        let at = self.index_at(p);
+        bufime::character_index_for_point(&self.buf, &self.marked, at)
     }
 }
 
@@ -1375,7 +1356,15 @@ impl DragInput for MathInput {
 }
 
 impl Render for MathInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blur_sub.is_none() {
+            let focus = self.focus.clone();
+            self.blur_sub = Some(cx.on_blur(&focus, window, |v, _, cx| {
+                if v.commit_composition(cx) {
+                    v.changed(cx);
+                }
+            }));
+        }
         let this = cx.entity();
         let lines = self.buf.lines();
         self.painted.begin(self.rev).resize(lines, None);
@@ -1433,7 +1422,8 @@ impl Render for MathInput {
             .on_action(cx.listener(|v, _: &SelectWordLeft, _, cx| v.word(false, true, cx)))
             .on_action(cx.listener(|v, _: &SelectWordRight, _, cx| v.word(true, true, cx)))
             .on_action(cx.listener(|v, _: &SelectAll, _, cx| {
-                TemplateInput::ime_select_all(&mut v.buf, &mut v.marked, &mut v.compose);
+                v.commit_composition(cx);
+                v.ime.select_all(&mut v.buf, &mut v.marked);
                 v.goal_x = None;
                 cx.notify();
             }))
@@ -1664,7 +1654,7 @@ mod tests {
         PopTarget, TextPath, apply_pending_math_to_doc, is_escaped_dollar, resolve_math_pop_anchor,
         strip_math_delimiters,
     };
-    use crate::settings_ui::TemplateInput;
+    use crate::source::bufime::BufIme;
     use crate::sourcebuf::Buffer;
     use gpui::{Bounds, point, px, size};
 
@@ -1674,48 +1664,44 @@ mod tests {
         buf.move_to(3, false);
 
         // Simulate composition of "nihao" at end of "x+1".
-        let mut compose = Some((3, String::new(), (3, 3)));
-        buf.replace_raw(3..3, "nihao");
-        let mut marked = Some(3..8);
+        let mut ime = BufIme::default();
+        let (m, _) = ime.compose_into(&mut buf, 3..3, "nihao");
+        let mut marked = Some(m);
 
-        assert!(TemplateInput::ime_sideways(&mut buf, &mut marked, &mut compose, false, false));
+        assert!(ime.sideways(&mut buf, &mut marked, false, false));
         assert_eq!(marked, None);
-        assert!(compose.is_none());
+        assert!(ime.compose_state().is_none());
         assert_eq!(buf.text, "x+1nihao");
         assert_eq!(buf.head, 7);
 
         // Next composition + word move + select all + mouse click.
-        compose = Some((7, String::new(), (7, 7)));
-        buf.replace_raw(7..7, "ab");
-        marked = Some(7..9);
-        assert!(TemplateInput::ime_word(&mut buf, &mut marked, &mut compose, false, false));
+        let (m, _) = ime.compose_into(&mut buf, 7..7, "ab");
+        marked = Some(m);
+        assert!(ime.word(&mut buf, &mut marked, false, false));
         assert_eq!(marked, None);
 
-        compose = Some((buf.head, String::new(), (buf.anchor, buf.head)));
         let at = buf.head;
-        buf.replace_raw(at..at, "cd");
-        marked = Some(at..at + 2);
-        assert!(TemplateInput::ime_select_all(&mut buf, &mut marked, &mut compose));
+        let (m, _) = ime.compose_into(&mut buf, at..at, "cd");
+        marked = Some(m);
+        assert!(ime.select_all(&mut buf, &mut marked));
         assert_eq!(marked, None);
         assert_eq!(buf.sel(), 0..buf.text.len());
 
         // Cancel composition restores original selection/text.
         let r = buf.sel();
-        compose = Some((r.start, buf.text[r.clone()].to_string(), (buf.anchor, buf.head)));
-        buf.replace_raw(r.clone(), "qq");
-        marked = Some(r.start..r.start + 2);
-        assert!(TemplateInput::cancel_ime_composition(&mut buf, &mut marked, &mut compose));
+        let (m, _) = ime.compose_into(&mut buf, r, "qq");
+        marked = Some(m);
+        assert!(ime.cancel(&mut buf, &mut marked).is_some());
         assert_eq!(marked, None);
-        assert!(compose.is_none());
+        assert!(ime.compose_state().is_none());
         assert_eq!(buf.sel(), 0..buf.text.len());
 
         // Mouse click during composition commits and places caret.
         let n = buf.text.len();
         buf.move_to(n, false);
-        compose = Some((n, String::new(), (n, n)));
-        buf.replace_raw(n..n, "zz");
-        marked = Some(n..n + 2);
-        let (committed, _) = TemplateInput::ime_mouse_click(&mut buf, &mut marked, &mut compose, 1, 1, false);
+        let (m, _) = ime.compose_into(&mut buf, n..n, "zz");
+        marked = Some(m);
+        let (committed, _) = ime.mouse_click(&mut buf, &mut marked, 1, 1, false);
         assert!(committed);
         assert_eq!(marked, None);
         assert_eq!(buf.head, 1);

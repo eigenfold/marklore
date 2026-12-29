@@ -49,8 +49,8 @@ pub fn map_block(
     let first = ranges[..block].partition_point(|r| r.start < start);
     let after = block + ranges[block..].partition_point(|r| r.start <= start);
     let entries = doc.blocks.get(first..after)?;
-    let from = floor_char_boundary(text, start);
-    let slice = &text[from..ceil_char_boundary(text, ranges[after - 1].end.max(from))];
+    let from = text.floor_char_boundary(start);
+    let slice = &text[from..text.ceil_char_boundary(ranges[after - 1].end.max(from))];
     let (mut leaves, mut non_text) = (Vec::new(), Vec::new());
     crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
         if let [entry] = entries {
@@ -100,7 +100,7 @@ pub fn block_source_ranges(doc: &Document, text: &str) -> Vec<Range<usize>> {
                 }
             })
             .unwrap_or(last_start);
-        let clamped = floor_char_boundary(text, s.min(len)).max(last_start);
+        let clamped = text.floor_char_boundary(s.min(len)).max(last_start);
         last_start = clamped;
         starts.push(clamped);
     }
@@ -128,22 +128,6 @@ pub fn slot_offsets(doc: &Document, text_len: usize) -> Vec<usize> {
         out[k] = text_len.saturating_sub(tail);
     }
     out
-}
-
-pub fn floor_char_boundary(s: &str, mut at: usize) -> usize {
-    at = at.min(s.len());
-    while at > 0 && !s.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
-}
-
-pub fn ceil_char_boundary(s: &str, mut at: usize) -> usize {
-    at = at.min(s.len());
-    while at < s.len() && !s.is_char_boundary(at) {
-        at += 1;
-    }
-    at
 }
 
 fn char_matches(g: char, c: char) -> bool {
@@ -367,25 +351,25 @@ fn find_details_parts(slice: &str, fold: &crate::details::Fold) -> (Range<usize>
     let sum_start = lower
         .find("<summary")
         .and_then(|k| slice.get(k..)?.find('>').map(|gt| k + gt + 1))
-        .unwrap_or_else(|| floor_char_boundary(slice, fold.head.len()));
-    let sum_start = floor_char_boundary(slice, sum_start);
+        .unwrap_or_else(|| slice.floor_char_boundary(fold.head.len()));
+    let sum_start = slice.floor_char_boundary(sum_start);
     let sum_end = lower
         .get(sum_start..)
         .and_then(|s| s.find("</summary>"))
         .map(|k| sum_start + k)
         .unwrap_or(sum_start);
-    let sum_end = floor_char_boundary(slice, sum_end);
+    let sum_end = slice.floor_char_boundary(sum_end);
     let body_start = slice
         .get(sum_end..)
         .and_then(|s| s.find('>'))
         .map(|gt| sum_end + gt + 1)
         .unwrap_or(sum_end);
-    let body_start = floor_char_boundary(slice, body_start);
+    let body_start = slice.floor_char_boundary(body_start);
     let body_end = lower
         .rfind("</details>")
         .filter(|&k| k >= body_start)
         .unwrap_or(slice.len());
-    let body_end = ceil_char_boundary(slice, body_end.max(body_start));
+    let body_end = slice.ceil_char_boundary(body_end.max(body_start));
     (sum_start..sum_end, body_start..body_end)
 }
 
@@ -698,7 +682,7 @@ fn collect_seq_children_in_slice(
                     );
                     *src_cursor = span.end.max(*src_cursor);
                 } else {
-                    let sub_start = floor_char_boundary(slice, *src_cursor);
+                    let sub_start = slice.floor_char_boundary(*src_cursor);
                     let sub_slice = &slice[sub_start..];
                     collect_quote_mappings(
                         doc,
@@ -711,7 +695,7 @@ fn collect_seq_children_in_slice(
                         non_text,
                     );
                     if let Some(last_end) = leaves.last().and_then(|l| l.glyphs.last()).map(|g| g.1.end) {
-                        *src_cursor = floor_char_boundary(slice, last_end.saturating_sub(slice_offset).max(*src_cursor));
+                        *src_cursor = slice.floor_char_boundary(last_end.saturating_sub(slice_offset).max(*src_cursor));
                     }
                 }
                 while *glyph_next < glyphs.len() && glyphs[*glyph_next].1.start < *src_cursor {
@@ -719,13 +703,13 @@ fn collect_seq_children_in_slice(
                 }
             }
             Block::Details { fold, children: dchildren } => {
-                let cur = floor_char_boundary(slice, *src_cursor);
+                let cur = slice.floor_char_boundary(*src_cursor);
                 let lower = slice[cur..].to_ascii_lowercase();
                 if let Some(rel) = lower.find("<details") {
-                    let start = floor_char_boundary(slice, cur + rel);
+                    let start = slice.floor_char_boundary(cur + rel);
                     let end = lower[rel..]
                         .find("</details>")
-                        .map(|k| ceil_char_boundary(slice, start + k + "</details>".len()))
+                        .map(|k| slice.ceil_char_boundary(start + k + "</details>".len()))
                         .unwrap_or(slice.len());
                     collect_block_mappings(
                         doc,
@@ -745,20 +729,20 @@ fn collect_seq_children_in_slice(
                 }
             }
             Block::Columns(cols) => {
-                let cur = floor_char_boundary(slice, *src_cursor);
+                let cur = slice.floor_char_boundary(*src_cursor);
                 *src_cursor = collect_columns(doc, cols, path, slice, cur, slice_offset, leaves, non_text);
                 while *glyph_next < glyphs.len() && glyphs[*glyph_next].1.start < *src_cursor {
                     *glyph_next += 1;
                 }
             }
             Block::MathDisplay { tex } => {
-                let cur = floor_char_boundary(slice, *src_cursor);
+                let cur = slice.floor_char_boundary(*src_cursor);
                 let needle = tex.lines().next().unwrap_or(tex).trim();
                 let at = slice[cur..]
                     .find(needle)
                     .map(|k| cur + k)
                     .unwrap_or(cur);
-                let end = ceil_char_boundary(slice, (at + tex.len().max(2)).min(slice.len()));
+                let end = slice.ceil_char_boundary((at + tex.len().max(2)).min(slice.len()));
                 non_text.push(MappedNonText {
                     path: path.clone(),
                     kind: LocatedBlockKind::Formula,
@@ -770,14 +754,14 @@ fn collect_seq_children_in_slice(
                 }
             }
             Block::Raw { source, .. } => {
-                let cur = floor_char_boundary(slice, *src_cursor);
+                let cur = slice.floor_char_boundary(*src_cursor);
                 let at = slice[cur..]
                     .find(source.as_str())
                     .or_else(|| slice[cur..].find(source.trim_end()))
                     .or_else(|| slice[cur..].find(source.trim()))
                     .map(|k| cur + k)
                     .unwrap_or(cur);
-                let end = ceil_char_boundary(slice, (at + source.len()).min(slice.len()));
+                let end = slice.ceil_char_boundary((at + source.len()).min(slice.len()));
                 collect_block_mappings(
                     doc,
                     child,

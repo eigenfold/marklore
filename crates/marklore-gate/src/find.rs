@@ -1136,18 +1136,6 @@ impl FindInput {
             self.move_to(i, cx);
         }
     }
-
-    fn to16(&self, o: usize) -> usize {
-        to16(&self.text, o)
-    }
-
-    fn range16(&self, r: &Range<usize>) -> Range<usize> {
-        range16(&self.text, r)
-    }
-
-    fn range8(&self, r: &Range<usize>) -> Range<usize> {
-        range8(&self.text, r)
-    }
 }
 
 impl DragInput for FindInput {
@@ -1179,13 +1167,13 @@ impl EntityInputHandler for FindInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let r = self.range8(&range);
-        actual.replace(self.range16(&r));
+        let r = marklore_core::utf16::range_from_utf16(&self.text, range);
+        actual.replace(marklore_core::utf16::range_to_utf16(&self.text, r.clone()));
         Some(self.text[r].to_string())
     }
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.text.encode_utf16().count())
+        Some(marklore_core::utf16::utf16_len(&self.text))
     }
 
     fn selected_text_range(
@@ -1195,13 +1183,13 @@ impl EntityInputHandler for FindInput {
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
-            range: self.range16(&self.sel),
+            range: marklore_core::utf16::range_to_utf16(&self.text, self.sel.clone()),
             reversed: self.reversed,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|r| self.range16(r))
+        self.marked.as_ref().map(|r| marklore_core::utf16::range_to_utf16(&self.text, r.clone()))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1274,7 +1262,7 @@ impl EntityInputHandler for FindInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let r = self.range8(&range);
+        let r = marklore_core::utf16::range_from_utf16(&self.text, range);
         let guard = self.last_layout.borrow();
         let (bounds, shaped) = guard.as_ref()?;
         let sx = self.scroll_x.get();
@@ -1292,7 +1280,7 @@ impl EntityInputHandler for FindInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.to16(self.index_for(p)))
+        Some(marklore_core::utf16::byte_to_utf16(&self.text, self.index_for(p)))
     }
 }
 
