@@ -29,6 +29,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Corners, DevicePixels, Entity, EntityId, MouseButton,
     Pixels, Point, RenderImage, SharedString, SvgSize, WeakEntity, Window, px, size,
 };
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Caret, TextPath};
 use marklore_core::{Block, BlockId, RawKind};
 
@@ -49,7 +50,7 @@ const COMPILE_ENTRIES: usize = 32;
 /// The code card body's padding (`.diagram-host { padding: 12px }`) and
 /// border.
 pub(super) const HOST_PAD: f32 = 12.0;
-pub(super) const CARD_BORDER: f32 = 1.0;
+pub(crate) const CARD_BORDER: f32 = 1.0;
 
 // ---------------------------------------------------------------------------
 // Compiling and rasterising, cached
@@ -366,6 +367,11 @@ impl Store {
             ce.last_used = self.compile_clock;
             ce.painted_frame = frame;
         }
+    }
+
+    /// The same as `hit`, for a diagram that is not being drawn.
+    fn outcome(&self, key: &CompileKey, raw: &str) -> Option<&Outcome> {
+        self.compiled.get(key).filter(|entry| entry.raw.as_ref() == raw).map(|entry| &entry.outcome)
     }
 
     /// The outcome kept for `key`, if it was compiled from `raw`.
@@ -1027,11 +1033,8 @@ pub(super) fn lookup_any_compiled(raw: &str, font_px: f32, max_width: f32) -> Op
     let exact = CompileKey::new(raw, theme, font_px, max_width);
     STORE.with(|s| {
         let s = s.borrow();
-        if let Some(c) = s.compiled.get(&exact).filter(|e| e.raw.as_ref() == raw).and_then(|e| match &e.outcome {
-            Outcome::Drawn(c) => Some(c.clone()),
-            _ => None,
-        }) {
-            return Some(c);
+        if let Some(Outcome::Drawn(c)) = s.outcome(&exact, raw) {
+            return Some(c.clone());
         }
         s.compiled.iter().find_map(|(k, entry)| {
             if k.dark == exact.dark && k.font_centi == exact.font_centi && entry.raw.as_ref() == raw {
@@ -1506,12 +1509,29 @@ fn resolve_viewport_height(live_list_h: f32, prev_viewport_h: f32, window_h: Opt
     }
 }
 
-/// The diagram's font size for a note in `style`, and its room in a card
+/// The diagram's font size in a text of `size`, and its room in a card
 /// `max_width` wide.
-pub(super) fn diagram_metrics(style: &crate::textblock::TextStyle, max_width: Pixels) -> (f32, f32) {
-    let font_px = f32::from(style.size) * diagram::FONT_SHARE;
+pub(super) fn diagram_metrics(size: Pixels, max_width: Pixels) -> (f32, f32) {
+    let font_px = f32::from(size) * diagram::FONT_SHARE;
     let inner = f32::from(max_width) - 2.0 * (CARD_BORDER + HOST_PAD);
     (font_px, inner.max(40.0))
+}
+
+/// The height of the figure of the code block `raw`, read as `block`, in a card
+/// `max_width` wide among a text of `size`; `None` where its text is drawn.
+pub(crate) fn figure_height(raw: &str, block: &CodeBlock, size: Pixels, max_width: Pixels, viewport_h: f32) -> Option<f32> {
+    if !diagram::may_be_mermaid(raw) || !diagram::is_diagram(block) || diagram::too_long(&block.text) {
+        return None;
+    }
+    let (font_px, inner_w) = diagram_metrics(size, max_width);
+    let key = CompileKey::new(raw, crate::theme::current(), font_px, inner_w);
+    let known_size = STORE.with(|s| {
+        let s = s.borrow();
+        let failed = matches!(s.outcome(&key, raw), Some(Outcome::Failed(_)));
+        (!failed).then(|| s.last_sizes.peek(&(key.source, key.len)))
+    })?;
+    let (_, h) = diagram::reserved_size(known_size, &block.text, inner_w, viewport_h, font_px);
+    Some(h + 2.0 * HOST_PAD)
 }
 
 fn clamp_column_width(max_width: Pixels, viewport_w: Pixels, read_gutter: bool) -> Pixels {
@@ -1559,7 +1579,7 @@ impl Editor {
         viewer::diagram_viewer_sig(self, window)
     }
 
-    pub(super) fn viewport_height(&self, window: Option<&Window>) -> f32 {
+    pub(crate) fn viewport_height(&self, window: Option<&Window>) -> f32 {
         // Prefer the current frame's laid-out list height (excluding topbar
         // and any debug/status banners), then the previous frame's list height,
         // and only then the window height minus the topbar.
@@ -1592,7 +1612,7 @@ impl Editor {
         let Some(block_id) = self.doc.node(path).and_then(Block::id) else {
             return Err(None);
         };
-        let (font_px, inner_w) = diagram_metrics(&self.style, effective_card_width(max_width, measured_card_width(this.entity_id(), block_id)));
+        let (font_px, inner_w) = diagram_metrics(self.style.size, effective_card_width(max_width, measured_card_width(this.entity_id(), block_id)));
         let fit_inputs = FitInputs {
             inner_w,
             viewport_h: self.viewport_height(Some(window)),
@@ -1623,7 +1643,7 @@ impl Editor {
         let path = self.diagram_paths().get(n.wrapping_sub(1)).cloned().ok_or_else(|| format!("no diagram {n}"))?;
         let Some(Block::Raw { source, .. }) = self.doc.node(&path) else { return Err("not a raw block".into()) };
         let col = crate::settings::current().column_width_px(f32::from(self.style.size));
-        let (font_px, inner_w) = diagram_metrics(&self.style, self.live_column_width(px(col)));
+        let (font_px, inner_w) = diagram_metrics(self.style.size, self.live_column_width(px(col)));
         let vh = self.viewport_height(None);
         Ok((source.as_str().into(), font_px, inner_w, vh, crate::theme::current()))
     }
@@ -1656,7 +1676,7 @@ impl Editor {
             return false;
         };
         let col = crate::settings::current().column_width_px(f32::from(self.style.size));
-        let (font_px, inner_w) = diagram_metrics(&self.style, self.live_column_width(px(col)));
+        let (font_px, inner_w) = diagram_metrics(self.style.size, self.live_column_width(px(col)));
         lookup_any_compiled(source, font_px, inner_w)
             .is_some_and(|c| diagram::fit(c.width, c.height, inner_w, self.viewport_height(Some(window)), font_px).reduced())
     }
@@ -1742,7 +1762,7 @@ pub(crate) fn render_static(
     if kind != RawKind::Code || !diagram::may_be_mermaid(source) {
         return Err(None);
     }
-    let (font_px, inner_w) = diagram_metrics(style, max_width);
+    let (font_px, inner_w) = diagram_metrics(style.size, max_width);
     let fit_inputs = FitInputs { inner_w, viewport_h, font_px };
     let block_ix = path.block;
     let ids = preview_diagram_ids(path);

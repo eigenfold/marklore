@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui::{Div, TextAlign};
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::details::Fold;
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::images::ImageAlign;
@@ -9,6 +10,7 @@ use marklore_core::images::ImageAlign;
 use super::*;
 use crate::blockdraw::{BlockHost, DetailsFrame, DrawCtx, FoldOwner, RawParts};
 use crate::linkpreview::PreviewHost;
+use crate::rawdraw::codetoolbar::CodeLook;
 
 /// The editor as a view of `blockdraw`: its texts take the caret, its folds and
 /// boxes change the note, and what is open or selected is drawn so.
@@ -102,8 +104,8 @@ impl BlockHost for EditorHost<'_> {
         }
     }
 
-    fn code_height_cap(&self, path: &TextPath, source: &str, font_px: f32) -> Option<f32> {
-        crate::rawdraw::codetoolbar::code_drawn_height_cap(self.ed, self.this.entity_id(), path, source, font_px)
+    fn code_look(&self, path: &TextPath, block: &CodeBlock, _style: &TextStyle) -> CodeLook {
+        self.ed.code_look(path, block)
     }
 
     fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
@@ -319,6 +321,7 @@ impl Editor {
                 let carries = fn_host == Some(ix);
                 crate::sections::undrawn_row_height(anchor, self.folded_away(ix), drawn_at_end, carries)
             },
+            &|path, block| self.code_look(path, block),
         )
     }
 

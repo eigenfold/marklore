@@ -17,6 +17,7 @@ use gpui::{
     AnyElement, App, Bounds, Div, ElementId, EntityId, FontWeight, Hsla, MouseButton, Pixels, SharedString, TextAlign,
     Window, canvas, div, px, svg,
 };
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Step, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::images::ImageAlign;
@@ -28,6 +29,7 @@ use crate::codeedit::CodeBox;
 use crate::images::{IMG_GAP_Y, ImageContext};
 use crate::linkpreview::{PreviewHost, wrap_preview_target};
 use crate::motion::{FoldClip, FoldKey, fold_cancel, fold_record_open_height, fold_state};
+use crate::rawdraw::codetoolbar::CodeLook;
 use crate::rawdraw::html::{RawEditor, RawHost};
 use crate::rawdraw::{self, NoteTable, RawHitMap, RawMarksCtx, TableHits, TablePins};
 use crate::shell_style::{radius, space};
@@ -262,28 +264,15 @@ pub(crate) fn details_frame(
 
 /// The blocks of the body of the fold at `path` (its children after the
 /// summary), each drawn by `draw` with its index and its path: all of them, or
-/// as many as are needed to fill `room`.
-#[cfg(all(test, feature = "shot"))]
+/// as many as are needed to fill `room`. Those `skip` names are left out.
+#[allow(clippy::too_many_arguments)]
 fn body_blocks(
     children: &[Block],
     path: &TextPath,
     style: &TextStyle,
     width: Pixels,
     room: Option<f32>,
-    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
-    draw: impl FnMut(usize, &Block, &TextPath) -> AnyElement,
-) -> Vec<AnyElement> {
-    body_blocks_with(children, path, style, width, room, code_cap, |_, _| false, draw)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn body_blocks_with(
-    children: &[Block],
-    path: &TextPath,
-    style: &TextStyle,
-    width: Pixels,
-    room: Option<f32>,
-    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+    code_look: &dyn Fn(&TextPath, &CodeBlock) -> CodeLook,
     skip: impl Fn(&Block, &TextPath) -> bool,
     mut draw: impl FnMut(usize, &Block, &TextPath) -> AnyElement,
 ) -> Vec<AnyElement> {
@@ -303,7 +292,7 @@ fn body_blocks_with(
         out.push(draw(i, child, &child_path));
         if room.is_some() {
             filled += gap
-                + crate::sections::block_height_hint_for(child, child_path, n, style.line_height, f32::from(width), code_cap);
+                + crate::sections::block_height_hint_for(child, child_path, n, style.line_height, f32::from(width), code_look);
         }
     }
     out
@@ -363,9 +352,9 @@ pub(crate) trait BlockHost {
     }
     /// The fold at `path`: whether it is folded, and what its arrow does.
     fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a>;
-    /// The height a code block is cut at while it is folded.
-    fn code_height_cap(&self, _path: &TextPath, _source: &str, _font_px: f32) -> Option<f32> {
-        None
+    /// How the code block at `path` is shown.
+    fn code_look(&self, _path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+        CodeLook::read_only(block, f32::from(style.size), 0.0, style.page_scale)
     }
     /// The divider being dragged between two columns, and their shares.
     fn dragged_column_shares(&self, _path: &TextPath) -> Option<(usize, [f32; 2])> {
@@ -621,14 +610,14 @@ fn draw_leaf(
                     (own, around) => own.or(around),
                 };
                 let wraps = block_wrapper_aligns(children.get(1..).unwrap_or_default(), wrap);
-                let code_cap = |path: &TextPath, source: &str| host.code_height_cap(path, source, n);
-                body_blocks_with(
+                let code_look = |path: &TextPath, block: &CodeBlock| host.code_look(path, block, style);
+                body_blocks(
                     children,
                     path,
                     style,
                     ctx.max_width,
                     room,
-                    &code_cap,
+                    &code_look,
                     |child, child_path| is_hidden_footnote_def(host, child, child_path),
                     |i, child, path| {
                         draw_block(host, child, path, DrawCtx { wrap: wraps[i - 1], ..ctx }, window)
@@ -908,7 +897,8 @@ mod tests {
         let style = crate::editor::state_tests::test_style();
         let drawn = |room: Option<f32>| {
             let mut paths = Vec::new();
-            let blocks = body_blocks(children, &TextPath::top(0), &style, px(400.0), room, &|_, _| None, |i, _, path| {
+            let look = |_: &TextPath, block: &CodeBlock| CodeLook::read_only(block, 16.0, 0.0, 1.0);
+            let blocks = body_blocks(children, &TextPath::top(0), &style, px(400.0), room, &look, |_, _| false, |i, _, path| {
                 assert_eq!(path.steps, vec![Step::Details(i)]);
                 paths.push(i);
                 div().into_any_element()
@@ -957,8 +947,8 @@ mod tests {
         fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
             self.0.details(path, fold, style)
         }
-        fn code_height_cap(&self, path: &TextPath, source: &str, font_px: f32) -> Option<f32> {
-            self.0.code_height_cap(path, source, font_px)
+        fn code_look(&self, path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+            self.0.code_look(path, block, style)
         }
         fn dragged_column_shares(&self, path: &TextPath) -> Option<(usize, [f32; 2])> {
             self.0.dragged_column_shares(path)
@@ -1263,6 +1253,31 @@ fn main() {}
         let [texts, boxes] = vcx.update(|_, cx| view.read(cx).places(cx));
         let texts = texts.into_iter().map(|(path, at)| (doc.flat(&path).expect("a text of the block").text.to_string(), at));
         (texts.collect(), boxes[&TextPath::top(0)])
+    }
+
+    /// The estimate of a card of code beside the card that is drawn. No line here
+    /// wraps: the letters of the test font are not as wide as those of a real one.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_card_of_code_is_as_high_as_estimated() {
+        use crate::settings::{ReadingStyle, Settings};
+        let many = format!("```rust\n{}```", "a\n".repeat(40));
+        let mut cx = gpui::TestAppContext::single();
+        for reading_style in [ReadingStyle::Standard, ReadingStyle::Compact] {
+            crate::settings::set(Settings { reading_style, ..Settings::default() });
+            for source in [
+                "```rust\na\n```",
+                "~~~\na\nb\nc\n~~~",
+                "    a\n    b\n    c",
+                many.as_str(),
+                "```mermaid\ngraph TD\nA-->B\n```",
+            ] {
+                let block = Block::raw(source.to_string(), RawKind::Code);
+                let drawn = f32::from(read_alone(&block, &mut cx).1.size.height);
+                let hint = crate::sections::block_height_hint(&block, 16.0, 1.7, 600.0);
+                assert!((drawn - hint).abs() <= 1.0, "{reading_style:?} {source}: {drawn} drawn, {hint} estimated");
+            }
+        }
     }
 
     #[cfg(feature = "shot")]

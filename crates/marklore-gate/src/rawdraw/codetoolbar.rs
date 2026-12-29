@@ -12,17 +12,19 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, ElementId, Entity, EntityId, FocusHandle, Focusable, Hsla,
+    AnyElement, App, Bounds, CursorStyle, ElementId, Entity, FocusHandle, Focusable, Hsla,
     KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, RenderOnce, ScrollHandle, Size,
     Subscription, TextAlign, Window, actions, canvas, div, fill, linear_color_stop,
     linear_gradient, point, px, relative, size,
 };
-use marklore_core::codeblock::params_lang;
+use marklore_core::codeblock::{CodeBlock, params_lang};
 use marklore_core::diffview::LineKind;
 use marklore_core::edit::{Flat, TextPath};
 use marklore_core::i18n::{t, t_plural};
 
+use crate::codeedit::CODE_SIZE;
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::diagram_view::CARD_BORDER;
 use crate::editor::Editor;
 use crate::find::{FindInput, SearchEvent, SearchField};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
@@ -42,7 +44,7 @@ const MENU_MAX_HEIGHT: f32 = 240.0;
 const FIELD_WIDTH: f32 = 132.0;
 const FOLD_MAX_LINES: usize = 30;
 const FOLD_MAX_CHARS: usize = 4000;
-pub(crate) const FOLD_COLLAPSED_EM: f32 = 18.0;
+const FOLD_COLLAPSED_EM: f32 = 18.0;
 const FOLD_FADE_EM: f32 = 7.0;
 
 pub(crate) fn code_line_count(source: &str) -> usize {
@@ -60,33 +62,59 @@ pub(crate) fn code_fold_lines(source: &str) -> Option<usize> {
 
 /// Shared predicate for whether a rendered code box is long enough to fold.
 pub(crate) fn foldable_code_lines(editable: bool, params: &str, text: &str) -> Option<usize> {
-    if editable || display_lang_label(params).eq_ignore_ascii_case("mermaid") {
+    if editable || crate::diagram::is_mermaid_info(params) {
         return None;
     }
     code_fold_lines(text)
 }
 
-/// Drawn height cap for a code block at `path` when folded (or mid-fold).
-/// Returns `None` when the block is drawn at its full unfolded height.
-pub(crate) fn code_drawn_height_cap(
-    ed: &Editor,
-    ed_id: EntityId,
-    path: &TextPath,
-    source: &str,
-    font_px: f32,
-) -> Option<f32> {
-    let cb = marklore_core::codeblock::parse(source)?;
-    foldable_code_lines(ed.editable, &cb.params, &cb.text)?;
-    let is_collapsed = !ed.is_code_open(path);
-    let m = toolbar_metrics(&ed.style);
-    let chrome_h = m.min_h.max(m.btn_min_h + m.pad_t + m.pad_b) + 2.0;
-    let fold_key = crate::motion::FoldKey::Code(path.clone());
-    if let Some(frame) = crate::motion::fold_state(ed_id, &fold_key)
-        && frame.target_expanded != is_collapsed
-    {
-        return (!frame.need_measure || frame.target_expanded).then_some(frame.cur_h + chrome_h);
+/// What is seen of folded code, among a text of `font_px`.
+pub(crate) fn folded_code_h(font_px: f32) -> f32 {
+    font_px * CODE_SIZE * FOLD_COLLAPSED_EM
+}
+
+/// How a view shows a code block.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CodeLook {
+    pub wrap: bool,
+    /// The height the code is cut at, folded or while its fold moves.
+    pub cut_h: Option<f32>,
+    /// The height a diagram fits into, or `None` where its text is shown.
+    pub viewport_h: Option<f32>,
+    /// `TextStyle::page_scale` of the page it is on.
+    pub page_scale: f32,
+}
+
+impl CodeLook {
+    /// In a view that only shows it, as it is there at first.
+    pub(crate) fn read_only(block: &CodeBlock, font_px: f32, viewport_h: f32, page_scale: f32) -> Self {
+        let state = CodeCardState::default();
+        let folded = state.collapsed && foldable_code_lines(false, &block.params, &block.text).is_some();
+        Self {
+            wrap: state.wrap,
+            cut_h: folded.then(|| folded_code_h(font_px)),
+            viewport_h: Some(viewport_h),
+            page_scale,
+        }
     }
-    is_collapsed.then(|| font_px * 0.84 * FOLD_COLLAPSED_EM + chrome_h)
+}
+
+/// The height of the card of the code block `raw`, read as `block`, `width`
+/// wide among a text of `font_px`, before it is laid out.
+pub(crate) fn code_card_height(raw: &str, block: &CodeBlock, look: CodeLook, font_px: f32, width: f32) -> f32 {
+    let m = toolbar_metrics(look.page_scale);
+    let figure = look
+        .viewport_h
+        .and_then(|viewport_h| crate::diagram_view::figure_height(raw, block, px(font_px), px(width), viewport_h));
+    let body = figure.unwrap_or_else(|| {
+        let size = font_px * CODE_SIZE;
+        let room = look.wrap.then(|| (width - 2.0 * (CARD_BORDER + m.pre_pad_x)) / size);
+        let rows = crate::sections::code_rows(&block.text, room) as f32;
+        let line_h = size * crate::settings::with_current(crate::settings::Settings::code_line_height);
+        let h = m.pre_pad_t + rows * line_h + m.pre_pad_b;
+        look.cut_h.map_or(h, |cut| h.min(cut))
+    });
+    m.around_body_h() + body
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,10 +467,19 @@ struct ToolbarMetrics {
     hscroll: BarSizes,
 }
 
-/// The sizes in the reading style that is set, on a page drawn as `style` says.
-fn toolbar_metrics(style: &TextStyle) -> ToolbarMetrics {
-    let k = style.page_scale;
-    let compact = matches!(crate::settings::current().reading_style, ReadingStyle::Compact);
+impl ToolbarMetrics {
+    /// The height of a card without its body: the bar with the line under it,
+    /// and the card's border.
+    fn around_body_h(&self) -> f32 {
+        let button = self.btn_min_h.max(self.text * self.line_h + 2.0 * self.btn_pad_y);
+        self.min_h.max(self.pad_t + button + self.pad_b + CARD_BORDER) + 2.0 * CARD_BORDER
+    }
+}
+
+/// The sizes in the reading style that is set, on a page of the scale `k`
+/// (`TextStyle::page_scale`).
+fn toolbar_metrics(k: f32) -> ToolbarMetrics {
+    let compact = crate::settings::with_current(|s| matches!(s.reading_style, ReadingStyle::Compact));
     let by_style = |tight: f32, wide: f32| if compact { tight } else { wide };
     ToolbarMetrics {
         min_h: by_style(27.0, 0.0) * k,
@@ -470,7 +507,7 @@ fn toolbar_metrics(style: &TextStyle) -> ToolbarMetrics {
 
 /// The space around code in its card, in the reading style that is set.
 pub(crate) fn code_padding(d: gpui::Div, style: &TextStyle) -> gpui::Div {
-    let m = toolbar_metrics(style);
+    let m = toolbar_metrics(style.page_scale);
     d.px(px(m.pre_pad_x)).pt(px(m.pre_pad_t)).pb(px(m.pre_pad_b))
 }
 
@@ -520,9 +557,9 @@ pub(crate) struct DiagramCopySnapshot {
 
 #[cfg(feature = "shot")]
 thread_local! {
-    static SHOT_TOOLBARS: RefCell<HashMap<(Option<EntityId>, TextPath), CodeToolbarSnapshot>> =
+    static SHOT_TOOLBARS: RefCell<HashMap<(Option<gpui::EntityId>, TextPath), CodeToolbarSnapshot>> =
         RefCell::new(HashMap::new());
-    static SHOT_DIAGRAM_COPY: RefCell<HashMap<(Option<EntityId>, TextPath), DiagramCopySnapshot>> =
+    static SHOT_DIAGRAM_COPY: RefCell<HashMap<(Option<gpui::EntityId>, TextPath), DiagramCopySnapshot>> =
         RefCell::new(HashMap::new());
     static SHOT_MENU: RefCell<Option<LangMenuSnapshot>> = const { RefCell::new(None) };
     static SHOT_LANG_INPUT: RefCell<Option<gpui::WeakEntity<FindInput>>> = const { RefCell::new(None) };
@@ -536,12 +573,12 @@ pub(crate) fn focused_lang_input(window: &Window, cx: &App) -> Option<Entity<Fin
 }
 
 #[cfg(feature = "shot")]
-pub(crate) fn shot_toolbar(editor_id: Option<EntityId>, path: &TextPath) -> Option<CodeToolbarSnapshot> {
+pub(crate) fn shot_toolbar(editor_id: Option<gpui::EntityId>, path: &TextPath) -> Option<CodeToolbarSnapshot> {
     SHOT_TOOLBARS.with(|m| m.borrow().get(&(editor_id, path.clone())).cloned())
 }
 
 #[cfg(feature = "shot")]
-pub(crate) fn shot_toolbars_for(editor_id: Option<EntityId>) -> Vec<(TextPath, CodeToolbarSnapshot)> {
+pub(crate) fn shot_toolbars_for(editor_id: Option<gpui::EntityId>) -> Vec<(TextPath, CodeToolbarSnapshot)> {
     SHOT_TOOLBARS.with(|m| {
         let mut items: Vec<_> = m
             .borrow()
@@ -560,24 +597,24 @@ pub(crate) fn shot_menu() -> Option<LangMenuSnapshot> {
 }
 
 #[cfg(feature = "shot")]
-pub(crate) fn shot_diagram_copy(editor_id: Option<EntityId>, path: &TextPath) -> Option<DiagramCopySnapshot> {
+pub(crate) fn shot_diagram_copy(editor_id: Option<gpui::EntityId>, path: &TextPath) -> Option<DiagramCopySnapshot> {
     SHOT_DIAGRAM_COPY.with(|m| m.borrow().get(&(editor_id, path.clone())).cloned())
 }
 
 #[cfg(feature = "shot")]
-pub(crate) fn clear_editor_shot_toolbars(editor_id: EntityId) {
+pub(crate) fn clear_editor_shot_toolbars(editor_id: gpui::EntityId) {
     SHOT_TOOLBARS.with(|m| m.borrow_mut().retain(|(eid, _), _| *eid != Some(editor_id)));
     SHOT_DIAGRAM_COPY.with(|m| m.borrow_mut().retain(|(eid, _), _| *eid != Some(editor_id)));
 }
 
 #[cfg(feature = "shot")]
-pub(crate) fn clear_block_shot_toolbars(editor_id: EntityId, block: usize) {
+pub(crate) fn clear_block_shot_toolbars(editor_id: gpui::EntityId, block: usize) {
     SHOT_TOOLBARS.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || p.block != block));
     SHOT_DIAGRAM_COPY.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || p.block != block));
 }
 
 #[cfg(feature = "shot")]
-pub(crate) fn retain_shot_toolbars(editor_id: EntityId, keep: impl Fn(usize) -> bool) {
+pub(crate) fn retain_shot_toolbars(editor_id: gpui::EntityId, keep: impl Fn(usize) -> bool) {
     SHOT_TOOLBARS.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || keep(p.block)));
     SHOT_DIAGRAM_COPY.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || keep(p.block)));
 }
@@ -974,14 +1011,14 @@ impl RenderOnce for CodeCard {
         };
         let copied = copy_state.read(cx).copied;
         let lang_label = display_lang_label(&params);
-        let is_mermaid = lang_label.eq_ignore_ascii_case("mermaid");
+        let is_mermaid = crate::diagram::is_mermaid_info(&params);
         let is_diff = crate::highlight::canonical_lang(params_lang(&params)) == Some("Diff")
             && !flat.text.is_empty()
             && flat.text.len() <= 100_000;
         let effective_wrap = is_mermaid || wrap;
         let fold_lines = foldable_code_lines(editable, &params, &flat.text);
         let is_collapsed = fold_lines.is_some() && collapsed_pref;
-        let m = toolbar_metrics(&style);
+        let m = toolbar_metrics(style.page_scale);
         let p = crate::theme::palette();
 
         // Left slot: static label, editable clickable label, or active input + menu.
@@ -1205,7 +1242,7 @@ impl RenderOnce for CodeCard {
                                 .viewport_h
                                 .max(f32::from(e.list.viewport_bounds().size.height))
                                 .max(crate::motion::FOLD_SHORT_PX);
-                            let max_fold_h = f32::from(e.style.size) * 0.84 * FOLD_COLLAPSED_EM;
+                            let max_fold_h = folded_code_h(f32::from(e.style.size));
                             crate::motion::fold_set_anchor(owner, block_ix);
                             crate::motion::fold_start(
                                 owner,
@@ -1258,9 +1295,8 @@ impl RenderOnce for CodeCard {
         let toolbar = build_toolbar_bar(m, left_slot, actions.into_any_element(), cx);
 
         // Body: wrapped vs horizontal scroll, with Read-mode long-block fold.
-        let code_em = f32::from(style.size) * 0.84;
-        let max_fold_h = code_em * FOLD_COLLAPSED_EM;
-        let fold_fade_h = code_em * FOLD_FADE_EM;
+        let max_fold_h = folded_code_h(f32::from(style.size));
+        let fold_fade_h = f32::from(style.size) * CODE_SIZE * FOLD_FADE_EM;
         let hscroll_key = format!("code:{ed_id:?}:{path:?}");
         let fold_key = crate::motion::FoldKey::Code(path.clone());
         let code_style = crate::codeedit::readonly_code_style(&style);
@@ -2076,7 +2112,7 @@ pub(crate) fn render_code_card(
         lang: lang.unwrap_or("text").to_string(),
         copy_source,
         zoom,
-        metrics: toolbar_metrics(style),
+        metrics: toolbar_metrics(style.page_scale),
         body,
     }
     .into_any_element()

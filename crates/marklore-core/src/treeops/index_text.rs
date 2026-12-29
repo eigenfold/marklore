@@ -52,7 +52,7 @@ pub fn find_index_file(folder: &Path) -> Option<PathBuf> {
 }
 
 /// `find_index_file` from what the operation listed before.
-pub(super) fn find_index_in(folders: &mut Listings, folder: &Path) -> Option<PathBuf> {
+pub fn find_index_in(folders: &mut Listings, folder: &Path) -> Option<PathBuf> {
     find_index_with(folders, folder, |_, path| path)
 }
 

@@ -14,6 +14,7 @@ use gpui::{
     AnyElement, App, Bounds, CursorStyle, MouseButton, Pixels, TextAlign, WeakEntity, Window, canvas, div, fill, point,
     px, size,
 };
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Flat, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::images::ImageAlign;
@@ -25,6 +26,7 @@ use crate::diagram_view::PreviewTarget;
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
 use crate::images::ImageContext;
 use crate::links::{ResolvedLink, resolve_link};
+use crate::rawdraw::codetoolbar::CodeLook;
 use crate::shell_style::space;
 use crate::textblock::{BlockLayout, Formulas, TextStyle, laid_text, measure_text, prepaint_text_links_and_images, text_element_style};
 
@@ -196,6 +198,10 @@ impl BlockHost for PreviewHost<'_> {
         let flat = self.doc.flat(path).unwrap_or_default();
         PreviewFlatElement { align, image_align, ..PreviewFlatElement::new(flat, path.clone(), style, self) }
             .into_any_element()
+    }
+
+    fn code_look(&self, _path: &TextPath, block: &CodeBlock, style: &TextStyle) -> CodeLook {
+        CodeLook::read_only(block, f32::from(style.size), self.viewport_h, style.page_scale)
     }
 
     fn details<'a>(&self, path: &TextPath, fold: &Fold, style: &'a TextStyle) -> DetailsFrame<'a> {
