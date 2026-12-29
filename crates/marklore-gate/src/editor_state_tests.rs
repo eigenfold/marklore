@@ -384,8 +384,8 @@ fn block_state_follows_the_edit() {
         ("- ```\n  x\n  ```\n", Proposal, "- Intro\n\n  ```\n  x\n  ```\n", item(0, 0), item(0, 1)),
         ("<div>\n<details><summary>A</summary>a</details>\n<details open><summary>B</summary>b</details>\n</div>\n\n```\nx\n```\n",
             Folds,
-            "```\nx\n```\n\n<div>\n<details open><summary>B</summary>b</details>\n<details><summary>A</summary>a</details>\n</div>\n",
-            top(1), top(0)),
+            "<div>\n<details open><summary>B</summary>b</details>\n<details><summary>A</summary>a</details>\n</div>\n\n```\nx\n```\n",
+            top(1), top(1)),
         ("- A\n\n  ```\n  x\n  ```\n- B\n\n  ```\n  x\n  ```\n", Reload,
             "- B\n\n  ```\n  x\n  ```\n- A\n\n  ```\n  x\n  ```\n", item(0, 1), item(1, 1)),
         (forward.as_str(), Reload, reverse.as_str(), top(7), top(506)),
@@ -458,7 +458,7 @@ fn block_state_follows_the_edit() {
                         assert!(e.doc.toggle_html_details(&top(0), 0, false));
                         assert!(!e.doc.toggle_html_details(&top(0), 1, true));
                         e.apply_document_text(after.into(), false, cx);
-                        let states = e.doc.html_details_overrides(&top(1));
+                        let states = e.doc.html_details_overrides(&top(0));
                         assert_eq!(states.get(&0), Some(&false));
                         assert_eq!(states.get(&1), Some(&true));
                     }
