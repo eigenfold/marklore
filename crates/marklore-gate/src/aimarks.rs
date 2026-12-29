@@ -3778,7 +3778,8 @@ mod tests {
             let (shell, vcx) = cx.add_window_view(|window, cx| {
                 Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
             });
-            vcx.simulate_resize(size(px(1280.0), px(700.0)));
+            // High enough for every line of the folded code to stand inside the view.
+            vcx.simulate_resize(size(px(1280.0), px(1200.0)));
             vcx.run_until_parked();
             vcx.update(|w, cx| {
                 shell.update(cx, |s, cx| {
@@ -3813,6 +3814,19 @@ mod tests {
                 })
             });
             vcx.run_until_parked();
+            if !folded {
+                // Bring the words between the card's right edge and the view's.
+                vcx.update(|_, cx| {
+                    ed.update(cx, |e, cx| {
+                        let right = e.code_clip(&path).expect("code clip").bounds().right();
+                        let between = right + (e.list.viewport_bounds().right() - right) * 0.5;
+                        let words = e.drawn_text(&path).expect("code drawn").rects(&span)[0].center();
+                        e.table_hits.scroll_box_sideways(&path, words.x - between);
+                        cx.notify();
+                    })
+                });
+                vcx.run_until_parked();
+            }
             let hidden_pt = vcx.update(|_, cx| {
                 let e = ed.read(cx);
                 let view = e.list.viewport_bounds();

@@ -901,11 +901,12 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
     settle(vcx);
     // Manual hscroll invalidates drawn_layout_valid immediately.
     vcx.update(|_, cx| {
-        let e = ed.read(cx);
-        assert!(e.drawn_layout_valid());
-        let sb = e.table_hits.scroll_box(&code).expect("scroll box");
-        sb.handle.set_offset(point(px(-40.0), px(0.0)));
-        assert!(!e.drawn_layout_valid(), "manual hscroll should invalidate drawn geometry");
+        ed.update(cx, |e, cx| {
+            assert!(e.drawn_layout_valid());
+            e.table_hits.scroll_box_sideways(&code, px(40.0));
+            assert!(!e.drawn_layout_valid(), "manual hscroll should invalidate drawn geometry");
+            cx.notify();
+        });
     });
     settle(vcx);
     // Wrap switch invalidates drawn_layout_valid immediately.
