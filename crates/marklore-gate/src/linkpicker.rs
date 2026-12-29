@@ -503,8 +503,8 @@ mod tests {
             }
             other => panic!("expected cross-drive note resolution, got {other:?}"),
         }
-        let (decoded, _) = crate::links::split_link(&items[0].href);
-        assert_eq!(decoded, "file:///E:/Other Drive/note 1.md");
+        let link = marklore_core::linktarget::LinkTarget::read(&items[0].href);
+        assert_eq!(link.path, "E:/Other Drive/note 1.md");
 
         let mix = vec![
             LinkPickerItem {

@@ -48,6 +48,7 @@ pub(super) struct ImageLayoutScope {
     pub(super) note: std::path::PathBuf,
     pub(super) library: Option<std::path::PathBuf>,
     pub(super) row: usize,
+    pub(super) page_scale: u32,
     pub(super) preview: Option<(usize, [u32; 2])>,
 }
 

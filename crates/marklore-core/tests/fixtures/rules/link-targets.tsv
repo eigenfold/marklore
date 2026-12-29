@@ -1,0 +1,25 @@
+href	anchor	file	file on Windows
+100%.md		/lib/notes/100%.md
+50%zz.md		/lib/notes/50%zz.md
+a.md?v=1		/lib/notes/a.md
+a.md?v=1#Part%201	Part 1	/lib/notes/a.md
+a%23b.md		/lib/notes/a#b.md
+sub/b%20c.md		/lib/notes/sub/b c.md
+sub%5Cb.md		/lib/notes/sub\b.md	/lib/notes/sub/b.md
+./sub/../a.md#x	x	/lib/notes/a.md
+#x	x	/lib/notes/main.md
+/a.md		/a.md
+/lib/notes/a.md		/lib/notes/a.md
+%2Fa.md		/a.md
+%5Ca.md		/lib/notes/\a.md	/a.md
+C%3A/a.md		C:/a.md
+C:/a.md#x	x	C:/a.md
+C:a.md		C:/a.md
+//?/C:/a.md?v=1#x	x	C:/a.md
+file:///C:/a.md		C:/a.md
+file:///a%20b.md		/a b.md
+%2F%2Fserver/a.md		none
+//server/share/a.md		none
+a%00.md		none
+mailto:a.md		none
+https://example.com/a.md		none

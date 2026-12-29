@@ -12,16 +12,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-#[cfg(feature = "shot")]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[cfg(feature = "shot")]
-static EDITOR_RENDER_COUNT: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static EDITOR_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(feature = "shot")]
 pub(crate) fn editor_render_count() -> u64 {
-    EDITOR_RENDER_COUNT.load(Ordering::Relaxed)
+    EDITOR_RENDER_COUNT.get()
 }
 
 use gpui::prelude::*;
@@ -595,7 +595,7 @@ impl Editor {
     /// where the caret or find went, and updates the outline's fold buttons.
     pub(crate) fn prepare_folds(&mut self, window: &mut Window, cx: &mut App) -> bool {
         #[cfg(feature = "shot")]
-        EDITOR_RENDER_COUNT.fetch_add(1, Ordering::Relaxed);
+        EDITOR_RENDER_COUNT.set(EDITOR_RENDER_COUNT.get() + 1);
         let owner = window.current_view();
         self.modes.folds.set_owner_id(owner);
         let scroll_top_ix = if motion::fold_has_active(owner) {
@@ -1773,7 +1773,7 @@ impl gpui::Render for SectionRailView {
                     *prepaint_state.last_view_hitbox.borrow_mut() = Some(view_hitbox.clone());
                 }
                 let (col_left, col_right) =
-                    compute_column_x(viewport, col_w, crate::shell_style::space::S6);
+                    compute_column_x(viewport, col_w, crate::shell_style::layout::NOTE_PAD_X);
                 let sf = window.scale_factor();
                 if let Some((r, sr, ib, bc, inner_top)) = prepaint_state.head0_inner_top.take()
                     && r == doc_rev
@@ -2377,7 +2377,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             let size = f32::from(ed.style.size);
             let layout = ed.index_layout();
             let col_w = px(layout.col_w);
-            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::space::S6 * 2.0);
+            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::layout::NOTE_PAD_X * 2.0);
             let eff_col_w = if win_w > px(120.0) { col_w.min(win_w) } else { col_w };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
             let budget_h = if self.frame.need_measure {
@@ -2694,7 +2694,7 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
     let vis = ed.list.laid_out_item_range();
     let body_px = f32::from(ed.style.size);
     let col_w = px(crate::settings::current().column_width_px(body_px));
-    let (col_left, col_right) = compute_column_x(viewport, col_w, crate::shell_style::space::S6);
+    let (col_left, col_right) = compute_column_x(viewport, col_w, crate::shell_style::layout::NOTE_PAD_X);
     if viewport.size.height <= px(0.0) || vis.is_empty() || !ed.modes.is_read() {
         return (viewport, col_left, col_right, vis, Vec::new());
     }
@@ -3276,6 +3276,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 
@@ -3955,6 +3956,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let mut cx = gpui::TestAppContext::single();
         let (host, vcx) = cx.add_window_view(move |_, cx| {

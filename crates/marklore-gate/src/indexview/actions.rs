@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, is_separator};
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window, point, px};
-use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
+use marklore_core::index_list::{self, IndexListEntry, IndexScan, Place as IndexPlace};
+use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
 
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
@@ -16,36 +17,26 @@ use crate::theme;
 use super::*;
 
 pub(super) fn apply_index_edit(this_ed: &mut Editor,
-    next_text: String,
+    edit: index_list::IndexEdit,
     focus_line: Option<usize>,
     page_op: Option<CreatedPageEffect>,
     cx: &mut Context<Editor>,
 ) -> bool {
-    actions::apply_index_edit_with_change(this_ed, next_text, focus_line, page_op, None, cx)
-}
-
-pub(super) fn apply_index_edit_with_change(this_ed: &mut Editor,
-    next_text: String,
-    focus_line: Option<usize>,
-    page_op: Option<CreatedPageEffect>,
-    explicit_change: Option<index_list::TextChange>,
-    cx: &mut Context<Editor>,
-) -> bool {
-    let before_text = this_ed.note_text();
-    if this_ed.is_diff() || this_ed.is_generated_index() || next_text == before_text {
+    let before_text = this_ed.written_text();
+    if this_ed.is_diff() || this_ed.is_generated_index() || edit.text == before_text {
         return false;
     }
     let before_rev = this_ed.doc_rev();
-    let diff = explicit_change.or_else(|| index_list::difference(&before_text, &next_text));
     let mut snap = this_ed.snapshot();
     snap.index_line = this_ed.index_focused_entry_line();
     snap.index_page_op = page_op.as_ref().map(|p| p.inverted());
     this_ed.push_undo(snap);
 
-    actions::apply_index_text_direct(this_ed, next_text, focus_line, cx);
+    actions::apply_index_text_direct(this_ed, edit.text, focus_line, cx);
+    actions::lead_title_edit(this_ed, &before_text, Some(&edit.change));
     let after_rev = this_ed.doc_rev();
     if let Some(ix) = &mut this_ed.index_view {
-        ix.last_edit_delta = diff.map(|d| (before_rev, after_rev, d));
+        ix.last_edit_delta = Some((before_rev, after_rev, edit.change));
         ix.pending_rename = None;
         ix.just_undid_rename = None;
     }
@@ -105,7 +96,7 @@ pub(super) fn try_undo_index_rename(this_ed: &mut Editor,
     let Some(shell) = shell_weak.upgrade() else {
         return false;
     };
-    let cur_text = this_ed.note_text();
+    let cur_text = this_ed.written_text();
     let eligible = {
         let s = shell.read(cx);
         is_pending_rename_eligible(
@@ -136,7 +127,7 @@ pub(super) fn try_redo_index_rename_guard(this_ed: &mut Editor, cx: &mut Context
     else {
         return false;
     };
-    if this_ed.doc_rev() == snap.doc_rev && this_ed.note_text() == snap.text {
+    if this_ed.doc_rev() == snap.doc_rev && this_ed.written_text() == snap.text {
         this_ed.show_toast(marklore_core::i18n::t("改名无法重做"), cx);
         return true;
     }
@@ -156,8 +147,11 @@ pub(super) fn restore_index_snapshot(this_ed: &mut Editor,
     page_op: Option<CreatedPageEffect>,
     cx: &mut Context<Editor>,
 ) -> Option<CreatedPageEffect> {
+    let before = this_ed.written_text();
     let reverse_op = page_op.and_then(|op| actions::apply_created_page_effect(this_ed, op, cx));
     actions::apply_index_text_direct(this_ed, raw_text, index_line, cx);
+    let change = index_list::difference(&before, &this_ed.written_text());
+    actions::lead_title_edit(this_ed, &before, change.as_ref());
     reverse_op
 }
 
@@ -411,8 +405,22 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
 ) {
     let ed_dir = this_ed.index_folder_path();
     let base_dir = owner_folder.as_deref().or(ed_dir.as_deref());
+    let cached_resolved = base_dir.and_then(|b| {
+        let s_key = status_check_key(b, href);
+        this_ed
+            .index_view
+            .as_ref()
+            .and_then(|ix| ix.folder.as_ref())
+            .and_then(|inf| inf.resolved_targets.get(&s_key))
+            .cloned()
+    });
     if let Some((idx_name, target_opt)) =
-        resolve_explicit_index_file(path.as_deref(), owner_folder.as_deref(), &this_ed.file, href)
+        resolve_explicit_index_file(
+            cached_resolved.as_deref().or(path.as_deref()),
+            owner_folder.as_deref(),
+            &this_ed.file,
+            href,
+        )
     {
         if let Some(target) = target_opt
             && fs::symlink_metadata(&target)
@@ -441,7 +449,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
     if is_folder {
         let folder_path = path.or_else(|| base_dir.and_then(|p| resolve_relative_local_path(p, href)));
         if let Some(fp) = folder_path {
-            let (idx_opt, anchor) = resolve_folder_index_target(&fp, href, |p| p.is_file());
+            let (idx_opt, anchor) = resolve_folder_index_target(&fp, href);
             if let Some(idx) = idx_opt {
                 let display = idx
                     .file_name()
@@ -485,15 +493,19 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
         );
         return;
     }
-    let target = index_list::link_target(href);
-    if index_list::is_local_href(&target)
-        && let Some(resolved) = owner_folder.as_deref().and_then(|b| resolve_relative_local_path(b, &target))
+    if let Some(resolved) = cached_resolved
+        .or_else(|| {
+            owner_folder
+                .as_deref()
+                .and_then(|b| resolve_relative_local_path(b, href))
+                .and_then(|p| marklore_core::library::resolve_path_on_disk(this_ed.library_root.as_deref(), &p).one())
+        })
         && fs::symlink_metadata(&resolved)
             .is_ok_and(|m| !marklore_core::library::link(&m) && m.is_file())
         && resolved
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(index_list::is_note_name)
+            .is_some_and(treeops::is_markdown_path)
     {
         let display = resolved
             .file_name()
@@ -511,7 +523,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
         );
         return;
     }
-    this_ed.open_link(&target, disposition, window, cx);
+    this_ed.open_link_target(LinkTarget::written(href), disposition, window, cx);
 }
 
 
@@ -719,8 +731,9 @@ fn finish_missing_entry(
                     page_count: None,
                 });
             }
-            let s_key = status_check_key(&info.folder_path, &index_list::link_target(entry_href));
+            let s_key = status_check_key(&info.folder_path, entry_href);
             info.statuses.insert(s_key.clone(), true);
+            info.resolved_targets.insert(s_key.clone(), created.clone());
             info.checking.insert(s_key);
             info.version += 1;
             ix.focus_line_after = Some(entry_line);
@@ -770,7 +783,8 @@ pub(super) fn open_relocate_menu(this_ed: &mut Editor,
             .scan
             .entries
             .iter()
-            .filter_map(|e| e.name.as_ref().map(|n| n.to_lowercase()))
+            .filter_map(|e| info.child(e.name.as_deref()))
+            .map(|c| c.name.clone())
             .collect();
         ix.relocate_seq = ix.relocate_seq.wrapping_add(1);
         let req_id = ix.relocate_seq;
@@ -821,7 +835,7 @@ pub(super) fn open_relocate_menu(this_ed: &mut Editor,
         });
     }
     let self_file = this_ed.file.clone();
-    let note_text = this_ed.note_text();
+    let note_text = this_ed.written_text();
     let missing_target = resolve_relative_local_path(&folder_path, &orig_href)
         .unwrap_or_else(|| folder_path.join("missing.md"));
     let orig_href_bg = orig_href.clone();
@@ -900,7 +914,7 @@ pub(super) fn apply_relocate_choice(this_ed: &mut Editor, choice_ix: usize, cx: 
         cx.notify();
         return false;
     };
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let scan = index_list::scan_index(&text);
     let Some(idx) = scan
         .entries
@@ -914,7 +928,8 @@ pub(super) fn apply_relocate_choice(this_ed: &mut Editor, choice_ix: usize, cx: 
         cx.notify();
         return false;
     };
-    actions::apply_index_edit(this_ed, edit.text, edit.line, None, cx)
+    let focus_line = edit.line;
+    actions::apply_index_edit(this_ed, edit, focus_line, None, cx)
 }
 
 pub(super) fn resolve_row_action_target(this_ed: &mut Editor,
@@ -924,10 +939,11 @@ pub(super) fn resolve_row_action_target(this_ed: &mut Editor,
 ) -> Option<EntryRowData> {
     this_ed.commit_pending_source(cx);
     let pre_text = (this_ed.doc_rev() == target.doc_rev).then(|| this_ed.doc.save());
-    let committed_now = match window {
-        Some(w) => actions::commit_active_inline_edits(this_ed, w, cx),
-        None => false,
-    };
+    let before_rev = this_ed.doc_rev();
+    if let Some(window) = window {
+        actions::commit_active_inline_edits(this_ed, window, cx);
+    }
+    let committed_now = this_ed.doc_rev() != before_rev;
     if this_ed.doc_rev() != target.doc_rev
         || this_ed
             .index_view
@@ -973,7 +989,7 @@ pub(super) fn remove_clicked_entry(this_ed: &mut Editor,
     {
         return false;
     }
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let scan = index_list::scan_index(&text);
     let Some(idx) = scan
         .entries
@@ -988,7 +1004,7 @@ pub(super) fn remove_clicked_entry(this_ed: &mut Editor,
         return false;
     };
     let fallback = edit.line.or(Some(target.line));
-    actions::apply_index_edit(this_ed, edit.text, fallback, None, cx)
+    actions::apply_index_edit(this_ed, edit, fallback, None, cx)
 }
 
 pub(super) fn toggle_unlisted_tray(this_ed: &mut Editor, cx: &mut Context<Editor>) {
@@ -1027,14 +1043,8 @@ pub(super) fn focused_entry_row(this_ed: &Editor) -> Option<&EntryRowData> {
     }
 }
 
-impl IndexViewState {
-    pub(crate) fn has_inline_edit(&self) -> bool {
-        self.title_edit.is_some() || self.new_page.is_some()
-    }
-}
-
 pub(super) fn index_has_inline_edit(this_ed: &Editor) -> bool {
-    this_ed.index_view.as_ref().is_some_and(IndexViewState::has_inline_edit)
+    this_ed.has_index_inline_edit()
 }
 
 pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
@@ -1043,10 +1053,11 @@ pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
     cx: &mut Context<Editor>,
 ) -> bool {
     let mut changed = false;
+    if this_ed.title_edit().is_some_and(|te| !te.queued) {
+        *this_ed.title_edit_slot() = None;
+        changed = true;
+    }
     if let Some(ix) = &mut this_ed.index_view {
-        if ix.title_edit.take().is_some() {
-            changed = true;
-        }
         if ix.new_page.take().is_some() {
             changed = true;
         }
@@ -1063,15 +1074,26 @@ pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
     changed
 }
 
-pub(super) fn commit_active_inline_edits(this_ed: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) -> bool {
-    let before_rev = this_ed.doc_rev();
-    if this_ed.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()) {
-        actions::commit_index_title_edit(this_ed, false, window, cx);
-    }
+pub(super) fn commit_active_inline_edits(
+    this_ed: &mut Editor,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> TitleHandIn {
+    let answer = actions::hand_in_index_title(this_ed, false, Some(&mut *window), cx);
     if this_ed.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some()) {
         actions::cancel_index_new_page(this_ed, false, window, cx);
     }
-    this_ed.doc_rev() != before_rev
+    answer
+}
+
+/// Gives the title being typed the focus. False when none is.
+pub(super) fn focus_open_title(this_ed: &Editor, window: &mut Window, cx: &mut Context<Editor>) -> bool {
+    let Some(te) = this_ed.title_edit() else {
+        return false;
+    };
+    let field = te.input.read(cx).focus_handle(cx);
+    window.focus(&field, cx);
+    true
 }
 
 pub(super) fn index_edit_focused(this_ed: &mut Editor, op: IndexOp, cx: &mut Context<Editor>) {
@@ -1099,7 +1121,7 @@ pub(super) fn index_edit_focused(this_ed: &mut Editor, op: IndexOp, cx: &mut Con
     let Some(ei) = row.entry_index else {
         return;
     };
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let edit = match op {
         IndexOp::Indent => index_list::indent_entry(&text, ei),
         IndexOp::Outdent => index_list::outdent_entry(&text, ei),
@@ -1108,7 +1130,7 @@ pub(super) fn index_edit_focused(this_ed: &mut Editor, op: IndexOp, cx: &mut Con
     };
     if let Some(edit) = edit {
         let focus_line = edit.line.or(row.line);
-        actions::apply_index_edit(this_ed, edit.text, focus_line, None, cx);
+        actions::apply_index_edit(this_ed, edit, focus_line, None, cx);
     }
 }
 
@@ -1153,11 +1175,11 @@ pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, ui: crat
     input.update(cx, |inp, cx| inp.set_text_style(Some(crate::find::InputTextSize::Step(step)), bold, cx));
 }
 
-pub(super) fn size_name_inputs(ix: &IndexViewState, ui: crate::shell_style::UiScale, cx: &mut Context<Editor>) {
-    if let Some(te) = &ix.title_edit {
+pub(super) fn size_name_inputs(this_ed: &Editor, ui: crate::shell_style::UiScale, cx: &mut Context<Editor>) {
+    if let Some(te) = this_ed.title_edit() {
         actions::size_name_input(&te.input, te.kind, ui, cx);
     }
-    if let Some(np) = &ix.new_page {
+    if let Some(np) = this_ed.index_view.as_ref().and_then(|ix| ix.new_page.as_ref()) {
         actions::size_name_input(&np.input, np.kind.row_kind(), ui, cx);
     }
 }
@@ -1178,19 +1200,21 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     let Some(verified) = actions::resolve_row_action_target(this_ed, &mut target, Some(window), cx) else {
         return;
     };
+    if let Some(te) = this_ed.title_edit() {
+        if !te.queued {
+            actions::focus_open_title(this_ed, window, cx);
+        }
+        return;
+    }
     let orig_title = verified.title;
     let ix_id = target.ix_id;
     let entry_index = target.entry_index;
-    let line = target.line;
-    let start_text = {
-        let ix = this_ed.index_view.as_ref();
-        let entry_name = ix
-            .and_then(|ix| ix.scan.entries.get(entry_index))
-            .and_then(|e| e.name.as_deref());
-        ix.and_then(|ix| ix.folder.as_ref())
-            .and_then(|f| f.child(entry_name))
-            .and_then(|c| c.heading.clone())
-            .unwrap_or_else(|| orig_title.clone())
+    let Some((entry_title, start_text)) = this_ed.index_view.as_ref().and_then(|ix| {
+        let entry = ix.scan.entries.get(entry_index)?;
+        let child = ix.folder.as_ref().and_then(|f| f.child(entry.name.as_deref()));
+        Some((entry.title.clone(), child.and_then(|c| c.heading.clone()).unwrap_or(orig_title)))
+    }) else {
+        return;
     };
     let weak = cx.weak_entity();
     let mut style = this_ed.style.clone();
@@ -1208,15 +1232,15 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
                     match ev {
                         FindInputEvent::Changed => {
                             ed.update(cx, |e, cx| {
-                                if let Some(ix) = &mut e.index_view
-                                    && let Some(te) = &mut ix.title_edit
-                                {
+                                if let Some(te) = e.title_edit_mut() {
                                     te.draft = te.input.read(cx).text.clone();
                                 }
                             });
                         }
                         FindInputEvent::Submit | FindInputEvent::ShiftSubmit => {
-                            ed.update(cx, |e, cx| actions::commit_index_title_edit(e, true, window, cx));
+                            ed.update(cx, |e, cx| {
+                                actions::hand_in_index_title(e, true, Some(window), cx);
+                            });
                         }
                         FindInputEvent::Cancel => {
                             ed.update(cx, |e, cx| actions::cancel_index_title_edit(e, true, window, cx));
@@ -1236,186 +1260,332 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
     let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, |e, w, cx| {
-        actions::commit_index_title_edit(e, false, w, cx);
+        if e.modal_dialog.is_none() {
+            actions::hand_in_index_title(e, false, Some(w), cx);
+        }
     });
-    if let Some(ix) = &mut this_ed.index_view {
-        ix.focused_ix_id = Some(ix_id.clone());
-        ix.title_edit = Some(TitleEditState {
-            ix_id,
-            entry_index,
-            line,
-            orig_title: start_text.clone(),
-            draft: start_text,
-            kind,
-            input,
-            _left_subs: left_subs,
-        });
-        ix.mark_dirty();
-    }
-    cx.notify();
-}
-
-pub(super) fn commit_index_title_edit(this_ed: &mut Editor,
-    refocus: bool,
-    window: &mut Window,
-    cx: &mut Context<Editor>,
-) {
-    let Some(te) = this_ed.index_view.as_mut().and_then(|ix| ix.title_edit.take()) else {
+    let Some(seen) = this_ed.index_view.as_ref().map(|ix| ix.scan.clone()) else {
         return;
     };
-    let next = te.input.read(cx).text.trim().to_string();
     if let Some(ix) = &mut this_ed.index_view {
+        ix.focused_ix_id = Some(ix_id.clone());
         ix.mark_dirty();
     }
-    if refocus {
-        window.focus(&this_ed.focus, cx);
-    }
-    if !next.is_empty() && next != te.orig_title {
-        let action = {
-            let ix = this_ed.index_view.as_ref();
-            let entry = ix.and_then(|ix| {
-                ix.scan
-                    .entries
-                    .get(te.entry_index)
-                    .filter(|e| e.line == te.line)
-                    .or_else(|| ix.scan.entries.iter().find(|e| e.line == te.line))
-            });
-            let entry_name = entry.and_then(|e| e.name.as_deref());
-            let entry_title = entry.map_or(te.orig_title.as_str(), |e| e.title.as_str());
-            let folder = ix.and_then(|ix| ix.folder.as_ref());
-            let child = folder.and_then(|f| f.child(entry_name));
-            classify_index_title_edit(
-                entry_name,
-                folder.map(|f| f.status),
-                folder.map(|f| f.folder_path.as_path()),
-                child,
-                entry_title,
-                this_ed.library_root.is_some(),
-                this_ed.ai_marks.shell.is_some(),
-            )
-        };
-        match action {
-            RenameAction::WaitFolderLoading => {
-                this_ed.show_toast(marklore_core::i18n::t("目录正在更新，请稍后再试。"), cx);
-            }
-            RenameAction::RenameNote {
-                folder,
-                old_name,
-                shown,
-            } => {
-                if let Some(shell) = this_ed.ai_marks.shell.clone() {
-                    let focus_line = te.line;
-                    let ed_id = cx.entity_id();
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |s, cx| {
-                            s.rename_from_index(
-                                ed_id,
-                                &folder,
-                                &old_name,
-                                &next,
-                                &shown,
-                                focus_line,
-                                window,
-                                cx,
-                            );
-                        });
-                    });
-                }
-            }
-            RenameAction::EditLabel => {
-                let text = this_ed.note_text();
-                if let Some(edit) = index_list::retitle_entry(&text, te.entry_index, &next) {
-                    let focus_line = edit.line.or(Some(te.line));
-                    actions::apply_index_edit(this_ed, edit.text, focus_line, None, cx);
-                    return;
-                }
-            }
-        }
-    }
+    *this_ed.title_edit_slot() = Some(TitleEditState {
+        ix_id,
+        listed: true,
+        seen,
+        entry_index,
+        entry_title,
+        orig_writable: index_list::writable_title(&start_text),
+        draft: start_text,
+        queued: false,
+        kind,
+        input,
+        _left_subs: left_subs,
+    });
     cx.notify();
 }
 
-pub(super) fn pending_index_title_note_text(this_ed: &Editor) -> Option<String> {
-    let ix = this_ed.index_view.as_ref()?;
-    let te = ix.title_edit.as_ref()?;
-    let next = te.draft.trim();
-    if next.is_empty() || next == te.orig_title {
-        return None;
+/// Lets the title being typed follow its entry through a change the program made to the note,
+/// whose written text was `before`.
+pub(super) fn lead_title_edit(
+    this_ed: &mut Editor,
+    before: &str,
+    change: Option<&index_list::TextChange>,
+) {
+    let Some(te) = this_ed.title_edit() else {
+        return;
+    };
+    let now = Rc::new(index_list::scan_index(&this_ed.written_text()));
+    let at = if te.listed {
+        let was = if te.seen.source == before {
+            te.seen.clone()
+        } else {
+            Rc::new(index_list::scan_index(before))
+        };
+        let was_at = if was.source == te.seen.source {
+            was.entries
+                .get(te.entry_index)
+                .filter(|e| e.title == te.entry_title)
+                .map(|_| te.entry_index)
+        } else {
+            te.place_in(&was)
+        };
+        if let Some(entry) = was_at.map(|at| &was.entries[at]) {
+            // The end of its line: text put in where the line starts goes before the entry.
+            let line = &was.lines[entry.line];
+            let end = line.start + line.text.len() - 1;
+            let mapped_end = match change {
+                Some(c) => remap_byte_offset(end, c),
+                None => Some(end),
+            };
+            now.entries.iter().position(|e| {
+                let l = &now.lines[e.line];
+                Some(l.start + l.text.len() - 1) == mapped_end
+                    && e.href == entry.href
+                    && e.title == te.entry_title
+            })
+        } else {
+            te.place_in(&now)
+        }
+    } else {
+        te.place_in(&now)
+    };
+    if let Some(te) = this_ed.title_edit_mut() {
+        te.stand_at(at, &now);
     }
-    let entry = ix
-        .scan
-        .entries
-        .get(te.entry_index)
-        .filter(|e| e.line == te.line)
-        .or_else(|| ix.scan.entries.iter().find(|e| e.line == te.line));
-    let entry_name = entry.and_then(|e| e.name.as_deref());
-    let entry_title = entry.map_or(te.orig_title.as_str(), |e| e.title.as_str());
+}
+
+/// Reconciles an open title field after the document or its file kind was replaced.
+pub(super) fn reconcile_title_edit_after_replace(this_ed: &mut Editor) {
+    if this_ed.title_edit().is_none() {
+        return;
+    }
+    if !this_ed.is_index_view() {
+        let drop_empty = if let Some(te) = this_ed.title_edit_mut() {
+            te.listed = false;
+            !te.queued && !te.has_typed()
+        } else {
+            false
+        };
+        if drop_empty {
+            *this_ed.title_edit_slot() = None;
+        }
+        return;
+    }
+    let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
+    let drop_empty = if let Some(te) = this_ed.title_edit_mut() {
+        te.stand_at(te.place_in(&scan), &scan);
+        !te.listed && !te.queued && !te.has_typed()
+    } else {
+        false
+    };
+    if drop_empty {
+        *this_ed.title_edit_slot() = None;
+    }
+}
+
+/// Settles a queued rename for the title field identified by `input_id`.
+pub(super) fn settle_index_rename(
+    this_ed: &mut Editor,
+    input_id: gpui::EntityId,
+    committed: bool,
+    focus_field: bool,
+    window: Option<&mut Window>,
+    cx: &mut Context<Editor>,
+) -> bool {
+    if this_ed.title_edit().is_none_or(|te| te.input.entity_id() != input_id) {
+        return false;
+    }
+    if committed {
+        *this_ed.title_edit_slot() = None;
+    } else if let Some(te) = this_ed.title_edit_mut() {
+        te.queued = false;
+        let input = te.input.clone();
+        input.update(cx, |inp, cx| inp.set_read_only(false, cx));
+        if focus_field && let Some(window) = window {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+    }
+    if let Some(ix) = &mut this_ed.index_view {
+        ix.mark_dirty();
+    }
+    cx.notify();
+    true
+}
+
+/// What a title being typed says while its entry is not in the list.
+pub(super) fn unlisted_title_text() -> &'static str {
+    marklore_core::i18n::t("原来的条目已不在目录里，或已被改名；这个标题还没有写入。按 Esc 放弃。")
+}
+
+fn non_index_title_text() -> &'static str {
+    marklore_core::i18n::t("这一页已不再是目录页；这个标题还没有写入。按 Esc 放弃。")
+}
+
+pub(super) fn unlisted_title_message(this_ed: &Editor, te: &TitleEditState) -> &'static str {
+    if te.queued {
+        marklore_core::i18n::t("正在改名，请稍候。")
+    } else if !this_ed.is_index_view() {
+        non_index_title_text()
+    } else {
+        unlisted_title_text()
+    }
+}
+
+/// What taking the typed title does and the entry of `text` it is for. None
+/// when that entry is gone or is no longer titled as it was when the field opened.
+fn title_edit_action(this_ed: &Editor, te: &TitleEditState, text: &str) -> Option<(RenameAction, IndexListEntry)> {
+    let ix = this_ed.index_view.as_ref()?;
+    let mut now = index_list::scan_index(text);
+    let entry = now.entries.swap_remove(te.place_in(&now)?);
     let folder = ix.folder.as_ref();
-    let child = folder.and_then(|f| f.child(entry_name));
     let action = classify_index_title_edit(
-        entry_name,
+        entry.name.as_deref(),
         folder.map(|f| f.status),
         folder.map(|f| f.folder_path.as_path()),
-        child,
-        entry_title,
+        folder.and_then(|f| f.child(entry.name.as_deref())),
+        &entry.title,
         this_ed.library_root.is_some(),
         this_ed.ai_marks.shell.is_some(),
     );
-    if matches!(action, RenameAction::EditLabel) {
-        return index_list::retitle_entry(&this_ed.doc.save(), te.entry_index, next)
-            .map(|edit| edit.text);
-    }
-    None
+    Some((action, entry))
 }
 
-pub(super) fn commit_index_title_edit_quiet(this_ed: &mut Editor, cx: &mut Context<Editor>) {
-    let Some(ix) = this_ed.index_view.as_ref() else {
-        return;
+/// Hands in the title being typed. Without a window a note cannot be renamed, and a field with
+/// nothing new in it stays open.
+pub(super) fn hand_in_index_title(this_ed: &mut Editor,
+    refocus: bool,
+    window: Option<&mut Window>,
+    cx: &mut Context<Editor>,
+) -> TitleHandIn {
+    let Some(te) = this_ed.title_edit() else {
+        return TitleHandIn::Nothing;
     };
-    let Some(te) = ix.title_edit.as_ref() else {
-        return;
-    };
-    let next = te.input.read(cx).text.trim().to_string();
-    let entry_index = te.entry_index;
-    let line = te.line;
-    let orig_title = te.orig_title.clone();
-    let action = {
-        let entry = ix
-            .scan
-            .entries
-            .get(entry_index)
-            .filter(|e| e.line == line)
-            .or_else(|| ix.scan.entries.iter().find(|e| e.line == line));
-        let entry_name = entry.and_then(|e| e.name.as_deref());
-        let entry_title = entry.map_or(orig_title.as_str(), |e| e.title.as_str());
-        let folder = ix.folder.as_ref();
-        let child = folder.and_then(|f| f.child(entry_name));
-        classify_index_title_edit(
-            entry_name,
-            folder.map(|f| f.status),
-            folder.map(|f| f.folder_path.as_path()),
-            child,
-            entry_title,
-            this_ed.library_root.is_some(),
-            this_ed.ai_marks.shell.is_some(),
-        )
-    };
-    if !matches!(action, RenameAction::EditLabel) {
-        return;
+    if te.queued {
+        return TitleHandIn::Queued;
     }
-    if let Some(ix_mut) = &mut this_ed.index_view {
-        ix_mut.title_edit = None;
-        ix_mut.mark_dirty();
-    }
-    if !next.is_empty() && next != orig_title {
-        let text = this_ed.doc.save();
-        if let Some(edit) = index_list::retitle_entry(&text, entry_index, &next) {
-            let focus_line = edit.line.or(Some(line));
-            actions::apply_index_edit(this_ed, edit.text, focus_line, None, cx);
-            return;
+    let typed = te.input.read(cx).text.clone();
+    let next = te.new_title(&typed);
+    let text = this_ed.written_text();
+    let action = next.as_ref().and_then(|_| title_edit_action(this_ed, te, &text));
+    if next.is_some() {
+        if let Some(why) = why_held(this_ed, action.as_ref()) {
+            this_ed.show_toast(why, cx);
+            cx.notify();
+            return TitleHandIn::Held;
         }
+        if window.is_none() && matches!(action, Some((RenameAction::RenameNote { .. }, _))) {
+            return TitleHandIn::Held;
+        }
+    } else if window.is_none() {
+        return TitleHandIn::Nothing;
+    }
+    if let (Some(next), Some((RenameAction::RenameNote { folder, old_name, shown }, entry))) =
+        (&next, &action)
+    {
+        let Some(window) = window else {
+            return TitleHandIn::Held;
+        };
+        let Some(shell) = this_ed.ai_marks.shell.clone() else {
+            return TitleHandIn::Held;
+        };
+        let (folder, old_name, next, shown, line) = (
+            folder.clone(),
+            old_name.clone(),
+            next.clone(),
+            shown.clone(),
+            entry.line,
+        );
+        let input = if let Some(te) = this_ed.title_edit_mut() {
+            te.queued = true;
+            te.draft = typed;
+            Some(te.input.clone())
+        } else {
+            None
+        };
+        let Some(input) = input else {
+            return TitleHandIn::Nothing;
+        };
+        let input_id = input.entity_id();
+        input.update(cx, |inp, cx| inp.set_read_only(true, cx));
+        if let Some(ix) = &mut this_ed.index_view {
+            ix.mark_dirty();
+        }
+        cx.notify();
+        let ed_id = cx.entity_id();
+        let ed_weak = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let started = shell
+                .update(cx, |s, cx| {
+                    s.rename_from_index(ed_id, input_id, &folder, &old_name, &next, &shown, line, window, cx)
+                })
+                .unwrap_or(false);
+            if !started {
+                let is_active = shell
+                    .read_with(cx, |s, _| s.editor().is_some_and(|a| a.entity_id() == ed_id))
+                    .unwrap_or(false);
+                let _ = ed_weak.update(cx, |e, cx| {
+                    e.show_toast(marklore_core::i18n::t("无法发起改名"), cx);
+                    e.settle_index_rename(input_id, false, is_active, Some(window), cx);
+                });
+            }
+        });
+        return TitleHandIn::Queued;
+    }
+    *this_ed.title_edit_slot() = None;
+    if let Some(ix) = &mut this_ed.index_view {
+        ix.mark_dirty();
     }
     cx.notify();
+    if refocus && let Some(window) = window {
+        window.focus(&this_ed.focus, cx);
+    }
+    let (Some(next), Some((RenameAction::EditLabel, entry))) = (next, action) else {
+        return TitleHandIn::Nothing;
+    };
+    let Some(edit) = index_list::retitle_entry(&text, entry.index, &next) else {
+        return TitleHandIn::Nothing;
+    };
+    let focus_line = edit.line.or(Some(entry.line));
+    actions::apply_index_edit(this_ed, edit, focus_line, None, cx);
+    TitleHandIn::Written
+}
+
+/// Why a title with this `title_edit_action` cannot be written now. None when it can.
+fn why_held(this_ed: &Editor, action: Option<&(RenameAction, IndexListEntry)>) -> Option<&'static str> {
+    if !this_ed.is_index_view() {
+        return Some(non_index_title_text());
+    }
+    match action {
+        None => Some(actions::unlisted_title_text()),
+        Some((RenameAction::WaitFolderLoading, _)) => {
+            Some(marklore_core::i18n::t("目录正在更新，请稍后再试。"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The new title being typed, the written text and what handing it in would do now.
+fn pending_title(this_ed: &Editor) -> Option<(String, String, Option<(RenameAction, IndexListEntry)>)> {
+    let te = this_ed.title_edit()?;
+    if te.queued {
+        return None;
+    }
+    let next = te.new_title(&te.draft)?;
+    let text = this_ed.written_text();
+    let action = title_edit_action(this_ed, te, &text);
+    Some((next, text, action))
+}
+
+pub(super) fn unfinished_index_title(this_ed: &Editor) -> Option<UnfinishedTitle> {
+    let te = this_ed.title_edit()?;
+    if te.queued {
+        return Some(UnfinishedTitle::Renaming);
+    }
+    let _next = te.new_title(&te.draft)?;
+    let text = this_ed.written_text();
+    let action = title_edit_action(this_ed, te, &text);
+    if let Some(why) = why_held(this_ed, action.as_ref()) {
+        return Some(UnfinishedTitle::Held(why));
+    }
+    match action {
+        Some((RenameAction::RenameNote { .. }, _)) => Some(UnfinishedTitle::WillRename),
+        Some((RenameAction::EditLabel, _)) => Some(UnfinishedTitle::Label),
+        Some((RenameAction::WaitFolderLoading, _)) => {
+            Some(UnfinishedTitle::Held(marklore_core::i18n::t("目录正在更新，请稍后再试。")))
+        }
+        None => Some(UnfinishedTitle::Held(actions::unlisted_title_text())),
+    }
+}
+
+pub(super) fn pending_index_title_note_text(this_ed: &Editor) -> Option<String> {
+    let (next, text, Some((RenameAction::EditLabel, entry))) = pending_title(this_ed)? else {
+        return None;
+    };
+    index_list::retitle_entry(&text, entry.index, &next).map(|edit| edit.text)
 }
 
 pub(super) fn cancel_index_title_edit(this_ed: &mut Editor,
@@ -1423,12 +1593,8 @@ pub(super) fn cancel_index_title_edit(this_ed: &mut Editor,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
-    if this_ed
-        .index_view
-        .as_mut()
-        .and_then(|ix| ix.title_edit.take())
-        .is_some()
-    {
+    if this_ed.title_edit().is_some_and(|te| !te.queued) {
+        *this_ed.title_edit_slot() = None;
         if let Some(ix) = &mut this_ed.index_view {
             ix.mark_dirty();
         }
@@ -1452,11 +1618,12 @@ pub(super) fn add_unlisted_to_index(this_ed: &mut Editor,
         return;
     }
     let href = index_list::href_for(child_name, is_dir);
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     if let Some(edit) =
         index_list::insert_entry(&text, display, &href, None, IndexPlace::After)
     {
-        actions::apply_index_edit(this_ed, edit.text, edit.line, None, cx);
+        let focus_line = edit.line;
+        actions::apply_index_edit(this_ed, edit, focus_line, None, cx);
     }
 }
 
@@ -1558,7 +1725,7 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
         (drag.source, drop)
     };
     if let Some(drop) = drop {
-        let text = this_ed.note_text();
+        let text = this_ed.written_text();
         let edit = match source {
             IxDragSource::Entry { entry_index, .. } => {
                 index_list::move_entry(&text, entry_index, drop.entry_index, drop.place)
@@ -1575,21 +1742,14 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
             }
         };
         if let Some(edit) = edit {
-            if actions::apply_index_edit(this_ed, edit.text, edit.line, None, cx) {
+            let focus_line = edit.line;
+            if actions::apply_index_edit(this_ed, edit, focus_line, None, cx) {
                 return;
             }
         }
     }
     cx.notify();
 }
-
-pub(super) fn note_ext_for(typed: &str) -> Option<&'static str> {
-    let lower = typed.trim().to_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd", ".txt"]
-        .into_iter()
-        .find(|ext| lower.ends_with(ext))
-}
-
 
 pub(super) fn remap_byte_offset(offset: usize, change: &index_list::TextChange) -> Option<usize> {
     if offset < change.from {
@@ -1743,8 +1903,7 @@ pub(super) fn classify_index_title_edit(
 }
 
 pub(super) fn extract_href_anchor(href: &str) -> Option<String> {
-    let target = index_list::link_target(href);
-    crate::links::split_link(&target).1
+    LinkTarget::written(href).anchor
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1762,88 +1921,29 @@ pub(super) enum MissingCreateTarget {
 }
 
 pub(super) fn parse_missing_create_target(href: &str) -> Option<MissingCreateTarget> {
-    let trimmed = href.trim();
-    let raw = if let Some(rest) = trimmed.strip_prefix('<') {
-        let end = rest.find('>')?;
-        rest[..end].trim()
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
-    let target = raw.split(['#', '?']).next().unwrap_or("");
-    if target.is_empty()
-        || !index_list::is_local_href(target)
-        || target.starts_with(['/', '\\'])
-    {
+    let link = LinkTarget::written(href);
+    let parts = link.parts()?;
+    let is_folder = link.path.ends_with(is_separator);
+    // `parts` passes over a level without a name; nothing is made from one.
+    let mut levels = link.path.strip_suffix(is_separator).unwrap_or(&link.path).split(is_separator);
+    if levels.any(str::is_empty) || parts.iter().any(|name| treeops::validate_single_child_name(name).is_err()) {
         return None;
     }
-    let decoded = treeops::percent_decode(target)?;
-    if decoded.is_empty()
-        || !index_list::is_local_href(&decoded)
-        || decoded.starts_with(['/', '\\'])
-        || decoded.contains('\\')
-    {
-        return None;
-    }
-    let rel = decoded.strip_prefix("./").unwrap_or(&decoded);
-    if rel.is_empty() || rel.starts_with('/') {
-        return None;
-    }
-    if let Some(folder) = rel.strip_suffix('/') {
-        if folder.contains('/') || treeops::validate_single_child_name(folder).is_err() {
-            return None;
+    match parts[..] {
+        [name] if !is_folder && treeops::is_markdown_path(name) => {
+            Some(MissingCreateTarget::Note { name: name.to_string() })
         }
-        return Some(MissingCreateTarget::Folder {
-            name: folder.to_string(),
-        });
-    }
-    let mut parts = rel.split('/');
-    let first = parts.next()?;
-    match (parts.next(), parts.next()) {
-        (None, None) => {
-            treeops::validate_single_child_name(first).ok()?;
-            if index_list::is_note_name(first) {
-                Some(MissingCreateTarget::Note {
-                    name: first.to_string(),
-                })
-            } else if !index_list::has_short_extension(first) {
-                Some(MissingCreateTarget::Folder {
-                    name: first.to_string(),
-                })
-            } else {
-                None
-            }
+        [name] if is_folder || !index_list::has_short_extension(name) => {
+            Some(MissingCreateTarget::Folder { name: name.to_string() })
         }
-        (Some(second), None) => {
-            if !treeops::is_index_name(second) {
-                return None;
-            }
-            treeops::validate_single_child_name(first).ok()?;
-            treeops::validate_single_child_name(second).ok()?;
-            Some(MissingCreateTarget::FolderWithIndex {
-                folder_name: first.to_string(),
-                index_name: second.to_string(),
-            })
-        }
+        [folder, index] if !is_folder && treeops::is_index_name(index) => Some(MissingCreateTarget::FolderWithIndex {
+            folder_name: folder.to_string(),
+            index_name: index.to_string(),
+        }),
         _ => None,
     }
 }
 
-
-pub(super) fn explicit_folder_index_name(href: &str) -> Option<String> {
-    let raw_target = index_list::link_target(href);
-    if !index_list::is_local_href(&raw_target) {
-        return None;
-    }
-    let raw_path = raw_target.split(['#', '?']).next().unwrap_or("");
-    let decoded = treeops::percent_decode(raw_path).unwrap_or_else(|| raw_path.to_string());
-    decoded
-        .rsplit(['/', '\\'])
-        .find(|p| !p.is_empty())
-        .filter(|seg| {
-            treeops::is_index_name(seg) && treeops::validate_single_child_name(seg).is_ok()
-        })
-        .map(str::to_string)
-}
 
 pub(super) fn resolve_explicit_index_file(
     path: Option<&Path>,
@@ -1853,7 +1953,7 @@ pub(super) fn resolve_explicit_index_file(
 ) -> Option<(String, Option<PathBuf>)> {
     let idx_name = explicit_folder_index_name(href)?;
     let base_dir = owner_folder.or_else(|| self_file.parent());
-    let target = path
+    let candidate = path
         .map(|fp| {
             if fp.is_file() {
                 fp.to_path_buf()
@@ -1862,27 +1962,27 @@ pub(super) fn resolve_explicit_index_file(
             }
         })
         .or_else(|| base_dir.and_then(|b| resolve_relative_local_path(b, href)));
+    let target = candidate.map(|p| {
+        marklore_core::library::resolve_path_on_disk(None, &p)
+            .one()
+            .unwrap_or(p)
+    });
     Some((idx_name, target))
 }
 
 pub(super) fn resolve_folder_index_target(
     folder_path: &Path,
     href: &str,
-    is_file: impl Fn(&Path) -> bool,
 ) -> (Option<PathBuf>, Option<String>) {
     let anchor = extract_href_anchor(href);
-    if is_file(folder_path) {
+    if folder_path.is_file() {
         return (Some(folder_path.to_path_buf()), anchor);
     }
     if let Some(idx_name) = explicit_folder_index_name(href) {
-        let explicit = folder_path.join(&idx_name);
-        return (is_file(&explicit).then_some(explicit), anchor);
+        let explicit = marklore_core::library::resolve_path_on_disk(None, &folder_path.join(&idx_name)).one();
+        return (explicit.filter(|p| p.is_file()), anchor);
     }
-    let found = treeops::INDEX_NAMES
-        .iter()
-        .map(|name| folder_path.join(name))
-        .find(|p| is_file(p));
-    (found, anchor)
+    (treeops::find_index_file(folder_path), anchor)
 }
 
 pub(super) fn hit_test_index_drop(
@@ -1986,7 +2086,7 @@ pub(super) fn build_relocate_choices(
         .iter()
         .filter(|c| !treeops::is_index_name(&c.name))
         .collect();
-    folder_items.sort_by_key(|c| listed.contains(&c.name.to_lowercase()) as u8);
+    folder_items.sort_by_key(|c| listed.contains(&c.name));
     for c in folder_items {
         let h = index_list::href_for(&c.name, c.directory);
         if seen_hrefs.insert(h.to_lowercase()) {
@@ -2234,76 +2334,6 @@ pub(super) fn step_index_outline_target(
     }
 }
 
-fn empty_front_close_end(body: &str) -> Option<usize> {
-    let after_open = body.strip_prefix("---")?;
-    let nl = after_open.find('\n')?;
-    if !after_open[..nl]
-        .trim_end_matches('\r')
-        .bytes()
-        .all(|b| b == b' ' || b == b'\t')
-    {
-        return None;
-    }
-    let open_end = 3 + nl + 1;
-    let rest = &body[open_end..];
-    let close_line = rest.split('\n').next()?;
-    let trimmed = close_line
-        .trim_end_matches('\r')
-        .trim_end_matches([' ', '\t']);
-    if trimmed == "---" || trimmed == "..." {
-        Some(open_end + close_line.trim_end_matches('\r').len())
-    } else {
-        None
-    }
-}
-
-/// Inserts or replaces leading YAML front matter matching Electron `src/properties.js::withFront`.
-#[cfg(test)]
-pub(super) fn with_front_text(text: &str, yaml: &str) -> String {
-    let (bom, body) = text
-        .strip_prefix('\u{feff}')
-        .map_or(("", text), |rest| ("\u{feff}", rest));
-    if let Some(front) = marklore_core::properties::split_front(body) {
-        let probe_end = (front.to + 2).min(body.len());
-        let eol = if body[..probe_end].contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let yaml_norm = yaml.replace("\r\n", "\n").replace('\n', eol);
-        return format!("{bom}{}{yaml_norm}{}", &body[..front.from], &body[front.to..]);
-    }
-    if let Some(close_end) = empty_front_close_end(body) {
-        let eol = if body[..close_end].contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let yaml_norm = yaml.replace("\r\n", "\n").replace('\n', eol);
-        return format!("{bom}---{eol}{yaml_norm}{eol}---{}", &body[close_end..]);
-    }
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let yaml_norm = yaml.replace("\r\n", "\n").replace('\n', eol);
-    let head = format!("---{eol}{yaml_norm}{eol}---{eol}");
-    if body.is_empty() {
-        format!("{bom}{head}")
-    } else {
-        format!("{bom}{head}{eol}{body}")
-    }
-}
-
-#[cfg(test)]
-pub(super) fn leading_front_range(text: &str) -> Option<(usize, usize)> {
-    let (bom_len, body) = text
-        .strip_prefix('\u{feff}')
-        .map_or((0, text), |rest| (3, rest));
-    if let Some(front) = marklore_core::properties::split_front(body) {
-        Some((bom_len, bom_len + front.close_end))
-    } else {
-        empty_front_close_end(body).map(|close_end| (bom_len, bom_len + close_end))
-    }
-}
-
 pub(crate) fn build_index_menu_entries(
     anchor: Option<&crate::ctxprops::AnchorCtx>,
     has_front: bool,
@@ -2360,34 +2390,36 @@ pub(super) fn index_row_menu_anchor(
     }
 }
 
-fn menu_path(ix: &IndexViewState, slot: usize) -> Option<(PathBuf, bool)> {
+pub(super) fn menu_path(ix: &IndexViewState, slot: usize) -> Option<(PathBuf, bool)> {
     let (path, is_dir) = match ix.slots.get(slot)? {
         IndexSlot::UnlistedItem { child, .. } => (&child.path, child.directory),
         IndexSlot::Entry(row) if !row.missing => {
-            let raw = index_list::link_target(&row.href);
-            if !index_list::is_local_href(&raw) {
+            if !index_list::is_local_href(&row.href) {
                 return None;
             }
-            // A direct child comes from the listing. For a deeper link or an
-            // explicit index, wait for the check of the link itself as well.
-            if let Some(child) = &row.child_path && explicit_folder_index_name(&row.href).is_none() {
-                (child, row.is_folder)
-            } else {
-                let key = status_check_key(&row.owner_folder, &raw);
-                let info = ix.folder.as_ref()?;
-                let (_, path, index_file, _, via_link) = info.status_targets.get(&key)?;
+            let key = status_check_key(&row.owner_folder, &row.href);
+            if let Some(info) = ix.folder.as_ref()
+                && let Some((_, _, index_file, _, via_link)) = info.status_targets.get(&key)
+            {
                 if *via_link || info.statuses.get(&key) != Some(&true) {
                     return None;
                 }
+                let path = info.resolved_targets.get(&key)?;
                 if *index_file {
                     return Some((path.parent()?.to_owned(), true));
                 }
                 (path, info.linked_folders.contains_key(&key))
+            } else if let Some(child) = &row.child_path
+                && explicit_folder_index_name(&row.href).is_none()
+            {
+                (child, row.is_folder)
+            } else {
+                return None;
             }
         }
         _ => return None,
     };
-    (is_dir || index_list::is_note_name(path.file_name()?.to_str()?)).then(|| (path.clone(), is_dir))
+    (is_dir || treeops::is_markdown_path(&path)).then(|| (path.clone(), is_dir))
 }
 
 fn open_row_menu(
@@ -2395,7 +2427,7 @@ fn open_row_menu(
     window: &mut Window, cx: &mut Context<Editor>,
 ) -> bool {
     let Some(ix) = ed.index_view.as_ref() else { return false };
-    if ix.doc_rev != ed.doc_rev() || ix.slots_rev != ix.list_rev || ix.has_inline_edit() || ed.has_l3_modal() {
+    if ix.doc_rev != ed.doc_rev() || ix.slots_rev != ix.list_rev || ed.has_index_inline_edit() || ed.has_l3_modal() {
         return false;
     }
     let Some((path, is_dir)) = slot.and_then(|i| menu_path(ix, i)) else { return false };
@@ -2509,16 +2541,12 @@ fn open_index_ctx_menu_inner(
         })
     }).flatten();
 
-    let text = this_ed.note_text();
-    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let front = marklore_core::properties::split_front(body);
-    let has_front = front.is_some() || empty_front_close_end(body).is_some();
-    let cur_yaml = front.map(|f| f.yaml).unwrap_or("");
     let tpl = crate::settings::current().property_template;
+    let cur_yaml = this_ed.doc.frontmatter_yaml().unwrap_or("");
     let can_add_defaults = marklore_core::ctxanchor::template_has_additions(cur_yaml, &tpl);
     let items = build_index_menu_entries(
         anchor_ctx.as_ref(),
-        has_front,
+        this_ed.doc.has_frontmatter(),
         can_add_defaults,
         this_ed.is_diff(),
         this_ed.is_generated_index(),

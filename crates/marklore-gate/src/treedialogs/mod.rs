@@ -9,10 +9,11 @@
 //! - Ely-GPUI-Components `lists/tree/{mod,row}.rs` (MIT): a row's rename
 //!   box, taken on Enter or when it loses focus.
 
+mod reports;
 mod queue;
 mod render;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -20,10 +21,10 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyBinding, MouseButton, Pixels,
-    Point, ScrollHandle, Size, Subscription, Window, actions, div, px, size,
+    AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyBinding, Pixels,
+    Point, ScrollHandle, Size, Subscription, Window, actions, px, size,
 };
-use marklore_core::i18n::{t, t_plural, tf};
+use marklore_core::i18n::{t, tf};
 use marklore_core::treeops::{
     self, AffectedNote, FolderOption, MovePlan, RenamePlan, UndoBatch,
 };
@@ -33,7 +34,13 @@ use crate::editor::OpenDisposition;
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveOutcome, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, save_report_outcome, sync_ai_moves};
+pub(crate) use reports::{AppliedOutcome, SaveOutcome, SaveReport, save_report_outcome};
+pub(crate) use queue::{
+    AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince,
+    PendingDraftUndoUpdate, SaveAfter, ShellApply, TreeOpJob, TreeWriteQueue,
+    enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor,
+    reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves,
+};
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
     !crate::diffview::is_diff(target)
@@ -602,6 +609,7 @@ pub enum NamePromptKind {
 #[derive(Debug, Clone)]
 pub struct IndexRenameOrigin {
     pub editor_id: gpui::EntityId,
+    pub input_id: gpui::EntityId,
     pub folder: PathBuf,
     pub focus_line: usize,
 }
@@ -931,53 +939,6 @@ fn save_last_move(
             .map_err(|e| tf!("之前的撤销记录也未能作废（{e}），请勿用它撤销", e => e)),
     };
     (undo, saved.err())
-}
-
-pub(super) fn render_checkbox(
-    id: &'static str,
-    checked: bool,
-    focused: bool,
-    label: impl Into<gpui::SharedString>,
-    p: &crate::theme::Palette,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let md = crate::shell_style::ui_scale().md;
-    let box_el = div()
-        .relative()
-        .size(px(crate::shell_style::space::S4))
-        .rounded(px(crate::shell_style::radius::SM))
-        .border_1()
-        .border_color(if checked { p.accent } else { p.line })
-        .bg(if checked { p.accent } else { p.paper })
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(checked, |b| {
-            b.child(crate::icons::icon(
-                crate::icons::Icon::Check,
-                crate::icons::COMPACT_GLYPH,
-                p.paper,
-            ))
-        })
-        .when(focused, |b| b.child(crate::dialog::dialog_focus_ring()));
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(crate::shell_style::space::S2))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
-        .relative()
-        .children(crate::dialog::focus_target(focused))
-        .child(box_el)
-        .child(
-            div()
-                .text_size(px(md.size))
-                .line_height(px(md.line_height))
-                .child(label.into()),
-        )
-        .into_any_element()
 }
 
 pub(crate) fn save_as_overwrite_id(
@@ -1528,10 +1489,18 @@ impl Shell {
 
     pub(crate) fn close_tree_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_name_prompt(cx);
-        if self.tree_dialog.take().is_some() {
+        if let Some(dlg) = self.tree_dialog.take() {
             self.tree_dialog_focus.sync(false, &self.focus, window, cx);
             self.sync_dialog_modal_flag(false, window, cx);
-            self.restore_focus_origin(window, cx);
+            if let TreeDialog::AskLinks {
+                pending: PendingLinkOp::Rename(_, Some(orig)),
+                ..
+            } = dlg
+            {
+                self.fail_index_rename(orig, Some(t("已取消改名")), window, cx);
+            } else {
+                self.restore_focus_origin(window, cx);
+            }
             cx.notify();
         }
     }
@@ -1830,15 +1799,8 @@ impl Shell {
         };
         let target = folder.join(fname);
         let root = self.library_root_for(&target).map(Path::to_owned);
-        ed.update(cx, |e, cx| {
-            if should_stamp_save_as_target(&target) {
-                e.commit_prop_edit(false, window, cx);
-                e.prepare_for_save(cx);
-            } else {
-                e.commit_pending_edits(window, cx);
-            }
-        });
-        let text = ed.read(cx).file_text();
+        let stamp = should_stamp_save_as_target(&target);
+        let text = ed.update(cx, |e, cx| e.prepare_for_save_as(stamp, window, cx));
         queue::enqueue_tree_op(self,
             TreeOpJob::SaveAsOther {
                 editor_id: ed_id,
@@ -1894,7 +1856,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.changes_keep_from_trash(target_path, cx) {
+        // Whether a note in other letter case goes too only the disk can
+        // tell: `TrashEntry` looks before it moves anything.
+        let target = marklore_core::paths::strip_verbatim_path(target_path);
+        if self.changes_keep_from_trash(|note| marklore_core::paths::strip_verbatim_path(note).starts_with(&target), cx) {
             return;
         }
         self.tree_dialog = Some(TreeDialog::ConfirmTrash {
@@ -2558,7 +2523,7 @@ impl Shell {
         let paths = queue::move_paths(moves);
         queue::remap_tabs_for_moves(self, &paths, twins, rewritten, cx);
         if !paths.is_empty() {
-            crate::tree::remap_name_prompt(&mut self.tree_dialog, &paths);
+            crate::tree::remap_name_prompt(&mut self.tree_dialog, &paths, twins);
             queue::remap_queued_paths(self, &paths, twins, cx);
         }
     }
@@ -2568,14 +2533,14 @@ impl Shell {
         if moves.is_empty() {
             return;
         }
-        let (store, ai_moves) = (self.ai_marks.store().clone(), moves.clone());
+        let (store, ai_moves, twins) = (self.ai_marks.store().clone(), moves.clone(), case_twins.clone());
         self.remap_tree_paths(moves, case_twins, &Default::default(), cx);
-        self.follow_moved_paths(moves, window, cx);
-        self.relist_after_moves(moves, cx);
+        self.follow_moved_paths(moves, case_twins, window, cx);
+        self.relist_after_moves(moves, case_twins, cx);
         // Next in the queue: an operation already waiting may move the same notes again.
         let write: queue::ShellWrite = Box::new(move |roots| {
             // Logged when it fails: the toast says what became of the operation.
-            queue::sync_ai_moves(&store, &ai_moves, &roots);
+            queue::sync_ai_moves(&store, &ai_moves, &twins, &roots);
             Box::new(|shell, window, cx| shell.refresh_ai_marks(window, cx))
         });
         self.tree_queue.push_front(TreeOpJob::AiWrite { write });
@@ -2583,15 +2548,21 @@ impl Shell {
 
     /// Everything beside the tabs that names a path follows `moves`: recent
     /// notes, the preview, the index, the library folders and the settings.
-    fn follow_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)], window: &mut Window, cx: &mut Context<Self>) {
-        self.recent_moved(moves, cx);
-        self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(moves, cx));
+    fn follow_moved_paths(
+        &mut self,
+        moves: &[(PathBuf, PathBuf)],
+        twins: &treeops::CaseTwins,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recent_moved(moves, twins, cx);
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(moves, twins, cx));
         if let Some(lib) = self.library_index.clone() {
-            lib.update(cx, |l, _| l.record_renames(moves));
+            lib.update(cx, |l, _| l.record_renames(moves, twins));
         }
-        let roots_moved = self.tree.as_mut().is_some_and(|t| t.roots.follow_moves(moves));
+        let roots_moved = self.tree.as_mut().is_some_and(|t| t.roots.follow_moves(moves, twins));
         let mut next = crate::settings::current();
-        let (excluded_changed, ai_changed) = next.follow_moves(moves);
+        let (excluded_changed, ai_changed) = next.follow_moves(moves, twins);
         let roots_changed = roots_moved
             && self.tree.as_ref().is_some_and(|t| next.library_roots.as_ref() != Some(&t.roots));
         if roots_changed {
@@ -2604,11 +2575,11 @@ impl Shell {
         self.sync_library_services(cx);
     }
 
-    fn relist_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+    fn relist_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], twins: &treeops::CaseTwins, cx: &mut Context<Self>) {
         let paths: Vec<_> = moves.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
         self.start_contents.update(cx, |sc, cx| sc.on_disk_changes(paths.is_empty(), &paths, &[], cx));
         if let Some(tree) = &mut self.tree {
-            tree.refresh_all(moves, cx);
+            tree.refresh_moved(moves, twins, cx);
         }
         if let Some(lib) = self.library_index.clone() {
             lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
@@ -2625,7 +2596,7 @@ impl Shell {
         let rewritten_keys = queue::outcome_rewritten_keys(&outcome);
         self.remap_tree_paths(&outcome.moves, &outcome.case_twins, &rewritten_keys, cx);
         if !outcome.moves.is_empty() {
-            self.follow_moved_paths(&outcome.moves, window, cx);
+            self.follow_moved_paths(&outcome.moves, &outcome.case_twins, window, cx);
             self.refresh_ai_marks(window, cx);
         }
         let undo = outcome.undo;
@@ -2731,7 +2702,7 @@ impl Shell {
             self.schedule_session_save(cx);
             cx.notify();
         }
-        self.relist_after_moves(&outcome.moves, cx);
+        self.relist_after_moves(&outcome.moves, &outcome.case_twins, cx);
         // Only drafts were to change and none did: the record from before stays, and goes back to
         // disk over the one this operation saved.
         let nothing_changed = patched_count == 0
@@ -2746,36 +2717,14 @@ impl Shell {
             (!pending_updates.is_empty()).then_some((Some(undo), move_id, pending_updates))
         });
         AppliedOutcome {
-            patched_count, patched_links, skipped_conflicts, recorded_move, deferred_undo,
+            patched_count,
+            patched_links,
+            skipped_conflicts,
+            recorded_move,
+            deferred_undo,
             failed: outcome.failed,
+            unchecked: outcome.unchecked,
             notices: outcome.notices,
-        }
-    }
-
-    pub(crate) fn with_conflicts(mut msg: String, skipped_conflicts: usize) -> String {
-        if skipped_conflicts > 0 {
-            msg.push_str(t("；"));
-            msg.push_str(&t_plural(
-                skipped_conflicts,
-                "{n} 处与正在输入的内容冲突，已保留你的输入",
-                "{n} edit conflicted with your typing and kept your input",
-                "{n} edits conflicted with your typing and kept your input",
-            ));
-        }
-        msg
-    }
-
-    /// Electron's `reportMove`: files left as they were, named after the
-    /// message.
-    pub(crate) fn with_failed(msg: String, failed: &[String]) -> String {
-        if failed.is_empty() {
-            msg
-        } else {
-            format!(
-                "{msg}{}{}",
-                t("；"),
-                tf!("{count} 个文件未能更新：{names}", count => failed.len(), names => failed.join(", "))
-            )
         }
     }
 
@@ -2838,6 +2787,7 @@ impl Shell {
     pub(crate) fn rename_from_index(
         &mut self,
         editor_id: gpui::EntityId,
+        input_id: gpui::EntityId,
         folder: &Path,
         old_name: &str,
         new_title: &str,
@@ -2845,27 +2795,15 @@ impl Shell {
         focus_line: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else {
-            return;
+    ) -> bool {
+        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else { return false };
+        let origin = IndexRenameOrigin { editor_id, input_id, folder: folder.to_path_buf(), focus_line };
+        let job = TreeOpJob::PlanRename {
+            root, folder: folder.to_path_buf(), old_name: old_name.to_string(),
+            typed: new_title.to_string(), shown: shown.to_string(), origin: Some(origin),
         };
-        let origin = IndexRenameOrigin {
-            editor_id,
-            folder: folder.to_path_buf(),
-            focus_line,
-        };
-        queue::enqueue_tree_op(self, 
-            TreeOpJob::PlanRename {
-                root,
-                folder: folder.to_path_buf(),
-                old_name: old_name.to_string(),
-                typed: new_title.to_string(),
-                shown: shown.to_string(),
-                origin: Some(origin),
-            },
-            window,
-            cx,
-        );
+        queue::enqueue_tree_op(self, job, window, cx);
+        true
     }
 
     pub(crate) fn confirm_move(&mut self, source: &Path, dest: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -2944,17 +2882,10 @@ impl Shell {
     }
 
     /// An index create, recycle or restore changed what is at `path`: notes
-    /// open there or below forget their saved identity, as after a move.
+    /// open there or below forget their saved identity, as after a move. No
+    /// twins are known here, so one in other letter case forgets its own too.
     pub(crate) fn forget_saved_identities_under(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let path_str = path.to_string_lossy();
-        for tab in &self.tabs {
-            if !tab.is_start()
-                && treeops::is_under(&tab.path.to_string_lossy(), &path_str)
-                && let Some(ed) = tab.editor()
-            {
-                ed.update(cx, |ed, _| ed.forget_saved_identity());
-            }
-        }
+        self.forget_saved_identity_of(path, &treeops::CaseTwins::read::<&Path>([]), cx);
     }
     /// A tree write replaced or made what is at `path` on disk: every note open
     /// at or under it, edited or not, forgets its saved identity. A tab spelled with other

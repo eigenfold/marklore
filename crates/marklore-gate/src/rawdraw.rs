@@ -289,20 +289,30 @@ pub(super) struct RawMarkClick {
     has_dialog: bool,
 }
 
+impl RawMarkClick {
+    pub(super) fn at_slot(&self, raw_path: &TextPath, slot: usize) -> Self {
+        Self {
+            path: marklore_core::Document::raw_html_path(raw_path, slot),
+            ..self.clone()
+        }
+    }
+}
+
 impl<'a> RawMarksCtx<'a> {
+    pub(super) fn base_click(&self) -> RawMarkClick {
+        RawMarkClick {
+            path: self.raw_path.clone(),
+            editor: self.editor.clone(),
+            popup: self.popup.clone(),
+            rects: self.rects.clone(),
+            pressed: self.pressed.clone(),
+            has_dialog: self.has_dialog,
+        }
+    }
+
     fn for_slot(&self, slot: usize) -> Option<(&'a [crate::aimarks::Span], RawMarkClick)> {
         let spans = self.spans.get(&slot).filter(|s| !s.is_empty())?;
-        Some((
-            spans.as_slice(),
-            RawMarkClick {
-                path: marklore_core::Document::raw_html_path(&self.raw_path, slot),
-                editor: self.editor.clone(),
-                popup: self.popup.clone(),
-                rects: self.rects.clone(),
-                pressed: self.pressed.clone(),
-                has_dialog: self.has_dialog,
-            },
-        ))
+        Some((spans.as_slice(), self.base_click().at_slot(&self.raw_path, slot)))
     }
 }
 
@@ -408,6 +418,34 @@ fn register_raw_mark_clicks(
     });
 }
 
+/// Draws a footnote definition block's source text using its raw hits, AI marks,
+/// and recorded drawn geometry (Edit mode).
+pub(crate) fn render_footnote_def_text(
+    host: &dyn BlockHost,
+    path: &TextPath,
+    source: &str,
+    style: TextStyle,
+) -> AnyElement {
+    let parts = host.raw_parts(path, RawKind::Other, &style);
+    let texts = host.raw_texts(path, RawKind::Other, source);
+    let flat = texts
+        .get(0)
+        .map(|t| Rc::clone(&t.flat))
+        .unwrap_or_else(|| Rc::new(Flat::from_code(source)));
+    let drawn = parts.editor.as_ref().map(|ed| DrawnAt {
+        texts: ed.drawn.clone(),
+        path: marklore_core::Document::raw_html_path(path, 0),
+    });
+    let hits = parts.hits.and_then(|h| h.get(&0)).cloned().unwrap_or_default();
+    let text = MathInlineElement::new(flat, style, host.formulas().clone(), TextAlign::Left)
+        .with_hits(hits)
+        .with_drawn(drawn);
+    match slot_marks(parts.marks.as_ref(), 0) {
+        Some((spans, click)) => text.with_ai_marks(spans.to_vec(), click).into_any_element(),
+        None => text.into_any_element(),
+    }
+}
+
 /// The raw block at `path`, whose blocks `host` or a host inside it draws.
 pub(crate) fn draw_raw(
     host: &dyn BlockHost,
@@ -438,7 +476,23 @@ fn draw_raw_view(
     let DrawCtx { style, max_width, wrap, .. } = ctx;
     let mut parts = host.raw_parts(path, kind, style);
     let (note, cells, code_box) = (parts.note.take(), parts.cells.take(), parts.code.take());
-    let view = note.as_ref().map_or_else(|| cached_view(kind, source), |note| Rc::clone(&note.view));
+    let view = match &note {
+        Some(note) => Rc::clone(&note.view),
+        None => {
+            let paint_rev = parts
+                .editor
+                .as_ref()
+                .map(|e| e.paint_rev)
+                .or_else(|| host.within_raw().and_then(|w| w.parts.editor.as_ref()).map(|e| e.paint_rev));
+            if let Some((hits, doc_rev)) = parts.table_hits.zip(paint_rev) {
+                let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
+                let ref_hash = active_ref_defs_hash();
+                table::note_raw_view(hits, path, (doc_rev, tag, ref_hash), || cached_view(kind, source))
+            } else {
+                cached_view(kind, source)
+            }
+        }
+    };
     let read_texts = || host.raw_texts(path, kind, source);
     // Where a table's rows and columns are laid out is kept for the context menu (`TableHits`).
     let record = parts.table_hits.map(|sink| (sink.clone(), path.clone()));
@@ -1308,6 +1362,7 @@ mod tests {
             line_height: 1.8,
             cjk: "Microsoft YaHei".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let inlines = vec![
             Inline::Text {
@@ -1454,6 +1509,7 @@ mod tests {
             line_height: 1.8,
             cjk: "Microsoft YaHei".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let mut yahei = crate::settings::Settings::default();
         yahei.typeface = crate::settings::Typeface::Yahei;

@@ -152,7 +152,6 @@ pub struct Editor {
     /// Bring the caret into view at the next paint (2: set this frame; 1:
     /// the caret's block was not painted, reveal the block instead).
     pub reveal: u8,
-    reveal_tries: u8,
     /// The caret sits at the end of a wrapped line rather than at the start
     /// of the next (after End): the same offset, shown upstream.
     pub upstream: bool,
@@ -249,8 +248,6 @@ pub struct Editor {
     note_peek: Option<Entity<crate::linkpreview::NotePeek>>,
     _lib_sub: Option<gpui::Subscription>,
     focus_origin_subs: Option<(Vec<FocusHandle>, Vec<gpui::Subscription>)>,
-    pending_heading: Option<String>,
-    pub(crate) heading_refine: Option<(TextPath, u8)>,
     pub(crate) stored_marks: Option<marklore_core::Marks>,
     /// The column Up and Down keep (`vertical_x`), with the place of the text
     /// column, the caret and the note revision it is good for.
@@ -299,6 +296,7 @@ pub struct Editor {
     sel_edge: crate::quoteedit::SelEdge,
     pub(crate) footnote_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub(crate) index_view: Option<crate::indexview::IndexViewState>,
+    index_title: Option<crate::indexview::TitleEditState>,
     pub(crate) locate: Option<crate::editsplit::LocationHighlight>,
     drag: crate::quoteedit::DragState,
     last_post_img_state: (bool, u64),
@@ -317,18 +315,6 @@ fn debug_bar_enabled() -> bool {
 }
 
 impl Editor {
-    pub fn new(
-        file: PathBuf,
-        style: TextStyle,
-        backend: &'static str,
-        body_size: u16,
-        settings_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Editor {
-        let src = std::fs::read_to_string(&file).unwrap_or_default();
-        Self::from_text(file, src, None, style, backend, body_size, settings_path, cx)
-    }
-
     pub(crate) fn from_text(
         file: PathBuf, src: String, library_root: Option<PathBuf>, style: TextStyle, backend: &'static str,
         body_size: u16, settings_path: PathBuf, cx: &mut Context<Self>,
@@ -466,7 +452,6 @@ impl Editor {
             autoscroll: None,
             autoscroll_task: None,
             reveal: 0,
-            reveal_tries: 0,
             upstream: false,
             places,
             marked: None,
@@ -527,8 +512,6 @@ impl Editor {
             note_peek: None,
             _lib_sub: None,
             focus_origin_subs: None,
-            pending_heading: None,
-            heading_refine: None,
             stored_marks: None,
             goal_x: None,
             bubble: crate::bubble::BubbleState::new(cx),
@@ -570,6 +553,7 @@ impl Editor {
             sel_edge: Default::default(),
             footnote_bounds: Default::default(),
             index_view: initial_index_view,
+            index_title: None,
             locate: None,
             drag: Default::default(),
             last_post_img_state: (false, 0),
@@ -580,6 +564,12 @@ impl Editor {
         {
             let editor_id = cx.entity_id();
             cx.on_release(move |_, _| crate::diagram_view::clear_editor_paint_state(editor_id))
+                .detach();
+        }
+        #[cfg(feature = "shot")]
+        {
+            let editor_id = cx.entity_id();
+            cx.on_release(move |_, _| crate::rawdraw::codetoolbar::clear_editor_shot_toolbars(editor_id))
                 .detach();
         }
         ed
@@ -822,22 +812,6 @@ impl Editor {
         cx.emit(event);
     }
 
-    pub(crate) fn set_pending_heading(&mut self, anchor: String) {
-        self.pending_heading = Some(anchor);
-    }
-
-    pub(crate) fn clear_pending_heading(&mut self) {
-        self.pending_heading = None;
-    }
-
-    pub(crate) fn take_pending_heading(&mut self) -> Option<String> {
-        self.pending_heading.take()
-    }
-
-    pub(crate) fn has_pending_heading(&self) -> bool {
-        self.pending_heading.is_some()
-    }
-
     pub(crate) fn set_shell_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.shell_modal_open = open;
         cx.notify();
@@ -1032,7 +1006,7 @@ impl Editor {
     }
 
     /// Keeps the caret in view: the painted caret block scrolls just enough
-    /// (`TextBlock::paint`); a block out of view is brought in first, by a
+    /// (`Editor::step_pending_reveal`); a block out of view is brought in first, by a
     /// short glide when it lies just past the edge (the frame after the list
     /// paints starts it, [`Editor::near_reveal_shift`]), else at once.
     pub(crate) fn request_reveal(&mut self) {
@@ -1046,7 +1020,6 @@ impl Editor {
             self.smooth_scroll.cancel();
         }
         self.reveal = 2;
-        self.reveal_tries = 0;
         let ix = self.block_to_list_item(self.caret.path.block).unwrap_or(self.caret.path.block);
         let off_screen = self.list.item_is_above_viewport(ix) == Some(true) || self.list.item_is_below_viewport(ix) == Some(true);
         if off_screen && self.near_reveal_shift().is_none() {
@@ -1057,7 +1030,7 @@ impl Editor {
     /// How far to scroll to show the caret's block when it lies wholly past
     /// the edge of the view but within a view's height of it: its first line
     /// below the view (the caret came down into it), its last line above
-    /// (the caret came up), with the margin `TextBlock::paint` keeps. `None`
+    /// (the caret came up), with the margin a reveal keeps. `None`
     /// when the block shows, lies farther, or its place is not known yet.
     pub(crate) fn near_reveal_shift(&self) -> Option<Pixels> {
         let item_ix = self.block_to_list_item(self.caret.path.block)?;
@@ -1288,7 +1261,7 @@ impl Editor {
             let Some(s) = (if redo { self.undo.future.pop() } else { self.undo.past.pop() }) else { return };
             let mut here = self.snapshot();
             if let Some(raw) = s.raw_text.clone() {
-                let cur = self.note_text();
+                let cur = self.written_text();
                 if raw == cur {
                     continue;
                 }
@@ -1797,7 +1770,7 @@ impl Editor {
                 let fold_or_html_press = (!shift
                     && !window.modifiers().control
                     && !window.modifiers().platform
-                    && self.heading_refine.is_none()
+                    && !self.is_settling_at_heading()
                     && (self.doc.raw_html_slot(&caret.path).is_some()
                         || (!self.editable && crate::detailsedit::details_fold_of_summary(&self.doc, &caret.path).is_some())))
                     .then(|| crate::quoteedit::PressedRange::inline_at(caret.clone(), caret.clone(), press_pos));
@@ -2156,8 +2129,12 @@ impl Editor {
 
     pub(crate) fn has_changes(&self) -> bool {
         (self.dirty || self.composition_before.is_some() || self.has_uncommitted_inline_edit())
-            && self.baseline.differs(&self.note_text())
+            && (self.baseline.differs(&self.note_text()) || self.has_unfinished_index_title())
     }
+
+    pub(crate) fn title_edit(&self) -> Option<&crate::indexview::TitleEditState> { self.index_title.as_ref() }
+    pub(crate) fn title_edit_mut(&mut self) -> Option<&mut crate::indexview::TitleEditState> { self.index_title.as_mut() }
+    pub(crate) fn title_edit_slot(&mut self) -> &mut Option<crate::indexview::TitleEditState> { &mut self.index_title }
 
     // --- Save baseline, `dirty` and `doc_rev`: their only writers (editor_savebase.rs) ---
     pub(crate) fn saved_text(&self) -> &String { self.baseline.text() }
@@ -2276,6 +2253,7 @@ impl Editor {
         } else if !want {
             let had_subs = self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty());
             self.index_view = None;
+            self.reconcile_title_edit_after_replace();
             if had_subs {
                 self.notify_shell_follow_disk(cx);
             }
@@ -2312,6 +2290,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
+        self.reconcile_title_edit_after_replace();
         self.places.clear();
         self.places_cache.invalidate();
         self.places_rev = 0;
@@ -2354,7 +2333,7 @@ impl Editor {
     }
 
     pub(crate) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
-        if let Ok(text) = std::fs::read_to_string(&self.file) {
+        if let Ok(text) = marklore_core::library::read_text_capped(&self.file) {
             self.undo.clear();
             self.apply_document_text(text, false, cx);
         }
@@ -2365,6 +2344,7 @@ impl Editor {
     }
 
     fn reparse_for_cjk_emphasis(&mut self, cx: &mut Context<Self>) {
+        self.commit_index_title_edit_quiet(cx);
         let mut scroll_top = self.list.logical_scroll_top();
         let text = self.note_text();
         let dirty = self.dirty;
@@ -2492,7 +2472,7 @@ impl Editor {
                 let target_path = self.nav_anchor_reveal_path(anchor, off.item_ix);
                 self.reveal_path_for_navigation(&target_path);
                 if !target_path.steps.is_empty() && anchor.offset_y <= 0.5 {
-                    self.heading_refine = Some((target_path, 4));
+                    self.settle_at_heading(target_path, 4);
                 }
             }
             self.list.scroll_to(off);
@@ -2533,7 +2513,7 @@ impl Editor {
             if let Some(front) = marklore_core::properties::split_front(&stamped) {
                 if self.doc.has_frontmatter() {
                     self.doc
-                        .set_frontmatter_source(&TextPath::top(0), stamped[..front.close_end].to_string());
+                        .set_frontmatter_source(&TextPath::top(0), front.source.to_string());
                 }
             }
             if self.modes.verbatim.is_some() {
@@ -2544,7 +2524,7 @@ impl Editor {
             return;
         }
         if let Some(front) = marklore_core::properties::split_front(&stamped) {
-            let new_fm = stamped[..front.close_end].to_string();
+            let new_fm = front.source.to_string();
             let old_fm = self
                 .doc
                 .frontmatter_source(&TextPath::top(0))
@@ -2585,6 +2565,29 @@ impl Editor {
         self.leave_image_box(cx);
         self.leave_math_pop(window, cx);
         self.commit_prop_edit(false, window, cx);
+    }
+
+    /// Commits non-title edits before Save As and returns the written text,
+    /// leaving an unfinished index title field open on the page it came from.
+    pub(crate) fn prepare_for_save_as(
+        &mut self,
+        stamp: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        if !self.has_unfinished_index_title() && self.title_edit().is_some() {
+            self.commit_index_inline_edits(window, cx);
+        }
+        self.commit_image_box(cx);
+        self.commit_prop_edit_only(false, window, cx);
+        self.flush_source_before_save(cx);
+        self.finish_composition(cx);
+        self.finish_math_pop(true, cx);
+        self.take_away_emptied_frontmatter(cx);
+        if stamp {
+            self.stamp_modified_before_save(cx);
+        }
+        self.written_text()
     }
 
     pub(crate) fn prepare_for_save(
@@ -2672,18 +2675,6 @@ impl Editor {
 
     // --- Rendering ------------------------------------------------------------
 
-    pub(crate) fn image_context(&self, block_ix: usize) -> crate::images::ImageContext {
-        crate::images::ImageContext {
-            store: self.images.clone(),
-            note_path: self.file.clone(),
-            library_root: self.library_root.clone(),
-            block_ix,
-            viewport_h: self.viewport_h,
-            hits: self.image_editing().then(|| self.img_edit.hits.clone()),
-            layout: None,
-        }
-    }
-
     pub(crate) fn reset_spy_cache(&mut self) {
         self.last_spy_sent = None;
     }
@@ -2722,27 +2713,6 @@ impl Editor {
             self.drag.follows_page = true;
         }
         self.emit_event(EditorEvent::ManualScroll, cx);
-    }
-
-    pub(crate) fn reveal_ai_mark(
-        &mut self,
-        path: TextPath,
-        range: Range<usize>,
-        selectable: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if selectable {
-            self.reveal_path_for_navigation(&path);
-            self.move_to(Caret { path: path.clone(), at: range.start }, false, cx);
-            self.reveal = 0;
-        }
-        let spans = vec![crate::find::HitSpan::Flat(range)];
-        self.reveal_text_range(
-            crate::quoteedit::PendingReveal { path, spans, index_slot: None, block_fallback: false, tries: 0 },
-            window,
-        );
-        cx.notify();
     }
 
     pub(crate) fn scroll_to_outline_path(
@@ -2950,41 +2920,6 @@ impl Editor {
         self.last_spy_sent = Some(key);
         self.emit_event(EditorEvent::OutlineSpy(now), cx);
     }
-
-    pub(crate) fn bottom_pad_for_viewport(viewport_h: f32) -> Pixels {
-        px((viewport_h * 0.25).clamp(80.0, 200.0))
-    }
-
-    pub(crate) fn last_visible_bottom_pad(&self, ix: usize) -> Pixels {
-        if !self.is_index_view() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
-            Self::bottom_pad_for_viewport(self.viewport_h)
-        } else {
-            px(0.0)
-        }
-    }
-
-    /// Keeps the shell's focus origin current when focus moves between the
-    /// note's own panes (rich and source in split view). Focus changes no
-    /// longer render the shell, so the origin is captured from focus events.
-    fn sync_focus_origin_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let handles = crate::breadcrumb::note_focus_handles(self, cx);
-        if self.focus_origin_subs.as_ref().is_some_and(|(old, _)| *old == handles) {
-            return;
-        }
-        let subs = handles
-            .iter()
-            .map(|h| {
-                cx.on_focus(h, window, |ed, window, cx| {
-                    if let Some(shell) = ed.ai_marks.shell.clone() {
-                        window.defer(cx, move |window, cx| {
-                            let _ = shell.update(cx, |s, cx| s.capture_focus_origin(window, cx));
-                        });
-                    }
-                })
-            })
-            .collect();
-        self.focus_origin_subs = Some((handles, subs));
-    }
 }
 
 impl gpui::EventEmitter<EditorEvent> for Editor {}
@@ -3092,6 +3027,7 @@ mod outline_jump_tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 

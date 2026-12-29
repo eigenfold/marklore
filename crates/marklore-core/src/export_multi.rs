@@ -2,18 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pulldown_cmark::{Event, HeadingLevel, Tag};
 
-use crate::backlinks::{MAX_BYTES as PLAN_INDEX_MAX_BYTES, MAX_DIRS, has_uri_scheme, is_environment, note_stem, path_key, percent_decode, skipped_name};
+use crate::backlinks::{MAX_BYTES as PLAN_INDEX_MAX_BYTES, MAX_DIRS, is_environment, note_stem, path_key, skipped_name};
 use crate::excluded::{excluded_keys, is_excluded_by_keys};
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
     FormulaRenderer, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES, PreparedExport,
-    assemble_html_document, build_toc_with_title, escape_html, front_matter_length, html_too_large,
+    assemble_html_document, build_toc_with_title, escape_html, html_too_large,
     heading_plain_text, is_anchor_only_inline,
     render_markdown_body, render_properties_card_with_title_mode, skip_event, split_tags_and_text,
     unmask, with_export_events,
@@ -31,10 +30,11 @@ pub use export_folder::{
 };
 use crate::i18n::{t, tf};
 use crate::images::ImageGrants;
-use crate::index_list::scan_index;
-use crate::library::{is_note_path, link, name_order, read_text_capped, read_text_capped_limit};
-use crate::properties::{PropKind, read_properties, split_frontmatter_block};
-use crate::treeops::{find_index_file, is_index_name, parse_destination};
+use crate::index_list::{FolderNames, entry_of, scan_index};
+use crate::library::{link, name_order, read_text_capped, read_text_capped_limit, read_text_head};
+use crate::linktarget::{LinkTarget, Place};
+use crate::properties::{NoteFront, PropKind, behind_front, read_properties, split_front};
+use crate::treeops::{find_index_file, is_index_name, is_markdown_path};
 
 pub const MULTI_WARN_NOTES: usize = 50;
 pub const MULTI_MAX_NOTES: usize = 200;
@@ -143,22 +143,6 @@ fn read_index_text_with_draft(path: &Path, open_drafts: &HashMap<String, String>
         return Some(draft.to_string());
     }
     read_text_capped_limit(path, PLAN_INDEX_MAX_BYTES).ok()
-}
-
-/// Reads up to `max_bytes` from the start of `path` as UTF-8, trimming any
-/// partial trailing multi-byte sequence when the read hits `max_bytes`.
-pub fn read_note_head_utf8(path: &Path, max_bytes: u64) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let limit = max_bytes.min(usize::MAX as u64);
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 == limit
-        && let Err(err) = std::str::from_utf8(&bytes)
-        && err.error_len().is_none()
-    {
-        bytes.truncate(err.valid_up_to());
-    }
-    String::from_utf8(bytes).ok()
 }
 
 fn frontmatter_title(yaml: &str) -> Option<String> {
@@ -277,7 +261,7 @@ fn is_anchor_only_events(inner: &[(Event<'_>, std::ops::Range<usize>)]) -> bool 
 }
 
 fn resolve_note_title(
-    fm_block: &str,
+    front: Option<NoteFront<'_>>,
     leading_h1: Option<String>,
     index_label: Option<&str>,
     fallback_name: &str,
@@ -285,11 +269,8 @@ fn resolve_note_title(
     if let Some(h1) = leading_h1 {
         return NoteTitleSource::LeadingH1(h1);
     }
-    if !fm_block.is_empty() {
-        let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
-        if let Some(fm) = frontmatter_title(parts.yaml) {
-            return NoteTitleSource::Frontmatter(fm);
-        }
+    if let Some(title) = front.and_then(|front| frontmatter_title(front.yaml)) {
+        return NoteTitleSource::Frontmatter(title);
     }
     if let Some(lbl) = index_label.map(str::trim).filter(|s| !s.is_empty()) {
         return NoteTitleSource::Fallback(lbl.to_string());
@@ -298,10 +279,8 @@ fn resolve_note_title(
 }
 
 fn preview_note_title(markdown: &str, index_label: Option<&str>, fallback_name: &str) -> NoteTitleSource {
-    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    let (fm_block, rest_src) = source.split_at(front_matter_length(source));
-    let leading_h1 = with_export_events(rest_src, leading_single_h1_plain);
-    resolve_note_title(fm_block, leading_h1, index_label, fallback_name)
+    let leading_h1 = with_export_events(behind_front(markdown), leading_single_h1_plain);
+    resolve_note_title(split_front(markdown), leading_h1, index_label, fallback_name)
 }
 
 fn preview_note_info(
@@ -317,7 +296,8 @@ fn preview_note_info(
         return (title, draft.len() as u64);
     }
     let est_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let title = read_note_head_utf8(path, PLAN_TITLE_READ_BYTES)
+    let title = read_text_head(path, PLAN_TITLE_READ_BYTES)
+        .ok()
         .map(|s| preview_note_title(&s, index_label, &fallback).text().to_string())
         .unwrap_or_else(|| index_label.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&fallback).to_string());
     (title, est_bytes)
@@ -335,11 +315,7 @@ pub fn note_has_subpages(
         return false;
     };
     let scan = scan_index(&text);
-    let wanted = note_name.to_lowercase();
-    scan.entries
-        .iter()
-        .find(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-        .is_some_and(|e| !e.children.is_empty())
+    entry_of(&scan.entries, note_name).is_some_and(|i| !scan.entries[i].children.is_empty())
 }
 
 struct DirEntryItem {
@@ -382,7 +358,7 @@ fn read_folder_children(folder: &Path, is_root: bool, excluded_keys: &[String]) 
                 path,
                 is_dir: true,
             });
-        } else if meta.is_file() && is_note_path(&path) {
+        } else if meta.is_file() && is_markdown_path(&path) {
             items.push(DirEntryItem {
                 name,
                 path,
@@ -443,12 +419,9 @@ fn collect_folder_items(
     ctx.dirs_visited += 1;
 
     let children = read_folder_children(folder, is_root, ctx.excluded_keys);
-    let by_lower: HashMap<String, &DirEntryItem> = children
-        .iter()
-        .map(|c| (c.name.to_lowercase(), c))
-        .collect();
+    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
 
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<usize> = HashSet::new();
 
     if let Some(idx_path) = find_index_file(folder) {
         if let Some(idx_text) = read_index_text_with_draft(&idx_path, ctx.open_drafts) {
@@ -461,13 +434,10 @@ fn collect_folder_items(
                 let Some(ref child_name) = e.name else {
                     continue;
                 };
-                let lower = child_name.to_lowercase();
-                if !seen.insert(lower.clone()) {
-                    continue;
-                }
-                let Some(child) = by_lower.get(&lower) else {
+                let Some(found) = names.find(child_name).filter(|&found| seen.insert(found)) else {
                     continue;
                 };
+                let child = &children[found];
                 let item_depth = base_depth + e.depth;
                 if child.is_dir {
                     if ctx.include_subfolders {
@@ -484,10 +454,10 @@ fn collect_folder_items(
                             return true;
                         }
                         if !count_only && stats.note_count > before_notes {
-                            let title = if e.label.trim().is_empty() {
+                            let title = if e.title.trim().is_empty() {
                                 child.name.clone()
                             } else {
-                                e.label.clone()
+                                e.title.clone()
                             };
                             out_items.push(PlanItem::Folder(PlannedFolder {
                                 path: child.path.clone(),
@@ -498,7 +468,7 @@ fn collect_folder_items(
                         }
                     }
                 } else if !count_only {
-                    let lbl = (!e.label.trim().is_empty()).then(|| e.label.clone());
+                    let lbl = (!e.title.trim().is_empty()).then(|| e.title.clone());
                     let (title, est_bytes) =
                         preview_note_info(&child.path, lbl.as_deref(), ctx.open_drafts);
                     ctx.note_scanned();
@@ -518,12 +488,11 @@ fn collect_folder_items(
             }
 
             // Handle unlisted entries in this indexed folder.
-            for child in &children {
+            for (i, child) in children.iter().enumerate() {
                 if ctx.cancelled() {
                     return true;
                 }
-                let lower = child.name.to_lowercase();
-                if seen.contains(&lower) {
+                if seen.contains(&i) {
                     continue;
                 }
                 if child.is_dir {
@@ -731,22 +700,14 @@ pub fn plan_subpages_export_cancellable(
         return Some(plan);
     };
     let scan = scan_index(&idx_text);
-    let wanted = note_name.to_lowercase();
-    let Some(root_ix) = scan
-        .entries
-        .iter()
-        .position(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-    else {
+    let children = read_folder_children(folder, true, &excl);
+    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
+    let Some(root_ix) = names.entry_of(&scan.entries, note_name) else {
         return Some(plan);
     };
 
     plan.has_index = true;
     let root_depth = scan.entries[root_ix].depth;
-    let children = read_folder_children(folder, true, &excl);
-    let by_lower: HashMap<String, &DirEntryItem> = children
-        .iter()
-        .map(|c| (c.name.to_lowercase(), c))
-        .collect();
     let mut seen = HashSet::new();
     let mut ctx = PlanWalkCtx {
         include_subfolders,
@@ -772,13 +733,13 @@ pub fn plan_subpages_export_cancellable(
         let Some(ref child_name) = e.name else {
             continue;
         };
-        let lower = child_name.to_lowercase();
-        if !seen.insert(lower.clone()) {
+        let found = names.find(child_name);
+        if found.is_some_and(|found| !seen.insert(found)) {
             continue;
         }
         let rel_depth = e.depth - root_depth;
         if ix == root_ix {
-            let lbl = (!e.label.trim().is_empty()).then(|| e.label.clone());
+            let lbl = (!e.title.trim().is_empty()).then(|| e.title.clone());
             let (title, est_bytes) = preview_note_info(note_path, lbl.as_deref(), open_drafts);
             ctx.note_scanned();
             plan.note_count += 1;
@@ -795,7 +756,7 @@ pub fn plan_subpages_export_cancellable(
             }));
             continue;
         }
-        let Some(child) = by_lower.get(&lower) else {
+        let Some(child) = found.map(|found| &children[found]) else {
             continue;
         };
         if child.is_dir {
@@ -813,10 +774,10 @@ pub fn plan_subpages_export_cancellable(
                     return None;
                 }
                 if plan.note_count > before {
-                    let title = if e.label.trim().is_empty() {
+                    let title = if e.title.trim().is_empty() {
                         child.name.clone()
                     } else {
-                        e.label.clone()
+                        e.title.clone()
                     };
                     plan.items.push(PlanItem::Folder(PlannedFolder {
                         path: child.path.clone(),
@@ -827,7 +788,7 @@ pub fn plan_subpages_export_cancellable(
                 }
             }
         } else {
-            let lbl = (!e.label.trim().is_empty()).then(|| e.label.clone());
+            let lbl = (!e.title.trim().is_empty()).then(|| e.title.clone());
             let (title, est_bytes) = preview_note_info(&child.path, lbl.as_deref(), open_drafts);
             ctx.note_scanned();
             plan.note_count += 1;
@@ -1051,7 +1012,6 @@ pub fn filter_plan_by_checked(plan: &MultiExportPlan, checked: &[bool]) -> Multi
 pub(crate) struct PrescannedNote {
     pub(crate) prefix: String,
     pub(crate) markdown: String,
-    pub(crate) fm_len: usize,
     pub(crate) title_source: NoteTitleSource,
     pub(crate) min_body_heading: u8,
     pub(crate) heading_slugs: HashMap<String, String>,
@@ -1135,9 +1095,7 @@ pub(crate) fn prescan_note(
         String::new()
     };
 
-    let source = markdown.strip_prefix('\u{feff}').unwrap_or(&markdown);
-    let fm_len = front_matter_length(source);
-    let rest_src = &source[fm_len..];
+    let (front, rest_src) = (split_front(&markdown), behind_front(&markdown));
     let fallback_name = note
         .path
         .as_deref()
@@ -1145,7 +1103,7 @@ pub(crate) fn prescan_note(
         .unwrap_or_else(|| note.title.clone());
     let (title_source, heading_slugs, authored_ids, min_body_heading) = with_export_events(rest_src, |prep, events| {
         let title_source = resolve_note_title(
-            &source[..fm_len],
+            front,
             leading_single_h1_plain(prep, events),
             note.index_label.as_deref(),
             &fallback_name,
@@ -1203,7 +1161,6 @@ pub(crate) fn prescan_note(
     Ok(PrescannedNote {
         prefix,
         markdown,
-        fm_len,
         title_source,
         min_body_heading,
         heading_slugs,
@@ -1211,18 +1168,12 @@ pub(crate) fn prescan_note(
     })
 }
 
-pub(crate) fn is_web_or_contact_href(href: &str) -> bool {
-    let h = href.trim_start();
-    h.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("http:"))
-        || h.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("https:"))
-        || h.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
-        || h.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
+pub(crate) fn is_web_or_contact(link: &LinkTarget) -> bool {
+    matches!(link.scheme.as_deref(), Some("http" | "https" | "mailto" | "tel"))
 }
 
-pub(crate) fn resolve_fragment(target: &PrescannedNote, raw_frag: &str) -> String {
-    let frag = raw_frag.strip_prefix('#').unwrap_or(raw_frag);
-    let decoded = percent_decode(frag).unwrap_or_else(|_| frag.to_string());
-    let trimmed = decoded.trim();
+pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) -> String {
+    let trimmed = anchor.unwrap_or_default().trim();
     if trimmed.is_empty() {
         return target.prefix.clone();
     }
@@ -1236,56 +1187,8 @@ pub(crate) fn resolve_fragment(target: &PrescannedNote, raw_frag: &str) -> Strin
     format!("{}-{slug}", target.prefix)
 }
 
-pub(crate) fn resolve_local_target_keys(base_file: Option<&Path>, raw_path: &str) -> Vec<String> {
-    if crate::export::is_unc_target(raw_path) {
-        return Vec::new();
-    }
-    let decoded = percent_decode(raw_path).unwrap_or_else(|_| raw_path.to_string());
-    let mut trimmed = decoded.trim();
-    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
-        trimmed = trimmed[1..trimmed.len() - 1].trim();
-    }
-    if trimmed.is_empty() || crate::export::is_unc_target(trimmed) {
-        return Vec::new();
-    }
-    let resolved = if trimmed
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
-    {
-        let mut rest = &trimmed[5..];
-        if rest
-            .as_bytes()
-            .get(..12)
-            .is_some_and(|b| b.eq_ignore_ascii_case(b"//localhost/"))
-        {
-            rest = &rest["//localhost".len()..];
-        } else if let Some(r) = rest.strip_prefix("//") {
-            rest = r;
-        }
-        let no_lead = rest.trim_start_matches('/');
-        if no_lead.len() >= 2
-            && no_lead.as_bytes()[0].is_ascii_alphabetic()
-            && no_lead.as_bytes()[1] == b':'
-        {
-            #[cfg(windows)]
-            {
-                PathBuf::from(no_lead.replace('/', "\\"))
-            }
-            #[cfg(not(windows))]
-            {
-                PathBuf::from(no_lead)
-            }
-        } else if rest.starts_with('/') {
-            PathBuf::from(rest)
-        } else {
-            return Vec::new();
-        }
-    } else if trimmed.starts_with('/') || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':') {
-        PathBuf::from(trimmed)
-    } else if let Some(dir) = base_file.and_then(|p| p.parent()) {
-        dir.join(trimmed)
-    } else {
+pub(crate) fn resolve_local_target_keys(base_file: Option<&Path>, link: &LinkTarget) -> Vec<String> {
+    let Some(resolved) = link.file(base_file.unwrap_or(Path::new(""))) else {
         return Vec::new();
     };
     let mut keys = vec![path_key(&resolved)];
@@ -1455,12 +1358,7 @@ pub fn export_multi_html_document_with_assets(
                 let body_min_lvl = 2usize.saturating_add(n.depth).min(6) as u8;
                 let shift = body_min_lvl.saturating_sub(pre.min_body_heading);
 
-                let source = pre.markdown.strip_prefix('\u{feff}').unwrap_or(&pre.markdown);
-                let (fm_block, rest_src) = if pre.fm_len > 0 {
-                    (&source[..pre.fm_len], &source[pre.fm_len..])
-                } else {
-                    ("", source)
-                };
+                let (front, rest_src) = (split_front(&pre.markdown), behind_front(&pre.markdown));
 
                 let mut synthesized_heading_html = String::new();
                 let mut synthesized_entry: Option<HeadingEntry> = None;
@@ -1487,31 +1385,18 @@ pub fn export_multi_html_document_with_assets(
                 let cur_note_path = n.path.as_deref();
                 let cur_note_pre = &notes[note_idx];
                 let mut link_fn = |raw_href: &str| -> LinkAction {
-                    let trimmed = raw_href.trim();
-                    if is_web_or_contact_href(trimmed) {
+                    let link = LinkTarget::read(raw_href);
+                    if is_web_or_contact(&link) {
                         return LinkAction::Keep(raw_href.to_string());
                     }
-                    if trimmed.starts_with('#') {
-                        return LinkAction::Keep(format!("#{}", resolve_fragment(cur_note_pre, trimmed)));
+                    let anchor = link.anchor.as_deref();
+                    if link.place == Place::Own {
+                        return LinkAction::Keep(format!("#{}", resolve_fragment(cur_note_pre, anchor)));
                     }
-                    let (_, path_part, suffix) = parse_destination(trimmed);
-                    if has_uri_scheme(path_part) && !path_part.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
-                        return LinkAction::Unwrap;
-                    }
-                    let frag = suffix.split('?').next().unwrap_or(suffix);
-                    if path_part.is_empty() {
-                        return LinkAction::Keep(format!("#{}", resolve_fragment(cur_note_pre, frag)));
-                    }
-                    let keys = resolve_local_target_keys(cur_note_path, path_part);
+                    let keys = resolve_local_target_keys(cur_note_path, &link);
                     for k in &keys {
                         if let Some(&target_ix) = in_set_notes.get(k) {
-                            let target = &notes[target_ix];
-                            let id = if frag.is_empty() || frag == "#" {
-                                target.prefix.clone()
-                            } else {
-                                resolve_fragment(target, frag)
-                            };
-                            return LinkAction::Keep(format!("#{id}"));
+                            return LinkAction::Keep(format!("#{}", resolve_fragment(&notes[target_ix], anchor)));
                         }
                     }
                     for k in &keys {
@@ -1551,14 +1436,13 @@ pub fn export_multi_html_document_with_assets(
                     max_html_bytes: MAX_EXPORT_BYTES,
                     note_label: Some(n.title.clone()),
                     left_out_closers: Vec::new(),
-                    section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
+                    section_spans: crate::export::body_section_spans(&note_opts, &pre.markdown, rest_src),
                 };
 
                 let body_html = render_markdown_body(rest_src, &mut ctx)?;
-                let fm_html = if pre.fm_len > 0 {
-                    let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
+                let fm_html = if let Some(front) = front {
                     render_properties_card_with_title_mode(
-                        parts.yaml,
+                        front.yaml,
                         crate::export::FmTitleMode::Omit,
                         !ctx.interactive_folds(),
                     )
@@ -2050,7 +1934,7 @@ mod tests {
         huge.push_str("\n# 尾部标题\n");
         let huge_path = dir.join("huge.md");
         fs::write(&huge_path, &huge).unwrap();
-        let head = read_note_head_utf8(&huge_path, PLAN_TITLE_READ_BYTES).unwrap();
+        let head = read_text_head(&huge_path, PLAN_TITLE_READ_BYTES).unwrap();
         assert!(head.len() <= PLAN_TITLE_READ_BYTES as usize);
         assert!(head.starts_with("# 大笔记标题"));
 
@@ -2402,14 +2286,14 @@ mod tests {
         for target in unc_inputs {
             assert!(crate::export::is_unc_target(target), "expected UNC: {target}");
             assert!(
-                resolve_local_target_keys(Some(base), target).is_empty(),
+                resolve_local_target_keys(Some(base), &LinkTarget::read(target)).is_empty(),
                 "expected empty keys for UNC: {target}"
             );
         }
         assert!(!crate::export::is_unc_target("file:///C:/notes/a.md"));
         assert!(!crate::export::is_unc_target("file:///tmp/notes/a.md"));
-        assert!(!resolve_local_target_keys(Some(base), "file:///C:/notes/a.md").is_empty());
-        assert!(!resolve_local_target_keys(Some(base), "file:///tmp/notes/a.md").is_empty());
+        assert!(!resolve_local_target_keys(Some(base), &LinkTarget::read("file:///C:/notes/a.md")).is_empty());
+        assert!(!resolve_local_target_keys(Some(base), &LinkTarget::read("file:///tmp/notes/a.md")).is_empty());
 
         let md = concat!(
             "# UNC\n\n",
@@ -2813,6 +2697,36 @@ mod tests {
         assert_eq!(err, r"无法读取笔记：D:\missing\note.md");
         assert!(!err.contains(r"\\?\"), "{err}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_export_shows_front_matter_as_a_card_and_rules_as_text() {
+        let dir = std::env::temp_dir().join(format!("marklore-multi-front-{}", std::process::id()));
+        for (note, end, inner) in crate::properties::front_samples() {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("a.md"), &note).unwrap();
+            let plan = plan_folder_export(&dir, false, true, &HashMap::new());
+            let html = export_multi_html_document_with_assets(
+                &plan,
+                &HashMap::new(),
+                &test_multi_opts("Book", &dir),
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+            .unwrap()
+            .html;
+            assert_eq!(html.contains(r#"<details class="front-matter""#), end > 0, "{note:?}");
+            assert_eq!(html.contains(r#"id="n1-in-front""#), inner, "{note:?}");
+
+            // Without a heading of its own the note is called what its properties say.
+            let title = preview_note_title(&note.replace("# Body", "Body"), None, "File");
+            assert_eq!(matches!(&title, NoteTitleSource::Frontmatter(t) if t == "Front"), end > 0, "{note:?}: {title:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

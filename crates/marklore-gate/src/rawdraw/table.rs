@@ -141,6 +141,7 @@ pub(crate) struct NoteVersion {
 struct NoteRead {
     table: Option<(NoteVersion, Rc<NoteTable>)>,
     texts: Option<((u64, bool), Rc<RawTexts>)>,
+    view: Option<((u64, u8, u64), Rc<PreparedView>)>,
 }
 
 /// The table at `path` of the note drawn into `hits`, read once for each
@@ -198,6 +199,34 @@ pub(crate) fn note_raw_texts(
         keep_entry(&mut c.borrow_mut().notes, place).texts = Some((version, Rc::clone(&texts)));
     });
     texts
+}
+
+/// The parsed view of the raw block at `path` of the note drawn into `hits`,
+/// kept by `(doc_rev, kind_tag, ref_hash)` and path so painting neither hashes
+/// nor compares `source`.
+pub(super) fn note_raw_view(
+    hits: &TableHits,
+    path: &TextPath,
+    version: (u64, u8, u64),
+    read: impl FnOnce() -> Rc<PreparedView>,
+) -> Rc<PreparedView> {
+    let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
+    let kept = TABLE_CACHE.with(|c| {
+        c.borrow()
+            .notes
+            .get(&place)
+            .and_then(|n| n.view.as_ref())
+            .filter(|(v, _)| *v == version)
+            .map(|(_, view)| Rc::clone(view))
+    });
+    if let Some(view) = kept {
+        return view;
+    }
+    let view = read();
+    TABLE_CACHE.with(|c| {
+        keep_entry(&mut c.borrow_mut().notes, place).view = Some((version, Rc::clone(&view)));
+    });
+    view
 }
 
 #[derive(Clone, Default)]
@@ -277,6 +306,7 @@ struct TableLayoutContext {
     mono: Font,
     strong_weight_bits: u32,
     dpr_bits: u32,
+    page_scale_bits: u32,
     image_scope: Option<TableImageScope>,
     fn_occ_hash: u64,
 }
@@ -346,17 +376,19 @@ thread_local! {
     static TABLE_CACHE: RefCell<TableCache> = RefCell::default();
 }
 
-fn keep_entry<K: Eq + Hash, V: Default>(map: &mut HashMap<K, V>, key: K) -> &mut V {
-    if map.len() >= 128 && !map.contains_key(&key) {
+fn cap_cache<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: &K) {
+    if map.len() >= 128 && !map.contains_key(key) {
         map.clear();
     }
+}
+
+fn keep_entry<K: Eq + Hash, V: Default>(map: &mut HashMap<K, V>, key: K) -> &mut V {
+    cap_cache(map, &key);
     map.entry(key).or_default()
 }
 
 fn keep<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
-    if map.len() >= 128 && !map.contains_key(&key) {
-        map.clear();
-    }
+    cap_cache(map, &key);
     map.insert(key, value);
 }
 
@@ -418,11 +450,7 @@ pub(super) fn cell_images(table: &PreparedTable, images: Option<&ImageContext>) 
 struct OwnedTableMarks {
     raw_path: TextPath,
     spans: crate::aimarks::RawMarkMap,
-    editor: gpui::Entity<crate::editor::Editor>,
-    popup: Rc<Cell<Option<Bounds<Pixels>>>>,
-    rects: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    pressed: Rc<RefCell<Option<String>>>,
-    has_dialog: bool,
+    click: RawMarkClick,
 }
 
 impl OwnedTableMarks {
@@ -430,27 +458,13 @@ impl OwnedTableMarks {
         Self {
             raw_path: m.raw_path.clone(),
             spans: m.spans.clone(),
-            editor: m.editor.clone(),
-            popup: m.popup.clone(),
-            rects: m.rects.clone(),
-            pressed: m.pressed.clone(),
-            has_dialog: m.has_dialog,
+            click: m.base_click(),
         }
     }
 
     fn for_slot(&self, slot: usize) -> Option<(&[crate::aimarks::Span], RawMarkClick)> {
         let spans = self.spans.get(&slot).filter(|s| !s.is_empty())?;
-        Some((
-            spans.as_slice(),
-            RawMarkClick {
-                path: marklore_core::Document::raw_html_path(&self.raw_path, slot),
-                editor: self.editor.clone(),
-                popup: self.popup.clone(),
-                rects: self.rects.clone(),
-                pressed: self.pressed.clone(),
-                has_dialog: self.has_dialog,
-            },
-        ))
+        Some((spans.as_slice(), self.click.at_slot(&self.raw_path, slot)))
     }
 }
 
@@ -726,6 +740,7 @@ impl TableElement {
             mono: cell_style.mono.clone(),
             strong_weight_bits: cfg.emphasis_font_weight(cell_style.dpr).0.to_bits(),
             dpr_bits: cell_style.dpr.to_bits(),
+            page_scale_bits: cell_style.page_scale.to_bits(),
             image_scope: self.cell_images.as_ref().map(|images| TableImageScope {
                 store: images.store.entity_id(),
                 revision: images.store.read(cx).rev(),
@@ -876,7 +891,9 @@ impl RenderOnce for TableElement {
             let is_grid = matches!(table_style, crate::settings::TableStyle::Grid);
             let border_extra = if is_plain { px(0.0) } else { px(2.0) };
             let max_width = self.max_width;
-            let max_table_w = (max_width - border_extra).max(px(120.0));
+            let k = self.style.page_scale;
+            let max_table_w = (max_width - border_extra).max(px(120.0 * k));
+            let radius = 8.0 * k;
             let p = crate::theme::palette();
             let look = TableLook {
                 cell_style,
@@ -887,6 +904,8 @@ impl RenderOnce for TableElement {
                     self.table.first_col_row_header,
                     self.doc_ctx.is_read,
                     table_style,
+                    // Inside the frame's line of 1 px.
+                    px(radius - 1.0),
                 ),
                 row_divider: if is_grid { p.line } else { table_row_line_color() },
                 line_color: p.line,
@@ -909,7 +928,7 @@ impl RenderOnce for TableElement {
             frame = match table_style {
                 _ if shows_nothing => frame,
                 crate::settings::TableStyle::Soft => frame
-                    .rounded(px(8.0))
+                    .rounded(px(radius))
                     .border_1()
                     .border_color(table_border_color())
                     .bg(table_paper_bg()),
@@ -940,6 +959,7 @@ impl RenderOnce for TableElement {
                     inner_w,
                     inner: inner.into_any_element(),
                     ink: p.reading_ink,
+                    page_scale: k,
                     clip,
                 })
             } else {
@@ -959,7 +979,7 @@ impl RenderOnce for TableElement {
                         crate::motion::HoverVisual::Frame {
                             idle_border: p.table_border,
                             hover_border: p.table_hover_border,
-                            radius: if soft { 8.0 } else { 0.0 },
+                            radius: if soft { radius } else { 0.0 },
                             plain_tb,
                             soft_shadow: soft,
                             details_shadow: false,
@@ -1513,6 +1533,13 @@ impl TableHits {
         self.scroll_boxes.borrow().get(path).cloned()
     }
 
+    pub(crate) fn any_hscroll_moved(&self) -> bool {
+        self.scroll_boxes
+            .borrow()
+            .values()
+            .any(|sb| f32::from(sb.handle.offset().x - sb.painted_x).abs() >= 0.5)
+    }
+
     #[cfg(test)]
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn scroll_box_bounds(&self, path: &TextPath) -> Option<Bounds<Pixels>> {
@@ -1520,6 +1547,17 @@ impl TableHits {
             .borrow()
             .get(path)
             .map(|sb| sb.view.unwrap_or_else(|| sb.handle.bounds()))
+    }
+
+    /// Scrolls the box around `path` sideways by `dx`, as a wheel over it does.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn scroll_box_sideways(&self, path: &TextPath, dx: Pixels) {
+        let boxes = self.scroll_boxes.borrow();
+        let handle = &boxes.get(path).expect("scroll box").handle;
+        let mut offset = handle.offset();
+        offset.x -= dx;
+        handle.set_offset(offset);
     }
 
     fn viewport(&self) -> Option<TableViewport> {

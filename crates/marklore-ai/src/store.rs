@@ -15,7 +15,7 @@ use marklore_core::{
     data_dir::{self, DataPaths},
     excluded::is_absolute_path,
     paths::{LocalDir, LocalPlace, strip_verbatim_prefix},
-    treeops::{FileIdentity, is_under, moved_path_of, path_identity},
+    treeops::{CaseTwins, FileIdentity, path_identity},
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -115,7 +115,7 @@ fn atomic_write(store: &Store, path: &Path, bytes: &[u8]) -> io::Result<()> {
     persist(temp, path)
 }
 
-pub(crate) fn persist(mut temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+fn persist(mut temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     let mut attempt = 0;
     loop {
         match temp.persist(path) {
@@ -302,12 +302,9 @@ fn normalize_moves(moves: &[(PathBuf, PathBuf)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn moved_to(file: &str, moves: &[(String, String)]) -> Option<String> {
+fn moved_to(file: &str, moves: &[(String, String)], twins: &CaseTwins) -> Option<String> {
     let plain = strip_verbatim_prefix(file);
-    if !moves.iter().any(|(from, _)| is_under(&plain, from)) {
-        return None;
-    }
-    let next = moved_path_of(&plain, moves);
+    let next = twins.moved_path(&plain, moves);
     (next != plain).then_some(next)
 }
 
@@ -725,9 +722,7 @@ impl Store {
                             .map(|m| string(&m["text"]))
                             .collect::<Vec<_>>()
                             .join("\n\n");
-                        let text = String::from_utf16_lossy(
-                            &body.encode_utf16().take(5000).collect::<Vec<_>>(),
-                        );
+                        let text = crate::anchors::utf16_prefix(&body, 5000);
                         let mut mark = json!({
                             "id": t["id"], "quote": t["quote"], "prefix": string(&t["prefix"]),
                             "suffix": string(&t["suffix"]), "text": text
@@ -764,11 +759,12 @@ impl Store {
 
     /// Moves mark files, running background runs, and pending proposals when
     /// notes or folders are renamed or moved (`ai-store.mjs::moveNotes`).
-    pub fn move_notes(&self, moves: &[(PathBuf, PathBuf)]) -> Result<()> {
-        self.move_notes_with_roots(moves, &[])
-    }
-
-    pub fn move_notes_with_roots(&self, moves: &[(PathBuf, PathBuf)], roots: &[PathBuf]) -> Result<()> {
+    pub fn move_notes_with_roots(
+        &self,
+        moves: &[(PathBuf, PathBuf)],
+        twins: &CaseTwins,
+        roots: &[PathBuf],
+    ) -> Result<()> {
         if moves.is_empty() {
             return Ok(());
         }
@@ -779,7 +775,7 @@ impl Store {
         for (from_file, value) in records(&self.folder.join("marks"), |name| {
             name.len() == 16 && hex(name)
         })? {
-            let Some(next) = value["file"].as_str().and_then(|f| moved_to(f, &moves_s)) else {
+            let Some(next) = value["file"].as_str().and_then(|f| moved_to(f, &moves_s, twins)) else {
                 continue;
             };
             let to_file = self.marks_file(Path::new(&next))?;
@@ -803,7 +799,7 @@ impl Store {
             }
             let mut active_moves = Vec::new();
             for (from_file, doc) in &snapshot {
-                let Some(next) = doc["file"].as_str().and_then(|f| moved_to(f, &moves_s)) else {
+                let Some(next) = doc["file"].as_str().and_then(|f| moved_to(f, &moves_s, twins)) else {
                     continue;
                 };
                 let to_file = self.marks_file(Path::new(&next))?;
@@ -857,7 +853,7 @@ impl Store {
                     let has_moved = run["marks"].as_array().is_some_and(|marks| {
                         marks
                             .iter()
-                            .any(|m| m["file"].as_str().is_some_and(|f| moved_to(f, &moves_s).is_some()))
+                            .any(|m| m["file"].as_str().is_some_and(|f| moved_to(f, &moves_s, twins).is_some()))
                     });
                     if !has_moved {
                         continue;
@@ -866,7 +862,7 @@ impl Store {
                         if let Some(marks) = r["marks"].as_array_mut() {
                             for m in marks {
                                 if let Some(next) =
-                                    m["file"].as_str().and_then(|f| moved_to(f, &moves_s))
+                                    m["file"].as_str().and_then(|f| moved_to(f, &moves_s, twins))
                                 {
                                     m["file"] = json!(next);
                                 }
@@ -887,7 +883,7 @@ impl Store {
                     if p["status"] != "pending" || is_lapsed(&p, at) {
                         continue;
                     }
-                    let Some(next) = p["file"].as_str().and_then(|f| moved_to(f, &moves_s)) else {
+                    let Some(next) = p["file"].as_str().and_then(|f| moved_to(f, &moves_s, twins)) else {
                         continue;
                     };
                     let (access_libs, root_libs) = libs.get_or_insert_with(|| {
@@ -930,7 +926,8 @@ impl Store {
 
     /// Moves mark files to `marks/trashed/` and fails pending proposals when
     /// notes or folders are sent to the Recycle Bin (`ai-store.mjs::trashNotes`).
-    pub fn trash_notes(&self, paths: &[PathBuf]) -> Result<()> {
+    /// `twins` stood beside them.
+    pub fn trash_notes(&self, paths: &[PathBuf], twins: &CaseTwins) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -938,7 +935,7 @@ impl Store {
         let paths_s: Vec<String> = paths.iter().map(|p| plain_str(p)).collect();
         let gone = |file: &str| {
             let p = strip_verbatim_prefix(file);
-            paths_s.iter().any(|g| is_under(&p, g))
+            paths_s.iter().any(|g| twins.under(&p, g))
         };
         let mut first_err = None;
         for (from_file, value) in records(&self.folder.join("marks"), |name| {
@@ -1143,6 +1140,14 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
+
+    fn move_notes(store: &Store, moves: &[(PathBuf, PathBuf)]) -> Result<()> {
+        move_notes_in(store, moves, &[])
+    }
+
+    fn move_notes_in(store: &Store, moves: &[(PathBuf, PathBuf)], roots: &[PathBuf]) -> Result<()> {
+        store.move_notes_with_roots(moves, &CaseTwins::read(moves.iter().map(|(from, _)| from)), roots)
+    }
 
     #[test]
     fn an_excluded_path_keeps_its_place_as_chosen_and_as_found_last() -> Result<()> {
@@ -1483,7 +1488,7 @@ mod tests {
         // Rename folder Box -> BoxRenamed
         let new_dir = lib.join("BoxRenamed");
         let moved_a = new_dir.join("Sub").join("Alpha.md");
-        store.move_notes(&[(old_dir.clone(), new_dir.clone())])?;
+        move_notes(&store, &[(old_dir.clone(), new_dir.clone())])?;
 
         assert!(!store.marks_file(&note_a)?.exists());
         assert!(store.marks_file(&moved_a)?.is_file());
@@ -1508,7 +1513,7 @@ mod tests {
         assert_eq!(r_after["marks"][1]["file"], note_b.to_string_lossy().as_ref());
 
         // Undo folder rename
-        store.move_notes(&[(new_dir, old_dir)])?;
+        move_notes(&store, &[(new_dir, old_dir)])?;
         assert!(!store.marks_file(&moved_a)?.exists());
         assert!(store.marks_file(&note_a)?.is_file());
         let p_undone = store.get_proposal(&pending_id)?.unwrap();
@@ -1517,7 +1522,7 @@ mod tests {
 
         // Case-only rename keeps the file in place and updates `file`
         let upper_b = lib.join("BETA.md");
-        store.move_notes(&[(note_b.clone(), upper_b.clone())])?;
+        move_notes(&store, &[(note_b.clone(), upper_b.clone())])?;
         assert!(store.marks_file(&upper_b)?.is_file());
         assert_eq!(store.marks_of(&upper_b)?["file"], upper_b.to_string_lossy().as_ref());
 
@@ -1526,7 +1531,7 @@ mod tests {
             marks.push(json!({"id": "m2", "quote": "dup", "text": "dup"}));
             Ok(())
         })?;
-        store.move_notes(&[(note_a.clone(), upper_b.clone())])?;
+        move_notes(&store, &[(note_a.clone(), upper_b.clone())])?;
         assert!(!store.marks_file(&note_a)?.exists());
         let merged = store.marks_of(&upper_b)?;
         let ids: Vec<_> = merged["marks"]
@@ -1590,14 +1595,14 @@ mod tests {
         )?;
         let pid = string(&p["id"]).to_owned();
 
-        store.move_notes(&[(verbatim_from.clone(), verbatim_to.clone())])?;
+        move_notes(&store, &[(verbatim_from.clone(), verbatim_to.clone())])?;
         assert!(!mark_path.exists());
         let p_after = store.get_proposal(&pid)?.unwrap();
         assert_eq!(p_after["file"], plain_next);
         assert_eq!(p_after["note"], "Vault/Sub/Renamed.md");
 
         // Trash folder with verbatim prefix
-        store.trash_notes(&[PathBuf::from(r"\\?\D:\Vault\Sub")])?;
+        store.trash_notes(&[PathBuf::from(r"\\?\D:\Vault\Sub")], &CaseTwins::read::<&Path>([]))?;
         let next_hash = format!(
             "{:x}",
             Sha256::digest(plain_next.to_lowercase().as_bytes())
@@ -1653,7 +1658,7 @@ mod tests {
             Ok(())
         })?;
 
-        store.trash_notes(&[sub.clone()])?;
+        store.trash_notes(&[sub.clone()], &CaseTwins::read([&sub]))?;
         let m_from = store.marks_file(&note)?;
         assert!(!m_from.exists());
         let m_trashed = tmp
@@ -1679,7 +1684,7 @@ mod tests {
             m.push(json!({"id": "m3", "quote": "new", "text": "t2"}));
             Ok(())
         })?;
-        store.trash_notes(&[note])?;
+        store.trash_notes(&[note.clone()], &CaseTwins::read([&note]))?;
         assert!(!m_from.exists());
         let trashed_doc = read_json(&m_trashed)?.unwrap();
         assert_eq!(trashed_doc["marks"][0]["id"], "m3");
@@ -1718,7 +1723,7 @@ mod tests {
         // Rotate so each of A, B, C is the middle node in at least one chain
         // (guaranteed to hit hash(source) < hash(middle) regardless of temp path).
         // Chain 1: B -> C, A -> B (B is middle)
-        store.move_notes(&[(b.clone(), c.clone()), (a.clone(), b.clone())])?;
+        move_notes(&store, &[(b.clone(), c.clone()), (a.clone(), b.clone())])?;
         assert!(!store.marks_file(&a)?.exists());
         let b_marks: Vec<_> = store.marks_of(&b)?["marks"]
             .as_array()
@@ -1741,7 +1746,7 @@ mod tests {
         assert_eq!(r1["marks"][1]["file"], c.to_string_lossy().as_ref());
 
         // Chain 2 (at B=ma, C=mb): C -> A, B -> C (C is middle; B -> C, C -> A)
-        store.move_notes(&[(c.clone(), a.clone()), (b.clone(), c.clone())])?;
+        move_notes(&store, &[(c.clone(), a.clone()), (b.clone(), c.clone())])?;
         assert!(!store.marks_file(&b)?.exists());
         let c_marks2: Vec<_> = store.marks_of(&c)?["marks"]
             .as_array()
@@ -1761,7 +1766,7 @@ mod tests {
         assert_eq!(store.get_proposal(&pb_id)?.unwrap()["file"], a.to_string_lossy().as_ref());
 
         // Chain 3 (at C=ma, A=mb): A -> B, C -> A (A is middle; C -> A, A -> B)
-        store.move_notes(&[(a.clone(), b.clone()), (c.clone(), a.clone())])?;
+        move_notes(&store, &[(a.clone(), b.clone()), (c.clone(), a.clone())])?;
         assert!(!store.marks_file(&c)?.exists());
         let a_marks3: Vec<_> = store.marks_of(&a)?["marks"]
             .as_array()
@@ -1813,7 +1818,7 @@ mod tests {
         )?;
         let run_id = string(&run["id"]).to_owned();
 
-        store.move_notes(&[(a.clone(), b.clone()), (b.clone(), a.clone())])?;
+        move_notes(&store, &[(a.clone(), b.clone()), (b.clone(), a.clone())])?;
         let a_marks: Vec<_> = store.marks_of(&a)?["marks"]
             .as_array()
             .unwrap()
@@ -1855,10 +1860,57 @@ mod tests {
         )?;
         let pid = string(&p["id"]).to_owned();
 
-        store.move_notes_with_roots(&[(from, to.clone())], &[lib_a, lib_b])?;
+        move_notes_in(&store, &[(from, to.clone())], &[lib_a, lib_b])?;
         let after = store.get_proposal(&pid)?.unwrap();
         assert_eq!(after["file"], to.to_string_lossy().as_ref());
         assert_eq!(after["note"], "LibB/Sub/Note.md");
+        Ok(())
+    }
+
+    /// The table of which paths go along with a move, one waiting proposal
+    /// for each path.
+    #[test]
+    fn moved_paths() -> Result<()> {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/moved-paths.tsv");
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path().join("ai"));
+        let lib = Path::new("/lib");
+        let twins = CaseTwins::read::<&Path>([]).with(lib, "a.md").with(lib, "box");
+        let moves = ["A.md", "Box", "Long.md"]
+            .map(|name| (PathBuf::from(format!("/lib/{name}")), PathBuf::from(format!("/lib/Done/{name}"))));
+        let mut waiting = Vec::new();
+        for row in table.lines().skip(1) {
+            let (path, after) = row.split_once('\t').unwrap();
+            let proposal = json!({"kind": "edit", "file": format!("/lib/{path}"), "note": format!("lib/{path}")});
+            waiting.push((string(&store.create_proposal(proposal, now())?["id"]).to_owned(), after));
+        }
+        store.move_notes_with_roots(&moves, &twins, &[])?;
+        for (id, after) in waiting {
+            assert_eq!(store.get_proposal(&id)?.unwrap()["file"], format!("/lib/{after}"));
+        }
+        Ok(())
+    }
+
+    /// The same table for the Recycle Bin: with an entry goes what would go
+    /// along with its move.
+    #[test]
+    fn trashed_paths() -> Result<()> {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/moved-paths.tsv");
+        let tmp = tempfile::tempdir()?;
+        let store = Store::new(tmp.path().join("ai"));
+        let lib = Path::new("/lib");
+        let twins = CaseTwins::read::<&Path>([]).with(lib, "a.md").with(lib, "box");
+        let mut waiting = Vec::new();
+        for row in table.lines().skip(1) {
+            let (path, after) = row.split_once('\t').unwrap();
+            let proposal = json!({"kind": "edit", "file": format!("/lib/{path}"), "note": format!("lib/{path}")});
+            waiting.push((string(&store.create_proposal(proposal, now())?["id"]).to_owned(), path, after));
+        }
+        store.trash_notes(&["A.md", "Box", "Long.md"].map(|name| lib.join(name)), &twins)?;
+        for (id, path, after) in waiting {
+            let status = if after == path { "pending" } else { "failed" };
+            assert_eq!(store.get_proposal(&id)?.unwrap()["status"], status, "{path}");
+        }
         Ok(())
     }
 
@@ -1881,7 +1933,7 @@ mod tests {
         )?;
         let pid = string(&p["id"]).to_owned();
 
-        store.move_notes_with_roots(&[(from, to.clone())], &[outer, nested])?;
+        move_notes_in(&store, &[(from, to.clone())], &[outer, nested])?;
         let after = store.get_proposal(&pid)?.unwrap();
         assert_eq!(after["file"], to.to_string_lossy().as_ref());
         assert_eq!(after["note"], "Work/a.md");
@@ -1910,7 +1962,7 @@ mod tests {
         )?;
         let pid = string(&p["id"]).to_owned();
 
-        store.move_notes_with_roots(&[(from, to.clone())], &[unopened, opened])?;
+        move_notes_in(&store, &[(from, to.clone())], &[unopened, opened])?;
         let after = store.get_proposal(&pid)?.unwrap();
         assert_eq!(after["file"], to.to_string_lossy().as_ref());
         assert_eq!(after["note"], "Notes/a.md");

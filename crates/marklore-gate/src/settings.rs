@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use gpui::{App, FontFallbacks, FontStyle, FontWeight, SharedString, font, px};
+use marklore_core::treeops::CaseTwins;
 
 use crate::textblock::TextStyle;
 use crate::theme::Theme;
@@ -49,6 +50,48 @@ pub(crate) fn wide_column_px() -> f32 {
     #[cfg(test)]
     let px = WIDE_COLUMN_PX.get();
     px
+}
+
+/// What a wide column fills of a note's pane `pane_w` wide.
+pub(crate) fn wide_column_in(pane_w: f32) -> f32 {
+    (pane_w - 2.0 * crate::shell_style::layout::NOTE_PAD_X).max(200.0)
+}
+
+/// Which parts of a note's layout a change of the settings touches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayoutChange {
+    /// The fonts, size, weight and spacing of the body text.
+    pub text: bool,
+    pub code: bool,
+    pub table: bool,
+    pub column: bool,
+    pub wide: bool,
+    /// The font and size of the interface.
+    pub interface: bool,
+}
+
+impl LayoutChange {
+    pub(crate) fn between(prev: &Settings, next: &Settings) -> Self {
+        Self {
+            text: prev.typeface != next.typeface
+                || prev.reading_cjk != next.reading_cjk
+                || prev.reading_latin != next.reading_latin
+                || prev.body_size != next.body_size
+                || prev.weight != next.weight
+                || prev.reading_style != next.reading_style,
+            code: prev.code_font != next.code_font || prev.code_family != next.code_family,
+            table: prev.table_style != next.table_style || prev.table_width != next.table_width,
+            column: prev.column_width != next.column_width,
+            wide: prev.wide != next.wide,
+            interface: prev.ui_size != next.ui_size
+                || prev.ui_font != next.ui_font
+                || prev.ui_family != next.ui_family,
+        }
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self != Self::default()
+    }
 }
 
 const LEGACY_ZOOM_MIN: u16 = 50;
@@ -1294,7 +1337,7 @@ impl LibraryRoots {
         }
     }
 
-    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) -> bool {
         if moves.is_empty() {
             return false;
         }
@@ -1302,7 +1345,7 @@ impl LibraryRoots {
         let mut changed = false;
         for (path, _) in &mut self.0 {
             let plain_p = marklore_core::paths::strip_verbatim_prefix(&path.to_string_lossy());
-            let moved = marklore_core::treeops::moved_path_of(&plain_p, &plain_moves);
+            let moved = twins.moved_path(&plain_p, &plain_moves);
             if moved != plain_p {
                 let next = PathBuf::from(&moved);
                 *path = next.canonicalize().unwrap_or(next);
@@ -1325,7 +1368,7 @@ fn plain_moves(moves: &[(PathBuf, PathBuf)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)]) -> bool {
+fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)], twins: &CaseTwins) -> bool {
     if list.is_empty() {
         return false;
     }
@@ -1333,7 +1376,7 @@ fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)]) -> b
         .iter()
         .map(|p| {
             let plain = marklore_core::paths::strip_verbatim_prefix(p);
-            marklore_core::treeops::moved_path_of(&plain, moves)
+            twins.moved_path(&plain, moves)
         })
         .collect();
     let normalized = marklore_core::excluded::normalize_excluded(&next);
@@ -1437,13 +1480,13 @@ impl Settings {
 
     /// Updates `search_exclude` and `ai_libraries` after renames or moves,
     /// returning `(excluded_changed, ai_changed)`.
-    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)]) -> (bool, bool) {
+    pub fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) -> (bool, bool) {
         if moves.is_empty() {
             return (false, false);
         }
         let moves_s = plain_moves(moves);
-        let excluded_changed = follow_excluded_list(&mut self.search_exclude, &moves_s);
-        let ai_changed = follow_excluded_list(&mut self.ai_libraries, &moves_s);
+        let excluded_changed = follow_excluded_list(&mut self.search_exclude, &moves_s, twins);
+        let ai_changed = follow_excluded_list(&mut self.ai_libraries, &moves_s, twins);
         (excluded_changed, ai_changed)
     }
 
@@ -1496,14 +1539,13 @@ impl Settings {
     }
 
     pub fn column_width_px(&self, note_size: f32) -> f32 {
+        self.column_width_in(note_size, wide_column_px())
+    }
+
+    /// The text column where a wide one has `wide_px` (`wide_column_in`; 0 while unknown).
+    pub(crate) fn column_width_in(&self, note_size: f32, wide_px: f32) -> f32 {
         let narrow = self.narrow_column_width_px(note_size);
-        if self.wide {
-            let wide = wide_column_px();
-            if wide > 0.0 {
-                return wide.max(narrow);
-            }
-        }
-        narrow
+        if self.wide { wide_px.max(narrow) } else { narrow }
     }
 
     pub fn body_font_weight_px(&self, dpr: f32) -> FontWeight {
@@ -2766,13 +2808,14 @@ mod tests {
             PathBuf::from(r"\\?\D:\Vault\Box"),
             PathBuf::from(r"\\?\D:\Vault\BoxRenamed"),
         )];
-        assert_eq!(s.follow_moves(&rename), (true, true));
+        let alone = CaseTwins::read::<&Path>([]);
+        assert_eq!(s.follow_moves(&rename, &alone), (true, true));
         assert_eq!(
             s.search_exclude,
             vec![r"D:\Vault\BoxRenamed\Sub".to_string(), r"D:\Vault\Other".to_string()]
         );
         assert_eq!(s.ai_libraries, vec![r"D:\Vault\BoxRenamed".to_string()]);
-        assert!(roots.follow_moves(&rename));
+        assert!(roots.follow_moves(&rename, &alone));
         let paths: Vec<_> = roots.paths().map(|p| p.to_path_buf()).collect();
         assert_eq!(
             paths,
@@ -2785,7 +2828,7 @@ mod tests {
             PathBuf::from(r"D:\Vault\BoxRenamed"),
             PathBuf::from(r"D:\Vault\Archive\BoxRenamed"),
         )];
-        assert_eq!(s.follow_moves(&mv), (true, true));
+        assert_eq!(s.follow_moves(&mv, &alone), (true, true));
         assert_eq!(
             s.search_exclude,
             vec![
@@ -2804,8 +2847,8 @@ mod tests {
             PathBuf::from(r"D:\Vault\BoxRenamed"),
             PathBuf::from(r"D:\Vault\Box"),
         )];
-        assert_eq!(s.follow_moves(&undo_mv), (true, true));
-        assert_eq!(s.follow_moves(&undo_rn), (true, true));
+        assert_eq!(s.follow_moves(&undo_mv, &alone), (true, true));
+        assert_eq!(s.follow_moves(&undo_rn, &alone), (true, true));
         assert_eq!(
             s.search_exclude,
             vec![r"D:\Vault\Box\Sub".to_string(), r"D:\Vault\Other".to_string()]
@@ -2817,7 +2860,7 @@ mod tests {
             s.follow_moves(&[(
                 PathBuf::from(r"D:\Vault\Unrelated"),
                 PathBuf::from(r"D:\Vault\Moved")
-            )]),
+            )], &alone),
             (false, false)
         );
     }

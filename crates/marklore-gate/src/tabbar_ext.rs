@@ -816,18 +816,22 @@ pub(crate) fn tab_display_name(tab: &Tab) -> String {
     {
         name
     } else {
-        tab.path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if !tab.path.as_os_str().is_empty() {
-                    crate::ai_settings::plain(&tab.path)
-                } else {
-                    marklore_core::i18n::t(UNTITLED).to_string()
-                }
-            })
+        note_tab_name(&tab.path)
     }
+}
+
+/// The name the tab of the note at `path` goes by.
+pub(crate) fn note_tab_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if !path.as_os_str().is_empty() {
+                crate::ai_settings::plain(path)
+            } else {
+                marklore_core::i18n::t(UNTITLED).to_string()
+            }
+        })
 }
 
 pub(crate) fn tab_menu_size(entries: &[TabMenuEntry]) -> Size<Pixels> {
@@ -1705,7 +1709,7 @@ impl Shell {
     }
 
     pub(crate) fn continue_batch_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_pending_confirm() || self.has_pending_save_close() {
+        if self.has_pending_confirm() || self.has_pending_save_close() || self.tree_dialog.is_some() {
             return;
         }
         while let Some(next_id) = self.tab_ext.pending_batch_close.pop_front() {
@@ -1714,6 +1718,17 @@ impl Shell {
             };
             if let Some(ed) = self.tabs[ix].editor().cloned() {
                 ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+                if matches!(
+                    ed.read(cx).unfinished_index_title(),
+                    Some(
+                        crate::indexview::UnfinishedTitle::Renaming
+                            | crate::indexview::UnfinishedTitle::WillRename
+                    )
+                ) {
+                    self.tab_ext.pending_batch_close.clear();
+                    self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+                    return;
+                }
                 if ed.read(cx).has_changes() {
                     self.confirm(next_id, AfterClose::Tab, window, cx);
                     return;
@@ -2661,6 +2676,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-group-dlg-test-{}.cfg",
@@ -2914,6 +2930,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-tab-close-group-test-{}.cfg",

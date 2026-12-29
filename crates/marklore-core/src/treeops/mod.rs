@@ -26,26 +26,24 @@ pub use fs_io::{
     create_entry_with_template, create_file_atomic_no_replace,
     create_file_atomic_no_replace_with_id, create_folder, create_index, diff_text_edits,
     edit_tree_index, file_identity, free_name, list_library_folders, path_identity,
-    read_tree_text, rename_no_replace, rewrite_note,
-    create_folder_with_index, validated_child_path,
+    create_folder_with_index, rename_no_replace, rewrite_note, rewrite_note_links,
+    unchecked_names, validated_child_path,
 };
 pub(crate) use fs_io::{
     FileCheck, IdentityPolicy, check_file_unchanged_with,
     create_file_atomic_no_replace_with_id_locked, file_identity_from_file, lock_tree_writes,
 };
+pub(crate) use index_text::{INDEX_NAMES, child_of, splice_byte_edits};
 pub use index_text::{
-    DropPlace, IndexEdit, IndexEntry, NewIndexChild, ParsedIndex, SubtreeItem, child_name, find_index_file,
-    find_index_name, href_for, insert_entry, is_index_name, new_index_text, parse_index,
-    percent_decode, remove_entries_to, remove_entry, rename_in_index, retitle_entry_line,
+    DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file,
+    find_index_name, href_for, insert_entry, is_index_name, new_index_text,
+    remove_entries_to, remove_entry, rename_in_index,
     starter_index_name_for, subtree_of, title_for,
 };
-pub(crate) use index_text::splice_byte_edits;
-pub use link_rewrite::{
-    AnchorMove, RewriteResult, CaseTwins, is_under, moved_path_of, path_key, rewrite_links,
-    rewrite_links_preserving_eol,
-};
+pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links, edit_lines, unix};
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, find_destinations, parse_destination, rewrite_destination,
+    DestKind, DestMatch, InlineSpan, Listings, append_fragment, find_destinations, note_eol,
+    try_rewrite_links,
 };
 pub use move_undo::{
     BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
@@ -54,12 +52,13 @@ pub use move_undo::{
     undo_last_move_recoverable,
 };
 pub use naming::{
-    FrontTitle, INDEX_NAMES, LeadingHeading, MIN_NAME, base_name, check_name, file_matches,
-    front_title, heading_anchor, heading_text, is_markdown_path, leading_heading,
+    FrontTitle, LeadingHeading, MIN_NAME, NOTE_EXTENSIONS, base_name, check_name,
+    file_matches, front_title, heading_anchor, heading_text, is_markdown_path, is_note_file,
+    leading_heading, new_note_name,
     note_extension, numbered_name, openable_extension, plain_title, safe_base, safe_file_name,
     set_note_name, validate_single_child_name,
 };
-pub(crate) use naming::unescape_md_punct;
+pub(crate) use naming::is_md_punct;
 pub(crate) use rename::try_lock_exclusive;
 pub use rename::{
     CaseRecoveryReport, CommitRenameOutcome, PlannedLinkCheck, PreparedDiskWrite, RenamePlan,
@@ -73,31 +72,30 @@ pub use unify_repair::{
     index_repair_candidates, missing_index_entries, plan_unify, execute_unify_with_undo,
     unify_key, unlisted_notes,
 };
+pub(crate) use unify_repair::{checked_targets, index_target_path};
 
 use fs_io::{
-    ReplaceCheckedError, collect_all_notes, decode_tree_text, disk_writes_have_drift,
-    encode_tree_text, ensure_inside_root, file_label, kept, prepare_backups,
+    ReplaceCheckedError, collect_all_notes, disk_writes_have_drift,
+    ensure_inside_root, file_label, kept, prepare_backups, push_unchecked,
     HELD_FILES_MAX, HeldFile, RestoreWrittenError, SelectedIndex, held_for_batch, held_for_write,
     restore_written,
     may_hold_through_batch, read_file_held, rewrite_selected_index,
     read_file_with_identity, replace_file_atomic_checked, replace_file_atomic_checked_detailed,
-    rewrite_file_preserving_eol_bytes, tree_path,
+    rewrite_file_with, tree_path,
     write_bytes_atomic,
 };
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
-    edit_index_text, entry_of, find_index_for_rewrite, rename_in_index_for_kind,
-    unescape_index_title,
+    edit_index_text, find_index_for_rewrite, find_index_in, rename_in_index_for_kind,
 };
-use link_rewrite::{dir_of, is_index_path, splice_onto_raw};
+use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{
-    apply_prepared_disk_writes, build_draft_undos, drift_error,
-    finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,
+    apply_prepared_disk_writes, build_draft_undos, draft_undos_in, drift_error,
+    validate_rewrites, finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,
     prepare_backups_for_writes, prepare_move_link_rewrites, refresh_draft_undo_ids,
-    relocate_batch_or_rollback, restore_previous_last_move, upsert_prepared_disk_write,
+    relocate_batch_or_rollback, restore_previous_last_move, upsert_disk_write, upsert_prepared_disk_write,
     write_prepared_disk_chunks,
 };
 use rename::{compute_affected_notes, relocate_path_checked};
 use undo_io::undo_escape;
-use unify_repair::resolve_index_link_target;

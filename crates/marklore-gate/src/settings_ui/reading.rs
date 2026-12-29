@@ -895,6 +895,9 @@ pub(super) fn row_control(
                 let mut next = crate::settings::current();
                 next.reset_typography();
                 shell.apply_settings(next, window, cx);
+                if let Some(panel) = &shell.settings_panel {
+                    panel.show_text(cx);
+                }
             },
             cx,
         ),

@@ -333,12 +333,10 @@ pub(crate) fn fence_source<'a>(
     found
 }
 
-fn col_width(s: &str) -> usize {
-    let mut cols = 0usize;
-    for ch in s.chars() {
-        cols += if ch == '\t' { 4 - (cols % 4) } else { 1 };
-    }
-    cols
+/// The column behind `text` that starts in column `from`: a tab goes on to the
+/// next multiple of four.
+pub(crate) fn column_after(from: usize, text: &str) -> usize {
+    text.chars().fold(from, |col, ch| col + if ch == '\t' { 4 - (col % 4) } else { 1 })
 }
 
 fn strip_quote_prefixes(mut line: &str, depth: usize) -> Option<&str> {
@@ -361,7 +359,7 @@ fn matches_container_source(
     let Some(after_quotes) = strip_quote_prefixes(first_prefix, quote_depth) else {
         return false;
     };
-    let list_cols = col_width(after_quotes);
+    let list_cols = column_after(0, after_quotes);
     let mut raw_lines = raw.lines();
     let mut source_lines = source.lines();
     let Some(raw_first) = raw_lines.next() else {
@@ -670,12 +668,23 @@ impl Document {
     }
 
     /// A code block of the note, or a code box lent from a raw block's reading.
-    pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeShown> {
+    pub fn code_shown_at_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<CodeShown> {
         if let Some(cb) = self.code_at(p) {
             return Some(CodeShown::from_block(cb));
         }
-        let (_, number, texts) = self.raw_text_at(p)?;
+        let (_, number, texts) = self.raw_text_at_with(p, read)?;
         CodeShown::from_raw(texts, number)
+    }
+
+    /// A code block of the note, or a code box lent from a raw block's reading.
+    pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeShown> {
+        self.code_shown_at_with(p, |_, kind, source| {
+            crate::read::with_ref_defs_arc(self.ref_defs_arc(), || crate::rawview::raw_texts_cached(kind, source))
+        })
     }
 
     pub(crate) fn code_flat(&self, p: &TextPath) -> Option<Flat> {

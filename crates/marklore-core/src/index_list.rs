@@ -7,9 +7,16 @@
 //! comments, code, BOM, each line's own line ending, bullet characters, and
 //! tabs or spaces.
 
-use crate::treeops;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::is_separator;
 
-const NOTE_EXTENSIONS: [&str; 5] = [".md", ".markdown", ".mdown", ".mkd", ".txt"];
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
+
+use crate::codeblock::column_after;
+use crate::linktarget::{InlineAddress, LinkTarget, Place as LinkPlace, destination_span};
+use crate::properties::{behind_front, line_ranges, split_front};
+use crate::treeops::{self, DestKind, DestMatch, InlineSpan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexLine {
@@ -30,12 +37,14 @@ pub struct IndexListEntry {
     pub gap: String,
     pub label: String,
     pub title: String,
+    /// What stands between the link's parentheses, a title behind the address
+    /// included.
     pub href: String,
+    /// The address in it, by its place in the line.
+    pub address: InlineAddress,
     pub name: Option<String>,
     pub label_from: usize,
     pub label_to: usize,
-    pub href_from: usize,
-    pub href_to: usize,
     pub rest: String,
     pub parent: Option<usize>,
     pub depth: usize,
@@ -60,6 +69,7 @@ pub struct IndexScan {
     pub skip: Vec<bool>,
     pub entries: Vec<IndexListEntry>,
     pub runs: Vec<IndexRun>,
+    pub(crate) headings: Vec<(usize, u8, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,262 +100,669 @@ pub struct CommentBlock {
     pub text: String,
 }
 
-fn columns(indent: &str) -> usize {
-    let mut width = 0usize;
-    for c in indent.chars() {
-        width = if c == '\t' {
-            width + 4 - (width % 4)
-        } else {
-            width + 1
-        };
-    }
-    width
+/// Collapses every run of Unicode whitespace to a single ASCII space and trims
+/// outer whitespace.
+pub(crate) fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_fence_open(line: &str) -> Option<(char, usize, &str)> {
-    let b = line.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() && i < 3 && b[i] == b' ' {
-        i += 1;
-    }
-    let ch = *b.get(i)? as char;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let count = b[i..].iter().take_while(|&&x| x == ch as u8).count();
-    (count >= 3).then_some((ch, count, &line[i + count..]))
+/// The form in which an index entry title can be written: words separated by
+/// one ASCII space. `None` when no non-whitespace character remains.
+pub fn writable_title(title: &str) -> Option<String> {
+    let clean = collapse_whitespace(title);
+    (!clean.is_empty()).then_some(clean)
 }
 
-fn strip_frontmatter_lines(lines: &[&str]) -> usize {
-    if lines.len() < 2 || lines[0].trim_end_matches([' ', '\t']) != "---" {
-        return 0;
-    }
-    for (i, line) in lines.iter().enumerate().skip(1) {
-        let t = line.trim_end_matches([' ', '\t']);
-        if t == "---" || t == "..." {
-            return i + 1;
+/// A parsed index entry whose first item content is a single-line inline link.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedEntryItem {
+    pub(crate) item_start: usize,
+    pub(crate) link_from: usize,
+    pub(crate) link_end: usize,
+    pub(crate) label_from: usize,
+    pub(crate) label_to: usize,
+    pub(crate) dest_from: usize,
+    pub(crate) dest_to: usize,
+    pub(crate) angle: bool,
+    pub(crate) target: LinkTarget,
+    pub(crate) name: Option<String>,
+    pub(crate) ast_parent: Option<usize>,
+}
+
+/// Result of a single `pulldown-cmark` pass over the body behind front matter.
+#[derive(Debug, Default)]
+pub(crate) struct PageParse {
+    pub(crate) body_start: usize,
+    pub(crate) skipped: Vec<Range<usize>>,
+    pub(crate) comments: Vec<Range<usize>>,
+    pub(crate) items: Vec<ParsedEntryItem>,
+    pub(crate) destinations: Vec<DestMatch>,
+    pub(crate) headings: Vec<(usize, u8, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemState {
+    Fresh,
+    InLeadLink,
+    Done,
+}
+
+enum OpenNode {
+    Item {
+        item_start: usize,
+        state: ItemState,
+        entry_idx: Option<usize>,
+    },
+    ItemFirstPara,
+    InlineLink {
+        start: usize,
+        end: usize,
+        label_from: usize,
+        max_child_end: usize,
+        image: bool,
+        for_entry: bool,
+        dest_url: String,
+    },
+    HtmlBlock {
+        start: usize,
+        top_level: bool,
+        slices: Vec<Range<usize>>,
+    },
+    CodeBlock {
+        start: usize,
+    },
+    Heading {
+        start: usize,
+        level: u8,
+        text: String,
+    },
+    NonListContainer,
+    Other,
+}
+
+fn bump_inline_link(stack: &mut [OpenNode], end: usize) {
+    for node in stack.iter_mut().rev() {
+        if let OpenNode::InlineLink { max_child_end, .. } = node {
+            if end > *max_child_end {
+                *max_child_end = end;
+            }
+            break;
         }
     }
-    0
 }
 
-fn is_atx_heading_line(line: &str) -> bool {
-    let b = line.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() && i < 3 && b[i] == b' ' {
-        i += 1;
-    }
-    let hashes = b[i..].iter().take_while(|&&x| x == b'#').count();
-    (1..=6).contains(&hashes) && matches!(b.get(i + hashes), None | Some(b' ' | b'\t'))
-}
-
-fn find_html_comment_open(line: &str) -> Option<usize> {
-    let b = line.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'\\' if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() => {
-                i += 2;
+fn mark_fresh_item_done(stack: &mut [OpenNode]) {
+    match stack.last_mut() {
+        Some(OpenNode::Item { state, .. }) if *state == ItemState::Fresh => *state = ItemState::Done,
+        Some(OpenNode::ItemFirstPara) => {
+            let len = stack.len();
+            if len >= 2
+                && let OpenNode::Item { state, .. } = &mut stack[len - 2]
+                && *state == ItemState::Fresh
+            {
+                *state = ItemState::Done;
             }
-            b'`' => {
-                let tick_len = b[i..].iter().take_while(|&&x| x == b'`').count();
-                let after_open = i + tick_len;
-                let mut j = after_open;
-                let mut closed = None;
-                while j < b.len() {
-                    if b[j] == b'`' {
-                        let run = b[j..].iter().take_while(|&&x| x == b'`').count();
-                        if run == tick_len {
-                            closed = Some(j + run);
-                            break;
+        }
+        _ => {}
+    }
+}
+
+fn is_non_list_container(tag: &Tag<'_>) -> bool {
+    matches!(
+        tag,
+        Tag::BlockQuote(_)
+            | Tag::FootnoteDefinition(_)
+            | Tag::Table(_)
+            | Tag::DefinitionList
+            | Tag::CodeBlock(_)
+            | Tag::HtmlBlock
+    )
+}
+
+fn is_comment_only_open(slice: &str) -> bool {
+    slice.trim_start_matches(' ').starts_with("<!--")
+}
+
+/// True when `range` inside `text` opens an HTML comment whose closing `-->`
+/// leaves no visible element before it; specifically we match `HtmlBlock` type 2
+/// (`<!-- ... -->`) so code/entries inside are skipped without hiding plain HTML
+/// link blocks like `<a href="...">x</a>`.
+fn html_block_is_comment(slice: &str) -> bool {
+    let trimmed = slice.trim_start_matches(' ');
+    if !trimmed.starts_with("<!--") {
+        return false;
+    }
+    match trimmed[4..].find("-->") {
+        Some(rel) => trimmed[4 + rel + 3..].trim().is_empty(),
+        None => true,
+    }
+}
+
+fn scan_html_slice_destinations(
+    src: &str,
+    offset_map: Option<&[usize]>,
+    seen: &mut HashSet<usize>,
+    out: &mut Vec<DestMatch>,
+) {
+    const HTML_TAGS: [&str; 7] = ["a", "img", "source", "video", "audio", "iframe", "embed"];
+    let buf = src.as_bytes();
+    let mut i = 0usize;
+    while i < buf.len() {
+        if buf[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if buf[i..].starts_with(b"<!--") {
+            if let Some(close_rel) = buf[i + 4..].windows(3).position(|w| w == b"-->") {
+                i = i + 4 + close_rel + 3;
+                continue;
+            }
+            break;
+        }
+        let mut name_end = i + 1;
+        while name_end < buf.len() && buf[name_end].is_ascii_alphabetic() {
+            name_end += 1;
+        }
+        let tag_name = std::str::from_utf8(&buf[i + 1..name_end]).unwrap_or("");
+        let next_is_ws_or_close = buf
+            .get(name_end)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>');
+        if !next_is_ws_or_close || !HTML_TAGS.iter().any(|t| t.eq_ignore_ascii_case(tag_name)) {
+            i += 1;
+            continue;
+        }
+        let mut j = name_end;
+        let mut quote: Option<u8> = None;
+        while j < buf.len() {
+            let b = buf[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if buf.get(j) != Some(&b'>') {
+            i += 1;
+            continue;
+        }
+        let mut k = name_end;
+        while k < j {
+            if !buf[k].is_ascii_whitespace() {
+                k += 1;
+                continue;
+            }
+            while k < j && buf[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let attr_start = k;
+            while k < j && buf[k].is_ascii_alphabetic() {
+                k += 1;
+            }
+            let attr_name = std::str::from_utf8(&buf[attr_start..k]).unwrap_or("");
+            if attr_name.eq_ignore_ascii_case("href") || attr_name.eq_ignore_ascii_case("src") {
+                while k < j && buf[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if buf.get(k) == Some(&b'=') {
+                    k += 1;
+                    while k < j && buf[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if let Some(&q @ (b'"' | b'\'')) = buf.get(k) {
+                        let val_start = k + 1;
+                        if let Some(rel_end) = buf[val_start..j].iter().position(|&b| b == q) {
+                            let val_end = val_start + rel_end;
+                            if val_end > val_start {
+                                let range = match offset_map {
+                                    Some(map) => {
+                                        let rf = map[val_start];
+                                        let rt = map[val_end - 1] + 1;
+                                        (rt - rf == val_end - val_start).then_some((rf, rt))
+                                    }
+                                    None => Some((val_start, val_end)),
+                                };
+                                if let Some((real_from, real_to)) = range && seen.insert(real_from) {
+                                    out.push(DestMatch {
+                                        from: real_from,
+                                        to: real_to,
+                                        kind: DestKind::Html,
+                                        inline: None,
+                                    });
+                                }
+                            }
+                            k = val_end + 1;
+                            continue;
                         }
-                        j += run;
-                    } else {
-                        j += 1;
                     }
                 }
-                i = closed.unwrap_or(after_open);
             }
-            b'<' if b[i..].starts_with(b"<!--") => return Some(i),
-            _ => i += 1,
+        }
+        i = j + 1;
+    }
+}
+
+fn scan_html_destinations(
+    text: &str,
+    slices: &[Range<usize>],
+    seen: &mut HashSet<usize>,
+    out: &mut Vec<DestMatch>,
+) {
+    if slices.is_empty() {
+        return;
+    }
+    let contiguous = slices.windows(2).all(|w| w[0].end == w[1].start);
+    if contiguous {
+        let base = slices[0].start;
+        let end = slices[slices.len() - 1].end;
+        let mut local_seen = HashSet::new();
+        let mut local = Vec::new();
+        scan_html_slice_destinations(&text[base..end], None, &mut local_seen, &mut local);
+        for mut d in local {
+            d.from += base;
+            d.to += base;
+            if seen.insert(d.from) {
+                out.push(d);
+            }
+        }
+        return;
+    }
+    let mut joined = String::new();
+    let mut map = Vec::new();
+    for r in slices {
+        let chunk = &text[r.clone()];
+        joined.push_str(chunk);
+        for idx in r.start..r.end {
+            map.push(idx);
+        }
+    }
+    scan_html_slice_destinations(&joined, Some(&map), seen, out);
+}
+
+fn scan_refdef_destinations(
+    text: &str,
+    body_start: usize,
+    body: &str,
+    opts: pulldown_cmark::Options,
+    seen: &mut HashSet<usize>,
+    out: &mut Vec<DestMatch>,
+) {
+    let bytes = body.as_bytes();
+    for span in crate::refdefs::definition_spans_with_opts(body, opts) {
+        if span.start + 1 >= span.end {
+            continue;
+        }
+        let mut k = span.start + 1;
+        let mut found_colon = false;
+        while k < span.end {
+            if bytes[k] == b'\\' && k + 1 < span.end {
+                k += 2;
+                continue;
+            }
+            if bytes[k] == b']' && bytes.get(k + 1) == Some(&b':') {
+                k += 2;
+                found_colon = true;
+                break;
+            }
+            k += 1;
+        }
+        if !found_colon {
+            continue;
+        }
+        while k < span.end && matches!(bytes[k], b' ' | b'\t') {
+            k += 1;
+        }
+        if bytes.get(k) == Some(&b'\r') {
+            k += if bytes.get(k + 1) == Some(&b'\n') { 2 } else { 1 };
+        } else if bytes.get(k) == Some(&b'\n') {
+            k += 1;
+        }
+        while k < span.end && matches!(bytes[k], b' ' | b'\t' | b'>') {
+            k += 1;
+        }
+        let (from, to, _) = destination_span(body, k, span.end);
+        let abs_from = body_start + from;
+        let abs_to = body_start + to;
+        if abs_from < abs_to && abs_to <= text.len() && seen.insert(abs_from) {
+            out.push(DestMatch {
+                from: abs_from,
+                to: abs_to,
+                kind: DestKind::Reference,
+                inline: None,
+            });
+        }
+    }
+}
+
+fn first_eol_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' {
+            return Some(if bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + 1 });
+        }
+        if b == b'\n' {
+            return Some(i + 1);
         }
     }
     None
 }
 
-pub(crate) fn index_skips(lines: &[&str]) -> Vec<bool> {
-    let mut skip = vec![false; lines.len()];
-    let mut i = strip_frontmatter_lines(lines);
-    for s in &mut skip[..i] {
-        *s = true;
-    }
-    let mut fence: Option<(char, usize)> = None;
-    let mut comment = false;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((fch, flen)) = fence {
-            skip[i] = true;
-            if let Some((ch, len, rest)) = is_fence_open(line) {
-                if ch == fch && len >= flen && rest.trim().is_empty() {
-                    fence = None;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if comment {
-            skip[i] = true;
-            if line.contains("-->") {
-                comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((ch, len, _)) = is_fence_open(line) {
-            fence = Some((ch, len));
-            skip[i] = true;
-            i += 1;
-            continue;
-        }
-        if let Some(item) = parse_item(line) {
-            let rest = &line[item.total_end..];
-            if let Some(at) = find_html_comment_open(rest)
-                && !rest[at + 4..].contains("-->")
-            {
-                comment = true;
-            }
-        } else if let Some(at) = find_html_comment_open(line)
-            && !is_atx_heading_line(line)
-        {
-            skip[i] = true;
-            if !line[at + 4..].contains("-->") {
-                comment = true;
-            }
-        }
-        i += 1;
-    }
-    skip
+/// Parses `text` once behind its byte order mark and YAML front matter using
+/// the same `pulldown-cmark` options as note reading (`crate::read`).
+pub(crate) fn parse_page(text: &str, want_items: bool, want_destinations: bool) -> PageParse {
+    let bom_len = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let body_start = split_front(text).map_or(bom_len, |f| f.body);
+    parse_body(text, body_start, want_items, want_destinations)
 }
 
-struct ParsedItem {
-    lead_end: usize,
-    marker_end: usize,
-    gap_end: usize,
-    label_from: usize,
-    label_to: usize,
-    href_from: usize,
-    href_to: usize,
-    total_end: usize,
-}
+fn parse_body(text: &str, body_start: usize, want_items: bool, want_destinations: bool) -> PageParse {
+    let body = &text[body_start..];
+    let mut parsed = PageParse {
+        body_start,
+        ..PageParse::default()
+    };
+    if !want_items && want_destinations && !body.contains(['[', '<']) {
+        return parsed;
+    }
 
-fn parse_item(line: &str) -> Option<ParsedItem> {
-    let b = line.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    let lead_end = i;
-    if i >= b.len() {
-        return None;
-    }
-    if matches!(b[i], b'-' | b'*' | b'+') {
-        i += 1;
-    } else if b[i].is_ascii_digit() {
-        let mut digits = 0usize;
-        while i < b.len() && b[i].is_ascii_digit() && digits < 9 {
-            i += 1;
-            digits += 1;
-        }
-        if !matches!(b.get(i), Some(b'.' | b')')) {
-            return None;
-        }
-        i += 1;
-    } else {
-        return None;
-    }
-    let marker_end = i;
-    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-        i += 1;
-    }
-    if i == marker_end {
-        return None;
-    }
-    let gap_end = i;
-    if b.get(i) != Some(&b'[') {
-        return None;
-    }
-    i += 1;
-    let label_from = i;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            i += 2;
-            continue;
-        }
-        if b[i] == b']' || b[i] == b'\n' {
-            break;
-        }
-        i += 1;
-    }
-    if b.get(i) != Some(&b']') || b.get(i + 1) != Some(&b'(') {
-        return None;
-    }
-    let label_to = i;
-    i += 2;
-    let href_from = i;
-    if b.get(i) == Some(&b'<') {
-        i += 1;
-        while i < b.len() && b[i] != b'>' && b[i] != b'\n' {
-            i += 1;
-        }
-        if b.get(i) != Some(&b'>') {
-            return None;
-        }
-        i += 1;
-        let mut depth = 0usize;
-        while i < b.len() && b[i] != b'\n' {
-            if b[i] == b'(' {
-                depth += 1;
-            } else if b[i] == b')' {
-                if depth == 0 {
-                    break;
+    let opts = crate::read::options_without_frontmatter();
+    let parser = Parser::new_ext(body, opts);
+    let has_refdefs = want_destinations && parser.reference_definitions().iter().next().is_some();
+
+    let mut stack: Vec<OpenNode> = Vec::new();
+    let mut non_list_depth = 0usize;
+    let mut seen_dests: HashSet<usize> = HashSet::new();
+
+    for (event, raw_range) in parser.into_offset_iter() {
+        let range = (body_start + raw_range.start)..(body_start + raw_range.end);
+        match event {
+            Event::Start(tag) => {
+                bump_inline_link(&mut stack, range.end);
+                let top_html = stack.is_empty();
+                let node = match tag {
+                    Tag::Item => {
+                        let state = if want_items && non_list_depth == 0 {
+                            ItemState::Fresh
+                        } else {
+                            ItemState::Done
+                        };
+                        OpenNode::Item {
+                            item_start: range.start,
+                            state,
+                            entry_idx: None,
+                        }
+                    }
+                    Tag::Paragraph => match stack.last() {
+                        Some(OpenNode::Item { state: ItemState::Fresh, .. }) => {
+                            OpenNode::ItemFirstPara
+                        }
+                        _ => {
+                            mark_fresh_item_done(&mut stack);
+                            OpenNode::Other
+                        }
+                    },
+                    Tag::Link { link_type: LinkType::Inline, dest_url, .. } => {
+                        let owner_item_start = match stack.last() {
+                            Some(OpenNode::Item { item_start, state: ItemState::Fresh, .. }) => {
+                                Some(*item_start)
+                            }
+                            Some(OpenNode::ItemFirstPara) => {
+                                let len = stack.len();
+                                if len >= 2
+                                    && let OpenNode::Item {
+                                        item_start,
+                                        state: ItemState::Fresh,
+                                        ..
+                                    } = &stack[len - 2]
+                                {
+                                    Some(*item_start)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        let for_entry = owner_item_start.is_some_and(|item_start| {
+                            range.start >= item_start
+                                && !text[item_start..range.end].contains(['\r', '\n'])
+                        });
+                        if for_entry {
+                            match stack.last_mut() {
+                                Some(OpenNode::Item { state, .. }) => *state = ItemState::InLeadLink,
+                                Some(OpenNode::ItemFirstPara) => {
+                                    let len = stack.len();
+                                    if len >= 2
+                                        && let OpenNode::Item { state, .. } = &mut stack[len - 2]
+                                    {
+                                        *state = ItemState::InLeadLink;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            mark_fresh_item_done(&mut stack);
+                        }
+                        if want_destinations || for_entry {
+                            OpenNode::InlineLink {
+                                start: range.start,
+                                end: range.end,
+                                label_from: (range.start + 1).min(range.end),
+                                max_child_end: (range.start + 1).min(range.end),
+                                image: false,
+                                for_entry,
+                                dest_url: dest_url.into_string(),
+                            }
+                        } else {
+                            OpenNode::Other
+                        }
+                    }
+                    Tag::Image { link_type: LinkType::Inline, .. } => {
+                        mark_fresh_item_done(&mut stack);
+                        if want_destinations {
+                            OpenNode::InlineLink {
+                                start: range.start,
+                                end: range.end,
+                                label_from: (range.start + 2).min(range.end),
+                                max_child_end: (range.start + 2).min(range.end),
+                                image: true,
+                                for_entry: false,
+                                dest_url: String::new(),
+                            }
+                        } else {
+                            OpenNode::Other
+                        }
+                    }
+                    Tag::CodeBlock(_) => {
+                        mark_fresh_item_done(&mut stack);
+                        non_list_depth += 1;
+                        OpenNode::CodeBlock { start: range.start }
+                    }
+                    Tag::HtmlBlock => {
+                        mark_fresh_item_done(&mut stack);
+                        non_list_depth += 1;
+                        OpenNode::HtmlBlock {
+                            start: range.start,
+                            top_level: top_html,
+                            slices: Vec::new(),
+                        }
+                    }
+                    Tag::Heading { level, .. } if want_items && stack.is_empty() => {
+                        OpenNode::Heading {
+                            start: range.start,
+                            level: level as u8,
+                            text: String::new(),
+                        }
+                    }
+                    other => {
+                        mark_fresh_item_done(&mut stack);
+                        if is_non_list_container(&other) {
+                            non_list_depth += 1;
+                            OpenNode::NonListContainer
+                        } else {
+                            OpenNode::Other
+                        }
+                    }
+                };
+                stack.push(node);
+            }
+            Event::End(_) => {
+                let Some(node) = stack.pop() else { continue };
+                match node {
+                    OpenNode::InlineLink {
+                        start,
+                        end,
+                        label_from,
+                        max_child_end,
+                        image,
+                        for_entry,
+                        dest_url,
+                    } => {
+                        bump_inline_link(&mut stack, end);
+                        let search_from = max_child_end.max(label_from).min(end);
+                        let Some(label_rel) = text[search_from..end].find("](") else {
+                            continue;
+                        };
+                        let label_to = search_from + label_rel;
+                        if end <= label_to + 2 || text.as_bytes()[end - 1] != b')' {
+                            continue;
+                        }
+                        let (dest_from, dest_to, angle) = destination_span(text, label_to + 2, end - 1);
+                        if want_destinations && dest_from < dest_to && seen_dests.insert(dest_from) {
+                            parsed.destinations.push(DestMatch {
+                                from: dest_from,
+                                to: dest_to,
+                                kind: DestKind::Inline,
+                                inline: Some(InlineSpan {
+                                    from: start,
+                                    to: end,
+                                    label_from,
+                                    label_to,
+                                    image,
+                                }),
+                            });
+                        }
+                        if for_entry {
+                            let owner_pos = match stack.last() {
+                                Some(OpenNode::Item { .. }) => Some(stack.len() - 1),
+                                Some(OpenNode::ItemFirstPara) if stack.len() >= 2 => {
+                                    matches!(stack[stack.len() - 2], OpenNode::Item { .. })
+                                        .then_some(stack.len() - 2)
+                                }
+                                _ => None,
+                            };
+                            if let Some(owner_pos) = owner_pos {
+                                let item_start = match &stack[owner_pos] {
+                                    OpenNode::Item { item_start, .. } => *item_start,
+                                    _ => start,
+                                };
+                                let ast_parent = stack[..owner_pos].iter().rev().find_map(|n| match n {
+                                    OpenNode::Item { entry_idx: Some(idx), .. } => Some(*idx),
+                                    _ => None,
+                                });
+                                let target = LinkTarget::of(&dest_url);
+                                let name = treeops::child_of(&target);
+                                let idx = parsed.items.len();
+                                parsed.items.push(ParsedEntryItem {
+                                    item_start,
+                                    link_from: start,
+                                    link_end: end,
+                                    label_from,
+                                    label_to,
+                                    dest_from,
+                                    dest_to,
+                                    angle,
+                                    target,
+                                    name,
+                                    ast_parent,
+                                });
+                                if let OpenNode::Item { state, entry_idx, .. } = &mut stack[owner_pos] {
+                                    *entry_idx = Some(idx);
+                                    *state = ItemState::Done;
+                                }
+                            }
+                        }
+                    }
+                    OpenNode::CodeBlock { start } => {
+                        non_list_depth = non_list_depth.saturating_sub(1);
+                        let end = range.end.max(start);
+                        parsed.skipped.push(start..end);
+                        bump_inline_link(&mut stack, end);
+                    }
+                    OpenNode::HtmlBlock { start, top_level, slices } => {
+                        non_list_depth = non_list_depth.saturating_sub(1);
+                        let end = range.end.max(start);
+                        if is_comment_only_open(&text[start..end]) {
+                            parsed.skipped.push(start..end);
+                            if top_level && html_block_is_comment(&text[start..end]) {
+                                parsed.comments.push(start..end);
+                            }
+                        }
+                        if want_destinations {
+                            scan_html_destinations(text, &slices, &mut seen_dests, &mut parsed.destinations);
+                        }
+                        bump_inline_link(&mut stack, end);
+                    }
+                    OpenNode::Heading { start, level, text } => {
+                        parsed.headings.push((start, level, collapse_whitespace(&text)));
+                    }
+                    OpenNode::NonListContainer => {
+                        non_list_depth = non_list_depth.saturating_sub(1);
+                        bump_inline_link(&mut stack, range.end);
+                    }
+                    OpenNode::Item { .. } | OpenNode::ItemFirstPara | OpenNode::Other => {
+                        bump_inline_link(&mut stack, range.end);
+                    }
                 }
-                depth -= 1;
             }
-            i += 1;
-        }
-    } else {
-        let mut depth = 0usize;
-        while i < b.len() && b[i] != b'\n' {
-            if b[i] == b'\\' && i + 1 < b.len() {
-                i += 2;
-                continue;
-            }
-            if b[i] == b'(' {
-                depth += 1;
-            } else if b[i] == b')' {
-                if depth == 0 {
-                    break;
+            Event::Html(_) => {
+                mark_fresh_item_done(&mut stack);
+                if let Some(OpenNode::HtmlBlock { slices, .. }) = stack.last_mut() {
+                    slices.push(range.clone());
                 }
-                depth -= 1;
+                bump_inline_link(&mut stack, range.end);
             }
-            i += 1;
+            Event::InlineHtml(_) => {
+                mark_fresh_item_done(&mut stack);
+                let slice = &text[range.clone()];
+                if slice.starts_with("<!--") {
+                    if let Some(after_eol) = first_eol_len(slice) {
+                        parsed.skipped.push((range.start + after_eol)..range.end);
+                    }
+                } else if want_destinations {
+                    scan_html_destinations(text, &[range.clone()], &mut seen_dests, &mut parsed.destinations);
+                }
+                bump_inline_link(&mut stack, range.end);
+            }
+            Event::Text(s) | Event::Code(s) => {
+                mark_fresh_item_done(&mut stack);
+                if let Some(OpenNode::Heading { text, .. }) = stack.first_mut() {
+                    text.push_str(&s);
+                }
+                bump_inline_link(&mut stack, range.end);
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                mark_fresh_item_done(&mut stack);
+                if let Some(OpenNode::Heading { text, .. }) = stack.first_mut() {
+                    text.push(' ');
+                }
+                bump_inline_link(&mut stack, range.end);
+            }
+            _ => {
+                mark_fresh_item_done(&mut stack);
+                bump_inline_link(&mut stack, range.end);
+            }
         }
     }
-    if b.get(i) != Some(&b')') {
-        return None;
+
+    if has_refdefs {
+        scan_refdef_destinations(text, body_start, body, opts, &mut seen_dests, &mut parsed.destinations);
     }
-    let href_to = i;
-    let total_end = i + 1;
-    Some(ParsedItem {
-        lead_end,
-        marker_end,
-        gap_end,
-        label_from,
-        label_to,
-        href_from,
-        href_to,
-        total_end,
-    })
+    parsed.destinations.sort_by_key(|d| d.from);
+    parsed
 }
 
 pub fn unescape_label(label: &str) -> String {
@@ -384,23 +801,8 @@ pub fn escape_label(title: &str) -> String {
     out
 }
 
-pub fn title_for(name: &str) -> &str {
-    for ext in NOTE_EXTENSIONS {
-        let end = name.len().saturating_sub(ext.len());
-        if end > 0 && name.get(end..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext)) {
-            return &name[..end];
-        }
-    }
-    name
-}
-
 pub fn href_for(name: &str, folder: bool) -> String {
     treeops::href_for(name, folder)
-}
-
-pub fn is_note_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    NOTE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 pub fn has_short_extension(name: &str) -> bool {
@@ -415,69 +817,33 @@ pub fn has_short_extension(name: &str) -> bool {
 }
 
 pub fn is_attachment(name: &str) -> bool {
-    has_short_extension(name) && !is_note_name(name)
+    has_short_extension(name) && !treeops::is_markdown_path(name)
 }
 
-pub fn link_target(href: &str) -> String {
-    let trimmed = href.trim_start();
-    if let Some(rest) = trimmed.strip_prefix('<') {
-        if let Some(end) = rest.find('>') {
-            let inner = &rest[..end];
-            // Matches JS `encodeURI(inner)` for safe URI target formatting.
-            let mut out = String::with_capacity(inner.len());
-            for c in inner.chars() {
-                if c.is_whitespace() || matches!(c, '<' | '>' | '"' | '{' | '}' | '|' | '\\' | '^' | '`') {
-                    let mut buf = [0u8; 4];
-                    for b in c.encode_utf8(&mut buf).as_bytes() {
-                        out.push_str(&format!("%{b:02X}"));
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            return out;
-        }
-    }
-    trimmed.split_whitespace().next().unwrap_or("").to_string()
-}
-
+/// Whether the entry `[…](href)` points to a path from the index's folder.
 pub fn is_local_href(href: &str) -> bool {
-    if href.is_empty() || href.starts_with('#') {
+    LinkTarget::written(href).place == LinkPlace::Relative
+}
+
+/// The index page an entry names with its folder or without (`sub/_目录.md`,
+/// `../b/SUMMARY.md`, `_目录.md`): its file name.
+pub fn explicit_folder_index_name(href: &str) -> Option<String> {
+    let target = LinkTarget::written(href);
+    let name = target.path.rsplit(is_separator).find(|p| !p.is_empty())?;
+    (target.place == LinkPlace::Relative && treeops::is_index_name(name)).then(|| name.to_string())
+}
+
+/// Whether an entry stands for a folder: it says so (`sub/`), names the index
+/// page of one at any depth (`a/b/_目录.md`), or is a child `is_folder` knows.
+pub fn folder_entry(href: &str, is_folder: impl Fn(&str) -> bool) -> bool {
+    let LinkTarget { place, path, .. } = LinkTarget::written(href);
+    if place != LinkPlace::Relative {
         return false;
     }
-    if let Some((scheme, _)) = href.split_once(':') {
-        let mut chars = scheme.chars();
-        if chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-pub fn folder_entry(href: &str, is_folder: impl Fn(&str) -> bool) -> bool {
-    let trimmed = href.trim();
-    let unangled = trimmed
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(trimmed);
-    let token = unangled.split(|c: char| c.is_whitespace() || c == '#' || c == '?').next().unwrap_or("");
-    if token.ends_with(['/', '\\']) {
-        return true;
-    }
-    let parts: Vec<&str> = token
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
-    // `sub/_目录.md`, `a/b/_目录.md`: a folder's index, at any depth.
-    if let [_, .., last] = parts.as_slice() {
-        let last = treeops::percent_decode(last).unwrap_or_else(|| last.to_string());
-        if treeops::is_index_name(&last) {
-            return true;
-        }
-    }
-    treeops::child_name(href).is_some_and(|name| is_folder(&name))
+    path.ends_with(is_separator)
+        || explicit_folder_index_name(href).is_some()
+            && path.split(is_separator).filter(|p| !p.is_empty() && *p != ".").count() > 1
+        || treeops::child_name(href).is_some_and(|name| is_folder(&name))
 }
 
 /// The folder a local link on an index page points to, at any depth, as
@@ -506,98 +872,104 @@ impl LinkFolder {
 /// anchor, an absolute path, a way out (`..`), the page's own index, or a
 /// note or attachment.
 pub fn link_folder(href: &str) -> Option<LinkFolder> {
-    let trimmed = href.trim();
-    let mut target = match trimmed.strip_prefix('<') {
-        Some(rest) => rest.split('>').next().unwrap_or(rest),
-        None => trimmed.split_whitespace().next().unwrap_or(""),
-    };
-    if let Some(cut) = target.find(['#', '?']) {
-        target = &target[..cut];
-    }
-    if !is_local_href(target) || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    let decoded = treeops::percent_decode(target).unwrap_or_else(|| target.to_string());
-    let mut explicit = decoded.ends_with(['/', '\\']);
-    let mut parts: Vec<String> = decoded
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .map(str::to_string)
-        .collect();
-    if parts.iter().any(|p| p == "..") {
-        return None;
-    }
+    let target = LinkTarget::written(href);
+    let mut explicit = target.path.ends_with(is_separator);
+    let mut parts: Vec<String> = target.parts()?.into_iter().map(str::to_string).collect();
     if parts.last().is_some_and(|p| treeops::is_index_name(p)) {
         parts.pop();
         explicit = true;
-    } else if !explicit && parts.last().is_some_and(|p| is_note_name(p) || is_attachment(p)) {
+    } else if !explicit && parts.last().is_some_and(|p| treeops::is_markdown_path(p) || is_attachment(p)) {
         return None;
     }
     (!parts.is_empty()).then_some(LinkFolder { parts, explicit })
 }
 
+fn mark_skipped_lines(text: &str, lines: &[IndexLine], skipped: &[Range<usize>], skip: &mut [bool]) {
+    for r in skipped {
+        let end = trim_trailing_eol(text, r.start, r.end);
+        if end <= r.start {
+            continue;
+        }
+        let first = lines.partition_point(|l| l.start + l.text.len() <= r.start);
+        for (k, line) in lines.iter().enumerate().skip(first) {
+            if line.start >= end {
+                break;
+            }
+            skip[k] = true;
+        }
+    }
+}
+
+fn trim_trailing_eol(text: &str, start: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while end > start && matches!(bytes[end - 1], b'\r' | b'\n') {
+        end -= 1;
+    }
+    end
+}
+
+fn split_item_prefix(before_link: &str) -> (&str, &str, &str) {
+    let bytes = before_link.as_bytes();
+    let lead_end = bytes.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+    let marker_end = lead_end
+        + bytes[lead_end..]
+            .iter()
+            .take_while(|&&b| b != b' ' && b != b'\t')
+            .count();
+    (&before_link[..lead_end], &before_link[lead_end..marker_end], &before_link[marker_end..])
+}
+
 pub fn scan_index(text: &str) -> IndexScan {
     let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
     let body = &text[bom.len()..];
-    let mut lines = Vec::new();
-    let mut offset = bom.len();
-    let bytes = body.as_bytes();
-    let mut line_start = 0usize;
-    let mut i = 0usize;
-    let mut crlf = 0usize;
-    let mut lf = 0usize;
-    while i <= bytes.len() {
-        if i == bytes.len() {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: String::new(),
-                start: offset,
-            });
+    let lines: Vec<IndexLine> = line_ranges(body)
+        .map(|(range, next)| IndexLine {
+            start: bom.len() + range.start,
+            eol: body[range.end..next].to_string(),
+            text: body[range].to_string(),
+        })
+        .collect();
+    let parsed = parse_page(text, true, false);
+    let mut skip = vec![false; lines.len()];
+    for (k, line) in lines.iter().enumerate() {
+        if line.start < parsed.body_start {
+            skip[k] = true;
+        } else {
             break;
         }
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: "\r\n".to_string(),
-                start: offset,
-            });
-            crlf += 1;
-            offset += own.len() + 2;
-            i += 2;
-            line_start = i;
-        } else if bytes[i] == b'\n' {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: "\n".to_string(),
-                start: offset,
-            });
-            lf += 1;
-            offset += own.len() + 1;
-            i += 1;
-            line_start = i;
-        } else {
-            i += 1;
+    }
+    mark_skipped_lines(text, &lines, &parsed.skipped, &mut skip);
+
+    let mut by_line: Vec<Option<(usize, ParsedEntryItem)>> = vec![None; lines.len()];
+    for (ast_idx, item) in parsed.items.into_iter().enumerate() {
+        let k = lines.partition_point(|l| l.start + l.text.len() <= item.link_from);
+        if k < lines.len()
+            && item.item_start >= lines[k].start
+            && lines[k].text[..item.item_start - lines[k].start]
+                .bytes()
+                .all(|b| b == b' ' || b == b'\t')
+            && item.link_from >= lines[k].start
+            && item.link_end <= lines[k].start + lines[k].text.len()
+        {
+            skip[k] = false;
+            if by_line[k].is_none() {
+                by_line[k] = Some((ast_idx, item));
+            }
         }
     }
 
-    let line_refs: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-    let skip = index_skips(&line_refs);
     let mut entries: Vec<IndexListEntry> = Vec::new();
     let mut runs: Vec<IndexRun> = Vec::new();
     let mut current_run: Option<usize> = None;
-    let mut stack: Vec<usize> = Vec::new();
+    let mut in_run: HashMap<usize, usize> = HashMap::new();
 
-    for (k, line) in lines.iter().enumerate() {
-        let parsed = if skip[k] { None } else { parse_item(&line.text) };
-        let Some(p) = parsed else {
+    for (k, (line, slot)) in lines.iter().zip(by_line).enumerate() {
+        let Some((ast_idx, item)) = slot else {
             if current_run.is_some() && !skip[k] && line.text.trim().is_empty() {
                 continue;
             }
             current_run = None;
-            stack.clear();
+            in_run.clear();
             continue;
         };
         let run_ix = match current_run {
@@ -615,22 +987,23 @@ pub fn scan_index(text: &str) -> IndexScan {
                 r
             }
         };
-        let lead = &line.text[..p.lead_end];
-        let marker = &line.text[p.lead_end..p.marker_end];
-        let gap = &line.text[p.marker_end..p.gap_end];
-        let label = &line.text[p.label_from..p.label_to];
-        let href = &line.text[p.href_from..p.href_to];
-        let indent = columns(lead);
-        let content = indent + marker.len() + columns(gap);
-        while let Some(&top) = stack.last() {
-            if indent < entries[top].content {
-                stack.pop();
-            } else {
-                break;
-            }
-        }
-        let parent = stack.last().copied();
-        let depth = stack.len();
+        let base = line.start;
+        let link_rel = item.link_from - base;
+        let label_from = item.label_from - base;
+        let label_to = item.label_to - base;
+        let address = InlineAddress {
+            from: item.dest_from - base,
+            to: item.dest_to - base,
+            angle: item.angle,
+            end: item.link_end - base,
+            target: item.target,
+        };
+        let (lead, marker, gap) = split_item_prefix(&line.text[..link_rel]);
+        let label = &line.text[label_from..label_to];
+        let indent = column_after(0, lead);
+        let content = column_after(indent, &line.text[..link_rel][lead.len()..]);
+        let parent = item.ast_parent.and_then(|p| in_run.get(&p).copied());
+        let depth = parent.map_or(0, |p| entries[p].depth + 1);
         let idx = entries.len();
         let entry = IndexListEntry {
             index: idx,
@@ -643,13 +1016,13 @@ pub fn scan_index(text: &str) -> IndexScan {
             gap: gap.to_string(),
             label: label.to_string(),
             title: unescape_label(label),
-            href: href.to_string(),
-            name: treeops::child_name(href),
-            label_from: p.label_from,
-            label_to: p.label_to,
-            href_from: p.href_from,
-            href_to: p.href_to,
-            rest: line.text[p.total_end..].to_string(),
+            // Between `](` and `)`.
+            href: line.text[label_to + 2..address.end - 1].to_string(),
+            name: item.name,
+            label_from,
+            label_to,
+            rest: line.text[address.end..].to_string(),
+            address,
             parent,
             depth,
             children: Vec::new(),
@@ -662,18 +1035,141 @@ pub fn scan_index(text: &str) -> IndexScan {
         entries.push(entry);
         runs[run_ix].entries.push(idx);
         runs[run_ix].last = k;
-        stack.push(idx);
+        in_run.insert(ast_idx, idx);
     }
 
     IndexScan {
         source: text.to_string(),
         bom,
         lines,
-        eol: if crlf > lf { "\r\n" } else { "\n" },
+        eol: treeops::note_eol(text),
         skip,
         entries,
         runs,
+        headings: parsed.headings,
     }
+}
+
+/// The three-way result of resolving a name against the entries in a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderMatch<T = usize> {
+    One(T),
+    None,
+    Ambiguous,
+}
+
+impl<T> FolderMatch<T> {
+    pub fn one(self) -> Option<T> {
+        match self {
+            Self::One(v) => Some(v),
+            Self::None | Self::Ambiguous => None,
+        }
+    }
+
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> FolderMatch<U> {
+        match self {
+            Self::One(v) => FolderMatch::One(f(v)),
+            Self::None => FolderMatch::None,
+            Self::Ambiguous => FolderMatch::Ambiguous,
+        }
+    }
+}
+
+/// The names in one folder, to find which of them the name in an entry
+/// means: the only place that compares the two.
+#[derive(Clone, Debug, Default)]
+pub struct FolderNames {
+    exact: HashMap<String, usize>,
+    /// By lowercase; None where several differ in letter case alone.
+    other_case: HashMap<String, Option<usize>>,
+}
+
+impl FolderNames {
+    pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let (mut exact, mut other_case) = (HashMap::new(), HashMap::new());
+        for (i, name) in names.into_iter().enumerate() {
+            exact.insert(name.to_string(), i);
+            other_case.entry(name.to_lowercase()).and_modify(|one| *one = None).or_insert(Some(i));
+        }
+        Self { exact, other_case }
+    }
+
+    /// Which of the names `name` means: exact match, the unique one differing
+    /// only in letter case, `Ambiguous` when several differ only in case, or
+    /// `None`.
+    pub fn resolve(&self, name: &str) -> FolderMatch<usize> {
+        if let Some(&i) = self.exact.get(name) {
+            return FolderMatch::One(i);
+        }
+        match self.other_case.get(&name.to_lowercase()) {
+            Some(Some(i)) => FolderMatch::One(*i),
+            Some(None) => FolderMatch::Ambiguous,
+            None => FolderMatch::None,
+        }
+    }
+
+    /// Which of the names `name` means: the one spelled so, else the only one
+    /// that differs from it in letter case alone.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.resolve(name).one()
+    }
+
+    /// [`entry_of`] in the index of this folder, never the entry of another of
+    /// its files.
+    pub fn entry_of(&self, entries: &[IndexListEntry], name: &str) -> Option<usize> {
+        let meant = self.find(name);
+        entry_of(entries, name).filter(|&i| entries[i].name.as_deref().and_then(|n| self.find(n)) == meant)
+    }
+}
+
+/// The entry that stands for the file or folder `name`: the first spelled so,
+/// else the first in other letter case.
+pub fn entry_of(entries: &[IndexListEntry], name: &str) -> Option<usize> {
+    let first = |fits: &dyn Fn(&str) -> bool| entries.iter().position(|e| e.name.as_deref().is_some_and(fits));
+    let lower = name.to_lowercase();
+    first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
+}
+
+fn heading_path(scan: &IndexScan, entry_idx: usize) -> Vec<(u8, &str)> {
+    let pos = scan.lines[scan.entries[entry_idx].line].start;
+    let mut path: Vec<(u8, &str)> = Vec::new();
+    for (at, level, text) in &scan.headings {
+        if *at >= pos {
+            break;
+        }
+        while path.last().is_some_and(|(l, _)| *l >= *level) {
+            path.pop();
+        }
+        path.push((*level, text.as_str()));
+    }
+    path
+}
+
+/// Where the entry `i` of `before` stands in `now`: the same entry in an
+/// identical source, else the only one with its address, title, parent, and
+/// heading above. None when that does not identify it for certain.
+pub fn same_entry(before: &IndexScan, i: usize, now: &IndexScan) -> Option<usize> {
+    let entry = before.entries.get(i)?;
+    if before.source == now.source {
+        return Some(i);
+    }
+    let parent = match entry.parent {
+        Some(p) => Some(same_entry(before, p, now)?),
+        None => None,
+    };
+    let orig_heading = heading_path(before, i);
+    let only = |scan: &IndexScan, under: Option<usize>| -> Option<usize> {
+        let mut fitting = scan.entries.iter().filter(|e| {
+            e.href == entry.href
+                && e.title == entry.title
+                && e.parent == under
+                && heading_path(scan, e.index) == orig_heading
+        });
+        let found = fitting.next()?.index;
+        fitting.next().is_none().then_some(found)
+    };
+    only(before, entry.parent)?;
+    only(now, parent)
 }
 
 pub fn last_under(scan: &IndexScan, i: usize) -> usize {
@@ -716,28 +1212,19 @@ pub fn siblings(scan: &IndexScan, i: usize) -> &[usize] {
     }
 }
 
-fn reindent(text: &str, width: usize, lead: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut w = 0usize;
-    while i < bytes.len() && w < width && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        w = if bytes[i] == b'\t' { w + 4 - (w % 4) } else { w + 1 };
-        i += 1;
+fn make_indent(cols: usize, use_tabs: bool) -> String {
+    if use_tabs {
+        format!("{}{}", "\t".repeat(cols / 4), " ".repeat(cols % 4))
+    } else {
+        " ".repeat(cols)
     }
-    let extra = w.saturating_sub(w.min(width));
-    format!("{lead}{}{}", " ".repeat(extra), &text[i..])
-}
-
-fn lead_of(text: &str) -> &str {
-    let i = text.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-    &text[..i]
 }
 
 fn child_lead(scan: &IndexScan, goal: &IndexListEntry) -> String {
     let nested: Vec<&IndexListEntry> = scan.entries.iter().filter(|e| e.parent.is_some()).collect();
     if goal.lead.contains('\t') || nested.iter().any(|e| e.lead.contains('\t')) {
         let lead = format!("{}\t", goal.lead);
-        let pad = goal.content.saturating_sub(columns(&lead));
+        let pad = goal.content.saturating_sub(column_after(0, &lead));
         return format!("{lead}{}", " ".repeat(pad));
     }
     let step = nested
@@ -867,8 +1354,8 @@ fn finish(scan: &IndexScan, mut lines: Vec<LineBuf>, line: Option<usize>) -> Opt
     }
     let mut text = String::from(scan.bom);
     for l in &lines {
-        text.push_str(&l.text);
-        text.push_str(&l.eol);
+        treeops::append_fragment(&mut text, &l.text);
+        treeops::append_fragment(&mut text, &l.eol);
     }
     let change = difference(&scan.source, &text)?;
     Some(IndexEdit { text, change, line })
@@ -883,49 +1370,32 @@ pub fn move_entry(text: &str, i: usize, target: usize, place: Place) -> Option<I
     }
     let spot = placement(&scan, goal, place);
     let start = from.line;
-    let end = scan.entries[last_under(&scan, i)].line;
+    let last = last_under(&scan, i);
+    let end = scan.entries[last].line;
     let mut lines = copy_lines(&scan);
-    let mut block: Vec<LineBuf> = lines[start..=end]
-        .iter()
-        .enumerate()
-        .map(|(k, line)| {
-            if line.text.trim().is_empty() {
-                return line.clone();
-            }
-            let mut moved = reindent(&line.text, from.indent, &spot.lead);
-            if k == 0 && is_ordered(&from.marker) != is_ordered(&spot.marker) {
-                let new_marker = marker_like(&spot.marker, number_of(&spot.marker));
-                let rest_from = spot.lead.len() + from.marker.len();
-                moved = format!("{}{}{}", spot.lead, new_marker, &moved[rest_from..]);
-            } else if k == 0 && !is_ordered(&from.marker) && from.marker != spot.marker {
-                let rest_from = spot.lead.len() + from.marker.len();
-                moved = format!("{}{}{}", spot.lead, spot.marker, &moved[rest_from..]);
-            }
-            LineBuf {
-                text: moved,
-                eol: line.eol.clone(),
-            }
-        })
-        .collect();
+    let mut block: Vec<LineBuf> = lines[start..=end].to_vec();
+    let mut new_contents: HashMap<usize, usize> = HashMap::new();
 
-    if let Some(head) = parse_item(&block[0].text) {
-        let head_lead = &block[0].text[..head.lead_end];
-        let head_marker = &block[0].text[head.lead_end..head.marker_end];
-        let head_gap = &block[0].text[head.marker_end..head.gap_end];
-        let content = columns(head_lead) + head_marker.len() + columns(head_gap);
-        for (k, blk_line) in block.iter_mut().enumerate().skip(1) {
-            let own = &lines[start + k].text;
-            if own.trim().is_empty() {
-                continue;
-            }
-            let need = (columns(lead_of(own)) + content).saturating_sub(from.content);
-            let lead = lead_of(&blk_line.text).to_string();
-            let have = columns(&lead);
-            if have < need {
-                let rest = &blk_line.text[lead.len()..];
-                blk_line.text = format!("{lead}{}{rest}", " ".repeat(need - have));
-            }
-        }
+    let new_marker = if is_ordered(&from.marker) != is_ordered(&spot.marker) {
+        marker_like(&spot.marker, number_of(&spot.marker))
+    } else if !is_ordered(&from.marker) && from.marker != spot.marker {
+        spot.marker.clone()
+    } else {
+        from.marker.clone()
+    };
+    let head_prefix = format!("{}{}{}", spot.lead, new_marker, from.gap);
+    let head_rest_from = from.lead.len() + from.marker.len() + from.gap.len();
+    block[0].text = format!("{head_prefix}{}", &lines[start].text[head_rest_from..]);
+    new_contents.insert(from.index, column_after(0, &head_prefix));
+
+    for d in &scan.entries[i + 1..=last] {
+        let Some(parent) = d.parent else { continue };
+        let Some(&parent_content) = new_contents.get(&parent) else { continue };
+        let need = parent_content + d.indent.saturating_sub(scan.entries[parent].content);
+        let new_lead = make_indent(need, d.lead.contains('\t'));
+        block[d.line - start].text = format!("{new_lead}{}", &lines[d.line].text[d.lead.len()..]);
+        let prefix_width = column_after(0, &format!("{new_lead}{}{}", d.marker, d.gap));
+        new_contents.insert(d.index, prefix_width);
     }
 
     let mut at = spot.at;
@@ -938,16 +1408,26 @@ pub fn move_entry(text: &str, i: usize, target: usize, place: Place) -> Option<I
     finish(&scan, lines, Some(at))
 }
 
+/// The entry before `i` in `level`, or the one behind it.
+fn beside(level: &[usize], i: usize, before: bool) -> Option<usize> {
+    let at = level.iter().position(|&x| x == i)?;
+    level.get(if before { at.checked_sub(1)? } else { at + 1 }).copied()
+}
+
+/// The entry beside `i` as the tree shows them: it has no headings, so the
+/// list behind one goes on with the list before it.
+pub fn beside_across_headings(scan: &IndexScan, i: usize, before: bool) -> Option<usize> {
+    if scan.entries.get(i)?.parent.is_some() {
+        return beside(siblings(scan, i), i, before);
+    }
+    let roots: Vec<usize> = scan.runs.iter().flat_map(|run| run.roots.iter().copied()).collect();
+    beside(&roots, i, before)
+}
+
 pub fn indent_entry(text: &str, i: usize) -> Option<IndexEdit> {
     let scan = scan_index(text);
     scan.entries.get(i)?;
-    let level = siblings(&scan, i);
-    let at = level.iter().position(|&x| x == i)?;
-    if at > 0 {
-        move_entry(text, i, level[at - 1], Place::Into)
-    } else {
-        None
-    }
+    move_entry(text, i, beside(siblings(&scan, i), i, true)?, Place::Into)
 }
 
 pub fn outdent_entry(text: &str, i: usize) -> Option<IndexEdit> {
@@ -960,13 +1440,7 @@ pub fn outdent_entry(text: &str, i: usize) -> Option<IndexEdit> {
 pub fn shift_entry(text: &str, i: usize, step: isize) -> Option<IndexEdit> {
     let scan = scan_index(text);
     scan.entries.get(i)?;
-    let level = siblings(&scan, i);
-    let pos = level.iter().position(|&x| x == i)? as isize;
-    let target_pos = pos + if step < 0 { -1 } else { 1 };
-    if target_pos < 0 || (target_pos as usize) >= level.len() {
-        return None;
-    }
-    let other = level[target_pos as usize];
+    let other = beside(siblings(&scan, i), i, step < 0)?;
     move_entry(
         text,
         i,
@@ -1071,13 +1545,23 @@ pub fn remove_entry(text: &str, i: usize) -> Option<IndexEdit> {
     let scan = scan_index(text);
     let entry = scan.entries.get(i)?;
     let mut lines = copy_lines(&scan);
-    let end = scan.entries[last_under(&scan, i)].line;
     if let Some(&first_child) = entry.children.first() {
-        let width = scan.entries[first_child].indent;
-        for line in lines.iter_mut().take(end + 1).skip(entry.line + 1) {
-            if !line.text.trim().is_empty() {
-                line.text = reindent(&line.text, width, &entry.lead);
-            }
+        let under = &scan.entries[first_child..=last_under(&scan, i)];
+        let mut new_contents: HashMap<usize, usize> = HashMap::new();
+        for d in under {
+            let new_lead = if d.parent == Some(i) {
+                entry.lead.clone()
+            } else if let Some(parent) = d.parent
+                && let Some(&parent_content) = new_contents.get(&parent)
+            {
+                let need = parent_content + d.indent.saturating_sub(scan.entries[parent].content);
+                make_indent(need, d.lead.contains('\t'))
+            } else {
+                d.lead.clone()
+            };
+            lines[d.line].text = format!("{new_lead}{}", &scan.lines[d.line].text[d.lead.len()..]);
+            let prefix_width = column_after(0, &format!("{new_lead}{}{}", d.marker, d.gap));
+            new_contents.insert(d.index, prefix_width);
         }
     }
     lines.remove(entry.line);
@@ -1091,24 +1575,13 @@ pub fn remove_entry(text: &str, i: usize) -> Option<IndexEdit> {
     finish(&scan, lines, next)
 }
 
+/// The index with the title `title` for its entry `i`: words with one blank
+/// between them, as a heading shows them. None where that changes nothing.
 pub fn retitle_entry(text: &str, i: usize, title: &str) -> Option<IndexEdit> {
     let scan = scan_index(text);
     let entry = scan.entries.get(i)?;
-    let mut clean = String::with_capacity(title.len());
-    let mut prev_br = false;
-    for ch in title.chars() {
-        if ch == '\r' || ch == '\n' {
-            if !prev_br {
-                clean.push(' ');
-                prev_br = true;
-            }
-        } else {
-            prev_br = false;
-            clean.push(ch);
-        }
-    }
-    let clean = clean.trim();
-    if clean.is_empty() || clean == entry.title {
+    let clean = writable_title(title)?;
+    if clean == entry.title {
         return None;
     }
     let mut lines = copy_lines(&scan);
@@ -1116,7 +1589,7 @@ pub fn retitle_entry(text: &str, i: usize, title: &str) -> Option<IndexEdit> {
     lines[entry.line].text = format!(
         "{}{}{}",
         &own[..entry.label_from],
-        escape_label(clean),
+        escape_label(&clean),
         &own[entry.label_to..]
     );
     finish(&scan, lines, Some(entry.line))
@@ -1125,142 +1598,51 @@ pub fn retitle_entry(text: &str, i: usize, title: &str) -> Option<IndexEdit> {
 pub fn relink_entry(text: &str, i: usize, href: &str) -> Option<IndexEdit> {
     let scan = scan_index(text);
     let entry = scan.entries.get(i)?;
-    let raw = &entry.href;
-    let lead_ws = raw.bytes().take_while(|b| b.is_ascii_whitespace()).count();
-    let ws = &raw[..lead_ws];
-    let after_ws = &raw[lead_ws..];
-    let (target_tok, rest) = if let Some(inner) = after_ws.strip_prefix('<') {
-        if let Some(gt) = inner.find('>') {
-            (&after_ws[..gt + 2], &inner[gt + 1..])
-        } else {
-            ("", after_ws)
-        }
-    } else {
-        let tok_len = after_ws.bytes().take_while(|b| !b.is_ascii_whitespace()).count();
-        (&after_ws[..tok_len], &after_ws[tok_len..])
-    };
-    let replacement = if target_tok.starts_with('<') {
-        let decoded = treeops::percent_decode(href).unwrap_or_else(|| href.to_string());
-        format!("<{decoded}>")
+    // In angle brackets a space may stand as it is; the rest keeps the form
+    // the writer of addresses gave it.
+    let replacement = if entry.address.angle {
+        format!("<{}>", href.replace("%20", " "))
     } else {
         href.to_string()
     };
     let mut lines = copy_lines(&scan);
     let own = &lines[entry.line].text;
-    lines[entry.line].text = format!(
-        "{}{}{}{}{}",
-        &own[..entry.href_from],
-        ws,
-        replacement,
-        rest,
-        &own[entry.href_to..]
-    );
+    lines[entry.line].text = format!("{}{replacement}{}", &own[..entry.address.from], &own[entry.address.to..]);
     finish(&scan, lines, Some(entry.line))
 }
 
 pub fn comment_blocks(scan: &IndexScan) -> Vec<CommentBlock> {
-    let lines = &scan.lines;
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    if lines.len() > 1 && scan.skip[0] && lines[0].text.trim_end_matches([' ', '\t']) == "---" {
-        i = 1;
-        while i < lines.len() {
-            let t = lines[i].text.trim_end_matches([' ', '\t']);
-            if t == "---" || t == "..." {
-                break;
-            }
-            i += 1;
-        }
-        i += 1;
-    }
-    let mut fence: Option<(char, usize)> = None;
-    while i < lines.len() {
-        let text = &lines[i].text;
-        if let Some((fch, flen)) = fence {
-            if let Some((ch, len, rest)) = is_fence_open(text) {
-                if ch == fch && len >= flen && rest.trim().is_empty() {
-                    fence = None;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((ch, len, _)) = is_fence_open(text) {
-            fence = Some((ch, len));
-            i += 1;
-            continue;
-        }
-        let spaces = text.bytes().take_while(|&b| b == b' ').count();
-        if spaces > 3 || !text[spaces..].starts_with("<!--") {
-            i += 1;
-            continue;
-        }
-        let open_at = spaces;
-        let mut end = i;
-        if !text[open_at + 4..].contains("-->") {
-            end = i + 1;
-            while end < lines.len() && !lines[end].text.contains("-->") {
-                end += 1;
-            }
-            end = end.min(lines.len().saturating_sub(1));
-        }
-        let from = lines[i].start;
-        let to = line_end(scan, end);
-        out.push(CommentBlock {
-            from,
-            to,
-            text: scan.source[from..to].to_string(),
-        });
-        i = end + 1;
-    }
-    out
+    let parsed = parse_page(&scan.source, false, false);
+    parsed
+        .comments
+        .into_iter()
+        .filter_map(|r| {
+            let from = r.start;
+            let to = trim_trailing_eol(&scan.source, from, r.end);
+            (to > from).then(|| CommentBlock {
+                from,
+                to,
+                text: scan.source[from..to].to_string(),
+            })
+        })
+        .collect()
 }
 
 pub fn note_excerpt(text: &str, title: &str) -> String {
-    let mut body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // Strip leading frontmatter if present.
-    if let Some(after_open) = body.strip_prefix("---") {
-        let after_ws = after_open.trim_start_matches([' ', '\t']);
-        if let Some(rest) = after_ws.strip_prefix("\r\n").or_else(|| after_ws.strip_prefix('\n')) {
-            let mut off = body.len() - rest.len();
-            let mut found_end = None;
-            for seg in rest.split_inclusive('\n') {
-                let stripped = seg.trim_end_matches(['\r', '\n']).trim_end_matches([' ', '\t']);
-                off += seg.len();
-                if stripped == "---" || stripped == "..." {
-                    found_end = Some(off);
-                    break;
-                }
-            }
-            if let Some(end) = found_end {
-                body = &body[end..];
-            }
-        }
-    }
-
-    let mut fence = false;
-    let mut comment = false;
+    let body = behind_front(text);
+    let skipped = if body.contains(['`', '~', '\t']) || body.contains("<!--") || body.contains("    ") {
+        parse_body(body, 0, false, false).skipped
+    } else {
+        Vec::new()
+    };
     let mut heading: Option<String> = None;
 
-    for raw in body.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw).trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fence = !fence;
+    for (range, _) in line_ranges(body) {
+        if skipped.iter().any(|r| range.start < r.end && range.end > r.start) {
             continue;
         }
-        if comment {
-            if line.contains("-->") {
-                comment = false;
-            }
-            continue;
-        }
-        if fence || line.is_empty() {
-            continue;
-        }
-        if line.starts_with("<!--") {
-            if !line.contains("-->") {
-                comment = true;
-            }
+        let line = body[range].trim();
+        if line.is_empty() || line.starts_with("<!--") {
             continue;
         }
         if let Some(h) = parse_atx_heading(line) {
@@ -1451,7 +1833,7 @@ fn plain_text(text: &str) -> String {
     // 6. Restore protected code/math spans
     let s = restore_protected_spans(&s, &protected);
     // 7. Collapse whitespace
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    collapse_whitespace(&s)
 }
 
 const SENTINEL_START: char = '\u{FDD0}';
@@ -2090,6 +2472,51 @@ mod tests {
         assert!(folder_entry("sub/SUMMARY.md", |_| false));
         assert!(!folder_entry("a/b.md", |_| true));
         assert!(folder_entry("sub", |n| n == "sub"));
+        for site in ["https://x.org/a/", "https://x.org/SUMMARY.md", "#h", ""] {
+            assert!(!folder_entry(site, |_| true), "{site}");
+        }
+        // A backslash separates folders on Windows only.
+        assert_eq!(folder_entry(r"a%5C", |_| false), cfg!(windows));
+        assert_eq!(folder_entry(r"a%5CSUMMARY.md", |_| false), cfg!(windows));
+        assert_eq!(f(r"a%5Cb%5C"), cfg!(windows).then(|| ("a/b".into(), true)));
+    }
+
+    #[test]
+    fn the_address_of_an_entry_is_decoded_once() {
+        let address_of = |written: &str| {
+            let entry = scan_index(&format!("- [x]({written})\n")).entries.pop()?;
+            assert_eq!((entry.href.as_str(), &entry.address.target), (written, &LinkTarget::written(written)));
+            Some(entry.address.target.address)
+        };
+        for (written, address) in [
+            ("a&amp;b.md", "a&b.md"),
+            ("a&amp;amp;b.md", "a&amp;b.md"),
+            (r"a\&amp;b.md", "a&amp;b.md"),
+            ("<a b.md> \"t\"", "a b.md"),
+            ("a%20b.md#top 'x'", "a%20b.md#top"),
+            ("https://x.org/?a=1&amp;b=2", "https://x.org/?a=1&b=2"),
+            ("< a.pdf>", " a.pdf"),
+        ] {
+            assert_eq!(address_of(written).as_deref(), Some(address), "{written}");
+        }
+        // Markdown takes this for text, so it is no entry.
+        assert_eq!(address_of("My notes.md"), None);
+        assert!(is_local_href("<a b.md>"));
+        assert!(is_local_href("a&amp;b.md"));
+        assert!(!is_local_href("https&#58;//x.org"));
+    }
+
+    #[test]
+    fn a_new_address_in_angle_brackets_reads_as_the_file_it_was_written_for() {
+        for name in ["a&amp;b.md", "100%.md", "a%20b.md", "a#b.md", "a <b> (1).md", "a b.md"] {
+            let href = href_for(name, false);
+            for text in ["- [A](<Old name.md> \"tip\")\n", "- [A](old.md)\n"] {
+                let edited = relink_entry(text, 0, &href).unwrap().text;
+                assert_eq!(scan_index(&edited).entries[0].name.as_deref(), Some(name), "{edited}");
+            }
+        }
+        let angled = "- [A](<Old name.md>)\n";
+        assert_eq!(relink_entry(angled, 0, &href_for("a&amp;b.md", false)).unwrap().text, "- [A](<a%26amp;b.md>)\n");
     }
 
     fn sample_index() -> String {
@@ -2318,9 +2745,76 @@ mod tests {
         assert_eq!(titled.change.insert, " \\] 新");
         assert!(retitle_entry(&index, at(&index, "第二章"), "第二章").is_none());
         assert!(retitle_entry(&index, at(&index, "第二章"), "  ").is_none());
+        assert_eq!(retitle_entry("- [A](a.md)\n", 0, " B \r\n\tC  D ").unwrap().text, "- [B C D](a.md)\n");
         let angled = "- [A](<Old name.md> \"tip\") and more\n";
         assert_eq!(relink_entry(angled, 0, "New%20name.md").unwrap().text, "- [A](<New name.md> \"tip\") and more\n");
         assert_eq!(relink_entry(&index, at(&index, "附录 A"), "A2.md").unwrap().text, index.replace("(A.md)", "(A2.md)"));
+        // An escaped `>` ends no address, and the blanks around one stay.
+        let escaped = "- [A]( <a\\>b.md>  \"tip\" ) and more\n";
+        assert_eq!(relink_entry(escaped, 0, "New.md").unwrap().text, "- [A]( <New.md>  \"tip\" ) and more\n");
+    }
+
+    #[test]
+    fn writable_title_and_folder_match_three_states() {
+        assert_eq!(writable_title("  A \r\n\t B  "), Some("A B".to_string()));
+        assert_eq!(writable_title(" \t\r\n "), None);
+        assert_eq!(writable_title(" A "), Some("A".to_string()));
+
+        let single = FolderNames::new(["A.md", "b.md"]);
+        assert_eq!(single.resolve("A.md"), FolderMatch::One(0));
+        assert_eq!(single.resolve("a.md"), FolderMatch::One(0));
+        assert_eq!(single.resolve("c.md"), FolderMatch::None);
+
+        let both = FolderNames::new(["A.md", "a.md"]);
+        assert_eq!(both.resolve("A.md"), FolderMatch::One(0));
+        assert_eq!(both.resolve("a.md"), FolderMatch::One(1));
+        assert_eq!(both.resolve("A.MD"), FolderMatch::Ambiguous);
+        assert_eq!(both.find("A.MD"), None);
+
+        let cr = "- [A](a.md)\r- [B](b.md)\r";
+        assert_eq!(crate::properties::line_byte_range(cr, 0).map(|r| &cr[r]), Some("- [A](a.md)"));
+        assert_eq!(crate::properties::line_byte_range(cr, 1).map(|r| &cr[r]), Some("- [B](b.md)"));
+        assert_eq!(crate::properties::line_byte_range(cr, 2).map(|r| &cr[r]), Some(""));
+        assert_eq!(crate::properties::line_byte_range(cr, 3), None);
+        let bom_cr = "\u{feff}- [A](a.md)\r- [B](b.md)";
+        assert_eq!(crate::properties::line_byte_range(bom_cr, 0).map(|r| &bom_cr[r]), Some("- [A](a.md)"));
+        assert_eq!(crate::properties::line_byte_range(bom_cr, 1).map(|r| &bom_cr[r]), Some("- [B](b.md)"));
+    }
+
+    #[test]
+    fn same_entry_follows_sections_by_heading_and_refuses_ambiguity() {
+        let sec_a = "## 甲\n- [X](https://x) 甲的说明\n\n";
+        let sec_b = "## 乙\n- [X](https://x) 乙的说明\n\n";
+        let before = scan_index(&format!("{sec_a}{sec_b}"));
+        let swapped = scan_index(&format!("{sec_b}{sec_a}"));
+        assert_eq!(same_entry(&before, 0, &swapped), Some(1));
+        assert_eq!(same_entry(&before, 1, &swapped), Some(0));
+
+        // Same headings above equal entries cannot be told apart.
+        let same_h_a = "## 节\n- [X](https://x) 甲\n\n";
+        let same_h_b = "## 节\n- [X](https://x) 乙\n\n";
+        let sh_before = scan_index(&format!("{same_h_a}{same_h_b}"));
+        let sh_swapped = scan_index(&format!("{same_h_b}{same_h_a}"));
+        assert_eq!(same_entry(&sh_before, 0, &sh_swapped), None);
+
+        // No headings above equal entries cannot be told apart.
+        let no_h_a = "- [X](https://x) 甲\n\n";
+        let no_h_b = "- [X](https://x) 乙\n\n";
+        let nh_before = scan_index(&format!("{no_h_a}{no_h_b}"));
+        let nh_swapped = scan_index(&format!("{no_h_b}{no_h_a}"));
+        assert_eq!(same_entry(&nh_before, 0, &nh_swapped), None);
+
+        // Nested headings distinguish sections sharing the same inner heading.
+        let nested_a = "# 一\n## 节\n- [X](https://x)\n\n";
+        let nested_b = "# 二\n## 节\n- [X](https://x)\n\n";
+        let n_before = scan_index(&format!("{nested_a}{nested_b}"));
+        let n_swapped = scan_index(&format!("{nested_b}{nested_a}"));
+        assert_eq!(same_entry(&n_before, 0, &n_swapped), Some(1));
+        assert_eq!(same_entry(&n_before, 1, &n_swapped), Some(0));
+
+        // Renaming the heading above makes the match uncertain.
+        let renamed_h = scan_index(&format!("## 丙\n- [X](https://x) 甲的说明\n\n{sec_b}"));
+        assert_eq!(same_entry(&before, 0, &renamed_h), None);
     }
 
     #[test]
@@ -2561,5 +3055,15 @@ mod tests {
                 ("After", Some("After.md")),
             ]
         );
+    }
+
+    #[test]
+    fn contents_and_excerpt_leave_front_matter_out_and_rules_in() {
+        for (note, _, inner) in crate::properties::front_samples() {
+            let scan = scan_index(&note);
+            assert_eq!(scan.entries.iter().any(|e| e.title == "In"), inner, "{note:?}");
+            assert_eq!(comment_blocks(&scan).len(), usize::from(inner), "{note:?}");
+            assert_eq!(note_excerpt(&note, "").contains("Front"), inner, "{note:?}");
+        }
     }
 }

@@ -24,7 +24,9 @@ use gpui::{
     AnyElement, App, Context, Entity, EntityId, FocusHandle, ListAlignment, ListState, MouseButton,
     SharedString, Subscription, WeakEntity, Window, div, list, px,
 };
+use marklore_core::index_list::{FolderNames, IndexListEntry, scan_index};
 use marklore_core::library;
+use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
 
 use crate::editor::OpenDisposition;
@@ -84,46 +86,11 @@ fn lower(p: &Path) -> String {
     crate::ai_settings::plain(p).replace('\\', "/").to_lowercase()
 }
 
-fn note_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd", ".txt"].iter().any(|e| lower.ends_with(e))
-}
-
-fn title_for(name: &str) -> String {
-    for ext in [".md", ".markdown", ".mdown", ".mkd", ".txt"] {
-        if name.len() > ext.len() && name.to_lowercase().ends_with(ext) {
-            return name[..name.len() - ext.len()].to_string();
-        }
-    }
-    name.to_string()
-}
-
-/// A link of an index that goes deeper than a direct child ("a/b.md"):
-/// its path under the folder; None for a site, an anchor or a way out.
-fn deeper_path(folder: &Path, href: &str) -> Option<PathBuf> {
-    let trimmed = href.trim();
-    let target = match trimmed.strip_prefix('<') {
-        Some(rest) => rest.split('>').next()?,
-        None => trimmed.split_whitespace().next()?,
-    };
-    let target = target.split(['#', '?']).next()?;
-    if target.is_empty() || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    if let Some(colon) = target.find(':') {
-        let scheme = &target[..colon];
-        if scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-        {
-            return None;
-        }
-    }
-    let decoded = treeops::percent_decode(target).unwrap_or_else(|| target.to_string());
-    let parts: Vec<&str> = decoded.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    if parts.is_empty() || parts.contains(&"..") || !note_name(parts[parts.len() - 1]) {
-        return None;
-    }
-    Some(parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
+/// The note under `folder` that a link of its index names, as the link spells it;
+/// None for a site, an anchor, a folder or a way out.
+fn spelled_note(folder: &Path, target: &LinkTarget) -> Option<PathBuf> {
+    let parts = target.parts()?;
+    treeops::is_markdown_path(parts.last()?).then(|| parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +104,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     let entries = library::list(folder, folder)?;
     let items: Vec<&library::Entry> = entries
         .iter()
-        .filter(|e| !treeops::is_index_name(&e.name) && (e.directory || note_name(&e.name)))
+        .filter(|e| !treeops::is_index_name(&e.name) && (e.directory || treeops::is_markdown_path(&e.name)))
         .collect();
     let as_node = |e: &library::Entry, title: Option<&str>| {
         let title = title.filter(|t| !t.trim().is_empty()).map(str::to_string);
@@ -146,44 +113,33 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             // never by the entry text that lists it.
             Node { kind: Kind::Folder(e.path.clone()), title: e.label.clone(), children: Vec::new(), page_count: e.page_count }
         } else {
-            let own = if e.label != e.name { e.label.clone() } else { title_for(&e.name) };
+            let own = if e.label != e.name { e.label.clone() } else { treeops::base_name(&e.name).to_string() };
             Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new(), page_count: None }
         }
     };
-    let by_name: HashMap<String, usize> = items.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
+    let names = FolderNames::new(items.iter().map(|e| e.name.as_str()));
     let mut listed = vec![false; items.len()];
     let mut rows = Vec::new();
-    let text = treeops::find_index_file(folder).and_then(|p| std::fs::read_to_string(p).ok());
+    let text = treeops::find_index_file(folder).and_then(|p| library::read_text_capped(&p).ok());
     let heading = text
         .as_deref()
         .and_then(treeops::leading_heading)
         .map(|h| h.title)
         .filter(|t| !t.trim().is_empty());
     if let Some(text) = &text {
-        let index = treeops::parse_index(text);
-        let mut children: Vec<Vec<usize>> = vec![Vec::new(); index.entries.len()];
-        let mut roots = Vec::new();
-        for (i, e) in index.entries.iter().enumerate() {
-            match e.parent {
-                Some(p) => children[p].push(i),
-                None => roots.push(i),
-            }
-        }
+        let entries = scan_index(text).entries;
         fn build(
-            i: usize, index: &treeops::ParsedIndex, children: &[Vec<usize>], folder: &Path,
-            items: &[&library::Entry], by_name: &HashMap<String, usize>, listed: &mut [bool],
+            entry: &IndexListEntry, entries: &[IndexListEntry], folder: &Path,
+            items: &[&library::Entry], names: &FolderNames, listed: &mut [bool],
             as_node: &dyn Fn(&library::Entry, Option<&str>) -> Node,
         ) -> Node {
-            let entry = &index.entries[i];
-            let kids: Vec<Node> = children[i]
+            let kids: Vec<Node> = entry.children
                 .iter()
-                .map(|&c| build(c, index, children, folder, items, by_name, listed, as_node))
+                .map(|&c| build(&entries[c], entries, folder, items, names, listed, as_node))
                 .collect();
-            let title = unescape(&entry.text);
-            let hit = treeops::child_name(&entry.href).and_then(|n| by_name.get(&n.to_lowercase()).copied());
-            if let Some(ix) = hit {
+            if let Some(ix) = entry.name.as_deref().and_then(|name| names.find(name)) {
                 listed[ix] = true;
-                let mut node = as_node(items[ix], Some(&title));
+                let mut node = as_node(items[ix], Some(&entry.title));
                 node.children = kids;
                 return node;
             }
@@ -192,20 +148,26 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             if let Some((dir, name, page_count)) = library::linked_folder_with_count(folder, &entry.href) {
                 return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
-            match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
-                Some(path) => {
-                    let kind = if path.strip_prefix(folder).is_ok_and(|rel| library::resolve(folder, rel).is_ok()) {
-                        Kind::Note(path)
-                    } else {
-                        Kind::LinkedNote(path)
-                    };
-                    Node { kind, title, children: kids, page_count: None }
+            let title = entry.title.clone();
+            let resolved = spelled_note(folder, &entry.address.target).and_then(|spelled| {
+                if let Some(real) = library::resolve_path_on_disk(Some(folder), &spelled)
+                    .one()
+                    .filter(|p| p.is_file())
+                {
+                    return Some(Kind::Note(real));
                 }
+                if spelled.is_file() {
+                    return Some(Kind::LinkedNote(spelled));
+                }
+                None
+            });
+            match resolved {
+                Some(kind) => Node { kind, title, children: kids, page_count: None },
                 None => Node { kind: Kind::Missing, title, children: kids, page_count: None },
             }
         }
-        for i in roots {
-            rows.push(build(i, &index, &children, folder, &items, &by_name, &mut listed, &as_node));
+        for root in entries.iter().filter(|e| e.parent.is_none()) {
+            rows.push(build(root, &entries, folder, &items, &names, &mut listed, &as_node));
         }
     }
     // `library::list` already puts folders first, then names in order.
@@ -222,25 +184,6 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
 #[cfg(test)]
 pub(crate) fn folder_rows(folder: &Path) -> std::io::Result<Vec<Node>> {
     folder_data(folder).map(|d| d.rows)
-}
-
-fn unescape(label: &str) -> String {
-    let mut out = String::with_capacity(label.len());
-    let mut chars = label.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(n @ ('\\' | '[' | ']')) => out.push(n),
-                Some(n) => {
-                    out.push('\\');
-                    out.push(n);
-                }
-                None => out.push('\\'),
-            },
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 enum Loaded {
@@ -553,7 +496,7 @@ fn folds_path() -> PathBuf {
 
 fn node_target(node: &Node) -> Option<String> {
     match &node.kind {
-        Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) => Some(lower(p)),
+        Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) => Some(library::exact_path_key(p)),
         Kind::Missing | Kind::Group => None,
     }
 }
@@ -633,7 +576,7 @@ fn flatten_subtree(
         Kind::Group => node.children.len(),
         Kind::Folder(ref folder) => {
             let own = merged.as_ref().map(|rows| count_descendants(rows) - nested);
-            indexrow::closed_count(nested, own, node.page_count, &lower(folder), &listed)
+            indexrow::closed_count(nested, own, node.page_count, &library::exact_path_key(folder), &listed)
         }
         Kind::Note(_) | Kind::LinkedNote(_) => nested,
         Kind::Missing => 0,
@@ -1996,6 +1939,58 @@ mod tests {
         dir
     }
 
+    /// The names of `marklore-core`'s table of notes, linked below the folder.
+    #[test]
+    fn note_names() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-names-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            std::fs::write(dir.path().join("a").join(row[0]), "x\n").unwrap();
+            std::fs::write(dir.path().join("_目录.md"), format!("- [x](a/{})\n", row[0])).unwrap();
+            let rows = folder_data(dir.path()).unwrap().rows;
+            assert_eq!(matches!(rows[0].kind, Kind::Note(_)), row[1] == "yes", "{}", row[0]);
+        }
+    }
+
+    include!("../../marklore-core/tests/fixtures/rules/hold.rs");
+
+    /// The index texts of `marklore-core`'s table, in a folder that holds what
+    /// they list, show every entry at its level under its title.
+    #[test]
+    fn index_entries() {
+        fn shown(rows: &[Node], depth: usize, out: &mut Vec<(usize, String)>) {
+            for row in rows.iter().filter(|row| row.kind != Kind::Group) {
+                out.push((depth, row.title.clone()));
+                shown(&row.children, depth + 1, out);
+            }
+        }
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/index-entries.tsv");
+        for row in table.lines().skip(1) {
+            let [what, text, entries, _, others] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("{row}") };
+            let text = text.replace('␊', "\n").replace('␍', "\r").replace('␉', "\t").replace("<BOM>", "\u{feff}");
+            let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-entries-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(dir.path());
+            std::fs::create_dir_all(dir.path().join("a").join("b")).unwrap();
+            std::fs::write(dir.path().join("_目录.md"), text).unwrap();
+            let mut want = Vec::new();
+            let mut names = Vec::new();
+            for entry in entries.split(" | ") {
+                let [depth, name, title] = entry.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("{entry}") };
+                want.push((depth.parse::<usize>().unwrap(), title.to_string()));
+                names.push(name);
+            }
+            let names = names.into_iter().filter(|name| !name.is_empty());
+            if hold(dir.path(), names.chain(others.split(" | "))) {
+                let mut got = Vec::new();
+                shown(&folder_data(dir.path()).unwrap().rows, 0, &mut got);
+                assert_eq!(got, want, "{what}");
+            }
+        }
+    }
+
     #[test]
     fn rows_follow_the_index_then_the_unlisted_group() {
         let dir = fixture("index");
@@ -2012,6 +2007,25 @@ mod tests {
         assert_eq!(rows[3].kind, Kind::Missing);
         assert_eq!(rows[4].kind, Kind::Group);
         assert_eq!(rows[4].children.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Extra page"]);
+    }
+
+    #[test]
+    fn merge_folder_children_keeps_both_case_distinct_files() {
+        let a_upper = Node {
+            kind: Kind::Note(PathBuf::from("/kb/sub/A.md")),
+            title: "Upper".into(),
+            children: Vec::new(),
+            page_count: None,
+        };
+        let a_lower = Node {
+            kind: Kind::Note(PathBuf::from("/kb/sub/a.md")),
+            title: "Lower".into(),
+            children: Vec::new(),
+            page_count: None,
+        };
+        let listed = HashSet::from([library::exact_path_key(Path::new("/kb/sub/A.md"))]);
+        let merged = merge_folder_children(&[], &[a_upper, a_lower.clone()], &listed);
+        assert_eq!(merged, vec![a_lower]);
     }
 
     #[test]
@@ -2136,12 +2150,13 @@ mod tests {
     #[test]
     fn deeper_paths_stay_inside() {
         let f = Path::new("F");
-        assert_eq!(deeper_path(f, "a/b.md"), Some(PathBuf::from("F").join("a").join("b.md")));
-        assert_eq!(deeper_path(f, "<a b/c.md>"), Some(PathBuf::from("F").join("a b").join("c.md")));
-        assert_eq!(deeper_path(f, "../x.md"), None);
-        assert_eq!(deeper_path(f, "https://x.org/a.md"), None);
-        assert_eq!(deeper_path(f, "/a.md"), None);
-        assert_eq!(deeper_path(f, "a/b"), None);
+        let deep = |href: &str| spelled_note(f, &LinkTarget::written(href));
+        assert_eq!(deep("a/b.md"), Some(PathBuf::from("F").join("a").join("b.md")));
+        assert_eq!(deep("<a b/c.md>"), Some(PathBuf::from("F").join("a b").join("c.md")));
+        assert_eq!(deep("../x.md"), None);
+        assert_eq!(deep("https://x.org/a.md"), None);
+        assert_eq!(deep("/a.md"), None);
+        assert_eq!(deep("a/b"), None);
     }
 
     #[test]
@@ -2543,7 +2558,7 @@ mod tests {
             let mut s = Shell::new(None, Default::default(), style, "test-contents", 18, settings, w, cx);
             s.sidebar_visible = true;
             let mut tree = crate::tree::Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });
@@ -2982,7 +2997,7 @@ mod tests {
             let mut roots = LibraryRoots::default();
             roots.add(lib);
             let mut tree = crate::tree::Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });
@@ -3546,7 +3561,7 @@ mod tests {
             let x3 = f32::from(b.rows.get("Child1").expect("L3 painted").origin.x);
             let x4 = f32::from(b.rows.get("Deep1").expect("L4 painted").origin.x);
             use crate::shell_style::sidebar;
-            let step = sidebar::STEP + sidebar::GUIDE;
+            let step = crate::indexrow::indent_px(1);
             assert!(((x2 - x1) - step).abs() < 0.5);
             assert!(((x3 - x2) - step).abs() < 0.5);
             assert!(((x4 - x3) - step).abs() < 0.5);

@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::backlinks::{has_uri_scheme, join_split, split_str_path as split_path};
+use crate::backlinks::{SplitPath, join_split, split_str_path as split_path};
 use crate::backups;
 use crate::i18n::{t, tf};
+use crate::index_list::{self, FolderNames, has_short_extension, scan_index};
 use crate::library;
+use crate::linktarget::LinkTarget;
 use super::*;
 
 // ---- Unify names, unlisted notes, and index repair ----
@@ -39,21 +41,11 @@ pub struct UnifyPlan {
     pub folder: PathBuf,
     pub notes: Vec<UnifyChange>,
     pub skipped: Vec<SkippedNote>,
+    pub unchecked: Vec<PathBuf>,
 }
 
 pub(super) fn is_skipped_dir_name(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "node_modules" | "__pycache__" | "site-packages")
-}
-
-pub(super) fn is_unify_note_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            ["md", "markdown", "mdown", "mkd"]
-                .iter()
-                .any(|k| ext.eq_ignore_ascii_case(k))
-        })
 }
 
 pub(super) fn is_numbered_form(item_name: &str, base: &str, ext: &str) -> bool {
@@ -136,6 +128,12 @@ pub fn plan_unify(
 
     let mut notes = Vec::new();
     let mut skipped = Vec::new();
+    let mut unchecked = Vec::new();
+    let mut read = |path: &Path| {
+        library::read_text_capped(path)
+            .inspect_err(|_| push_unchecked(&mut unchecked, path))
+            .ok()
+    };
     for dir in folders {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         let mut items: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
@@ -153,16 +151,17 @@ pub fn plan_unify(
             .filter(|(_, _, meta)| meta.is_file() && !library::link(meta))
             .map(|(name, _, _)| name.as_str())
             .collect();
-        let parsed = find_index_name(&regular_names)
-            .and_then(|idx_name| read_tree_text(&dir.join(idx_name)).ok())
-            .map(|text| parse_index(&text));
+        let entries = find_index_name(&regular_names)
+            .and_then(|idx_name| read(&dir.join(idx_name)))
+            .map_or(Vec::new(), |text| scan_index(&text).entries);
+        let in_folder = FolderNames::new(names.iter().copied());
 
         let folder_len = crate::paths::strip_verbatim_prefix(&dir.to_string_lossy()).encode_utf16().count();
         for (name, file, meta) in &items {
             if library::link(meta)
                 || !meta.is_file()
                 || name.starts_with('.')
-                || !is_unify_note_name(name)
+                || !is_note_file(name)
                 || is_index_name(name)
             {
                 continue;
@@ -176,10 +175,10 @@ pub fn plan_unify(
                 skipped.push(SkippedNote { path: file.clone(), name: name.clone() });
                 continue;
             }
-            let Ok(text) = read_tree_text(file) else { continue };
+            let Some(text) = read(file) else { continue };
             let head = leading_heading(&text);
-            let entry = parsed.as_ref().and_then(|p| entry_of(p, name).map(|ix| &p.entries[ix]));
-            let entry_text = entry.map(|e| unescape_index_title(&e.text).trim().to_string());
+            let entry = in_folder.entry_of(&entries, name);
+            let entry_text = entry.map(|e| entries[e].title.trim().to_string());
             let title = if let Some(h) = &head {
                 h.title.clone()
             } else {
@@ -248,7 +247,7 @@ pub fn plan_unify(
         }
     }
 
-    Ok(UnifyPlan { folder: root_folder, notes, skipped })
+    Ok(UnifyPlan { folder: root_folder, notes, skipped, unchecked })
 }
 
 /// Applies `plan_unify` in one undoable batch (`desktop/files.mjs::unifyNames` + `note-moves.mjs`).
@@ -301,7 +300,7 @@ pub(super) fn execute_unify_with_undo_hook(
         return Ok((
             OpOutcome {
                 target_path: plan.folder,
-                case_twins: CaseTwins::default(),
+                case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
                 rewritten_paths: Vec::new(),
                 rewritten_count: 0,
@@ -310,12 +309,12 @@ pub(super) fn execute_unify_with_undo_hook(
                 undo: None,
                 notices: Vec::new(),
                 failed: Vec::new(),
+                unchecked: unchecked_names(root, &plan.unchecked),
             },
             0,
         ));
     }
 
-    prepare_backups(backups)?;
     let all_notes = collect_all_notes(root);
 
     let planned_moves: Vec<(PathBuf, PathBuf)> = plan
@@ -327,6 +326,8 @@ pub(super) fn execute_unify_with_undo_hook(
         .iter()
         .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
         .collect();
+
+    let twins = CaseTwins::read_present(planned_moves.iter().map(|(from, _)| from));
 
     let mut folder_order: Vec<PathBuf> = Vec::new();
     let mut by_folder: HashMap<PathBuf, Vec<&UnifyChange>> = HashMap::new();
@@ -342,6 +343,7 @@ pub(super) fn execute_unify_with_undo_hook(
 
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
+    let mut unchecked = plan.unchecked;
     for change in &plan.notes {
         if change.heading.is_none() && change.front.is_none() {
             continue;
@@ -359,7 +361,7 @@ pub(super) fn execute_unify_with_undo_hook(
             now_path,
             None,
             false,
-            false,
+            &mut unchecked,
             |t| set_note_name(t, heading.as_deref(), Some(&title), has_heading),
         )?;
     }
@@ -367,15 +369,22 @@ pub(super) fn execute_unify_with_undo_hook(
     for dir in &folder_order {
         let Some(idx_path) = find_index_file(dir) else { continue };
         let changes = &by_folder[dir];
+        let on_disk: Vec<String> = fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        let in_folder = FolderNames::new(on_disk.iter().map(String::as_str));
         let apply_ops = |text: &str| -> Option<String> {
             let mut cur = text.to_string();
             for change in changes {
                 let next = if let Some(to) = &change.to {
-                    rename_in_index(&cur, &change.name, to, Some(&change.title))
+                    rename_in_index(&cur, dir, &change.name, to, &twins, Some(&change.title))
                 } else {
-                    let parsed = parse_index(&cur);
-                    entry_of(&parsed, &change.name)
-                        .and_then(|ix| retitle_entry_line(&cur, parsed.entries[ix].line, &change.title))
+                    in_folder
+                        .entry_of(&scan_index(&cur).entries, &change.name)
+                        .and_then(|entry| index_list::retitle_entry(&cur, entry, &change.title))
+                        .map(|edit| edit.text)
                 };
                 if let Some(next) = next {
                     cur = next;
@@ -395,17 +404,20 @@ pub(super) fn execute_unify_with_undo_hook(
                 idx_path.clone(),
                 None,
                 false,
-                true,
+                &mut unchecked,
                 apply_ops,
             )?;
         }
     }
 
     if !moves_str.is_empty() {
-        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?;
+        prepare_move_link_rewrites(all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes, &mut unchecked)?;
     }
+    let unchecked = unchecked_names(root, &unchecked);
 
     let draft_patches = finalize_draft_patches(draft_map);
+    validate_rewrites(&disk_writes, &draft_patches)?;
+    prepare_backups(backups)?;
 
     let mut draft_undos = build_draft_undos(&draft_patches, &planned_moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
@@ -464,7 +476,7 @@ pub(super) fn execute_unify_with_undo_hook(
     Ok((
         OpOutcome {
             target_path: plan.folder,
-            case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
+            case_twins: twins,
             moves,
             rewritten_paths: applied.rewritten_paths,
             rewritten_count: applied.link_count + applied.other_count,
@@ -473,62 +485,18 @@ pub(super) fn execute_unify_with_undo_hook(
             undo,
             notices,
             failed: applied.failed,
+            unchecked,
         },
         changed_notes,
     ))
 }
 
-pub(super) fn strip_href_token(raw: &str) -> (String, bool) {
-    let trimmed = raw.trim();
-    let (token, is_angle) = if let Some(rest) = trimmed.strip_prefix('<') {
-        if let Some(end) = rest.find('>') {
-            (format!("<{}>", &rest[..end]), true)
-        } else {
-            (trimmed.split_whitespace().next().unwrap_or("").to_string(), false)
-        }
-    } else {
-        (trimmed.split_whitespace().next().unwrap_or("").to_string(), false)
-    };
-    let bare = if is_angle {
-        &token[1..token.len() - 1]
-    } else {
-        token.as_str()
-    };
-    let before_frag = bare.split(['#', '?']).next().unwrap_or("");
-    let is_folder = before_frag.ends_with(['/', '\\']);
-    (token, is_folder)
-}
-
-pub(super) fn resolve_index_link_target(href: &str, index_file: &str) -> Option<String> {
-    let (token, _) = strip_href_token(href);
-    let (_, target, _) = parse_destination(&token);
-    if target.is_empty() || has_uri_scheme(target) || target.starts_with(['\\', '/']) {
-        return None;
-    }
-    let plain = unescape_md_punct(target);
-    let decoded = percent_decode(&plain)?;
-    let dir = dir_of(index_file);
-    Some(join_split(&split_path(&format!("{}/{decoded}", join_split(&dir)))))
-}
-
-pub(super) fn has_short_ext(name: &str) -> bool {
-    let Some(dot) = name.rfind('.') else {
-        return false;
-    };
-    let ext = &name[dot + 1..];
-    !ext.is_empty()
-        && ext.len() <= 8
-        && ext.as_bytes()[0].is_ascii_alphabetic()
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+fn resolve_index_link_target(link: &LinkTarget, index_file: &str) -> Option<String> {
+    link.split(&split_path(index_file)).map(|sp| join_split(&sp))
 }
 
 /// Markdown notes in `folder` not listed in its index (`desktop/note-repair.mjs`).
 pub fn unlisted_notes(folder: &Path, index_text: &str) -> Vec<PathBuf> {
-    let listed: HashSet<String> = parse_index(index_text)
-        .entries
-        .iter()
-        .filter_map(|e| child_name(&e.href).map(|n| n.to_lowercase()))
-        .collect();
     let Ok(rd) = fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -539,13 +507,16 @@ pub fn unlisted_notes(folder: &Path, index_text: &str) -> Vec<PathBuf> {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
-        if library::link(&meta) || !meta.is_file() || listed.contains(&name.to_lowercase()) {
+        if library::link(&meta) || !meta.is_file() {
             continue;
         }
         names.push(name);
     }
     names.sort_by(|a, b| library::name_order(a, b));
-    names.into_iter().map(|n| folder.join(n)).collect()
+    let in_folder = FolderNames::new(names.iter().map(String::as_str));
+    let entries = scan_index(index_text).entries;
+    let listed: HashSet<usize> = entries.iter().filter_map(|e| in_folder.find(e.name.as_deref()?)).collect();
+    (0..names.len()).filter(|i| !listed.contains(i)).map(|i| folder.join(&names[i])).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,29 +528,29 @@ pub struct CheckableEntry {
     pub target: String,
 }
 
-/// Entries in a folder index that can be missing (`desktop/folder-index.mjs::checkableEntries`).
+/// Entries in a folder index that can be missing (`desktop/folder-index.mjs::checkableEntries`),
+/// of those spelled alike the first.
 pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for entry in parse_index(text).entries {
-        let (_, is_folder) = strip_href_token(&entry.href);
-        let name = child_name(&entry.href);
-        let Some(target) = resolve_index_link_target(&entry.href, index_file) else {
+    for entry in scan_index(text).entries {
+        let is_folder = index_list::folder_entry(&entry.href, |_| false);
+        let Some(target) = resolve_index_link_target(&entry.address.target, index_file) else {
             continue;
         };
-        let kept = if let Some(ref child) = name {
-            is_markdown_path(child) || is_folder || !has_short_ext(child)
+        let kept = if let Some(ref child) = entry.name {
+            is_markdown_path(child) || is_folder || !has_short_extension(child)
         } else {
             is_markdown_path(&target)
         };
-        if !kept || !seen.insert(path_key(&target)) {
+        if !kept || !seen.insert(target.clone()) {
             continue;
         }
         out.push(CheckableEntry {
             line: entry.line,
-            title: unescape_index_title(&entry.text),
+            title: entry.title,
             href: entry.href,
-            name,
+            name: entry.name,
             target,
         });
     }
@@ -595,31 +566,60 @@ pub struct MissingIndexEntry {
     pub target: PathBuf,
 }
 
-/// Index entries whose note or folder does not exist on disk (`desktop/files.mjs::missingEntries`).
-pub fn missing_index_entries(folder: &Path, index_file: &Path, text: &str) -> Vec<MissingIndexEntry> {
-    let index_str = index_file.to_string_lossy().into_owned();
+/// The `checkable_entries` of `folder`'s index, each with the file or folder
+/// it means, once however many mean it: the one its folder lists, else what
+/// the entry spells. Missing entries are deduplicated by their parent folder's
+/// identity on disk (or normalized Windows drive path) and exact last name.
+pub(crate) fn checked_targets(folder: &Path, index_file: &Path, text: &str) -> Vec<(CheckableEntry, PathBuf)> {
+    let mut folders = Listings::default();
+    let mut seen_present: HashSet<String> = HashSet::new();
+    let mut seen_missing: Vec<(SplitPath, String)> = Vec::new();
     let mut out = Vec::new();
-    for item in checkable_entries(text, &index_str) {
-        let where_path = match &item.name {
+    for item in checkable_entries(text, &index_file.to_string_lossy()) {
+        let spelled = match &item.name {
             Some(name) => folder.join(name),
             None => index_target_path(&item.target),
         };
-        if fs::symlink_metadata(&where_path).is_ok() {
-            continue;
+        match library::resolve_path_on_disk_in(&mut folders, None, &spelled) {
+            crate::index_list::FolderMatch::One(real) => {
+                if seen_present.insert(library::exact_path_key(&real)) {
+                    out.push((item, real));
+                }
+            }
+            crate::index_list::FolderMatch::None | crate::index_list::FolderMatch::Ambiguous => {
+                let sp = split_path(&spelled.to_string_lossy());
+                let name = sp.parts.last().cloned().unwrap_or_default();
+                let parent_sp = index_text::parent_split(&sp);
+                let dup = seen_missing.iter().any(|(other_parent, other_name)| {
+                    other_name == &name
+                        && index_text::same_missing_parent(&mut folders, &parent_sp, other_parent)
+                });
+                if !dup {
+                    seen_missing.push((parent_sp, name));
+                    out.push((item, spelled));
+                }
+            }
         }
-        let name = item.name.unwrap_or_else(|| file_label(&where_path));
-        out.push(MissingIndexEntry {
-            line: item.line,
-            title: item.title,
-            href: item.href,
-            name,
-            target: where_path,
-        });
     }
     out
 }
 
-pub(super) fn index_target_path(target: &str) -> PathBuf {
+/// Index entries whose note or folder does not exist on disk (`desktop/files.mjs::missingEntries`).
+pub fn missing_index_entries(folder: &Path, index_file: &Path, text: &str) -> Vec<MissingIndexEntry> {
+    checked_targets(folder, index_file, text)
+        .into_iter()
+        .filter(|(_, target)| !library::index_link_present(target))
+        .map(|(item, target)| MissingIndexEntry {
+            line: item.line,
+            title: item.title,
+            href: item.href,
+            name: item.name.unwrap_or_else(|| file_label(&target)),
+            target,
+        })
+        .collect()
+}
+
+pub(crate) fn index_target_path(target: &str) -> PathBuf {
     // Verbatim Windows paths do not accept the slashes used by link resolution.
     if cfg!(windows) {
         PathBuf::from(target.replace('/', "\\"))
@@ -715,13 +715,28 @@ pub(super) fn relocate_index_text(
     let idx_dir = path_key(&join_split(&dir_of(&idx_s)));
     let in_folder = path_key(&join_split(&dir_of(&to_s))) == idx_dir
         && path_key(&join_split(&dir_of(target_str))) == idx_dir;
-    if in_folder {
+    // The entry names a file that is gone, whatever stands beside it; one that
+    // is spelled otherwise names another.
+    let (note, missing) = (split_path(&idx_s), split_path(target_str));
+    let twins = scan_index(text)
+        .entries
+        .iter()
+        .filter_map(|entry| entry.address.target.split(&note))
+        .filter(|to| *to != missing)
+        .fold(CaseTwins::read([target_str]), |twins, to| {
+            let path = PathBuf::from(join_split(&to));
+            match (path.parent(), to.parts.last()) {
+                (Some(folder), Some(name)) => twins.with(folder, name),
+                _ => twins,
+            }
+        });
+    if let Some(folder) = index_file.parent().filter(|_| in_folder) {
         let from_name = split_path(target_str).parts.pop().unwrap_or_default();
         let to_name = split_path(&to_s).parts.pop().unwrap_or_default();
-        rename_in_index(text, &from_name, &to_name, None)
+        rename_in_index(text, folder, &from_name, &to_name, &twins, None)
     } else {
         let moves = vec![(target_str.to_string(), to_s.into_owned())];
-        let res = rewrite_links(text, &idx_s, &idx_s, &moves, &[]);
+        let res = rewrite_links(text, &idx_s, &idx_s, &moves, &twins, &[]);
         (res.count > 0 && res.text != text).then_some(res.text)
     }
 }
@@ -739,7 +754,7 @@ pub fn apply_index_repair(
     let _lock = lock_tree_writes();
     tree_path_in_roots(roots, index_file)?;
     let idx_str = index_file.to_string_lossy().into_owned();
-    let target_str = resolve_index_link_target(href, &idx_str).ok_or_else(|| t("无效链接"))?;
+    let target_str = resolve_index_link_target(&LinkTarget::written(href), &idx_str).ok_or_else(|| t("无效链接"))?;
     let target_path = index_target_path(&target_str);
     let target_name = file_label(&target_path);
 
@@ -784,7 +799,7 @@ pub fn apply_index_repair(
         return Ok((
             OpOutcome {
                 target_path,
-                case_twins: CaseTwins::default(),
+                case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
                 rewritten_paths: Vec::new(),
                 rewritten_count: 0,
@@ -793,6 +808,7 @@ pub fn apply_index_repair(
                 undo: Some(undo),
                 notices: Vec::new(),
                 failed: Vec::new(),
+                unchecked: Vec::new(),
             },
             msg,
         ));
@@ -830,7 +846,7 @@ pub fn apply_index_repair(
         return Ok((
             OpOutcome {
                 target_path: index_file.to_path_buf(),
-                case_twins: CaseTwins::default(),
+                case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
                 rewritten_paths: Vec::new(),
                 rewritten_count: 0,
@@ -839,17 +855,18 @@ pub fn apply_index_repair(
                 undo: None,
                 notices: Vec::new(),
                 failed: Vec::new(),
+                unchecked: Vec::new(),
             },
             message,
         ));
     }
 
     prepare_backups(backups)?;
-    let write = rewrite_file_preserving_eol_bytes(index_file, backups, |t| change(t))?;
+    let write = rewrite_file_with(index_file, backups, change)?;
     let (rewritten_paths, rewritten_count, disk_rewrites, undo) = match write {
         Some((rec, before_b, after_b)) => {
             let mut rewrites = Vec::new();
-            if let (Ok(bs), Ok(as_)) = (String::from_utf8(before_b), String::from_utf8(after_b)) {
+            if let (Ok(bs), Ok(as_)) = (library::decode_note_bytes(before_b), library::decode_note_bytes(after_b)) {
                 rewrites.push((index_file.to_path_buf(), bs, as_));
             }
             (
@@ -867,7 +884,7 @@ pub fn apply_index_repair(
     Ok((
         OpOutcome {
             target_path: index_file.to_path_buf(),
-            case_twins: CaseTwins::default(),
+            case_twins: CaseTwins::read::<&Path>([]),
             moves: Vec::new(),
             rewritten_paths,
             rewritten_count,
@@ -876,6 +893,7 @@ pub fn apply_index_repair(
             undo,
             notices: Vec::new(),
             failed: Vec::new(),
+            unchecked: Vec::new(),
         },
         message,
     ))

@@ -33,6 +33,45 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DockPanels {
+    pub library: bool,
+    pub outline: bool,
+}
+
+impl DockPanels {
+    pub(crate) const fn is_empty(self) -> bool {
+        !self.library && !self.outline
+    }
+}
+
+/// Which panels stand in the left (`[0]`) and right (`[1]`) docks.
+/// When both panels share one side, the library stands above the outline
+/// in one column (`render_dock`); a hidden panel is omitted.
+pub(crate) fn dock_sides(
+    library: LibraryPlacement,
+    show_library: bool,
+    outline: OutlinePlacement,
+    show_outline: bool,
+) -> [DockPanels; 2] {
+    let mut sides = [DockPanels { library: false, outline: false }; 2];
+    if show_library {
+        match library {
+            LibraryPlacement::Left => sides[0].library = true,
+            LibraryPlacement::Right => sides[1].library = true,
+            LibraryPlacement::Hidden => {}
+        }
+    }
+    if show_outline {
+        match outline {
+            OutlinePlacement::Left => sides[0].outline = true,
+            OutlinePlacement::Right => sides[1].outline = true,
+            OutlinePlacement::Hidden => {}
+        }
+    }
+    sides
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum AfterClose {
     Tab,
@@ -225,7 +264,7 @@ impl Shell {
                 }
             }
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             shell.tree = Some(tree);
             if folder.is_some() && !crate::appshell::scripted() {
                 shell.save_library_roots(cx);
@@ -301,7 +340,10 @@ impl Shell {
                     let editor = if lib_root.is_some() {
                         shell.make_editor(canon.clone(), text, lib_root, cx)
                     } else {
-                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, body_size, shell.settings.clone(), cx));
+                        let ed = cx.new(|cx| Editor::from_text(
+                            display_path.clone(), text, None, shell.style.clone(), backend,
+                            body_size, shell.settings.clone(), cx,
+                        ));
                         shell.wire_editor(&ed, cx);
                         ed
                     };
@@ -547,7 +589,7 @@ impl Shell {
         let mut children: Vec<crate::indexview::FolderChild> = entries
             .iter()
             .chain(extra_notes.iter())
-            .filter(|e| e.directory || marklore_core::index_list::is_note_name(&e.name))
+            .filter(|e| e.directory || marklore_core::treeops::is_markdown_path(&e.name))
             .map(|e| {
                 let heading = (!e.directory && e.label != e.name).then(|| e.label.clone());
                 // A folder's label is its own index's heading (its display name).
@@ -988,6 +1030,11 @@ impl Shell {
         self.pending.is_some() || self.multi_export.is_some() || self.disk.quit_prompt.is_some()
     }
 
+    /// Whether a question about closing the window is open.
+    pub(crate) fn asks_to_close_window(&self) -> bool {
+        self.disk.quit_prompt.is_some() || self.pending.as_ref().is_some_and(|p| matches!(p.after, AfterClose::Window))
+    }
+
     pub(crate) fn has_pending_save_close(&self) -> bool {
         self.tree_queue.is_save_close()
     }
@@ -1097,11 +1144,21 @@ impl Shell {
     }
 
     pub(super) fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepting_input() || self.has_pending_save_close() || ix >= self.tabs.len() { return; }
+        if !self.accepting_input() || self.has_pending_save_close() || self.tree_dialog.is_some() || ix >= self.tabs.len() { return; }
         let id = self.tabs[ix].id;
         if let Some(ed) = self.tabs[ix].editor().cloned() {
             // A keyboard close can arrive while a field still has focus.
             ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+            if matches!(
+                ed.read(cx).unfinished_index_title(),
+                Some(
+                    crate::indexview::UnfinishedTitle::Renaming
+                        | crate::indexview::UnfinishedTitle::WillRename
+                )
+            ) {
+                self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+                return;
+            }
         }
         let Some(ix) = self.index_of_tab(id) else { return };
         if self.tabs[ix].has_changes(cx) {
@@ -1144,7 +1201,10 @@ impl Shell {
             self.disk.forget(ed_id);
             self.drop_proposal_tab(ed_id, cx);
             #[cfg(feature = "shot")]
-            crate::diagram_view::clear_editor_paint_state(ed_id);
+            {
+                crate::diagram_view::clear_editor_paint_state(ed_id);
+                crate::rawdraw::codetoolbar::clear_editor_shot_toolbars(ed_id);
+            }
         }
         self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != closed.id);
     }
@@ -1227,9 +1287,7 @@ impl Shell {
         if self.disk.closing {
             return;
         }
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-        }
+        let _ = self.settle_index_titles_before_leaving(window, cx);
         let _ = self.flush_session_for_close(cx);
         self.save_window_bounds(window, cx);
         self.disk.closing = true;
@@ -1240,7 +1298,7 @@ impl Shell {
             self.show_toast(t("正在迁移数据，完成后重启 Marklore"), false, cx);
             return false;
         }
-        if !self.accepting_input() {
+        if !self.accepting_input() || self.tree_dialog.is_some() {
             return false;
         }
         if self.disk.closing {
@@ -1250,8 +1308,18 @@ impl Shell {
             self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
             return false;
         }
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+        match self.settle_index_titles_before_leaving(window, cx) {
+            Some((_, crate::indexview::UnfinishedTitle::Renaming | crate::indexview::UnfinishedTitle::WillRename)) => {
+                // The rename starts after this call and needs the window.
+                self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+                return false;
+            }
+            Some((id, crate::indexview::UnfinishedTitle::Held(_))) => {
+                // A recovery draft has no words of a field, so it is asked about as a closing tab is.
+                self.confirm(id, AfterClose::Window, window, cx);
+                return false;
+            }
+            Some((_, crate::indexview::UnfinishedTitle::Label)) | None => {}
         }
         let failure = self.flush_session_for_close(cx);
         let dirty = self.tabs.iter().any(|t| t.has_changes(cx));
@@ -1457,23 +1525,22 @@ impl Shell {
         if self.outline_visible { self.last_outline_side = next.outline_placement; }
     }
 
+    /// Updates the window's note style and keeps any open settings picture in step.
+    pub(crate) fn update_note_style(
+        &mut self,
+        cx: &mut App,
+        edit: impl FnOnce(&mut TextStyle, &mut App),
+    ) {
+        edit(&mut self.style, cx);
+        if let Some(panel) = &self.settings_panel {
+            panel.set_note_style(&self.style, cx);
+        }
+    }
+
     pub(crate) fn apply_settings(&mut self, next: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let prev = crate::settings::current();
-        let layout_changed = prev.body_size != next.body_size
-            || prev.ui_size != next.ui_size
-            || prev.typeface != next.typeface
-            || prev.reading_cjk != next.reading_cjk
-            || prev.reading_latin != next.reading_latin
-            || prev.ui_font != next.ui_font
-            || prev.ui_family != next.ui_family
-            || prev.code_font != next.code_font
-            || prev.code_family != next.code_family
-            || prev.weight != next.weight
-            || prev.reading_style != next.reading_style
-            || prev.column_width != next.column_width
-            || prev.wide != next.wide
-            || prev.table_style != next.table_style
-            || prev.table_width != next.table_width;
+        let layout_change = crate::settings::LayoutChange::between(&prev, &next);
+        let layout_changed = layout_change.any();
         let theme_changed = prev.theme != next.theme;
         let excluded_changed = prev.search_exclude != next.search_exclude;
         let outline_anchors_changed = prev.outline_anchors != next.outline_anchors;
@@ -1493,6 +1560,9 @@ impl Shell {
             } == prev;
 
         crate::settings::set(next.clone());
+        if let Some(panel) = &self.settings_panel {
+            panel.show_change(layout_change, cx);
+        }
         if let Err(e) = next.save(&self.settings) {
             crate::log(&format!("save settings failed: {e}"));
             self.show_toast(tf!("保存设置失败：{e}", e => e), false, cx);
@@ -1532,7 +1602,7 @@ impl Shell {
                 self.show_toast(e, false, cx);
             }
             if let Some(tree) = self.tree.as_mut() {
-                tree.refresh_all(&[], cx);
+                tree.refresh_all(cx);
             }
         }
         if excluded_changed {
@@ -1556,8 +1626,10 @@ impl Shell {
         crate::fonts::ensure_registered_for_settings(&next, cx);
         let dpr = window.scale_factor();
         self.last_vp_w = f32::from(window.viewport_size().width);
-        crate::theme::apply_to_text_style(&mut self.style, crate::theme::palette());
-        crate::settings::apply_to_text_style(&mut self.style, &next, dpr, cx);
+        self.update_note_style(cx, |style, cx| {
+            crate::theme::apply_to_text_style(style, crate::theme::palette());
+            crate::settings::apply_to_text_style(style, &next, dpr, cx);
+        });
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
             ed.update(cx, |ed, cx| {
                 if outline_anchors_changed {
@@ -1595,8 +1667,10 @@ impl Shell {
         let dpr = window.scale_factor();
         self.last_vp_w = f32::from(window.viewport_size().width);
         let p = crate::theme::palette();
-        crate::theme::apply_to_text_style(&mut self.style, p);
-        crate::settings::apply_to_text_style(&mut self.style, &s, dpr, cx);
+        self.update_note_style(cx, |style, cx| {
+            crate::theme::apply_to_text_style(style, p);
+            crate::settings::apply_to_text_style(style, &s, dpr, cx);
+        });
         for tab in &self.tabs {
             if let Some(ed) = tab.editor() {
                 ed.update(cx, |ed, cx| {
@@ -1672,12 +1746,12 @@ impl Shell {
                 editor.update(cx, |e, cx| e.begin_shell_modal(window, cx));
             }
             let mut panel = SettingsPanelState::new(target_page);
-            panel.init_controls(cx);
+            panel.init_controls(&self.style, cx);
             self.settings_panel = Some(panel);
             self.settings_search.update(cx, |f, cx| f.set_text("", cx));
             self.settings_focus.sync(true, &self.focus, window, cx);
         } else if let Some(panel) = &mut self.settings_panel {
-            panel.active_page = target_page;
+            panel.show_page(target_page, cx);
             panel.open_select = None;
             panel.clear_kb_focus();
             panel.clear_info();
@@ -1715,7 +1789,7 @@ impl Shell {
             self.desktop.refresh_status();
         }
         if let Some(panel) = &mut self.settings_panel {
-            panel.active_page = page;
+            panel.show_page(page, cx);
             panel.highlighted_row = None;
             panel.open_select = None;
             panel.clear_kb_focus();
@@ -1805,7 +1879,7 @@ impl Shell {
         self.clear_settings_search(false, window, cx);
         self.settings_last_page = page;
         if let Some(panel) = &mut self.settings_panel {
-            panel.active_page = page;
+            panel.show_page(page, cx);
             panel.open_select = None;
             panel.clear_info();
             panel.clear_anchors();
@@ -2123,7 +2197,7 @@ impl Shell {
 
     pub(super) fn open_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("topbar-open", crate::icons::Icon::Open, p.muted)
+        crate::icons::topbar_icon_box("topbar-open", crate::icons::Icon::Open, false)
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .active(move |s| s.bg(p.pressed))
@@ -2135,7 +2209,7 @@ impl Shell {
 
     pub(super) fn save_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("topbar-save", crate::icons::Icon::Save, p.accent)
+        crate::icons::topbar_icon_box("topbar-save", crate::icons::Icon::Save, false)
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .active(move |s| s.bg(p.pressed))
@@ -2147,11 +2221,9 @@ impl Shell {
 
     pub(super) fn width_toggle_button(wide: bool, cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        let fg = if wide { p.accent } else { p.muted };
         let tip = if wide { t("切换为窄版") } else { t("切换为宽版") };
-        crate::icons::standard_icon_box("width-toggle", crate::icons::Icon::Width, fg)
+        crate::icons::topbar_icon_box("width-toggle", crate::icons::Icon::Width, wide)
             .cursor_pointer()
-            .when(wide, |d| d.bg(p.hover))
             .hover(move |s| s.bg(p.hover))
             .active(move |s| s.bg(p.pressed))
             .tooltip(crate::tooltip::Tooltip::text(tip))
@@ -2162,7 +2234,7 @@ impl Shell {
 
     pub(super) fn settings_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("settings-open", crate::icons::Icon::Settings, p.muted)
+        crate::icons::topbar_icon_box("settings-open", crate::icons::Icon::Settings, false)
             .group("settings-open-btn")
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
@@ -2175,7 +2247,7 @@ impl Shell {
 
     pub(super) fn theme_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("theme-toggle", crate::icons::Icon::Theme, p.muted)
+        crate::icons::topbar_icon_box("theme-toggle", crate::icons::Icon::Theme, false)
             .group("theme-toggle-btn")
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
@@ -2337,17 +2409,19 @@ impl Shell {
 }
 
 #[cfg(feature = "shot")]
-static SHELL_RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static SHELL_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(feature = "shot")]
 pub(crate) fn shell_render_count() -> u64 {
-    SHELL_RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    SHELL_RENDER_COUNT.get()
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "shot")]
-        SHELL_RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SHELL_RENDER_COUNT.set(SHELL_RENDER_COUNT.get() + 1);
         self.sync_ai_marks_on_render(cx);
         self.sync_window_title(window);
         let p = crate::theme::palette();
@@ -2361,8 +2435,11 @@ impl Render for Shell {
         let viewport = f32::from(vp_size.width);
         self.last_vp_w = viewport;
         let cfg = crate::settings::current();
-        if self.style.dpr != window.scale_factor() {
-            crate::settings::apply_to_text_style(&mut self.style, &cfg, window.scale_factor(), cx);
+        let dpr = window.scale_factor();
+        if self.style.dpr != dpr {
+            self.update_note_style(cx, |style, cx| {
+                crate::settings::apply_to_text_style(style, &cfg, dpr, cx);
+            });
             self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), cfg.preview_size, cx));
         }
         let lib_btn_right = match cfg.library_placement {
@@ -2385,11 +2462,11 @@ impl Render for Shell {
             viewport <= crate::shell_style::sidebar::OVERLAY_MAX,
             viewport <= crate::shell_style::outline::OVERLAY_MAX_RIGHT,
         ];
+        let sides = dock_sides(cfg.library_placement, show_lib, cfg.outline_placement, show_out);
         let slides = [false, true].map(|right_side| {
             let id = if right_side { "right-dock-slide" } else { "left-dock-slide" };
-            let want_lib = show_lib && lib_btn_right == right_side;
-            let want_out = show_out && out_btn_right == right_side;
-            crate::motion::dock_slide(id, want_lib, want_out, base_overlay[usize::from(right_side)], window, cx)
+            let side = sides[usize::from(right_side)];
+            crate::motion::dock_slide(id, side.library, side.outline, base_overlay[usize::from(right_side)], window, cx)
         });
 
         // The library's dock takes the width dragged on its edge (T46); the
@@ -2401,7 +2478,7 @@ impl Render for Shell {
             && lib_slide.show_lib
             && !base_overlay[usize::from(lib_btn_right)];
         let other_w = if slides[usize::from(!lib_btn_right)].docked_flow { out_w } else { 0.0 };
-        let column = cfg.narrow_column_width_px(f32::from(self.style.size)) + 2.0 * crate::shell_style::space::S6;
+        let column = cfg.narrow_column_width_px(f32::from(self.style.size)) + 2.0 * crate::shell_style::layout::NOTE_PAD_X;
         let lib_w = match self.tree.as_mut() {
             Some(tree) if lib_docked => tree.dock_width(viewport, other_w, column, lib_btn_right),
             _ => out_w,
@@ -2540,8 +2617,7 @@ impl Render for Shell {
             preview_w,
             ..editor_insets
         };
-        let wide_inner = (preview_w - 2.0 * crate::shell_style::space::S6).max(200.0);
-        crate::settings::set_wide_column_px(wide_inner);
+        crate::settings::set_wide_column_px(crate::settings::wide_column_in(preview_w));
         let active_ed = self.editor().cloned();
         let split_resizing = self.split_drag.resizing;
         self.window_resize.sync(vp_size, active_ed.as_ref(), split_resizing, cx, |s, cx| {
@@ -2840,14 +2916,24 @@ impl Render for Shell {
         } else if let Some(tree_dlg) = self.render_tree_dialog(cx) {
             shell = shell.child(tree_dlg);
         } else if let Some(panel) = &self.settings_panel {
-            shell = shell.child(crate::settings_ui::render_modal(
+            let (modal, close_popups) = crate::settings_ui::render_modal(
                 panel,
                 &self.settings_focus,
                 &self.settings_search,
                 &self.desktop.status,
                 window,
                 cx,
-            ));
+            );
+            if close_popups {
+                let shell_weak = cx.weak_entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = shell_weak.update(cx, |s, cx| {
+                        s.close_settings_select(cx);
+                        s.hide_all_settings_info(cx);
+                    });
+                });
+            }
+            shell = shell.child(modal);
         } else if let Some(grp_dlg) = self.render_group_dialog(cx) {
             shell = shell.child(grp_dlg);
         } else if let Some(multi_dlg) = &self.multi_export {

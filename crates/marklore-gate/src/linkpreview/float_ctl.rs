@@ -549,7 +549,7 @@ impl NotePeek {
         });
     }
 
-    pub(crate) fn on_paths_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+    pub(crate) fn on_paths_moved(&mut self, moves: &[(PathBuf, PathBuf)], twins: &treeops::CaseTwins, cx: &mut Context<Self>) {
         if moves.is_empty() {
             return;
         }
@@ -557,9 +557,9 @@ impl NotePeek {
             .iter()
             .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
             .collect();
-        self.history.follow_moves(&moves_str);
+        self.history.follow_moves(&moves_str, twins);
         if let Some((base, _)) = &mut self.href {
-            let moved = treeops::moved_path_of(&base.to_string_lossy(), &moves_str);
+            let moved = twins.moved_path(&base.to_string_lossy(), &moves_str);
             *base = PathBuf::from(moved);
         }
         // Drop cache entries whose paths moved so stale paths are never served.
@@ -573,7 +573,7 @@ impl NotePeek {
             return;
         };
         let old_s = cur.to_string_lossy().into_owned();
-        let next_s = treeops::moved_path_of(&old_s, &moves_str);
+        let next_s = twins.moved_path(&old_s, &moves_str);
         if next_s == old_s {
             return;
         }
@@ -612,7 +612,8 @@ impl NotePeek {
         cx.notify();
     }
 
-    pub(crate) fn on_path_deleted(&mut self, deleted_path: &Path, cx: &mut Context<Self>) {
+    /// What stood at `deleted_path` is gone; `twins` are beside it.
+    pub(crate) fn on_path_deleted(&mut self, deleted_path: &Path, twins: &treeops::CaseTwins, cx: &mut Context<Self>) {
         let del_s = deleted_path.to_string_lossy().into_owned();
         let del_key = marklore_core::backlinks::path_key(deleted_path);
         self.cache.retain(|b| !b.key.contains(&del_key));
@@ -620,7 +621,7 @@ impl NotePeek {
             return;
         };
         let cur_s = cur.to_string_lossy().into_owned();
-        if !same_path(cur, deleted_path) && !treeops::is_under(&cur_s, &del_s) {
+        if !twins.under(&cur_s, &del_s) {
             return;
         }
         if !self.pinned {
@@ -689,9 +690,9 @@ impl NotePeek {
         let check_path = cur.clone();
         let gen_at_start = self.generation;
         cx.spawn(async move |this, cx| {
-            let exists = cx
+            let gone = cx
                 .background_executor()
-                .spawn(async move { check_path.exists() })
+                .spawn(async move { (!check_path.exists()).then(|| treeops::CaseTwins::read([&check_path])) })
                 .await;
             let _ = this.update(cx, |pk, cx| {
                 if !pk.visible || !pk.pinned || pk.generation != gen_at_start {
@@ -700,8 +701,8 @@ impl NotePeek {
                 if pk.active_path.as_deref().is_none_or(|p| !same_path(p, &cur)) {
                     return;
                 }
-                if !exists {
-                    pk.on_path_deleted(&cur, cx);
+                if let Some(twins) = gone {
+                    pk.on_path_deleted(&cur, &twins, cx);
                 } else if pk.source_deleted {
                     pk.source_deleted = false;
                     let scroll = pk.loaded.as_ref().map(|l| l.list.logical_scroll_top());

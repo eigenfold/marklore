@@ -1,0 +1,23 @@
+text	entry	how	other	after
+- [A](a.md)␊- [B](b.md)␊- [C](c.md)␊	c.md	before	a.md	- [C](c.md)␊- [A](a.md)␊- [B](b.md)␊
+- [A](a.md)␊  - [B](b.md)␊- [C](c.md)␊- [D](d.md)␊	a.md	after	c.md	- [C](c.md)␊- [A](a.md)␊  - [B](b.md)␊- [D](d.md)␊
+- [A](a.md)␊  - [B](b.md)␊- [C](c.md)␊- [D](d.md)␊	d.md	after	a.md	- [A](a.md)␊  - [B](b.md)␊- [D](d.md)␊- [C](c.md)␊
+- [A](a.md)␊  - [B](b.md)␊- [C](c.md)␊- [D](d.md)␊	c.md	into	a.md	- [A](a.md)␊  - [B](b.md)␊  - [C](c.md)␊- [D](d.md)␊
+- [A](a.md)␊- [B](b.md)␊  - [C](c.md)␊	b.md	into	a.md	- [A](a.md)␊  - [B](b.md)␊    - [C](c.md)␊
+- [A](a.md)␊- [B](b.md)␊␉- [C](c.md)␊	b.md	into	a.md	- [A](a.md)␊␉- [B](b.md)␊␉␉- [C](c.md)␊
+- [A](a.md)␊  - [B](b.md)␊	a.md	into	b.md	- [A](a.md)␊  - [B](b.md)␊
+1. [A](a.md)␊2. [B](b.md)␊␊- [C](c.md)␊  - [D](d.md)␊	c.md	after	a.md	1. [A](a.md)␊2. [C](c.md)␊   - [D](d.md)␊2. [B](b.md)␊␊
+- [A](a.md)␊␊1. [B](b.md)␊2. [C](c.md)␊	b.md	before	a.md	- [B](b.md)␊- [A](a.md)␊␊2. [C](c.md)␊
+- [A](a.md)␊␊* [B](b.md)␊	b.md	before	a.md	- [B](b.md)␊- [A](a.md)␊␊
+- [A](a.md)␊␊  - [B](b.md)␊␊- [C](c.md)␊	a.md	after	c.md	␊- [C](c.md)␊- [A](a.md)␊␊  - [B](b.md)␊
+- [A](a.md)␍␊- [B](b.md)␊- [C](c.md)	a.md	after	c.md	- [B](b.md)␊- [C](c.md)␍␊- [A](a.md)
+- [A](a.md)␊- [B](b.md)␊  - [C](c.md)␊	a.md	down		- [B](b.md)␊  - [C](c.md)␊- [A](a.md)␊
+- [A](a.md)␊- [B](b.md)␊  - [C](c.md)␊	b.md	up		- [B](b.md)␊  - [C](c.md)␊- [A](a.md)␊
+- [A](a.md)␊- [B](b.md)␊	b.md	in		- [A](a.md)␊  - [B](b.md)␊
+1. [A](a.md)␊2. [B](b.md)␊	b.md	in		1. [A](a.md)␊   2. [B](b.md)␊
+- [A](a.md)␊  - [B](b.md)␊  - [C](c.md)␊	b.md	out		- [A](a.md)␊  - [C](c.md)␊- [B](b.md)␊
+- [A](a.md)␊␉- [B](b.md)␊␉␉- [C](c.md)␊	c.md	out		- [A](a.md)␊␉- [B](b.md)␊␉- [C](c.md)␊
+-␉[A](a.md)␊-␉[B](b.md)␊	b.md	in		-␉[A](a.md)␊    -␉[B](b.md)␊
+- [A](a.md)␍- [B](b.md)␍	b.md	up		- [B](b.md)␍- [A](a.md)␍
+- [A](a.md)␊  - [E](e.md)␊-␉[B](b.md)␊␉- [C](c.md)␊    - [D](d.md)␊	b.md	into	a.md	- [A](a.md)␊  - [E](e.md)␊  -␉[B](b.md)␊␉- [C](c.md)␊    - [D](d.md)␊
+- [A](a.md)␊1000. [B](b.md)␊      - [C](c.md)␊	b.md	after	a.md	- [A](a.md)␊- [B](b.md)␊  - [C](c.md)␊

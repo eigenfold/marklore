@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
+use marklore_core::treeops::CaseTwins;
+
 /// Electron waits 180 ms for an open note and 400 ms for the tree after the
 /// last event; one window between them, capped so a program that keeps
 /// writing still shows its changes.
@@ -48,19 +50,27 @@ pub struct Change {
 }
 
 /// What the window gets: the changes in the order they happened, per-watcher
-/// paired renames, and whether some were lost (the system's buffer overflowed):
-/// then everything is looked at again.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// paired renames with what stands beside their old places, and whether some
+/// were lost (the system's buffer overflowed): then everything is looked at again.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
     pub changes: Vec<Change>,
     pub renames: Vec<(PathBuf, PathBuf)>,
+    pub twins: CaseTwins,
     pub rescan: bool,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self { changes: Vec::new(), renames: Vec::new(), twins: CaseTwins::read::<&Path>([]), rescan: false }
+    }
 }
 
 impl Batch {
     pub(crate) fn extend(&mut self, other: Batch) {
         self.changes.extend(other.changes);
         self.renames.extend(other.renames);
+        self.twins.extend(&other.twins);
         self.rescan |= other.rescan;
     }
 }
@@ -180,11 +190,15 @@ impl Coalescer {
         Some((self.last? + self.quiet).min(self.first? + self.max))
     }
 
+    /// The gathered batch. The folders of its renames are read here, off the
+    /// window's thread.
     pub fn take(&mut self) -> Option<Batch> {
         self.first.take()?;
         self.last = None;
         self.lost = false;
-        Some(std::mem::take(&mut self.batch))
+        let mut batch = std::mem::take(&mut self.batch);
+        batch.twins = CaseTwins::read(batch.renames.iter().map(|(from, _)| from));
+        Some(batch)
     }
 }
 

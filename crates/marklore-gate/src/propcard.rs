@@ -1027,7 +1027,7 @@ impl Editor {
                     }),
             )
             .child(
-                crate::rawdraw::codetoolbar::code_padding(div().w_full()).child(text).on_mouse_down(
+                crate::rawdraw::codetoolbar::code_padding(div().w_full(), &self.style).child(text).on_mouse_down(
                     MouseButton::Left,
                     move |ev: &MouseDownEvent, window, cx| {
                         ed_click.update(cx, |e, cx| {
@@ -2202,5 +2202,25 @@ mod tests {
                 assert_eq!(e.note_text(), src, "by_save {by_save}");
             }));
         }
+    }
+
+    /// Properties emptied in their source are gone when the note is shown as
+    /// text, and until then no second front matter goes in front of them.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn emptied_front_matter_takes_no_second_one_and_is_gone_in_the_source_view() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = editing_window(&mut cx, "---\na: 1\n---\n\nBody.\n");
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.open_frontmatter_source(0, w, cx);
+            e.anchor = Some(Caret { path: TextPath::top(0), at: 3 });
+            e.caret = Caret { path: TextPath::top(0), at: 8 };
+            e.delete_back(cx);
+            assert_eq!(e.note_text(), "---\n---\n\nBody.\n");
+            e.insert_frontmatter_and_open("b: 2", cx);
+            assert_eq!(e.note_text(), "---\n---\n\nBody.\n");
+            e.set_mode(crate::modes::Mode::Source, w, cx);
+            assert_eq!(e.note_text(), "Body.\n");
+        }));
     }
 }

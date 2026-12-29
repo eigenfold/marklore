@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::edit::{Flat, Step, TextPath};
 use crate::images::{ImageSpec, ImageWidth, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
+use crate::properties::{split_frontmatter_block, split_lines};
 use crate::read;
 
 /// Column or wrapper alignment in a GFM pipe table or HTML wrapper.
@@ -145,23 +146,8 @@ fn parse_with_fold_tags(kind: RawKind, source: &str) -> (RawView, Vec<Range<usiz
 
 /// Counts top-level YAML keys inside front matter (matching Electron `properties.js`).
 fn count_frontmatter_keys(source: &str) -> usize {
-    let norm = source.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = norm.split('\n').collect();
-    if lines
-        .first()
-        .is_some_and(|l| l.starts_with("---") || l.starts_with("+++"))
-    {
-        lines.remove(0);
-    }
-    if lines.last().is_some_and(|l| {
-        let t = l.trim();
-        t == "---" || t == "..." || t == "+++"
-    }) {
-        lines.pop();
-    }
-
     let mut count = 0usize;
-    for line in lines {
+    for line in split_lines(split_frontmatter_block(source).yaml) {
         if line.trim().is_empty() || line.starts_with([' ', '\t', '#']) {
             continue;
         }
@@ -594,11 +580,10 @@ pub fn decode_entities(input: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let semi = rest.as_bytes().iter().take(34).position(|&b| b == b';');
-        match semi.and_then(|semi| Some((semi, decode_one_entity(&rest[1..semi])?))) {
-            Some((semi, decoded)) => {
+        match entity_at(rest) {
+            Some((len, decoded)) => {
                 out.push_str(&decoded);
-                rest = &rest[semi + 1..];
+                rest = &rest[len..];
             }
             None => {
                 out.push('&');
@@ -608,6 +593,13 @@ pub fn decode_entities(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The character reference `text` starts with: its length and what it names.
+pub(crate) fn entity_at(text: &str) -> Option<(usize, String)> {
+    let entity = text.strip_prefix('&')?;
+    let semi = entity.as_bytes().iter().take(33).position(|&b| b == b';')?;
+    Some((semi + 2, decode_one_entity(&entity[..semi])?))
 }
 
 fn decode_one_entity(entity: &str) -> Option<String> {

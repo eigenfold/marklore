@@ -434,7 +434,7 @@ mod tests {
         });
 
         let (reason, cx) = app.add_window_view(|_, cx| TemplateInput::for_proposal_reason(
-            WeakEntity::new_invalid(), text, "", font("sans"), cx,
+            WeakEntity::new_invalid(), text, "", marklore_ai::review::MAX_REASON_UTF16, font("sans"), cx,
         ));
         cx.simulate_resize(size(px(180.0), px(240.0)));
         cx.run_until_parked();

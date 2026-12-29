@@ -100,13 +100,6 @@ impl TextBloom {
     }
 }
 
-fn decode_strict_utf8(bytes: Vec<u8>) -> Option<String> {
-    if bytes.contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
 /// Deterministic FNV-1a 64-bit hash for change detection without retaining full note text.
 pub fn text_hash(text: &str) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
@@ -256,11 +249,11 @@ impl Note {
         if let Some((text, lower)) = &self.inline_text {
             return Some((Cow::Borrowed(text.as_str()), Cow::Borrowed(lower.as_str())));
         }
-        let bytes = std::fs::read(&self.path).ok()?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return None;
-        }
-        let raw = decode_strict_utf8(bytes)?;
+        let raw = marklore_core::library::read_text_capped_limit(
+            std::path::Path::new(&self.path),
+            MAX_BYTES,
+        )
+        .ok()?;
         let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
         let lower = stripped.to_lowercase();
         Some((Cow::Owned(stripped), Cow::Owned(lower)))
@@ -314,13 +307,10 @@ pub fn read_note_with(path: &str, fresh: bool, known: Option<(f64, Option<u64>)>
     if !fresh && known.is_some_and(|(km, ks)| km == mtime && ks.is_none_or(|s| s == size)) {
         return Loaded::Keep;
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return Loaded::Remove(key);
-    };
-    if bytes.len() as u64 > MAX_BYTES {
-        return Loaded::Remove(key);
-    }
-    let Some(raw) = decode_strict_utf8(bytes) else {
+    let Ok(raw) = marklore_core::library::read_text_capped_limit(
+        std::path::Path::new(path),
+        MAX_BYTES,
+    ) else {
         return Loaded::Remove(key);
     };
     let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -536,6 +526,20 @@ mod tests {
         assert!(note.load_text_and_lower().is_none());
         std::fs::write(&ok_path, b"\xD6\xD0\xCE\xC4").unwrap();
         assert!(note.load_text_and_lower().is_none());
+
+        let samples = include!("../../marklore-core/tests/fixtures/rules/note-bytes.rs");
+        for (name, bytes, expected) in samples {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            let loaded = read_note_with(&p.to_string_lossy(), true, None, true);
+            match expected {
+                Some((_, want, _)) => {
+                    let Loaded::Put(_, n) = loaded else { panic!("{name} should load") };
+                    assert_eq!(n.load_text_and_lower().unwrap().0.as_ref(), *want, "{name}");
+                }
+                None => assert!(matches!(loaded, Loaded::Remove(_)), "{name} should be rejected"),
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

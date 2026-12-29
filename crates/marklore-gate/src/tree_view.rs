@@ -7,10 +7,11 @@ use gpui::{
     AnyElement, App, Bounds, Context, Empty, Entity, FocusHandle, Font, MouseButton, Pixels, Point,
     Render, RenderOnce, WeakEntity, Window, canvas, div, px,
 };
+use marklore_core::treeops::CaseTwins;
 
 use super::{
     LibraryRoots, Tree, TreeDrop, TreeEditing, css, folder_index_button_label, icons,
-    render_tree_row, space, tree_row_path,
+    indexrow, render_tree_row, space, tree_row_path,
 };
 use crate::editor::OpenDisposition;
 use crate::motion;
@@ -25,13 +26,13 @@ impl TreeEditing {
         }
     }
 
-    pub(crate) fn remap(&mut self, moves: &[(String, String)]) {
+    pub(crate) fn remap(&mut self, moves: &[(String, String)], twins: &CaseTwins) {
         match self {
             Self::Rename(p) => {
-                *p = PathBuf::from(marklore_core::treeops::moved_path_of(&p.to_string_lossy(), moves));
+                *p = PathBuf::from(twins.moved_path(&p.to_string_lossy(), moves));
             }
             Self::New { parent, .. } => {
-                *parent = PathBuf::from(marklore_core::treeops::moved_path_of(&parent.to_string_lossy(), moves));
+                *parent = PathBuf::from(twins.moved_path(&parent.to_string_lossy(), moves));
             }
         }
     }
@@ -40,6 +41,7 @@ impl TreeEditing {
 pub(crate) fn remap_name_prompt(
     dlg: &mut Option<crate::treedialogs::TreeDialog>,
     moves: &[(String, String)],
+    twins: &CaseTwins,
 ) {
     if moves.is_empty() {
         return;
@@ -50,7 +52,7 @@ pub(crate) fn remap_name_prompt(
     let old_folder = folder.clone();
     match kind {
         crate::treedialogs::NamePromptKind::Rename { old_name, .. } => {
-            let next = PathBuf::from(marklore_core::treeops::moved_path_of(
+            let next = PathBuf::from(twins.moved_path(
                 &old_folder.join(&*old_name).to_string_lossy(),
                 moves,
             ));
@@ -62,7 +64,7 @@ pub(crate) fn remap_name_prompt(
             }
         }
         crate::treedialogs::NamePromptKind::CreateChildPage { under_name } => {
-            let next = PathBuf::from(marklore_core::treeops::moved_path_of(
+            let next = PathBuf::from(twins.moved_path(
                 &old_folder.join(&*under_name).to_string_lossy(),
                 moves,
             ));
@@ -75,7 +77,7 @@ pub(crate) fn remap_name_prompt(
         }
         crate::treedialogs::NamePromptKind::CreateNote
         | crate::treedialogs::NamePromptKind::CreateFolder => {
-            *folder = PathBuf::from(marklore_core::treeops::moved_path_of(
+            *folder = PathBuf::from(twins.moved_path(
                 &old_folder.to_string_lossy(),
                 moves,
             ));
@@ -345,7 +347,7 @@ pub(super) fn classify_tree_click(
 }
 
 fn row_indent(tree: &Tree, ix: usize) -> Pixels {
-    px(tree.hierarchy.row_indent_px(ix, 0.0, css::STEP + css::GUIDE, None))
+    px(indexrow::indent_px(tree.hierarchy.row(ix).map_or(0, |r| r.depth)))
 }
 
 fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>, row_h: f32) {

@@ -6,6 +6,7 @@ use crate::js::{self, Offsets};
 use crate::parse::{atx, fence_open};
 use crate::snippet::{protected_spans, safe_window};
 use fancy_regex::Regex;
+use marklore_core::linktarget::ENDS_DESTINATION;
 use memchr::memmem;
 use std::sync::LazyLock;
 
@@ -18,7 +19,7 @@ static LIST_MARK: LazyLock<Regex> =
     LazyLock::new(|| js::re(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?"));
 static IMAGE: LazyLock<Regex> = LazyLock::new(|| js::re(r"!\[([^\]\n]*)\]\([^)\n]*\)"));
 static LINK: LazyLock<Regex> =
-    LazyLock::new(|| js::re(r#"\[([^\]\n]*)\]\((<[^>\n]*>|[^)\s]*)(?:\s+"[^"\n]*")?\)"#));
+    LazyLock::new(|| js::re(&format!(r#"\[([^\]\n]*)\]\((<[^>\n]*>|[^){ENDS_DESTINATION}]*)(?:[ \t]+"[^"\n]*")?\)"#)));
 static TAG: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<\/?[a-z][^>\n]*>"));
 static TICKS: LazyLock<Regex> = LazyLock::new(|| js::re(r"`+"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| js::re(r"\s+"));
@@ -188,17 +189,9 @@ fn snippet(text: &str, ranges: &[(i64, i64)]) -> Vec<Part> {
     parts
 }
 
-/// The name without ".md" or ".markdown", lower-cased.
+/// A note's name without its extension, lower-cased.
 pub fn bare_name(name: &str) -> String {
-    let l = name.to_ascii_lowercase();
-    let cut = if l.ends_with(".md") {
-        name.len() - 3
-    } else if l.ends_with(".markdown") {
-        name.len() - 9
-    } else {
-        name.len()
-    };
-    name[..cut].to_lowercase()
+    marklore_core::treeops::base_name(name).to_lowercase()
 }
 
 /// note-search.mjs `rank`: None when a term is missing.
@@ -274,7 +267,7 @@ pub fn search_note(name: &str, text: &str, lower_text: &str, terms: &[String], m
     let mut fence: Option<String> = None;
     let mut stack: Vec<(usize, String, bool)> = Vec::new();
     let mut count = 0u32;
-    for (i, line) in js::split_lines(text).into_iter().enumerate() {
+    for (i, line) in marklore_core::properties::split_lines(text).into_iter().enumerate() {
         let open = fence_open(line);
         let open = open.as_ref().map(|c| c.get(1).unwrap().as_str());
         let mut heading: Option<(usize, String, bool)> = None;

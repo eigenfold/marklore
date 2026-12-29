@@ -19,6 +19,47 @@ mod suite {
     use std::path::Path;
 
     #[test]
+    fn a_preview_is_for_links_to_notes_and_to_parts() {
+        for href in ["#x", "a.md", "a.md#x", "../b/a.markdown", "C:/a.md", "/lib/a.md", "file:///lib/a.md"] {
+            assert!(super::super::is_preview_eligible(href), "{href}");
+        }
+        for href in [
+            "", "#", "a.png", "sub/", "//server/a.md", "file://server/share/a.md", "https://x.org/a.md",
+            "mailto:a.md", "ftp://x.org/a.md", "obsidian://open/a.md",
+        ] {
+            assert!(!super::super::is_preview_eligible(href), "{href}");
+        }
+    }
+
+    /// The table of which paths go along with a move: a pinned preview says
+    /// that its note is gone when the deleted entry took it along.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn trashed_paths_and_a_pinned_preview() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-peek-trash-{}", std::process::id()));
+        let (moves, twins, rows) = crate::treedialogs::tests::suite::moved_paths(&dir);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell
+            .update(&mut cx, |s, _, cx| {
+                s.note_peek().clone().update(cx, |pk, cx| {
+                    pk.pinned = true;
+                    for (path, after) in rows {
+                        pk.active_path = Some(path.clone());
+                        pk.source_deleted = false;
+                        for (gone, _) in &moves {
+                            pk.on_path_deleted(gone, &twins, cx);
+                        }
+                        assert_eq!(pk.source_deleted, after != path, "{path:?}");
+                    }
+                });
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn preview_path_label_prefers_library_relative_path() {
         let root = Path::new(r"\\?\D:\notes\library");
         assert_eq!(
@@ -1423,7 +1464,7 @@ mod suite {
                 assert!(pk.is_loading());
                 assert_eq!(pk.active_path(), Some(old.as_path()));
                 std::fs::rename(&old, &moved).unwrap();
-                pk.on_paths_moved(&[(old.clone(), moved.clone())], cx);
+                pk.on_paths_moved(&[(old.clone(), moved.clone())], &marklore_core::treeops::CaseTwins::read([&old]), cx);
             });
         });
         vcx.run_until_parked();
@@ -2052,6 +2093,24 @@ mod suite {
             (pk.preview_size(), (top.item_ix, f32::from(top.offset_in_item)))
         });
         assert_eq!((after_size, after_top), (before_size - 1, before_top));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disk_preview_checks_note_bytes() {
+        use super::super::prep::prepare_disk_preview_fast;
+        let dir = std::env::temp_dir().join(format!("marklore-preview-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let samples = include!("../../../marklore-core/tests/fixtures/rules/note-bytes.rs");
+        for (name, bytes, expected) in samples {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let result = prepare_disk_preview_fast(
+                path, None, &PeekLocation::Anchor("plan".into()), 16.0, 1.6, 512.0, false,
+                crate::settings::ReadingStyle::Standard, None, true, false,
+            );
+            assert_eq!(result.is_ok(), expected.is_some(), "{name}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

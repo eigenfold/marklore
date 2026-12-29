@@ -442,6 +442,8 @@ impl Element for PreviewFlatElement {
         if let Some(pf) = &self.painted_flats {
             pf.borrow_mut().record((self.path.clone(), bounds, lay.clone(), window.content_mask().bounds));
         }
+        #[cfg(all(test, feature = "shot"))]
+        crate::blockdraw::painted::record(&self.path, bounds, &self.style, &lay, window);
         lay.paint_backgrounds(bounds.origin, lay.width, TextAlign::Left, window, cx);
         if let Some(sel_rc) = &self.selection
             && let Some(sel) = sel_rc.borrow().as_ref()

@@ -14,7 +14,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, _arg: &str, cx: &mut Ap
             let list_w = f32::from(ed.list.viewport_bounds().size.width);
             let col_w = crate::settings::current().column_width_px(f32::from(ed.style.size));
             let base_w = if list_w > 1.0 {
-                col_w.min((list_w - crate::shell_style::space::S6 * 2.0).max(120.0))
+                col_w.min((list_w - crate::shell_style::layout::NOTE_PAD_X * 2.0).max(120.0))
             } else {
                 col_w
             };
@@ -97,7 +97,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, _arg: &str, cx: &mut Ap
         },
         "image-container-audit" => {
             let ed = handle.read(cx)?;
-            let pane_right = f32::from(ed.list.viewport_bounds().right()) - crate::shell_style::space::S6;
+            let pane_right = f32::from(ed.list.viewport_bounds().right()) - crate::shell_style::layout::NOTE_PAD_X;
             let mut items: Vec<_> = ed.painted.iter().collect();
             items.sort_by(|(a, _), (b, _)| a.cmp(b));
             let mut out = Vec::new();

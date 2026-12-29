@@ -1544,7 +1544,7 @@ fn clamp_column_width(max_width: Pixels, viewport_w: Pixels, read_gutter: bool) 
         return max_width;
     }
     let gutter = if read_gutter {
-        px(2.0 * crate::shell_style::space::S6)
+        px(2.0 * crate::shell_style::layout::NOTE_PAD_X)
     } else {
         px(0.0)
     };
@@ -2426,7 +2426,7 @@ mod tests {
     fn clamp_column_width_respects_live_viewport_and_read_gutter() {
         assert_eq!(clamp_column_width(px(680.0), px(0.0), true), px(680.0));
         assert_eq!(clamp_column_width(px(680.0), px(900.0), true), px(680.0));
-        assert_eq!(clamp_column_width(px(680.0), px(600.0), true), px(600.0 - 2.0 * crate::shell_style::space::S6));
+        assert_eq!(clamp_column_width(px(680.0), px(600.0), true), px(600.0 - 2.0 * crate::shell_style::layout::NOTE_PAD_X));
         assert_eq!(clamp_column_width(px(680.0), px(600.0), false), px(600.0));
     }
 

@@ -2,12 +2,13 @@
 //! display sizing for `marklore-core` (no GUI dependency).
 
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 use crate::i18n::t;
+use crate::linktarget::{LinkTarget, Place};
 use crate::model::Inline;
 use crate::read::options;
 
@@ -479,7 +480,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
 /// Whether `src` holds the picture itself.
 pub fn is_data_uri(src: &str) -> bool {
-    has_prefix_ci(image_src_inner(src), "data:")
+    has_prefix_ci(LinkTarget::address(src), "data:")
 }
 
 fn parse_data_uri(src: &str) -> Option<ImageSource> {
@@ -515,7 +516,7 @@ fn parse_data_uri(src: &str) -> Option<ImageSource> {
 
 /// Decodes an SVG data URL for note display. Image export uses its own MIME allowlist.
 pub fn decode_svg_data_uri(src: &str) -> Option<Result<Vec<u8>, &'static str>> {
-    let src = image_src_inner(src);
+    let src = LinkTarget::address(src);
     if !has_prefix_ci(src, "data:image/svg+xml") {
         return None;
     }
@@ -539,33 +540,11 @@ fn has_prefix_ci(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn has_windows_drive_prefix(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
-}
-
-fn has_uri_scheme(s: &str) -> bool {
-    let Some(colon) = s.find(':') else {
-        return false;
-    };
-    if colon == 0 {
-        return false;
-    }
-    let scheme = s[..colon].as_bytes();
-    scheme[0].is_ascii_alphabetic()
-        && scheme[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-}
-
 fn supported_image_ext(path: &str) -> bool {
     let Some(dot) = path.rfind('.') else {
         return false;
     };
-    let ext = &path[dot + 1..];
-    // Strip query/fragment if any remained.
-    let ext = ext.split(['?', '#']).next().unwrap_or(ext);
-    allowed_extension(ext)
+    allowed_extension(&path[dot + 1..])
 }
 
 fn allowed_extension(ext: &str) -> bool {
@@ -575,42 +554,8 @@ fn allowed_extension(ext: &str) -> bool {
     )
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
-                if can_pop {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn image_src_inner(raw_src: &str) -> &str {
-    let trimmed = raw_src.trim();
-    trimmed
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(trimmed)
-        .trim()
-}
-
-/// Resolves an image `src` relative to `note_path`, matching Electron's
-/// `desktop/files.mjs` (`resolve` + `imageInfo`) and `src/markdown.js` rules.
+/// The picture the address `raw_src` in the note `note_path` names: a local
+/// one is the file a link with that target leads to (`LinkTarget::file`).
 pub fn resolve_image_source(note_path: &Path, raw_src: &str) -> ImageSource {
     resolve_image_source_inner(note_path, raw_src, true)
 }
@@ -621,85 +566,36 @@ pub fn resolve_editor_image_source(note_path: &Path, raw_src: &str) -> ImageSour
 }
 
 fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: bool) -> ImageSource {
-    let inner = image_src_inner(raw_src);
-    if let Some(data) = parse_data_uri(inner) {
+    let address = LinkTarget::address(raw_src);
+    if let Some(data) = parse_data_uri(address) {
         return data;
     }
 
-    if inner.is_empty() || inner.len() > MAX_IMAGE_SOURCE_LEN {
+    if address.len() > MAX_IMAGE_SOURCE_LEN {
         return ImageSource::Invalid {
             reason: t("无效图片路径"),
         };
     }
 
-    if has_prefix_ci(inner, "http:")
-        || has_prefix_ci(inner, "https:")
-        || has_prefix_ci(inner, "javascript:")
-        || has_prefix_ci(inner, "blob:")
-    {
+    let link = LinkTarget::read(raw_src);
+    if matches!(link.scheme.as_deref(), Some("http" | "https" | "javascript" | "blob")) {
         return ImageSource::RemoteDisabled {
-            url: inner.to_string(),
+            url: address.to_string(),
         };
     }
 
-    let mut decoded = percent_decode(inner);
-    if decoded.starts_with('<') && decoded.ends_with('>') && decoded.len() >= 2 {
-        decoded = decoded[1..decoded.len() - 1].to_string();
-    }
-
-    if has_prefix_ci(&decoded, "file:") {
-        let mut after = &decoded[5..];
-        if has_prefix_ci(after, "//localhost/") {
-            after = &after["//localhost".len()..];
-        } else if let Some(rest) = after.strip_prefix("//") {
-            if !rest.starts_with('/') && !has_windows_drive_prefix(rest) {
-                return ImageSource::Invalid {
-                    reason: t("暂不支持网络共享路径，请使用本机磁盘文件"),
-                };
-            }
-            after = rest;
-        }
-        let stripped_slashes = after.trim_start_matches('/');
-        if has_windows_drive_prefix(stripped_slashes) {
-            decoded = stripped_slashes.to_string();
-        } else {
-            decoded = after.to_string();
-        }
-    }
-
-    // `\\?\C:\` is the disk `C:`, not a share.
-    decoded = crate::paths::strip_verbatim_prefix(&decoded);
-    // Windows reads any two leading slashes, `/\server` too, as a share.
-    if decoded.starts_with(['\\', '/']) && decoded[1..].starts_with(['\\', '/']) {
-        return ImageSource::Invalid {
-            reason: t("暂不支持网络共享路径，请使用本机磁盘文件"),
-        };
-    }
-
-    if has_uri_scheme(&decoded) && !has_windows_drive_prefix(&decoded) {
-        return ImageSource::Invalid {
-            reason: t("不支持此链接协议"),
-        };
-    }
-
-    if check_extension && !supported_image_ext(&decoded) {
-        return ImageSource::Invalid {
-            reason: t("不支持的图片类型"),
-        };
-    }
-
-    let is_abs = has_windows_drive_prefix(&decoded) || decoded.starts_with('/');
-    let joined = if is_abs {
-        PathBuf::from(&decoded)
-    } else {
-        let base = note_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        base.join(&decoded)
+    let reason = match link.place {
+        Place::Own => t("无效图片路径"),
+        Place::Share => t("暂不支持网络共享路径，请使用本机磁盘文件"),
+        Place::NoFile if crate::export::is_unc_target(raw_src) => t("暂不支持网络共享路径，请使用本机磁盘文件"),
+        Place::NoFile => t("不支持此链接协议"),
+        Place::Relative | Place::Absolute if check_extension && !supported_image_ext(&link.path) => t("不支持的图片类型"),
+        Place::Relative | Place::Absolute => match link.file(note_path) {
+            Some(path) => return ImageSource::Local(path),
+            None => t("有一张图片无法嵌入（未保存的笔记）"),
+        },
     };
-
-    ImageSource::Local(normalize_lexical(&joined))
+    ImageSource::Invalid { reason }
 }
 
 // ---------------------------------------------------------------------------
@@ -1376,6 +1272,39 @@ mod tests {
         ));
     }
 
+    /// A query and an anchor are no part of a picture's file name, as they are
+    /// none of a linked file's; a name with their marks has them encoded.
+    #[test]
+    fn a_picture_is_found_as_a_link_to_it_is() {
+        let note = Path::new("/vault/notes/doc.md");
+        for (src, path) in [
+            ("pic.png?v=1#part", "/vault/notes/pic.png"),
+            ("pic.png#part", "/vault/notes/pic.png"),
+            ("pic%231%3F.png?v=1", "/vault/notes/pic#1?.png"),
+            ("<../项目　图/a%20b.png?raw=true>", "/vault/项目　图/a b.png"),
+            ("/pics/a.png?v=1", "/pics/a.png"),
+            ("file:///pics/a.png#x", "/pics/a.png"),
+            // From the root of the drive, not the folder a program has open on it.
+            ("C:pic.png", "C:/pic.png"),
+            ("//?/C:/pics/a.png?v=1", "C:/pics/a.png"),
+            ("<　pic.png>", "/vault/notes/　pic.png"),
+            ("../../../pic.png", "/pic.png"),
+        ] {
+            let local = ImageSource::Local(PathBuf::from(path));
+            assert_eq!(resolve_image_source(note, src), local, "{src}");
+            assert_eq!(resolve_editor_image_source(note, src), local, "{src}");
+            assert_eq!(LinkTarget::read(src).file(note).as_deref(), Some(Path::new(path)), "{src}");
+        }
+        // A note without a file has no folder for a picture to be in.
+        assert!(matches!(resolve_image_source(Path::new(""), "pic.png"), ImageSource::Invalid { .. }));
+        assert_eq!(resolve_image_source(Path::new(""), "/pic.png"), ImageSource::Local("/pic.png".into()));
+        for src in ["", "?v=1", "#part", "note.md#a.png"] {
+            assert!(matches!(resolve_image_source(note, src), ImageSource::Invalid { .. }), "{src}");
+        }
+        let web = "https://example.com/pic.png?v=1#part";
+        assert_eq!(resolve_image_source(note, web), ImageSource::RemoteDisabled { url: web.into() });
+    }
+
     #[test]
     fn a_data_uri_may_be_longer_than_a_path_may_be() {
         let note = Path::new("/vault/doc.md");
@@ -1426,7 +1355,7 @@ mod tests {
     fn the_long_spelling_of_a_local_path_is_the_local_path() {
         let note = Path::new("/vault/doc.md");
         for (src, path) in [
-            (r"\\?\C:\pics\a.png", r"C:\pics\a.png"),
+            (r"\\?\C:\pics\a.png", "C:/pics/a.png"),
             ("//?/C:/pics/a.png", "C:/pics/a.png"),
             ("%5C%5C%3F%5CC:/pics/a.png", "C:/pics/a.png"),
         ] {

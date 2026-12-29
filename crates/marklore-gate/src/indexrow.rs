@@ -201,10 +201,8 @@ impl HierarchyList {
     }
 
     pub(crate) fn row_indent_steps_px(&self, ix: usize, base: f32, first_step: f32, step: f32, max_depth: Option<usize>) -> f32 {
-        match self.row(ix).map_or(0, |r| max_depth.map_or(r.depth, |m| r.depth.min(m))) {
-            0 => base,
-            d => base + first_step + ((d - 1) as f32) * step,
-        }
+        let depth = self.row(ix).map_or(0, |r| max_depth.map_or(r.depth, |m| r.depth.min(m)));
+        indent_steps_px(depth, base, first_step, step)
     }
 
     pub(crate) fn index_of_id(&self, id: &str) -> Option<usize> {
@@ -532,6 +530,25 @@ impl HierarchyList {
     }
 }
 
+/// The left room of a row at `depth` in a list that starts at `base`.
+pub(crate) fn indent_steps_px(depth: usize, base: f32, first_step: f32, step: f32) -> f32 {
+    match depth {
+        0 => base,
+        d => base + first_step + ((d - 1) as f32) * step,
+    }
+}
+
+/// Whether an entry at `depth` has pages under it, given the depth of the entry
+/// after it in the folder's list.
+pub(crate) fn has_pages(depth: usize, next: Option<usize>) -> bool {
+    next.is_some_and(|next| next > depth)
+}
+
+/// Whether the row of a library entry has an arrow.
+pub(crate) fn entry_expandable(directory: bool, has_pages: bool) -> bool {
+    directory || has_pages
+}
+
 pub(crate) fn indent_px(depth: usize) -> f32 {
     depth as f32 * (sidebar::STEP + sidebar::GUIDE)
 }
@@ -751,8 +768,8 @@ pub(crate) fn count_not_listed<T: Copy>(
 
 /// The number a closed folder shows: the `nested` pages listed under it and its `own`, once they
 /// are read. Before that the `counted` ones stand in, unless some of them may be `listed` above
-/// the folder's contents as well: some target listed above lies inside the `folder` (a lowercase path
-/// with forward slashes). Zero: no number is known.
+/// the folder's contents as well: some target listed above lies inside the `folder` (both in the
+/// same normalized form, with forward slashes). Zero: no number is known.
 pub(crate) fn closed_count(
     nested: usize,
     own: Option<usize>,
@@ -768,7 +785,7 @@ pub(crate) fn closed_count(
     }
 }
 
-/// Whether some target in `listed` lies strictly inside `folder`; both in the same lowercase form.
+/// Whether some target in `listed` lies strictly inside `folder`; both in the same normalized form.
 fn listed_inside(folder: &str, listed: &HashSet<String>) -> bool {
     let folder = folder.trim_end_matches('/');
     listed.iter().any(|t| t.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/')))

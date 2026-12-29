@@ -5,10 +5,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
 use crate::i18n::{t, tf};
-use crate::treeops::{FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with};
+use crate::index_list::{FolderMatch, FolderNames, IndexListEntry, scan_index};
+use crate::treeops::{
+    FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, find_index_name, is_index_name,
+    is_markdown_path,
+};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -64,16 +66,9 @@ pub fn index_link_present(target: &Path) -> bool {
 /// [`crate::treeops::missing_index_entries`] does: the badge is the number
 /// not present.
 pub fn index_links(folder: &Path, index_path: &Path, text: &str) -> Vec<IndexLink> {
-    let index_str = index_path.to_string_lossy();
-    crate::treeops::checkable_entries(text, &index_str)
+    crate::treeops::checked_targets(folder, index_path, text)
         .into_iter()
-        .map(|item| {
-            let target = match &item.name {
-                Some(name) => folder.join(name),
-                // Verbatim Windows paths do not accept the slashes used by link resolution.
-                None if cfg!(windows) => PathBuf::from(item.target.replace('/', "\\")),
-                None => PathBuf::from(&item.target),
-            };
+        .map(|(_, target)| {
             let key = crate::backlinks::path_key(&target);
             IndexLink { present: index_link_present(&target), target, key }
         })
@@ -84,7 +79,6 @@ fn missing_links(links: &[IndexLink]) -> usize {
     links.iter().filter(|l| !l.present).count()
 }
 
-const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 const META_READ_BYTES: u64 = 4 * 1024;
 const META_READ_MAX_BYTES: u64 = 64 * 1024;
 
@@ -96,11 +90,6 @@ fn note(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
-pub fn is_note_path(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| crate::index_list::is_note_name(&name.to_string_lossy()))
-}
-
 pub fn link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -110,6 +99,111 @@ pub fn link(meta: &fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     meta.is_symlink()
+}
+
+/// Exact-case normalized key for a path: slashes normalized and verbatim
+/// prefix stripped, lowercasing ONLY a Windows drive or UNC prefix while
+/// preserving every directory and file name's letter case.
+pub fn exact_path_key(path: &Path) -> String {
+    let mut sp = crate::backlinks::split_str_path(&path.to_string_lossy());
+    if !sp.root.is_empty() {
+        sp.root = sp.root.to_lowercase();
+    }
+    crate::backlinks::join_split(&sp)
+}
+
+/// Resolves `spelled` against the entries actually present on disk, returning
+/// `FolderMatch::One(path)` (spelled as on disk), `FolderMatch::None`, or
+/// `FolderMatch::Ambiguous`. When `library_root` is `Some(root)`, checks
+/// containment, hidden names, and rejects links along the relative path.
+pub fn resolve_path_on_disk(library_root: Option<&Path>, spelled: &Path) -> FolderMatch<PathBuf> {
+    resolve_path_on_disk_in(&mut crate::treeops::Listings::default(), library_root, spelled)
+}
+
+pub(crate) fn resolve_path_on_disk_in(
+    folders: &mut crate::treeops::Listings,
+    library_root: Option<&Path>,
+    spelled: &Path,
+) -> FolderMatch<PathBuf> {
+    if let Some(root) = library_root {
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            return FolderMatch::None;
+        };
+        if link(&root_meta) {
+            return FolderMatch::None;
+        }
+        let Ok(rel) = relative_to_root(root, spelled) else {
+            return FolderMatch::None;
+        };
+        if rel.as_os_str().is_empty() {
+            return if root_meta.is_dir() {
+                FolderMatch::One(root.to_path_buf())
+            } else {
+                FolderMatch::None
+            };
+        }
+        let mut cur = root.to_path_buf();
+        for part in rel.components() {
+            let Component::Normal(name) = part else {
+                return FolderMatch::None;
+            };
+            if hidden(&name.to_string_lossy()) {
+                return FolderMatch::None;
+            }
+            let next = match folders.resolve(&cur.join(name)) {
+                FolderMatch::One(found) => found,
+                FolderMatch::None => return FolderMatch::None,
+                FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+            };
+            if next.file_name().is_some_and(|n| hidden(&n.to_string_lossy())) {
+                return FolderMatch::None;
+            }
+            let Ok(meta) = fs::symlink_metadata(&next) else {
+                return FolderMatch::None;
+            };
+            if link(&meta) {
+                return FolderMatch::None;
+            }
+            cur = next;
+        }
+        return FolderMatch::One(cur);
+    }
+
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = spelled;
+    let mut first = true;
+    let base = loop {
+        if !first && fs::symlink_metadata(cur).is_ok() {
+            break cur.to_path_buf();
+        }
+        first = false;
+        let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) else {
+            if let Ok(meta) = fs::symlink_metadata(cur) {
+                if !link(&meta) {
+                    return FolderMatch::One(cur.to_path_buf());
+                }
+            }
+            return FolderMatch::None;
+        };
+        rest.push(name.to_os_string());
+        cur = parent;
+    };
+    let mut resolved = base;
+    for name in rest.into_iter().rev() {
+        let next = match folders.resolve(&resolved.join(&name)) {
+            FolderMatch::One(found) => found,
+            FolderMatch::None => return FolderMatch::None,
+            FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+        };
+        let Ok(meta) = fs::symlink_metadata(&next) else {
+            return FolderMatch::None;
+        };
+        if link(&meta) {
+            return FolderMatch::None;
+        }
+        resolved = next;
+    }
+    FolderMatch::One(resolved)
 }
 
 /// Resolve an existing child without following links (also used by script opens).
@@ -137,14 +231,47 @@ pub fn resolve(root: &Path, relative: &Path) -> io::Result<PathBuf> {
 /// `desktop/files.mjs:52`; the gate keeps the text native and can hold more).
 pub const MAX_NOTE_BYTES: u64 = 128 * 1024 * 1024;
 pub const ERR_FILE_TOO_LARGE: &str = "文件过大（上限 128 MB）"; // i18n-key
+pub const ERR_NOT_UTF8: &str = "文件不是 UTF-8 文本"; // i18n-key
 
-pub fn read_text_capped(path: &Path) -> io::Result<String> {
-    read_text_capped_limit(path, MAX_NOTE_BYTES)
+fn checked_note<T: AsRef<str>, E>(decoded: Result<T, E>) -> io::Result<T> {
+    decoded.ok().filter(|s| !s.as_ref().as_bytes().contains(&0))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, t(ERR_NOT_UTF8)))
 }
 
-pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String> {
-    let file = File::open(path)?;
-    let meta = file.metadata()?;
+/// Checks that `bytes` is valid UTF-8 with no NUL byte (leading BOM kept).
+pub fn decode_note_str(bytes: &[u8]) -> io::Result<&str> {
+    checked_note(std::str::from_utf8(bytes))
+}
+
+/// Owned counterpart of [`decode_note_str`].
+pub fn decode_note_bytes(bytes: Vec<u8>) -> io::Result<String> {
+    checked_note(String::from_utf8(bytes))
+}
+
+/// Keep lookahead in the buffer for the next, larger prefix. A partial
+/// character may be omitted only after seeing its complete valid encoding.
+fn read_prefix(file: &mut File, buf: &mut Vec<u8>, limit: u64) -> io::Result<(String, bool)> {
+    Read::by_ref(file).take(limit.saturating_add(1) - buf.len() as u64).read_to_end(buf)?;
+    if buf.len() as u64 <= limit {
+        return decode_note_bytes(std::mem::take(buf)).map(|s| (s, false));
+    }
+    let end = limit as usize;
+    let mut visible = end;
+    if let Err(e) = std::str::from_utf8(&buf[..end])
+        && e.error_len().is_none()
+    {
+        visible = e.valid_up_to();
+        while std::str::from_utf8(&buf[visible..]).is_err_and(|e| e.error_len().is_none()) {
+            if Read::by_ref(file).take(1).read_to_end(buf)? == 0 {
+                break;
+            }
+        }
+        decode_note_str(&buf[visible..])?;
+    }
+    Ok((decode_note_str(&buf[..visible])?.to_owned(), true))
+}
+
+pub fn read_open_text_capped(file: File, meta: &fs::Metadata, max_bytes: u64) -> io::Result<String> {
     if !meta.is_file() || meta.len() > max_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidData, t(ERR_FILE_TOO_LARGE)));
     }
@@ -153,14 +280,30 @@ pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String>
     if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidData, t("文件过大")));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, t("文件不是 UTF-8 文本")))
+    decode_note_bytes(bytes)
+}
+
+pub fn read_text_capped(path: &Path) -> io::Result<String> {
+    read_text_capped_limit(path, MAX_NOTE_BYTES)
+}
+
+pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    read_open_text_capped(file, &meta, max_bytes)
+}
+
+/// Reads up to `max_bytes` from the start of `path` as valid UTF-8 with no NUL
+/// byte, trimming a partial trailing multi-byte sequence only when truncated.
+pub fn read_text_head(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    read_prefix(&mut file, &mut Vec::new(), max_bytes).map(|(text, _)| text)
 }
 
 pub fn read_note(root: &Path, path: &Path) -> io::Result<String> {
     let relative = relative_to_root(root, path).map_err(io::Error::other)?;
     let path = resolve(root, &relative)?;
-    if !is_note_path(&path) || !path.is_file() {
+    if !is_markdown_path(&path) || !path.is_file() {
         return Err(io::Error::other("expected a Markdown note"));
     }
     read_text_capped(&path)
@@ -349,6 +492,7 @@ pub fn save_new_or_existing_note_with_identity(
     backups: &Path,
     overwrite_id: Option<&crate::treeops::FileIdentity>,
 ) -> Result<(Option<PathBuf>, Option<crate::treeops::FileIdentity>), String> {
+    decode_note_str(text.as_bytes()).map_err(|e| e.to_string())?;
     let _lock = crate::treeops::lock_tree_writes();
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
     if let Some(root) = root {
@@ -576,7 +720,7 @@ fn overwrite_existing_note_with_ops(
     }
     let mut current = Vec::with_capacity(handle_meta.len() as usize);
     dst_file.read_to_end(&mut current).map_err(|e| e.to_string())?;
-    let _baseline = String::from_utf8(current.clone())
+    let _baseline = decode_note_str(&current)
         .map_err(|_| tf!("“{name}”不是文本文件，未保存", name => name))?;
     if current == text.as_bytes() {
         return Ok((None, None));
@@ -677,6 +821,7 @@ fn save_note_with_identity_typed_locked_with(
     sleep: impl FnMut(std::time::Duration),
     mut path_identity_op: impl FnMut(&Path) -> io::Result<Option<FileIdentity>>,
 ) -> Result<Option<(PathBuf, Option<crate::treeops::FileIdentity>)>, SaveNoteError> {
+    decode_note_str(text.as_bytes()).map_err(|e| SaveNoteError::Other(e.to_string()))?;
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
     if let Some(root) = root {
         let relative = relative_to_root(root, path).map_err(SaveNoteError::Other)?;
@@ -777,73 +922,46 @@ pub fn name_order(a: &str, b: &str) -> Ordering {
     x.len().cmp(&y.len()).then_with(|| a.cmp(b))
 }
 
-fn body(src: &str) -> &str {
-    let src = src.trim_start_matches('\u{feff}');
-    let mut lines = src.split_inclusive('\n');
-    let Some(first) = lines.next() else { return src };
-    if first.trim_end() != "---" { return src; }
-    let mut offset = first.len();
-    for line in lines {
-        offset += line.len();
-        if matches!(line.trim_end(), "---" | "...") {
-            return &src[offset..];
-        }
-    }
-    src
-}
-
-fn heading(src: &str) -> Option<String> {
+pub(crate) fn heading(src: &str) -> Option<String> {
     crate::treeops::leading_heading(src).map(|h| h.title)
 }
 
-fn index_target(href: &str) -> Option<String> {
-    let raw = href.split(['#', '?']).next()?;
-    let mut decoded = Vec::with_capacity(raw.len());
-    let mut bytes = raw.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hex = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
-            decoded.push(hex(bytes.next()?)? * 16 + hex(bytes.next()?)?);
-        } else { decoded.push(b); }
+/// Puts `entries` in the order of the folder's index page, given by its name
+/// and what it lists: each child once, as deep as the entries above it that
+/// have a row of their own; what it leaves out follows.
+pub fn order_entries(entries: &mut Vec<Entry>, index: Option<(&str, &[IndexListEntry])>) {
+    entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| name_order(&a.name, &b.name)));
+    let Some((name, listed)) = index else { return };
+    let names = FolderNames::new(entries.iter().map(|e| e.name.as_str()));
+    let mut rows: Vec<_> = entries.drain(..).map(Some).collect();
+    let mut take = |name: &str| names.find(name).and_then(|i| rows[i].take());
+    if let Some(mut index) = take(name) {
+        index.label = index.name.clone();
+        entries.push(index);
     }
-    let decoded = String::from_utf8(decoded).ok()?;
-    if decoded.starts_with(['/', '\\']) { return None; }
-    let parts: Vec<_> = decoded.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect();
-    match parts.as_slice() {
-        [name] => Some(name.to_lowercase()),
-        [name, index] if INDEX_NAMES.iter().any(|i| i.eq_ignore_ascii_case(index)) => Some(name.to_lowercase()),
-        _ => None,
+    let mut below = vec![0; listed.len()];
+    for (i, entry) in listed.iter().enumerate() {
+        let depth = entry.parent.map_or(0, |parent| below[parent]);
+        let row = entry.name.as_deref().and_then(&mut take);
+        below[i] = depth + usize::from(row.is_some());
+        entries.extend(row.map(|row| Entry { depth, ..row }));
     }
+    entries.extend(rows.into_iter().flatten());
 }
 
-fn order(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
-    entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| name_order(&a.name, &b.name)));
-    let Some((name, text)) = index else { return };
-    let positions: HashMap<_, _> = entries.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
-    let mut slots: Vec<_> = entries.drain(..).map(Some).collect();
-    let mut index = slots[positions[&name.to_lowercase()]].take().unwrap();
-    index.label = index.name.clone();
-    entries.push(index);
-    let mut parents = Vec::new();
-    let mut first = false;
-    for event in Parser::new(body(text)) {
-        match event {
-            Event::Start(Tag::Item) => { parents.push(false); first = true; }
-            Event::End(TagEnd::Item) => { parents.pop(); first = false; }
-            Event::Start(Tag::Paragraph) if first => {}
-            Event::Start(Tag::Link { dest_url, .. }) if first => {
-                first = false;
-                let Some(ix) = index_target(&dest_url).and_then(|key| positions.get(&key).copied()) else { continue };
-                if let Some(mut child) = slots[ix].take() {
-                    child.depth = parents.iter().filter(|p| **p).count();
-                    entries.push(child);
-                    if let Some(last) = parents.last_mut() { *last = true; }
-                }
-            }
-            _ => first = false,
-        }
-    }
-    entries.extend(slots.into_iter().flatten());
+/// The names of the `rows` of a folder that its index page lists.
+pub fn listed_names<'a>(listed: &[IndexListEntry], rows: impl IntoIterator<Item = &'a Entry>) -> HashSet<String> {
+    let rows: Vec<&str> = rows.into_iter().map(|row| row.name.as_str()).collect();
+    let names = FolderNames::new(rows.iter().copied());
+    listed.iter()
+        .filter_map(|entry| names.find(entry.name.as_deref()?))
+        .map(|row| rows[row].to_string())
+        .collect()
+}
+
+/// Whether the index that lists `names` leaves out `entry`, whose row then waits under "not in the contents".
+pub fn left_out(names: &HashSet<String>, entry: &Entry) -> bool {
+    !crate::treeops::is_index_name(&entry.name) && !names.contains(&entry.name)
 }
 
 /// Lightweight page count for a closed subfolder without reading child notes:
@@ -852,37 +970,27 @@ pub fn folder_page_count(folder: &Path) -> Option<usize> {
     folder_meta(folder, true).0
 }
 
-fn needs_more_for_heading(buf: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(buf);
-    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    if crate::properties::has_unclosed_front(body) {
+fn needs_more_for_heading(text: &str) -> bool {
+    if crate::properties::has_unclosed_front(text) {
         return true;
     }
-    let after_front = crate::properties::split_front(body).map_or(0, |front| front.close_end);
     // The last line may be cut off, and a heading may need the line below it.
-    let lines: Vec<&str> = body[after_front..].split('\n').collect();
+    let lines = crate::properties::split_lines(crate::properties::behind_front(text));
     let complete = lines.len() - 1;
     let first = lines[..complete].iter().position(|line| !line.trim().is_empty()).unwrap_or(complete);
     first + 1 >= complete
 }
 
-fn read_meta_prefix(file: &mut File) -> io::Result<Vec<u8>> {
+fn read_meta_prefix(file: &mut File) -> io::Result<(String, bool)> {
     let mut buf = Vec::new();
-    let max = META_READ_MAX_BYTES as usize;
-    let mut limit = META_READ_BYTES as usize;
+    let mut limit = META_READ_BYTES;
     loop {
-        let want = limit.saturating_sub(buf.len());
-        if want == 0 {
-            break;
+        let (text, truncated) = read_prefix(file, &mut buf, limit)?;
+        if !truncated || limit == META_READ_MAX_BYTES || !needs_more_for_heading(&text) {
+            return Ok((text, truncated));
         }
-        let before = buf.len();
-        Read::by_ref(file).take(want as u64).read_to_end(&mut buf)?;
-        if buf.len() - before < want || buf.len() >= max || !needs_more_for_heading(&buf) {
-            break;
-        }
-        limit = (limit * 2).min(max);
+        limit = (limit * 2).min(META_READ_MAX_BYTES);
     }
-    Ok(buf)
 }
 
 /// Leading `#` heading of a file, reading in bounded steps from `META_READ_BYTES`
@@ -894,8 +1002,7 @@ pub fn file_leading_heading(path: &Path) -> Option<String> {
         return None;
     }
     let mut file = File::open(path).ok()?;
-    let buf = read_meta_prefix(&mut file).ok()?;
-    heading(&String::from_utf8_lossy(&buf))
+    heading(&read_meta_prefix(&mut file).ok()?.0)
 }
 
 /// [`file_leading_heading`] of a file in the library `root` (`None`: of no
@@ -957,12 +1064,17 @@ pub fn index_page_label(path: &Path) -> Option<String> {
 /// The folder on disk behind [`linked_folder`], with the link's own name for it.
 fn linked_folder_dir(base: &Path, href: &str) -> Option<(PathBuf, String)> {
     let target = crate::index_list::link_folder(href)?;
-    let dir = resolve(base, &target.rel_path()).ok()?;
+    let dir = resolve_path_on_disk(Some(base), &base.join(target.rel_path())).one()?;
     let meta = fs::symlink_metadata(&dir).ok()?;
     if link(&meta) || !meta.is_dir() {
         return None;
     }
-    Some((dir, target.name().to_string()))
+    let fallback = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| target.name().to_string());
+    Some((dir, fallback))
 }
 
 /// The folder a local link on an index page in `base` points to, at any
@@ -999,10 +1111,8 @@ pub fn probe_folder_index(folder: &Path) -> Option<(String, usize)> {
 pub fn probe_folder_index_links(folder: &Path) -> Option<((String, usize), Vec<IndexLink>)> {
     let index_path = crate::treeops::find_index_file(folder)?;
     let name = index_path.file_name()?.to_str()?.to_string();
-    let small = fs::metadata(&index_path).is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
-    let links = small
-        .then(|| fs::read_to_string(&index_path).ok())
-        .flatten()
+    let links = read_text_capped_limit(&index_path, LARGE_INDEX_BYTES)
+        .ok()
         .map_or_else(Vec::new, |text| index_links(folder, &index_path, &text));
     Some(((name, missing_links(&links)), links))
 }
@@ -1060,43 +1170,33 @@ fn child_folder_row(
         return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
     };
     let small = file.metadata().is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
-    let mut buf = Vec::new();
     let read = if small {
-        file.read_to_end(&mut buf)
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).and_then(|_| decode_note_bytes(buf))
     } else {
-        read_meta_prefix(&mut file).map(|b| {
-            let n = b.len();
-            buf = b;
-            n
-        })
+        read_meta_prefix(&mut file).map(|(text, _)| text)
     };
-    if read.is_err() {
-        return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
-    }
     // An unlisted folder's heading comes from the start of its index at any
     // size, as [`folder_heading`] reads it, so growing past the large size
     // keeps it (#T331); a listed one's from the whole small index.
-    let start_heading = |bytes: &[u8]| {
-        let end = bytes.len().min(META_READ_MAX_BYTES as usize);
-        heading(&String::from_utf8_lossy(&bytes[..end]))
+    let start_heading = |text: &str| {
+        if text.len() <= META_READ_MAX_BYTES as usize {
+            return heading(text);
+        }
+        heading(&text[..text.floor_char_boundary(META_READ_MAX_BYTES as usize)])
     };
-    match String::from_utf8(buf) {
+    match read {
         Ok(text) if small => {
-            let pages = count.then(|| crate::index_list::scan_index(&text).entries.len());
+            let pages = count.then(|| scan_index(&text).entries.len());
             *links = index_links(folder, &index_path, &text);
-            let title = if count { heading(&text) } else { start_heading(text.as_bytes()) };
+            let title = if count { heading(&text) } else { start_heading(&text) };
             (pages, title, Some((name, missing_links(links))))
         }
         Ok(text) => (None, heading(&text), Some((name, 0))),
-        // Not UTF-8: no entries to count or check; a whole one counts its items.
-        Err(e) => {
-            let title = if count && small {
-                heading(&String::from_utf8_lossy(e.as_bytes()))
-            } else {
-                start_heading(e.as_bytes())
-            };
+        // Not valid UTF-8 or contains NUL: no heading, entries or links.
+        Err(_) => {
             let pages = (count && small).then(|| folder_item_count(folder)).flatten();
-            (pages, title, Some((name, 0)))
+            (pages, None, Some((name, 0)))
         }
     }
 }
@@ -1113,12 +1213,9 @@ pub fn folder_meta(folder: &Path, count: bool) -> (Option<usize>, Option<String>
     // `find_index_file` gives only a real file, never a link.
     if let Some(index_path) = crate::treeops::find_index_file(folder) {
         if count {
-            if let Ok(mut file) = File::open(&index_path) {
-                let mut text = String::new();
-                if file.read_to_string(&mut text).is_ok() {
-                    let pages = crate::index_list::scan_index(&text).entries.len();
-                    return (Some(pages), heading(&text));
-                }
+            if let Ok(text) = read_text_capped(&index_path) {
+                let pages = scan_index(&text).entries.len();
+                return (Some(pages), heading(&text));
             }
         } else {
             return (None, file_leading_heading(&index_path));
@@ -1135,7 +1232,7 @@ fn folder_item_count(folder: &Path) -> Option<usize> {
     let mut count = 0usize;
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
-        if hidden(&name) || INDEX_NAMES.iter().any(|i| i.eq_ignore_ascii_case(&name)) {
+        if hidden(&name) || is_index_name(&name) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(item.path()) else {
@@ -1144,7 +1241,7 @@ fn folder_item_count(folder: &Path) -> Option<usize> {
         if link(&meta) {
             continue;
         }
-        if meta.is_dir() || (meta.is_file() && crate::index_list::is_note_name(&name)) {
+        if meta.is_dir() || (meta.is_file() && is_markdown_path(&name)) {
             count += 1;
         }
     }
@@ -1184,8 +1281,7 @@ fn list_with_diffs_and_extras_with_meta(
     }
     let mut pending = Vec::new();
     let mut unreadable = Vec::new();
-    let mut dir_names = HashSet::new();
-    for item in fs::read_dir(folder)? {
+    for item in fs::read_dir(&folder)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
@@ -1203,12 +1299,9 @@ fn list_with_diffs_and_extras_with_meta(
         let is_file = meta.is_file();
         let is_md = is_file && note(&path);
         let diff = is_file && other_formats && crate::diffview::is_diff_name(&name);
-        let is_extra_note = is_file && !is_md && !diff && crate::index_list::is_note_name(&name);
+        let is_extra_note = is_file && !is_md && !diff && is_markdown_path(&name);
         if link(&meta) || !(is_dir || is_md || diff || is_extra_note) {
             continue;
-        }
-        if is_dir {
-            dir_names.insert(name.to_lowercase());
         }
         pending.push(PendingItem {
             name,
@@ -1219,42 +1312,27 @@ fn list_with_diffs_and_extras_with_meta(
         });
     }
 
-    let index = INDEX_NAMES
-        .iter()
-        .find_map(|wanted| {
-            pending
-                .iter()
-                .find(|p| !p.is_dir && p.name.eq_ignore_ascii_case(wanted))
-        })
-        .and_then(|p| fs::read_to_string(&p.path).ok().map(|s| (p.name.clone(), s)));
+    let files: Vec<&str> = pending.iter().filter(|p| !p.is_dir).map(|p| p.name.as_str()).collect();
+    let index = find_index_name(&files)
+        .and_then(|name| read_text_capped(&folder.join(name)).ok().map(|s| (name.to_string(), s)));
 
-    let (listed_names, eligible_excerpt_names) = if let Some((_, ref idx_text)) = index {
-        let scan = crate::index_list::scan_index(idx_text);
-        let mut listed = HashSet::new();
-        let mut eligible = HashSet::new();
-        for e in &scan.entries {
-            if let Some(name) = &e.name {
-                let lower = name.to_lowercase();
-                listed.insert(lower.clone());
-                let is_folder = crate::index_list::folder_entry(&e.href, |n| {
-                    dir_names.contains(&n.to_lowercase())
-                });
-                if !is_folder && e.rest.trim().is_empty() {
-                    eligible.insert(lower);
-                }
-            }
-        }
-        (listed, eligible)
-    } else {
-        (HashSet::new(), HashSet::new())
-    };
+    let index_entries = index.as_ref().map_or(Vec::new(), |(_, text)| scan_index(text).entries);
+    let names = FolderNames::new(pending.iter().map(|p| p.name.as_str()));
+    let mut listed = vec![false; pending.len()];
+    let mut with_excerpt = vec![false; pending.len()];
+    for entry in &index_entries {
+        let Some(i) = entry.name.as_deref().and_then(|name| names.find(name)) else { continue };
+        listed[i] = true;
+        let folder = crate::index_list::folder_entry(&entry.href, |_| pending[i].is_dir);
+        with_excerpt[i] |= !folder && entry.rest.trim().is_empty();
+    }
 
     let mut entries = Vec::new();
     let mut extra_notes = Vec::new();
     let mut child_indexes = HashMap::new();
     let mut child_index_links = HashMap::new();
     let mut listed_folders = HashSet::new();
-    for item in pending {
+    for (item, (listed, with_excerpt)) in pending.into_iter().zip(listed.into_iter().zip(with_excerpt)) {
         let mut label = None;
         let mut excerpt = None;
         let mut page_count = None;
@@ -1262,7 +1340,6 @@ fn list_with_diffs_and_extras_with_meta(
             // A folder's label is its own index's heading; `name` stays the disk name.
             // One read of its index, whole only when small (#T301), serves its
             // count, its label and the tree's badge for it (#T319).
-            let listed = listed_names.contains(&item.name.to_lowercase());
             let (index, links);
             ((page_count, label, index), links) = child_folder_meta(&item.path, listed);
             if let Some(index) = index {
@@ -1275,14 +1352,10 @@ fn list_with_diffs_and_extras_with_meta(
                 listed_folders.insert(item.path.clone());
             }
         } else if !item.diff {
-            if let Ok(buf) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f)) {
-                let text = String::from_utf8_lossy(&buf);
+            if let Ok((text, _)) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f))
+            {
                 label = heading(&text);
-                let lower = item.name.to_lowercase();
-                let is_index = INDEX_NAMES
-                    .iter()
-                    .any(|i| i.eq_ignore_ascii_case(&item.name));
-                if !is_index && listed_names.contains(&lower) && eligible_excerpt_names.contains(&lower) {
+                if !is_index_name(&item.name) && with_excerpt {
                     let front = label.is_none().then(|| crate::treeops::front_title(&text)).flatten();
                     let ex_title = label
                         .as_deref()
@@ -1307,7 +1380,7 @@ fn list_with_diffs_and_extras_with_meta(
             entries.push(entry);
         }
     }
-    order(&mut entries, index.as_ref().map(|(n,s)| (n.as_str(), s.as_str())));
+    order_entries(&mut entries, index.as_ref().map(|(name, _)| (name.as_str(), index_entries.as_slice())));
     extra_notes.sort_by(|a, b| name_order(&a.name, &b.name));
     Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
 }
@@ -1331,7 +1404,7 @@ mod tests {
     #[test]
     fn plain_folder_order_is_folders_first_and_numeric() {
         let mut rows = vec![entry("a10.md", false), entry("b", true), entry("a2.md", false)];
-        order(&mut rows, None);
+        order_entries(&mut rows, None);
         assert_eq!(rows.iter().map(|e| &*e.name).collect::<Vec<_>>(), ["b", "a2.md", "a10.md"]);
         assert!(hidden(".private") && hidden("node_modules") && note(Path::new("A.MD")));
         assert!(resolve(Path::new("."), Path::new("../outside")).is_err());
@@ -1340,7 +1413,8 @@ mod tests {
     #[test]
     fn index_orders_each_child_once_and_preserves_nesting() {
         let mut rows = vec![entry("other", true), entry("SUMMARY.md", false), entry("A 1.md", false), entry("B.md", false)];
-        order(&mut rows, Some(("SUMMARY.md", "- [B](b.md)\n  - [A](A%201.md)\n- [duplicate](B.md)\n- [external](../other)\n")));
+        let index = scan_index("- [B](b.md)\n  - [A](A%201.md)\n- [duplicate](B.md)\n- [external](../other)\n");
+        order_entries(&mut rows, Some(("SUMMARY.md", &index.entries[..])));
         assert_eq!(rows.iter().map(|e| (&*e.name,e.depth)).collect::<Vec<_>>(),
             [("SUMMARY.md",0),("B.md",0),("A 1.md",1),("other",0)]);
     }
@@ -2489,10 +2563,10 @@ mod tests {
             "alt.mdown",
             "short.mkd",
         ] {
-            assert!(is_note_path(Path::new(name)), "expected note: {name}");
+            assert!(is_markdown_path(name), "expected note: {name}");
         }
         for name in ["pic.png", "main.rs", "data.json", "fix.diff", "fix.patch", "README", "a.md.bak"] {
-            assert!(!is_note_path(Path::new(name)), "expected non-note: {name}");
+            assert!(!is_markdown_path(name), "expected non-note: {name}");
         }
 
         let dir = std::env::temp_dir().join(format!("marklore-lib-nonmd-read-{}", std::process::id()));
@@ -2655,6 +2729,30 @@ mod tests {
     }
 
     #[test]
+    fn heading_and_fixed_head_validate_the_character_across_the_boundary() {
+        let path = std::env::temp_dir().join(format!("marklore-head-{}.md", std::process::id()));
+        let mut prefix = b"# Title\n\n".to_vec();
+        prefix.resize(META_READ_BYTES as usize - 1, b' ');
+        for (tail, valid) in [
+            (&b"\xf0"[..], false),
+            (b"\xf0\x9f", false),
+            (b"\xf0\x9f\x98X", false),
+            (b"\xf0\x9f\x98\x80", true),
+        ] {
+            fs::write(&path, [prefix.as_slice(), tail].concat()).unwrap();
+            let head = read_text_head(&path, META_READ_BYTES);
+            if valid {
+                assert_eq!(head.unwrap().as_bytes(), prefix.as_slice());
+                assert_eq!(file_leading_heading(&path).as_deref(), Some("Title"));
+            } else {
+                assert_eq!(head.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(file_leading_heading(&path), None);
+            }
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn file_leading_heading_reads_past_4kib_frontmatter_in_bounded_steps() {
         let dir = std::env::temp_dir().join(format!("marklore-file-heading-long-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2688,9 +2786,10 @@ mod tests {
         }
         fs::write(&large, &text).unwrap();
         let mut file = File::open(&large).unwrap();
-        let buf = read_meta_prefix(&mut file).unwrap();
+        let (buf, truncated) = read_meta_prefix(&mut file).unwrap();
         assert_eq!(buf.len() as u64, META_READ_BYTES);
-        assert_eq!(heading(&String::from_utf8_lossy(&buf)).as_deref(), Some("Early Heading"));
+        assert!(truncated);
+        assert_eq!(heading(&buf).as_deref(), Some("Early Heading"));
         assert_eq!(file_leading_heading(&large).as_deref(), Some("Early Heading"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2761,6 +2860,48 @@ mod tests {
         assert_eq!(listing.unreadable[0].name, "blocked.md");
         assert!(listing.unreadable[0].error.contains("denied"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_order_leaves_front_matter_out_and_rules_in() {
+        for (note, _, inner) in crate::properties::front_samples() {
+            let mut rows = vec![entry("SUMMARY.md", false), entry("a.md", false), entry("in.md", false)];
+            order_entries(&mut rows, Some(("SUMMARY.md", &scan_index(&note).entries[..])));
+            assert_eq!(rows[1].name == "in.md", inner, "{note:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_note_does_not_follow_a_folder_replaced_by_a_link() {
+        let dir = std::env::temp_dir().join(format!("marklore-save-symlink-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("Notes");
+        let sub = root.join("Sub");
+        let outside = dir.join("Outside");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let orig = "# Plan\n";
+        fs::write(sub.join("Plan.md"), orig).unwrap();
+        fs::write(outside.join("Plan.md"), orig).unwrap();
+        fs::rename(&sub, root.join("Moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        assert!(save_note(Some(&root), &sub.join("Plan.md"), orig, "changed\n", &backups).is_err());
+        assert!(
+            save_new_or_existing_note_with_identity(
+                Some(&root),
+                &sub.join("New.md"),
+                "# New\n",
+                &backups,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(outside.join("Plan.md")).unwrap(), orig);
+        assert_eq!(fs::read_to_string(root.join("Moved/Plan.md")).unwrap(), orig);
+        assert!(!outside.join("New.md").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,10 +3,8 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
@@ -15,8 +13,10 @@ use gpui::{
 };
 use marklore_core::edit::{Step, TextPath, block_at};
 use marklore_core::i18n::{t, tf};
+use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::model::plain;
 use marklore_core::slug::{Slugger, for_each_heading, heading_text, legacy_heading_slug, walk_blocks};
+use marklore_core::treeops::is_markdown_path;
 use marklore_core::{Block, Document, Inline, RawKind};
 
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
@@ -38,6 +38,52 @@ pub fn is_script_mode() -> bool {
     #[cfg(not(feature = "shot"))]
     {
         false
+    }
+}
+
+/// Who asked to bring something into view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RevealAsker {
+    Caret,
+    Find { scan_gen: u64, match_index: usize },
+    AiMark { id: String },
+    FootnoteLink { num: usize },
+    HeadingLink,
+}
+
+/// What should be brought into view.
+#[derive(Clone, Debug)]
+pub(crate) enum RevealTarget {
+    Caret { smooth_near: bool },
+    TextRange {
+        path: TextPath,
+        spans: Vec<crate::find::HitSpan>,
+        index_slot: Option<usize>,
+        block_fallback: bool,
+        align_top: bool,
+    },
+    FootnoteDef { num: usize, align_top: bool },
+    PendingAnchor(String),
+}
+
+/// One unified request to bring the caret, a find match, an AI mark, a
+/// footnote, or a heading link into view once the list paints the live
+/// document revision and layout.
+#[derive(Clone, Debug)]
+pub(crate) struct RevealRequest {
+    pub(crate) asker: RevealAsker,
+    pub(crate) doc_rev: u64,
+    pub(crate) target: RevealTarget,
+    pub(crate) tries: u8,
+    pub(crate) max_tries: u8,
+}
+
+impl RevealRequest {
+    pub(crate) fn pinned_path(&self) -> Option<&TextPath> {
+        match &self.target {
+            RevealTarget::TextRange { path, .. } => Some(path),
+            _ => None,
+        }
     }
 }
 
@@ -297,181 +343,52 @@ pub enum ResolvedLink {
     Unsupported(String),
 }
 
-pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = (bytes[i + 1] as char).to_digit(16);
-            let h2 = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(a), Some(b)) = (h1, h2) {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-pub fn split_link(href: &str) -> (String, Option<String>) {
-    let trimmed = href.trim();
-    let unwrapped = trimmed
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(trimmed);
-    match unwrapped.split_once('#') {
-        Some((t, a)) => {
-            let anchor = percent_decode(a);
-            (
-                percent_decode(t),
-                (!anchor.is_empty()).then_some(anchor),
-            )
-        }
-        None => (percent_decode(unwrapped), None),
-    }
-}
-
-pub fn is_web_url(href: &str) -> bool {
-    let s = href.trim();
-    let s = s
-        .strip_prefix('<')
-        .and_then(|v| v.strip_suffix('>'))
-        .unwrap_or(s);
-    let low = s.to_ascii_lowercase();
-    low.starts_with("http://") || low.starts_with("https://")
-}
-
-pub fn is_note_path(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "md" | "markdown" | "mdown" | "mkd" | "txt"
-        )
-    })
-}
-
-fn has_uri_scheme(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once(':') else {
-        return false;
-    };
-    if scheme.len() <= 1 {
-        // Single ASCII letter before ':' is a Windows drive letter (e.g. C:\note.md).
-        return false;
-    }
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-}
-
-fn strip_file_drive_prefix(s: &str) -> &str {
-    let low = s.to_ascii_lowercase();
-    if !low.starts_with("file:") {
-        return s;
-    }
-    let rest = s[5..].trim_start_matches('/');
-    let mut chars = rest.chars();
-    if chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':') {
-        return rest;
-    }
-    s
-}
-
-/// Lexically resolves `rel` against `base_dir` (handling `.`, `..`, `/` and `\`)
-/// without requiring the target file to exist on disk.
-pub fn normalize_path(base_dir: &Path, rel: &str) -> PathBuf {
-    let rel_clean = rel.replace('\\', "/");
-    let candidate = Path::new(&rel_clean);
-    let mut out = if candidate.is_absolute() {
-        PathBuf::new()
-    } else {
-        base_dir.to_path_buf()
-    };
-    for comp in candidate.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(seg) => out.push(seg),
-        }
-    }
-    out
-}
-
 pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
-    if target.is_empty() || target == "#" {
-        t("无效链接")
-    } else if target.starts_with("//") || target.starts_with("\\\\") {
-        t("暂不支持网络共享路径，请使用本机磁盘文件")
-    } else if has_uri_scheme(target) {
-        t("不支持此链接协议")
-    } else {
-        t("此文件类型暂不直接启动，请在文件夹中打开。")
+    match LinkTarget::read(target).place {
+        Place::Own => t("无效链接"),
+        Place::Share => t("暂不支持网络共享路径，请使用本机磁盘文件"),
+        Place::NoFile => t("不支持此链接协议"),
+        Place::Relative | Place::Absolute => t("此文件类型暂不直接启动，请在文件夹中打开。"),
     }
 }
 
-/// Lexically resolves a note href (and optional `#anchor`) against `base_file`
-/// without touching the disk. Returns `None` for web URLs, unsupported schemes,
-/// non-note files, or same-note anchors when `base_file` is empty.
+/// The note (and optional `#anchor`) `href` in `base_file` names, without
+/// touching the disk. Returns `None` for web URLs, unsupported schemes,
+/// non-note files, and what `LinkTarget::file` has no file for.
 pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
-    let trimmed = href
-        .trim()
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(href.trim());
-    if trimmed.is_empty() || is_web_url(trimmed) {
-        return None;
-    }
-    let (target, anchor) = split_link(trimmed);
-    if target.is_empty() {
-        return (anchor.is_some() && !base_file.as_os_str().is_empty() && is_note_path(base_file))
-            .then(|| (base_file.to_path_buf(), anchor));
-    }
-    let local = strip_file_drive_prefix(&target);
-    if local.starts_with("//") || local.starts_with("\\\\") || has_uri_scheme(local) {
-        return None;
-    }
-    let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
-    let path = normalize_path(base_dir, local);
-    is_note_path(&path).then_some((path, anchor))
+    let link = LinkTarget::read(href);
+    let path = link.file(base_file)?;
+    is_markdown_path(&path).then_some((path, link.anchor))
 }
 
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
-    let trimmed = href
-        .trim()
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(href.trim());
-    if trimmed.is_empty() {
-        return ResolvedLink::Unsupported(String::new());
+    resolve_target(base_file, LinkTarget::read(href))
+}
+
+/// `resolve_link` for a link that is read already.
+pub(crate) fn resolve_target(base_file: &Path, link: LinkTarget) -> ResolvedLink {
+    if matches!(link.scheme.as_deref(), Some("http" | "https")) {
+        return ResolvedLink::Web(link.address);
     }
-    if is_web_url(trimmed) {
-        return ResolvedLink::Web(trimmed.to_string());
-    }
-    let (target, anchor) = split_link(trimmed);
-    if target.is_empty() {
-        return match anchor {
-            Some(a) => ResolvedLink::Heading { anchor: a },
-            None => ResolvedLink::Unsupported(trimmed.to_string()),
-        };
-    }
-    let local = strip_file_drive_prefix(&target);
-    if local.starts_with("//") || local.starts_with("\\\\") || has_uri_scheme(local) {
-        return ResolvedLink::Unsupported(trimmed.to_string());
-    }
-    let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
-    let path = normalize_path(base_dir, local);
-    let display = match &anchor {
-        Some(a) => format!("{target}#{a}"),
-        None => target,
+    let file = link.file(base_file);
+    let LinkTarget { address, place, path: target, anchor, .. } = link;
+    let display = match (place, &anchor) {
+        (Place::Own, Some(anchor)) => return ResolvedLink::Heading { anchor: anchor.clone() },
+        (Place::Own, None) => base_file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        (_, Some(a)) => format!("{target}#{a}"),
+        (_, None) => target.clone(),
     };
-    if !is_note_path(&path) {
+    let Some(path) = file else {
+        return match place {
+            // The note has no folder yet for the link to start from.
+            Place::Relative if is_markdown_path(&target) => {
+                ResolvedLink::MissingNote { path: PathBuf::from(target), display, anchor }
+            }
+            Place::Relative => ResolvedLink::MissingLocalFile { path: PathBuf::from(target), display },
+            _ => ResolvedLink::Unsupported(address),
+        };
+    };
+    if !is_markdown_path(&path) {
         if is_blocked_executable(&path) {
             return ResolvedLink::BlockedExecutable { path, display };
         }
@@ -605,8 +522,9 @@ impl RawHeadings {
             .filter(|a| a.heading_kind)
             .map(|a| (a.line, a.id))
             .collect();
-        let starts =
-            std::iter::once(bom).chain(body.match_indices('\n').map(|(at, _)| bom + at + 1)).collect();
+        let starts = marklore_core::properties::line_ranges(body)
+            .map(|(line, _)| bom + line.start)
+            .collect();
         Self { text, ranges, heads, starts, reparsed: RefCell::default() }
     }
 }
@@ -663,7 +581,7 @@ fn raw_line_heading(doc: &Document, raw: &RawHeadings, anchor: &str) -> Option<(
             // indexed line without reparsing the container or snapping nearby.
             let start = line_start(heads[hit].0)?;
             let end = text[start..block_range.end]
-                .find('\n')
+                .find(['\r', '\n'])
                 .map_or(block_range.end, |nl| start + nl);
             let rel_start = start.saturating_sub(block_range.start);
             let rel_end = end.saturating_sub(block_range.start);
@@ -821,11 +739,7 @@ pub fn find_heading_block(doc: &Document, anchor: &str) -> Option<(usize, String
 }
 
 fn read_note_title(path: &Path) -> Option<String> {
-    let mut buf = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(16 * 1024).read_to_end(&mut buf))
-        .ok()?;
-    let text = String::from_utf8_lossy(&buf);
+    let text = marklore_core::library::read_text_head(path, 16 * 1024).ok()?;
     let doc = Document::open(&text);
     for entry in &doc.blocks {
         match &entry.block {
@@ -952,8 +866,6 @@ impl Editor {
             || (!self.dragging && self.sel().is_some())
             || self.bubble.anchor.is_some()
             || self.bubble.is_shown()
-            || self.has_pending_heading()
-            || self.heading_refine.is_some()
             || self.outline_target.is_some()
             || self.spy_needs_update()
             || self.has_pending_reveal()
@@ -1330,9 +1242,14 @@ impl Editor {
     }
 
     pub(crate) fn open_link(&mut self, dest: &str, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_link_target(LinkTarget::read(dest), disposition, window, cx);
+    }
+
+    /// `open_link` for a link that is read already.
+    pub(crate) fn open_link_target(&mut self, link: LinkTarget, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(true, cx);
         self.stop_link_preview_wait(cx);
-        let resolved = resolve_link(&self.file, dest);
+        let resolved = resolve_target(&self.file, link);
         self.open_resolved_link(resolved, disposition, window, cx);
     }
 
@@ -1446,25 +1363,22 @@ impl Editor {
                 self.scroll_to_outline_path(&marklore_core::edit::TextPath::top(entry.def_block), window, cx);
                 return;
             }
-            let view = self.list.viewport_bounds();
-            if view.size.height <= px(0.0) {
-                self.set_pending_heading(anchor.to_string());
+            if self.list.viewport_bounds().size.height <= px(0.0) {
+                self.queue_pending_anchor(anchor.to_string());
                 self.smooth_scroll.request_reveal_frame(window);
                 return;
             }
-            if let Some(b) = self.footnote_bounds.borrow().get(&entry.num).copied() {
-                let delta = f32::from(b.origin.y - view.origin.y) - 32.0;
-                if delta.abs() > 1.0 {
-                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
-                }
-                return;
-            }
-            if let Some(last_ix) = (0..self.doc.blocks.len()).rev().find(|&j| !self.folded_away(j)) {
-                self.stop_scrolling();
-                self.list.scroll_to_reveal_item(last_ix);
-                self.set_pending_heading(anchor.to_string());
-                self.smooth_scroll.request_reveal_frame(window);
-            }
+            self.queue_reveal(
+                RevealRequest {
+                    asker: RevealAsker::FootnoteLink { num: entry.num },
+                    doc_rev: self.doc_rev(),
+                    target: RevealTarget::FootnoteDef { num: entry.num, align_top: true },
+                    tries: 0,
+                    max_tries: crate::find::MAX_REVEAL_TRIES,
+                },
+                window,
+                Some(cx),
+            );
             return;
         }
         if self.modes.is_source() {
@@ -1513,7 +1427,7 @@ impl Editor {
                     target_path = Some(path);
                 }
             }
-            hit.map(|(ix, _)| ix)
+            hit.map(|(block_ix, _)| (block_ix, self.block_to_list_item(block_ix).unwrap_or(block_ix)))
         } else if self.is_index_view() {
             if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
                 let block_ix = path.block;
@@ -1521,7 +1435,7 @@ impl Editor {
                 if !path.steps.is_empty() || path.cell.is_some() {
                     target_path = Some(path);
                 }
-                self.block_to_list_item(block_ix)
+                self.block_to_list_item(block_ix).map(|item_ix| (block_ix, item_ix))
             } else {
                 None
             }
@@ -1531,11 +1445,11 @@ impl Editor {
             if !path.steps.is_empty() || path.cell.is_some() {
                 target_path = Some(path);
             }
-            Some(ix)
+            Some((ix, ix))
         } else {
             None
         };
-        let Some(ix) = target_ix else {
+        let Some((block_ix, item_ix)) = target_ix else {
             if is_script_mode() {
                 crate::log(&format!("opened missing-heading #{anchor}"));
             }
@@ -1546,14 +1460,14 @@ impl Editor {
             return;
         };
         if is_script_mode() {
-            crate::log(&format!("opened heading #{anchor} block={ix}"));
+            crate::log(&format!("opened heading #{anchor} block={item_ix}"));
         }
         let view = self.list.viewport_bounds();
         if view.size.height <= px(0.0) {
-            self.set_pending_heading(anchor.to_string());
+            self.queue_pending_anchor(anchor.to_string());
             if let Some(orig) = origin {
                 let dest = crate::history::NavAnchor {
-                    block: ix,
+                    block: item_ix,
                     in_source: false,
                     offset_y: 0.0,
                     caret_path: Some(self.caret.path.clone()),
@@ -1565,13 +1479,13 @@ impl Editor {
             self.smooth_scroll.request_reveal_frame(window);
             return;
         }
-        let refine_path = target_path.clone().unwrap_or_else(|| TextPath::top(ix));
+        let refine_path = target_path.clone().unwrap_or_else(|| TextPath::top(block_ix));
         if unfolded || (target_path.is_some() && self.painted.get(&refine_path).is_none()) {
             self.smooth_scroll.cancel();
-            self.heading_refine = Some((refine_path, 4));
-            if self.list.bounds_for_item(ix).is_none() {
+            self.settle_at_heading(refine_path, 4);
+            if self.list.bounds_for_item(item_ix).is_none() {
                 self.list.scroll_to(gpui::ListOffset {
-                    item_ix: ix,
+                    item_ix,
                     offset_in_item: px(0.0),
                 });
             }
@@ -1579,14 +1493,15 @@ impl Editor {
             self.smooth_scroll.request_reveal_frame(window);
         } else {
             let inset = self.block_jump_inset();
-            let item_inset = if ix == 0 { self.note_top_inset } else { px(0.0) };
+            let item_inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
             let delta = if let Some(tp) = target_path.as_ref()
                 && let Some((pb, _)) = self.painted.get(tp)
             {
-                self.heading_refine = None;
-                f32::from(pb.top() - view.top() - inset)
-            } else if let Some(b) = self.list.bounds_for_item(ix) {
-                self.heading_refine = None;
+                let delta = f32::from(pb.top() - view.top() - inset);
+                self.clear_pending_reveal();
+                delta
+            } else if let Some(b) = self.list.bounds_for_item(item_ix) {
+                self.clear_pending_reveal();
                 f32::from(b.top() + item_inset - view.top() - inset)
             } else {
                 let (est_offset, est_content, _) = crate::scrollbar::estimated_metrics(&self.list);
@@ -1598,8 +1513,8 @@ impl Editor {
                 } else {
                     self.doc.blocks.len().max(1)
                 } as f32;
-                let est_y = f32::from(est_content) * (ix as f32 / n);
-                self.heading_refine = Some((refine_path, 3));
+                let est_y = f32::from(est_content) * (item_ix as f32 / n);
+                self.settle_at_heading(refine_path, 3);
                 est_y - f32::from(est_offset + inset)
             };
             if delta.abs() > 1.0 {
@@ -1608,7 +1523,7 @@ impl Editor {
         }
         if let Some(orig) = origin {
             let dest = crate::history::NavAnchor {
-                block: ix,
+                block: item_ix,
                 in_source: false,
                 offset_y: 0.0,
                 caret_path: Some(self.caret.path.clone()),
@@ -1616,62 +1531,6 @@ impl Editor {
                 target_id: Some(anchor.to_string()),
             };
             self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
-        }
-    }
-
-    pub(crate) fn step_pending_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.list.viewport_bounds();
-        if view.size.height <= px(0.0) {
-            return;
-        }
-        if let Some(anchor) = self.take_pending_heading() {
-            self.scroll_to_heading_internal(&anchor, false, window, cx);
-            if self.heading_refine.is_some() && !self.smooth_scroll.is_animating() {
-                self.smooth_scroll.request_reveal_frame(window);
-            }
-            return;
-        }
-        if let Some((tp, tries)) = self.heading_refine.clone() {
-            if self.smooth_scroll.is_animating() {
-                return;
-            }
-            let shown = if tp.steps.is_empty() && tp.cell.is_none() { None } else { self.drawn_text(&tp) };
-            if let Some(shown) = shown {
-                if crate::rawdraw::hscroll::reveal_match(self, &tp, &shown, &[]) {
-                    self.forget_paint();
-                    self.smooth_scroll.request_reveal_frame(window);
-                }
-                let delta = f32::from(shown.bounds.top() - view.top() - self.block_jump_inset());
-                self.heading_refine = None;
-                if delta.abs() > 4.0 {
-                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
-                }
-            } else if ((tp.steps.is_empty() && tp.cell.is_none()) || self.doc.flat(&tp).is_none() || tries <= 1)
-                && let Some(b) = self.list.bounds_for_item(tp.block)
-            {
-                let item_inset = if tp.block == 0 && tp.steps.is_empty() {
-                    self.note_top_inset
-                } else {
-                    px(0.0)
-                };
-                let delta = f32::from(b.top() + item_inset - view.top() - self.block_jump_inset());
-                self.heading_refine = None;
-                if delta.abs() > 4.0 {
-                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
-                }
-            } else if tries > 0 {
-                let block = tp.block;
-                self.heading_refine = Some((tp, tries - 1));
-                if self.list.bounds_for_item(block).is_none() {
-                    self.list.scroll_to(gpui::ListOffset {
-                        item_ix: block,
-                        offset_in_item: px(0.0),
-                    });
-                }
-                self.smooth_scroll.request_reveal_frame(window);
-            } else {
-                self.heading_refine = None;
-            }
         }
     }
 
@@ -1683,6 +1542,164 @@ impl Editor {
         self.drag_state_mut().pending_reveal = None;
     }
 
+    pub(crate) fn set_pending_reveal(&mut self, req: RevealRequest) {
+        self.reveal = 0;
+        self.drag_state_mut().pending_reveal = Some(req);
+    }
+
+    pub(crate) fn cancel_pending_reveal_for_find(&mut self) {
+        if matches!(
+            self.drag_state().pending_reveal.as_ref(),
+            Some(RevealRequest { asker: RevealAsker::Find { .. }, .. })
+        ) {
+            self.clear_pending_reveal();
+        }
+    }
+
+    fn has_ai_mark(&self, id: &str) -> bool {
+        self.ai_marks
+            .spans
+            .values()
+            .any(|spans| spans.iter().any(|s| s.id == id))
+            || self
+                .ai_marks
+                .raw
+                .values()
+                .any(|slots| slots.values().any(|spans| spans.iter().any(|s| s.id == id)))
+    }
+
+    pub(crate) fn prune_stale_ai_mark_reveal(&mut self) {
+        let stale = matches!(
+            self.drag_state().pending_reveal.as_ref(),
+            Some(RevealRequest { asker: RevealAsker::AiMark { id }, .. }) if !self.has_ai_mark(id)
+        );
+        if stale {
+            self.clear_pending_reveal();
+        }
+    }
+
+    /// Keeps `path` at the top of the view for at most `tries` frames, until it is painted.
+    pub(crate) fn settle_at_heading(&mut self, path: TextPath, tries: u8) {
+        self.set_pending_reveal(RevealRequest {
+            asker: RevealAsker::HeadingLink,
+            doc_rev: self.doc_rev(),
+            target: RevealTarget::TextRange {
+                block_fallback: path.steps.is_empty() && path.cell.is_none(),
+                path,
+                spans: Vec::new(),
+                index_slot: None,
+                align_top: true,
+            },
+            tries: 0,
+            max_tries: tries,
+        });
+    }
+
+    pub(crate) fn is_settling_at_heading(&self) -> bool {
+        self.drag_state().pending_reveal.as_ref().is_some_and(|req| req.asker == RevealAsker::HeadingLink)
+    }
+
+    pub(crate) fn queue_pending_anchor(&mut self, anchor: String) {
+        self.set_pending_reveal(RevealRequest {
+            asker: RevealAsker::HeadingLink,
+            doc_rev: self.doc_rev(),
+            target: RevealTarget::PendingAnchor(anchor),
+            tries: 0,
+            max_tries: crate::find::MAX_REVEAL_TRIES,
+        });
+    }
+
+    /// A move of the caret since the last frame asks to bring it into view.
+    pub(crate) fn queue_caret_reveal(&mut self) {
+        if self.reveal > 0 {
+            let smooth_near = self.reveal >= 2;
+            self.reveal = 0;
+            if !self.dragging && self.zoom_pin.is_none() && !self.has_pending_pin() {
+                self.set_pending_reveal(RevealRequest {
+                    asker: RevealAsker::Caret,
+                    doc_rev: self.doc_rev(),
+                    target: RevealTarget::Caret { smooth_near },
+                    tries: 0,
+                    max_tries: 6,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn reveal_ai_mark_by_id(
+        &mut self,
+        id: String,
+        path: TextPath,
+        range: Range<usize>,
+        selectable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selectable {
+            self.reveal_path_for_navigation(&path);
+            self.move_to(marklore_core::edit::Caret { path: path.clone(), at: range.start }, false, cx);
+            self.reveal = 0;
+        }
+        self.queue_reveal(
+            RevealRequest {
+                asker: RevealAsker::AiMark { id },
+                doc_rev: self.doc_rev(),
+                target: RevealTarget::TextRange {
+                    path,
+                    spans: vec![crate::find::HitSpan::Flat(range)],
+                    index_slot: None,
+                    block_fallback: false,
+                    align_top: false,
+                },
+                tries: 0,
+                max_tries: crate::find::MAX_REVEAL_TRIES,
+            },
+            window,
+            Some(cx),
+        );
+        cx.notify();
+    }
+
+    fn is_reveal_request_live(&self, req: &RevealRequest) -> bool {
+        // A heading by its name is looked up when the list is laid out, whatever the revision is by then.
+        let by_name = matches!(req.target, RevealTarget::PendingAnchor(_));
+        if !by_name && (self.modes.is_source() || req.doc_rev != self.doc_rev()) {
+            return false;
+        }
+        let target_ok = match &req.target {
+            RevealTarget::Caret { .. } => self.caret.path.block < self.doc.blocks.len(),
+            RevealTarget::TextRange { path, .. } => path.block < self.doc.blocks.len(),
+            RevealTarget::FootnoteDef { num, .. } => {
+                self.modes.is_read()
+                    && self.footnotes.entry_by_num(*num).is_some()
+                    && self.footnote_host_list_item().is_some()
+            }
+            RevealTarget::PendingAnchor(_) => true,
+        };
+        if !target_ok {
+            return false;
+        }
+        match &req.asker {
+            RevealAsker::Caret => {
+                !self.dragging && self.zoom_pin.is_none() && !self.has_pending_pin()
+            }
+            RevealAsker::Find { scan_gen, match_index } => self.find.as_ref().is_some_and(|f| {
+                f.source.is_none()
+                    && !f.invalid_regex
+                    && f.scan_gen == *scan_gen
+                    && f.current == Some(*match_index)
+                    && f.matches.get(*match_index).is_some()
+            }),
+            RevealAsker::AiMark { id } => self.has_ai_mark(id),
+            RevealAsker::FootnoteLink { num } => {
+                self.modes.is_read()
+                    && self.footnotes.entry_by_num(*num).is_some()
+                    && self.footnote_host_list_item().is_some()
+            }
+            RevealAsker::HeadingLink => true,
+        }
+    }
+
     /// The highest a match or mark may stand in the view, and where one is brought.
     pub(crate) fn match_reveal_y(&self, window: &Window) -> (Pixels, Pixels) {
         let view = self.list.viewport_bounds();
@@ -1692,76 +1709,164 @@ impl Editor {
         (min_y, (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y))
     }
 
-    /// Unified navigation for find matches and AI marks: reveals `spans` of
-    /// `path`, fitting the union of all range rects when it fits in the view,
-    /// otherwise its start. If drawn geometry is stale or missing, queues the
-    /// request until the list paints the current revision and layout.
-    pub(crate) fn reveal_text_range(
+    fn scroll_toward_unpainted_target(
         &mut self,
-        req: crate::quoteedit::PendingReveal,
-        window: &mut Window,
+        path: &TextPath,
+        index_slot: Option<usize>,
+        tries: u8,
+        only_if_missing: bool,
+        window: &Window,
     ) {
-        let unfolded = self.reveal_path_for_navigation(&req.path)
-            | req.index_slot.is_some_and(|slot| self.unfold_index_entry_for_find(req.path.block, slot));
+        let mut jumped_to_table_row = false;
+        if self.drawn_layout_valid()
+            && let Some(cell) = self.cell_path_cached(path)
+            && let Some((r, _)) = cell.cell
+            && self.list.viewport_bounds().size.height > px(0.0)
+            && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
+        {
+            self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
+            self.forget_paint();
+            jumped_to_table_row = true;
+        }
+        if jumped_to_table_row {
+            return;
+        }
+        let item_ix = self.find_match_list_item(path.block, index_slot).unwrap_or(path.block);
+        if only_if_missing && self.list.bounds_for_item(item_ix).is_some() {
+            return;
+        }
+        let target_ix = if tries == 0 {
+            item_ix.saturating_sub(2)
+        } else if tries == 1 {
+            item_ix
+        } else {
+            item_ix.saturating_sub(1)
+        };
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: target_ix,
+            offset_in_item: px(0.0),
+        });
+        self.forget_paint();
+    }
+
+    pub(crate) fn queue_reveal(
+        &mut self,
+        req: RevealRequest,
+        window: &mut Window,
+        cx: Option<&mut Context<Self>>,
+    ) {
+        if !self.is_reveal_request_live(&req) {
+            self.clear_pending_reveal();
+            return;
+        }
+        self.reveal = 0;
+        let unfolded = match &req.target {
+            RevealTarget::TextRange { path, index_slot, .. } => {
+                self.reveal_path_for_navigation(path)
+                    | index_slot.is_some_and(|slot| self.unfold_index_entry_for_find(path.block, slot))
+            }
+            _ => false,
+        };
         if unfolded {
             self.forget_paint();
         }
-        let item_ix = self.find_match_list_item(req.path.block, req.index_slot).unwrap_or(req.path.block);
-        self.smooth_scroll.cancel();
-        if !unfolded && self.drawn_layout_valid() {
-            if self.try_reveal_drawn(&req, window) {
-                self.clear_pending_reveal();
-                return;
-            }
-            let mut jumped_to_table_row = false;
-            if let Some(cell) = self.cell_path_cached(&req.path)
-                && let Some((r, _)) = cell.cell
-                && self.list.viewport_bounds().size.height > px(0.0)
-                && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
-            {
-                self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
-                self.forget_paint();
-                jumped_to_table_row = true;
-            }
-            if !jumped_to_table_row && self.list.bounds_for_item(item_ix).is_none() {
-                self.list.scroll_to(gpui::ListOffset {
-                    item_ix: item_ix.saturating_sub(2),
-                    offset_in_item: px(0.0),
-                });
-                self.forget_paint();
-            }
+        if !matches!(req.asker, RevealAsker::Caret) || !self.smooth_scroll.following_caret() {
+            self.smooth_scroll.cancel();
         }
-        self.drag_state_mut().pending_reveal = Some(req);
+        if !unfolded && self.drawn_layout_valid() && self.try_reveal_drawn(&req, window, cx) {
+            self.clear_pending_reveal();
+            return;
+        }
+        match &req.target {
+            RevealTarget::TextRange { path, index_slot, .. } => {
+                let (path, index_slot) = (path.clone(), *index_slot);
+                self.scroll_toward_unpainted_target(&path, index_slot, 0, true, window);
+            }
+            RevealTarget::FootnoteDef { .. } => {
+                if let Some(host_item) = self.footnote_host_list_item()
+                    && self.list.bounds_for_item(host_item).is_none()
+                {
+                    self.stop_scrolling();
+                    self.list.scroll_to_reveal_item(host_item);
+                    self.forget_paint();
+                }
+            }
+            RevealTarget::Caret { .. } | RevealTarget::PendingAnchor(_) => {}
+        }
+        self.set_pending_reveal(req);
         self.smooth_scroll.request_reveal_frame(window);
     }
 
     /// Where what `req` asks for stands in the drawn view; `None` when it is not drawn.
-    pub(crate) fn drawn_rects(&self, req: &crate::quoteedit::PendingReveal) -> Option<Vec<Bounds<Pixels>>> {
+    pub(crate) fn drawn_rects(&self, req: &RevealRequest) -> Option<Vec<Bounds<Pixels>>> {
         if !self.drawn_layout_valid() {
             return None;
         }
-        if req.block_fallback {
-            let item_ix = self.find_match_list_item(req.path.block, req.index_slot)?;
-            let b = self.list.bounds_for_item(item_ix)?;
-            let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
-            return Some(vec![Bounds::from_corners(gpui::point(b.left(), b.top() + inset), b.bottom_right())]);
+        match &req.target {
+            RevealTarget::TextRange { path, spans, index_slot, block_fallback, .. } => {
+                if *block_fallback {
+                    let item_ix = self.find_match_list_item(path.block, *index_slot)?;
+                    let b = self.list.bounds_for_item(item_ix)?;
+                    let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
+                    return Some(vec![Bounds::from_corners(gpui::point(b.left(), b.top() + inset), b.bottom_right())]);
+                }
+                let shown = self.drawn_text(path)?;
+                let rects: Vec<Bounds<Pixels>> = if spans.is_empty() {
+                    vec![shown.bounds]
+                } else {
+                    spans.iter().flat_map(|span| shown.rects(span)).collect()
+                };
+                (!rects.is_empty()).then_some(rects)
+            }
+            RevealTarget::FootnoteDef { num, .. } => {
+                self.footnote_bounds.borrow().get(num).copied().map(|b| vec![b])
+            }
+            RevealTarget::Caret { .. } | RevealTarget::PendingAnchor(_) => None,
         }
-        let shown = self.drawn_text(&req.path)?;
-        let rects: Vec<Bounds<Pixels>> = if req.spans.is_empty() {
-            vec![shown.bounds]
-        } else {
-            req.spans.iter().flat_map(|span| shown.rects(span)).collect()
-        };
-        (!rects.is_empty()).then_some(rects)
     }
 
-    fn try_reveal_drawn(&mut self, req: &crate::quoteedit::PendingReveal, window: &mut Window) -> bool {
+    fn try_reveal_drawn(
+        &mut self,
+        req: &RevealRequest,
+        window: &mut Window,
+        cx: Option<&mut Context<Self>>,
+    ) -> bool {
         let Some(rects) = self.drawn_rects(req) else {
             return false;
         };
         let view = self.list.viewport_bounds();
         if view.size.height <= px(0.0) {
             return false;
+        }
+        let align_top = match &req.target {
+            RevealTarget::TextRange { align_top, .. } | RevealTarget::FootnoteDef { align_top, .. } => *align_top,
+            _ => false,
+        };
+        if align_top {
+            let mut moved = false;
+            if let RevealTarget::TextRange { path, block_fallback: false, .. } = &req.target
+                && crate::rawdraw::hscroll::reveal_match_rects(self, path, &rects)
+            {
+                moved = true;
+            }
+            let inset = match &req.target {
+                RevealTarget::FootnoteDef { .. } => px(32.0),
+                _ => self.block_jump_inset(),
+            };
+            let delta = f32::from(rects[0].top() - view.top() - inset);
+            if delta.abs() > 1.0 {
+                if let Some(cx) = cx {
+                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
+                } else {
+                    self.list.scroll_by(px(delta));
+                    moved = true;
+                }
+            }
+            if moved {
+                self.forget_paint();
+                self.smooth_scroll.request_reveal_frame(window);
+            }
+            return true;
         }
         let (min_y, target_y) = self.match_reveal_y(window);
         let max_y = (view.bottom() - px(40.0)).max(min_y);
@@ -1778,7 +1883,9 @@ impl Editor {
             self.list.scroll_by(top - want_top);
             moved = true;
         }
-        if !req.block_fallback && crate::rawdraw::hscroll::reveal_match_rects(self, &req.path, &rects) {
+        if let RevealTarget::TextRange { path, block_fallback: false, .. } = &req.target
+            && crate::rawdraw::hscroll::reveal_match_rects(self, path, &rects)
+        {
             moved = true;
         }
         if moved {
@@ -1788,45 +1895,164 @@ impl Editor {
         true
     }
 
-    /// Completes a queued find or AI-mark reveal after the list paints the
-    /// current revision and layout.
-    pub(crate) fn step_pending_reveal(&mut self, window: &mut Window) {
+    /// Completes a queued reveal request after the list paints the current
+    /// revision and layout.
+    pub(crate) fn step_pending_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue_caret_reveal();
         let Some(mut req) = self.drag_state_mut().pending_reveal.take() else {
             return;
         };
-        if self.try_reveal_drawn(&req, window) {
+        if !self.is_reveal_request_live(&req) {
             return;
         }
-        if req.tries < crate::find::MAX_REVEAL_TRIES {
-            if self.drawn_layout_valid()
-                && let Some(cell) = self.cell_path_cached(&req.path)
-                && let Some((r, _)) = cell.cell
-                && self.list.viewport_bounds().size.height > px(0.0)
-                && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
-            {
-                self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
-                self.forget_paint();
-                req.tries += 1;
-                self.drag_state_mut().pending_reveal = Some(req);
-                self.smooth_scroll.request_reveal_frame(window);
-                return;
+        let view = self.list.viewport_bounds();
+        match &req.target {
+            RevealTarget::PendingAnchor(anchor) => {
+                let anchor = anchor.clone();
+                if view.size.height <= px(0.0) {
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    return;
+                }
+                self.scroll_to_heading_internal(&anchor, false, window, cx);
             }
-            let item_ix = self.find_match_list_item(req.path.block, req.index_slot).unwrap_or(req.path.block);
-            let target_ix = if req.tries == 0 {
-                item_ix.saturating_sub(2)
-            } else if req.tries == 1 {
-                item_ix
-            } else {
-                item_ix.saturating_sub(1)
-            };
-            self.list.scroll_to(gpui::ListOffset {
-                item_ix: target_ix,
-                offset_in_item: px(0.0),
-            });
-            self.forget_paint();
-            req.tries += 1;
-            self.drag_state_mut().pending_reveal = Some(req);
-            self.smooth_scroll.request_reveal_frame(window);
+            RevealTarget::Caret { smooth_near } => {
+                let smooth_near = *smooth_near;
+                if self.drawn_layout_valid()
+                    && let Some((bounds, layout)) = self.painted.get(&self.caret.path).cloned()
+                {
+                    let c = layout.caret_rect(self.caret.at, self.upstream);
+                    let mut moved = false;
+                    if view.size.height > px(0.0) {
+                        let margin = px(f32::from(self.style.size) * 0.75);
+                        let shift = crate::smooth_scroll::bring_into_view_shift(
+                            bounds.origin.y + c.origin.y,
+                            bounds.origin.y + c.origin.y + c.size.height,
+                            (view.top() + self.toolbar_cover()).min(view.bottom()),
+                            view.bottom(),
+                            margin,
+                        );
+                        if shift != px(0.0) {
+                            crate::trace::count_scroll_adjust();
+                            let jump = f32::from(shift);
+                            if cx.reduce_motion() {
+                                self.list.scroll_by(shift);
+                                moved = true;
+                            } else if jump.abs() > f32::from(view.size.height) * 0.75 {
+                                self.smooth_scroll.clone().scroll_by_reveal(jump, window, cx);
+                            } else {
+                                self.smooth_scroll.clone().scroll_by_caret(jump, window, cx);
+                            }
+                        }
+                    }
+                    let selected = self.selected_in(&self.caret.path);
+                    if crate::rawdraw::hscroll::reveal_caret(
+                        self,
+                        &self.caret.path,
+                        bounds.origin.x,
+                        &c,
+                        selected.as_ref(),
+                        &layout,
+                    ) {
+                        moved = true;
+                    }
+                    if moved {
+                        self.forget_paint();
+                        self.smooth_scroll.request_reveal_frame(window);
+                    }
+                    return;
+                }
+                if self.doc.flat(&self.caret.path).is_none()
+                    && let Some(b) = self
+                        .block_to_list_item(self.caret.path.block)
+                        .and_then(|ix| self.list.bounds_for_item(ix))
+                    && view.size.height > px(0.0)
+                    && b.bottom() > (view.top() + self.toolbar_cover()).min(view.bottom())
+                    && b.top() < view.bottom()
+                {
+                    return;
+                }
+                if req.tries == 0
+                    && smooth_near
+                    && !cx.reduce_motion()
+                    && let Some(shift) = self.near_reveal_shift()
+                {
+                    self.smooth_scroll.clone().scroll_by_caret(f32::from(shift), window, cx);
+                    return;
+                }
+                if req.tries < req.max_tries {
+                    let path = self.caret.path.clone();
+                    if self.drawn_layout_valid()
+                        && let Some(cell) = self.cell_path_cached(&path)
+                        && let Some((r, _)) = cell.cell
+                        && view.size.height > px(0.0)
+                        && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
+                    {
+                        self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
+                    } else {
+                        self.scroll_block_to_reveal(path.block);
+                    }
+                    self.forget_paint();
+                    req.tries += 1;
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    crate::trace::count_reveal_anim();
+                    self.smooth_scroll.request_reveal_frame(window);
+                }
+            }
+            RevealTarget::TextRange { path, index_slot, block_fallback, .. } => {
+                let (path, index_slot, block_fallback) = (path.clone(), *index_slot, *block_fallback);
+                if req.asker == RevealAsker::HeadingLink && self.smooth_scroll.is_animating() {
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    return;
+                }
+                if self.try_reveal_drawn(&req, window, Some(cx)) {
+                    return;
+                }
+                if req.asker == RevealAsker::HeadingLink
+                    && (block_fallback || self.doc.flat(&path).is_none() || req.tries + 1 >= req.max_tries)
+                    && view.size.height > px(0.0)
+                    && let Some(item_ix) = self.block_to_list_item(path.block)
+                    && let Some(b) = self.list.bounds_for_item(item_ix)
+                {
+                    let item_inset = if item_ix == 0 && path.steps.is_empty() {
+                        self.note_top_inset
+                    } else {
+                        px(0.0)
+                    };
+                    let delta = f32::from(b.top() + item_inset - view.top() - self.block_jump_inset());
+                    if delta.abs() > 4.0 {
+                        self.smooth_scroll.clone().scroll_by(delta, window, cx);
+                    }
+                    return;
+                }
+                if req.tries < req.max_tries {
+                    self.scroll_toward_unpainted_target(&path, index_slot, req.tries, false, window);
+                    req.tries += 1;
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    self.smooth_scroll.request_reveal_frame(window);
+                }
+            }
+            RevealTarget::FootnoteDef { .. } => {
+                if self.try_reveal_drawn(&req, window, Some(cx)) {
+                    return;
+                }
+                let Some(host_item) = self.footnote_host_list_item() else {
+                    return;
+                };
+                if req.tries > 0
+                    && self.drawn_layout_valid()
+                    && self.list.bounds_for_item(host_item).is_some()
+                {
+                    return;
+                }
+                if req.tries < req.max_tries {
+                    self.stop_scrolling();
+                    self.list.scroll_to_reveal_item(host_item);
+                    self.forget_paint();
+                    req.tries += 1;
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    self.smooth_scroll.request_reveal_frame(window);
+                }
+            }
         }
     }
 
@@ -1906,6 +2132,100 @@ pub fn external_link_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names of `marklore-core`'s table of notes, clicked.
+    #[test]
+    fn note_names() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        let dir = std::env::temp_dir().join(format!("marklore-link-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            std::fs::write(dir.join(row[0]), "x\n").unwrap();
+            let opened = resolve_link(&dir.join("main.md"), row[0]);
+            assert_eq!(matches!(opened, ResolvedLink::Note { .. }), row[1] == "yes", "{}: {opened:?}", row[0]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `marklore-core`'s table of note bytes, as the title of a linked note is read.
+    #[test]
+    fn note_bytes() {
+        let dir = std::env::temp_dir().join(format!("marklore-title-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let samples = include!("../../marklore-core/tests/fixtures/rules/note-bytes.rs");
+        for (name, bytes, expected) in samples {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let title = expected.map(|(_, _, text)| {
+                if text.starts_with("# Plan") { "Plan" } else { name.trim_end_matches(".md") }
+            });
+            assert_eq!(read_note_title(&path).as_deref(), title, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `marklore-core`'s table of link targets, as a click opens them.
+    #[test]
+    fn link_targets() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/link-targets.tsv");
+        let note = Path::new("/lib/notes/main.md");
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let (href, anchor) = (row[0], (!row[1].is_empty()).then(|| row[1].to_string()));
+            let file = if cfg!(windows) { row.get(3) } else { None }.unwrap_or(&row[2]);
+            let lexical = (*file != "none").then(|| (PathBuf::from(file), anchor.clone()));
+            assert_eq!(resolve_note_target_lexical(note, href), lexical, "{href}");
+            let opened = match resolve_link(note, href) {
+                ResolvedLink::Heading { anchor } => Some((note.to_path_buf(), Some(anchor))),
+                ResolvedLink::MissingNote { path, anchor, .. } => Some((path, anchor)),
+                ResolvedLink::Web(_) | ResolvedLink::Unsupported(_) => None,
+                other => panic!("{href}: {other:?}"),
+            };
+            assert_eq!(opened, lexical, "{href}");
+        }
+    }
+
+    /// A click opens the note the index and the rewriter mean: only spaces and
+    /// control characters of ASCII around a target are none of its name.
+    #[test]
+    fn a_click_keeps_an_ideographic_space_at_the_start_of_a_name() {
+        let dir = std::env::temp_dir().join(format!("marklore-wide-space-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.md", "　a.md"] {
+            std::fs::write(dir.join(name), "x\n").unwrap();
+        }
+        for (href, name) in [("a.md", "a.md"), ("　a.md", "　a.md"), (" <　a.md>\t", "　a.md")] {
+            let note = ResolvedLink::Note { path: dir.join(name), display: name.into(), anchor: None };
+            assert_eq!(resolve_link(&dir.join("main.md"), href), note, "{href:?}");
+        }
+        assert_eq!(resolve_link(&dir.join("main.md"), " <https://a.org> "), ResolvedLink::Web("https://a.org".into()));
+        // Nor does it lose a blank that angle brackets keep, once it is read.
+        let blank = resolve_target(&dir.join("main.md"), LinkTarget::written("< a.pdf>"));
+        assert_eq!(blank, ResolvedLink::MissingLocalFile { path: dir.join(" a.pdf"), display: " a.pdf".into() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link without a path leads to the note it stands in, once that has a
+    /// file; a note without one has no folder for a relative link.
+    #[test]
+    fn a_link_without_a_path_opens_its_own_note() {
+        let dir = std::env::temp_dir().join(format!("marklore-own-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("main.md");
+        std::fs::write(&note, "# Main\n").unwrap();
+        for href in ["", "#", "?v=1"] {
+            let own = ResolvedLink::Note { path: note.clone(), display: "main.md".into(), anchor: None };
+            assert_eq!(resolve_link(&note, href), own, "{href}");
+            assert_eq!(resolve_link(Path::new(""), href), ResolvedLink::Unsupported(href.into()), "{href}");
+        }
+        assert_eq!(
+            resolve_link(Path::new(""), "a.md#x"),
+            ResolvedLink::MissingNote { path: "a.md".into(), display: "a.md#x".into(), anchor: Some("x".into()) }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn resolves_web_heading_and_unsupported_links() {
@@ -2357,7 +2677,7 @@ mod tests {
         assert_eq!(resolve_note_target_lexical(base, "https://example.com/a.md"), None);
         assert_eq!(resolve_note_target_lexical(base, "mailto:a@example.com"), None);
         assert_eq!(resolve_note_target_lexical(base, "image.png"), None);
-        assert_eq!(resolve_note_target_lexical(base, ""), None);
+        assert_eq!(resolve_note_target_lexical(base, ""), Some((base.to_path_buf(), None)));
         assert_eq!(
             resolve_note_target_lexical(base, "sub/note%201.md#h"),
             Some((PathBuf::from("/lib/sub/sub/note 1.md"), Some("h".into())))

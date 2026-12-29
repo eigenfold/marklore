@@ -16,6 +16,16 @@ use crate::settings::IndexExcerptMode;
 use crate::shell_style::{index_page as ix_css, sidebar, space};
 use super::*;
 
+/// The id of the row of the page's own entry in this line.
+pub(super) fn own_row_id(line: usize) -> String {
+    format!("own:{line}")
+}
+
+/// The id of the row of a child of the page's folder that no entry stands for.
+pub(super) fn unlisted_row_id(name: &str) -> String {
+    format!("unlisted:{name}")
+}
+
 fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
     let mut unlisted_hdr = None;
     slots
@@ -75,8 +85,8 @@ fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
                 )
             }
             IndexSlot::UnlistedItem { child, .. } => HierarchyRow::meta(
-                format!("unlisted:{}", child.name.to_lowercase()),
-                format!("unlisted:{}", child.name),
+                unlisted_row_id(&child.name),
+                unlisted_row_id(&child.name),
                 0,
                 RowRole::Item,
             )
@@ -170,23 +180,35 @@ pub(super) fn resolve_subfolder(
 
 impl ResolvedSub {
     /// What `leave_out` moves up beside the folders `listed` already.
-    fn moved_up(&self, folder: &Path, listed: &HashSet<String>) -> HashSet<String> {
+    fn moved_up(
+        &self,
+        folder: &Path,
+        sub_info: Option<&SubfolderInfo>,
+        root_info: Option<&FolderInfo>,
+        listed: &HashSet<String>,
+    ) -> HashSet<String> {
         let Some(scan) = &self.scan else { return HashSet::new() };
-        let target = |k: usize| entry_target(folder, &scan.entries[k]);
+        let target = |k: usize| entry_target(folder, &scan.entries[k], sub_info, root_info);
         let children = |k: usize| scan.entries[k].children.clone();
         indexrow::moved_up_targets(&self.roots, listed, &target, &children)
     }
 
     /// Drops what the entry of this `folder` has nested under it already (`listed`), and
     /// gives how many rows are left, at every depth.
-    pub(super) fn leave_out(&mut self, folder: &Path, listed: &HashSet<String>) -> usize {
+    pub(super) fn leave_out(
+        &mut self,
+        folder: &Path,
+        sub_info: Option<&SubfolderInfo>,
+        root_info: Option<&FolderInfo>,
+        listed: &HashSet<String>,
+    ) -> usize {
         if let Some(scan) = &self.scan {
-            let target = |k: usize| entry_target(folder, &scan.entries[k]);
+            let target = |k: usize| entry_target(folder, &scan.entries[k], sub_info, root_info);
             let children = |k: usize| scan.entries[k].children.clone();
             self.roots = indexrow::rows_not_listed(&self.roots, listed, &target, &children);
             indexrow::count_not_listed(&self.roots, listed, &target, &children)
         } else if let Some(items) = &mut self.items {
-            items.retain(|c| !listed.contains(&path_lower(&c.path)));
+            items.retain(|c| !listed.contains(&marklore_core::library::exact_path_key(&c.path)));
             items.len()
         } else {
             0
@@ -194,17 +216,42 @@ impl ResolvedSub {
     }
 }
 
-/// The file or folder an entry of the index in `owner_folder` stands for.
-pub(super) fn entry_target(owner_folder: &Path, entry: &IndexListEntry) -> Option<String> {
-    if let Some(name) = &entry.name {
-        return Some(path_lower(&owner_folder.join(name)));
+/// The file or folder an entry of the index in `owner_folder` stands for,
+/// using the on-disk spelling resolved by the listing or status check.
+pub(super) fn entry_target(
+    owner_folder: &Path,
+    entry: &IndexListEntry,
+    sub_info: Option<&SubfolderInfo>,
+    root_info: Option<&FolderInfo>,
+) -> Option<String> {
+    if let Some(child) = match sub_info {
+        Some(sub) => sub.child(entry.name.as_deref()),
+        None => root_info.and_then(|inf| inf.child(entry.name.as_deref())),
+    } {
+        return Some(marklore_core::library::exact_path_key(&child.path));
     }
-    linked_path(owner_folder, entry).as_deref().map(path_lower)
+    if let Some(inf) = root_info {
+        let s_key = status_check_key(owner_folder, &entry.href);
+        if let Some(real) = inf.resolved_targets.get(&s_key) {
+            let path = if explicit_folder_index_name(&entry.href).is_some() {
+                real.parent().unwrap_or(real.as_path())
+            } else {
+                real.as_path()
+            };
+            return Some(marklore_core::library::exact_path_key(path));
+        }
+    }
+    if let Some(name) = &entry.name {
+        return Some(marklore_core::library::exact_path_key(&owner_folder.join(name)));
+    }
+    linked_path(owner_folder, entry)
+        .as_deref()
+        .map(marklore_core::library::exact_path_key)
 }
 
 /// Where the link of an entry of the index in `owner_folder` leads.
 fn linked_path(owner_folder: &Path, entry: &IndexListEntry) -> Option<PathBuf> {
-    let path = resolve_relative_local_path(owner_folder, &entry.href)?;
+    let path = resolve_relative_target(owner_folder, &entry.address.target)?;
     // A link to a folder's index is a link to the folder.
     if explicit_folder_index_name(&entry.href).is_some() {
         path.parent().map(Path::to_path_buf)
@@ -214,9 +261,25 @@ fn linked_path(owner_folder: &Path, entry: &IndexListEntry) -> Option<PathBuf> {
 }
 
 /// The folder an entry links deeper than a direct child: no list of `owner_folder` has it.
-fn deeper_folder(owner_folder: &Path, entry: &IndexListEntry, linked: &LinkedFolder) -> Option<FolderChild> {
-    let path = linked_path(owner_folder, entry)?;
-    if entry.name.is_some() || !is_same_or_under(&path_lower(&path), &path_lower(owner_folder)) {
+fn deeper_folder(
+    owner_folder: &Path,
+    entry: &IndexListEntry,
+    linked: &LinkedFolder,
+    resolved: Option<&Path>,
+) -> Option<FolderChild> {
+    let path = match resolved {
+        Some(real) => {
+            if explicit_folder_index_name(&entry.href).is_some() {
+                real.parent()?.to_path_buf()
+            } else {
+                real.to_path_buf()
+            }
+        }
+        None => linked_path(owner_folder, entry)?,
+    };
+    let path_key = marklore_core::library::exact_path_key(&path);
+    let owner_key = marklore_core::library::exact_path_key(owner_folder);
+    if entry.name.is_some() || !is_same_or_under(&path_key, &owner_key) {
         return None;
     }
     Some(FolderChild {
@@ -240,7 +303,9 @@ pub(super) fn subfolder_count_and_empty(
     child: Option<&FolderChild>,
     listed: &HashSet<String>,
 ) -> (usize, bool) {
-    let folder = child.map(|c| path_lower(&c.path)).unwrap_or_default();
+    let folder = child
+        .map(|c| marklore_core::library::exact_path_key(&c.path))
+        .unwrap_or_default();
     let count = indexrow::closed_count(
         nested,
         own.filter(|_| !sub_is_stale),
@@ -337,13 +402,13 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             above: &HashSet<String>,
         ) {
             let entry = &sub_scan.entries[i];
-            let raw_target = index_list::link_target(&entry.href);
-            let is_local = index_list::is_local_href(&raw_target);
+            let is_local = entry.address.target.place == Place::Relative;
             let explicit_idx = explicit_folder_index_name(&entry.href);
-            let s_key = status_check_key(owner_folder, &raw_target);
+            let s_key = status_check_key(owner_folder, &entry.href);
+            let resolved_target = ctx.info.and_then(|inf| inf.resolved_targets.get(&s_key)).map(PathBuf::as_path);
             if is_local && (explicit_idx.is_some() || entry.name.is_none()) {
                 let already_checking = ctx.info.is_some_and(|inf| inf.checking.contains(&s_key));
-                if !already_checking && let Some(resolved) = resolve_relative_local_path(owner_folder, &entry.href) {
+                if !already_checking && let Some(resolved) = resolve_relative_target(owner_folder, &entry.address.target) {
                     let fname = resolved
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -358,13 +423,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 }
             }
             let child = if nested {
-                entry.name.as_deref().and_then(|n| {
-                    sub_info.and_then(|s| {
-                        s.by_name
-                            .get(&n.to_lowercase())
-                            .and_then(|&k| s.items.get(k))
-                    })
-                })
+                sub_info.and_then(|s| s.child(entry.name.as_deref()))
             } else {
                 ctx.info.and_then(|inf| inf.child(entry.name.as_deref()))
             };
@@ -395,26 +454,23 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             let deep_folder = (is_local && child.is_none() && !missing)
                 .then(|| ctx.info.and_then(|inf| inf.linked_folders.get(&s_key)))
                 .flatten();
-            let is_folder = is_local
-                && (deep_folder.is_some()
-                    || index_list::folder_entry(&entry.href, |n| {
+            let is_folder = deep_folder.is_some()
+                || index_list::folder_entry(&entry.href, |n| {
                     if nested {
-                        sub_info
-                            .and_then(|s| s.by_name.get(&n.to_lowercase()).and_then(|&k| s.items.get(k)))
-                            .is_some_and(|c| c.directory)
+                        sub_info.and_then(|s| s.child(Some(n))).is_some_and(|c| c.directory)
                     } else {
                         ctx.info
                             .and_then(|inf| inf.child(Some(n)))
                             .is_some_and(|c| c.directory)
                     }
-                }));
-            let deeper = deep_folder.and_then(|linked| deeper_folder(owner_folder, entry, linked));
+                });
+            let deeper = deep_folder.and_then(|linked| deeper_folder(owner_folder, entry, linked, resolved_target));
             let child = child.or(deeper.as_ref());
             let ix_id = if nested {
                 let sc = if scope.is_empty() { "sub" } else { scope };
                 format!("{sc}:L{}", entry.line)
             } else {
-                format!("own:{}", entry.line)
+                own_row_id(entry.line)
             };
             if !nested && ctx.focus_line_target == Some(entry.line) {
                 *ctx.pending_focus_ix_id = Some(ix_id.clone());
@@ -429,7 +485,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             } else {
                 None
             };
-            let target = |k: usize| entry_target(owner_folder, &sub_scan.entries[k]);
+            let target = |k: usize| entry_target(owner_folder, &sub_scan.entries[k], sub_info, ctx.info);
             let children = |k: usize| sub_scan.entries[k].children.clone();
             let own_children = indexrow::rows_not_listed(&entry.children, listed, &target, &children);
             let own_count = indexrow::count_not_listed(&own_children, listed, &target, &children);
@@ -443,11 +499,11 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 )
             });
             let moved_up = match (&resolved_sub, child) {
-                (Some(res), Some(c)) if !own_children.is_empty() => res.moved_up(&c.path, &above),
+                (Some(res), Some(c)) if !own_children.is_empty() => res.moved_up(&c.path, raw_sub, ctx.info, &above),
                 _ => HashSet::new(),
             };
             let sub_count = match (&mut resolved_sub, child) {
-                (Some(res), Some(c)) => Some(res.leave_out(&c.path, &above)),
+                (Some(res), Some(c)) => Some(res.leave_out(&c.path, raw_sub, ctx.info, &above)),
                 _ => (!can_follow_sub).then_some(0),
             };
             let (total_count, sub_empty) = subfolder_count_and_empty(
@@ -472,18 +528,20 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     .unwrap_or("");
                 folder_display_name(
                     fname,
-                    child.and_then(|c| c.title.as_deref()),
                     raw_sub.filter(|s| !s.stale).and_then(|s| s.index_text.as_deref()),
+                    child.and_then(|c| c.title.as_deref()),
                 )
             })
             // A deeper folder not (yet) found keeps the entry text.
             .filter(|name| !name.is_empty());
             let title = if let Some(name) = &folder_name {
-                folder_entry_row_title(&entry.label, name, Some(name), None)
+                folder_entry_row_title(&entry.title, name, None)
             } else {
                 child
                     .and_then(|c| c.title.clone())
-                    .unwrap_or_else(|| entry.title.clone())
+                    .unwrap_or_else(|| {
+                        index_list::writable_title(&entry.title).unwrap_or_else(|| entry.title.clone())
+                    })
             };
 
             let f_key = fold_key_for(entry.name.as_deref(), &entry.href, &title, scope);
@@ -542,7 +600,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     n.clone()
                 }
             } else {
-                index_list::link_target(&entry.href)
+                entry.address.target.address.clone()
             };
 
             let can_create_missing = missing
@@ -578,7 +636,9 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 fold_key: f_key,
                 total_count,
                 own_folder,
-                child_path: child.map(|c| c.path.clone()),
+                child_path: child
+                    .map(|c| c.path.clone())
+                    .or_else(|| resolved_target.filter(|_| !missing && !is_folder).map(Path::to_path_buf)),
                 child_name: child.map(|c| c.name.clone()),
                 owner_folder: owner_folder.to_path_buf(),
                 first_top_in_run,
@@ -619,7 +679,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 }
                 if let (Some(c), Some(res)) = (child, &resolved_sub) {
                     // The same folder may also be listed by its parent, with rows of its own.
-                    let tail = if deeper.is_some() { &entry.href } else { &c.name }.to_lowercase();
+                    let tail = if deeper.is_some() { &entry.href } else { &c.name }.clone();
                     let next_scope = if scope.is_empty() { tail } else { format!("{scope}/{tail}") };
                     emit_sub_rows(
                         ctx,
@@ -660,23 +720,23 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         ) {
             let is_folder = child.directory;
             let title = if is_folder {
-                folder_display_name(&child.name, child.title.as_deref(), None)
+                folder_display_name(&child.name, None, child.title.as_deref())
             } else {
                 child
                     .title
                     .clone()
-                    .unwrap_or_else(|| index_list::title_for(&child.name).to_string())
+                    .unwrap_or_else(|| treeops::base_name(&child.name).to_string())
             };
             let href = index_list::href_for(&child.name, is_folder);
             let ix_id = if scope.is_empty() {
-                format!("gen:{}", child.name.to_lowercase())
+                format!("gen:{}", child.name)
             } else {
-                format!("{scope}:N:{}", child.name.to_lowercase())
+                format!("{scope}:N:{}", child.name)
             };
             let next_scope = if scope.is_empty() {
-                child.name.to_lowercase()
+                child.name.clone()
             } else {
-                format!("{scope}/{}", child.name.to_lowercase())
+                format!("{scope}/{}", child.name)
             };
             let can_follow = is_folder && !ancestors_paths.contains(&path_lower(&child.path));
             let raw_sub = if can_follow {
@@ -693,7 +753,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 )
             });
             let sub_count = match &mut resolved_sub {
-                Some(res) => Some(res.leave_out(&child.path, listed)),
+                Some(res) => Some(res.leave_out(&child.path, raw_sub, ctx.info, listed)),
                 None => (!can_follow).then_some(0),
             };
             let (total_count, sub_empty) = subfolder_count_and_empty(
@@ -807,7 +867,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             let mut ancestors = ancestors_paths.clone();
             ancestors.insert(path_lower(folder));
             if let Some(scan) = &res.scan {
-                let target = |k: usize| entry_target(folder, &scan.entries[k]);
+                let target = |k: usize| entry_target(folder, &scan.entries[k], info, ctx.info);
                 let children = |k: usize| scan.entries[k].children.clone();
                 let sub_above = indexrow::also_listed(listed, &res.roots, &target, &children);
                 for &k in &res.roots {
@@ -864,10 +924,11 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 return;
             }
             let Some(inf) = info else { return };
-            let listed: HashSet<String> = scan
+            let listed: HashSet<&str> = scan
                 .entries
                 .iter()
-                .filter_map(|e| e.name.as_ref().map(|n| n.to_lowercase()))
+                .filter_map(|e| inf.child(e.name.as_deref()))
+                .map(|c| c.name.as_str())
                 .collect();
             let own_name = this_ed
                 .file
@@ -881,7 +942,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 .filter(|c| {
                     !treeops::is_index_name(&c.name)
                         && c.name.to_lowercase() != own_name
-                        && !listed.contains(&c.name.to_lowercase())
+                        && !listed.contains(c.name.as_str())
                 })
                 .collect();
             if unlisted.is_empty() {
@@ -896,8 +957,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     let display = if child.directory {
                         folder_display_name(
                             &child.name,
-                            child.title.as_deref(),
                             None,
+                            child.title.as_deref(),
                         )
                     } else {
                         child
@@ -933,7 +994,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         let root_listed: HashSet<String> = scan
             .entries
             .iter()
-            .filter_map(|e| entry_target(&owner_root, e))
+            .filter_map(|e| entry_target(&owner_root, e, None, info))
             .collect();
         let sections_map = this_ed.cached_sections();
         let mut r_idx = 0usize;

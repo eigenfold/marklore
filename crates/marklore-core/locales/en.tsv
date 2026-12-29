@@ -71,6 +71,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 {cause} 临时文件夹未能确认身份，已保留在：{path}	{cause} Could not verify the temporary folder's identity; kept at: {path}
 {client}（后台）	{client} (background)
 {cols} 列 × {rows} 行	{cols} columns × {rows} rows
+{count} 个文件无法读取，未检查也未更新：{names}	{count} file(s) could not be read, checked or updated: {names}
 {count} 个文件未能更新：{names}	{count} file(s) not updated: {names}
 {count} 块	{count} blocks
 {count} 页	{count} pages
@@ -178,7 +179,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 不在笔记库中	not in the library
 不存在	Missing
 不存在的位置 #{frag}	Missing place #{frag}
-不支持二进制文件或 UTF-16BE，请转换为 UTF-8	Binary files and UTF-16BE are not supported; convert to UTF-8
 不支持打开网络路径	Opening network paths is not supported
 不支持此链接协议	Unsupported link protocol
 不支持的图片类型	Unsupported image type
@@ -294,6 +294,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 关闭窗口后留在托盘	Stay in the tray when the window closes
 关闭链接预览	Close link preview
 关闭预览	Close the preview
+内容刚有变动，未加载磁盘版本	The content just changed; disk version not loaded
 关闭（Esc）	Close (Esc)
 其他	Other
 其他 AI 助手	Other AI assistants
@@ -369,6 +370,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 原位置已变动，已定位到最近小节	Original spot moved; jumped to nearest section
 原始大小	Original size
 原文	Before
+原来的条目已不在目录里，或已被改名；这个标题还没有写入。按 Esc 放弃。	Its entry is no longer in the index, or was renamed; this title is not saved yet. Press Esc to discard it.
 原笔记已删除或移动	Original note was deleted or moved
 原连接的 Marklore 现在不可用（已移动、删除，或所在磁盘未接入）：{command}\n改连会替换这项连接，磁盘接回后也不恢复；新会话起改用当前 Marklore\n设置文件：{file}	The connected Marklore is unavailable (moved, deleted, or its drive is disconnected): {command}\nSwitching replaces this connection and won't restore it if the drive returns; new sessions will use this Marklore\nSettings file: {file}
 原连接的 Marklore 现在不可用；改连会替换它，新会话起生效	The connected Marklore is unavailable; switching replaces it for new sessions
@@ -563,6 +565,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已创建《{note_name}》	Created {note_name}
 已加入锚点并复制链接；保存本笔记后链接生效	Anchor added and link copied; it works once this note is saved
 已取消导出	Export cancelled
+已取消改名	Rename cancelled
+已另存副本“{}”；原页的标题尚未写入。	Saved a copy as “{}”; the title on the original page is not saved yet.
 已启用	Enabled
 已在最上一层	Already at the top level
 已在这个文件夹中	It is already in this folder
@@ -613,6 +617,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已移除指向“{}”的链接	Removed the links to “{}”
 常用	General
 当前标签页	Current tab
+当前有其他弹窗，未能确认改名	Another dialog is open; rename could not be confirmed
 快捷键	Keyboard shortcuts
 恢复固定预览的位置与大小	Reset a pinned preview's place and size
 打开右键菜单	Open the context menu
@@ -653,6 +658,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 引用了这里（{}）	Linked here ({})
 引用链接刚被修改，请重试	Referencing links were just changed. Please try again.
 引用链接已变化，请重新确认	Referencing links changed; please confirm again
+引用链接已变化，未能完成改名	Referencing links changed; rename did not complete
 弹框编辑保持正文排版不变并实时预览；就地编辑直接在正文里展开公式源码	Popover keeps prose layout intact with live preview; inline expands formula source directly in the text
 弹框编辑（默认）	Popover (default)
 当前“大纲”已隐藏，在“外观与布局”中显示后生效；当前保留已存选项	Outline is hidden; show it in Appearance & layout to apply. Your saved choice is kept
@@ -794,6 +800,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 文件夹浏览	Folder browser
 文件夹目录页摘要	Folder index excerpts
 文件已变动，已定位到匹配内容	File changed; jumped to matching content
+文件已改名或移动，未加载磁盘版本	The file was renamed or moved; disk version not loaded
 文件正在保存，请完成后再关闭	A file is saving. Close after it finishes
 文件正在保存，请完成后再切换便携模式	A file is saving; switch portable mode after it finishes
 文件正在保存，请完成后再重新启动	A file is saving; restart after it finishes
@@ -881,6 +888,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 无法撤销：还原“{failed_name}”失败（{err}）；回滚未完成（{details}），已保留撤销记录	Cannot undo: failed to restore “{failed_name}” ({err}); rollback incomplete ({details}), undo record kept
 无法更改程序文件。请关闭 Marklore 和 AI 连接，检查文件夹权限后重试。	Cannot change the program files. Close Marklore and the AI connection, check folder permissions and try again.
 无法新建：{}	Cannot create: {}
+无法发起改名	Could not start renaming
 无法检查导出文件：{}	Cannot inspect export file: {}
 无法检查导出目标：{}	Cannot inspect export target: {}
 无法生成唯一的图片文件名	Could not generate a unique image file name
@@ -974,6 +982,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 未知字体	Unknown font
 未知错误	Unknown error
 未能更新到 v{}；可从发布页下载安装	Couldn't update to v{}; you can download it from the release page
+未能确认文件所在笔记库，未改名	Could not find the file's library; not renamed
 未能更新开机启动项	Failed to update the startup entry
 未读取到用户默认项	user default not found
 未连接\n连接后，{name} 新开的会话即可使用 Marklore\n设置文件：{file}	Not connected\nOnce connected, new {name} sessions can use Marklore\nSettings file: {file}
@@ -1022,6 +1031,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 正在下载 v{latest}… {progress}%	Downloading v{latest}… {progress}%
 正在加载目录…	Loading index…
 正在取消…	Cancelling…
+正在改名，暂未加载磁盘版本	A rename is in progress; disk version not loaded
+正在改名，请稍候。	Renaming; please wait.
 正在后台扫描文件夹…	Scanning folder in background…
 正在导出 {done} / {total}…	Exporting {done} / {total}…
 正在导出…	Exporting…
@@ -1132,6 +1143,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 确定	OK
 确认另存为	Confirm Save As
 磁盘有新版本，你的未保存内容已保留。	A newer version is on disk. Your unsaved changes were kept.
+磁盘内容又有变化，请重新确认	The file on disk changed again; please confirm again
 示例库已存在	Sample library already exists
 示例笔记库	Sample library
 示例笔记库文件夹已存在，未覆盖现有文件。	The sample library folder already exists; existing files were not overwritten.
@@ -1325,6 +1337,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 这一列右对齐	Align column right
 这一列居中	Center column
 这一列左对齐	Align column left
+这一页已不再是目录页；这个标题还没有写入。按 Esc 放弃。	This page is no longer an index page; this title is not saved yet. Press Esc to discard it.
 这个名称已被本笔记使用	This note already uses that name
 这个文件夹中未列入目录的笔记	Not in this folder's index
 这个文件夹已有目录文件	This folder already has an index file

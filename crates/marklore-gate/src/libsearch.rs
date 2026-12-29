@@ -26,9 +26,11 @@ use gpui::{
     MouseButton, Pixels, Point, ScrollHandle, StyledText, Task, Window,
     actions, canvas, div, px,
 };
+use marklore_core::backlinks::line_col_byte;
 use marklore_core::collate::locale_compare;
 use marklore_core::edit::{ATOM, Flat};
 use marklore_core::model::MathDelim;
+use marklore_core::treeops::base_name;
 use marklore_core::{Document, Inline};
 use marklore_index::js;
 use marklore_index::query::{self, MAX_HITS, MAX_NOTES, MAX_QUERY, NoteResult, Results};
@@ -110,28 +112,6 @@ pub(crate) struct NoteView {
     pub open: Option<usize>,
 }
 
-/// The name without ".md" or ".markdown".
-fn bare(name: &str) -> &str {
-    let lower = name.to_ascii_lowercase();
-    for ext in [".md", ".markdown"] {
-        if lower.ends_with(ext) {
-            return &name[..name.len() - ext.len()];
-        }
-    }
-    name
-}
-
-/// Bare filename for outside-folder matching (`desktop/name-walk.mjs`).
-fn bare_note_name(name: &str) -> &str {
-    let lower = name.to_ascii_lowercase();
-    for ext in [".md", ".markdown", ".mdown", ".mkd"] {
-        if lower.ends_with(ext) {
-            return &name[..name.len() - ext.len()];
-        }
-    }
-    name
-}
-
 /// Filename hits outside the library (`library.js` `outsideLibrary` + `name-walk.mjs`).
 pub(crate) fn match_outside_files(
     files: &[PathBuf],
@@ -147,7 +127,7 @@ pub(crate) fn match_outside_files(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let bare_lower = bare_note_name(name).to_lowercase();
+        let bare_lower = base_name(name).to_lowercase();
         if !terms.iter().all(|t| bare_lower.contains(t.as_str())) {
             continue;
         }
@@ -279,7 +259,7 @@ pub(crate) fn duplicate_folders(
     let shown: Vec<String> = results
         .iter()
         .zip(titles)
-        .map(|(r, t)| t.clone().unwrap_or_else(|| bare(&r.name).to_string()))
+        .map(|(r, t)| t.clone().unwrap_or_else(|| base_name(&r.name).to_string()))
         .collect();
     for s in &shown {
         *counts.entry(s.to_lowercase()).or_insert(0) += 1;
@@ -307,7 +287,7 @@ pub(crate) fn note_view(
     terms: &[String],
     expanded: bool,
 ) -> NoteView {
-    let shown = title.map_or_else(|| bare(&r.name).to_string(), str::to_string);
+    let shown = title.map_or_else(|| base_name(&r.name).to_string(), str::to_string);
     let drop_h1 = r.hits.len() > 1 && r.hits[0].heading && r.hits[0].plain() == shown;
     let hits: Vec<usize> = (if drop_h1 { 1 } else { 0 }..r.hits.len()).collect();
     let visible = if expanded { hits.len() } else { hits.len().min(SHOWN_HITS) };
@@ -414,27 +394,6 @@ pub(crate) fn summary(
 pub(crate) fn hit_term(parts: &[(String, bool)], terms: &[String]) -> String {
     let text: String = parts.iter().map(|(t, _)| t.as_str()).collect::<String>().to_lowercase();
     terms.iter().find(|t| text.contains(t.as_str())).or(terms.first()).cloned().unwrap_or_default()
-}
-
-/// Byte offset of a 1-based line and UTF-16 column, clamped to the line.
-pub(crate) fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
-    let mut at = 0;
-    for (n, part) in text.split_inclusive('\n').enumerate() {
-        if n + 1 == line.max(1) {
-            break;
-        }
-        at += part.len();
-    }
-    let row = text[at..].split('\n').next().unwrap_or("");
-    let row = row.strip_suffix('\r').unwrap_or(row);
-    let mut units = 0;
-    for (b, c) in row.char_indices() {
-        if units + 1 >= col.max(1) {
-            return at + b;
-        }
-        units += c.len_utf16();
-    }
-    at + row.len()
 }
 
 /// Where a hit is in the note as the gate shows it: its top-level block,
@@ -2060,13 +2019,6 @@ mod tests {
     }
 
     #[test]
-    fn names_lose_their_extension() {
-        assert_eq!(bare("a.MD"), "a");
-        assert_eq!(bare("b.markdown"), "b");
-        assert_eq!(bare("c.txt"), "c.txt");
-    }
-
-    #[test]
     fn the_summary_says_how_many() {
         let mut found = Results { terms: vec!["x".into()], total: 0, results: Vec::new() };
         assert_eq!(summary(&found, None, false, 0), vec!["没有匹配的笔记".to_string()]);
@@ -2152,10 +2104,6 @@ mod tests {
         assert_eq!(hit_target(&doc, src, 4, 20, "proof"), Some((1, 2)));
         assert_eq!(hit_target(&doc, src, 7, 5, "proof").map(|t| t.1), Some(0));
         assert_eq!(hit_target(&doc, src, 0, 1, "proof"), None);
-        assert_eq!(line_col_byte("ab\n🙂x\n", 2, 3), 7);
-        assert_eq!(line_col_byte("ab\r\ncd\r\n", 1, 99), 2);
-        assert_eq!(line_col_byte("ab\r\ncd\r\n", 2, 2), 5);
-        assert_eq!(line_col_byte("ab\ncd", 99, 1), 5);
     }
 
     #[test]
@@ -2471,6 +2419,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = dir.join("settings.cfg");
         let open_dir = dir.clone();
@@ -3051,6 +3000,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = dir.0.join("settings.cfg");
         let open_dir = dir.0.clone();

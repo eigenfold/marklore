@@ -235,7 +235,7 @@ mod suite {
         let report = |cx: &mut gpui::TestAppContext, changes: &[(&str, Action)], rescan: bool| {
             let changes =
                 changes.iter().map(|&(name, action)| Change { path: lib.join(name), action }).collect();
-            let batch = Batch { changes, renames: Vec::new(), rescan };
+            let batch = Batch { changes, rescan, ..Batch::default() };
             shell.update(cx, |s, w, cx| s.on_disk_batch(batch, w, cx)).unwrap();
         };
 

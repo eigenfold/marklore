@@ -112,13 +112,13 @@ fn place_breadcrumb_menu(anchor: Bounds<Pixels>, sibling_count: usize, viewport:
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SeparatorKind {
+pub(crate) enum SeparatorKind {
     None,
     Static,
     Button(usize),
 }
 
-fn segment_separators(segments: &[BreadcrumbSegment]) -> Vec<SeparatorKind> {
+pub(crate) fn segment_separators(segments: &[BreadcrumbSegment]) -> Vec<SeparatorKind> {
     let last = segments.len().saturating_sub(1);
     segments
         .iter()
@@ -133,6 +133,34 @@ fn segment_separators(segments: &[BreadcrumbSegment]) -> Vec<SeparatorKind> {
             }
         })
         .collect()
+}
+
+/// What an arrow of the path line takes up, and how strong it is at rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SeparatorLook {
+    pub width: f32,
+    pub margin: f32,
+    pub opacity: f32,
+}
+
+impl SeparatorKind {
+    pub(crate) fn look(self) -> SeparatorLook {
+        match self {
+            Self::Button(_) => SeparatorLook { width: bcss::SEP_BTN_W, margin: 1.0, opacity: bcss::BTN_OPACITY },
+            Self::Static => SeparatorLook { width: bcss::SEP_W, margin: 0.0, opacity: bcss::STATIC_OPACITY },
+            Self::None => SeparatorLook::default(),
+        }
+    }
+}
+
+/// The padding of a name in the path line on its left and right, and its colour at rest.
+pub(crate) fn segment_look(ix: usize, clickable: bool) -> (f32, f32, gpui::Hsla) {
+    let nc = crate::theme::nav_chrome();
+    if clickable {
+        (space::S1, space::S1, nc.bc_ink)
+    } else {
+        (if ix == 0 { 0.0 } else { space::INSET_HAIR }, space::INSET_HAIR, nc.bc_current)
+    }
 }
 
 static BREADCRUMB_CACHE: OnceLock<BreadcrumbCache> = OnceLock::new();
@@ -1092,8 +1120,12 @@ impl Editor {
     /// Height of the breadcrumb row above the note's first block. Without a
     /// breadcrumb (single file, or the setting off) the note keeps this inset,
     /// so its first line never sits right under the top bar.
+    pub(crate) fn breadcrumb_bar_height_for(ui: crate::shell_style::UiScale) -> f32 {
+        space::S3 + ui.badge_h + space::S2
+    }
+
     pub(crate) fn breadcrumb_bar_height() -> f32 {
-        space::S3 + crate::shell_style::ui_scale().badge_h + space::S2
+        Self::breadcrumb_bar_height_for(crate::shell_style::ui_scale())
     }
 
     pub(crate) fn render_breadcrumb_bar(
@@ -1167,6 +1199,7 @@ impl Editor {
             let ed_prev = this.clone();
             let ed_next = this.clone();
             let ed_esc = this.clone();
+            let (pad_left, pad_right, ink) = segment_look(ix, seg.clickable);
 
             let mut item_div = div()
                 .id(("bc-seg", ix))
@@ -1181,10 +1214,12 @@ impl Editor {
                 .track_focus(&seg_focus)
                 .key_context("BreadcrumbSeg")
                 .tooltip(crate::tooltip::Tooltip::text(seg.name.clone()))
+                .pl(px(pad_left))
+                .pr(px(pad_right))
+                .text_color(ink)
                 .when(seg.clickable, |d| {
                     let ed = this.clone();
-                    d.px(px(space::S1))
-                        .when(ix == 0, |d| d.ml(px(-space::S1)))
+                    d.when(ix == 0, |d| d.ml(px(-pad_left)))
                         .cursor_pointer()
                         .hover(move |s| s.bg(p.hover).text_color(p.ink))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1193,11 +1228,6 @@ impl Editor {
                                 ed.update(cx, |e, cx| e.activate_breadcrumb_segment(ix, OpenDisposition::of_click(ev), cx));
                             })
                         })
-                })
-                .when(!seg.clickable, |d| {
-                    d.px(px(space::INSET_HAIR))
-                        .when(ix == 0, |d| d.pl(px(0.0)))
-                        .text_color(nc.bc_current)
                 })
                 .when(seg_focused, |d| d.bg(p.hover).text_color(p.ink))
                 .on_action(move |_: &BreadcrumbSegActivate, _, cx| {
@@ -1258,7 +1288,9 @@ impl Editor {
             };
             row = row.child(item_div);
 
-            match seps.get(ix).copied().unwrap_or(SeparatorKind::None) {
+            let sep = seps.get(ix).copied().unwrap_or(SeparatorKind::None);
+            let look = sep.look();
+            match sep {
                 SeparatorKind::Button(target_ix) => {
                     let is_open = self.breadcrumb.open_menu == Some(target_ix);
                     let sep_focus = self.breadcrumb.sep_focus_handle(target_ix, cx);
@@ -1281,9 +1313,9 @@ impl Editor {
                         .id(("bc-sep", ix))
                         .relative()
                         .flex_none()
-                        .w(px(bcss::SEP_BTN_W))
+                        .w(px(look.width))
                         .h(px(crate::shell_style::ui_scale().badge_h))
-                        .mx(px(1.0))
+                        .mx(px(look.margin))
                         .rounded(px(radius::SM))
                         .when(is_focused, |d| {
                             d.child(crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Button))
@@ -1294,7 +1326,7 @@ impl Editor {
                         .cursor_pointer()
                         .track_focus(&sep_focus)
                         .key_context("BreadcrumbSep")
-                        .opacity(if is_open || is_focused { 1.0 } else { 0.72 })
+                        .opacity(if is_open || is_focused { 1.0 } else { look.opacity })
                         .when(is_open || is_focused, |d| d.bg(p.hover))
                         .hover(move |s| s.bg(p.hover).opacity(1.0))
                         .when(!is_open, |d| d.tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("切换同级条目"))))
@@ -1363,12 +1395,12 @@ impl Editor {
                     let static_div = div()
                         .relative()
                         .flex_none()
-                        .w(px(bcss::SEP_W))
+                        .w(px(look.width))
                         .h(px(crate::shell_style::ui_scale().badge_h))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .opacity(0.52)
+                        .opacity(look.opacity)
                         .child(icons::icon(
                             Icon::ChevronRight,
                             icons::COMPACT_GLYPH,

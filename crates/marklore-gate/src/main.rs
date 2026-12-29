@@ -124,6 +124,8 @@ mod motion;
 mod source;
 mod sourcebuf;
 mod sourceedit;
+#[cfg(test)]
+mod splice_layer_tests;
 mod startcontents;
 mod textblock;
 #[cfg_attr(windows, allow(unsafe_code))]
@@ -1378,6 +1380,7 @@ fn initial_text_style(cfg: &settings::Settings) -> TextStyle {
         line_height: 1.8,
         cjk: "Microsoft YaHei".into(),
         dpr: 1.0,
+        page_scale: 1.0,
     }
 }
 

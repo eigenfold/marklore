@@ -1,0 +1,815 @@
+//! Rules that several parts of the app ask about, each as one table in
+//! `fixtures/rules/` that goes through every way in of this crate. The tests of
+//! the index, the AI library and the app read the same tables.
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use marklore_core::linktarget::LinkTarget;
+use marklore_core::treeops::CaseTwins;
+use marklore_core::{backlinks, breadcrumb, export, export_multi, images, index_list, library, treeops};
+
+fn no_twins() -> CaseTwins {
+    CaseTwins::read::<&Path>([])
+}
+
+fn fresh(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+/// The rows of a table, without its line of column names.
+fn rows(table: &str) -> impl Iterator<Item = Vec<&str>> {
+    table.lines().skip(1).map(|line| line.split('\t').collect())
+}
+
+/// A text as a table writes it, with a sign for each character its rows hide.
+fn written(text: &str) -> String {
+    [("␊", "\n"), ("␍", "\r"), ("␉", "\t"), ("<BOM>", "\u{feff}")].iter().fold(text.to_string(), |t, (sign, c)| t.replace(sign, c))
+}
+
+fn sorted(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names
+}
+
+#[test]
+fn note_names() {
+    let table = include_str!("fixtures/rules/note-names.tsv");
+    let dir = fresh("rule-note-names");
+    let folder = dir.join("notes");
+    fs::create_dir(&folder).unwrap();
+    let mut notes = Vec::new();
+    for (i, row) in rows(table).enumerate() {
+        let [name, note, walked, title] = row[..] else { panic!("{row:?}") };
+        let (note, walked) = (note == "yes", walked == "yes");
+        assert_eq!(treeops::is_markdown_path(name), note, "{name}");
+        assert_eq!(treeops::is_note_file(name), walked, "{name}");
+        assert_eq!(treeops::base_name(name), title, "{name}");
+        // Typed for a new note, a name gets an extension only if it has none.
+        let (stem, ext) = treeops::new_note_name(name);
+        let created = if note || name == ".md" { name.to_string() } else { format!("{name}.md") };
+        assert_eq!(format!("{stem}{ext}"), created);
+        fs::write(folder.join(name), "x\n").unwrap();
+        if note {
+            notes.push(name.to_string());
+        }
+        // Links and backlinks.
+        let href = format!("notes/{name}");
+        assert_eq!(backlinks::resolve_note_link(&dir.join("from.md"), &href).is_some(), note, "{name}");
+        assert_eq!(
+            backlinks::is_admitted_note_path(std::slice::from_ref(&folder), &[], &folder.join(name)),
+            walked,
+            "{name}"
+        );
+        // A folder to export into that already holds notes.
+        let single = dir.join(format!("export{i}"));
+        fs::create_dir(&single).unwrap();
+        fs::write(single.join(name), "x\n").unwrap();
+        assert_eq!(export_multi::dir_contains_markdown_notes(&single).unwrap(), walked, "{name}");
+    }
+    let notes = sorted(notes);
+    // The folder tree.
+    let listing = library::list_with_diffs_and_extras(&folder, &folder, false).unwrap();
+    let tree = listing.entries.into_iter().chain(listing.extra_notes).map(|e| e.name).collect();
+    assert_eq!(sorted(tree), notes);
+    // What the index list says is missing from it.
+    let unlisted = treeops::unlisted_notes(&folder, "");
+    let unlisted = unlisted.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(sorted(unlisted), notes);
+}
+
+/// Where the links of `/lib/notes/main.md` point; `none` is a network share
+/// or no file. A backslash separates folders on Windows only.
+#[test]
+fn link_targets() {
+    let table = include_str!("fixtures/rules/link-targets.tsv");
+    let (note, above) = (Path::new("/lib/notes/main.md"), Path::new("/lib/main.md"));
+    for row in rows(table) {
+        let (href, anchor) = (row[0], row[1]);
+        let file = if cfg!(windows) { row.get(3) } else { None }.unwrap_or(&row[2]);
+        let want = (*file != "none").then(|| PathBuf::from(file));
+        // Backlinks and the broken-link mark.
+        let found = want.clone().map(|file| (file, anchor.to_string()));
+        assert_eq!(backlinks::resolve_note_link(note, href), found, "{href}");
+        // Repair of a link and of an index.
+        assert_eq!(backlinks::repair_link_target(note, href), want, "{href}");
+        let index = "/lib/notes/_目录.md";
+        let entries = treeops::checkable_entries(&format!("- [x]({href})\n"), index);
+        let entry = entries.first().map(|e| PathBuf::from(&e.target));
+        let own = href.starts_with('#');
+        assert_eq!(entry, if own { Some(PathBuf::from(index)) } else { want }, "{href}");
+        // The note moves up a folder: its link still points to the same file.
+        // `#x` goes along with the note, and an absolute link stays as written.
+        let text = format!("[x]({href})");
+        let moved = treeops::rewrite_links(&text, "/lib/main.md", "/lib/notes/main.md", &[], &no_twins(), &[]);
+        let relative = !own && backlinks::resolve_note_link(above, href) != found;
+        assert_eq!(moved.count, usize::from(relative), "{href}: {}", moved.text);
+        if !own {
+            let written = moved.text.strip_prefix("[x](").and_then(|s| s.strip_suffix(')')).unwrap();
+            assert_eq!(backlinks::resolve_note_link(above, written), found, "{written}");
+        }
+    }
+    for own in ["", "#", "?v=1"] {
+        assert_eq!(backlinks::resolve_note_link(note, own), Some((note.to_path_buf(), String::new())), "{own}");
+    }
+}
+
+/// A link from the root or a drive follows a rename and a move like any other
+/// and keeps the form it is written in.
+#[test]
+fn absolute_links_follow_a_move() {
+    let steps = [("/lib/A.md", "/lib/Done/B 1.md"), ("C:/lib/Box", "D:/Box")].map(|(f, t)| (f.to_string(), t.to_string()));
+    for (href, after) in [
+        ("/lib/A.md#x", "/lib/Done/B%201.md#x"),
+        ("/lib/sub/../A.md", "/lib/Done/B%201.md"),
+        ("file:///lib/A.md", "file:///lib/Done/B%201.md"),
+        ("file://localhost/lib/A.md", "file://localhost/lib/Done/B%201.md"),
+        ("C:/lib/Box/n.md", "D:/Box/n.md"),
+        ("<C:/lib/Box/n.md>", "<D:/Box/n.md>"),
+        ("file:///C:/lib/Box/n.md#x", "file:///D:/Box/n.md#x"),
+        ("/lib/Boxes.md", "/lib/Boxes.md"),
+    ] {
+        let note = "/lib/main.md";
+        let done = treeops::rewrite_links(&format!("[x]({href})"), note, note, &steps, &no_twins(), &[]);
+        assert_eq!(done.text, format!("[x]({after})"));
+    }
+}
+
+/// Whatever a note is called, a link to it reads back as its path after a
+/// rename, in Markdown and in HTML.
+#[test]
+fn a_rewritten_link_reads_back_as_the_same_path() {
+    for name in ["a&b.md", "a&amp;b.md", "a&#35;b.md", "100%25.md", "a#b?.md", "(a) <b>.md", "a'b\".md", "http:a.md", "A&"] {
+        let there = format!("/lib/Done/{name}");
+        let first = [("/lib/A.md".to_string(), there.clone())];
+        let back = [(there, "/lib/A.md".to_string())];
+        let note = "/lib/Done/main.md";
+        for text in ["[x](../A.md)", "[x](<../A.md>)", "[x]: ../A.md", "<a href=\"../A.md\">x</a>", "<a href='../A.md'>x</a>"] {
+            let named = treeops::rewrite_links(text, note, note, &first, &no_twins(), &[]);
+            assert_eq!(named.count, 1, "{name}: {text}");
+            assert_eq!(treeops::rewrite_links(&named.text, note, note, &back, &no_twins(), &[]).text, text, "{}", named.text);
+        }
+    }
+    // A target that already holds an entity stands for the name it reads as.
+    let steps = [("/lib/a&b.md".to_string(), "/lib/c.md".to_string())];
+    let note = "/lib/main.md";
+    let done = treeops::rewrite_links("[x](a&amp;b.md) <a href=\"a&amp;b.md\">x</a>", note, note, &steps, &no_twins(), &[]);
+    assert_eq!(done.text, "[x](c.md) <a href=\"c.md\">x</a>");
+}
+
+#[test]
+fn a_renamed_heading_is_found_behind_a_query() {
+    let anchor = treeops::AnchorMove { file: "/lib/a.md".into(), from: "old".into(), to: "new".into() };
+    let done = treeops::rewrite_links("[x](a.md?v=1#Old)", "/lib/main.md", "/lib/main.md", &[], &no_twins(), &[anchor]);
+    assert_eq!(done.text, "[x](a.md?v=1#new)");
+}
+
+/// The anchor is found where the link reads as having one: behind a `#`
+/// written as an entity or an escape, and not at the `#` of another entity.
+#[test]
+fn a_renamed_heading_changes_its_anchor_alone() {
+    let anchor = treeops::AnchorMove { file: "/lib/a.md".into(), from: "old".into(), to: "new".into() };
+    for (text, after) in [
+        ("[x](a.md&#35;Old)", "[x](a.md&#35;new)"),
+        ("[x](a.md?b=&#38;c#Old)", "[x](a.md?b=&#38;c#new)"),
+        ("[x](a.md\\#Old)", "[x](a.md\\#new)"),
+        ("[x](<a.md&num;Old>)", "[x](<a.md&num;new>)"),
+        ("<a href=\"a.md&#35;Old\">x</a>", "<a href=\"a.md&#35;new\">x</a>"),
+        ("[x](%61.md%23Old)", "[x](%61.md%23Old)"),
+    ] {
+        let done = treeops::rewrite_links(text, "/lib/main.md", "/lib/main.md", &[], &no_twins(), &[anchor.clone()]);
+        assert_eq!(done.text, after);
+    }
+}
+
+/// Front matter is data: what looks like a link there is none for a rename,
+/// for the removal of a link, and for the repair of one.
+#[test]
+fn front_matter_holds_no_links() {
+    let step = [("/lib/A.md".to_string(), "/lib/B.md".to_string())];
+    let note = "/lib/main.md";
+    for end in ["\n", "\r\n", "\r"] {
+        let text = |body: &str| ["---", "up: \"[x](A.md)\"", "[r]: A.md", "---", "", body, ""].join(end);
+        let done = treeops::rewrite_links(&text("See [x](A.md)."), note, note, &step, &no_twins(), &[]);
+        assert_eq!((done.text, done.count), (text("See [x](B.md)."), 1));
+        let removed = backlinks::unlink_target(&text("See [x](A.md)."), Path::new(note), Path::new("/lib/A.md"), &no_twins());
+        let removed = removed.unwrap();
+        assert_eq!((removed.text, removed.count), (text("See x."), 1));
+    }
+    // An unclosed fence is a line of the body.
+    let done = treeops::rewrite_links("---\n[x](A.md)\n", note, note, &step, &no_twins(), &[]);
+    assert_eq!(done.text, "---\n[x](B.md)\n");
+}
+
+/// A space of another script is part of a name: a link written with one is
+/// found again by the next rename.
+#[test]
+fn a_name_with_an_ideographic_space_is_renamed_twice() {
+    let note = "/lib/main.md";
+    let names = ["A.md", "项目　计划.md", "a\u{a0}b.md", "B.md"].map(|name| format!("/lib/{name}"));
+    for (text, last) in [("[x](A.md)", "[x](B.md)"), ("[x]: A.md", "[x]: B.md"), ("![x](A.md \"t\")", "![x](B.md \"t\")")] {
+        let mut now = text.to_string();
+        for step in names.windows(2) {
+            let step = [(step[0].clone(), step[1].clone())];
+            let done = treeops::rewrite_links(&now, note, note, &step, &no_twins(), &[]);
+            assert_eq!(done.count, 1, "{now}");
+            now = done.text;
+        }
+        assert_eq!(now, last);
+    }
+}
+
+/// Which file or folder of an index's own folder an entry stands for.
+#[test]
+fn index_children() {
+    let table = include_str!("fixtures/rules/index-children.tsv");
+    let dir = fresh("rule-index-children");
+    let children = ["100%.md", "a.md", "m 1.md", "sub"];
+    for folder in ["aa", "sub"] {
+        fs::create_dir(dir.join(folder)).unwrap();
+        fs::write(dir.join(folder).join("x.md"), "x\n").unwrap();
+    }
+    for name in &children[..3] {
+        fs::write(dir.join(name), "x\n").unwrap();
+    }
+    for row in rows(table) {
+        let [href, child] = row[..] else { panic!("{row:?}") };
+        let index = format!("- [x]({href})\n");
+        fs::write(dir.join("_目录.md"), &index).unwrap();
+        // Moving an entry with what is under it, and removing it.
+        for name in children {
+            assert_eq!(treeops::remove_entry(&index, name).is_some(), name == child, "{href}: {name}");
+            assert_eq!(!treeops::subtree_of(&index, name).is_empty(), name == child, "{href}: {name}");
+        }
+        // The child an entry names comes first; else the folder `aa` does.
+        let first = if child.is_empty() { "aa" } else { child };
+        let listed = library::list(&dir, &dir).unwrap();
+        assert_eq!(listed[1].name, first, "{href}");
+        let trail = breadcrumb::resolve_folder_breadcrumb(&dir, &dir.join("aa")).unwrap();
+        let sibling = trail.segments.last().unwrap().siblings[0].path.clone().unwrap();
+        assert_eq!(sibling.file_name().unwrap(), first, "{href}");
+    }
+}
+
+/// The entry of `places`, all in `/lib`, that the export of all of them with
+/// the note `/lib/main.md` leads its link `x` to.
+fn exported_link(main: &str, places: &[&str]) -> Option<usize> {
+    let note = |path: &str, text: &str| {
+        export_multi::PlanItem::Note(export_multi::PlannedNote {
+            path: Some(PathBuf::from(format!("/lib/{path}"))),
+            title: path.to_string(),
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: Some(text.to_string()),
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        })
+    };
+    let entries = places.iter().map(|&path| note(path, "text\n"));
+    let items: Vec<_> = std::iter::once(note("main.md", main)).chain(entries).collect();
+    let plan = export_multi::MultiExportPlan { note_count: items.len(), items, ..Default::default() };
+    let opts = export_multi::MultiExportOptions {
+        title: "x".to_string(),
+        page_breaks: false,
+        paged: false,
+        library_roots: Vec::new(),
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    let html = export_multi::export_multi_html_document_with_assets(
+        &plan,
+        &HashMap::new(),
+        &opts,
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .html;
+    // `main.md` is the note `n1`.
+    (0..places.len()).find(|ix| html.contains(&format!("<a href=\"#n{}\" rel=\"noreferrer\">x</a>", ix + 2)))
+}
+
+include!("fixtures/rules/hold.rs");
+
+/// What an index page lists: each entry with how many stand above it, the name
+/// it stands for and its title; those the check for missing notes asks about;
+/// and the notes beside the page that it does not list.
+#[test]
+fn index_entries() {
+    let table = include_str!("fixtures/rules/index-entries.tsv");
+    for (i, row) in rows(table).enumerate() {
+        let [what, text, entries, checked, others] = row[..] else { panic!("{row:?}") };
+        let text = &written(text);
+        let want: Vec<(usize, &str, &str)> = entries
+            .split(" | ")
+            .map(|entry| {
+                let [depth, name, title] = entry.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("{entry}") };
+                (depth.parse().unwrap(), name, title)
+            })
+            .collect();
+        // The entries above one, the nearest first.
+        let above = |i: usize| -> Vec<usize> {
+            let mut out = Vec::new();
+            for up in (0..i).rev() {
+                if want[up].0 < out.last().map_or(want[i].0, |&last: &usize| want[last].0) {
+                    out.push(up);
+                }
+            }
+            out
+        };
+        let named = |i: &usize| !want[*i].1.is_empty();
+
+        // The index page.
+        let scan = index_list::scan_index(text);
+        let got: Vec<_> =
+            scan.entries.iter().map(|e| (e.depth, e.name.as_deref().unwrap_or(""), e.title.as_str())).collect();
+        assert_eq!(got, want, "{what}");
+        for entry in &scan.entries {
+            assert_eq!(entry.parent, above(entry.index).first().copied(), "{what}: {}", entry.title);
+        }
+        // Moving an entry with what is under it.
+        for i in (0..want.len()).filter(named) {
+            let under = (i..want.len()).filter(|&k| k == i || above(k).contains(&i)).filter(named);
+            let under: Vec<_> = under
+                .map(|k| treeops::SubtreeItem {
+                    name: want[k].1.to_string(),
+                    title: want[k].2.to_string(),
+                    parent: above(k).into_iter().filter(|_| k != i).find(named).map(|up| want[up].1.to_string()),
+                })
+                .collect();
+            assert_eq!(treeops::subtree_of(text, want[i].1), under, "{what}: {}", want[i].2);
+        }
+        // A new address leaves everything else as it is.
+        for i in 0..want.len() {
+            let edited = index_list::relink_entry(text, i, "new.md").unwrap().text;
+            let seen = |scan: index_list::IndexScan| -> Vec<_> {
+                scan.entries.into_iter().map(|e| (e.depth, e.name.unwrap_or_default(), e.title, e.rest)).collect()
+            };
+            let mut after = seen(index_list::scan_index(text));
+            after[i].1 = "new.md".to_string();
+            assert_eq!(seen(index_list::scan_index(&edited)), after, "{what}: {edited}");
+        }
+        // Renaming and removing each unique local note entry works identically.
+        let twins = treeops::CaseTwins::read::<&Path>([]);
+        for i in (0..want.len()).filter(|&k| want[k].1.ends_with(".md")) {
+            let target = want[i].1;
+            let same_ci = want.iter().filter(|e| e.1.to_lowercase() == target.to_lowercase()).count();
+            if same_ci == 1 {
+                let renamed = treeops::rename_in_index(text, Path::new("/lib"), target, "renamed-target.md", &twins, Some("Renamed")).unwrap();
+                let r_names: Vec<_> = index_list::scan_index(&renamed)
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.depth, e.name.unwrap_or_default(), e.title))
+                    .collect();
+                let mut exp: Vec<_> = want.iter().map(|&(d, n, t)| (d, n.to_string(), t.to_string())).collect();
+                exp[i].1 = "renamed-target.md".to_string();
+                exp[i].2 = "Renamed".to_string();
+                assert_eq!(r_names, exp, "rename {what}: {renamed}");
+                if let Some(removed) = treeops::remove_entry(text, target) {
+                    let rem_names: Vec<_> = index_list::scan_index(&removed)
+                        .entries
+                        .into_iter()
+                        .map(|e| e.name.unwrap_or_default())
+                        .collect();
+                    assert!(!rem_names.iter().any(|n| n == target), "remove {what}: {removed}");
+                }
+            }
+        }
+        // The check for missing notes.
+        let got = treeops::checkable_entries(text, "/lib/_目录.md");
+        let got: Vec<_> = got.into_iter().map(|e| format!("{}:{}", e.name.unwrap_or_default(), e.title)).collect();
+        assert_eq!(got.join(" | "), checked, "{what}");
+
+        // The same page in a folder that holds what it lists and other notes.
+        let dir = fresh(&format!("rule-index-entries-{i}"));
+        let index = dir.join("_目录.md");
+        fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        fs::write(&index, text).unwrap();
+        let others: Vec<&str> = others.split(" | ").collect();
+        let names = want.iter().map(|&(_, name, _)| name).filter(|name| !name.is_empty());
+        let apart = hold(&dir, names.chain(others.iter().copied()));
+        // Opening an entry.
+        for entry in &scan.entries {
+            if let Some(name) = &entry.name {
+                let file = entry.address.target.file(&index).unwrap();
+                assert!(file.starts_with(dir.join(name)), "{what}: {}", file.display());
+            }
+        }
+        // Only what lies further down is missing.
+        let missing = treeops::missing_index_entries(&dir, &index, text);
+        let missing: Vec<_> = missing.into_iter().map(|e| format!(":{}", e.title)).collect();
+        let deeper: Vec<_> = checked.split(" | ").filter(|entry| entry.starts_with(':')).collect();
+        assert_eq!(missing, deeper, "{what}");
+        if !apart {
+            continue;
+        }
+        // Unifying names and entries.
+        let unlisted: Vec<_> = others.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(treeops::unlisted_notes(&dir, text), unlisted, "{what}");
+        // The folder tree, which shows folders and notes: a level for each
+        // entry above that has a row.
+        let listed: Vec<_> = (0..want.len())
+            .filter(|&i| want[i].1 == "sub" || want[i].1.ends_with(".md"))
+            .map(|i| (want[i].1.to_string(), above(i).iter().filter(|&up| named(up)).count()))
+            .collect();
+        let tree = library::list(&dir, &dir).unwrap().into_iter().skip(1).take(listed.len());
+        assert_eq!(tree.map(|e| (e.name, e.depth)).collect::<Vec<_>>(), listed, "{what}");
+        // The path line above a note.
+        for i in (0..want.len()).filter(|&i| want[i].1.ends_with(".md")) {
+            let trail = breadcrumb::resolve_breadcrumb(&dir, &dir.join(want[i].1), None).unwrap().segments;
+            let trail: Vec<_> = trail[1..trail.len() - 1].iter().rev().map(|s| s.name.as_str()).collect();
+            assert_eq!(trail, above(i).iter().map(|&up| want[up].2).collect::<Vec<_>>(), "{what}: {}", want[i].2);
+        }
+    }
+}
+
+/// The whole index after one entry moved, on the index page and in the tree.
+#[test]
+fn index_moves() {
+    let table = include_str!("fixtures/rules/index-moves.tsv");
+    let dir = fresh("rule-index-moves");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir(&root).unwrap();
+    for name in ["a.md", "b.md", "c.md", "d.md", "e.md"] {
+        fs::write(root.join(name), "x\n").unwrap();
+    }
+    for row in rows(table) {
+        let [text, name, how, other, after] = row[..] else { panic!("{row:?}") };
+        let (text, after) = (&written(text), written(after));
+        let entries = index_list::scan_index(text).entries;
+        let at = |name| index_list::entry_of(&entries, name).unwrap();
+        let i = at(name);
+        let (page, tree) = match how {
+            "up" => (index_list::shift_entry(text, i, -1), treeops::IndexEdit::Shift { up: true }),
+            "down" => (index_list::shift_entry(text, i, 1), treeops::IndexEdit::Shift { up: false }),
+            "in" => (index_list::indent_entry(text, i), treeops::IndexEdit::Indent),
+            "out" => (index_list::outdent_entry(text, i), treeops::IndexEdit::Outdent),
+            _ => {
+                let place = match how {
+                    "before" => index_list::Place::Before,
+                    "after" => index_list::Place::After,
+                    "into" => index_list::Place::Into,
+                    _ => panic!("{how}"),
+                };
+                let drop = treeops::IndexEdit::Drop { target: other.into(), place };
+                (index_list::move_entry(text, i, at(other), place), drop)
+            }
+        };
+        assert_eq!(page.map_or(text.clone(), |edit| edit.text), after, "{row:?}");
+        let index = root.join("_目录.md");
+        fs::write(&index, text).unwrap();
+        treeops::edit_tree_index(&root, &root, name, &tree, &HashMap::new(), &backups).unwrap();
+        assert_eq!(fs::read_to_string(&index).unwrap(), after, "{row:?}");
+    }
+}
+
+/// Where a path is after `A.md`, `Box` and `Long.md` moved into `Done`, out of
+/// a folder that also holds `a.md` and `box`.
+#[test]
+fn moved_paths() {
+    let table = include_str!("fixtures/rules/moved-paths.tsv");
+    let lib = Path::new("/lib");
+    let twins = no_twins().with(lib, "a.md").with(lib, "box");
+    let steps = ["A.md", "Box", "Long.md"].map(|name| (format!("/lib/{name}"), format!("/lib/Done/{name}")));
+    let mut renames = backlinks::SessionRenames::default();
+    renames.record(&steps.clone().map(|(from, to)| (PathBuf::from(from), PathBuf::from(to))), &twins);
+    for row in rows(table) {
+        let [path, after] = row[..] else { panic!("{row:?}") };
+        let (old, new) = (format!("/lib/{path}"), format!("/lib/{after}"));
+        assert_eq!(twins.moved_path(&old, &steps), new);
+        // A link to it.
+        let text = format!("[x]({path})");
+        let note = "/lib/main.md";
+        let moved = treeops::rewrite_links(&text, note, note, &steps, &twins, &[]).text;
+        assert_eq!(moved, format!("[x]({after})"));
+        // What reads the link afterwards finds the entry at its new place: a
+        // click, a picture and the export of several notes (the index has the
+        // same table in its own tests).
+        let href = moved.strip_prefix("[x](").and_then(|s| s.strip_suffix(')')).unwrap();
+        assert_eq!(LinkTarget::written(href).file(Path::new(note)), Some(PathBuf::from(&new)), "{moved}");
+        let picture = images::resolve_editor_image_source(Path::new(note), href);
+        assert_eq!(picture, images::ImageSource::Local(PathBuf::from(&new)), "{moved}");
+        // The old place comes first, so that a link still leading there shows.
+        let places = if new == old { vec![after] } else { vec![path, after] };
+        assert_eq!(exported_link(&moved, &places), Some(places.len() - 1), "{moved}");
+        // The repair of a broken link to it.
+        assert_eq!(renames.lookup(Path::new(&old)), (new != old).then(|| PathBuf::from(&new)), "{path}");
+    }
+}
+
+/// Of two moves whose sources differ in letter case only, a path goes along
+/// with the one spelled like it, whichever comes first.
+#[test]
+fn a_move_spelled_alike_goes_before_one_in_other_letter_case() {
+    let mut steps = [("/lib/A.md", "/lib/one.md"), ("/lib/a.md", "/lib/two.md")].map(|(f, t)| (f.to_string(), t.to_string()));
+    for _ in 0..2 {
+        assert_eq!(no_twins().moved_path("/lib/A.md", &steps), "/lib/one.md");
+        assert_eq!(no_twins().moved_path("/lib/a.md", &steps), "/lib/two.md");
+        steps.reverse();
+    }
+}
+
+/// Two notes whose names differ in letter case only are two files: each gets
+/// its own links rewritten.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_rewrites_each_of_two_notes_in_other_letter_case() {
+    let dir = fresh("rule-two-letter-cases");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir_all(root.join("Box")).unwrap();
+    fs::create_dir(root.join("Done")).unwrap();
+    fs::write(root.join("T.md"), "# T\n").unwrap();
+    fs::write(root.join("Box/A.md"), "one [t](../T.md)\n").unwrap();
+    fs::write(root.join("Box/a.md"), "two [t](../T.md)\n").unwrap();
+    let roots = [root.clone()];
+    let scope = || treeops::LinkScope { roots: &roots, excluded: &[] };
+    let none = HashMap::new();
+    let plan = treeops::plan_library_move(&root, &root.join("T.md"), &root.join("Done"), &none, scope()).unwrap();
+    treeops::execute_library_move_with_undo(scope(), &plan, false, true, &none, &backups, None).unwrap();
+    assert_eq!(fs::read_to_string(root.join("Box/A.md")).unwrap(), "one [t](../Done/T.md)\n");
+    assert_eq!(fs::read_to_string(root.join("Box/a.md")).unwrap(), "two [t](../Done/T.md)\n");
+}
+
+/// Naming two such notes after their headings sends each link to its own note,
+/// and the outcome knows the names as they were before.
+#[cfg(target_os = "linux")]
+#[test]
+fn unify_keeps_two_notes_in_other_letter_case_apart() {
+    let dir = fresh("rule-unify-letter-cases");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir(&root).unwrap();
+    let (upper, lower) = (root.join("A.md"), root.join("a.md"));
+    fs::write(&upper, "# One\n").unwrap();
+    fs::write(&lower, "# Two\n").unwrap();
+    fs::write(root.join("main.md"), "# main\n\n[x](A.md) [y](a.md)\n").unwrap();
+    let none = HashMap::new();
+    let done = treeops::execute_unify_with_undo(&root, &root, false, None, None, &none, &backups, None);
+    let out = done.map_err(|e| e.to_string()).unwrap().0;
+    assert_eq!(fs::read_to_string(root.join("main.md")).unwrap(), "# main\n\n[x](One.md) [y](Two.md)\n");
+    assert!(!out.case_twins.under(&lower.to_string_lossy(), &upper.to_string_lossy()));
+}
+
+/// A move on disk reads by itself which names it left behind.
+#[test]
+fn a_move_leaves_the_links_to_a_name_in_other_letter_case() {
+    let dir = fresh("rule-moved-paths");
+    let done = dir.join("Done");
+    fs::create_dir(&done).unwrap();
+    fs::write(dir.join("A.md"), "# A\n").unwrap();
+    let sensitive = fs::File::create_new(dir.join("a.md")).is_ok();
+    let main = dir.join("main.md");
+    fs::write(&main, "[one](A.md) [two](a.md)\n").unwrap();
+    let roots = [dir.clone()];
+    let scope = || treeops::LinkScope { roots: &roots, excluded: &[] };
+    let none = HashMap::new();
+    let plan = treeops::plan_library_move(&dir, &dir.join("A.md"), &done, &none, scope()).unwrap();
+    let backups = dir.join(".backups");
+    let moved = treeops::execute_library_move_with_undo(scope(), &plan, false, true, &none, &backups, None);
+    assert_eq!(moved.unwrap().moves, [(dir.join("A.md"), done.join("A.md"))]);
+    let two = if sensitive { "a.md" } else { "Done/A.md" };
+    assert_eq!(fs::read_to_string(&main).unwrap(), format!("[one](Done/A.md) [two]({two})\n"));
+}
+
+/// A note that mixes the three line ends, with links to `note`.
+fn refs(note: &str) -> String {
+    format!("# Refs\r\n\nSee [a]({note}) here.\nLF\r\n[b]({note}) CR\rold\r\nend [c]({note})")
+}
+
+fn own(title: &str, heading: &str, me: &str, refs: &str) -> String {
+    format!("---\ntitle: {title}\r\n---\n# {heading}\r\n\n[me]({me}) LF\n[r]({refs}) CR\rend\r\n")
+}
+
+/// Checks each file of `out` and the draft of `Draft.md`, whose links now name
+/// `note`; its undo then gives every byte back.
+fn check_line_ends(root: &Path, backups: &Path, out: treeops::OpOutcome, note: &str, want: &[(&str, String)], before: &[(&str, String)]) {
+    let read = |file: &str| String::from_utf8(fs::read(root.join(file)).unwrap()).unwrap();
+    for (file, text) in want {
+        assert_eq!(read(file), *text, "{file}");
+    }
+    assert_eq!(read("Refs.md"), refs(note));
+    let [patch] = &out.draft_patches[..] else { panic!("{:?}", out.draft_patches) };
+    assert_eq!(patch.text, refs(note));
+    let drafts = HashMap::from([(treeops::path_key(&patch.path.to_string_lossy()), patch.text.clone())]);
+    let (undone, skipped) =
+        treeops::undo_last_move_recoverable(&mut out.undo.unwrap(), &drafts, backups).map_err(|e| e.to_string()).unwrap();
+    assert!(skipped.is_empty(), "{skipped:?}");
+    for (file, text) in before {
+        assert_eq!(read(file), *text, "{file} after undo");
+    }
+    assert_eq!(undone.draft_patches[0].text, refs("A.md"));
+}
+
+/// A rename or a move changes only links, names and the entry of the index:
+/// every line of every file keeps its own line end.
+#[test]
+fn line_ends() {
+    let index = "# Index\n\n- [A](A.md)\r\n- [Refs](Refs.md)\n";
+    for way in ["rename", "saved heading", "unify", "move"] {
+        let dir = fresh(&format!("rule-line-ends-{}", way.replace(' ', "-")));
+        let (root, backups) = (dir.join("lib"), dir.join("backups"));
+        fs::create_dir_all(root.join("Done")).unwrap();
+        let heading = if way == "saved heading" || way == "unify" { "B" } else { "A" };
+        let before = [
+            ("A.md", own("A", heading, "A.md", "Refs.md")),
+            ("Refs.md", refs("A.md")),
+            ("_目录.md", index.to_string()),
+            ("Draft.md", "x\n".to_string()),
+        ];
+        for (file, text) in &before {
+            fs::write(root.join(file), text).unwrap();
+        }
+        let drafts = HashMap::from([(treeops::path_key(&root.join("Draft.md").to_string_lossy()), refs("A.md"))]);
+        let roots = [root.clone()];
+        let scope = || treeops::LinkScope { roots: &roots, excluded: &[] };
+        let note = root.join("A.md");
+        let out = match way {
+            "rename" => {
+                let plan = treeops::plan_library_rename(&root, &root, "A.md", "B", &drafts, scope()).unwrap();
+                match treeops::execute_library_rename(&root, scope(), &plan, true, &drafts, &backups, None) {
+                    Ok(treeops::CommitRenameOutcome::Committed(out)) => out,
+                    _ => panic!("not renamed"),
+                }
+            }
+            "saved heading" => {
+                let id = treeops::file_identity(&note);
+                let done = treeops::execute_saved_heading_rename(
+                    &root, &note, "B", "A", id.as_ref(), scope(), true, &drafts, &backups, None,
+                );
+                done.map_err(|e| e.to_string()).unwrap().expect("a rename").1
+            }
+            "unify" => {
+                let done = treeops::execute_unify_with_undo(
+                    &root, &root, false, Some("A.md"), None, &drafts, &backups, None,
+                );
+                done.map_err(|e| e.to_string()).unwrap().0
+            }
+            _ => {
+                let plan = treeops::plan_library_move(&root, &note, &root.join("Done"), &drafts, scope()).unwrap();
+                let done = treeops::execute_library_move_with_undo(scope(), &plan, false, true, &drafts, &backups, None);
+                done.map_err(|e| e.to_string()).unwrap()
+            }
+        };
+        if way == "move" {
+            let want = [
+                ("Done/A.md", own("A", "A", "A.md", "../Refs.md")),
+                ("_目录.md", index.replace("- [A](A.md)\r\n", "")),
+            ];
+            check_line_ends(&root, &backups, out, "Done/A.md", &want, &before);
+        } else {
+            let want = [
+                ("B.md", own("B", "B", "B.md", "Refs.md")),
+                ("_目录.md", index.replace("[A](A.md)", "[B](B.md)")),
+            ];
+            check_line_ends(&root, &backups, out, "B.md", &want, &before);
+        }
+    }
+}
+
+/// The other writes that go through the same function: links in a text, a
+/// note's name, and the entries of an index.
+#[test]
+fn line_ends_of_single_edits() {
+    let steps = [("/lib/A.md".to_string(), "/lib/Done/A.md".to_string())];
+    let done = treeops::rewrite_links(&refs("A.md"), "/lib/Refs.md", "/lib/Refs.md", &steps, &no_twins(), &[]);
+    assert_eq!((done.text, done.count), (refs("Done/A.md"), 3));
+    // Lines that read alike once rewritten are told apart by where they stand.
+    let steps = [("/lib/A.md".to_string(), "/lib/a.md".to_string())];
+    let mixed = "[x](A.md)\r\n[x](a.md)\n[x](A.md)\n";
+    let done = treeops::rewrite_links(mixed, "/lib/Refs.md", "/lib/Refs.md", &steps, &no_twins(), &[]);
+    assert_eq!(done.text, "[x](a.md)\r\n[x](a.md)\n[x](a.md)\n");
+    let named = treeops::set_note_name(&own("A", "A", "a", "b"), Some("B"), Some("B"), false);
+    assert_eq!(named, Some(own("B", "B", "a", "b")));
+
+    let dir = fresh("rule-line-ends-index");
+    let backups = dir.join("backups");
+    let root = dir.join("lib");
+    fs::create_dir(&root).unwrap();
+    let index = root.join("_目录.md");
+    let read = || String::from_utf8(fs::read(&index).unwrap()).unwrap();
+    let none = HashMap::new();
+    fs::write(&index, "# Index\n\n- [gone](gone.md)\r\n- [a](a.md)\n- [b](b.md)\r\nend\n").unwrap();
+    let roots = [root.clone()];
+    let remove = treeops::IndexRepairAction::Remove;
+    treeops::apply_index_repair(&roots, &index, "gone.md", &remove, &none, &backups, None).unwrap();
+    assert_eq!(read(), "# Index\n\n- [a](a.md)\n- [b](b.md)\r\nend\n");
+    let after = treeops::IndexEdit::Drop { target: "a.md".into(), place: treeops::DropPlace::After };
+    for name in ["a.md", "c.md"] {
+        fs::write(root.join(name), "x\n").unwrap();
+    }
+    treeops::edit_tree_index(&root, &root, "c.md", &after, &none, &backups).unwrap().expect("an entry");
+    assert_eq!(read(), "# Index\n\n- [a](a.md)\n- [c](c.md)\r\n- [b](b.md)\r\nend\n");
+}
+
+#[test]
+fn note_encoding() {
+    let dir = fresh("rule-note-encoding");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir(&root).unwrap();
+    let samples = include!("fixtures/rules/note-bytes.rs");
+    let opts = export_multi::MultiExportOptions {
+        title: "x".to_string(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![root.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    let mut bad_names = Vec::new();
+    for (name, bytes, expected) in samples {
+        let p = root.join(name);
+        fs::write(&p, bytes).unwrap();
+        let capped = library::read_text_capped(&p).ok();
+        let note = library::read_note(&root, &p).ok();
+        let head = library::read_text_head(&p, 1024).ok();
+        let export_plan = export_multi::MultiExportPlan {
+            note_count: 1,
+            items: vec![export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(p.clone()),
+                title: name.to_string(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: bytes.len() as u64,
+            })],
+            ..Default::default()
+        };
+        let exported = export_multi::export_multi_html_document_with_assets(
+            &export_plan,
+            &HashMap::new(),
+            &opts,
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        );
+        let rewritten = treeops::rewrite_note(&p, &backups, |t| Some(format!("{t}x")));
+        match expected {
+            Some((want, _, _)) => {
+                assert_eq!(capped.as_deref(), Some(*want), "{name} capped");
+                assert_eq!(note.as_deref(), Some(*want), "{name} read_note");
+                assert_eq!(head.as_deref(), Some(*want), "{name} head");
+                assert!(rewritten.is_ok(), "{name} rewrite_note");
+                assert!(exported.is_ok(), "{name} export");
+            }
+            None => {
+                bad_names.push((*name).to_string());
+                assert!(capped.is_none(), "{name} capped should refuse");
+                assert!(note.is_none(), "{name} read_note should refuse");
+                assert!(head.is_none(), "{name} head should refuse");
+                assert!(rewritten.is_err(), "{name} rewrite_note should refuse");
+                assert!(exported.is_err(), "{name} export should refuse");
+            }
+        }
+    }
+    // Restore original sample bytes before testing rename unchecked reporting.
+    for (name, bytes, _) in samples {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    fs::write(root.join("Target.md"), "# Target\n").unwrap();
+    fs::write(root.join("asset.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+    let drafts = HashMap::new();
+    let roots = [root.clone()];
+    let scope = treeops::LinkScope { roots: &roots, excluded: &[] };
+    let plan = treeops::plan_library_rename(&root, &root, "Target.md", "Renamed", &drafts, scope).unwrap();
+    assert!(plan.affected.is_empty(), "preview stays silent on unreadable files");
+    let treeops::CommitRenameOutcome::Committed(out) =
+        treeops::execute_library_rename(&root, scope, &plan, true, &drafts, &backups, None).unwrap()
+    else {
+        panic!("expected committed rename");
+    };
+    bad_names.sort_by(|a, b| library::name_order(a, b));
+    assert_eq!(out.unchecked, bad_names);
+
+    // Every save path refuses NUL text before writing anything or creating a backup.
+    let nul_text = "ok\0bad";
+    let clean = root.join("Clean.md");
+    fs::write(&clean, "original\n").unwrap();
+    let save_backups = dir.join("save-backups");
+    let want_msg = marklore_core::i18n::t(library::ERR_NOT_UTF8);
+    assert_eq!(library::save_note(Some(&root), &clean, "original\n", nul_text, &save_backups).unwrap_err(), want_msg);
+    let fresh_note = root.join("Fresh.md");
+    assert_eq!(
+        library::save_new_or_existing_note_with_identity(Some(&root), &fresh_note, nul_text, &save_backups, None).unwrap_err(),
+        want_msg
+    );
+    let clean_id = treeops::file_identity(&clean).unwrap();
+    assert_eq!(
+        library::save_new_or_existing_note_with_identity(Some(&root), &clean, nul_text, &save_backups, Some(&clean_id)).unwrap_err(),
+        want_msg
+    );
+    assert_eq!(treeops::create_file_atomic_no_replace(&fresh_note, nul_text.as_bytes()).unwrap_err().to_string(), want_msg);
+    assert_eq!(treeops::rewrite_note(&clean, &save_backups, |_| Some(nul_text.to_string())).unwrap_err(), want_msg);
+    assert_eq!(fs::read_to_string(&clean).unwrap(), "original\n");
+    assert!(!fresh_note.exists());
+    assert!(!save_backups.exists());
+}

@@ -1,18 +1,16 @@
 //! Breadcrumb trail and per-level sibling lists matching Electron's
 //! `desktop/breadcrumb.mjs` and `desktop/folder-index.mjs`.
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
 use crate::doc::Document;
-use crate::library;
+use crate::index_list::{FolderNames, IndexListEntry, scan_index};
+use crate::library::{self, heading};
 use crate::model::{Block, RawKind};
-
-const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
+use crate::treeops::{base_name, find_index_file, is_index_name, is_markdown_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentKind {
@@ -79,261 +77,9 @@ pub struct RootInput {
     pub index_text: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct IndexEntry {
-    pub text: String,
-    pub href: String,
-    pub parent: isize,
-    content: usize,
-}
-
-fn is_index_name(name: &str) -> bool {
-    INDEX_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
-}
-
-fn base_name(name: &str) -> &str {
-    for ext in [".markdown", ".mdown", ".mkd", ".md", ".txt"] {
-        if let Some(end) = name.len().checked_sub(ext.len()) {
-            if end > 0 && name.get(end..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext)) {
-                return &name[..end];
-            }
-        }
-    }
-    name
-}
-
-fn unescape_title(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn columns(indent: &str) -> usize {
-    let mut width = 0usize;
-    for c in indent.chars() {
-        width = if c == '\t' {
-            width + 4 - (width % 4)
-        } else {
-            width + 1
-        };
-    }
-    width
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = (bytes[i + 1] as char).to_digit(16);
-            let h2 = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(a), Some(b)) = (h1, h2) {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-fn has_scheme(target: &str) -> bool {
-    let Some((scheme, _)) = target.split_once(':') else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-}
-
-/// Port of `desktop/folder-index.mjs::childName`.
-pub fn child_name(href: &str) -> Option<String> {
-    let trimmed = href.trim();
-    let mut target = if let Some(rest) = trimmed.strip_prefix('<') {
-        rest.split('>').next().unwrap_or(rest)
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
-    if let Some((before, _)) = target.split_once(['#', '?']) {
-        target = before;
-    }
-    if target.is_empty() || has_scheme(target) || target.starts_with(['\\', '/']) {
-        return None;
-    }
-    let decoded = percent_decode(target);
-    let parts: Vec<&str> = decoded
-        .split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect();
-    if parts.contains(&"..") {
-        return None;
-    }
-    match parts.as_slice() {
-        [single] => Some((*single).to_string()),
-        [dir, file] if is_index_name(file) => Some((*dir).to_string()),
-        _ => None,
-    }
-}
-
 /// The last folder a folder link points to (`a/b/`, `a/b/_目录.md` -> `b`).
 fn link_folder_name(href: &str) -> Option<String> {
     crate::index_list::link_folder(href).map(|f| f.name().to_string())
-}
-
-fn folder_entry(href: &str, is_folder: &dyn Fn(&str) -> bool) -> bool {
-    let trimmed = href.trim();
-    let stripped = trimmed
-        .strip_prefix('<')
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(trimmed);
-    let target = stripped.split(|c: char| c.is_whitespace() || c == '#' || c == '?').next().unwrap_or("");
-    if target.ends_with(['/', '\\']) {
-        return true;
-    }
-    let parts: Vec<&str> = target.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-    // `sub/_目录.md`, `a/b/_目录.md`: a folder's index, at any depth.
-    if let [_, .., last] = parts.as_slice()
-        && is_index_name(&percent_decode(last))
-    {
-        return true;
-    }
-    child_name(href).is_some_and(|n| is_folder(&n))
-}
-
-fn parse_link_item(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    let lead = &line[..i];
-    let marker_start = i;
-    if i < bytes.len() && matches!(bytes[i], b'-' | b'*' | b'+') {
-        i += 1;
-    } else {
-        let d0 = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() && i - d0 < 9 {
-            i += 1;
-        }
-        if i == d0 || i >= bytes.len() || !matches!(bytes[i], b'.' | b')') {
-            return None;
-        }
-        i += 1;
-    }
-    let marker = &line[marker_start..i];
-    let sp0 = i;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    if i == sp0 {
-        return None;
-    }
-    let space = &line[sp0..i];
-    if bytes.get(i) != Some(&b'[') {
-        return None;
-    }
-    i += 1;
-    let text_start = i;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-        } else if bytes[i] == b']' {
-            break;
-        } else {
-            i += 1;
-        }
-    }
-    if bytes.get(i) != Some(&b']') {
-        return None;
-    }
-    let text = &line[text_start..i];
-    i += 1;
-    if bytes.get(i) != Some(&b'(') {
-        return None;
-    }
-    i += 1;
-    let href_start = i;
-    let mut depth = 0usize;
-    let mut in_angles = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_angles {
-            if b == b'>' {
-                in_angles = false;
-            }
-            i += 1;
-        } else if i == href_start && b == b'<' {
-            in_angles = true;
-            i += 1;
-        } else if b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-        } else if b == b'(' {
-            depth += 1;
-            i += 1;
-        } else if b == b')' {
-            if depth == 0 {
-                return Some((lead, marker, space, text, &line[href_start..i]));
-            }
-            depth -= 1;
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Parses folder index entries matching `desktop/folder-index.mjs::parseIndex`.
-pub fn parse_folder_index(text: &str) -> Vec<IndexEntry> {
-    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let skip = crate::index_list::index_skips(&lines);
-
-    let mut entries: Vec<IndexEntry> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        let parsed = if skip[at] { None } else { parse_link_item(line) };
-        let Some((lead, marker, space, text, href)) = parsed else {
-            if skip[at] || !line.trim().is_empty() {
-                stack.clear();
-            }
-            continue;
-        };
-        let indent = columns(lead);
-        let content = indent + marker.len() + columns(space);
-        while let Some(&top) = stack.last() {
-            if indent < entries[top].content {
-                stack.pop();
-            } else {
-                break;
-            }
-        }
-        let parent = stack.last().map_or(-1, |&ix| ix as isize);
-        entries.push(IndexEntry {
-            text: text.to_string(),
-            href: href.to_string(),
-            parent,
-            content,
-        });
-        stack.push(entries.len() - 1);
-    }
-    entries
-}
-
-fn leading_h1_from_source(src: &str) -> Option<String> {
-    crate::treeops::leading_heading(src).map(|h| h.title)
 }
 
 /// Returns the leading H1 heading title of an open [`Document`] (skipping front matter),
@@ -368,43 +114,14 @@ pub fn folder_display_name(
         }
     }
     if let Some(src) = index_text {
-        if let Some(found) = leading_h1_from_source(src) {
+        if let Some(found) = heading(src) {
             return found;
         }
     }
     folder_name.to_string()
 }
 
-fn compare_names(a: &str, b: &str) -> Ordering {
-    let (la, lb) = (a.to_lowercase(), b.to_lowercase());
-    let (mut x, mut y) = (la.as_str(), lb.as_str());
-    while !x.is_empty() && !y.is_empty() {
-        if x.as_bytes()[0].is_ascii_digit() && y.as_bytes()[0].is_ascii_digit() {
-            let split = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-            let (ax, rx) = x.split_at(split(x));
-            let (by, ry) = y.split_at(split(y));
-            let (ax, by) = (ax.trim_start_matches('0'), by.trim_start_matches('0'));
-            let ord = ax.len().cmp(&by.len()).then_with(|| ax.cmp(by));
-            if !ord.is_eq() {
-                return ord;
-            }
-            (x, y) = (rx, ry);
-        } else {
-            let (ac, bc) = (x.chars().next().unwrap(), y.chars().next().unwrap());
-            if ac != bc {
-                return ac.cmp(&bc);
-            }
-            (x, y) = (&x[ac.len_utf8()..], &y[bc.len_utf8()..]);
-        }
-    }
-    x.len().cmp(&y.len()).then_with(|| a.cmp(b))
-}
-
-fn compare_tree_items(a: &ChildInput, b: &ChildInput) -> Ordering {
-    b.directory.cmp(&a.directory).then_with(|| compare_names(&a.name, &b.name))
-}
-
-fn sibling_from_child(child: &ChildInput, current: bool, entry_text: Option<&str>) -> SiblingItem {
+fn sibling_from_child(child: &ChildInput, current: bool, entry_title: Option<&str>) -> SiblingItem {
     if child.directory {
         SiblingItem {
             kind: SegmentKind::Folder,
@@ -414,12 +131,12 @@ fn sibling_from_child(child: &ChildInput, current: bool, entry_text: Option<&str
             current,
         }
     } else {
-        let label = entry_text.map(|t| unescape_title(t).trim().to_string()).unwrap_or_default();
+        let label = entry_title.unwrap_or_default().trim();
         let name = child
             .title
             .clone()
             .filter(|s| !s.is_empty())
-            .or_else(|| (!label.is_empty()).then_some(label))
+            .or_else(|| (!label.is_empty()).then(|| label.to_string()))
             .unwrap_or_else(|| base_name(&child.name).to_string());
         SiblingItem {
             kind: SegmentKind::Note,
@@ -431,151 +148,45 @@ fn sibling_from_child(child: &ChildInput, current: bool, entry_text: Option<&str
     }
 }
 
-struct ChildLookup<'a> {
-    exact: HashMap<&'a str, &'a ChildInput>,
-    lower_unique: HashMap<String, &'a ChildInput>,
-    collisions: HashSet<String>,
+/// What the index page of `folder` lists, and the names of its children to
+/// match with it.
+fn index_of(folder: &FolderInput) -> (Vec<IndexListEntry>, FolderNames) {
+    let entries = folder.index_text.as_deref().map_or(Vec::new(), |text| scan_index(text).entries);
+    (entries, FolderNames::new(folder.children.iter().map(|c| c.name.as_str())))
 }
 
-impl<'a> ChildLookup<'a> {
-    fn new(children: &'a [ChildInput]) -> Self {
-        let mut exact = HashMap::with_capacity(children.len());
-        let mut lower_unique = HashMap::with_capacity(children.len());
-        let mut collisions = HashSet::new();
-        for child in children {
-            exact.insert(child.name.as_str(), child);
-            let lower = child.name.to_lowercase();
-            if collisions.contains(&lower) {
-                continue;
-            }
-            if lower_unique.insert(lower.clone(), child).is_some() {
-                lower_unique.remove(&lower);
-                collisions.insert(lower);
-            }
-        }
-        Self {
-            exact,
-            lower_unique,
-            collisions,
-        }
-    }
-
-    fn has_collision_for(&self, name: &str) -> bool {
-        self.collisions.contains(&name.to_lowercase())
-    }
-
-    fn get(&self, name: &str) -> Option<&'a ChildInput> {
-        if let Some(&child) = self.exact.get(name) {
-            return Some(child);
-        }
-        let lower = name.to_lowercase();
-        if self.collisions.contains(&lower) {
-            return None;
-        }
-        self.lower_unique.get(&lower).copied()
-    }
-}
-
+/// The children of `folder` on one level of its index page: the entries under
+/// `parent`, each child once and never the index page itself. The top level
+/// also has the children no entry stands for.
 fn siblings_at_level(
     folder: &FolderInput,
-    parsed: Option<&[IndexEntry]>,
-    child_by_name: &ChildLookup<'_>,
-    parent_idx: isize,
+    entries: &[IndexListEntry],
+    names: &FolderNames,
+    parent: Option<usize>,
     current_name: Option<&str>,
 ) -> Vec<SiblingItem> {
-    let index_name = folder.index_name.as_deref();
-    let index_lower = index_name.map(str::to_lowercase);
-    let is_index_child = |name: &str| -> bool {
-        index_name.is_some_and(|ix| {
-            if ix == name {
-                true
-            } else if child_by_name.has_collision_for(ix) {
-                false
-            } else {
-                index_lower.as_deref() == Some(name.to_lowercase().as_str())
-            }
-        })
-    };
-    let current_lower = current_name.map(str::to_lowercase);
-    let has_exact_current = current_name.is_some_and(|cur| {
-        child_by_name.exact.contains_key(cur) || child_by_name.has_collision_for(cur)
-    });
-    let is_current_child = |name: &str| -> bool {
-        let Some(cur) = current_name else {
-            return false;
-        };
-        if name == cur {
-            return true;
-        }
-        if has_exact_current || child_by_name.has_collision_for(name) {
-            return false;
-        }
-        current_lower.as_deref() == Some(name.to_lowercase().as_str())
-    };
-    let children: Vec<&ChildInput> = folder
-        .children
-        .iter()
-        .filter(|c| !is_index_child(&c.name))
-        .collect();
+    let find = |name: Option<&str>| name.and_then(|name| names.find(name));
+    let current = find(current_name);
+    let item = |i: usize, title| sibling_from_child(&folder.children[i], Some(i) == current, title);
+    let mut listed: HashSet<usize> = find(folder.index_name.as_deref()).into_iter().collect();
+    let mut shown = listed.clone();
     let mut out = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-
-    if let Some(entries) = parsed {
-        let mut listed: HashSet<&str> = HashSet::new();
-        for entry in entries {
-            let Some(name) = child_name(&entry.href) else { continue };
-            if is_index_child(&name) {
-                continue;
-            }
-            if let Some(child) = child_by_name.get(&name) {
-                listed.insert(child.name.as_str());
-                if entry.parent != parent_idx {
-                    continue;
-                }
-                if !seen.insert(child.name.as_str()) {
-                    continue;
-                }
-                let current = is_current_child(&child.name);
-                out.push(sibling_from_child(child, current, Some(&entry.text)));
-            }
+    for entry in entries {
+        let Some(i) = find(entry.name.as_deref()) else { continue };
+        listed.insert(i);
+        if entry.parent == parent && shown.insert(i) {
+            out.push(item(i, Some(entry.title.as_str())));
         }
-        if parent_idx < 0 {
-            let mut rest: Vec<&ChildInput> = children
-                .into_iter()
-                .filter(|c| !listed.contains(c.name.as_str()))
-                .collect();
-            rest.sort_by(|a, b| compare_tree_items(a, b));
-            for child in rest {
-                let current = is_current_child(&child.name);
-                out.push(sibling_from_child(child, current, None));
-            }
-        }
-        return out;
     }
-
-    let mut sorted = children;
-    sorted.sort_by(|a, b| compare_tree_items(a, b));
-    for child in sorted {
-        let current = is_current_child(&child.name);
-        out.push(sibling_from_child(child, current, None));
+    if parent.is_none() {
+        let mut rest: Vec<usize> = (0..folder.children.len()).filter(|i| !listed.contains(i)).collect();
+        rest.sort_by(|&a, &b| {
+            let (a, b) = (&folder.children[a], &folder.children[b]);
+            b.directory.cmp(&a.directory).then_with(|| library::name_order(&a.name, &b.name))
+        });
+        out.extend(rest.into_iter().map(|i| item(i, None)));
     }
     out
-}
-
-fn entry_of(entries: &[IndexEntry], name: &str, exact_only: bool) -> Option<usize> {
-    if let Some(pos) = entries
-        .iter()
-        .position(|e| child_name(&e.href).as_deref() == Some(name))
-    {
-        return Some(pos);
-    }
-    if exact_only {
-        return None;
-    }
-    let lower = name.to_lowercase();
-    entries
-        .iter()
-        .position(|e| child_name(&e.href).is_some_and(|n| n.to_lowercase() == lower))
 }
 
 #[cfg(any(windows, test))]
@@ -918,14 +529,8 @@ fn build_breadcrumb_linked(
     for i in 1..chain.len() {
         let folder = &chain[i];
         let parent = &chain[i - 1];
-        let p_parsed = parent.index_text.as_deref().map(parse_folder_index);
-        let p_children = ChildLookup::new(&parent.children);
-        let entry_idx = p_parsed
-            .as_deref()
-            .and_then(|es| entry_of(es, &folder.name, p_children.has_collision_for(&folder.name)));
-        let parent_idx = entry_idx
-            .and_then(|ix| p_parsed.as_ref().map(|es| es[ix].parent))
-            .unwrap_or(-1);
+        let (entries, names) = index_of(parent);
+        let level = names.entry_of(&entries, &folder.name).and_then(|e| entries[e].parent);
         let current = !is_note && i == chain.len() - 1;
         segments.push(BreadcrumbSegment {
             kind: SegmentKind::Folder,
@@ -934,13 +539,7 @@ fn build_breadcrumb_linked(
             file_name: None,
             clickable: !current,
             current,
-            siblings: siblings_at_level(
-                parent,
-                p_parsed.as_deref(),
-                &p_children,
-                parent_idx,
-                Some(&folder.name),
-            ),
+            siblings: siblings_at_level(parent, &entries, &names, level, Some(&folder.name)),
         });
     }
 
@@ -958,135 +557,81 @@ fn build_breadcrumb_linked(
         .map(str::to_string)
         .or_else(|| target_path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    let parsed = leaf_folder.index_text.as_deref().map(parse_folder_index);
-    let child_by_name = ChildLookup::new(&leaf_folder.children);
-    let self_child = child_by_name.get(&leaf_name);
-    let note_idx = parsed
-        .as_deref()
-        .and_then(|es| entry_of(es, &leaf_name, child_by_name.has_collision_for(&leaf_name)));
+    let (entries, names) = index_of(leaf_folder);
+    let child_named = |name: &str| names.find(name).map(|i| &leaf_folder.children[i]);
+    let siblings = |parent, name: Option<&str>| siblings_at_level(leaf_folder, &entries, &names, parent, name);
+    let note_parent = names.entry_of(&entries, &leaf_name).and_then(|e| entries[e].parent);
 
-    if let (Some(entries), Some(n_ix)) = (parsed.as_deref(), note_idx) {
-        let mut ancestor_idxs = Vec::new();
-        let mut seen = HashSet::from([n_ix]);
-        let mut up = entries[n_ix].parent;
-        while up >= 0 {
-            let u = up as usize;
-            if !seen.insert(u) {
-                break;
-            }
-            ancestor_idxs.push(u);
-            up = entries[u].parent;
-        }
-        ancestor_idxs.reverse();
-        for anc_ix in ancestor_idxs {
-            let entry = &entries[anc_ix];
-            let name = child_name(&entry.href);
-            let child = name.as_deref().and_then(|n| child_by_name.get(n));
-            let is_dir = folder_entry(&entry.href, &|n| {
-                child_by_name.get(n).is_some_and(|c| c.directory)
-            });
-            let label = unescape_title(&entry.text).trim().to_string();
-            if let Some(c) = child {
-                if c.directory {
-                    segments.push(BreadcrumbSegment {
-                        kind: SegmentKind::Folder,
-                        name: folder_display_name(&c.name, c.index_text.as_deref(), c.title.as_deref()),
-                        path: Some(c.path.clone()),
-                        file_name: None,
-                        clickable: true,
-                        current: false,
-                        siblings: siblings_at_level(
-                            leaf_folder,
-                            Some(entries),
-                            &child_by_name,
-                            entry.parent,
-                            Some(&c.name),
-                        ),
-                    });
-                } else {
-                    let seg_name = c
-                        .title
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            if !label.is_empty() {
-                                label
-                            } else {
-                                base_name(&c.name).to_string()
-                            }
-                        });
-                    segments.push(BreadcrumbSegment {
-                        kind: SegmentKind::Note,
-                        name: seg_name,
-                        path: Some(c.path.clone()),
-                        file_name: Some(c.name.clone()),
-                        clickable: true,
-                        current: false,
-                        siblings: siblings_at_level(
-                            leaf_folder,
-                            Some(entries),
-                            &child_by_name,
-                            entry.parent,
-                            Some(&c.name),
-                        ),
-                    });
-                }
-            } else if let Some((dir, display)) = name
-                .is_none()
-                .then(|| linked(&leaf_folder.path, &entry.href))
-                .flatten()
-            {
-                // A folder deeper than a direct child (`a/b/_目录.md`): its own
-                // heading, else its disk name.
-                segments.push(BreadcrumbSegment {
-                    kind: SegmentKind::Folder,
-                    name: display,
-                    path: Some(dir),
-                    file_name: None,
-                    clickable: true,
-                    current: false,
-                    siblings: siblings_at_level(leaf_folder, Some(entries), &child_by_name, entry.parent, None),
-                });
+    let mut above: Vec<usize> = std::iter::successors(note_parent, |&e| entries[e].parent).collect();
+    above.reverse();
+    for entry in above.into_iter().map(|e| &entries[e]) {
+        let name = entry.name.as_deref();
+        let child = name.and_then(child_named);
+        let label = entry.title.trim();
+        let segment = if let Some(c) = child {
+            let (kind, name, file_name) = if c.directory {
+                let name = folder_display_name(&c.name, c.index_text.as_deref(), c.title.as_deref());
+                (SegmentKind::Folder, name, None)
             } else {
-                let raw_name = name.as_deref().unwrap_or("");
-                // A folder not on disk has no index of its own: its name is the
-                // last folder the link points to, not the entry's text.
-                let link_folder = is_dir.then(|| link_folder_name(&entry.href)).flatten();
-                let seg_name = if is_dir && !raw_name.is_empty() {
-                    raw_name.to_string()
-                } else if let Some(folder) = link_folder {
-                    folder
-                } else if !label.is_empty() {
-                    label
-                } else {
-                    raw_name.to_string()
-                };
-                segments.push(BreadcrumbSegment {
-                    kind: if is_dir { SegmentKind::Folder } else { SegmentKind::Page },
-                    name: seg_name,
-                    path: None,
-                    file_name: name.clone(),
-                    clickable: false,
-                    current: false,
-                    siblings: siblings_at_level(
-                        leaf_folder,
-                        Some(entries),
-                        &child_by_name,
-                        entry.parent,
-                        name.as_deref(),
-                    ),
-                });
+                let title = c.title.as_deref().filter(|s| !s.is_empty());
+                let name = title.unwrap_or(if label.is_empty() { base_name(&c.name) } else { label });
+                (SegmentKind::Note, name.to_string(), Some(c.name.clone()))
+            };
+            BreadcrumbSegment {
+                kind,
+                name,
+                path: Some(c.path.clone()),
+                file_name,
+                clickable: true,
+                current: false,
+                siblings: siblings(entry.parent, Some(&c.name)),
             }
-        }
+        } else if let Some((dir, display)) =
+            name.is_none().then(|| linked(&leaf_folder.path, &entry.href)).flatten()
+        {
+            // A folder deeper than a direct child (`a/b/_目录.md`): its own
+            // heading, else its disk name.
+            BreadcrumbSegment {
+                kind: SegmentKind::Folder,
+                name: display,
+                path: Some(dir),
+                file_name: None,
+                clickable: true,
+                current: false,
+                siblings: siblings(entry.parent, None),
+            }
+        } else {
+            let raw_name = name.unwrap_or("");
+            let is_dir = crate::index_list::folder_entry(&entry.href, |_| false);
+            // A folder not on disk has no index of its own: its name is the
+            // last folder the link points to, not the entry's text.
+            let link_folder = is_dir.then(|| link_folder_name(&entry.href)).flatten();
+            let seg_name = if is_dir && !raw_name.is_empty() {
+                raw_name.to_string()
+            } else if let Some(folder) = link_folder {
+                folder
+            } else if !label.is_empty() {
+                label.to_string()
+            } else {
+                raw_name.to_string()
+            };
+            BreadcrumbSegment {
+                kind: if is_dir { SegmentKind::Folder } else { SegmentKind::Page },
+                name: seg_name,
+                path: None,
+                file_name: name.map(str::to_string),
+                clickable: false,
+                current: false,
+                siblings: siblings(entry.parent, name),
+            }
+        };
+        segments.push(segment);
     }
 
-    let note_parent_idx = note_idx
-        .and_then(|ix| parsed.as_ref().map(|es| es[ix].parent))
-        .unwrap_or(-1);
     let note_label = target_title
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| self_child.and_then(|c| c.title.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| child_named(&leaf_name).and_then(|c| c.title.clone()).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| {
             let b = base_name(&leaf_name);
             if b.is_empty() { leaf_name.clone() } else { b.to_string() }
@@ -1099,13 +644,7 @@ fn build_breadcrumb_linked(
         file_name: Some(leaf_name.clone()),
         clickable: false,
         current: true,
-        siblings: siblings_at_level(
-            leaf_folder,
-            parsed.as_deref(),
-            &child_by_name,
-            note_parent_idx,
-            Some(&leaf_name),
-        ),
+        siblings: siblings(note_parent, Some(&leaf_name)),
     });
 
     Some(BreadcrumbData {
@@ -1117,25 +656,10 @@ fn build_breadcrumb_linked(
 }
 
 fn read_folder_index(folder: &Path) -> Option<(String, String, Option<String>)> {
-    let entries = fs::read_dir(folder).ok()?;
-    let mut names = Vec::new();
-    for item in entries.flatten() {
-        if item.file_type().is_ok_and(|ft| ft.is_file()) {
-            names.push(item.file_name().to_string_lossy().into_owned());
-        }
-    }
-    for wanted in INDEX_NAMES {
-        if let Some(hit) = names
-            .iter()
-            .find(|n| n.as_str() == wanted)
-            .or_else(|| names.iter().find(|n| n.eq_ignore_ascii_case(wanted)))
-        {
-            let text = fs::read_to_string(folder.join(hit)).ok()?;
-            let heading = leading_h1_from_source(&text);
-            return Some((hit.clone(), text, heading));
-        }
-    }
-    None
+    let index = find_index_file(folder)?;
+    let text = library::read_text_capped(&index).ok()?;
+    let title = heading(&text);
+    Some((index.file_name()?.to_string_lossy().into_owned(), text, title))
 }
 
 fn read_child_summary(path: &Path, is_dir: bool) -> (Option<String>, Option<String>, Option<String>) {
@@ -1145,11 +669,9 @@ fn read_child_summary(path: &Path, is_dir: bool) -> (Option<String>, Option<Stri
         }
         return (None, None, None);
     }
-    let mut buf = Vec::new();
-    let title = File::open(path)
-        .and_then(|f| f.take(16 * 1024).read_to_end(&mut buf))
+    let title = library::read_text_head(path, 16 * 1024)
         .ok()
-        .and_then(|_| leading_h1_from_source(&String::from_utf8_lossy(&buf)));
+        .and_then(|text| heading(&text));
     (title, None, None)
 }
 
@@ -1181,11 +703,7 @@ fn read_folder_input(root: &Path, folder: &Path) -> Option<FolderInput> {
             continue;
         }
         let is_dir = meta.is_dir();
-        let is_note = meta.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd" | "txt"));
+        let is_note = meta.is_file() && is_markdown_path(&path);
         if !is_dir && !is_note {
             continue;
         }
@@ -2170,13 +1688,12 @@ mod tests {
             .iter()
             .map(|s| (s.name.as_str(), s.path.as_deref(), s.current))
             .collect();
-        assert_eq!(
-            dir_sibs,
-            vec![
-                ("Docs", Some(docs_upper.as_path()), true),
-                ("docs", Some(docs_lower.as_path()), false),
-            ]
-        );
+        let mut both = vec![
+            ("Docs", Some(docs_upper.as_path()), true),
+            ("docs", Some(docs_lower.as_path()), false),
+        ];
+        both.sort_by(|a, b| library::name_order(a.0, b.0));
+        assert_eq!(dir_sibs, both);
         let note_sibs: Vec<(&str, Option<&Path>, bool)> = bc_upper.segments[2]
             .siblings
             .iter()
@@ -2329,10 +1846,10 @@ mod tests {
             "",
         ]
         .join("\n");
-        let entries = parse_folder_index(&text);
+        let entries = scan_index(&text).entries;
         let got: Vec<(&str, &str)> = entries
             .iter()
-            .map(|e| (e.text.as_str(), e.href.as_str()))
+            .map(|e| (e.label.as_str(), e.href.as_str()))
             .collect();
         assert_eq!(
             got,
@@ -2342,5 +1859,12 @@ mod tests {
                 ("After", "After.md"),
             ]
         );
+    }
+
+    #[test]
+    fn folder_index_leaves_front_matter_out_and_rules_in() {
+        for (note, _, inner) in crate::properties::front_samples() {
+            assert_eq!(scan_index(&note).entries.iter().any(|e| e.label == "In"), inner, "{note:?}");
+        }
     }
 }

@@ -25,6 +25,8 @@ pub(super) struct ScrollBox {
     /// How wide a table is before the handle has measured it.
     pub(super) inner_w: Option<Pixels>,
     pub(super) view: Option<Bounds<Pixels>>,
+    /// The handle's horizontal offset when this box was prepainted.
+    pub(super) painted_x: Pixels,
 }
 
 /// Computes the new horizontal `ScrollHandle` x-offset (`<= 0`) needed to bring
@@ -157,13 +159,32 @@ pub(crate) fn reveal_match(ed: &Editor, path: &TextPath, text: &DrawnText, spans
     reveal_match_rects(ed, path, &rects)
 }
 
-pub(crate) const LANE_H: f32 = 8.0;
+const LANE_H: f32 = 8.0;
 const THUMB_H: f32 = 4.0;
 const INSET: f32 = 2.0;
 const MIN_THUMB_W: f32 = 32.0;
 const ALPHA_REST: f32 = 0.22;
 const ALPHA_ACTIVE: f32 = 0.35;
 const PAGE_FRACTION: f32 = 0.875;
+
+/// The sizes of a horizontal scrollbar, in pixels.
+#[derive(Clone, Copy)]
+pub(crate) struct BarSizes {
+    pub lane: f32,
+    thumb_h: f32,
+    inset: f32,
+    min_thumb_w: f32,
+}
+
+/// The sizes on a page drawn at `page_scale` (`TextStyle::page_scale`).
+pub(crate) fn bar_sizes(page_scale: f32) -> BarSizes {
+    BarSizes {
+        lane: LANE_H * page_scale,
+        thumb_h: THUMB_H * page_scale,
+        inset: INSET * page_scale,
+        min_thumb_w: MIN_THUMB_W * page_scale,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct HScrollDrag {
@@ -213,18 +234,20 @@ fn record_snapshot(key: Option<&str>, snap: HScrollSnapshot) {
 }
 
 /// Computes `(thumb_x, thumb_w)` within `track` for horizontal scroll `scrolled`
-/// in `[0, max_x]` with viewport width `view`. Returns `None` when content fits.
+/// in `[0, max_x]` with viewport width `view`, no narrower than `min_w`.
+/// Returns `None` when content fits.
 pub(crate) fn h_thumb_metrics(
     scrolled: Pixels,
     max_x: Pixels,
     view: Pixels,
     track: Pixels,
+    min_w: Pixels,
 ) -> Option<(Pixels, Pixels)> {
     if max_x <= px(0.5) || track <= px(1.0) {
         return None;
     }
     let content = view + max_x;
-    let thumb_w = (track * (view / content)).max(px(MIN_THUMB_W)).min(track);
+    let thumb_w = (track * (view / content)).max(min_w).min(track);
     let travel = (track - thumb_w).max(px(0.0));
     let f = (f32::from(scrolled) / f32::from(max_x)).clamp(0.0, 1.0);
     Some((travel * f, thumb_w))
@@ -235,6 +258,7 @@ pub(crate) struct HScrollbar {
     pub id: ElementId,
     pub handle: ScrollHandle,
     pub ink: Hsla,
+    pub sizes: BarSizes,
     pub content_w_hint: Option<Pixels>,
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub shot_key: Option<String>,
@@ -242,7 +266,7 @@ pub(crate) struct HScrollbar {
 
 impl RenderOnce for HScrollbar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { id, handle, ink, content_w_hint, shot_key } = self;
+        let Self { id, handle, ink, sizes, content_w_hint, shot_key } = self;
         let state = window.use_keyed_state((id, "drag"), cx, |_, _| {
             Rc::new(Cell::new(HScrollDrag::default()))
         });
@@ -265,9 +289,10 @@ impl RenderOnce for HScrollbar {
                 } else {
                     content_w_hint.map_or(px(0.0), |c| (c - view).max(px(0.0)))
                 };
-                let track = (bounds.size.width - px(INSET * 2.0)).max(px(1.0));
+                let track = (bounds.size.width - px(sizes.inset * 2.0)).max(px(1.0));
                 let scrolled = (-h_prepaint.offset().x).clamp(px(0.0), max_x);
-                let Some((rel_x, thumb_w)) = h_thumb_metrics(scrolled, max_x, view, track) else {
+                let min_w = px(sizes.min_thumb_w);
+                let Some((rel_x, thumb_w)) = h_thumb_metrics(scrolled, max_x, view, track, min_w) else {
                     let mut st = drag.get();
                     if st.grab.is_some() || st.hot {
                         st.grab = None;
@@ -286,9 +311,9 @@ impl RenderOnce for HScrollbar {
                     );
                     return None;
                 };
-                let thumb_x = bounds.left() + px(INSET) + rel_x;
-                let thumb_y = bounds.bottom() - px(INSET + THUMB_H);
-                let thumb_rect = Bounds::new(point(thumb_x, thumb_y), size(thumb_w, px(THUMB_H)));
+                let thumb_x = bounds.left() + px(sizes.inset) + rel_x;
+                let thumb_y = bounds.bottom() - px(sizes.inset + sizes.thumb_h);
+                let thumb_rect = Bounds::new(point(thumb_x, thumb_y), size(thumb_w, px(sizes.thumb_h)));
                 #[cfg(feature = "shot")]
                 record_snapshot(
                     shot_key_prepaint.as_deref(),
@@ -319,7 +344,7 @@ impl RenderOnce for HScrollbar {
                 let active = st.grab.is_some() || hovered;
                 let alpha = if active { ALPHA_ACTIVE } else { ALPHA_REST };
                 let color = Hsla { a: ink.a * alpha, ..ink };
-                window.paint_quad(fill(thumb_rect, color).corner_radii(px(THUMB_H * 0.5)));
+                window.paint_quad(fill(thumb_rect, color).corner_radii(px(sizes.thumb_h * 0.5)));
 
                 window.on_mouse_event({
                     let (drag, hitbox, handle) = (drag.clone(), hitbox.clone(), h_paint.clone());
@@ -364,8 +389,8 @@ impl RenderOnce for HScrollbar {
                             if ev.pressed_button == Some(MouseButton::Left) {
                                 cx.stop_propagation();
                                 let travel =
-                                    (bounds.size.width - px(INSET * 2.0) - thumb_w).max(px(1.0));
-                                let f = ((ev.position.x - dx - bounds.left() - px(INSET)) / travel)
+                                    (bounds.size.width - px(sizes.inset * 2.0) - thumb_w).max(px(1.0));
+                                let f = ((ev.position.x - dx - bounds.left() - px(sizes.inset)) / travel)
                                     .clamp(0.0, 1.0);
                                 let mut off = handle.offset();
                                 off.x = -(max_x * f);
@@ -403,7 +428,7 @@ impl RenderOnce for HScrollbar {
             },
         )
         .w_full()
-        .h(px(LANE_H))
+        .h(px(sizes.lane))
     }
 }
 
@@ -418,12 +443,14 @@ pub(crate) struct TableScrollFrame {
     pub inner_w: Pixels,
     pub inner: AnyElement,
     pub ink: Hsla,
+    /// `TextStyle::page_scale` of the page it is on.
+    pub page_scale: f32,
     pub clip: Option<(TableHits, TextPath)>,
 }
 
 impl RenderOnce for TableScrollFrame {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { scroll_id, shot_key, inner_w, inner, ink, clip } = self;
+        let Self { scroll_id, shot_key, inner_w, inner, ink, page_scale, clip } = self;
         let handle = window
             .use_keyed_state((scroll_id.clone(), "handle"), cx, |_, _| ScrollHandle::new())
             .read(cx)
@@ -444,6 +471,7 @@ impl RenderOnce for TableScrollFrame {
             id: (scroll_id, "hscroll").into(),
             handle: handle.clone(),
             ink,
+            sizes: bar_sizes(page_scale),
             content_w_hint: Some(inner_w),
             shot_key: Some(shot_key),
         };
@@ -452,11 +480,13 @@ impl RenderOnce for TableScrollFrame {
         if let Some((sink, path)) = clip {
             wrap = wrap.on_children_prepainted(move |view, _, _| {
                 let vb = view.first().copied();
+                let painted_x = handle.offset().x;
                 sink.clip(&path, vb);
                 sink.register_scroll_box(path.clone(), ScrollBox {
                     handle: handle.clone(),
                     inner_w: Some(inner_w),
                     view: vb,
+                    painted_x,
                 });
             });
         }
@@ -470,23 +500,23 @@ mod tests {
 
     #[test]
     fn h_thumb_metrics_handles_fit_min_width_and_positions() {
-        assert_eq!(h_thumb_metrics(px(0.0), px(0.0), px(400.0), px(396.0)), None);
-        assert_eq!(h_thumb_metrics(px(0.0), px(0.4), px(400.0), px(396.0)), None);
+        assert_eq!(h_thumb_metrics(px(0.0), px(0.0), px(400.0), px(396.0), px(MIN_THUMB_W)), None);
+        assert_eq!(h_thumb_metrics(px(0.0), px(0.4), px(400.0), px(396.0), px(MIN_THUMB_W)), None);
 
-        let (x0, w0) = h_thumb_metrics(px(0.0), px(400.0), px(400.0), px(396.0)).unwrap();
+        let (x0, w0) = h_thumb_metrics(px(0.0), px(400.0), px(400.0), px(396.0), px(MIN_THUMB_W)).unwrap();
         assert_eq!(x0, px(0.0));
         assert!((f32::from(w0) - 198.0).abs() < 0.01);
 
-        let (x_mid, w_mid) = h_thumb_metrics(px(200.0), px(400.0), px(400.0), px(396.0)).unwrap();
+        let (x_mid, w_mid) = h_thumb_metrics(px(200.0), px(400.0), px(400.0), px(396.0), px(MIN_THUMB_W)).unwrap();
         assert_eq!(w_mid, w0);
         assert!((f32::from(x_mid) - 99.0).abs() < 0.01);
 
-        let (x_end, _) = h_thumb_metrics(px(400.0), px(400.0), px(400.0), px(396.0)).unwrap();
+        let (x_end, _) = h_thumb_metrics(px(400.0), px(400.0), px(400.0), px(396.0), px(MIN_THUMB_W)).unwrap();
         assert!((f32::from(x_end + w0) - 396.0).abs() < 0.01);
 
         // Very wide content clamps thumb width to MIN_THUMB_W (32 px).
         let (x_huge_end, w_huge) =
-            h_thumb_metrics(px(20_000.0), px(20_000.0), px(400.0), px(396.0)).unwrap();
+            h_thumb_metrics(px(20_000.0), px(20_000.0), px(400.0), px(396.0), px(MIN_THUMB_W)).unwrap();
         assert_eq!(w_huge, px(MIN_THUMB_W));
         assert!((f32::from(x_huge_end + w_huge) - 396.0).abs() < 0.01);
     }

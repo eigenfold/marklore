@@ -970,15 +970,24 @@ pub(crate) struct HeadLook {
     placeholder: bool,
     row_header: bool,
     style: crate::settings::TableStyle,
+    /// The radius of a corner that meets one of the frame's.
+    corner: Pixels,
 }
 
 impl HeadLook {
-    pub(crate) fn from_flags(header_is_blank: bool, row_header: bool, is_read: bool, style: crate::settings::TableStyle) -> HeadLook {
+    pub(crate) fn from_flags(
+        header_is_blank: bool,
+        row_header: bool,
+        is_read: bool,
+        style: crate::settings::TableStyle,
+        corner: Pixels,
+    ) -> HeadLook {
         HeadLook {
             hide: header_is_blank && is_read,
             placeholder: header_is_blank && !is_read,
             row_header,
             style,
+            corner,
         }
     }
 
@@ -990,6 +999,7 @@ impl HeadLook {
             shape.as_ref().is_some_and(|t| t.first_column_is_row_header()),
             is_read,
             style,
+            px(0.0),
         )
     }
 
@@ -1010,9 +1020,9 @@ impl HeadLook {
             row = row.bg(p.table_header_bg);
         }
         if matches!(self.style, TableStyle::Soft) {
-            row = row.rounded_t(px(7.0));
+            row = row.rounded_t(self.corner);
             if !has_body {
-                row = row.rounded_b(px(7.0));
+                row = row.rounded_b(self.corner);
             }
         }
         match (has_body, self.placeholder) {
@@ -1033,10 +1043,10 @@ impl HeadLook {
         let mut cell = cell.bg(crate::theme::palette().table_header_bg);
         if matches!(self.style, TableStyle::Soft) {
             if self.hide && place.is_some_and(|(shown, _)| shown == 1) {
-                cell = cell.rounded_tl(px(7.0));
+                cell = cell.rounded_tl(self.corner);
             }
             if place.is_some_and(|(shown, rows)| shown + 1 == rows) {
-                cell = cell.rounded_bl(px(7.0));
+                cell = cell.rounded_bl(self.corner);
             }
         }
         cell

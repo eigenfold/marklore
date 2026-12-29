@@ -6,9 +6,14 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use marklore_core::imginsert::{ALLOWED_EXTS, MARKDOWN_EXTS};
+use marklore_core::imginsert::ALLOWED_EXTS;
+use marklore_core::treeops::NOTE_EXTENSIONS;
 
-const MARKDOWN_DIFF_EXTS: &[&str] = &["md", "markdown", "mdown", "mkd", "txt", "diff", "patch"];
+const MARKDOWN_EXTS: &[&str] = &NOTE_EXTENSIONS;
+const MARKDOWN_DIFF_EXTS: &[&str] = &{
+    let [md, markdown, mdown, mkd, txt] = NOTE_EXTENSIONS;
+    [md, markdown, mdown, mkd, txt, "diff", "patch"]
+};
 const MARKDOWN_SAVE_EXTS: &[&str] = &["md"];
 pub(crate) const INSERT_IMAGE_TITLE: &str = "插入图片（复制到笔记旁的 assets 文件夹）"; // i18n-key
 

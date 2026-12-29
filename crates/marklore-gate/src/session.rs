@@ -2192,6 +2192,8 @@ fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shot")]
+    use marklore_core::treeops::CaseTwins;
 
     #[cfg(feature = "shot")]
     #[test]
@@ -2211,6 +2213,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let dir = std::env::temp_dir().join(format!("marklore-keep-window-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2526,7 +2529,7 @@ mod tests {
                     (other_idx.to_string_lossy().into_owned(), plain_path.to_string_lossy().into_owned()),
                     (old_dir.to_string_lossy().into_owned(), new_dir.to_string_lossy().into_owned()),
                 ];
-                crate::treedialogs::remap_tabs_for_moves(s, &moves, &Default::default(), &Default::default(), cx);
+                crate::treedialogs::remap_tabs_for_moves(s, &moves, &CaseTwins::read(moves.iter().map(|(from, _)| from)), &Default::default(), cx);
                 assert_eq!(s.tabs[0].path, idx_path);
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "Guide");
                 assert_eq!(s.tabs[1].path, plain_path);
@@ -2610,12 +2613,12 @@ mod tests {
             shell.update(cx, |s, cx| {
                 let moved = titled.join("moved.md");
                 let to_plain = vec![(idx_path.to_string_lossy().into_owned(), moved.to_string_lossy().into_owned())];
-                crate::treedialogs::remap_tabs_for_moves(s, &to_plain, &Default::default(), &Default::default(), cx);
+                crate::treedialogs::remap_tabs_for_moves(s, &to_plain, &CaseTwins::read(to_plain.iter().map(|(from, _)| from)), &Default::default(), cx);
                 assert!(s.tabs[0].index_heading.is_none());
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "moved.md");
 
                 let to_idx = vec![(moved.to_string_lossy().into_owned(), idx_path.to_string_lossy().into_owned())];
-                crate::treedialogs::remap_tabs_for_moves(s, &to_idx, &Default::default(), &Default::default(), cx);
+                crate::treedialogs::remap_tabs_for_moves(s, &to_idx, &CaseTwins::read(to_idx.iter().map(|(from, _)| from)), &Default::default(), cx);
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "Live Guide");
 
                 // Rename folder containing a headingless hydrated index page.
@@ -2623,7 +2626,7 @@ mod tests {
                 ed.update(cx, |e, cx| e.replace_text_in_memory("- [A](a.md)\n".into(), cx));
                 let final_dir = dir.join("final-dir");
                 let rename_dir = vec![(titled.to_string_lossy().into_owned(), final_dir.to_string_lossy().into_owned())];
-                crate::treedialogs::remap_tabs_for_moves(s, &rename_dir, &Default::default(), &Default::default(), cx);
+                crate::treedialogs::remap_tabs_for_moves(s, &rename_dir, &CaseTwins::read(rename_dir.iter().map(|(from, _)| from)), &Default::default(), cx);
                 assert_eq!(s.tabs[0].path, final_dir.join("_目录.md"));
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "final-dir");
             });
@@ -3258,7 +3261,7 @@ mod tests {
 
             for (from, to) in [("old.md", "new.md"), ("new.md", "old.md")] {
                 crate::treedialogs::remap_tabs_for_moves(
-                    s, &[(from.into(), to.into())], &Default::default(), &HashSet::new(), cx,
+                    s, &[(from.into(), to.into())], &CaseTwins::read([from]), &HashSet::new(), cx,
                 );
                 let plan = s.prepare_session_write(MAX_SESSION_BYTES, cx).unwrap().unwrap();
                 assert_eq!(Session::decode(&plan.text).unwrap().tabs[0].path, PathBuf::from(to));

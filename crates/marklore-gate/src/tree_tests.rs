@@ -951,7 +951,7 @@ mod suite {
         shell
             .update(&mut cx, |s, _, cx| {
                 s.toast = None;
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -1010,7 +1010,7 @@ mod suite {
         }
         shell
             .update(&mut cx, |s, _, cx| {
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -1318,7 +1318,7 @@ mod suite {
             let mut roots = LibraryRoots::default();
             roots.add(lib);
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             window.focus(&tree.focus, cx);
             s.tree = Some(tree);
             s
@@ -1502,7 +1502,7 @@ mod suite {
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });
@@ -1562,7 +1562,7 @@ mod suite {
 
             assert_eq!((crate::shell_style::ui_scale().row_h, css::STEP, css::GUIDE), (28.0, 12.0, 1.0));
             assert!(!tree.row_bounds.borrow().contains_key(&p_root_unlisted));
-            let step_px = css::STEP + css::GUIDE;
+            let step_px = crate::indexrow::indent_px(1);
             let rb = tree.row_bounds.borrow();
             let ub = tree.unlisted_bounds.borrow();
             let indent_of = |b: &Bounds<Pixels>| f32::from(b.origin.x - list_b.origin.x);
@@ -1844,7 +1844,7 @@ mod suite {
         std::fs::rename(&p_note_01, &p_renamed).unwrap();
         vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
-                s.tree.as_mut().unwrap().refresh_all(&[(p_note_01.clone(), p_renamed.clone())], cx);
+                s.tree.as_mut().unwrap().refresh_moved(&[(p_note_01.clone(), p_renamed.clone())], &CaseTwins::read([&p_note_01]), cx);
             });
         });
         vcx.run_until_parked();
@@ -1859,7 +1859,7 @@ mod suite {
         std::fs::rename(&p_renamed, &p_moved).unwrap();
         vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
-                s.tree.as_mut().unwrap().refresh_all(&[(p_renamed.clone(), p_moved.clone())], cx);
+                s.tree.as_mut().unwrap().refresh_moved(&[(p_renamed.clone(), p_moved.clone())], &CaseTwins::read([&p_renamed]), cx);
             });
         });
         vcx.run_until_parked();
@@ -1872,7 +1872,7 @@ mod suite {
         // Delete `Sub/note_01_moved.md`: the row now at its place is selected and Down goes on from there.
         std::fs::remove_file(&p_moved).unwrap();
         vcx.update(|_, cx| {
-            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().refresh_all(&[], cx));
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().refresh_all(cx));
         });
         vcx.run_until_parked();
         vcx.update(|w, cx| {
@@ -1932,7 +1932,7 @@ mod suite {
                 let mut roots = LibraryRoots::default();
                 roots.add(lib);
                 let mut tree = Tree::new(roots, cx);
-                tree.refresh_all(&[], cx);
+                tree.refresh_all(cx);
                 s.tree = Some(tree);
                 s
             });
@@ -2009,7 +2009,7 @@ mod suite {
                 tree.children.remove(&lib);
                 tree.rebuild();
                 assert_eq!(tree.rows.len(), 1);
-                tree.refresh_all(&[], cx);
+                tree.refresh_all(cx);
             });
         });
         vcx.run_until_parked();
@@ -2159,7 +2159,7 @@ mod suite {
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });
@@ -2186,7 +2186,7 @@ mod suite {
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.toast = None;
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             });
             w.draw(cx).clear(cx);
         });
@@ -2240,7 +2240,7 @@ mod suite {
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.toast = None;
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             });
             w.draw(cx).clear(cx);
         });
@@ -2260,7 +2260,7 @@ mod suite {
         vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
                 let tree = s.tree.as_mut().unwrap();
-                tree.refresh_all(&[], cx);
+                tree.refresh_all(cx);
                 tree.toggle_child(sub.clone(), cx);
             });
         });
@@ -2277,7 +2277,7 @@ mod suite {
                 let inp = s.tree_input.clone();
                 inp.update(cx, |f, cx| f.set_text("draft-name", cx));
                 s.toast = None;
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             });
             w.draw(cx).clear(cx);
         });
@@ -2294,7 +2294,7 @@ mod suite {
         let note_b3 = sub3.join("b.md");
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                s.tree.as_mut().unwrap().refresh_all(&[(sub.clone(), sub3.clone())], cx);
+                s.tree.as_mut().unwrap().refresh_moved(&[(sub.clone(), sub3.clone())], &CaseTwins::read([&sub]), cx);
             });
             w.draw(cx).clear(cx);
         });
@@ -2319,7 +2319,7 @@ mod suite {
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 s.toast = None;
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             });
             w.draw(cx).clear(cx);
         });
@@ -2414,7 +2414,7 @@ mod suite {
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_shell);
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             window.focus(&tree.focus, cx);
             s.tree = Some(tree);
             s
@@ -2643,7 +2643,7 @@ mod suite {
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });
@@ -2688,7 +2688,7 @@ mod suite {
                 (dir_b.clone(), dir_c.clone()),
                 (dir_d.clone(), dir_b.clone()),
             ],
-            rescan: false,
+            ..Default::default()
         };
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| s.on_disk_batch(batch, w, cx));
@@ -2762,7 +2762,7 @@ mod suite {
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
             let mut tree = Tree::new(roots, cx);
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
             s.tree = Some(tree);
             s
         });
@@ -3028,7 +3028,7 @@ mod suite {
                 assert!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
                 s.tree.as_mut().unwrap().toggle_unlisted(&lib, cx);
                 assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             })
             .unwrap();
         cx.run_until_parked();
@@ -3040,7 +3040,7 @@ mod suite {
                 assert!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
                 s.tree.as_mut().unwrap().toggle_unlisted(&lib, cx);
                 assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
-                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+                s.tree.as_mut().unwrap().refresh_all(cx);
             })
             .unwrap();
         cx.run_until_parked();

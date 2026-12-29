@@ -166,11 +166,15 @@ pub(super) fn try_step(
             let any: AnyWindowHandle = (*handle).into();
             let target = {
                 let ed = handle.read(cx)?;
-                let ix = ed.index_view.as_ref().ok_or("not an index view")?;
-                if let Some(t) = &ix.title_edit {
+                if let Some(t) = ed.title_edit() {
                     Some(t.input.clone())
                 } else {
-                    ix.new_page.as_ref().map(|n| n.input.clone())
+                    ed.index_view
+                        .as_ref()
+                        .ok_or("not an index view")?
+                        .new_page
+                        .as_ref()
+                        .map(|n| n.input.clone())
                 }
             }
             .ok_or("no active index inline editor")?;

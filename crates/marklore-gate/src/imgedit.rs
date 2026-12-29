@@ -3246,8 +3246,8 @@ mod tests {
             let at = ImagePlace { line: TextPath::top(1), index: 0 };
             let stamp = |ed: &mut Editor, day: &str| {
                 let text = src.replace("modified: 1", &format!("modified: {day}"));
-                let end = marklore_core::properties::split_front(&text).unwrap().close_end;
-                assert!(ed.doc.set_frontmatter_source(&TextPath::top(0), text[..end].to_string()));
+                let front = marklore_core::properties::split_front(&text).unwrap();
+                assert!(ed.doc.set_frontmatter_source(&TextPath::top(0), front.source.to_string()));
                 ed.bump_rev();
             };
             editor.update(cx, |ed, cx| {

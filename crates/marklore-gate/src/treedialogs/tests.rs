@@ -1,7 +1,224 @@
 #[cfg(test)]
-mod suite {
+pub(crate) mod suite {
     use super::super::*;
     use super::super::queue::*;
+    #[cfg(feature = "shot")]
+    use marklore_core::i18n::t_plural;
+
+    fn no_twins() -> treeops::CaseTwins {
+        treeops::CaseTwins::read::<&Path>([])
+    }
+
+    type Moves = Vec<(PathBuf, PathBuf)>;
+
+    /// The table `moved-paths.tsv` in the folder `lib`: the moves, the names
+    /// in other letter case they leave behind, and each path with where it is
+    /// afterwards.
+    pub(crate) fn moved_paths(lib: &Path) -> (Moves, treeops::CaseTwins, Moves) {
+        let at = |rel: &str| rel.split('/').fold(lib.to_path_buf(), |path, name| path.join(name));
+        let moves = ["A.md", "Box", "Long.md"].map(|name| (at(name), at("Done").join(name))).to_vec();
+        let rows = include_str!("../../../marklore-core/tests/fixtures/rules/moved-paths.tsv")
+            .lines()
+            .skip(1)
+            .map(|row| {
+                let (path, after) = row.split_once('\t').unwrap();
+                (at(path), at(after))
+            })
+            .collect();
+        (moves, no_twins().with(lib, "a.md").with(lib, "box"), rows)
+    }
+
+    /// The table through everything that keeps a path and follows a move.
+    #[test]
+    fn moved_paths_through_all_that_keep_one() {
+        use crate::linkpreview::PeekLocation;
+        use crate::linkpreview::float_win::{PeekHistory, PeekHistoryEntry};
+        use crate::tree::TreeEditing;
+        let lib = marklore_core::paths::canonical_temp_dir().join("marklore-moved-paths");
+        let (moves, twins, rows) = moved_paths(&lib);
+        let steps = move_paths(&moves);
+        for (path, after) in rows {
+            // The write queue: an image insert and an index page write.
+            let mut queue = TreeWriteQueue::new(None);
+            queue.push_back(TreeOpJob::ImportAssets {
+                editor: gpui::WeakEntity::new_invalid(),
+                note: path.clone(),
+                start: Box::new(|_, _, _| unreachable!("only its note is looked at")),
+            });
+            queue.push_back(TreeOpJob::IndexPageEffect {
+                editor: gpui::WeakEntity::new_invalid(),
+                moved: MovedSince::default(),
+                write: Box::new(|_: &MovedSince| unreachable!("only its paths are looked at")),
+            });
+            queue.remap_queued_paths(&steps, &twins);
+            assert!(matches!(queue.pop_front(), Some(TreeOpJob::ImportAssets { note, .. }) if note == after), "{path:?}");
+            assert!(
+                matches!(queue.pop_front(), Some(TreeOpJob::IndexPageEffect { moved, .. }) if moved.path(&path) == after),
+                "{path:?}"
+            );
+            // The renames another program made, as the open notes follow them.
+            let batch = crate::watch::Batch { renames: moves.clone(), twins: twins.clone(), ..Default::default() };
+            let plan = crate::extsync::plan(&batch, std::slice::from_ref(&lib), std::slice::from_ref(&path));
+            let followed = plan.moved.into_iter().next().map(|(_, to)| to);
+            assert_eq!(followed, (after != path).then(|| after.clone()), "{path:?}");
+            // The settings and the library folders, without the `\\?\` that
+            // the folder of the test has: so they are saved.
+            let plain = crate::appshell::plain_path;
+            let text = |path: &Path| plain(path).to_string_lossy().into_owned();
+            let mut settings = crate::settings::Settings::default();
+            settings.search_exclude = vec![text(&path)];
+            settings.ai_libraries = vec![text(&path)];
+            settings.follow_moves(&moves, &twins);
+            assert_eq!(settings.search_exclude, [text(&after)]);
+            assert_eq!(settings.ai_libraries, [text(&after)]);
+            let mut roots = crate::settings::LibraryRoots::default();
+            roots.add(path.clone());
+            roots.follow_moves(&moves, &twins);
+            assert_eq!(roots.paths().next().map(plain), Some(plain(&after)));
+            // The recent notes; from the Recycle Bin's side, what goes along
+            // with a move goes with the moved entry when that is deleted.
+            let mut recent = crate::appshell::Recent { entries: vec![plain(&path)] };
+            recent.rename(&moves, &twins);
+            assert_eq!(recent.entries, [plain(&after)]);
+            let mut recent = crate::appshell::Recent { entries: vec![plain(&path)] };
+            for (gone, _) in &moves {
+                recent.remove_under(gone, &twins);
+            }
+            assert_eq!(recent.entries.is_empty(), after != path, "{path:?}");
+            // The way back in the floating window.
+            let entry = |path: &Path| PeekHistoryEntry {
+                path: path.to_path_buf(),
+                location: PeekLocation::Top,
+                scroll_item: 0,
+                scroll_offset: 0.0,
+            };
+            let mut history = PeekHistory::default();
+            history.push(entry(&path));
+            history.follow_moves(&steps, &twins);
+            assert_eq!(history.go_back(entry(&lib)), Some(entry(&after)));
+            // The row being renamed in the tree.
+            let mut editing = TreeEditing::Rename(path.clone());
+            editing.remap(&steps, &twins);
+            assert_eq!(editing, TreeEditing::Rename(after));
+        }
+    }
+
+    /// The table through a window: what an operation left behind moves its
+    /// tabs, its recent notes and the image inserts that wait.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn moved_paths_through_the_window() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-moved-window-{}", std::process::id()));
+        let (moves, case_twins, rows) = moved_paths(&dir);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let notes: Moves = rows.into_iter().filter(|(path, _)| path.extension().is_some()).collect();
+            let plain = |path: &PathBuf| crate::appshell::plain_path(path);
+            s.recent.entries = notes.iter().map(|(path, _)| plain(path)).collect();
+            let editors: Vec<_> = notes.iter().map(|(path, _)| {
+                let ed = reload_test_editor(path.clone(), "draft\n", cx);
+                s.insert_tab(path.clone(), ed.clone(), false, cx);
+                s.tree_queue.push_back(TreeOpJob::ImportAssets {
+                    editor: ed.downgrade(),
+                    note: path.clone(),
+                    start: Box::new(|_, _, _| unreachable!("only its note is looked at")),
+                });
+                ed
+            }).collect();
+            show_batch_error(s, treeops::BatchError::Incomplete {
+                message: "rollback".into(),
+                undo: None,
+                moves,
+                case_twins,
+            }, window, cx);
+            assert_eq!(s.recent.entries, notes.iter().map(|(_, after)| plain(after)).collect::<Vec<_>>());
+            assert!(matches!(s.tree_queue.pop_front(), Some(TreeOpJob::AiWrite { .. })));
+            for (ed, (_, after)) in editors.iter().zip(&notes) {
+                assert_eq!(s.tabs[s.index_of(ed.entity_id()).unwrap()].path, *after);
+                assert_eq!(ed.read(cx).file, *after);
+                assert!(matches!(s.tree_queue.pop_front(), Some(TreeOpJob::ImportAssets { note, .. }) if note == *after));
+            }
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The same table for the Recycle Bin: the open and the recent notes that
+    /// go with a deleted entry are those that would go along with its move.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn trashed_paths_through_the_window() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-trashed-window-{}", std::process::id()));
+        let (moves, twins, rows) = moved_paths(&dir);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let notes: Moves = rows.into_iter().filter(|(path, _)| path.extension().is_some()).collect();
+            let plain = |path: &PathBuf| crate::appshell::plain_path(path);
+            s.recent.entries = notes.iter().map(|(path, _)| plain(path)).collect();
+            for (path, _) in &notes {
+                let ed = reload_test_editor(path.clone(), "saved\n", cx);
+                s.insert_tab(path.clone(), ed, false, cx);
+            }
+            s.activate(0, window, cx);
+            for (gone, _) in &moves {
+                s.recent_trashed(gone, &twins, cx);
+                s.close_trashed_tabs(gone, &twins, window, cx);
+            }
+            let stay: Vec<_> = notes.iter().filter(|(path, after)| path == after).map(|(path, _)| path.clone()).collect();
+            let open: Vec<_> = s.tabs.iter().filter(|tab| !tab.is_start()).map(|tab| tab.path.clone()).collect();
+            assert_eq!(open.len(), stay.len());
+            assert!(stay.iter().all(|path| open.contains(path)), "{open:?}");
+            assert_eq!(s.recent.entries, stay.iter().map(plain).collect::<Vec<_>>());
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Unsaved changes in `a.md` do not keep `A.md` beside it from the Recycle
+    /// Bin: the job gets as far as the system, which has none here.
+    #[cfg(all(feature = "shot", target_os = "linux"))]
+    #[test]
+    fn changes_in_a_note_in_other_letter_case_do_not_keep_one_from_the_recycle_bin() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-trash-twin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let (upper, lower) = (lib.join("A.md"), lib.join("a.md"));
+        std::fs::write(&upper, "upper\n").unwrap();
+        std::fs::write(&lower, "lower\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell =
+            crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![lib.clone()]), false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![lower.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| e.replace_text_in_memory("edited\n".into(), cx));
+            })
+            .unwrap();
+        for (target, kept) in [(&upper, false), (&lower, true)] {
+            shell
+                .update(&mut cx, |s, w, cx| {
+                    s.toast = None;
+                    enqueue_tree_op(s, TreeOpJob::TrashEntry { root: lib.clone(), target_path: target.clone() }, w, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            shell
+                .update(&mut cx, |s, _, _| {
+                    assert!(!s.tree_ops_busy());
+                    assert_eq!(s.toast.as_ref().unwrap().message.contains("a.md"), kept, "{target:?}");
+                })
+                .unwrap();
+        }
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tree_menu_entries_match_electron_for_note_root_and_subfolder() {
@@ -447,11 +664,11 @@ mod suite {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(sync_ai_moves(&store, &[(note_a.clone(), note_b.clone())], &[]), None);
+        assert_eq!(sync_ai_moves(&store, &[(note_a.clone(), note_b.clone())], &no_twins(), &[]), None);
         assert!(store.marks_of(&note_a).unwrap()["marks"].as_array().unwrap().is_empty());
         assert_eq!(store.marks_of(&note_b).unwrap()["marks"][0]["id"], "m1");
 
-        assert_eq!(sync_ai_trash(&store, &note_b), None);
+        assert_eq!(sync_ai_trash(&store, &note_b, &no_twins()), None);
         assert!(store.marks_of(&note_b).unwrap()["marks"].as_array().unwrap().is_empty());
         let trashed_dir = tmp.join("ai").join("marks").join("trashed");
         assert!(std::fs::read_dir(&trashed_dir).unwrap().next().is_some());
@@ -464,9 +681,9 @@ mod suite {
         std::fs::create_dir_all(&broken_path).unwrap();
         std::fs::write(broken_path.join("marks"), b"x").unwrap();
         let broken = marklore_ai::store::Store::new(broken_path);
-        let move_err = sync_ai_moves(&broken, &[(note_a, note_b.clone())], &[]).unwrap();
+        let move_err = sync_ai_moves(&broken, &[(note_a, note_b.clone())], &no_twins(), &[]).unwrap();
         assert!(move_err.contains("同步 AI 标记失败"), "unexpected move err: {move_err}");
-        let trash_err = sync_ai_trash(&broken, &note_b).unwrap();
+        let trash_err = sync_ai_trash(&broken, &note_b, &no_twins()).unwrap();
         assert!(trash_err.contains("同步 AI 标记失败"), "unexpected trash err: {trash_err}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -643,6 +860,7 @@ mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             crate::shell::Shell::new(
@@ -892,6 +1110,7 @@ mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         cx.new(|cx| crate::editor::Editor::from_text(path, text.into(), None, style, "test", 18, PathBuf::new(), cx))
     }
@@ -1396,7 +1615,8 @@ mod suite {
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
         shell.update(&mut cx, |s, window, cx| {
             let previous = s.tree_queue.record_move(moved.undo.unwrap());
-            let not_renamed = Shell::with_failed(tf!("未改名为“{to_display}”", to_display => "New"), &outcome.failed);
+            let not_renamed = tf!("未改名为“{to_display}”", to_display => "New") + t("；")
+                + &tf!("{count} 个文件未能更新：{names}", count => 1, names => "New.md");
             for (affected_len, update_links) in [(plan.affected.len(), true), (1, false)] {
                 let _ = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(), None,
                     RenameSuccessKind::TreeOrIndex { affected_len, update_links },
@@ -1411,7 +1631,8 @@ mod suite {
             let ed = reload_test_editor(note.clone(), "# New\n", cx);
             s.insert_tab(note, ed.clone(), false, cx);
             let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
-            let expected = Shell::with_failed(zero, &saved.failed);
+            let expected = zero + t("；")
+                + &tf!("{count} 个文件未能更新：{names}", count => 1, names => "Other.md");
             let _ = apply_rename_committed(s, &saved_plan, saved, OutcomeReloads::new(), None,
                 RenameSuccessKind::SavedHeading { editor_id: ed.entity_id() }, None, None, window, cx);
             let toast = s.toast.as_ref().unwrap();
@@ -1476,7 +1697,13 @@ mod suite {
                 assert_eq!(ed.read(cx).file_text(), draft);
                 assert!(s.toast_gen > generation);
                 let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
-                assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(zero, conflicts));
+                let conflict = t_plural(
+                    conflicts,
+                    "{n} 处与正在输入的内容冲突，已保留你的输入",
+                    "{n} edit conflicted with your typing and kept your input",
+                    "{n} edits conflicted with your typing and kept your input",
+                );
+                assert_eq!(s.toast.as_ref().unwrap().message, zero + t("；") + &conflict);
 
                 // Nothing changed: the move before it is still the one to undo.
                 assert!(s.toast.as_ref().unwrap().move_id.is_none());
@@ -1659,18 +1886,28 @@ mod suite {
             recorded_move: false,
             deferred_undo: None,
             failed: vec!["SUMMARY.md".into()],
+            unchecked: Vec::new(),
             notices: Vec::new(),
         };
-        let failed = Shell::with_failed(t("未能统一名字").to_string(), &applied.failed);
+        let failure = tf!("{count} 个文件未能更新：{names}", count => 1, names => "SUMMARY.md");
+        let failed = t("未能统一名字").to_string() + t("；") + &failure;
         assert_eq!(applied.unify_report(1, 0, 0), failed);
         applied.recorded_move = true;
         applied.patched_count = 1;
         let partial = tf!("已重命名 {moved} 个文件，更新了 {total} 个文件的内容", moved => 1, total => 2);
-        let summary = Shell::with_failed(partial, &applied.failed);
+        let summary = partial + t("；") + &failure;
         assert_eq!(applied.unify_report(3, 1, 1), summary);
         let warning = tf!("撤销记录未能保存：{e}", e => "busy");
         applied.notices.push(warning.clone());
-        assert_eq!(applied.unify_report(3, 1, 1), summary + t("；") + &warning);
+        assert_eq!(applied.unify_report(3, 1, 1), summary.clone() + t("；") + &warning);
+        applied.unchecked = vec!["A/SUMMARY.md".into(), "B/SUMMARY.md".into()];
+        let unread = tf!("{count} 个文件无法读取，未检查也未更新：{names}",
+            count => 2, names => "A/SUMMARY.md, B/SUMMARY.md");
+        let expected = summary + t("；") + &unread + t("；") + &warning;
+        assert_eq!(applied.unify_report(3, 1, 1), expected);
+        applied.notices.clear();
+        applied.failed.clear();
+        assert_eq!(applied.unify_report(0, 0, 0), unread);
     }
 
     #[cfg(feature = "shot")]
@@ -1700,7 +1937,11 @@ mod suite {
             assert_eq!(std::fs::read_to_string(&note).unwrap(), "# New\n");
             assert!(outcome.moves.is_empty() && outcome.rewritten_count == 0);
             assert_eq!(outcome.failed.len(), usize::from(fail_index));
-            let expected = Shell::with_failed(tf!("已将标题改为“{to_display}”", to_display => "New"), &outcome.failed);
+            let mut expected = tf!("已将标题改为“{to_display}”", to_display => "New");
+            if fail_index {
+                expected = expected + t("；")
+                    + &tf!("{count} 个文件未能更新：{names}", count => 1, names => "SUMMARY.md");
+            }
             let mut cx = gpui::TestAppContext::single();
             let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
             shell.update(&mut cx, |s, window, cx| {
@@ -1750,7 +1991,17 @@ mod suite {
                 } else {
                     tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
                 };
-                assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(expected, usize::from(body != live_body)));
+                let expected = if body == live_body {
+                    expected
+                } else {
+                    expected + t("；") + &t_plural(
+                        1,
+                        "{n} 处与正在输入的内容冲突，已保留你的输入",
+                        "{n} edit conflicted with your typing and kept your input",
+                        "{n} edits conflicted with your typing and kept your input",
+                    )
+                };
+                assert_eq!(s.toast.as_ref().unwrap().message, expected);
                 assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.tree_queue.last_move_id()));
             }).unwrap();
             drop(cx);
@@ -1908,7 +2159,7 @@ mod suite {
         assert_eq!(restored_id.size, initial_page.len() as u64);
 
         // 2) New folder with starter index + undo/redo outcomes.
-        let starter = treeops::INDEX_NAMES[0];
+        let starter = treeops::starter_index_name_for(None);
         let initial_folder = "# FolderA\n\n";
         let created_folder =
             treeops::create_folder_with_index(Some(&dir), &dir, "FolderA", starter, initial_folder.as_bytes())
@@ -2017,7 +2268,7 @@ mod suite {
                     Some(&d),
                     &d,
                     "WaitedDir",
-                    treeops::INDEX_NAMES[0],
+                    treeops::starter_index_name_for(None),
                     b"# WaitedDir\n",
                 );
                 let missing = treeops::create_folder(&d, &d, "WaitedMissingDir", None);
@@ -2060,7 +2311,7 @@ mod suite {
         );
         assert_eq!(creates.join().unwrap(), (true, true, true), "the waiting creates ran after release");
         assert_eq!(std::fs::read_to_string(dir.join("Waited.md")).unwrap(), "# Waited\n");
-        assert!(dir.join("WaitedDir").join(treeops::INDEX_NAMES[0]).is_file());
+        assert!(dir.join("WaitedDir").join(treeops::starter_index_name_for(None)).is_file());
         assert!(dir.join("WaitedMissingDir").is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2079,7 +2330,7 @@ mod suite {
         let part = dir.join("Part");
         std::fs::create_dir_all(&chapter).unwrap();
         std::fs::create_dir_all(&part).unwrap();
-        let index = chapter.join(treeops::INDEX_NAMES[0]);
+        let index = chapter.join(treeops::starter_index_name_for(None));
         std::fs::write(&index, "# Chapter\n").unwrap();
         let roots = vec![dir.clone()];
         let drafts = std::collections::HashMap::new();
@@ -2129,7 +2380,7 @@ mod suite {
         let moved_chapter = part.join("Chapter");
         assert!(made, "the queued create completes after the move");
         assert_eq!(folder_now, moved_chapter);
-        assert_eq!(index_now, moved_chapter.join(treeops::INDEX_NAMES[0]));
+        assert_eq!(index_now, moved_chapter.join(treeops::starter_index_name_for(None)));
         assert_eq!(std::fs::read_to_string(moved_chapter.join("Page.md")).unwrap(), "# Page\n");
         assert!(!chapter.exists(), "nothing was recreated where the folder used to be");
 
@@ -2151,11 +2402,11 @@ mod suite {
         let (sub, renamed) = (dir.join("A").join("Sub"), dir.join("A").join("Renamed"));
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("Note.md"), "# Note\n").unwrap();
-        let index_name = treeops::INDEX_NAMES[0];
+        let index_name = treeops::starter_index_name_for(None);
 
         let mut moved = MovedSince::default();
         std::fs::rename(&sub, &renamed).unwrap();
-        moved.push(&moves_of(&sub, &renamed), &treeops::CaseTwins::default());
+        moved.push(&moves_of(&sub, &renamed), &no_twins());
         let make = crate::indexview::MissingMake::Folder(Some((index_name.to_string(), "# Sub\n".to_string())));
         let made = crate::indexview::missing_entry_write(&dir, &sub, "Sub", make, &moved);
         let crate::indexview::MissingCreated::Done { path, created } = made else {
@@ -2180,12 +2431,12 @@ mod suite {
         let _ = std::fs::remove_dir_all(&dir);
         let chapter = dir.join("Chapter");
         std::fs::create_dir_all(&chapter).unwrap();
-        let index = chapter.join(treeops::INDEX_NAMES[0]);
+        let index = chapter.join(treeops::starter_index_name_for(None));
         std::fs::write(&index, "# Chapter\n").unwrap();
 
         let mut q = TreeWriteQueue::new(None);
         let (tx, rx) = std::sync::mpsc::channel();
-        for (folder, index_file) in [(chapter.clone(), index.clone()), (dir.clone(), dir.join(treeops::INDEX_NAMES[0]))] {
+        for (folder, index_file) in [(chapter.clone(), index.clone()), (dir.clone(), dir.join(treeops::starter_index_name_for(None)))] {
             let (root, tx) = (dir.clone(), tx.clone());
             q.push_back(TreeOpJob::IndexPageEffect {
                 editor: gpui::WeakEntity::new_invalid(),
@@ -2235,13 +2486,13 @@ mod suite {
         let (chapter, moved_chapter) = (lib_a.join("Chapter"), lib_b.join("Chapter"));
         std::fs::create_dir_all(&chapter).unwrap();
         std::fs::create_dir_all(&lib_b).unwrap();
-        let index_name = treeops::INDEX_NAMES[0];
+        let index_name = treeops::starter_index_name_for(None);
         std::fs::write(chapter.join(index_name), "# Chapter\n").unwrap();
 
         // Chapter moved from library A to B while the create waited.
         std::fs::rename(&chapter, &moved_chapter).unwrap();
         let mut moved = MovedSince::default();
-        moved.push(&moves_of(&chapter, &moved_chapter), &treeops::CaseTwins::default());
+        moved.push(&moves_of(&chapter, &moved_chapter), &no_twins());
         moved.set_roots(vec![lib_a.clone(), lib_b.clone()]);
         let (index_now, folder_now, made) = crate::indexview::new_page_write(
             Some(lib_a.clone()),
@@ -2280,7 +2531,7 @@ mod suite {
     #[test]
     fn open_note_forgets_saved_identity_when_a_tree_rewrite_changes_its_file() {
         let changed = |p: &str, moves: &[(String, String)], keys: &std::collections::HashSet<String>| {
-            open_note_identity_changed(p, &treeops::CaseTwins::default().moved_path(p, moves), keys)
+            open_note_identity_changed(p, &no_twins().moved_path(p, moves), keys)
         };
         let moves = vec![("/lib/A".to_string(), "/lib/B/A".to_string())];
         let rewritten: std::collections::HashSet<String> =
@@ -2509,7 +2760,7 @@ mod suite {
         let mut remaining = batch;
         remaining.links = true;
         let incomplete = |undo| treeops::BatchError::Incomplete {
-            message: "rollback".into(), undo, moves: Vec::new(), case_twins: Default::default(),
+            message: "rollback".into(), undo, moves: Vec::new(), case_twins: no_twins(),
         };
         assert!(q.apply_batch_error(incomplete(Some(Box::new(remaining.clone())))).1);
         assert_eq!(q.last_move(), Some(&remaining));
@@ -2546,7 +2797,7 @@ mod suite {
                 message: "rollback".into(),
                 undo: None,
                 moves: vec![(from, to.clone())],
-                case_twins: treeops::CaseTwins::default().with(&dir, "folder"),
+                case_twins: no_twins().with(&dir, "folder"),
             }, window, cx);
             assert_eq!(s.recent.entries, [recent(to.join("A.md")), recent(dir.join("Restored.md"))]);
             for (ed, expected) in tabs {
@@ -2703,7 +2954,7 @@ mod suite {
         let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-t75l-replace-page-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let index = dir.join(treeops::INDEX_NAMES[0]);
+        let index = dir.join(treeops::starter_index_name_for(None));
         std::fs::write(&index, "# Index\n").unwrap();
         let page = dir.join("Page.md");
         std::fs::write(&page, "# Page\n").unwrap();
@@ -2801,6 +3052,7 @@ mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             crate::shell::Shell::new(
@@ -2906,6 +3158,7 @@ mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-pickfolder-pin-{}.cfg",
@@ -3200,6 +3453,7 @@ mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings_path = std::env::temp_dir().join(format!(
             "marklore-pickfolder-reveal-{}.cfg",
@@ -3680,7 +3934,7 @@ mod suite {
                 assert!(s.toast.as_ref().unwrap().message.contains("kept.md"));
                 assert_eq!(open(s), [closed.clone(), kept.clone()]);
                 // Typed during the move: the text stays open, the unchanged note closes.
-                s.close_trashed_tabs(&folder, w, cx);
+                s.close_trashed_tabs(&folder, &no_twins(), w, cx);
                 assert_eq!(open(s), [kept.clone()]);
                 assert!(s.editor().unwrap().read(cx).file_text().contains("edited"));
                 // The start page before the only note goes with it.
@@ -3689,7 +3943,7 @@ mod suite {
                 s.open_start_tab(w, cx);
                 s.tabs.swap(0, 1);
                 assert!(s.tabs[0].is_start() && s.tabs.len() == 2);
-                s.close_trashed_tabs(&folder, w, cx);
+                s.close_trashed_tabs(&folder, &no_twins(), w, cx);
                 assert!(s.tabs.is_empty() && s.active.is_none());
             })
             .unwrap();
@@ -4011,27 +4265,27 @@ mod suite {
                 assert!(s.tree_dialog.is_none() && !s.tree_ops_busy());
                 assert!(in_tree.is_focused(w));
 
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert_eq!(open(s), 3);
                 assert!(in_tree.is_focused(w));
 
                 // Asked for in the note: the note shown next has them.
                 let in_note = s.editor().unwrap().read(cx).focus.clone();
                 w.focus(&in_note, cx);
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert_eq!(open(s), 2);
                 assert!(s.editor().unwrap().read(cx).focus.is_focused(w));
 
                 // Gone to another field meanwhile: they stay in it.
                 let field = s.tree_input.read(cx).focus_handle(cx);
                 w.focus(&field, cx);
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert_eq!(open(s), 1);
                 assert!(field.is_focused(w));
 
                 // The last note.
                 w.focus(&in_tree, cx);
-                s.close_trashed_tabs(&shown(s), w, cx);
+                s.close_trashed_tabs(&shown(s), &no_twins(), w, cx);
                 assert!(s.tabs.is_empty());
                 assert!(in_tree.is_focused(w));
             })

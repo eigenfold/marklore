@@ -43,6 +43,36 @@ pub(crate) fn nested_width(outer: Pixels, taken: Pixels) -> Pixels {
     (outer - taken).max(px(NESTED_MIN_W))
 }
 
+/// What was painted of each text of a read-only note, for the tests.
+#[cfg(all(test, feature = "shot"))]
+pub(crate) mod painted {
+    use super::*;
+    use crate::textblock::BlockLayout;
+
+    pub(crate) struct PaintedText {
+        pub bounds: Bounds<Pixels>,
+        /// The part of the window it was painted in.
+        pub mask: Bounds<Pixels>,
+        pub style: TextStyle,
+        pub lay: Rc<BlockLayout>,
+    }
+
+    thread_local! {
+        static TEXTS: RefCell<HashMap<TextPath, PaintedText>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn record(path: &TextPath, bounds: Bounds<Pixels>, style: &TextStyle, lay: &Rc<BlockLayout>, window: &Window) {
+        let mask = window.content_mask().bounds;
+        let painted = PaintedText { bounds, mask, style: style.clone(), lay: Rc::clone(lay) };
+        TEXTS.with(|texts| texts.borrow_mut().insert(path.clone(), painted));
+    }
+
+    /// The texts painted since the last call.
+    pub(crate) fn take() -> HashMap<TextPath, PaintedText> {
+        TEXTS.with(RefCell::take)
+    }
+}
+
 const DETAILS_HIT: f32 = 24.0;
 const DETAILS_HALF_HIT: f32 = DETAILS_HIT / 2.0;
 /// Left indent of the summary and of the open body: the arrow's hit box.
@@ -558,19 +588,20 @@ fn draw_leaf(
         Block::Raw { kind: RawKind::FrontMatter, source } => host.frontmatter(path, source, style, window),
         Block::Raw { kind: RawKind::IndexRun, .. } => div().into_any_element(),
         Block::Raw { kind: RawKind::Other, source } if marklore_core::footnotes::is_footnote_def_source(source) => {
-            let size = style.size * 0.85;
-            let lines = source.lines().map(|line| div().child(if line.is_empty() { " " } else { line }.to_string()));
+            let fn_style = TextStyle {
+                font: style.mono.clone(),
+                size: style.size * 0.85,
+                line_height: 1.6,
+                color: style.muted,
+                ..style.clone()
+            };
             let pill = div()
                 .w_full()
                 .rounded(px(radius::SM))
                 .bg(p.reading_ink.opacity(0.04))
                 .px(px(10.0))
                 .py(px(6.0))
-                .font(style.mono.clone())
-                .text_size(size)
-                .line_height(px(f32::from(size) * 1.6))
-                .text_color(style.muted)
-                .children(lines);
+                .child(rawdraw::render_footnote_def_text(host, path, source, fn_style));
             host.wrap_footnote_def(path, pill)
         }
         Block::Raw { kind, source } => {

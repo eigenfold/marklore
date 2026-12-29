@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use marklore_core::linktarget::has_scheme;
+
 use super::BACKGROUND_ARG;
 
 const HANDOFF_MAGIC: &[u8; 4] = b"MLH1";
@@ -19,18 +21,6 @@ fn is_path_absolute(arg: &str) -> bool {
     let b = arg.as_bytes();
     matches!(b.first(), Some(b'\\' | b'/'))
         || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
-}
-
-fn has_uri_scheme(arg: &str) -> bool {
-    let Some((scheme, _)) = arg.split_once(':') else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 pub fn encode_handoff(cwd: &Path, args: &[PathBuf]) -> Vec<u8> {
@@ -83,7 +73,7 @@ pub fn resolve_handoff_paths(cwd: &Path, raw_args: &[String]) -> Vec<PathBuf> {
         }
         if is_path_absolute(arg) {
             out.push(PathBuf::from(arg));
-        } else if !has_uri_scheme(arg) {
+        } else if !has_scheme(arg) {
             out.push(cwd.join(arg));
         }
     }

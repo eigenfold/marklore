@@ -33,12 +33,7 @@ impl LineStarts {
         };
         let body = &source[bom_len..];
         let mut offsets = Vec::with_capacity((body.len() / 40).max(16));
-        offsets.push(0);
-        for (i, &b) in body.as_bytes().iter().enumerate() {
-            if b == b'\n' {
-                offsets.push(i + 1);
-            }
-        }
+        offsets.extend(crate::properties::line_ranges(body).map(|(line, _)| line.start));
         Self {
             offsets,
             bom_len,
@@ -54,7 +49,7 @@ impl LineStarts {
         self.bom_len
     }
 
-    /// Returns the raw byte range `[start..end)` (without trailing `\r?\n`) inside `body`.
+    /// The raw byte range of a line inside the body, excluding its line break.
     fn line_body_range(&self, body: &str, line_1: usize) -> Option<(usize, usize)> {
         if line_1 == 0 || line_1 > self.offsets.len() {
             return None;
@@ -452,23 +447,7 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
     let mut ci_match: Option<AnchorHit> = None;
     let mut block_id_line: Option<usize> = None;
 
-    let mut line_ix = 1usize;
-    // Skip leading YAML front matter if closed within top of document.
-    if n_lines >= 2 {
-        let first = starts.line_body_range(body, 1).map(|(s, e)| &body[s..e]).unwrap_or("");
-        if first.trim() == "---" {
-            let mut k = 2usize;
-            while k <= n_lines {
-                let row = starts.line_body_range(body, k).map(|(s, e)| &body[s..e]).unwrap_or("").trim();
-                if row == "---" || row == "..." {
-                    line_ix = k + 1;
-                    break;
-                }
-                k += 1;
-            }
-        }
-    }
-
+    let mut line_ix = crate::properties::front_lines(body) + 1;
     let mut fence: Option<(u8, usize)> = None;
     while line_ix <= n_lines {
         let (s, e) = starts.line_body_range(body, line_ix)?;
@@ -796,6 +775,10 @@ mod tests {
         assert_eq!(ls.line_slice(src, 1), Some("第一行"));
         assert_eq!(ls.line_slice(src, 2), Some("second 😀 line"));
         assert_eq!(ls.line_slice(src, 3), Some("third"));
+        let mixed = "first\rsecond\r\nthird";
+        let starts = LineStarts::new(mixed);
+        assert_eq!(starts.line_slice(mixed, 2), Some("second"));
+        assert_eq!(starts.line_col_byte(mixed, 3, 1), Some(14));
         assert!(ls.line_col_in_range(src, 1, 4));
         assert!(!ls.line_col_in_range(src, 1, 5));
         assert!(!ls.line_col_in_range(src, 4, 1));
@@ -961,6 +944,15 @@ mod tests {
                 assert!(s.text.contains("Paragraph 0"));
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anchors_are_looked_for_behind_front_matter_and_between_rules() {
+        for (note, _, inner) in crate::properties::front_samples() {
+            let long = format!("{note}\n\n{}", "Filler line.\n\n".repeat(PARTIAL_THRESHOLD_BYTES / 10));
+            let found = matches!(slice_for_preview(&long, Some("in-front")), ScanResult::Slice(_));
+            assert_eq!(found, inner, "{note:?}");
         }
     }
 }

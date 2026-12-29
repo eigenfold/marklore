@@ -3,7 +3,7 @@
 //! `desktop/snippet.mjs`, `desktop/link-rewrite.mjs`, `desktop/note-repair.mjs`,
 //! `src/backlinks.js`, `src/link-picker.js`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::ops::Range;
@@ -12,14 +12,15 @@ use std::path::{Path, PathBuf};
 use crate::doc::Document;
 use crate::edit::TextPath;
 use crate::i18n::t;
+use crate::linktarget::{LinkTarget, Place};
 use crate::model::{Block, RawKind};
 use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
-    find_destinations, parse_destination, rewrite_destination, splice_byte_edits, unescape_md_punct,
-    DestKind, InlineSpan, RewriteResult,
+    find_destinations, splice_byte_edits, try_rewrite_links, CaseTwins, DestKind, InlineSpan,
+    RewriteResult,
 };
-// Link targets (`.txt` included) and folder index names, as `treeops` decides them.
-pub use crate::treeops::{is_index_name, is_markdown_path};
+// Which names are notes and folder indexes, as `treeops` decides them.
+pub use crate::treeops::{is_index_name, is_markdown_path, is_note_file};
 
 pub const MAX_FILES: usize = 5000;
 pub const MAX_DIRS: usize = 20000;
@@ -29,18 +30,6 @@ pub const SCAN_BATCH: usize = 200;
 // ---------------------------------------------------------------------------
 // Path, scan rules, and encoding helpers
 // ---------------------------------------------------------------------------
-
-/// Notes read during a library walk (`desktop/scan-rules.mjs::NOTE`: excludes `.txt`).
-pub fn is_note_file(name: &str) -> bool {
-    let ext = Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "md" | "markdown" | "mdown" | "mkd"
-    )
-}
 
 fn within_unskipped_root(roots: &[PathBuf], path: &Path) -> bool {
     let p_split = split_str_path(&path.to_string_lossy());
@@ -62,7 +51,7 @@ pub fn is_admitted_note_path(roots: &[PathBuf], excluded: &[String], path: &Path
     let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
         return false;
     };
-    if !is_note_file(&name) || crate::excluded::is_excluded_path(excluded, path) {
+    if !is_note_file(&*name) || crate::excluded::is_excluded_path(excluded, path) {
         return false;
     }
     within_unskipped_root(roots, path)
@@ -184,7 +173,7 @@ pub fn relative_href(from_file: &Path, to_file: &Path) -> Option<String> {
 }
 
 /// Absolute `file:///` URI for a Windows drive-letter target when a relative path
-/// across drives cannot be formed (`links.rs::strip_file_drive_prefix` opens these).
+/// across drives cannot be formed (`linktarget.rs` reads these).
 pub fn drive_file_uri(target: &Path) -> Option<String> {
     let sp = split_str_path(&target.to_string_lossy());
     let b = sp.root.as_bytes();
@@ -209,7 +198,8 @@ pub fn link_picker_rel(from: &Path, target: &Path) -> Option<String> {
 }
 
 /// `src/link-picker.js::encodePath`: each of `[ ()<>%]` through
-/// `encodeURIComponent`, which leaves `(` and `)` as they are.
+/// `encodeURIComponent`, which leaves `(` and `)` as they are; also `#` and
+/// `?`, where a link's path ends.
 pub fn encode_link_path(rel: &str) -> String {
     rel.split('/')
         .map(|part| {
@@ -220,6 +210,8 @@ pub fn encode_link_path(rel: &str) -> String {
                     '<' => out.push_str("%3C"),
                     '>' => out.push_str("%3E"),
                     '%' => out.push_str("%25"),
+                    '#' => out.push_str("%23"),
+                    '?' => out.push_str("%3F"),
                     _ => out.push(ch),
                 }
             }
@@ -229,47 +221,8 @@ pub fn encode_link_path(rel: &str) -> String {
         .join("/")
 }
 
-pub fn percent_decode(s: &str) -> Result<String, ()> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(());
-            }
-            let h1 = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
-            let h2 = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
-            out.push((h1 * 16 + h2) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
-
-pub(crate) fn has_uri_scheme(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once(':') else {
-        return false;
-    };
-    let mut chars = scheme.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-}
-
 pub fn note_stem(name: &str) -> String {
-    for ext in [".markdown", ".mdown", ".mkd", ".md", ".txt"] {
-        let cut = name.len().wrapping_sub(ext.len());
-        if name.len() >= ext.len() && name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(ext) {
-            return name[..cut].to_string();
-        }
-    }
-    name.to_string()
+    crate::treeops::base_name(name).to_string()
 }
 
 /// Case-insensitive substring match (adapted from Quiet.md `src/search.rs`).
@@ -414,30 +367,12 @@ pub fn tidy_snippet(text: &str) -> String {
     out
 }
 
-/// A link destination's note path and fragment, both decoded (`<…>` taken
-/// off); `None` for a web address, a bad escape or a file that is no note.
-fn note_link_parts(dest: &str) -> Option<(String, String)> {
-    let href = dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest);
-    if has_uri_scheme(href) {
-        return None;
-    }
-    let (target, fragment) = href.split_once('#').unwrap_or((href, ""));
-    let (target, fragment) = (percent_decode(target).ok()?, percent_decode(fragment).ok()?);
-    (target.is_empty() || is_markdown_path(&target)).then_some((target, fragment))
-}
-
 /// Resolves a Markdown note link `href` from `from` into `(target_file, decoded_fragment)`.
-/// Returns `None` for empty links, URI schemes, malformed percent escapes, or non-note extensions.
+/// Returns `None` for a link that points to no note on this computer.
 pub fn resolve_note_link(from: &Path, href: &str) -> Option<(PathBuf, String)> {
-    let (target_dec, frag_dec) = note_link_parts(href)?;
-    let file = if target_dec.is_empty() {
-        from.to_path_buf()
-    } else {
-        let base_dir = from.parent().unwrap_or_else(|| Path::new("."));
-        let joined = format!("{}/{}", base_dir.to_string_lossy(), target_dec);
-        PathBuf::from(join_split(&split_str_path(&joined)))
-    };
-    Some((file, frag_dec))
+    let link = LinkTarget::read(href);
+    let file = link.file(from).filter(|_| link.names_a_note())?;
+    Some((file, link.anchor.unwrap_or_default()))
 }
 
 // ---------------------------------------------------------------------------
@@ -659,18 +594,18 @@ pub fn filter_link_picker(targets: &[LinkPickerNote], raw_query: &str) -> Vec<Li
         return items;
     }
 
-    if has_uri_scheme(query) {
+    if LinkTarget::read(query).place == Place::NoFile {
         return Vec::new();
     }
 
     // A link in a note names its target with the spaces encoded.
-    let decoded = percent_decode(query).ok().filter(|d| d != query);
+    let decoded = crate::images::percent_decode(query);
     for note in targets.iter().filter(|n| {
         (n.unavailable || !n.rel.is_empty())
             && (query.is_empty()
                 || contains_ci(&note_stem(&n.name), query)
                 || (!n.unavailable
-                    && (contains_ci(&n.rel, query) || decoded.as_ref().is_some_and(|d| contains_ci(&n.rel, d)))))
+                    && (contains_ci(&n.rel, query) || contains_ci(&n.rel, &decoded))))
     }).take(8) {
         let stem = note_stem(&note.name);
         if note.unavailable {
@@ -720,38 +655,6 @@ pub fn filter_link_picker(targets: &[LinkPickerNote], raw_query: &str) -> Vec<Li
 // Link Rewriting & Broken Link Repair (`desktop/link-rewrite.mjs`, `note-repair.mjs`)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn indent_width(line: &str) -> usize {
-    let mut w = 0;
-    for c in line.chars() {
-        match c {
-            ' ' => w += 1,
-            '\t' => w += 4 - (w % 4),
-            _ => break,
-        }
-    }
-    w
-}
-
-pub(crate) fn is_list_item_prefix(rest: &str) -> bool {
-    let mut spaces = 0;
-    let mut t = rest;
-    while let Some(r) = t.strip_prefix(' ') {
-        spaces += 1;
-        if spaces > 3 {
-            return false;
-        }
-        t = r;
-    }
-    if t.starts_with(['-', '*', '+']) && t[1..].chars().next().is_none_or(|c| c == ' ' || c == '\t') {
-        return true;
-    }
-    let d = t.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if (1..=9).contains(&d) && matches!(t.as_bytes().get(d), Some(b'.' | b')')) {
-        return t[d + 1..].chars().next().is_none_or(|c| c == ' ' || c == '\t');
-    }
-    false
-}
-
 pub(crate) fn is_escaped(bytes: &[u8], i: usize) -> bool {
     let mut n = 0;
     while i > n && bytes[i - 1 - n] == b'\\' {
@@ -760,82 +663,39 @@ pub(crate) fn is_escaped(bytes: &[u8], i: usize) -> bool {
     n % 2 == 1
 }
 
-fn resolve_destination(raw: &str, kind: DestKind, dir: &SplitPath) -> Option<String> {
-    let (_, target, _) = parse_destination(raw);
-    if target.is_empty() || has_uri_scheme(target) || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    let plain = if kind == DestKind::Html {
-        target.to_string()
-    } else {
-        unescape_md_punct(target)
-    };
-    let dec = percent_decode(&plain).ok()?;
-    Some(join_split(&split_str_path(&format!("{}/{}", join_split(dir), dec))))
-}
-
-/// Rewrites links inside `text` after `moves` (`[(old_path, new_path)]`),
-/// matching `desktop/link-rewrite.mjs::rewriteLinks`; None when two edits
-/// overlap (a link inside another's destination).
-pub fn rewrite_links(text: &str, file: &Path, from: &Path, moves: &[(PathBuf, PathBuf)]) -> Option<RewriteResult> {
-    let split = |p: &Path| split_str_path(&p.to_string_lossy());
-    let mut old_dir = split(from);
-    old_dir.parts.pop();
-    let mut new_dir = split(file);
-    new_dir.parts.pop();
-    let key = |dir: &SplitPath| path_key(Path::new(&join_split(dir)));
-    let moved_to = (key(&old_dir) != key(&new_dir)).then_some(&new_dir);
-    let mut mapped_list: Vec<(SplitPath, SplitPath)> = moves.iter().map(|(a, b)| (split(a), split(b))).collect();
-    mapped_list.sort_by(|a, b| b.0.parts.len().cmp(&a.0.parts.len()));
-    let no_anchors = HashMap::new();
-    let edits: Vec<(usize, usize, String)> = find_destinations(text)
-        .into_iter()
-        .filter_map(|d| {
-            let raw = &text[d.from..d.to];
-            rewrite_destination(raw, d.kind, &old_dir, moved_to, &mapped_list, &no_anchors, "")
-                .map(|insert| (d.from, d.to, insert))
-        })
-        .collect();
-    Some(RewriteResult { count: edits.len(), text: splice_byte_edits(text, edits)? })
-}
-
 /// Removes inline links & images pointing to `target`, keeping link label text
-/// (`desktop/link-rewrite.mjs::unlinkTarget`); None as for `rewrite_links`.
-pub fn unlink_target(text: &str, file: &Path, target: &Path) -> Option<RewriteResult> {
-    let mut dir = split_str_path(&file.to_string_lossy());
-    dir.parts.pop();
-    let want = path_key(target);
+/// (`desktop/link-rewrite.mjs::unlinkTarget`); None as for `try_rewrite_links`.
+/// `twins`, those of `target`, say as for a relocation which links name it.
+pub fn unlink_target(text: &str, file: &Path, target: &Path, twins: &CaseTwins) -> Option<RewriteResult> {
+    let note = split_str_path(&file.to_string_lossy());
+    let want = split_str_path(&target.to_string_lossy());
 
     let mut links: Vec<InlineSpan> = find_destinations(text)
         .into_iter()
-        .filter_map(|d| {
-            if d.kind != DestKind::Inline {
-                return None;
-            }
-            let resolved = resolve_destination(&text[d.from..d.to], d.kind, &dir)?;
-            if resolved.to_lowercase() == want {
-                d.inline
-            } else {
-                None
-            }
+        .filter(|d| d.kind == DestKind::Inline)
+        .filter(|d| {
+            LinkTarget::found(&text[d.from..d.to], d.kind)
+                .split(&note)
+                .is_some_and(|to| twins.names(&to, &want))
         })
+        .filter_map(|d| d.inline)
         .collect();
     links.sort_by(|a, b| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
 
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    // What goes: an image, and of a link all but its label.
+    let mut count = 0;
+    let mut gone: Vec<(usize, usize, String)> = Vec::new();
     for sp in links {
-        if edits.iter().any(|(ef, et, _)| sp.from < *et && sp.to > *ef) {
+        let parts = if sp.image { vec![(sp.from, sp.to)] } else { vec![(sp.from, sp.label_from), (sp.label_to, sp.to)] };
+        if parts.iter().any(|&(from, to)| gone.iter().any(|g| from < g.1 && to > g.0)) {
             continue;
         }
-        let kept = if sp.image {
-            String::new()
-        } else {
-            unlink_target(&text[sp.label_from..sp.label_to], file, target)?.text
-        };
-        edits.push((sp.from, sp.to, kept));
+        gone.extend(parts.into_iter().map(|(from, to)| (from, to, String::new())));
+        count += 1;
     }
-    edits.sort_by_key(|e| e.0);
-    Some(RewriteResult { count: edits.len(), text: splice_byte_edits(text, edits)? })
+    gone.sort_by_key(|g| g.0);
+    let text = splice_byte_edits(text, gone)?;
+    Some(RewriteResult { count, text })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -860,21 +720,18 @@ const MAX_SESSION_RENAMES: usize = 300;
 /// without a timed watcher.
 #[derive(Debug, Clone, Default)]
 pub struct SessionRenames {
-    entries: Vec<(String, String)>,
+    entries: Vec<((String, String), CaseTwins)>,
 }
 
 impl SessionRenames {
-    pub fn record(&mut self, moves: &[(PathBuf, PathBuf)]) {
+    pub fn record(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) {
         for (from, to) in moves {
             if same_path(from, to) {
                 continue;
             }
-            let from_key = path_key(from);
-            self.entries.retain(|(f, _)| path_key(Path::new(f)) != from_key);
-            self.entries.push((
-                from.to_string_lossy().into_owned(),
-                to.to_string_lossy().into_owned(),
-            ));
+            let (from_key, from) = (path_key(from), from.to_string_lossy().into_owned());
+            self.entries.retain(|((f, _), _)| path_key(Path::new(f)) != from_key || !twins.under(f, &from));
+            self.entries.push(((from, to.to_string_lossy().into_owned()), twins.clone()));
             if self.entries.len() > MAX_SESSION_RENAMES {
                 let excess = self.entries.len() - MAX_SESSION_RENAMES;
                 self.entries.drain(..excess);
@@ -887,8 +744,8 @@ impl SessionRenames {
         let mut seen = HashSet::new();
         loop {
             let mut next = None;
-            for pair in self.entries.iter().rev() {
-                let moved = crate::treeops::moved_path_of(&at, std::slice::from_ref(pair));
+            for (pair, twins) in self.entries.iter().rev() {
+                let moved = twins.moved_path(&at, std::slice::from_ref(pair));
                 if !same_path(Path::new(&moved), Path::new(&at)) {
                     next = Some(moved);
                     break;
@@ -932,9 +789,7 @@ pub enum RepairAction {
 }
 
 pub fn repair_link_target(note: &Path, href: &str) -> Option<PathBuf> {
-    let mut dir = split_str_path(&note.to_string_lossy());
-    dir.parts.pop();
-    resolve_destination(href.trim(), DestKind::Inline, &dir).map(PathBuf::from)
+    LinkTarget::read(href).file(note)
 }
 
 pub fn find_same_name_non_markdown(
@@ -1118,14 +973,18 @@ pub fn repair_apply_text(
     action: &RepairAction,
 ) -> Result<RewriteResult, String> {
     let target = repair_link_target(note, href).ok_or_else(|| t("无效链接").to_string())?;
+    // The link names a file that is gone, whatever stands beside it.
+    let twins = CaseTwins::read([&target]);
     let rewritten = match action {
         RepairAction::Relocate { to } => {
             if !to.exists() {
                 return Err(t("目标不在笔记库中，或已不存在").to_string());
             }
-            rewrite_links(note_text, note, note, &[(target, to.clone())])
+            let moves = [(target.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
+            let note = note.to_string_lossy();
+            try_rewrite_links(note_text, &note, &note, &moves, &twins, &[])
         }
-        RepairAction::Remove => unlink_target(note_text, note, &target),
+        RepairAction::Remove => unlink_target(note_text, note, &target, &twins),
         RepairAction::Create => return Err("use repair_create_note for create".to_string()),
     };
     rewritten.ok_or_else(|| t("链接相互重叠，未修复").to_string())
@@ -1209,17 +1068,12 @@ pub fn block_for_line_col(doc: &Document, source: &str, line: usize, col: usize)
 
 /// Byte offset of a 1-based `(line, col)` position (col in UTF-16 units, as
 /// Electron counts it) in `text`, clamped to the line as Electron's `jump` is.
-fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
-    let mut at = 0usize;
-    let mut cur = 1usize;
-    for part in text.split_inclusive('\n') {
-        if cur == line.max(1) {
-            break;
-        }
-        at += part.len();
-        cur += 1;
-    }
-    let row = text[at..].split('\n').next().unwrap_or("");
+pub fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
+    let Some((range, _)) = crate::properties::line_ranges(text).nth(line.max(1) - 1) else {
+        return text.len();
+    };
+    let at = range.start;
+    let row = &text[range];
     let mut units = 0usize;
     let mut off = 0usize;
     for ch in row.chars() {
@@ -1339,6 +1193,19 @@ mod tests {
             "…Done item · Next item"
         );
         assert_eq!(tidy_snippet("> - Bullet text"), "Bullet text");
+    }
+
+    #[test]
+    fn line_col_byte_counts_every_line_end_and_stays_in_the_line() {
+        for (text, line, col, at) in [
+            ("ab\n🙂x\n", 2, 3, 7),
+            ("ab\r\ncd\r\n", 1, 99, 2),
+            ("ab\r\ncd\r\n", 2, 2, 5),
+            ("ab\rcd\ref", 3, 2, 7),
+            ("ab\ncd", 99, 1, 5),
+        ] {
+            assert_eq!(line_col_byte(text, line, col), at, "{text:?} {line}:{col}");
+        }
     }
 
     #[test]
@@ -1591,26 +1458,51 @@ mod tests {
         let old = dir.join("old.md");
         let new = dir.join("sub").join("old.md");
         let src = "See [Old](./old.md#sec) and `<a href=\"old.md\">` `[x](old.md)`.\n";
-        let rw = rewrite_links(src, &hub, &hub, &[(old.clone(), new.clone())]).unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let moves = [(text(&old), text(&new))];
+        let rw = try_rewrite_links(src, &text(&hub), &text(&hub), &moves, &CaseTwins::read([&old]), &[]).unwrap();
         assert_eq!(rw.count, 1);
         assert_eq!(rw.text, "See [Old](./sub/old.md#sec) and `<a href=\"old.md\">` `[x](old.md)`.\n");
 
-        let un = unlink_target(src, &hub, &old).unwrap();
+        let un = unlink_target(src, &hub, &old, &CaseTwins::read([&old])).unwrap();
         assert_eq!(un.count, 1);
         assert_eq!(un.text, "See Old and `<a href=\"old.md\">` `[x](old.md)`.\n");
     }
 
+    /// A note beside the missing one that is called alike up to letter case is
+    /// another one, for a removal as for a relocation.
     #[test]
-    fn overlapping_link_edits_refuse_the_repair() {
+    fn a_removed_link_is_the_one_a_relocation_would_change() {
+        let (hub, old) = ("/lib/hub.md", "/lib/Old.md");
+        let src = "[a](Old.md) [b](old.md) [c](OLD.md#x) [d](Old.md/x.md)\n";
+        let moves = [(old.to_string(), "/lib/new.md".to_string())];
+        let alone = CaseTwins::read::<&Path>([]);
+        for (twins, moved, removed) in [
+            (alone.clone(), "[a](new.md) [b](new.md) [c](new.md#x) [d](new.md/x.md)\n", "a b c [d](Old.md/x.md)\n"),
+            (
+                alone.with(Path::new("/lib"), "old.md"),
+                "[a](new.md) [b](old.md) [c](new.md#x) [d](new.md/x.md)\n",
+                "a [b](old.md) c [d](Old.md/x.md)\n",
+            ),
+        ] {
+            assert_eq!(try_rewrite_links(src, hub, hub, &moves, &twins, &[]).unwrap().text, moved);
+            assert_eq!(unlink_target(src, Path::new(hub), Path::new(old), &twins).unwrap().text, removed);
+        }
+    }
+
+    #[test]
+    fn a_tag_written_in_angle_brackets_is_an_address_to_repair() {
         let tmp = std::env::temp_dir().join(format!("marklore-backlinks-overlap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("sub")).unwrap();
         fs::write(tmp.join("sub").join("lost.md"), "# Lost\n").unwrap();
         let hub = tmp.join("hub.md");
-        // The angle destination of `[x]` holds an `<a href>` that resolves to the same note.
+        // CommonMark reads all of `<…>` after `](` as the address: no tag stands in it.
         let src = "[repair](lost.md) and [x](<a href=\"prefix/../lost.md#frag\">)\n";
         let relocate = RepairAction::Relocate { to: tmp.join("sub").join("lost.md") };
-        assert_eq!(repair_apply_text(src, &hub, "lost.md", &relocate), Err("链接相互重叠，未修复".to_string()));
+        let repaired = repair_apply_text(src, &hub, "lost.md", &relocate).unwrap();
+        assert_eq!(repaired.text, "[repair](sub/lost.md) and [x](<sub/lost.md#frag\">)\n");
+        assert_eq!(repaired.count, 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1968,8 +1860,9 @@ mod tests {
         fs::write(&final_target, "# Final\n").unwrap();
 
         let mut mem = SessionRenames::default();
-        mem.record(&[(tmp.join("dir1"), tmp.join("dir2"))]);
-        mem.record(&[(tmp.join("dir2/old.md"), final_target.clone())]);
+        for step in [(tmp.join("dir1"), tmp.join("dir2")), (tmp.join("dir2/old.md"), final_target.clone())] {
+            mem.record(std::slice::from_ref(&step), &CaseTwins::read([&step.0]));
+        }
 
         let opts = repair_options_with_renames(
             [same_name.as_path(), final_target.as_path()],
@@ -2035,7 +1928,7 @@ mod tests {
 
         let excluded = vec![tmp.join("skip").to_string_lossy().into_owned()];
         let mut mem = SessionRenames::default();
-        mem.record(&[(tmp.join("old.md"), skip_md.clone())]);
+        mem.record(&[(tmp.join("old.md"), skip_md.clone())], &CaseTwins::read([tmp.join("old.md")]));
 
         let img_opts = repair_options_with_renames(
             std::iter::empty(),

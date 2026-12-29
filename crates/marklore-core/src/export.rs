@@ -25,7 +25,8 @@ use crate::images::{
     ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
     image_density, resolve_image_source,
 };
-use crate::properties::split_frontmatter_block;
+use crate::linktarget::{LinkTarget, has_drive};
+use crate::properties::{behind_front, split_front};
 use crate::slug::Slugger;
 
 #[path = "export_html.rs"]
@@ -554,37 +555,6 @@ impl<'a> ExportDestination<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Front matter length (card rendering lives in export_html.rs)
-// ---------------------------------------------------------------------------
-
-pub(crate) fn front_matter_length(source: &str) -> usize {
-    if !source.starts_with("---") {
-        return 0;
-    }
-    let Some(first_nl) = source.find('\n') else {
-        return 0;
-    };
-    let first = source[..first_nl].strip_suffix('\r').unwrap_or(&source[..first_nl]);
-    if !first[3..].bytes().all(|b| b == b' ' || b == b'\t') {
-        return 0;
-    }
-    let mut pos = first_nl + 1;
-    let mut line_count = 0usize;
-    while pos < source.len() {
-        let next_nl = source[pos..].find('\n').map_or(source.len(), |k| pos + k);
-        let line = source[pos..next_nl].strip_suffix('\r').unwrap_or(&source[pos..next_nl]);
-        let is_close = (line.starts_with("---") || line.starts_with("..."))
-            && line[3..].bytes().all(|b| b == b' ' || b == b'\t');
-        if is_close && line_count >= 1 {
-            return if next_nl < source.len() { next_nl + 1 } else { next_nl };
-        }
-        line_count += 1;
-        pos = next_nl + 1;
-    }
-    0
-}
-
 /// The spans of `note`'s section headings (`outline::section_headings`, read
 /// from the whole note as the editor reads it) moved into `body`, the part of
 /// `note` after its front matter, with CRLF read as LF. Empty when no section
@@ -754,10 +724,9 @@ pub(crate) struct HeadingEntry {
 /// drive, the root or a network share gives only its file name: the folders on
 /// the way are nobody else's business.
 fn page_src(src: &str) -> String {
-    let path = crate::images::percent_decode(src.trim().trim_start_matches('<').trim_end_matches('>'));
-    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    let path = crate::images::percent_decode(LinkTarget::address(src));
     let file = path.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("file:"));
-    if drive || file || path.starts_with(['/', '\\']) {
+    if has_drive(&path) || file || path.starts_with(['/', '\\']) {
         path.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
     } else {
         src.to_string()
@@ -777,25 +746,19 @@ fn without_login(src: &str) -> String {
 }
 
 pub(crate) fn is_unc_target(raw: &str) -> bool {
-    let s = crate::images::percent_decode(raw.trim());
-    let mut trimmed = s.trim();
-    if trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() >= 2 {
-        trimmed = trimmed[1..trimmed.len() - 1].trim();
-    }
-    let local = crate::paths::strip_verbatim_prefix(trimmed);
-    let trimmed = local.as_str();
+    let path = crate::paths::strip_verbatim_prefix(&crate::images::percent_decode(LinkTarget::address(raw)));
     let starts_double_sep = |t: &str| {
         t.starts_with("//") || t.starts_with("\\\\") || t.starts_with("/\\") || t.starts_with("\\/")
     };
-    if starts_double_sep(trimmed) {
+    if starts_double_sep(&path) {
         return true;
     }
-    if trimmed
+    if path
         .as_bytes()
         .get(..5)
         .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
     {
-        let mut after = &trimmed[5..];
+        let mut after = &path[5..];
         if after
             .as_bytes()
             .get(..12)
@@ -803,10 +766,7 @@ pub(crate) fn is_unc_target(raw: &str) -> bool {
         {
             after = &after["//localhost".len()..];
         } else if let Some(rest) = after.strip_prefix("//") {
-            let has_drive = rest.len() >= 2
-                && rest.as_bytes()[0].is_ascii_alphabetic()
-                && rest.as_bytes()[1] == b':';
-            if !rest.starts_with('/') && !has_drive {
+            if !rest.starts_with('/') && !has_drive(rest) {
                 return true;
             }
             after = rest;
@@ -898,9 +858,6 @@ impl<'a> ExportContext<'a> {
         let source = resolve_image_source(note_path, &spec.src);
         let (src_url, cached_css_w, is_external) = match source {
             ImageSource::Local(path) => {
-                if self.opts.note_path.is_none() && !path.is_absolute() {
-                    return Ok(self.leave_out_unusable_image(spec, t("有一张图片无法嵌入（未保存的笔记）")));
-                }
                 let canonical = if let Some((grants, lib_roots)) = self.image_auth {
                     let note_dir = self
                         .opts
@@ -2879,13 +2836,7 @@ pub fn export_html_document_with_assets(
     highlighter: &dyn CodeHighlighter,
     assets: &mut dyn ExportAssets,
 ) -> Result<ExportResult, ExportError> {
-    let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
-    let fm_len = front_matter_length(source);
-    let (fm_block, rest_src) = if fm_len > 0 {
-        (&source[..fm_len], &source[fm_len..])
-    } else {
-        ("", source)
-    };
+    let (front, rest_src) = (split_front(markdown), behind_front(markdown));
 
     let mut ctx = ExportContext {
         opts,
@@ -2916,14 +2867,13 @@ pub fn export_html_document_with_assets(
         max_html_bytes: MAX_EXPORT_BYTES,
         note_label: None,
         left_out_closers: Vec::new(),
-        section_spans: body_section_spans(opts, source, rest_src),
+        section_spans: body_section_spans(opts, markdown, rest_src),
     };
 
     let body_html = render_markdown_body(rest_src, &mut ctx)?;
-    let fm_html = if fm_len > 0 {
-        let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
+    let fm_html = if let Some(front) = front {
         let mode = if ctx.starts_with_h1 { FmTitleMode::KeepAsRow } else { FmTitleMode::ShowAsTitle };
-        render_properties_card_with_title_mode(parts.yaml, mode, !ctx.interactive_folds())
+        render_properties_card_with_title_mode(front.yaml, mode, !ctx.interactive_folds())
     } else {
         String::new()
     };
@@ -4819,5 +4769,14 @@ mod tests {
         assert_eq!(render("<a href=\"drop.md\">text\n\nAfter\n"), ("<p>text</p>\n<p>After</p>\n".to_string(), 1));
         assert_eq!(render("<a href=\"drop.md\">text</a> <a href=\"keep.md\">ok</a>\n"), ("<p>text <a href=\"keep.md\">ok</a></p>\n".to_string(), 1));
         assert_eq!(render("<a href=\"drop.md\"><b>inner\n\nAfter\n"), ("<p><b>inner</b>\n</p>\n<p>After</p>\n".to_string(), 1));
+    }
+
+    #[test]
+    fn export_shows_front_matter_as_a_card_and_rules_as_text() {
+        for (note, end, inner) in crate::properties::front_samples() {
+            let html = export_html_document(&note, &test_opts(), &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html;
+            assert_eq!(html.contains(r#"<details class="front-matter""#), end > 0, "{note:?}");
+            assert_eq!(html.contains(r#"id="in-front""#), inner, "{note:?}");
+        }
     }
 }

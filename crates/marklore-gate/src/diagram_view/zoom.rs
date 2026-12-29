@@ -244,6 +244,7 @@ pub(super) fn diagram_card(
                 hscroll_key,
                 drawn_w,
                 crate::theme::palette().reading_ink,
+                style.page_scale,
                 canvas_el.into_any_element(),
             )
         } else {

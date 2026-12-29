@@ -163,7 +163,8 @@ pub(crate) struct TextKey {
     /// What is typed so far and in which field.
     property: Option<(crate::propcard::PropEdit, String, String)>,
     formula: Option<(gpui::EntityId, String)>,
-    title: Option<(gpui::EntityId, String)>,
+    /// With what is known of the folder and whether a rename is queued.
+    title: Option<(gpui::EntityId, String, Option<crate::indexview::LoadStatus>, bool)>,
     source: Option<(gpui::EntityId, u64)>,
 }
 
@@ -519,7 +520,7 @@ impl Editor {
         self.marked.is_some()
             || self.prop_card.editing.is_some()
             || self.math_pop.is_some()
-            || self.index_view.as_ref().is_some_and(|ix| ix.has_inline_edit())
+            || self.has_index_inline_edit()
     }
 
     /// A text patch can merge ordinary draft edits, but rebuilding the
@@ -530,17 +531,31 @@ impl Editor {
             || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
     }
 
-    /// The note's text as saving writes it.
-    pub(crate) fn note_text(&self) -> String {
+    /// Like `has_active_input`, except a non-queued index title field is allowed
+    /// to survive a confirmed disk reload (it re-matches its entry or moves above the list).
+    pub(crate) fn has_active_input_blocking_reload(&self, cx: &App) -> bool {
+        self.marked.is_some()
+            || self.prop_card.editing.is_some()
+            || self.math_pop.is_some()
+            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
+            || self.title_edit().is_some_and(|te| te.queued)
+            || self.image_box_typed(cx)
+            || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
+    }
+
+    /// The note's text where it is kept as text: source mode, a difference and a note the
+    /// editor would not write back. None when the note is the document's tree.
+    fn text_kept_as_it_is(&self) -> Option<String> {
         if self.modes.is_source() || self.modes.source_pending {
-            return self.modes.source_text.borrow().clone();
+            return Some(self.modes.source_text.borrow().clone());
         }
         if self.is_diff() {
-            return self
-                .modes
-                .verbatim
-                .clone()
-                .unwrap_or_else(|| self.saved_text().clone());
+            return Some(
+                self.modes
+                    .verbatim
+                    .clone()
+                    .unwrap_or_else(|| self.saved_text().clone()),
+            );
         }
         if self.is_split_shown()
             && (!self.editable || self.modes.last_pane == crate::editsplit::ActivePane::Source)
@@ -548,23 +563,33 @@ impl Editor {
             let src_text = self.modes.source_text.borrow();
             if let Some(v) = &self.modes.verbatim {
                 if v == &*src_text {
-                    return v.clone();
+                    return Some(v.clone());
                 }
             }
-            return src_text.clone();
+            return Some(src_text.clone());
         }
-        if let Some(t) = &self.modes.verbatim {
-            return t.clone();
-        }
-        if let Some(t) = self
-            .pending_prop_note_text()
+        self.modes.verbatim.clone()
+    }
+
+    /// The note's text as written so far, without what is still being typed in a field:
+    /// what a change of the note starts from.
+    pub(crate) fn written_text(&self) -> String {
+        self.text_kept_as_it_is().unwrap_or_else(|| self.doc.save())
+    }
+
+    /// The note's text as saving writes it now: `written_text` with what is typed in an open field taken in.
+    pub(crate) fn note_text(&self) -> String {
+        self.text_kept_as_it_is()
+            .or_else(|| self.pending_prop_note_text())
             .or_else(|| self.pending_math_note_text())
             .or_else(|| self.pending_footnote_note_text())
             .or_else(|| self.pending_index_title_note_text())
-        {
-            return t;
-        }
-        self.doc.save()
+            .unwrap_or_else(|| self.doc.save())
+    }
+
+    /// Whether `saved` has everything typed so far, so that closing loses nothing.
+    pub(crate) fn is_all_in(&self, saved: &str) -> bool {
+        self.note_text() == saved && !self.has_unfinished_index_title()
     }
 
     /// Equal keys mean `note_text` and `has_changes` are what they were, a property, formula or
@@ -577,11 +602,14 @@ impl Editor {
             typing: self.has_uncommitted_inline_edit(),
             property: self.prop_card.typed(),
             formula: self.math_pop.as_ref().map(|p| p.typed()),
-            title: self
-                .index_view
-                .as_ref()
-                .and_then(|ix| ix.title_edit.as_ref())
-                .map(|te| (te.input.entity_id(), te.draft.clone())),
+            title: self.title_edit().map(|te| {
+                (
+                    te.input.entity_id(),
+                    te.draft.clone(),
+                    self.index_view.as_ref().and_then(|ix| ix.folder.as_ref()).map(|f| f.status),
+                    te.queued,
+                )
+            }),
             source: self.modes.source.as_ref().map(|s| (s.entity_id(), s.read(cx).edit_revision())),
         }
     }
@@ -1015,7 +1043,7 @@ impl Editor {
         }
         if d.source_pane_shown {
             if !had_source {
-                let text = self.note_text();
+                let text = self.written_text();
                 let top = self.list.logical_scroll_top().item_ix;
                 let at = self.source_offset_for_block(top, text.len());
                 self.ensure_split_source(text, at, cx);
@@ -1204,7 +1232,7 @@ impl Editor {
             return;
         }
         let from = self.modes.mode;
-        if from == want { return; }
+        if from == want || self.index_title_keeps(window, cx) { return; }
         let in_find_bar = self.find_bar_focused(window, cx);
         self.leave_image_box(cx);
         self.locate = None;
@@ -1528,6 +1556,7 @@ impl Editor {
                         .child(text),
                 )
             })
+            .children(self.render_unlisted_title(cx))
             .child(div().relative().flex_1().min_h_0().flex().flex_col()
                 .child(div().flex_1().min_h_0().child(src.cached(gpui::StyleRefinement::default().size_full())))
                 .children(entry_probe)
@@ -1929,18 +1958,49 @@ pub(crate) fn visible_modes_for(is_diff: bool, is_gen: bool, show_source: bool) 
     })
 }
 
-/// The segments of the switch for this note, each with its width: the label
-/// between its paddings, and never less than `SEGMENT_MIN`.
-fn switch_segments(ed: &Editor, window: &Window, cx: &App) -> (Vec<Mode>, Vec<f32>) {
+pub(crate) const SEGMENT_MIN: f32 = 48.0;
+
+/// Idle colours of a mode-switch segment: text colour, and ground when `on`
+/// (unless an animated indicator pill paints the ground).
+pub(crate) fn segment_look(on: bool, animated_pill: bool) -> (gpui::Hsla, Option<gpui::Hsla>) {
+    let p = crate::theme::palette();
+    (
+        if on { p.accent } else { p.muted },
+        (on && !animated_pill).then_some(p.hover),
+    )
+}
+
+/// The segments of the mode switch for `(is_diff, is_gen, show_source)` at `ui`,
+/// each with its width: the label between its paddings, and never less than `SEGMENT_MIN`.
+pub(crate) fn mode_switch_segments(
+    is_diff: bool,
+    is_gen: bool,
+    show_source: bool,
+    ui: crate::shell_style::UiScale,
+    window: &Window,
+    cx: &App,
+) -> (Vec<Mode>, Vec<f32>) {
     use crate::shell_style::{chrome_text_width, space};
-    const SEGMENT_MIN: f32 = 48.0;
-    let show_source = crate::settings::with_current(|s| s.show_source_button);
-    visible_modes_for(ed.is_diff(), ed.is_generated_index(), show_source)
+    visible_modes_for(is_diff, is_gen, show_source)
         .map(|m| {
-            let label = chrome_text_width(m.label(), crate::shell_style::ui_scale().sm, window, cx);
+            let label = chrome_text_width(m.label(), ui.sm, window, cx);
             (m, (label + 2.0 * space::S2).max(SEGMENT_MIN))
         })
         .unzip()
+}
+
+/// The segments of the switch for this note, each with its width: the label
+/// between its paddings, and never less than `SEGMENT_MIN`.
+fn switch_segments(ed: &Editor, window: &Window, cx: &App) -> (Vec<Mode>, Vec<f32>) {
+    let show_source = crate::settings::with_current(|s| s.show_source_button);
+    mode_switch_segments(
+        ed.is_diff(),
+        ed.is_generated_index(),
+        show_source,
+        crate::shell_style::ui_scale(),
+        window,
+        cx,
+    )
 }
 
 /// Width of `mode_switch`, its padding and edge included.
@@ -1967,6 +2027,7 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: 
         let label = m.label();
         #[cfg(feature = "shot")]
         crate::script::i18n::record_chrome(&format!("mode:{}", m.name()), label);
+        let (ink, ground) = segment_look(on, animate);
         div()
             .id(("mode-switch", m as usize))
             .h_full()
@@ -1978,8 +2039,8 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: 
             .text_size(px(sm.size))
             .line_height(px(sm.line_height))
             .font_weight(sm.weight)
-            .text_color(if on { p.accent } else { p.muted })
-            .when(on && !animate, |d| d.bg(p.hover))
+            .text_color(ink)
+            .when_some(ground, |d, ground| d.bg(ground))
             .when(!on, |d| d.cursor_pointer().hover(move |s| s.text_color(p.ink)).active(move |s| s.bg(p.pressed)))
             .tooltip(crate::tooltip::Tooltip::text(m.tip()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2724,6 +2785,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         }
     }
 
@@ -2918,6 +2980,45 @@ mod tests {
             assert_eq!((e.anchor.clone(), e.caret.clone()), (Some(Caret { path: path.clone(), at: 10 }), Caret { path, at: 12 }));
             assert_eq!(e.list.logical_scroll_top().item_ix, e.block_for_source_offset(byte, text.len()));
         });
+    }
+
+    /// Two fences in a row go to the source and back as written, as two rules;
+    /// a property typed between them there makes them front matter.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn two_fences_in_a_row_are_rules_on_the_way_through_the_source() {
+        use gpui::EntityInputHandler as _;
+
+        let text = "---\n---\n\nBody.\n";
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), text.into(), None, modepin_style(), "test", 18, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        for typed in ["", "a: 1\n"] {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
+            settle_mode_pin(vcx, &ed);
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            vcx.update(|w, cx| {
+                src.update(cx, |s, cx| {
+                    assert_eq!(s.text(), text);
+                    s.go("---\n".len(), false, cx);
+                    if !typed.is_empty() {
+                        s.replace_text_in_range(None, typed, w, cx);
+                    }
+                })
+            });
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+            settle_mode_pin(vcx, &ed);
+            ed.read_with(vcx, |e, _| {
+                assert_eq!(e.note_text(), format!("---\n{typed}---\n\nBody.\n"));
+                assert_eq!(e.doc.has_frontmatter(), !typed.is_empty());
+                assert_eq!(e.doc.blocks.len(), if typed.is_empty() { 3 } else { 2 });
+            });
+        }
     }
 
     #[test]

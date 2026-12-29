@@ -331,10 +331,10 @@ impl PeekHistory {
         Some(next)
     }
 
-    pub(crate) fn follow_moves(&mut self, moves: &[(String, String)]) {
+    pub(crate) fn follow_moves(&mut self, moves: &[(String, String)], twins: &treeops::CaseTwins) {
         for entry in self.back.iter_mut().chain(self.forward.iter_mut()) {
             let old_s = entry.path.to_string_lossy().into_owned();
-            let next_s = treeops::moved_path_of(&old_s, moves);
+            let next_s = twins.moved_path(&old_s, moves);
             if next_s != old_s {
                 entry.path = PathBuf::from(next_s);
             }
@@ -554,7 +554,7 @@ mod tests {
         let prev = h.go_back(cur.clone()).unwrap();
         assert_eq!(prev.path, PathBuf::from("/lib/n19.md"));
         assert!(h.can_go_forward());
-        h.follow_moves(&[("/lib/cur.md".into(), "/lib/sub/renamed.md".into())]);
+        h.follow_moves(&[("/lib/cur.md".into(), "/lib/sub/renamed.md".into())], &treeops::CaseTwins::read::<&Path>([]));
         let fwd = h.go_forward(prev).unwrap();
         assert_eq!(fwd.path, PathBuf::from("/lib/sub/renamed.md"));
     }

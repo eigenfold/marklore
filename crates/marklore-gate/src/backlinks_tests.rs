@@ -12,6 +12,7 @@ mod suite {
     use marklore_core::backlinks::{
         AnchorKind, CandidateReason, RepairAction, SessionRenames, path_key, repair_apply_text,
     };
+    use marklore_core::treeops::CaseTwins;
     use marklore_index::store::{Loaded, Note, Store, read_note};
     use std::collections::HashMap;
     use std::fs;
@@ -485,7 +486,8 @@ mod suite {
                 .collect(),
         );
         let mut renames = SessionRenames::default();
-        renames.record(&[(tmp.join("moved.md"), renamed.clone())]);
+        let moved_from = tmp.join("moved.md");
+        renames.record(&[(moved_from.clone(), renamed.clone())], &CaseTwins::read([moved_from]));
 
         let opts = store_repair_options_with_renames(
             &store,
@@ -536,7 +538,7 @@ mod suite {
         let store = Store::default();
         let excluded = vec![tmp.join("skip").to_string_lossy().into_owned()];
         let mut renames = SessionRenames::default();
-        renames.record(&[(tmp.join("old.md"), skip_md)]);
+        renames.record(&[(tmp.join("old.md"), skip_md)], &CaseTwins::read([tmp.join("old.md")]));
 
         let img_opts = store_repair_options_with_renames(
             &store,
@@ -695,6 +697,7 @@ mod suite {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let para = marklore_core::Block::Paragraph(Vec::new());
         let h1 = marklore_core::Block::Heading { level: 1, content: Vec::new() };
@@ -1274,6 +1277,93 @@ mod render_io {
             cx.read(|cx| broken(ed.read(cx))),
             missing(&[("x.md", LinkStatus::MissingFile), ("y.md", LinkStatus::MissingFile)])
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The dialog of the link to `gone.md` in the note `hub.md` of `dir`.
+    fn repair_of_gone(dir: &std::path::Path) -> crate::backlinks::RepairDialogState {
+        use crate::backlinks::{RepairDialogFocus, RepairDialogState};
+        use marklore_core::backlinks::RepairOptions;
+
+        RepairDialogState {
+            note_path: dir.join("hub.md"),
+            href: "gone.md".into(),
+            opts: RepairOptions {
+                target: dir.join("gone.md"),
+                name: "gone.md".into(),
+                rel: "gone.md".into(),
+                missing: true,
+                candidates: Vec::new(),
+                creatable: true,
+            },
+            selected: None,
+            scroll: gpui::ScrollHandle::new(),
+            searching: false,
+            kb_focus: RepairDialogFocus::initial(true, false),
+            bounds: Default::default(),
+            row_bounds: Default::default(),
+        }
+    }
+
+    /// The folder is listed in the background: a note that moved meanwhile has
+    /// other links, and none of them changes.
+    #[test]
+    fn a_repair_of_a_note_that_moved_meanwhile_writes_nothing() {
+        use marklore_core::backlinks::RepairAction;
+
+        let dir = temp_dir("repair-moved");
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let to = dir.join("there.md");
+        std::fs::write(&to, "# There\n").unwrap();
+        let cx = gpui::TestAppContext::single();
+        let ed = cx.update(|cx| {
+            crate::editor::state_tests::test_editor(dir.join("hub.md"), "[x](gone.md)\n", cx)
+        });
+        for action in [RepairAction::Relocate { to }, RepairAction::Remove] {
+            cx.update(|cx| {
+                ed.update(cx, |e, cx| {
+                    e.file = dir.join("hub.md");
+                    e.replace_whole_document_text("[x](gone.md) draft\n", cx);
+                    assert!(e.is_dirty());
+                    e.status.clear();
+                    e.repair_links(repair_of_gone(&dir), action, cx);
+                    e.file = dir.join("sub").join("hub.md");
+                })
+            });
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let e = ed.read(cx);
+                assert_eq!(e.doc.save(), "[x](gone.md) draft\n");
+                assert_eq!(e.status, marklore_core::i18n::t("无效链接"));
+            });
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Repairing a link in a draft lists the target's folder in the
+    /// background; what is typed meanwhile stays, and the link still changes.
+    #[test]
+    fn a_repair_in_a_draft_keeps_what_is_typed_meanwhile() {
+        use marklore_core::backlinks::RepairAction;
+
+        let dir = temp_dir("repair-draft");
+        let to = dir.join("there.md");
+        std::fs::write(&to, "# There\n").unwrap();
+        let cx = gpui::TestAppContext::single();
+        let ed = cx.update(|cx| {
+            crate::editor::state_tests::test_editor(dir.join("hub.md"), "[x](gone.md)\n", cx)
+        });
+        cx.update(|cx| {
+            ed.update(cx, |e, cx| {
+                e.replace_whole_document_text("[x](gone.md) draft\n", cx);
+                assert!(e.is_dirty());
+                e.repair_links(repair_of_gone(&dir), RepairAction::Relocate { to }, cx);
+                assert_eq!(e.doc.save(), "[x](gone.md) draft\n", "no folder is listed on the interface thread");
+                e.replace_whole_document_text("[x](gone.md) draft, longer\n", cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| ed.read(cx).doc.save()), "[x](there.md) draft, longer\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 

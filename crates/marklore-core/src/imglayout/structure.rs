@@ -1561,6 +1561,7 @@ mod tests {
                 ("/vault/sub/old/a.png".into(), "/vault/sub/new/a.png".into()),
                 ("/vault/sub/old/b.png".into(), "/vault/sub/new/b.png".into()),
             ],
+            &crate::treeops::CaseTwins::read(["/vault/sub/old/a.png", "/vault/sub/old/b.png"]),
             &[],
         );
         assert!(moved.text.contains("![Alt](new/a.png \"Keep\")"), "moved={}", moved.text);

@@ -108,6 +108,13 @@ pub(super) struct FocusState {
     pub order: Vec<FocusEntry>,
 }
 
+impl FocusState {
+    pub(super) fn focused_row_key(&self) -> Option<&'static str> {
+        let cur = self.current.as_ref()?;
+        self.order.iter().find(|e| &e.target == cur).and_then(|e| e.row_key)
+    }
+}
+
 /// Collects enabled Settings controls in the exact order they are drawn so
 /// `Tab`/`Shift+Tab` traversal and visual focus rings share one source of truth.
 pub(super) struct FocusCollector {

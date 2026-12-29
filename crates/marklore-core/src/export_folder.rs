@@ -6,24 +6,25 @@ use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::backlinks::{MAX_DIRS, has_uri_scheme, note_stem, path_key};
+use crate::backlinks::{MAX_DIRS, is_note_file, note_stem, path_key};
 use crate::backups::sha256_hex;
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportDestination,
     ExportError, FmTitleMode, FootnoteState, FormulaRenderer, HeadingEntry, LinkAction,
     MAX_EXPORT_BYTES, build_export_css, build_toc_with_title, collect_used_text,
-    escape_html, front_matter_length, render_markdown_body, render_properties_card,
+    escape_html, render_markdown_body, render_properties_card,
     render_properties_card_with_title_mode, validate_css,
 };
 use crate::slug::Slugger;
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
-use crate::properties::split_frontmatter_block;
-use crate::treeops::{find_index_file, parse_destination};
+use crate::linktarget::{LinkTarget, Place};
+use crate::properties::{behind_front, split_front};
+use crate::treeops::find_index_file;
 
 use super::{
     MultiExportOptions, MultiExportPlan, NoteTitleSource, PlanItem, PlannedNote, PrescannedNote,
-    is_web_or_contact_href, prescan_note, read_text_with_draft, require_note_text_with_draft,
+    is_web_or_contact, prescan_note, read_text_with_draft, require_note_text_with_draft,
     resolve_fragment, resolve_local_target_keys,
 };
 
@@ -42,13 +43,6 @@ pub struct FolderExportResult {
     pub warnings: Vec<String>,
     pub total_bytes: u64,
     pub output_dir: PathBuf,
-}
-
-fn is_markdown_note_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".md", ".markdown", ".mdown", ".mkd"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
 }
 
 /// Returns `true` if `dir` exists and contains any `.md`/`.markdown`/`.mdown`/`.mkd`
@@ -89,8 +83,7 @@ pub fn dir_contains_markdown_notes(dir: &Path) -> Result<bool, ExportError> {
             if emeta.is_dir() {
                 stack.push(path);
             } else if emeta.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if is_markdown_note_name(&name) {
+                if is_note_file(entry.file_name()) {
                     return Ok(true);
                 }
             }
@@ -875,8 +868,8 @@ const FOLDER_CRUMB_CSS: &str = "\n.export-folder-crumb{margin:0 0 1.2em;font-fam
 // and TOC chrome uses `export-toc-panel`. `note:title` cannot collide with any of them.
 const SYNTHESIZED_TITLE_ID: &str = "note:title";
 
-fn resolve_folder_frag(target: &PrescannedNote, raw_frag: &str) -> String {
-    let resolved = resolve_fragment(target, raw_frag);
+fn resolve_folder_frag(target: &PrescannedNote, anchor: Option<&str>) -> String {
+    let resolved = resolve_fragment(target, anchor);
     resolved.strip_prefix('-').unwrap_or(&resolved).to_string()
 }
 
@@ -1035,12 +1028,7 @@ pub(crate) fn stage_html_folder_with_assets(
             String::new()
         };
 
-        let source = markdown.strip_prefix('\u{feff}').unwrap_or(&markdown);
-        let (fm_block, rest_src) = if meta.stub.fm_len > 0 && meta.stub.fm_len <= source.len() {
-            (&source[..meta.stub.fm_len], &source[meta.stub.fm_len..])
-        } else {
-            ("", source)
-        };
+        let (front, rest_src) = (split_front(&markdown), behind_front(&markdown));
 
         let mut synthesized_heading_html = String::new();
         let mut synthesized_entry: Option<HeadingEntry> = None;
@@ -1063,40 +1051,20 @@ pub(crate) fn stage_html_folder_with_assets(
         let cur_stub = &meta.stub;
 
         let mut link_fn = |raw_href: &str| -> LinkAction {
-            let trimmed = raw_href.trim();
-            if is_web_or_contact_href(trimmed) {
+            let link = LinkTarget::read(raw_href);
+            if is_web_or_contact(&link) {
                 return LinkAction::Keep(raw_href.to_string());
             }
-            if trimmed.starts_with('#') {
-                let frag = resolve_folder_frag(cur_stub, trimmed);
-                return if frag.is_empty() {
-                    LinkAction::Keep("#".to_string())
-                } else {
-                    LinkAction::Keep(format!("#{frag}"))
-                };
+            let anchor = link.anchor.as_deref();
+            if link.place == Place::Own {
+                return LinkAction::Keep(format!("#{}", resolve_folder_frag(cur_stub, anchor)));
             }
-            let (_, path_part, suffix) = parse_destination(trimmed);
-            if has_uri_scheme(path_part)
-                && !path_part
-                    .get(..5)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-            {
-                return LinkAction::Unwrap;
-            }
-            let frag_raw = suffix.split('?').next().unwrap_or(suffix);
-            if path_part.is_empty() {
-                let frag = resolve_folder_frag(cur_stub, frag_raw);
-                return LinkAction::Keep(format!("#{frag}"));
-            }
-            let keys = resolve_local_target_keys(cur_note_path, path_part);
+            let keys = resolve_local_target_keys(cur_note_path, &link);
             for k in &keys {
                 if let Some(&target_ix) = in_set_notes.get(k) {
                     let target_rel = &layout.note_rel_paths[target_ix];
                     let base_href = relative_posix_href(from_rel, target_rel);
-                    if frag_raw.is_empty() || frag_raw == "#" {
-                        return LinkAction::Keep(base_href);
-                    }
-                    let frag = resolve_folder_frag(&notes_meta[target_ix].stub, frag_raw);
+                    let frag = resolve_folder_frag(&notes_meta[target_ix].stub, anchor);
                     return if frag.is_empty() {
                         LinkAction::Keep(base_href)
                     } else {
@@ -1147,7 +1115,7 @@ pub(crate) fn stage_html_folder_with_assets(
             max_html_bytes: MAX_EXPORT_BYTES,
             note_label: Some(meta.note.title.clone()),
             left_out_closers: Vec::new(),
-            section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
+            section_spans: crate::export::body_section_spans(&note_opts, &markdown, rest_src),
         };
 
         let body_html = render_markdown_body(rest_src, &mut ctx)?;
@@ -1169,13 +1137,12 @@ pub(crate) fn stage_html_folder_with_assets(
             ));
         }
 
-        let fm_html = if meta.stub.fm_len > 0 && meta.stub.fm_len <= source.len() {
-            let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
+        let fm_html = if let Some(front) = front {
             let open = !opts.export.interactive_folds();
             if matches!(meta.stub.title_source, NoteTitleSource::LeadingH1(_)) {
-                render_properties_card(parts.yaml, true, open)
+                render_properties_card(front.yaml, true, open)
             } else {
-                render_properties_card_with_title_mode(parts.yaml, FmTitleMode::Omit, open)
+                render_properties_card_with_title_mode(front.yaml, FmTitleMode::Omit, open)
             }
         } else {
             String::new()
@@ -1245,43 +1212,22 @@ pub(crate) fn stage_html_folder_with_assets(
 
         let mut nav_html = String::new();
         let article_html = if let Some((idx_path, idx_md)) = idx_source {
-            let source = idx_md.strip_prefix('\u{feff}').unwrap_or(&idx_md);
-            let fm_len = front_matter_length(source);
-            let (fm_block, rest_src) = if fm_len > 0 {
-                (&source[..fm_len], &source[fm_len..])
-            } else {
-                ("", source)
-            };
+            let (front, rest_src) = (split_front(&idx_md), behind_front(&idx_md));
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
-                let trimmed = raw_href.trim();
-                if is_web_or_contact_href(trimmed) {
+                let link = LinkTarget::read(raw_href);
+                if is_web_or_contact(&link) {
                     return LinkAction::Keep(raw_href.to_string());
                 }
-                if trimmed.starts_with('#') {
-                    return LinkAction::Keep(trimmed.to_string());
+                if link.place == Place::Own {
+                    return LinkAction::Keep(LinkTarget::address(raw_href).to_string());
                 }
-                let (_, path_part, suffix) = parse_destination(trimmed);
-                if has_uri_scheme(path_part)
-                    && !path_part
-                        .get(..5)
-                        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
-                {
-                    return LinkAction::Unwrap;
-                }
-                let frag_raw = suffix.split('?').next().unwrap_or(suffix);
-                if path_part.is_empty() {
-                    return LinkAction::Keep(trimmed.to_string());
-                }
-                let keys = resolve_local_target_keys(cur_idx_path, path_part);
+                let keys = resolve_local_target_keys(cur_idx_path, &link);
                 for k in &keys {
                     if let Some(&target_ix) = in_set_notes.get(k) {
                         let base_href =
                             relative_posix_href(from_rel, &layout.note_rel_paths[target_ix]);
-                        if frag_raw.is_empty() || frag_raw == "#" {
-                            return LinkAction::Keep(base_href);
-                        }
-                        let frag = resolve_folder_frag(&notes_meta[target_ix].stub, frag_raw);
+                        let frag = resolve_folder_frag(&notes_meta[target_ix].stub, link.anchor.as_deref());
                         return if frag.is_empty() {
                             LinkAction::Keep(base_href)
                         } else {
@@ -1337,7 +1283,7 @@ pub(crate) fn stage_html_folder_with_assets(
                 max_html_bytes: MAX_EXPORT_BYTES,
                 note_label: Some(fm.title.clone()),
                 left_out_closers: Vec::new(),
-                section_spans: crate::export::body_section_spans(&idx_opts, source, rest_src),
+                section_spans: crate::export::body_section_spans(&idx_opts, &idx_md, rest_src),
             };
             let body_html = render_markdown_body(rest_src, &mut ctx)?;
             unique_image_reads = ctx.unique_image_reads;
@@ -1355,9 +1301,8 @@ pub(crate) fn stage_html_folder_with_assets(
                     t("导出内容总体积超过 1 GB 上限，请减少所选笔记数量后重试"),
                 ));
             }
-            let fm_html = if fm_len > 0 {
-                let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
-                render_properties_card(parts.yaml, starts_h1, !opts.export.interactive_folds())
+            let fm_html = if let Some(front) = front {
+                render_properties_card(front.yaml, starts_h1, !opts.export.interactive_folds())
             } else {
                 String::new()
             };
@@ -2548,5 +2493,40 @@ mod tests {
         assert_eq!(err, r"无法读取笔记：D:\nonexistent-marklore-export\note.md");
         assert!(!err.contains(r"\\?\"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A page and the page of a folder's own index file.
+    #[test]
+    fn folder_export_shows_front_matter_as_a_card_and_rules_as_text() {
+        let root = std::env::temp_dir().join(format!("marklore-folder-front-{}", std::process::id()));
+        let (src, out) = (root.join("src"), root.join("out"));
+        let drafts = HashMap::new();
+        for (note, end, inner) in crate::properties::front_samples() {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("SUMMARY.md"), &note).unwrap();
+            fs::write(src.join("a.md"), &note).unwrap();
+            let plan = plan_folder_export(&src, false, true, &drafts);
+            export_multi_html_folder_with_assets(
+                &plan,
+                &drafts,
+                &out,
+                &folder_test_opts("Book", &src),
+                Some(&src),
+                &[],
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+            for page in ["index.html", "a.html"] {
+                let html = fs::read_to_string(out.join(page)).unwrap();
+                assert_eq!(html.contains(r#"<details class="front-matter""#), end > 0, "{page} {note:?}");
+                assert_eq!(html.contains(r#"id="in-front""#), inner, "{page} {note:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

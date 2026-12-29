@@ -7,8 +7,14 @@ mod suite {
     use std::path::{Path, PathBuf};
 
     use crate::backlinks::same_path as same_path_ci;
+    use crate::index_list::{retitle_entry, scan_index};
     use crate::{backups, library};
     use super::super::{fs_io::*, index_text::*, link_rewrite::*, move_undo::*, naming::*, rename::*, unify_repair::*};
+
+    /// Nothing moved, so nothing on disk was looked at.
+    fn no_twins() -> CaseTwins {
+        CaseTwins::read::<&Path>([])
+    }
 
     fn test_plan_rename(
         root: &Path,
@@ -147,6 +153,7 @@ mod suite {
             "C:\\lib\\Index.md",
             "C:\\lib\\Index.md",
             &moves,
+            &no_twins(),
             &anchors,
         );
         assert_eq!(res.count, 4);
@@ -160,12 +167,13 @@ mod suite {
     }
 
     #[test]
-    fn overlapping_link_edits_leave_the_note() {
-        // The angle destination of `[x]` holds an `<a href>` that resolves to the same note.
+    fn a_tag_in_an_angle_destination_is_one_address_and_overlapping_edits_are_refused() {
+        // CommonMark reads all of `<…>` after `](` as the address: no tag stands in it.
         let note = "[repair](lost.md) and [x](<a href=\"prefix/../lost.md#frag\">)\n";
         let moves = vec![("C:\\lib\\lost.md".to_string(), "C:\\lib\\sub\\lost.md".to_string())];
-        let res = rewrite_links(note, "C:\\lib\\hub.md", "C:\\lib\\hub.md", &moves, &[]);
-        assert_eq!(res, RewriteResult { text: note.to_string(), count: 0 });
+        let res = rewrite_links(note, "C:\\lib\\hub.md", "C:\\lib\\hub.md", &moves, &no_twins(), &[]);
+        let text = "[repair](sub/lost.md) and [x](<sub/lost.md#frag\">)\n".to_string();
+        assert_eq!(res, RewriteResult { text, count: 2 });
         assert_eq!(splice_byte_edits("abcdef", vec![(1, 4, "X".into()), (3, 5, "Y".into())]), None);
         assert_eq!(splice_byte_edits("abcdef", vec![(1, 3, "X".into()), (3, 5, "Y".into())]).as_deref(), Some("aXYf"));
     }
@@ -183,11 +191,12 @@ mod suite {
         let ins = insert_entry(idx, "Sub2.md", false, None, Some("Alpha.md")).unwrap();
         assert!(ins.contains("  - [Sub2](Sub2.md)"));
 
-        let rem = remove_entry(idx, "Alpha.md", false).unwrap();
+        let rem = remove_entry(idx, "Alpha.md").unwrap();
         assert!(!rem.contains("Alpha.md"));
         assert!(rem.contains("- [Child](Child.md)"));
 
-        let ren = rename_in_index(idx, "Alpha.md", "Gamma.md", Some("Gamma Title")).unwrap();
+        let lib = Path::new("/lib");
+        let ren = rename_in_index(idx, lib, "Alpha.md", "Gamma.md", &no_twins(), Some("Gamma Title")).unwrap();
         assert!(ren.contains("- [Gamma Title](Gamma.md)"));
     }
 
@@ -594,6 +603,7 @@ mod suite {
                 (3, Some("Box"), "C:/kb/notes/Box"),
                 (5, None, "C:/kb/notes/deep/x.md"),
                 (6, None, "C:/kb/up.md"),
+                (8, Some("A.md"), "C:/kb/notes/A.md"),
                 (10, Some("T"), "C:/kb/notes/T/_目录.md"),
             ]
         );
@@ -619,8 +629,13 @@ mod suite {
             Some("- [b](b.md)\n- [c](c.md)\n")
         );
         assert_eq!(
-            remove_entries_to("- [a](a.md)\n- [x](x.md)\n- [a again](./A.md)\n", "C:/kb/_目录.md", "C:/kb/a.md").as_deref(),
-            Some("- [x](x.md)\n")
+            remove_entries_to(
+                "- [a](a.md)\n- [x](x.md)\n- [a again](./a.md)\n- [A](./A.md)\n",
+                "C:/kb/_目录.md",
+                "C:/kb/a.md"
+            )
+            .as_deref(),
+            Some("- [x](x.md)\n- [A](./A.md)\n")
         );
         assert_eq!(
             remove_entries_to("- [a](a.md)\n- [d](deep/d.md)\n", "C:/kb/_目录.md", "C:/kb/deep/d.md").as_deref(),
@@ -632,30 +647,159 @@ mod suite {
         );
     }
 
+    /// An entry means the file its folder lists, in other letter case only
+    /// while no other file differs from it so; one that means none is known by
+    /// its own spelling.
     #[test]
-    fn unify_retitles_only_the_first_entry_and_preserves_utf16le() {
-        let dir = temp_dir("unify-retitle-utf16");
+    fn a_missing_entry_is_told_from_one_in_other_letter_case() {
+        let dir = temp_dir("missing-other-case").canonicalize().unwrap();
+        let index = dir.join("_目录.md");
+        let missing = |text: &str| -> Vec<(String, PathBuf)> {
+            let links = library::index_links(&dir, &index, text);
+            let found = missing_index_entries(&dir, &index, text);
+            let gone: Vec<_> = links.into_iter().filter(|link| !link.present).map(|link| link.target).collect();
+            assert_eq!(gone, found.iter().map(|entry| entry.target.clone()).collect::<Vec<_>>());
+            found.into_iter().map(|entry| (entry.title, entry.target)).collect()
+        };
+        fs::write(dir.join("A.md"), "x\n").unwrap();
+        fs::create_dir(dir.join("Sub")).unwrap();
+        fs::write(dir.join("Sub").join("D.md"), "x\n").unwrap();
+        assert!(missing("- [a](a.md)\n- [sub](sub/)\n- [d](Sub/d.md)\n").is_empty());
+
+        let both = "- [b](b.md)\n- [B](B.md)\n- [A](A.md)\n";
+        assert_eq!(missing(both), [("b".to_string(), dir.join("b.md")), ("B".to_string(), dir.join("B.md"))]);
+        let page = index.to_string_lossy();
+        assert_eq!(
+            remove_entries_to(both, &page, &dir.join("b.md").to_string_lossy()).as_deref(),
+            Some("- [B](B.md)\n- [A](A.md)\n")
+        );
+        assert_eq!(
+            relocate_index_text(both, &index, &dir.join("b.md").to_string_lossy(), &dir.join("A.md")).as_deref(),
+            Some("- [A](A.md)\n- [B](B.md)\n- [A](A.md)\n")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchecked_indexes_are_distinct_across_rename_move_and_unify() {
+        let dir = temp_dir("unchecked-indexes");
+        let kb = dir.join("kb");
+        let backups = dir.join("backups");
+        write_tree(&kb, &[
+            ("A/SUMMARY.md", "# A\0"),
+            ("B/SUMMARY.md", "# B\0"),
+            ("Old.md", "# Old\rBody\r"),
+            ("Dest/", ""),
+        ]);
+        let kb = kb.canonicalize().unwrap();
+        let drafts = HashMap::new();
+        let names = [Path::new("A").join("SUMMARY.md"), Path::new("B").join("SUMMARY.md")]
+            .map(|p| p.display().to_string());
+        let plan = test_plan_rename(&kb, &kb, "Old.md", "New", &drafts).unwrap();
+        let renamed = test_exec_rename(&kb, &plan, true, &drafts, &backups).unwrap();
+        assert_eq!(renamed.unchecked, names);
+        assert_eq!(fs::read(kb.join("New.md")).unwrap(), b"# New\rBody\r");
+        let scope = LinkScope { roots: &[kb.clone()], excluded: &[] };
+        let plan = plan_library_move(&kb, &kb.join("New.md"), &kb.join("Dest"), &drafts, scope).unwrap();
+        let moved = execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, None).unwrap();
+        assert_eq!(moved.unchecked, names);
+        let unify = || execute_unify_with_undo(&kb, &kb, true, None, None, &drafts, &backups, None).unwrap();
+        let (nothing, count) = unify();
+        assert_eq!(count, 0);
+        assert_eq!(nothing.unchecked, names);
+        fs::write(kb.join("Dest/New.md"), "# Next\rBody\r").unwrap();
+        let (changed, count) = unify();
+        assert_eq!(count, 1);
+        assert_eq!(changed.unchecked, names);
+        assert_eq!(fs::read(kb.join("Dest/Next.md")).unwrap(), b"# Next\rBody\r");
+        fs::write(kb.join("Bad.md"), b"\xff\xfe").unwrap();
+        let bad = plan_unify(&kb, &kb, false, Some("Bad.md"), &drafts).unwrap();
+        assert!(bad.notes.is_empty());
+        assert_eq!(bad.unchecked, [kb.join("Bad.md")]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_keeps_the_mark_and_ignores_fenced_links() {
+        let dir = temp_dir("marked-links");
+        let kb = dir.join("kb");
+        write_tree(&kb, &[
+            ("Old.md", "# Old\n"),
+            ("Ref.md", "\u{feff}[ref]: Old.md\r\n"),
+            ("Code.md", "\u{feff}~~~\r[x](Old.md)\r~~~\r[x](Old.md)\r"),
+        ]);
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&kb, &kb, "Old.md", "New", &drafts).unwrap();
+        test_exec_rename(&kb, &plan, true, &drafts, &dir.join("backups")).unwrap();
+        assert_eq!(fs::read_to_string(kb.join("Ref.md")).unwrap(), "\u{feff}[ref]: New.md\r\n");
+        assert_eq!(fs::read_to_string(kb.join("Code.md")).unwrap(), "\u{feff}~~~\r[x](Old.md)\r~~~\r[x](New.md)\r");
+        let index = "---\rtitle: T\r---\r# Here\r- [one](One.md)\r- [two](Two.md)\r";
+        assert_eq!(leading_heading(index).unwrap().title, "Here");
+        assert_eq!(front_title(index).unwrap().value, "T");
+        let scan = scan_index(index);
+        assert_eq!(scan.entries.len(), 2);
+        assert_eq!(scan.entries[1].line, 5);
+        assert_eq!(retitle_entry(index, 1, "next").unwrap().text,
+            "---\rtitle: T\r---\r# Here\r- [one](One.md)\r- [next](Two.md)\r");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_rename_text_precedes_all_backups_and_moves() {
+        let dir = temp_dir("invalid-rewrite");
+        let kb = dir.join("kb");
+        let backups = dir.join("backups");
+        write_tree(&kb, &[("Old.md", "# Old\n"), ("Ref.md", "[x](Old.md)\n")]);
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&kb, &kb, "Old.md", "Ne\0w", &drafts).unwrap();
+        assert!(test_exec_rename(&kb, &plan, true, &drafts, &backups).is_err());
+        assert!(!backups.exists());
+        assert!(!plan.target.exists());
+        assert_eq!(fs::read(kb.join("Old.md")).unwrap(), b"# Old\n");
+        assert_eq!(fs::read(kb.join("Ref.md")).unwrap(), b"[x](Old.md)\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unify_retitles_only_the_first_entry_and_preserves_utf8_bom_crlf() {
+        let dir = temp_dir("unify-retitle-utf8-bom");
         let kb = dir.join("kb");
         let backups = dir.join("backups");
         fs::create_dir(&kb).unwrap();
+        let with_bom = |text: &str| {
+            [0xef, 0xbb, 0xbf].into_iter().chain(text.bytes()).collect::<Vec<_>>()
+        };
         let utf16 = |text: &str| {
             [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>()
         };
         let note = kb.join("Élan.md");
         let index = kb.join("_目录.md");
-        let note_before = utf16("---\r\ntitle: Old\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n");
-        let index_before = utf16("- [Old](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n");
+        let legacy = kb.join("Legacy.md");
+        let note_before = with_bom("---\r\ntitle: Old\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n");
+        let index_before = with_bom("- [Old](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n");
+        let legacy_before = utf16("# Legacy\r\n\r\nSee [Élan](Élan.md)\r\n");
         fs::write(&note, &note_before).unwrap();
         fs::write(&index, &index_before).unwrap();
+        fs::write(&legacy, &legacy_before).unwrap();
 
         let (outcome, changed) =
             execute_unify_with_undo(&kb, &kb, true, Some("élan.md"), None, &HashMap::new(), &backups, None).unwrap();
         assert_eq!(changed, 1);
-        assert_eq!(fs::read(&note).unwrap(), utf16("---\r\ntitle: Élan\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n"));
-        assert_eq!(fs::read(&index).unwrap(), utf16("- [Élan](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n"));
+        assert_eq!(fs::read(&note).unwrap(), with_bom("---\r\ntitle: Élan\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n"));
+        assert_eq!(fs::read(&index).unwrap(), with_bom("- [Élan](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n"));
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
+        assert!(outcome.unchecked.is_empty());
         test_undo(&outcome.undo.unwrap(), &HashMap::new(), &backups).unwrap();
         assert_eq!(fs::read(&note).unwrap(), note_before);
         assert_eq!(fs::read(&index).unwrap(), index_before);
+
+        // Renaming reports an unreadable UTF-16LE note in `unchecked`, never a non-note or preview.
+        fs::write(kb.join("pic.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+        let plan = test_plan_rename(&kb, &kb, "Élan.md", "NewName", &HashMap::new()).unwrap();
+        assert!(!plan.affected.iter().any(|a| a.name == "Legacy.md"));
+        let renamed = test_exec_rename(&kb, &plan, true, &HashMap::new(), &backups).unwrap();
+        assert_eq!(renamed.unchecked, vec!["Legacy.md"]);
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -800,7 +944,7 @@ mod suite {
         fs::create_dir_all(&sub).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        let decoded_drive = percent_decode("C%3Aevil.md").unwrap();
+        let decoded_drive = crate::images::percent_decode("C%3Aevil.md");
         assert!(validated_child_path(&root, &sub, &decoded_drive).is_err());
         assert!(validated_child_path(&root, &sub, "..").is_err());
         assert!(validated_child_path(&root, &outside, "Note.md").is_err());
@@ -911,17 +1055,18 @@ mod suite {
     #[test]
     fn rename_in_index_and_retitle_preserve_mixed_line_endings() {
         let src = "\u{feff}# Index\r\n\nProse line\n- [A](A.md)\r\n- [B](B.md)\n";
-        let renamed = rename_in_index(src, "A.md", "A2.md", Some("Title Two")).unwrap();
+        let lib = Path::new("/lib");
+        let renamed = rename_in_index(src, lib, "A.md", "A2.md", &no_twins(), Some("Title Two")).unwrap();
         assert_eq!(
             renamed,
             "\u{feff}# Index\r\n\nProse line\n- [Title Two](A2.md)\r\n- [B](B.md)\n"
         );
-        let renamed_default = rename_in_index(src, "A.md", "A2.md", None).unwrap();
+        let renamed_default = rename_in_index(src, lib, "A.md", "A2.md", &no_twins(), None).unwrap();
         assert_eq!(
             renamed_default,
             "\u{feff}# Index\r\n\nProse line\n- [A2](A2.md)\r\n- [B](B.md)\n"
         );
-        let retitled = retitle_entry_line(src, 4, "B2").unwrap();
+        let retitled = retitle_entry(src, 1, "B2").unwrap().text;
         assert_eq!(
             retitled,
             "\u{feff}# Index\r\n\nProse line\n- [A](A.md)\r\n- [B2](B.md)\n"
@@ -958,7 +1103,7 @@ mod suite {
         assert_eq!(child_name("%5CTopic.md"), None);
         assert_eq!(child_name("C%3ATopic.md"), None);
         assert_eq!(child_name("..%2FTopic.md"), None);
-        assert_eq!(child_name("Topic%ZZ.md"), None);
+        assert_eq!(child_name("Topic%ZZ.md").as_deref(), Some("Topic%ZZ.md"));
         assert_eq!(child_name("Topic%20A.md").as_deref(), Some("Topic A.md"));
         assert_eq!(child_name("Sub%2FSUMMARY.md#sec").as_deref(), Some("Sub"));
     }
@@ -2822,9 +2967,8 @@ mod suite {
             ("a\rb\r", "a\rb\rnew\n", "a\rb\rnew\n"),
             ("a\nb", "a\nb\nnew", "a\nb\nnew"),
         ] {
-            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
             let updated = updated.replace('\r', "\n");
-            assert_eq!(splice_onto_raw(raw, &normalized, &updated).as_deref(), Some(expected), "{raw:?}");
+            assert_eq!(change_lines(raw, |_| Some(updated)).as_deref(), Some(expected), "{raw:?}");
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -3461,7 +3605,7 @@ mod suite {
                 "- [note](note.md)",
             ]
         );
-        let shown: Vec<_> = parse_index(&text).entries.iter().map(|e| unescape_index_title(&e.text)).collect();
+        let shown: Vec<_> = scan_index(&text).entries.into_iter().map(|e| e.title).collect();
         assert_eq!(shown, ["Notes [draft]", "02-book", "03-plain", "note"]);
         let title = format!("# {}", root.canonicalize().unwrap().file_name().unwrap().to_string_lossy());
         assert_eq!(text.lines().next(), Some(title.as_str()));
@@ -3538,20 +3682,12 @@ mod suite {
             "Own (1)",
             "after",
         ];
-        let parsed_titles: Vec<_> = parse_index(&text)
-            .entries
-            .iter()
-            .map(|e| unescape_index_title(&e.text))
-            .collect();
-        assert_eq!(parsed_titles, expected_titles);
-        let scan_titles: Vec<_> = crate::index_list::scan_index(&text)
+        let scan_titles: Vec<_> = scan_index(&text)
             .entries
             .into_iter()
             .map(|e| e.title)
             .collect();
         assert_eq!(scan_titles, expected_titles);
-        let bc_entries = crate::breadcrumb::parse_folder_index(&text);
-        assert_eq!(bc_entries.len(), expected_titles.len());
 
         // CommonMark parse reads all five list items and their link labels cleanly.
         let blocks = crate::read::parse_blocks(&text);
@@ -3577,23 +3713,12 @@ mod suite {
 
         // An index already written with a literal `<!--` inside a link label is still read whole.
         let existing = "- [Notes <!--](sub/_目录.md)\n- [After](After.md)\n";
-        let ex_treeops: Vec<_> = parse_index(existing)
-            .entries
-            .iter()
-            .map(|e| unescape_index_title(&e.text))
-            .collect();
-        assert_eq!(ex_treeops, ["Notes <!--", "After"]);
-        let ex_list: Vec<_> = crate::index_list::scan_index(existing)
+        let ex_list: Vec<_> = scan_index(existing)
             .entries
             .into_iter()
             .map(|e| e.title)
             .collect();
         assert_eq!(ex_list, ["Notes <!--", "After"]);
-        let ex_bc: Vec<_> = crate::breadcrumb::parse_folder_index(existing)
-            .into_iter()
-            .map(|e| e.text)
-            .collect();
-        assert_eq!(ex_bc, ["Notes <!--", "After"]);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3783,17 +3908,17 @@ mod suite {
     fn case_twins_decide_whether_another_spelling_follows_a_move() {
         let from = "/lib/Chapter".to_string();
         let moves = vec![(from.clone(), "/lib/Archive".to_string())];
-        let none = CaseTwins::default();
+        let none = no_twins();
         assert_eq!(none.moved_path("/lib/Chapter/S.md", &moves), "/lib/Archive/S.md");
         assert_eq!(none.moved_path("/lib/chapter/S.md", &moves), "/lib/Archive/S.md");
         assert!(none.under("/lib/chapter/S.md", &from));
-        let twin = CaseTwins::default().with(Path::new("/lib"), "chapter");
+        let twin = no_twins().with(Path::new("/lib"), "chapter");
         assert_eq!(twin.moved_path("/lib/chapter/S.md", &moves), "/lib/chapter/S.md");
         assert_eq!(twin.moved_path("/lib/Chapter/S.md", &moves), "/lib/Archive/S.md");
         assert_eq!(twin.moved_path("/lib/CHAPTER/S.md", &moves), "/lib/Archive/S.md");
         assert!(!twin.under("/lib/chapter/S.md", &from));
         // A twin of a folder above the moved entry counts too.
-        let above = CaseTwins::default().with(Path::new("/"), "LIB");
+        let above = no_twins().with(Path::new("/"), "LIB");
         assert_eq!(above.moved_path("/LIB/Chapter/S.md", &moves), "/LIB/Chapter/S.md");
     }
 
@@ -3807,7 +3932,7 @@ mod suite {
         let twins = CaseTwins::read([dir.join("Chapter")]);
         let other = dir.join("chapter").join("S.md");
         assert_eq!(twins.under(&other.to_string_lossy(), &dir.join("Chapter").to_string_lossy()), !sensitive);
-        assert_eq!(twins == CaseTwins::default(), !sensitive);
+        assert_eq!(twins == no_twins(), !sensitive);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3824,7 +3949,7 @@ mod suite {
         // The index as the create resolved its folder.
         let idx = created.with_file_name("SUMMARY.md");
         assert_eq!(change.draft, None);
-        assert_eq!(change.rewritten.as_deref(), Some(idx.as_path()));
+        assert_eq!(change.rewritten, Some((idx.clone(), CaseTwins::read_present([&idx]))));
         assert!(fs::read_to_string(&idx).unwrap().contains("A.md"));
 
         let before = fs::read_to_string(&idx).unwrap();
@@ -3841,6 +3966,96 @@ mod suite {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// However many entries of a folder move, it is listed once, for their
+    /// spelling and for their twins.
+    #[test]
+    fn a_folder_is_listed_once_for_all_its_moved_entries() {
+        let dir = temp_dir("twins-one-listing");
+        let notes = ["A.md", "B.md", "C.md"].map(|name| dir.join(name));
+        for note in &notes {
+            fs::write(note, "x\n").unwrap();
+        }
+        let reads = |entries: &[PathBuf]| {
+            let before = FOLDER_READS.with(Cell::get);
+            CaseTwins::read_present(entries);
+            FOLDER_READS.with(Cell::get) - before
+        };
+        assert_eq!(reads(&notes), reads(&notes[..1]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two names in other letter case are told apart by what their folder
+    /// lists, and however often that is asked, the folder is listed once.
+    #[test]
+    fn a_folder_is_listed_once_to_tell_its_entries_apart() {
+        let dir = temp_dir("same-entry-one-listing");
+        let (upper, lower) = (dir.join("A.md"), dir.join("a.md"));
+        fs::write(&upper, "x\n").unwrap();
+        let two = create_file_atomic_no_replace(&lower, b"y\n").is_ok();
+        let mut folders = Listings::default();
+        let before = FOLDER_READS.with(Cell::get);
+        assert_eq!(same_entry(&mut folders, &upper, &lower), !two);
+        let once = FOLDER_READS.with(Cell::get);
+        assert!(once > before);
+        for _ in 0..3 {
+            assert_eq!(same_entry(&mut folders, &upper, &lower), !two);
+            assert_eq!(same_entry(&mut folders, &lower, &upper), !two);
+        }
+        assert_eq!(FOLDER_READS.with(Cell::get), once);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A move and a rename list each folder once, also when many notes with a
+    /// link to change differ in letter case only: the folder of the moved note
+    /// and those above it, and the one a note moves to. A rename lists the
+    /// first ones again right before it writes, to see changes made meanwhile.
+    /// Planning lists them once as well, also to find an index page that has
+    /// not the usual name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_operation_lists_a_folder_once_for_all_its_notes() {
+        let none = HashMap::new();
+        let reads = |index: &str, notes: &[&str], rename: bool| {
+            let dir = temp_dir("operation-one-listing");
+            let root = dir.join("lib");
+            let backups = dir.join("backups");
+            fs::create_dir_all(root.join("Done")).unwrap();
+            fs::write(root.join("T.md"), "x\n").unwrap();
+            fs::write(root.join(index), "- [T](T.md)\n").unwrap();
+            for note in notes {
+                fs::write(root.join(note), "[t](T.md)\n").unwrap();
+            }
+            let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+            let above = |source: &Path| source.ancestors().count() - 1;
+            let start = FOLDER_READS.with(Cell::get);
+            let (listed, folders, out) = if rename {
+                let plan = test_plan_rename(&root, &root, "T.md", "U", &none).unwrap();
+                let before = FOLDER_READS.with(Cell::get);
+                assert_eq!(before - start, above(&plan.source), "{index}");
+                let out = test_exec_rename(&root, &plan, true, &none, &backups).unwrap();
+                (FOLDER_READS.with(Cell::get) - before, 2 * above(&plan.source), out)
+            } else {
+                let plan = plan_library_move(&root, &root.join("T.md"), &root.join("Done"), &none, scope).unwrap();
+                let before = FOLDER_READS.with(Cell::get);
+                assert_eq!(before - start, above(&plan.source) + 1, "{index}");
+                let out = execute_library_move_with_undo(scope, &plan, false, true, &none, &backups, None).unwrap();
+                (FOLDER_READS.with(Cell::get) - before, above(&plan.source) + 1, out)
+            };
+            assert_eq!(out.rewritten_count, notes.len());
+            let _ = fs::remove_dir_all(&dir);
+            (listed, folders)
+        };
+        for rename in [false, true] {
+            let pairs = ["ab.md", "Ab.md", "aB.md", "AB.md", "cd.md", "Cd.md"];
+            for index in ["_目录.md", "SUMMARY.md"] {
+                for notes in [&pairs[..1], &pairs[..]] {
+                    let (listed, folders) = reads(index, notes, rename);
+                    assert_eq!(listed, folders, "rename: {rename}, {index}, {notes:?}");
+                }
+            }
+        }
+    }
+
     /// An index the disk spells `_目录.MD`, reached as `_目录.md` (as
     /// `find_index_file` gives it where case is ignored), is no twin of
     /// itself; a distinct `_目录.md` on a case-sensitive disk still is.
@@ -3850,14 +4065,14 @@ mod suite {
         let upper = dir.join("_目录.MD");
         let usual = dir.join("_目录.md");
         fs::write(&upper, "# Index\n\n- [Old](Old.md)\n").unwrap();
-        assert_ne!(CaseTwins::read([&usual]), CaseTwins::default());
+        assert_ne!(CaseTwins::read([&usual]), no_twins());
         assert_eq!(disk_spelling(&usual), upper);
-        assert_eq!(index_twins(&usual), CaseTwins::default());
-        assert_eq!(index_twins(&upper), CaseTwins::default());
+        assert_eq!(CaseTwins::read_present([&usual]), no_twins());
+        assert_eq!(CaseTwins::read_present([&upper]), no_twins());
 
         if create_file_atomic_no_replace(&usual, b"# Other\n").is_ok() {
             assert_eq!(disk_spelling(&usual), usual);
-            assert_ne!(index_twins(&usual), CaseTwins::default());
+            assert_ne!(CaseTwins::read_present([&usual]), no_twins());
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3881,16 +4096,15 @@ mod suite {
             Some(index)
         };
         let tab_forgets = |change: &ParentIndexChange, tab: &Path| {
-            let rewritten = change.rewritten.as_ref().expect("index rewritten");
-            change.twins.under(&tab.to_string_lossy(), &rewritten.to_string_lossy())
+            let (rewritten, twins) = change.rewritten.as_ref().expect("index rewritten");
+            twins.under(&tab.to_string_lossy(), &rewritten.to_string_lossy())
         };
 
         let (created, change) =
             create_entry_in(&dir, &dir, "A", false, None, &none, &backups, None, lookup).unwrap();
         let canon_dir = created.parent().unwrap();
         assert_eq!(change.draft, None);
-        assert_eq!(change.rewritten.as_deref(), Some(canon_dir.join("_目录.MD").as_path()));
-        assert_eq!(change.twins, CaseTwins::default());
+        assert_eq!(change.rewritten, Some((canon_dir.join("_目录.MD"), no_twins())));
         assert!(fs::read_to_string(&upper).unwrap().contains("A.md"));
         assert!(tab_forgets(&change, &canon_dir.join("_目录.md")));
         assert!(tab_forgets(&change, &canon_dir.join("_目录.MD")));
@@ -3904,8 +4118,7 @@ mod suite {
         let change = trash_entry_in(&dir, &created, &none, &backups, recycle, lookup).unwrap();
         assert_eq!(recycled.borrow().as_slice(), [created.clone()]);
         assert_eq!(change.draft, None);
-        assert_eq!(change.rewritten.as_deref(), Some(canon_dir.join("_目录.MD").as_path()));
-        assert_eq!(change.twins, CaseTwins::default());
+        assert_eq!(change.rewritten, Some((canon_dir.join("_目录.MD"), no_twins())));
         assert!(!fs::read_to_string(&upper).unwrap().contains("A.md"));
         assert!(tab_forgets(&change, &canon_dir.join("_目录.md")));
         assert!(!usual.exists() || same_path_ci(&usual, &upper));
@@ -4019,7 +4232,7 @@ mod suite {
         let usual = dir.join("_目录.md");
         std::os::unix::fs::symlink(&elsewhere, &usual).unwrap();
         let backups = dir.join("_backups");
-        let selected = SelectedIndex::open(usual.clone());
+        let selected = SelectedIndex::open_in(&mut Listings::default(), usual.clone());
         let res = rewrite_selected_index(selected, &backups, |t| Some(format!("{t}- [New](New.md)\n")));
         assert!(res.is_err(), "unexpected: {:?}", res.map(|c| c.map(|c| c.rewritten)));
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "# Elsewhere\n\n- [Old](Old.md)\n");
@@ -5526,11 +5739,11 @@ mod suite {
         std::os::unix::fs::symlink(&elsewhere, &idx).unwrap();
         let insert = |t: &str| Some(format!("{t}- [B](B.md)\n"));
         let mut writes = Vec::new();
-        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, false, insert).unwrap_err();
+        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, &mut Vec::new(), insert).unwrap_err();
         assert!(err.contains("刚被修改"), "unexpected: {err}");
         assert!(writes.is_empty());
         fs::remove_file(&idx).unwrap();
-        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, false, insert).unwrap();
+        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, &mut Vec::new(), insert).unwrap();
         assert!(writes.is_empty());
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "- [A](A.md)\n");
         let _ = fs::remove_dir_all(&dir);
@@ -5555,7 +5768,7 @@ mod suite {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
         let lookup = fs::symlink_metadata(&idx);
         let result = prepare_move_link_rewrites(
-            selected, &[(from, to)], &HashMap::new(), &mut HashMap::new(), &mut writes,
+            selected, &[(from, to)], &no_twins(), &HashMap::new(), &mut HashMap::new(), &mut writes, &mut Vec::new(),
         );
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         if lookup.is_ok() {
@@ -5663,17 +5876,127 @@ mod suite {
         assert!(generated.contains("- [page](page.md)"), "{generated}");
 
         assert_eq!(
-            rename_in_index("- [old](old/)\n", "old", "notes.md", None).as_deref(),
+            rename_in_index("- [old](old/)\n", Path::new("/lib"), "old", "notes.md", &no_twins(), None).as_deref(),
             Some("- [notes.md](notes.md/)\n")
         );
         assert_eq!(
-            rename_in_index("- [notes.md](notes.md/)\n", "notes.md", "archive.md", None).as_deref(),
+            rename_in_index("- [notes.md](notes.md/)\n", Path::new("/lib"), "notes.md", "archive.md", &no_twins(), None)
+                .as_deref(),
             Some("- [archive.md](archive.md/)\n")
         );
         assert_eq!(
-            rename_in_index_for_kind("- [old](old)\n", "old", "notes.md", true, None).as_deref(),
+            rename_in_index_for_kind("- [old](old)\n", Path::new("/lib"), "old", "notes.md", &no_twins(), true, None)
+                .as_deref(),
             Some("- [notes.md](notes.md)\n")
         );
+        // The new title goes to the renamed note, not to its neighbour in
+        // other letter case.
+        assert_eq!(
+            rename_in_index("- [A](A.md)\n- [b](b.md)\n", Path::new("/lib"), "b.md", "a.md", &no_twins(), Some("New"))
+                .as_deref(),
+            Some("- [A](A.md)\n- [New](a.md)\n")
+        );
+        // Nor to an entry that had the new name all along.
+        assert_eq!(
+            rename_in_index("- [x](a.md)\n- [b](b.md)\n", Path::new("/lib"), "b.md", "a.md", &no_twins(), Some("New"))
+                .as_deref(),
+            Some("- [x](a.md)\n- [New](a.md)\n")
+        );
+        // Finding 4: fence inside an HTML comment must not block link rewrite or leave only the title changed.
+        let comment_fence = "<!--\n~~~\n-->\n- [a](a.md)\n";
+        assert_eq!(
+            rename_in_index(comment_fence, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("B")).as_deref(),
+            Some("<!--\n~~~\n-->\n- [B](b.md)\n")
+        );
+        assert_eq!(
+            rewrite_links(
+                comment_fence,
+                "/lib/_目录.md",
+                "/lib/_目录.md",
+                &[("/lib/a.md".into(), "/lib/b.md".into())],
+                &no_twins(),
+                &[],
+            )
+            .text,
+            "<!--\n~~~\n-->\n- [a](b.md)\n"
+        );
+        // Finding 3: code inside list items must not be rewritten or hide later entries.
+        let list_fence = "- ~~~\n  - [code](a.md)\n  ~~~\n- [real](a.md)\n";
+        assert_eq!(
+            rename_in_index(list_fence, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Real")).as_deref(),
+            Some("- ~~~\n  - [code](a.md)\n  ~~~\n- [Real](b.md)\n")
+        );
+        let list_indented = "- [parent](p.md)\n\n      - [code](a.md)\n\n- [real](a.md)\n";
+        assert_eq!(
+            rename_in_index(list_indented, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Real")).as_deref(),
+            Some("- [parent](p.md)\n\n      - [code](a.md)\n\n- [Real](b.md)\n")
+        );
+        // Escaped `>` inside angle-bracket destination must be rewritten whole.
+        let escaped_gt = "- [A](<x/a\\>b.md>)\n";
+        assert_eq!(
+            rewrite_links(
+                escaped_gt,
+                "/lib/_目录.md",
+                "/lib/_目录.md",
+                &[("/lib/x/a>b.md".into(), "/lib/x/new.md".into())],
+                &no_twins(),
+                &[],
+            )
+            .text,
+            "- [A](<x/new.md>)\n"
+        );
+        // Bracketed labels and image labels keep structure intact and avoid overlapping edits.
+        assert_eq!(
+            rename_in_index("- [Version [1]](a.md)\n", Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Version [2]")).as_deref(),
+            Some("- [Version \\[2\\]](b.md)\n")
+        );
+        assert_eq!(
+            rename_in_index("- [![cover](c.png)](a.md)\n", Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Book")).as_deref(),
+            Some("- [Book](b.md)\n")
+        );
+        assert_eq!(
+            rename_in_index("- [![cover](a.md)](a.md)\n", Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Book")).as_deref(),
+            Some("- [Book](b.md)\n")
+        );
+    }
+
+    #[test]
+    fn missing_entries_dedup_by_parent_identity_and_exact_last_name() {
+        let dir = temp_dir("missing-parent-id").canonicalize().unwrap();
+        let sub = dir.join("Sub");
+        fs::create_dir(&sub).unwrap();
+        let index = sub.join("_目录.md");
+        let alt_missing = dir.join("sub").join("gone.md");
+        let text = format!(
+            "- [first](gone.md)\n- [second]({})\n- [upper](Gone.md)\n",
+            alt_missing.to_string_lossy().replace('\\', "/")
+        );
+        // `resolve_path_on_disk_in` resolves `dir/sub` to `dir/Sub` when only
+        // `Sub` exists, so `checked_targets` and `remove_entries_to` deduplicate
+        // `gone.md` while keeping `Gone.md` distinct on both Linux and Windows.
+        let targets = checked_targets(&sub, &index, &text);
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert_eq!(
+            remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
+            Some("- [upper](Gone.md)\n")
+        );
+        // On a case-sensitive disk, two distinct parent dirs (`Sub` and `sub`)
+        // keep their missing `gone.md` entries separate.
+        if fs::create_dir(dir.join("sub")).is_ok() {
+            let distinct = checked_targets(&sub, &index, &text);
+            assert_eq!(distinct.len(), 3, "{distinct:?}");
+            assert_eq!(
+                remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
+                Some(
+                    format!(
+                        "- [second]({})\n- [upper](Gone.md)\n",
+                        alt_missing.to_string_lossy().replace('\\', "/")
+                    )
+                    .as_str()
+                )
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5712,5 +6035,29 @@ mod suite {
         assert!(err.contains(".marklore-case-"), "{err}");
         assert!(!err.contains(r"\\?\"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The folder contents, the leading heading, the title and both ways of
+    /// renaming agree on where a note's front matter ends.
+    #[test]
+    fn names_and_contents_leave_front_matter_out_and_rules_in() {
+        for (note, end, inner) in crate::properties::front_samples() {
+            assert_eq!(scan_index(&note).entries.iter().any(|e| e.title == "In"), inner, "{note:?}");
+
+            let rest = crate::properties::behind_front(&note);
+            let headed = rest.trim_start().starts_with("# Body");
+            assert_eq!(leading_heading(&note).map(|h| h.title), headed.then(|| "Body".to_string()), "{note:?}");
+            assert_eq!(front_title(&note).map(|t| t.value), (end > 0).then(|| "Front".to_string()), "{note:?}");
+
+            let titled = (end > 0).then(|| note.replacen("title: Front", "title: New", 1));
+            assert_eq!(set_note_name(&note, None, Some("New"), false), titled, "{note:?}");
+
+            // The new heading goes behind the front matter, or in front of a rule.
+            let named = set_note_name(&note, Some("New"), None, true).unwrap();
+            let front = &note[..note.len() - rest.len()];
+            let kept = rest.replacen("# Body", if headed { "# New" } else { "# Body" }, 1);
+            assert!(named.starts_with(front) && named.ends_with(&kept), "{note:?}: {named:?}");
+            assert_eq!(leading_heading(&named).map(|h| h.title).as_deref(), Some("New"), "{named:?}");
+        }
     }
 }

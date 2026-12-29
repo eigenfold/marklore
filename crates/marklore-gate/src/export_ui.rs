@@ -17,7 +17,7 @@ use crate::export::{
     LiveNote, export_note_to_file, export_note_to_pdf, export_options_for_index_title,
     pdf_print::find_chromium,
 };
-use crate::icons::{Icon, standard_icon_box};
+use crate::icons::{Icon, topbar_icon_box};
 #[cfg(windows)]
 use crate::pdf_save_dialog;
 use crate::shell::Shell;
@@ -295,7 +295,7 @@ pub(crate) fn quick_export_payload(
 impl Shell {
     pub(crate) fn export_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        standard_icon_box("export-open", Icon::Export, p.muted)
+        topbar_icon_box("export-open", Icon::Export, false)
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .active(move |s| s.bg(p.pressed))
@@ -717,10 +717,11 @@ impl Shell {
             .find(|t| t.path == note_path)
             .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
             .or_else(|| {
-                marklore_core::export_multi::read_note_head_utf8(
+                marklore_core::library::read_text_head(
                     &note_path,
                     marklore_core::export_multi::PLAN_TITLE_READ_BYTES,
                 )
+                .ok()
             })
             .and_then(|text| {
                 marklore_core::treeops::leading_heading(&text)
@@ -1225,6 +1226,7 @@ mod tests {
             line_height: 1.7,
             cjk: "".into(),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let settings = dir.join("settings");
         let note_for_shell = note.clone();

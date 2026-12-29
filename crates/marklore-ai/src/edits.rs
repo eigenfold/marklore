@@ -1,17 +1,75 @@
 //! Exact-text edits and the ranges used to review them. Offsets are UTF-8
 //! byte offsets into the source or result, as in the gate's document core.
 
-use std::{borrow::Cow, ops::Range, sync::LazyLock};
+use std::{ops::Range, sync::LazyLock};
 
 use regex::Regex;
 
 pub const MAX_EDITS: usize = 50;
 
-pub fn unix(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        Cow::Borrowed(text)
+pub use marklore_core::treeops::unix;
+
+/// A note's text prepared once for locating and applying exact-text AI edits,
+/// keeping its leading UTF-8 BOM and each untouched line's original line ending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedNote {
+    raw: String,
+    text: String,
+}
+
+impl PreparedNote {
+    pub fn new(raw: &str) -> Self {
+        let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        Self { raw: raw.to_owned(), text: unix(body).into_owned() }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    pub fn locate(&self, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
+        locate(&self.text, edits)
+    }
+
+    /// Locates the edits listed in `waiting` (indices into `edits`), returning
+    /// `(changes, proposal_indexes)` in note order or `(err, proposal_index)`.
+    pub fn locate_waiting(
+        &self,
+        edits: &[Edit],
+        waiting: &[usize],
+    ) -> Result<(Vec<Change>, Vec<usize>), (EditError, usize)> {
+        let pending: Vec<Edit> = waiting.iter().map(|&ix| edits[ix].clone()).collect();
+        match self.locate(&pending) {
+            Ok(changes) => {
+                let indexes = changes.iter().map(|c| waiting[c.edit]).collect();
+                Ok((changes, indexes))
+            }
+            Err(err) => {
+                let proposal_ix = waiting.get(err.edit).copied().unwrap_or(err.edit);
+                Err((err, proposal_ix))
+            }
+        }
+    }
+
+    pub fn apply_unix(&self, changes: &[Change]) -> String {
+        apply(&self.text, changes)
+    }
+
+    /// Applies sorted, non-overlapping `changes` back onto the original raw text,
+    /// keeping the leading BOM and every untouched line's original line ending.
+    pub fn apply_raw(&self, changes: &[Change]) -> String {
+        let body = self.raw.strip_prefix('\u{feff}').unwrap_or(&self.raw);
+        let mut out = marklore_core::treeops::edit_lines(body, |_| {
+            changes.iter().map(|c| (c.range.start, c.range.end, c.insert.clone())).collect()
+        }).expect("located edits do not overlap");
+        if body.len() != self.raw.len() {
+            out.insert(0, '\u{feff}');
+        }
+        out
     }
 }
 
@@ -58,7 +116,7 @@ impl std::fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
-pub fn locate(text: &str, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
+fn locate(text: &str, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
     let mut changes = Vec::with_capacity(edits.len());
     for (edit, item) in edits.iter().enumerate() {
         let old = unix(&item.old_text);
@@ -102,7 +160,7 @@ pub fn locate(text: &str, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
     Ok(changes)
 }
 
-pub fn apply(text: &str, changes: &[Change]) -> String {
+fn apply(text: &str, changes: &[Change]) -> String {
     let mut out = String::new();
     let mut at = 0;
     for change in changes {
@@ -767,5 +825,60 @@ mod tests {
                 ('+', "Then rest a while.", None, Some(5))
             ]
         );
+    }
+
+    #[test]
+    fn reviewed_line_breaks_survive_insertion_deletion_and_adjoining_fragments() {
+        for (raw, old, new, disk, reviewed) in [
+            ("a\r\nb\nc", "a\nb\nc", "a\nb\nX\nc", "a\r\nb\nX\r\nc", "a\nb\nX\nc"),
+            ("a\r\nb\nX\r\nc", "a\nb\nX\nc", "a\nb\nc", "a\r\nb\nc", "a\nb\nc"),
+            ("a\rX\nb", "X", "", "a\r\r\nb", "a\n\nb"),
+        ] {
+            let prepared = PreparedNote::new(raw);
+            let changes = prepared.locate(&[edit(old, new)]).unwrap();
+            assert_eq!(prepared.apply_unix(&changes), reviewed);
+            let written = prepared.apply_raw(&changes);
+            assert_eq!(written, disk);
+            assert_eq!(PreparedNote::new(&written).text(), reviewed);
+        }
+        // Both ends change, so neither the common prefix nor the suffix
+        // alone can preserve the LF in the middle of this large edit.
+        let raw = format!("first\r\n{}last", "keep\n".repeat(510));
+        let old = format!("first\n{}last", "keep\n".repeat(510));
+        let new = format!("new\nadded\n{}end", "keep\n".repeat(510));
+        let prepared = PreparedNote::new(&raw);
+        let changes = prepared.locate(&[edit(&old, &new)]).unwrap();
+        assert_eq!(prepared.apply_raw(&changes), format!("new\r\nadded\r\n{}end", "keep\n".repeat(510)));
+        // A blank line goes at the start; the next one, far below, is not taken for it.
+        let body: String = (0..520).map(|n| format!("line {n}\n")).collect();
+        let raw = format!("first\r\n\r\n{body}\nlast");
+        let old = format!("first\n\n{body}\nlast");
+        let new = format!("new\n{body}\nend");
+        let prepared = PreparedNote::new(&raw);
+        let changes = prepared.locate(&[edit(&old, &new)]).unwrap();
+        assert_eq!(prepared.apply_raw(&changes), format!("new\r\n{body}\nend"));
+    }
+
+    #[test]
+    fn prepared_note_preserves_bom_first_line_and_mixed_line_endings() {
+        let raw = "\u{feff}# Title\r\n\nSecond line.\nThird line.\rFourth line.\r\n";
+        let prepared = PreparedNote::new(raw);
+        assert_eq!(prepared.text(), "# Title\n\nSecond line.\nThird line.\nFourth line.\n");
+        let edits = [
+            Edit { old_text: "# Title".into(), new_text: "# Heading".into() },
+            Edit { old_text: "Third line.".into(), new_text: "3rd line.".into() },
+        ];
+        let (changes, indexes) = prepared.locate_waiting(&edits, &[0, 1]).unwrap();
+        assert_eq!(indexes, [0, 1]);
+        assert_eq!(
+            prepared.apply_raw(&changes),
+            "\u{feff}# Heading\r\n\nSecond line.\n3rd line.\rFourth line.\r\n"
+        );
+        assert_eq!(PreparedNote::new("\u{feff}").apply_raw(&[]), "\u{feff}");
+        let multi = PreparedNote::new("a\r\nb\nc\r\nd\n");
+        let changes = multi
+            .locate(&[Edit { old_text: "b\nc".into(), new_text: "B\nC".into() }])
+            .unwrap();
+        assert_eq!(multi.apply_raw(&changes), "a\r\nB\nC\r\nd\n");
     }
 }

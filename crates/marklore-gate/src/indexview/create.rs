@@ -227,13 +227,12 @@ fn remove_recycled_child(this_ed: &mut Editor, folder: &std::path::Path, path: &
         && let Some(info) = &mut ix.folder
         && info.folder_path == folder
     {
-        let lower = name.to_lowercase();
-        info.children.retain(|c| c.name.to_lowercase() != lower);
-        info.by_name.clear();
-        for (i, c) in info.children.iter().enumerate() {
-            info.by_name.entry(c.name.to_lowercase()).or_insert(i);
+        if let Some(ix) = info.by_name.find(name) {
+            let mut children = std::mem::take(&mut info.children);
+            children.remove(ix);
+            info.set_children(children);
         }
-        let own_key = format!("own:{lower}");
+        let own_key = format!("own:{}", name.to_lowercase());
         let path_key = path_lower(path);
         info.excerpts.remove(&own_key);
         info.excerpts.remove(&path_key);
@@ -280,7 +279,7 @@ pub(super) fn apply_created_page_effect(
         let starter = op
             .starter_index_name
             .clone()
-            .unwrap_or_else(|| treeops::INDEX_NAMES[0].to_string());
+            .unwrap_or_else(|| treeops::starter_index_name_for(None).to_string());
         if op.add_on_restore {
             let cell = std::sync::Arc::new(std::sync::OnceLock::new());
             let pending = CreatedPageEffect {
@@ -613,12 +612,17 @@ pub(super) fn start_index_new_entry(
         else {
             return;
         };
+        if actions::focus_open_title(this_ed, window, cx) {
+            return;
+        }
         p.fold_key = verified.fold_key;
         p.default_closed = verified.default_closed;
         p.child_path = verified.child_path;
     } else {
         this_ed.commit_pending_source(cx);
-        actions::commit_active_inline_edits(this_ed, window, cx);
+        if this_ed.index_title_keeps(window, cx) {
+            return;
+        }
         if this_ed
             .index_view
             .as_ref()
@@ -689,7 +693,7 @@ pub(super) fn start_index_new_entry(
 /// Adds the new page's or folder's entry to the index text as one undo step
 /// (with `page_op` to undo the create), at the run or under the parent row
 /// the input row was opened for.
-fn insert_new_entry(
+pub(super) fn insert_new_entry(
     this_ed: &mut Editor,
     title: &str,
     href: &str,
@@ -698,14 +702,15 @@ fn insert_new_entry(
     page_op: Option<CreatedPageEffect>,
     cx: &mut Context<Editor>,
 ) {
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let edit = if parent_entry_index.is_some() {
         index_list::insert_entry(&text, title, href, parent_entry_index, IndexPlace::Into)
     } else {
         index_list::insert_entry_in_run(&text, title, href, run_idx)
     };
     if let Some(edit) = edit {
-        actions::apply_index_edit(this_ed, edit.text, edit.line, page_op, cx);
+        let focus_line = edit.line;
+        actions::apply_index_edit(this_ed, edit, focus_line, page_op, cx);
     } else {
         cx.notify();
     }
@@ -903,12 +908,8 @@ pub(super) fn commit_index_new_page(
         return;
     }
 
-    let ext = actions::note_ext_for(&typed).unwrap_or(".md");
-    let title = if actions::note_ext_for(&typed).is_some() {
-        index_list::title_for(&typed).trim().to_string()
-    } else {
-        typed.clone()
-    };
+    let (title, ext) = treeops::new_note_name(&typed);
+    let title = title.trim().to_string();
     let file_name = treeops::safe_file_name(&title, ext, MAX_PAGE_NAME_UTF16);
     if title.is_empty() || file_name.is_empty() {
         return refuse(this_ed, marklore_core::i18n::t("名称不能为空").to_string(), cx);

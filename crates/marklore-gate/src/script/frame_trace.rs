@@ -354,7 +354,7 @@ async fn ix_hover_trace(
         Ok::<_, String>((ed.is_index_view(), ed.list.viewport_bounds(), col_w))
     })?;
 
-    let pad_x = crate::shell_style::space::S6;
+    let pad_x = crate::shell_style::layout::NOTE_PAD_X;
     let col_left = ((f32::from(vp.left()) + f32::from(vp.right()) - col_w) * 0.5)
         .max(f32::from(vp.left()) + pad_x);
     let rail_x = (col_left - 12.0).max(f32::from(vp.left()) + 4.0);

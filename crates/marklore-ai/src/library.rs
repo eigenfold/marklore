@@ -4,19 +4,20 @@ use std::{
     collections::HashSet,
     ffi::OsString,
     fs::{self, File},
-    io::{self, Read},
+    io,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
 use marklore_core::excluded::{excluded_keys, is_excluded_by_keys};
-use marklore_core::i18n::t;
+use marklore_core::library::{ERR_NOT_UTF8, read_open_text_capped};
 use marklore_core::paths::{LocalChild, LocalDir, LocalRefusal, resolve_spelling, strip_verbatim_path};
+use marklore_core::treeops::is_note_file;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    edits::unix,
+    edits::PreparedNote,
     store::{Result, Store, absolute, exclusions, libraries, timestamp},
 };
 
@@ -88,17 +89,6 @@ const MARKERS: [&str; 2] = ["conda-meta", "pyvenv.cfg"];
 
 pub(crate) fn skipped(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "node_modules" | "__pycache__" | "site-packages")
-}
-
-pub(crate) fn markdown(file: &Path) -> bool {
-    file.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "mdown" | "mkd"
-            )
-        })
 }
 
 /// `file` relative to the library `root`. On Windows letter case is ignored.
@@ -405,7 +395,7 @@ impl Access {
             (Some(library), file)
         };
         // Told by the name alone, before the disk is asked.
-        if !markdown(&file) {
+        if !is_note_file(&file) {
             return Err(format!("{value} is not a Markdown note (.md, .markdown).").into());
         }
         let note = |library: &Library, file: PathBuf| -> Result<Note> {
@@ -438,81 +428,37 @@ impl Access {
 }
 
 pub(crate) struct Content {
-    pub text: String,
-    pub bytes: Vec<u8>,
+    pub prepared: PreparedNote,
     pub modified: String,
-    pub permissions: fs::Permissions,
-    crlf: bool,
-    bom: &'static [u8],
+    version: String,
 }
 
 impl Content {
     /// The note in the open `file`, whose metadata is `stat`.
     pub(crate) fn from_file(file: File, stat: &fs::Metadata) -> Result<Self> {
         const TOO_LARGE: &str = "The note is larger than 4 MB.";
-        if stat.len() > MAX_READ as u64 {
-            return Err(TOO_LARGE.into());
-        }
-        let mut bytes = Vec::with_capacity(stat.len() as usize);
-        file.take(MAX_READ as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_READ {
-            return Err(TOO_LARGE.into());
-        }
-        let bom: &'static [u8];
-        let decoded = if let Some(body) = bytes.strip_prefix(b"\xff\xfe") {
-            bom = b"\xff\xfe";
-            if body.len() % 2 != 0 {
-                return Err("The encoded data was not valid for encoding utf-16le".into());
-            }
-            let words: Vec<_> = body
-                .chunks_exact(2)
-                .map(|w| u16::from_le_bytes([w[0], w[1]]))
-                .collect();
-            String::from_utf16(&words)
-                .map_err(|_| "The encoded data was not valid for encoding utf-16le")?
-        } else {
-            if bytes.contains(&0) {
-                return Err(t("不支持二进制文件或 UTF-16BE，请转换为 UTF-8").into());
-            }
-            bom = if bytes.starts_with(b"\xef\xbb\xbf") {
-                b"\xef\xbb\xbf"
+        let raw = read_open_text_capped(file, stat, MAX_READ as u64).map_err(|err| {
+            if err.kind() == io::ErrorKind::InvalidData {
+                if err.to_string() == marklore_core::i18n::t(ERR_NOT_UTF8) {
+                    "The encoded data was not valid for encoding utf-8".to_owned()
+                } else {
+                    TOO_LARGE.to_owned()
+                }
             } else {
-                b""
-            };
-            std::str::from_utf8(&bytes[bom.len()..])
-                .map_err(|_| "The encoded data was not valid for encoding utf-8")?
-                .to_owned()
-        };
+                err.to_string()
+            }
+        })?;
+        let version = format!("{:x}", Sha256::digest(raw.as_bytes()))[..16].into();
         Ok(Self {
-            crlf: decoded.contains("\r\n"),
-            text: unix(&decoded).into_owned(),
-            bytes,
+            prepared: PreparedNote::new(&raw),
             modified: timestamp(
                 chrono::DateTime::<chrono::Utc>::from(stat.modified()?).timestamp_millis(),
             ),
-            permissions: stat.permissions(),
-            bom,
+            version,
         })
     }
 
     pub fn version(&self) -> String {
-        format!("{:x}", Sha256::digest(&self.bytes))[..16].into()
-    }
-
-    pub fn encode(&self, text: &str) -> Vec<u8> {
-        let text = unix(text);
-        let text = if self.crlf {
-            text.replace('\n', "\r\n").into()
-        } else {
-            text
-        };
-        let mut bytes = self.bom.to_vec();
-        if self.bom == b"\xff\xfe" {
-            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        } else {
-            bytes.extend(text.as_bytes());
-        }
-        bytes
+        self.version.clone()
     }
 }

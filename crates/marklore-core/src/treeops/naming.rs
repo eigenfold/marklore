@@ -1,52 +1,72 @@
 use std::path::Path;
 
+use super::link_rewrite::change_lines;
+use crate::properties::front_lines;
 use crate::slug::heading_slug;
 use crate::i18n::t;
 
-pub const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 pub const MIN_NAME: usize = 20;
-pub(super) const NOTE_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "txt"];
+/// The extensions of a note, in any letter case: the only such list.
+pub const NOTE_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "txt"];
 
 // ---- Extensions, validation, and note naming (`files.mjs` & `note-names.mjs`) ----
 
-pub fn is_markdown_path(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| NOTE_EXTENSIONS.iter().any(|k| ext.eq_ignore_ascii_case(k)))
+fn is_note_extension(ext: &str) -> bool {
+    NOTE_EXTENSIONS.iter().any(|k| ext.eq_ignore_ascii_case(k))
 }
 
+fn listed_extension(path: &Path) -> Option<&str> {
+    path.extension().and_then(|e| e.to_str()).filter(|ext| is_note_extension(ext))
+}
+
+/// Whether a file of this name (or at this path) is a note. A file named only
+/// `.md` has no extension, so it is none.
+pub fn is_markdown_path(path: impl AsRef<Path>) -> bool {
+    listed_extension(path.as_ref()).is_some()
+}
+
+/// Notes that a walk of a library reads (`desktop/scan-rules.mjs::NOTE`):
+/// every note but plain text, which opens but is not searched.
+pub fn is_note_file(path: impl AsRef<Path>) -> bool {
+    listed_extension(path.as_ref()).is_some_and(|ext| !ext.eq_ignore_ascii_case("txt"))
+}
+
+/// The note extension a typed or existing name ends in, dot included. Of a
+/// name that is only an extension it leaves nothing: an empty title.
 pub fn note_extension(name: &str) -> Option<&str> {
-    let dot = name.rfind('.')?;
-    let ext = &name[dot..];
-    let stem = &ext[1..];
-    NOTE_EXTENSIONS
-        .iter()
-        .any(|k| stem.eq_ignore_ascii_case(k))
-        .then_some(ext)
+    openable_extension(name).filter(|ext| is_note_extension(&ext[1..]))
 }
 
 pub fn openable_extension(name: &str) -> Option<&str> {
-    let dot = name.rfind('.')?;
-    let ext = &name[dot..];
-    let stem = &ext[1..];
-    (NOTE_EXTENSIONS.iter().any(|k| stem.eq_ignore_ascii_case(k))
-        || stem.eq_ignore_ascii_case("diff")
-        || stem.eq_ignore_ascii_case("patch"))
-    .then_some(ext)
+    let ext = &name[name.rfind('.')?..];
+    let bare = &ext[1..];
+    let opens = is_note_extension(bare) || bare.eq_ignore_ascii_case("diff") || bare.eq_ignore_ascii_case("patch");
+    opens.then_some(ext)
 }
 
+/// `name` as its title and the note extension it ends in (empty: none).
+fn title_and_extension(name: &str) -> (&str, &str) {
+    name.split_at(name.len() - note_extension(name).map_or(0, str::len))
+}
+
+/// A typed note name as its title and the extension of the new file: the note
+/// extension it ends in, else `.md`.
+pub fn new_note_name(typed: &str) -> (&str, &str) {
+    let (title, ext) = title_and_extension(typed);
+    (title, if ext.is_empty() { ".md" } else { ext })
+}
+
+/// A note's name without its extension.
 pub fn base_name(name: &str) -> &str {
-    match note_extension(name) {
-        Some(ext) => &name[..name.len() - ext.len()],
-        None => name,
+    match title_and_extension(name).0 {
+        "" => name,
+        title => title,
     }
 }
 
 pub fn numbered_name(name: &str, n: usize) -> String {
-    let ext = note_extension(name).unwrap_or("");
-    let stem = &name[..name.len() - ext.len()];
-    format!("{stem} ({n}){ext}")
+    let (title, ext) = title_and_extension(name);
+    format!("{title} ({n}){ext}")
 }
 
 pub(super) fn is_reserved_windows_stem(stem: &str) -> bool {
@@ -190,42 +210,11 @@ pub fn file_matches(title: &str, file_name: &str) -> bool {
         && safe_base(title, base_units).to_lowercase() == base
 }
 
-pub(super) fn is_md_punct(c: char) -> bool {
+pub(crate) fn is_md_punct(c: char) -> bool {
     matches!(
         c,
         '!'..='/' | ':'..='@' | '['..='`' | '{'..='~'
     )
-}
-
-pub(crate) fn unescape_md_punct(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                if is_md_punct(next) {
-                    out.push(next);
-                    chars.next();
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn strip_frontmatter_lines<'a>(lines: &[&'a str]) -> usize {
-    if lines.len() < 3 || lines[0].trim_end_matches([' ', '\t']) != "---" {
-        return 0;
-    }
-    for (i, line) in lines.iter().enumerate().skip(2) {
-        let t = line.trim_end_matches([' ', '\t']);
-        if t == "---" || t == "..." {
-            return i + 1;
-        }
-    }
-    0
 }
 
 pub(super) fn is_not_setext_start(line: &str) -> bool {
@@ -296,8 +285,8 @@ pub fn plain_title(raw: &str) -> String {
 
 pub fn leading_heading(text: &str) -> Option<LeadingHeading> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let mut i = strip_frontmatter_lines(&lines);
+    let lines = crate::properties::split_lines(body);
+    let mut i = front_lines(text);
     while i < lines.len() && lines[i].trim().is_empty() {
         i += 1;
     }
@@ -332,7 +321,7 @@ pub fn leading_heading(text: &str) -> Option<LeadingHeading> {
 }
 
 pub fn heading_text(name: &str) -> String {
-    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = crate::index_list::collapse_whitespace(name);
     let trimmed = collapsed.trim();
     let hash_count = trimmed.bytes().rev().take_while(|&b| b == b'#').count();
     if hash_count > 0 {
@@ -474,8 +463,8 @@ pub(super) fn yaml_value(value: &str) -> String {
 
 pub fn front_title(text: &str) -> Option<FrontTitle> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let close = strip_frontmatter_lines(&lines);
+    let lines = crate::properties::split_lines(body);
+    let close = front_lines(text);
     if close == 0 {
         return None;
     }
@@ -543,13 +532,12 @@ pub fn set_note_name(
     title: Option<&str>,
     insert: bool,
 ) -> Option<String> {
+    change_lines(text, |text| set_name_in_lines(text, heading, title, insert))
+}
+
+fn set_name_in_lines(text: &str, heading: Option<&str>, title: Option<&str>, insert: bool) -> Option<String> {
     let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
-    let body = &text[bom.len()..];
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect();
+    let mut lines: Vec<String> = text[bom.len()..].split('\n').map(str::to_string).collect();
 
     if let Some(h) = heading {
         let written = heading_text(h);
@@ -567,8 +555,7 @@ pub fn set_note_name(
                 }
             }
         } else if insert && !written.is_empty() {
-            let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
-            let at = strip_frontmatter_lines(&line_refs);
+            let at = front_lines(&body_lf);
             let mut add = vec![format!("# {written}")];
             if at < lines.len() && lines[at..].iter().any(|l| !l.trim().is_empty()) {
                 add.push(String::new());
@@ -589,6 +576,5 @@ pub fn set_note_name(
         }
     }
 
-    let out = format!("{bom}{}", lines.join(eol));
-    (out != text).then_some(out)
+    Some(format!("{bom}{}", lines.join("\n")))
 }

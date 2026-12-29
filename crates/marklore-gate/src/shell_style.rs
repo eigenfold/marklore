@@ -393,6 +393,9 @@ pub(crate) mod layout {
     pub const SETTINGS_SIDEBAR_W: f32 = 168.0;
     pub const SETTINGS_SIDEBAR_NARROW_W: f32 = 128.0;
     pub const SETTINGS_CONTROL_W: f32 = 224.0;
+    pub const SETTINGS_PREVIEW_H: f32 = 192.0;
+    pub const NOTE_PAD_X: f32 = super::space::S6;
+    pub const NOTE_MIN_COL_W: f32 = 120.0;
     pub const DIALOG_W: f32 = 440.0;
     pub const SPLIT_DIVIDER_W: f32 = 5.0;
 
@@ -456,6 +459,16 @@ pub(crate) fn left_toggle_clearance(count: usize, ui: UiScale) -> f32 {
 
 pub(crate) fn right_toggle_clearance(count: usize, ui: UiScale) -> f32 {
     toggle_clearance(true, count, ui)
+}
+
+/// The pieces a panel's title is drawn in, `UiScale::header_tracking` apart: the
+/// letters of a Chinese title, an English one whole.
+pub(crate) fn header_pieces(title: &str) -> Vec<String> {
+    if marklore_core::i18n::is_en() {
+        vec![title.to_string()]
+    } else {
+        title.chars().map(|c| c.to_string()).collect()
+    }
 }
 
 pub(crate) fn sidebar_header_insets(right_side: bool, toggle_count: usize, ui: UiScale) -> (f32, f32) {
@@ -938,6 +951,8 @@ pub(super) mod breadcrumb {
     pub const MENU_MAX_W: f32 = 300.;
     pub const MENU_MAX_H: f32 = 360.;
     pub const CLOSE_GRACE_MS: u64 = super::motion::SLOW_MS;
+    pub const BTN_OPACITY: f32 = 0.72;
+    pub const STATIC_OPACITY: f32 = 0.52;
     #[allow(dead_code)]
     pub const MENU_ICON: f32 = 13.;
 }

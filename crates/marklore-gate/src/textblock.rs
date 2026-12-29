@@ -55,6 +55,10 @@ pub struct TextStyle {
     pub cjk: SharedString,
     /// Display scale factor used when resolving `auto` optical weights.
     pub dpr: f32,
+    /// How much smaller than itself the page is drawn: 1, except in the picture on a
+    /// settings page (`settings_ui/preview.rs`). `size` is scaled already; sizes in pixels take it from here,
+    /// where they are defined, for measuring and drawing alike. Only a line of 1 px stays 1 px: a thinner one is not drawn evenly.
+    pub page_scale: f32,
 }
 
 impl TextStyle {
@@ -2347,6 +2351,7 @@ fn cached_layout(
         note: ctx.note_path.clone(),
         library: ctx.library_root.clone(),
         row: ctx.block_ix,
+        page_scale: style.page_scale.to_bits(),
         preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(&ctx.layout.as_ref()?.line))
             .map(|(left, pair)| (left, pair.map(f32::to_bits))),
     });
@@ -2507,7 +2512,7 @@ impl Element for TextBlock {
         for hb in link_hitboxes {
             window.set_cursor_style(CursorStyle::PointingHand, hb);
         }
-        let (paint_rev, active, focus, caret_at, selected, same_block_sel, any_sel, dragging, has_pin, read_only, is_read, upstream, reveal, zoom_pin, list, smooth_scroll, find_hits, bar_bounds, ctx_bounds, link_box_bounds, bubble_bounds, color_picker_bounds, has_dialog, has_marks, mark_popup, whole_note, has_img_frame, editing_formula) = {
+        let (paint_rev, active, focus, caret_at, selected, same_block_sel, any_sel, read_only, is_read, upstream, zoom_pin, list, smooth_scroll, find_hits, bar_bounds, ctx_bounds, link_box_bounds, bubble_bounds, color_picker_bounds, has_dialog, has_marks, mark_popup, whole_note, has_img_frame, editing_formula) = {
             let ed = self.editor.read(cx);
             (
                 ed.doc_rev(),
@@ -2519,12 +2524,9 @@ impl Element for TextBlock {
                     r.start.path == self.path && r.end.path == self.path && !r.start_before && !r.end_after
                 }),
                 crate::quoteedit::hides_text_caret(ed),
-                ed.dragging,
-                ed.has_pending_pin(),
                 !ed.editable || (ed.caret.path == self.path && ed.raw_html_slot_cached(&self.path).is_some()),
                 ed.modes.is_read(),
                 ed.upstream,
-                ed.reveal,
                 ed.zoom_pin,
                 ed.list.clone(),
                 ed.smooth_scroll.clone(),
@@ -2542,62 +2544,23 @@ impl Element for TextBlock {
                 ed.math_pop.is_some(),
             )
         };
-        if active {
-            if let Some(target_rel) = zoom_pin {
-                let c = layout.caret_rect(caret_at, upstream);
-                let caret_y = bounds.origin.y + c.origin.y;
-                let view = list.viewport_bounds();
-                if view.size.height > px(0.0) {
-                    let diff = (caret_y - view.origin.y) - target_rel;
-                    if f32::from(diff).abs() > 1.0 {
-                        list.scroll_by(diff);
-                        smooth_scroll.request_reveal_frame(window);
-                    }
-                }
-                self.editor.update(cx, |e, _| {
-                    e.zoom_pin = None;
-                    e.reveal = 0;
-                });
-            } else if reveal > 0 {
-                if dragging {
-                    self.editor.update(cx, |e, _| e.reveal = 0);
-                } else if !has_pin {
-                    // Scroll just enough to show the caret's line (revealing the
-                    // whole block would jump to the top of a long paragraph).
-                    let c = layout.caret_rect(caret_at, upstream);
-                    let (top, bottom) = (bounds.origin.y + c.origin.y, bounds.origin.y + c.origin.y + c.size.height);
-                    let view = list.viewport_bounds();
-                    let margin = px(f32::from(self.style.size) * 0.75);
-                    if view.size.height > px(0.0) {
-                        let shift = crate::smooth_scroll::bring_into_view_shift(
-                            top,
-                            bottom,
-                            (view.top() + self.editor.read(cx).toolbar_cover()).min(view.bottom()),
-                            view.bottom(),
-                            margin,
-                        );
-                        if shift != px(0.0) {
-                            crate::trace::count_scroll_adjust();
-                            let jump = f32::from(shift);
-                            if cx.reduce_motion() {
-                                list.scroll_by(shift);
-                                smooth_scroll.request_reveal_frame(window);
-                            } else if jump.abs() > f32::from(view.size.height) * 0.75 {
-                                smooth_scroll.scroll_by_reveal(jump, window, cx);
-                            } else {
-                                // The caret stepped past the edge: follow it
-                                // smoothly over a few frames.
-                                smooth_scroll.scroll_by_caret(jump, window, cx);
-                            }
-                        }
-                    }
-                    let ed = self.editor.read(cx);
-                    if crate::rawdraw::hscroll::reveal_caret(ed, &self.path, bounds.origin.x, &c, selected.as_ref(), &layout) {
-                        smooth_scroll.request_reveal_frame(window);
-                    }
-                    self.editor.update(cx, |e, _| e.reveal = 0);
+        if active
+            && let Some(target_rel) = zoom_pin
+        {
+            let c = layout.caret_rect(caret_at, upstream);
+            let caret_y = bounds.origin.y + c.origin.y;
+            let view = list.viewport_bounds();
+            if view.size.height > px(0.0) {
+                let diff = (caret_y - view.origin.y) - target_rel;
+                if f32::from(diff).abs() > 1.0 {
+                    list.scroll_by(diff);
+                    smooth_scroll.request_reveal_frame(window);
                 }
             }
+            self.editor.update(cx, |e, _| {
+                e.zoom_pin = None;
+                e.reveal = 0;
+            });
         }
         layout.paint_backgrounds(bounds.origin, layout.width, TextAlign::Left, window, cx);
         let mark_hits = if has_marks {
@@ -2736,41 +2699,64 @@ impl Element for TextBlock {
         }
         let (editor, path, lay) = (self.editor.clone(), self.path.clone(), layout.clone());
         if let Some(hits) = mark_hits.filter(|hits| !hits.is_empty() && !has_dialog) {
-            let editor = editor.clone();
-            let path = path.clone();
-            let lay = lay.clone();
-            let mark_popup = mark_popup.clone();
-            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left
-                    || ev.modifiers.shift || ev.modifiers.control || ev.modifiers.alt || ev.modifiers.platform
-                    || !editor.read(cx).takes_press_at(ev.position, window)
-                    || mark_popup.get().is_some_and(|b| b.contains(&ev.position))
-                {
-                    return;
-                }
-                editor.update(cx, |e, _| e.sync_cached_hit_positions());
-                let Some(live_bounds) = editor.read(cx).painted.get(&path).map(|(b, _)| *b) else {
-                    return;
-                };
-                if lay.link_at(ev.position - live_bounds.origin).is_some() {
-                    return;
-                }
-                let dy = live_bounds.origin.y - bounds.origin.y;
-                let hit_pos = point(ev.position.x, ev.position.y - dy);
-                if let Some((_, id)) = hits.iter().find(|(hit, _)| hit.contains(&hit_pos)) {
+            let hit_mark = {
+                let (editor, path, lay, mark_popup) =
+                    (editor.clone(), path.clone(), lay.clone(), mark_popup.clone());
+                std::rc::Rc::new(move |hits: &[(Bounds<Pixels>, String)], pos: Point<Pixels>, window: &Window, cx: &mut App| {
                     let ed = editor.read(cx);
-                    if !ed.preview_hit_is_stale(paint_rev)
-                        && !ed.table_hides(&path, ev.position)
-                        && ed.caret.path == path
-                        && ed.sel().is_none()
-                        && ed.cells.sel.is_none()
-                        && !ed.shell_modal_open
+                    if !ed.takes_press_at(pos, window)
+                        || mark_popup.get().is_some_and(|b| b.contains(&pos))
                     {
-                        let shell = ed.ai_marks.shell.clone();
-                        crate::aimarks::EditorMarks::open(shell, id.clone(), window, cx);
+                        return None;
                     }
-                }
-            });
+                    editor.update(cx, |e, _| e.sync_cached_hit_positions());
+                    let ed = editor.read(cx);
+                    let live_bounds = ed.painted.get(&path).map(|(b, _)| *b)?;
+                    if ed.preview_hit_is_stale(paint_rev)
+                        || ed.table_hides(&path, pos)
+                        || ed.code_hides(&path, pos)
+                        || lay.link_at(pos - live_bounds.origin).is_some()
+                    {
+                        return None;
+                    }
+                    let hit_pos = pos - (live_bounds.origin - bounds.origin);
+                    hits.iter().find(|(hit, _)| hit.contains(&hit_pos)).map(|(_, id)| id.clone())
+                })
+            };
+            {
+                let (editor, hits, hit_mark) = (editor.clone(), hits.clone(), std::rc::Rc::clone(&hit_mark));
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left
+                        || ev.modifiers.shift || ev.modifiers.control || ev.modifiers.alt || ev.modifiers.platform
+                    {
+                        return;
+                    }
+                    if let Some(id) = hit_mark(&hits, ev.position, window, cx) {
+                        *editor.read(cx).drag_state().pressed_mark.borrow_mut() = Some(id);
+                    }
+                });
+            }
+            {
+                let (editor, hits, hit_mark) = (editor.clone(), hits, hit_mark);
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left
+                        || ev.modifiers.shift || ev.modifiers.control || ev.modifiers.alt || ev.modifiers.platform
+                    {
+                        return;
+                    }
+                    if let Some(id) = hit_mark(&hits, ev.position, window, cx) {
+                        let ed = editor.read(cx);
+                        let matched = ed.drag_state().pressed_mark.borrow().as_deref() == Some(id.as_str());
+                        if matched {
+                            *ed.drag_state().pressed_mark.borrow_mut() = None;
+                            if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.shell_modal_open {
+                                let shell = ed.ai_marks.shell.clone();
+                                crate::aimarks::EditorMarks::open(shell, id, window, cx);
+                            }
+                        }
+                    }
+                });
+            }
         }
         {
             let (editor, path, lay) = (editor.clone(), path.clone(), lay.clone());
@@ -2921,6 +2907,7 @@ mod tests {
             line_height: 1.8,
             cjk: SharedString::from("Microsoft YaHei"),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         let (sz, px_pad, py_pad) = inline_code_metrics(&style);
         assert!((f32::from(sz) - 16.0 * 0.88).abs() < 1e-4);
@@ -2945,6 +2932,7 @@ mod tests {
             line_height: 1.8,
             cjk: SharedString::from("Microsoft YaHei"),
             dpr: 1.0,
+            page_scale: 1.0,
         };
         assert_eq!(style.heading_for_cfg(1, &cfg).font.weight, gpui::FontWeight(650.0));
         style.dpr = 1.5;
@@ -3047,6 +3035,7 @@ mod tests {
             line_height: 1.7,
             cjk: SharedString::from(crate::fonts::SERIF_LATIN),
             dpr: 2.0,
+            page_scale: 1.0,
         };
         style.font.weight = auto.body_font_weight_px(2.0);
         let flat = Flat::from_inlines(&[Inline::Text { text: "bold".into(), marks: marklore_core::Marks { strong: true, ..Default::default() } }]);

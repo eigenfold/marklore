@@ -25,7 +25,7 @@ use gpui::{AnyElement, App, Bounds, Context, Entity, KeyBinding, MouseButton, Pi
 use gpui::PathPromptOptions;
 use marklore_core::backlinks::same_path;
 use marklore_core::i18n::{lookup_en, t, tf};
-use marklore_core::treeops;
+use marklore_core::treeops::{self, CaseTwins};
 
 use crate::editor::{Editor, OpenDisposition, OpenTarget};
 use crate::icons::{self, Icon};
@@ -270,14 +270,14 @@ impl Recent {
 
     /// Notes renamed or moved in Marklore keep their place, under the new
     /// path (`[[old, new]]` of notes or folders). Returns whether it changed.
-    pub fn rename(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+    pub fn rename(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins) -> bool {
         let moves: Vec<(String, String)> = moves
             .iter()
             .map(|(a, b)| (plain_path(a).to_string_lossy().into_owned(), plain_path(b).to_string_lossy().into_owned()))
             .collect();
         let mut next: Vec<PathBuf> = Vec::new();
         for p in &self.entries {
-            let moved = PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), &moves));
+            let moved = PathBuf::from(twins.moved_path(&p.to_string_lossy(), &moves));
             if !next.iter().any(|e| Self::same(e, &moved)) {
                 next.push(moved);
             }
@@ -287,11 +287,11 @@ impl Recent {
         changed
     }
 
-    /// Notes (or folders of them) gone to the Recycle Bin.
-    pub fn remove_under(&mut self, gone: &Path) -> bool {
+    /// Notes (or folders of them) gone to the Recycle Bin, `twins` beside them.
+    pub fn remove_under(&mut self, gone: &Path, twins: &CaseTwins) -> bool {
         let gone = plain_path(gone).to_string_lossy().into_owned();
         let before = self.entries.len();
-        self.entries.retain(|p| !treeops::is_under(&p.to_string_lossy(), &gone));
+        self.entries.retain(|p| !twins.under(&p.to_string_lossy(), &gone));
         self.entries.len() != before
     }
 
@@ -408,38 +408,41 @@ impl Shell {
         self.save_recent(cx);
     }
 
-    pub(crate) fn recent_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut App) {
-        if self.recent.rename(moves) {
+    pub(crate) fn recent_moved(&mut self, moves: &[(PathBuf, PathBuf)], twins: &CaseTwins, cx: &mut App) {
+        if self.recent.rename(moves, twins) {
             self.save_recent(cx);
         }
     }
 
-    pub(crate) fn recent_trashed(&mut self, gone: &Path, cx: &mut App) {
-        if self.recent.remove_under(gone) {
+    pub(crate) fn recent_trashed(&mut self, gone: &Path, twins: &CaseTwins, cx: &mut App) {
+        if self.recent.remove_under(gone, twins) {
             self.save_recent(cx);
         }
     }
 
-    /// Whether a tab at or under `target` has unsaved changes, said in a
-    /// toast: such a note does not go to the Recycle Bin.
-    pub(crate) fn changes_keep_from_trash(&mut self, target: &Path, cx: &mut Context<Self>) -> bool {
-        let target = target.to_string_lossy();
-        let changed =
-            self.tabs.iter().find(|tab| treeops::is_under(&tab.path.to_string_lossy(), &target) && tab.has_changes(cx));
-        let Some(tab) = changed else { return false };
+    /// Whether a tab of a note that `goes` to the Recycle Bin has unsaved
+    /// changes, said in a toast: such a note does not go there.
+    pub(crate) fn changes_keep_from_trash(&mut self, goes: impl Fn(&Path) -> bool, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.iter().find(|tab| goes(&tab.path) && tab.has_changes(cx)) else { return false };
         let tab_name = tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.show_toast(tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name), false, cx);
         true
     }
 
-    /// `target` went to the Recycle Bin: its tabs close, except one changed
-    /// while it was moved, whose text is nowhere else. The keys stay where they
-    /// are unless that place closes too.
-    pub(crate) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
+    /// `target` went to the Recycle Bin, `twins` beside it: its tabs close,
+    /// except one changed while it was moved, whose text is nowhere else. The
+    /// keys stay where they are unless that place closes too.
+    pub(crate) fn close_trashed_tabs(
+        &mut self,
+        target: &Path,
+        twins: &CaseTwins,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, twins, cx));
         let target_str = target.to_string_lossy();
         let gone = |tab: &&crate::tabs::Tab| {
-            !tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)
+            !tab.is_start() && twins.under(&tab.path.to_string_lossy(), &target_str)
         };
         let ids: Vec<_> = self.tabs.iter().rev().filter(gone).map(|tab| tab.id).collect();
         let held = window.focused(cx).filter(|field| {
@@ -476,7 +479,7 @@ impl Shell {
         }
         let kept: Vec<_> = self.tabs.iter().filter_map(|tab| tab.nav_target(cx)).collect();
         self.nav_history.remove_where(|note| {
-            note.path().is_some_and(|path| treeops::is_under(&path.to_string_lossy(), &target_str)) && !kept.contains(note)
+            note.path().is_some_and(|path| twins.under(&path.to_string_lossy(), &target_str)) && !kept.contains(note)
         });
         self.follow_disk(cx);
     }
@@ -777,7 +780,7 @@ impl Shell {
             self.make_editor_tab(page.path, ed, false, cx)
         };
         if let (Some(anchor), Some(ed)) = (&anchor, tab.editor()) {
-            ed.update(cx, |ed, _| ed.set_pending_heading(anchor.clone()));
+            ed.update(cx, |ed, _| ed.queue_pending_anchor(anchor.clone()));
         }
         let id = self.place_tab(tab, gives_way, opener, window, cx);
         if anchor.is_some() && self.active_tab().is_some_and(|tab| tab.id == id) {
@@ -1054,7 +1057,7 @@ impl Shell {
             let ed = from.read(cx);
             (ed.body_size, ed.style.size)
         };
-        self.style.size = size;
+        self.update_note_style(cx, |style, _| style.size = size);
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
             ed.update(cx, |ed, cx| ed.take_body_size(body_size, cx));
         }
@@ -1066,7 +1069,7 @@ impl Shell {
         let path = self.active.and_then(|i| self.tabs.get(i))
             .filter(|t| t.is_note_tab() && !t.untitled).map(|t| t.path.as_path());
         if !tree.follow_outside(path, cx) {
-            tree.refresh_all(&[], cx);
+            tree.refresh_all(cx);
         }
         if let Some(path) = path { tree.reveal(path, cx); }
         self.save_library_roots(cx);
@@ -1161,7 +1164,7 @@ impl Shell {
     pub(crate) fn finish_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.request_window_close(window, cx) {
             self.finish_window_close(window, cx);
-        } else if self.disk.quit_prompt.is_none() {
+        } else if !self.asks_to_close_window() {
             self.cancel_save_close(true);
         }
     }
@@ -1236,6 +1239,91 @@ impl Shell {
             s.enqueue_save_as_to(ix, &chosen, overwrite, after, w, cx);
             cx.notify();
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_save_as_other(
+        &mut self,
+        editor_id: gpui::EntityId,
+        target: PathBuf,
+        folder: PathBuf,
+        root: Option<PathBuf>,
+        text: String,
+        wrote_disk: bool,
+        saved_id: Option<marklore_core::treeops::FileIdentity>,
+        after: Option<crate::shell::AfterClose>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, bool)> {
+        let cur_ix = self.index_of(editor_id)?;
+        let ed = self.tabs[cur_ix].editor().cloned()?;
+        let old_path = self.tabs[cur_ix].path.clone();
+        let notify_created = |shell: &mut Self, target: &Path, folder: PathBuf, root: &Option<PathBuf>, text: &str, cx: &mut Context<Self>| {
+            if let Some(lib) = shell
+                .library_index
+                .clone()
+                .filter(|_| root.is_some() && crate::treedialogs::should_index_saved_file(target))
+            {
+                lib.update(cx, |l, cx| l.on_file_created(target, text, cx));
+            }
+            if let Some(tree) = shell.tree.as_mut() {
+                tree.relist(Some(vec![folder]), cx);
+            }
+            shell.recent_add(target, cx);
+        };
+        if target != old_path && ed.read(cx).has_unfinished_index_title() {
+            notify_created(self, &target, folder, &root, &text, cx);
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.show_toast(
+                marklore_core::i18n::tf!("已另存副本“{}”；原页的标题尚未写入。", name),
+                false,
+                cx,
+            );
+            return Some((cur_ix, false));
+        }
+        let was_untitled = self.tabs[cur_ix].untitled;
+        let was_shown = self.tabs[cur_ix].nav_target(cx);
+        if matches!(after, Some(crate::shell::AfterClose::Window)) {
+            self.clear_closing_draft(&old_path, was_untitled);
+        }
+        self.tabs[cur_ix].path = target.clone();
+        self.tabs[cur_ix].untitled = false;
+        self.tabs[cur_ix].invalidate_index_heading();
+        let switched_diff = ed.update(cx, |e, cx| {
+            if after.is_some() {
+                e.commit_pending_edits(window, cx);
+            }
+            let was_diff = e.is_diff();
+            e.set_file_path_with_root(target.clone(), root.clone(), cx);
+            if target != old_path {
+                // A copy of an index page: the pages stay the index's own.
+                e.undo.forget_index_effects();
+                if let Some(ix) = &mut e.index_view {
+                    ix.on_document_replaced();
+                }
+            }
+            let switched = was_diff != e.is_diff();
+            e.apply_save_result(&text, wrote_disk.then_some(saved_id.clone()), cx);
+            switched
+        });
+        self.follow_new_target(cur_ix, was_shown, cx);
+        self.tabs[cur_ix].sync_index_heading(cx);
+        self.attach_missing_library_index(&ed, cx);
+        if switched_diff && after.is_none() {
+            self.restore_focus(window, cx);
+        }
+        self.disk.forget(editor_id);
+        notify_created(self, &target, folder, &root, &text, cx);
+        self.follow_active_tree(cx);
+        if let Some(tree) = self.tree.as_mut() {
+            tree.reveal(&target, cx);
+        }
+        self.follow_disk(cx);
+        let draft_unchanged = ed.read(cx).is_all_in(&text);
+        Some((cur_ix, draft_unchanged))
     }
 
     /// Header slot (Marklore title, action row, recent notes, and library label)
@@ -2184,10 +2272,11 @@ mod tests {
         for s in [r"D:\lib\a.md", r"D:\lib\Sub\b.md", r"D:\other\c.md"] {
             r.add(&p(s));
         }
-        assert!(r.rename(&[(p(r"\\?\D:\lib\Sub"), p(r"\\?\D:\lib\Moved"))]));
+        let alone = CaseTwins::read::<&Path>([]);
+        assert!(r.rename(&[(p(r"\\?\D:\lib\Sub"), p(r"\\?\D:\lib\Moved"))], &alone));
         assert!(r.entries.contains(&p(r"D:\lib\Moved\b.md")));
-        assert!(!r.rename(&[(p(r"D:\none.md"), p(r"D:\x.md"))]));
-        assert!(r.remove_under(&p(r"D:\lib")));
+        assert!(!r.rename(&[(p(r"D:\none.md"), p(r"D:\x.md"))], &alone));
+        assert!(r.remove_under(&p(r"D:\lib"), &alone));
         assert_eq!(r.entries, vec![p(r"D:\other\c.md")]);
         assert!(r.retain_present(|_| false));
         assert!(r.entries.is_empty());
@@ -2207,9 +2296,10 @@ mod tests {
         assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
         r.add(&p(r"\\?\UNC\srv\share\a.md"));
         assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
-        assert!(r.rename(&[(p(r"\\?\UNC\srv\share\a.md"), p(r"\\?\UNC\srv\share\sub\a.md"))]));
+        let alone = CaseTwins::read::<&Path>([]);
+        assert!(r.rename(&[(p(r"\\?\UNC\srv\share\a.md"), p(r"\\?\UNC\srv\share\sub\a.md"))], &alone));
         assert_eq!(r.entries[0], p(r"\\srv\share\sub\a.md"));
-        assert!(r.remove_under(&p(r"\\?\UNC\srv\share\sub")));
+        assert!(r.remove_under(&p(r"\\?\UNC\srv\share\sub"), &alone));
         assert_eq!(r.entries, vec![p(r"D:\b.md")]);
     }
 
@@ -2452,7 +2542,7 @@ mod tests {
                     let mut roots = crate::settings::LibraryRoots::default();
                     roots.add(lib);
                     let mut tree = crate::tree::Tree::new(roots, cx);
-                    tree.refresh_all(&[], cx);
+                    tree.refresh_all(cx);
                     s.tree = Some(tree);
                     s
                 });
@@ -2566,7 +2656,7 @@ mod tests {
                 std::fs::rename(&from, &to).unwrap();
                 let moves = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
                 self.act(|s, _, cx| {
-                    crate::treedialogs::remap_tabs_for_moves(s, &moves, &Default::default(), &Default::default(), cx);
+                    crate::treedialogs::remap_tabs_for_moves(s, &moves, &CaseTwins::read(moves.iter().map(|(from, _)| from)), &Default::default(), cx);
                 });
             }
 
@@ -2706,7 +2796,7 @@ mod tests {
             assert_eq!(desk.strip(), "a2 *new b");
             desk.act(|s, w, cx| s.travel_history(-1, w, cx));
             assert_eq!(desk.strip(), "*a2 new b");
-            desk.act(|s, w, cx| s.close_trashed_tabs(&new, w, cx));
+            desk.act(|s, w, cx| s.close_trashed_tabs(&new, &CaseTwins::read([&new]), w, cx));
             desk.act(|s, w, cx| s.travel_history(1, w, cx));
             assert_eq!(desk.strip(), "a2 *b");
         }
@@ -2870,7 +2960,7 @@ mod tests {
             desk.tree("c.md", Press::Plain);
             assert_eq!(desk.strip(), "*c");
             let gone = desk.path("sub/a2.md");
-            desk.act(|s, w, cx| s.close_trashed_tabs(&gone, w, cx));
+            desk.act(|s, w, cx| s.close_trashed_tabs(&gone, &CaseTwins::read([&gone]), w, cx));
             assert!(!desk.with(|s, _, cx| s.can_navigate(-1, cx)));
         }
 
@@ -3139,7 +3229,7 @@ mod tests {
                     Change { path: old.clone(), action: Action::Removed },
                 ],
                 renames: vec![(a.clone(), old), (b, a)],
-                rescan: false,
+                ..Default::default()
             };
             desk.act(|s, w, cx| {
                 s.on_disk_batch(batch, w, cx);
@@ -3162,7 +3252,7 @@ mod tests {
             desk.tree("c.md", Press::Plain);
             assert_eq!(desk.strip(), "*c");
             assert!(desk.with(|s, _, _| s.disk.watches_folder(&outside)));
-            desk.act(|s, w, cx| s.close_trashed_tabs(&note, w, cx));
+            desk.act(|s, w, cx| s.close_trashed_tabs(&note, &CaseTwins::read([&note]), w, cx));
             assert!(!desk.with(|s, _, _| s.disk.watches_folder(&outside)));
         }
 

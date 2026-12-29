@@ -106,12 +106,7 @@ impl Server {
                 self.client = if name.is_null() || name == "" || name == false || name == 0 {
                     "unknown".into()
                 } else {
-                    String::from_utf16_lossy(
-                        &js_string(Some(name))
-                            .encode_utf16()
-                            .take(100)
-                            .collect::<Vec<_>>(),
-                    )
+                    crate::anchors::utf16_prefix(&js_string(Some(name)), 100).to_owned()
                 };
                 self.check_root();
                 if self.run.is_none() && self.session.is_none()
@@ -362,6 +357,32 @@ mod tests {
         } else {
             serde_json::from_str(text).unwrap()
         }
+    }
+
+    /// The names of `marklore-core`'s table of notes, as the AI's library lists and opens them.
+    #[test]
+    fn note_names() -> Result<()> {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/note-names.tsv");
+        let fixture = setup()?;
+        fs::create_dir(fixture.notes.join("Names"))?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        let mut walked = Vec::new();
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            fs::write(fixture.notes.join("Names").join(row[0]), "x\n")?;
+            let note = format!("Notes/Names/{}", row[0]);
+            let read = call(&mut ai, "read_note", json!({"note": note}));
+            assert_eq!(read["text"] == "x\n", row[2] == "yes", "{note}: {read}");
+            if row[2] == "yes" {
+                walked.push(note);
+            }
+        }
+        let listed = call(&mut ai, "list_notes", json!({"folder": "Notes/Names"}));
+        let mut listed: Vec<_> = listed["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+        listed.sort_unstable();
+        walked.sort_unstable();
+        assert_eq!(listed, walked);
+        Ok(())
     }
 
     #[test]
@@ -1170,7 +1191,7 @@ mod tests {
         let alpha = json!({"note": "Notes/Projects/Alpha.md"});
         let mut texts = Vec::new();
         let answer = crate::library::Access::by_choice_in_force(&fixture.store, |access| {
-            let read = tools::open_note(access, &alpha).map(|(_, content)| content.text);
+            let read = tools::open_note(access, &alpha).map(|(_, content)| content.prepared.into_text());
             texts.push(read.as_ref().ok().cloned());
             if texts.len() == 1 {
                 // The owner leaves the folder out after the note was read.
@@ -1187,7 +1208,7 @@ mod tests {
         let mut rounds = 0;
         let answer = crate::library::Access::by_choice_in_force(&fixture.store, |access| {
             rounds += 1;
-            let read = tools::open_note(access, &alpha).map(|(_, content)| content.text);
+            let read = tools::open_note(access, &alpha).map(|(_, content)| content.prepared.into_text());
             if rounds == 1 {
                 fixture.store.write_access(&json!({"libraries": [{"path": fixture.notes}]}))?;
             }
@@ -1320,7 +1341,7 @@ mod tests {
         assert!(access.content(&note).is_err());
         assert!(access.locate("Notes/Plan.md", true).is_err());
         let fresh = crate::library::Access::load(&fixture.store)?;
-        assert_eq!(fresh.content(&fresh.locate("Notes/Plan.md", true)?)?.text, "impostor\n");
+        assert_eq!(fresh.content(&fresh.locate("Notes/Plan.md", true)?)?.prepared.text(), "impostor\n");
         Ok(())
     }
 

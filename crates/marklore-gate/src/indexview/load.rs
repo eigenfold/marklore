@@ -1,12 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::App;
 use gpui::Context;
-use marklore_core::index_list::{self, IndexScan};
+use marklore_core::index_list::{self, FolderNames, IndexScan};
 use marklore_core::treeops;
 
 use crate::backlinks::{LibraryChange, LibraryChanges};
@@ -47,7 +46,7 @@ pub(super) fn visible_scan_excerpt_targets(
         }
         let title = if is_folder {
             let fname = entry.name.as_deref().unwrap_or("");
-            folder_entry_row_title(&entry.label, fname, None, None)
+            folder_entry_row_title(&entry.title, fname, None)
         } else {
             title_of(entry.name.as_deref(), &entry.title)
         };
@@ -134,8 +133,7 @@ pub(super) fn should_present_prepared_snapshot(
 
 pub(super) fn scan_needs_sync_status_checks(scan: &IndexScan) -> bool {
     scan.entries.iter().any(|entry| {
-        let raw_target = index_list::link_target(&entry.href);
-        index_list::is_local_href(&raw_target)
+        index_list::is_local_href(&entry.href)
             && (explicit_folder_index_name(&entry.href).is_some() || entry.name.is_none())
     })
 }
@@ -145,33 +143,21 @@ pub(super) fn scan_has_open_subfolders(
     children: &[FolderChild],
     folded: &HashSet<String>,
 ) -> bool {
-    let by_name: HashMap<String, &FolderChild> = children
-        .iter()
-        .map(|c| (c.name.to_lowercase(), c))
-        .collect();
+    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
+    let child_of = |name: &str| names.find(name).map(|i| &children[i]);
     let root_count = scan.entries.len();
     for entry in &scan.entries {
-        let raw_target = index_list::link_target(&entry.href);
-        if !index_list::is_local_href(&raw_target) {
-            continue;
-        }
-        let child = entry
-            .name
-            .as_deref()
-            .and_then(|n| by_name.get(&n.to_lowercase()).copied());
-        let is_folder = index_list::folder_entry(&entry.href, |n| {
-            by_name.get(&n.to_lowercase()).is_some_and(|c| c.directory)
-        });
+        let child = entry.name.as_deref().and_then(child_of);
+        let is_folder = index_list::folder_entry(&entry.href, |n| child_of(n).is_some_and(|c| c.directory));
         if !is_folder || child.is_none() {
             continue;
         }
         let level = 1 + entry.depth;
         let fname = child.map(|c| c.name.as_str()).unwrap_or("");
         let title = folder_entry_row_title(
-            &entry.label,
+            &entry.title,
             fname,
             child.and_then(|c| c.title.as_deref()),
-            None,
         );
         let f_key = fold_key_for(entry.name.as_deref(), &entry.href, &title, "");
         let default_closed = entry_default_closed(root_count, level, false, true);
@@ -204,14 +190,9 @@ pub(super) fn visible_own_excerpt_targets_cold(
 }
 
 pub(super) fn read_note_meta(path: &Path, need_excerpt: bool) -> (Option<String>, Option<String>, Option<String>) {
-    let mut buf = Vec::new();
-    let Ok(f) = File::open(path) else {
+    let Ok(text) = marklore_core::library::read_text_head(path, READ_BYTES_LIMIT) else {
         return (None, None, None);
     };
-    if f.take(READ_BYTES_LIMIT).read_to_end(&mut buf).is_err() {
-        return (None, None, None);
-    }
-    let text = String::from_utf8_lossy(&buf);
     // The leading heading only (`files.mjs` `headingOf`); a YAML `title:` is no row title.
     let heading = treeops::leading_heading(&text).map(|h| h.title);
     let excerpt = need_excerpt.then(|| index_list::note_excerpt(&text, heading.as_deref().unwrap_or("")));
@@ -300,7 +281,7 @@ pub(super) fn list_folder_sync(
     let index_text = index_path.as_ref().and_then(|p| {
         open_index_texts
             .and_then(|m| m.get(&path_lower(p)).cloned())
-            .or_else(|| fs::read_to_string(p).ok())
+            .or_else(|| marklore_core::library::read_text_capped(p).ok())
     });
     let sub_excerpt_names = if include_index && excerpt_names.is_none() {
         index_text.as_deref().map(|txt| {
@@ -359,7 +340,7 @@ pub(super) fn list_folder_sync(
                 excerpt: None,
                 page_count,
             });
-        } else if meta.is_file() && index_list::is_note_name(&name) {
+        } else if meta.is_file() && treeops::is_markdown_path(&name) {
             let lower = name.to_lowercase();
             let need_meta = read_meta_names.is_none_or(|set| set.contains(&lower));
             let need_excerpt = need_meta
@@ -401,42 +382,15 @@ pub(super) fn list_folder_sync(
 /// shows the entry text; everywhere else the folder goes by
 /// [`folder_display_name`].
 pub(super) fn folder_entry_row_title(
-    entry_label: &str,
+    entry_title: &str,
     folder_name: &str,
     index_heading: Option<&str>,
-    index_text: Option<&str>,
 ) -> String {
-    let written = index_list::unescape_label(entry_label);
-    let written = written.trim();
-    if !written.is_empty() {
-        return written.to_string();
+    if let Some(written) = index_list::writable_title(entry_title) {
+        return written;
     }
-    folder_display_name(folder_name, index_heading, index_text)
+    folder_display_name(folder_name, None, index_heading)
 }
-
-/// A folder's display name: the `#` heading of its own index file
-/// (`index_heading`, else read from `index_text`), else its disk name.
-pub(super) fn folder_display_name(
-    folder_name: &str,
-    index_heading: Option<&str>,
-    index_text: Option<&str>,
-) -> String {
-    if let Some(h) = index_heading {
-        let t = h.trim();
-        if !t.is_empty() {
-            return t.to_string();
-        }
-    }
-    if let Some(txt) = index_text {
-        if let Some(h) = treeops::leading_heading(txt) {
-            if !h.title.is_empty() {
-                return h.title;
-            }
-        }
-    }
-    folder_name.to_string()
-}
-
 
 pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     let Some(folder_path) = this_ed.index_folder_path() else {
@@ -457,7 +411,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         (l.change_seq(), l.changes_since(seq))
     });
 
-    let (need_scan, scan_changed, mode_changed, fold_changed) = {
+    let (need_scan, scan_changed, mode_changed, fold_changed, nav_size_changed) = {
         let ix = this_ed.index_view.as_mut().unwrap();
         let rev_changed = ix.doc_rev != doc_rev;
         let structure_changed = !ix.list_initialized
@@ -466,28 +420,40 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         let scan_changed = structure_changed || (rev_changed && is_generated);
         let mode_changed = ix.mode_is_edit != is_edit;
         if !is_edit && ix.mode_is_edit {
-            ix.title_edit = None;
             ix.new_page = None;
             ix.drag = None;
         }
         if scan_changed {
-            ix.title_edit = None;
             ix.new_page = None;
             ix.close_relocate();
             ix.row_bounds.invalidate();
         } else if rev_changed {
             ix.doc_rev = doc_rev;
         }
-        if ix.layout.replace(layout).is_some_and(|before| before.nav_size != layout.nav_size) {
-            actions::size_name_inputs(ix, layout.ui, cx);
-        }
+        let nav_size_changed = ix
+            .layout
+            .replace(layout)
+            .is_some_and(|before| before.nav_size != layout.nav_size);
         let fold_changed = ix.last_fold_rev != fold_rev;
-        (scan_changed, scan_changed, mode_changed, fold_changed)
+        (scan_changed, scan_changed, mode_changed, fold_changed, nav_size_changed)
     };
+    if nav_size_changed {
+        actions::size_name_inputs(this_ed, layout.ui, cx);
+    }
 
     if need_scan {
-        let text = this_ed.note_text();
-        let scan = Rc::new(index_list::scan_index(&text));
+        // The rows show what is written, a title being typed stands in the row of its entry.
+        let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
+        if let Some(te) = this_ed.title_edit_mut() {
+            te.stand_at(te.place_in(&scan), &scan);
+        }
+        // Without its entry a field is there only for the words typed into it or a rename under way.
+        let drop_empty = this_ed
+            .title_edit()
+            .is_some_and(|te| !te.listed && !te.queued && !te.has_typed());
+        if drop_empty {
+            *this_ed.title_edit_slot() = None;
+        }
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;
@@ -538,7 +504,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                     if !c.directory {
                         return false;
                     }
-                    let title = folder_display_name(&c.name, c.title.as_deref(), None);
+                    let title = folder_display_name(&c.name, None, c.title.as_deref());
                     let fk = fold_key_for(
                         Some(&c.name),
                         &index_list::href_for(&c.name, true),
@@ -1153,6 +1119,7 @@ pub(super) fn start_folder_load(this_ed: &mut Editor, folder_path: PathBuf, cx: 
                         info.status = LoadStatus::Ready;
                         info.has_presented = true;
                         info.statuses.clear();
+                        info.resolved_targets.clear();
                         info.checking.clear();
                     }
                     Err(_) => {
@@ -1258,11 +1225,7 @@ pub(super) fn start_subfolder_load(this_ed: &mut Editor, folder_path: PathBuf, c
             if let Some(sub) = ix.subfolders.get_mut(&sub_key) {
                 match res {
                     Ok(listed) => {
-                        sub.by_name.clear();
-                        for (i, c) in listed.items.iter().enumerate() {
-                            sub.by_name.entry(c.name.to_lowercase()).or_insert(i);
-                        }
-                        sub.items = listed.items;
+                        sub.set_items(listed.items);
                         sub.index_path = listed.index_path;
                         sub.index_text = listed.index_text;
                         sub.seeded_tree_gen = None;
@@ -1349,27 +1312,22 @@ impl PrepOpenTabScope {
             scope: &mut PrepOpenTabScope,
         ) {
             let entry = &scan.entries[i];
-            let raw_target = index_list::link_target(&entry.href);
-            let is_local = index_list::is_local_href(&raw_target);
-            let is_folder_known = is_local
-                && index_list::folder_entry(&entry.href, |n| {
-                    cached_dirs.is_some_and(|dirs| dirs.contains(&n.to_lowercase()))
-                });
-            let could_be_folder = is_local
-                && index_list::folder_entry(&entry.href, |n| {
-                    cached_dirs.map_or_else(
-                        || !index_list::is_attachment(n) || open_index_dirs.contains(&n.to_lowercase()),
-                        |dirs| dirs.contains(&n.to_lowercase()),
-                    )
-                });
+            let is_folder_known = index_list::folder_entry(&entry.href, |n| {
+                cached_dirs.is_some_and(|dirs| dirs.contains(&n.to_lowercase()))
+            });
+            let could_be_folder = index_list::folder_entry(&entry.href, |n| {
+                cached_dirs.map_or_else(
+                    || !index_list::is_attachment(n) || open_index_dirs.contains(&n.to_lowercase()),
+                    |dirs| dirs.contains(&n.to_lowercase()),
+                )
+            });
             let level = 1 + entry.depth;
             let fname = entry.name.as_deref().unwrap_or("");
             let title = if could_be_folder {
                 folder_entry_row_title(
-                    &entry.label,
+                    &entry.title,
                     fname,
                     cached_titles.get(&fname.to_lowercase()).copied().flatten(),
-                    None,
                 )
             } else {
                 entry.title.clone()
@@ -1378,15 +1336,13 @@ impl PrepOpenTabScope {
             let default_closed =
                 entry_default_closed(scan.entries.len(), level, false, could_be_folder);
             let closed = is_entry_closed(folded, &f_key, default_closed);
-            if is_local {
-                if let Some(n) = entry.name.as_deref() {
-                    let lower = n.to_lowercase();
-                    if !is_folder_known && entry.rest.trim().is_empty() {
-                        scope.root_note_names.insert(lower.clone());
-                    }
-                    if could_be_folder && !closed {
-                        scope.open_root_subfolders.insert(lower);
-                    }
+            if let Some(n) = entry.name.as_deref() {
+                let lower = n.to_lowercase();
+                if !is_folder_known && entry.rest.trim().is_empty() {
+                    scope.root_note_names.insert(lower.clone());
+                }
+                if could_be_folder && !closed {
+                    scope.open_root_subfolders.insert(lower);
                 }
             }
             if closed {
@@ -1674,7 +1630,7 @@ pub(super) fn prepare_open_subfolders_bg(
             st.open_index_texts
                 .get(&path_lower(p))
                 .cloned()
-                .or_else(|| fs::read_to_string(p).ok())
+                .or_else(|| marklore_core::library::read_text_capped(p).ok())
         });
         let (wanted_excerpts, wanted_meta) = if let Some(txt) = index_text.as_deref() {
             let sub_scan = index_list::scan_index(txt);
@@ -1750,10 +1706,7 @@ pub(super) fn prepare_open_subfolders_bg(
             };
 
         let mut sub = SubfolderInfo::new(sub_dir);
-        for (k, c) in items.iter().enumerate() {
-            sub.by_name.entry(c.name.to_lowercase()).or_insert(k);
-        }
-        sub.items = items;
+        sub.set_items(items);
         sub.index_path = index_path;
         sub.index_text = index_text;
         sub.seeded_tree_gen = seeded_tree_gen;
@@ -1779,34 +1732,24 @@ pub(super) fn prepare_open_subfolders_bg(
             return;
         }
         let entry = &scan.entries[i];
-        let raw_target = index_list::link_target(&entry.href);
-        let is_local = index_list::is_local_href(&raw_target);
+        let is_local = index_list::is_local_href(&entry.href);
         let explicit_idx = explicit_folder_index_name(&entry.href);
         let child = if nested {
-            entry.name.as_deref().and_then(|n| {
-                sub_info.and_then(|s| {
-                    s.by_name
-                        .get(&n.to_lowercase())
-                        .and_then(|&k| s.items.get(k))
-                })
-            })
+            sub_info.and_then(|s| s.child(entry.name.as_deref()))
         } else {
             st.info.child(entry.name.as_deref())
         }
         .cloned();
 
-        let is_folder = is_local
-            && index_list::folder_entry(&entry.href, |n| {
-                if nested {
-                    sub_info
-                        .and_then(|s| s.by_name.get(&n.to_lowercase()).and_then(|&k| s.items.get(k)))
-                        .is_some_and(|c| c.directory)
-                } else {
-                    st.info.child(Some(n)).is_some_and(|c| c.directory)
-                }
-            });
+        let is_folder = index_list::folder_entry(&entry.href, |n| {
+            if nested {
+                sub_info.and_then(|s| s.child(Some(n))).is_some_and(|c| c.directory)
+            } else {
+                st.info.child(Some(n)).is_some_and(|c| c.directory)
+            }
+        });
 
-        let s_key = status_check_key(owner_folder, &raw_target);
+        let s_key = status_check_key(owner_folder, &entry.href);
         let status_missing = st.info.statuses.get(&s_key).copied() == Some(false);
         let missing = if !is_local {
             false
@@ -1834,10 +1777,9 @@ pub(super) fn prepare_open_subfolders_bg(
                 .or(entry.name.as_deref())
                 .unwrap_or("");
             folder_entry_row_title(
-                &entry.label,
+                &entry.title,
                 fname,
                 child.as_ref().and_then(|c| c.title.as_deref()),
-                None,
             )
         } else {
             child
@@ -1976,7 +1918,7 @@ pub(super) fn prepare_open_subfolders_bg(
                 continue;
             }
             let item_title =
-                folder_display_name(&item.name, item.title.as_deref(), None);
+                folder_display_name(&item.name, None, item.title.as_deref());
             let item_href = index_list::href_for(&item.name, true);
             let fk = fold_key_for(Some(&item.name), &item_href, &item_title, scope);
             let def_c = entry_default_closed(st.root_entry_count, level, nested, true);
@@ -2099,7 +2041,7 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
                             .as_deref()
                             .filter(|_| exists)
                             .and_then(|valid| checked_folder(&key, valid, is_file_only));
-                        (key, exists, via_link, linked)
+                        (key, valid, exists, via_link, linked)
                     })
                     .collect::<Vec<_>>()
             })
@@ -2117,11 +2059,16 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
             // A new or changed mark: its target may need polling (#T358).
             let mut retarget = false;
             let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
-            for (key, exists, via_link, linked) in results {
+            for (key, valid, exists, via_link, linked) in results {
                 let folder_changed = match linked {
                     Some(linked) => info.linked_folders.insert(key.clone(), linked.clone()).as_ref() != Some(&linked),
                     None => info.linked_folders.remove(&key).is_some(),
                 };
+                if let Some(real) = valid.filter(|_| exists) {
+                    info.resolved_targets.insert(key.clone(), real);
+                } else {
+                    info.resolved_targets.remove(&key);
+                }
                 let mut via_changed = false;
                 if let Some(target) = info.status_targets.get_mut(&key) {
                     if let Some(obs_gen) = batch_obs_gen {
@@ -2263,13 +2210,9 @@ pub(super) fn pump_excerpt_queue(this_ed: &mut Editor, cx: &mut Context<Editor>)
                     let mut text = String::new();
                     if let Some(valid) =
                         resolve_library_path(library_root.as_deref(), &req.path)
+                        && let Ok(t) = marklore_core::library::read_text_head(&valid, EXCERPT_READ_BYTES_LIMIT)
                     {
-                        if let Ok(f) = File::open(&valid) {
-                            let mut buf = Vec::new();
-                            if f.take(EXCERPT_READ_BYTES_LIMIT).read_to_end(&mut buf).is_ok() {
-                                text = String::from_utf8_lossy(&buf).into_owned();
-                            }
-                        }
+                        text = t;
                     }
                     let ex = index_list::note_excerpt(&text, &req.title);
                     out.push((req.excerpt_key, ex));
@@ -2346,19 +2289,18 @@ pub(super) fn seed_visible_status_checks_with_roots(
         if checked >= MAX_SYNC_STATUS_CHECKS {
             break;
         }
-        let raw_target = index_list::link_target(&entry.href);
-        if !index_list::is_local_href(&raw_target) {
+        if entry.address.target.place != Place::Relative {
             continue;
         }
         let explicit_idx = explicit_folder_index_name(&entry.href);
         if explicit_idx.is_none() && entry.name.is_some() {
             continue;
         }
-        let s_key = status_check_key(&folder_path, &raw_target);
+        let s_key = status_check_key(&folder_path, &entry.href);
         if info.checking.contains(&s_key) {
             continue;
         }
-        let Some(resolved) = resolve_relative_local_path(&folder_path, &entry.href) else {
+        let Some(resolved) = resolve_relative_target(&folder_path, &entry.address.target) else {
             continue;
         };
         let fname = resolved
@@ -2378,6 +2320,11 @@ pub(super) fn seed_visible_status_checks_with_roots(
             Some(linked) => info.linked_folders.insert(s_key.clone(), linked),
             None => info.linked_folders.remove(&s_key),
         };
+        if let Some(real) = valid.filter(|_| exists) {
+            info.resolved_targets.insert(s_key.clone(), real);
+        } else {
+            info.resolved_targets.remove(&s_key);
+        }
         info.checking.insert(s_key.clone());
         info.status_targets.insert(
             s_key.clone(),
@@ -2397,7 +2344,7 @@ pub(super) fn seed_visible_status_checks_with_roots(
 /// The folder a checked local link reaches (#T308), at any depth: the folder
 /// of an explicit index file (`a/b/_目录.md`), or the target itself when it is
 /// a folder. Runs off the paint path, with the status checks. Its pages are not
-/// counted when the target in `key` ([`status_check_key`]) names a direct
+/// counted when the address in `key` ([`status_check_key`]) names a direct
 /// child, which the listing counts, or when its index is a large one.
 pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Option<LinkedFolder> {
     let dir = if index_file { valid.parent()? } else { valid };
@@ -2414,8 +2361,10 @@ pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Optio
     })
 }
 
-pub(super) fn status_check_key(owner_folder: &Path, raw_target: &str) -> String {
-    format!("{}|{}", path_lower(owner_folder), raw_target.to_lowercase())
+/// Names the check of the entry `[…](href)` of the index in `owner_folder`,
+/// as both are written: `a.md` and `A.md` may be two files.
+pub(super) fn status_check_key(owner_folder: &Path, href: &str) -> String {
+    format!("{}|{href}", owner_folder.display())
 }
 
 

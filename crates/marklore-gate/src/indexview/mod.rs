@@ -36,7 +36,11 @@ use gpui::{
     AnyElement, App, Bounds, Context, Entity, Pixels, Point, Subscription, Task, Window, actions,
     div, prelude::*, px,
 };
-use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
+use marklore_core::breadcrumb::folder_display_name;
+use marklore_core::index_list::{
+    self, FolderNames, IndexScan, Place as IndexPlace, explicit_folder_index_name,
+};
+use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::{Block, Document, RawKind, treeops};
 
 use crate::backlinks::LibraryChange;
@@ -51,8 +55,8 @@ pub(crate) use load::format_case_recovery_toast;
 pub(crate) use create::{NewPageError, created_dest, new_page_write};
 #[cfg(test)]
 pub(crate) use actions::{MissingCreated, MissingMake, missing_entry_write};
-use actions::{explicit_folder_index_name, parse_missing_create_target};
-use load::{folder_display_name, folder_entry_row_title, status_check_key};
+use actions::parse_missing_create_target;
+use load::{folder_entry_row_title, status_check_key};
 use slots::resolve_subfolder;
 pub(crate) const AUTO_COLLAPSE_THRESHOLD: usize = 12;
 pub(super) const READ_BYTES_LIMIT: u64 = 4 * 1024;
@@ -178,7 +182,7 @@ pub(crate) struct FolderInfo {
     pub(crate) unlisted_meta_loaded: bool,
     pub(crate) folder_path: PathBuf,
     pub(crate) children: Vec<FolderChild>,
-    pub(crate) by_name: HashMap<String, usize>,
+    pub(super) by_name: FolderNames,
     pub(crate) excerpts: HashMap<String, String>,
     pub(crate) asked: HashSet<String>,
     pub(crate) statuses: HashMap<String, bool>,
@@ -191,6 +195,8 @@ pub(crate) struct FolderInfo {
     /// the monotonic observation generation for target polling (#T358, #T368),
     /// and whether a directory ancestor under a library root is a link.
     pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64, bool)>,
+    /// The resolved on-disk path for each present status key, keeping disk spelling.
+    pub(crate) resolved_targets: HashMap<String, PathBuf>,
     pub(crate) version: u64,
 }
 
@@ -214,13 +220,14 @@ impl FolderInfo {
             unlisted_meta_loaded: true,
             folder_path,
             children: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FolderNames::default(),
             excerpts: HashMap::new(),
             asked: HashSet::new(),
             statuses: HashMap::new(),
             checking: HashSet::new(),
             linked_folders: HashMap::new(),
             status_targets: HashMap::new(),
+            resolved_targets: HashMap::new(),
             version: 0,
         }
     }
@@ -237,10 +244,7 @@ impl FolderInfo {
     }
 
     pub(super) fn set_children(&mut self, children: Vec<FolderChild>) {
-        self.by_name.clear();
-        for (i, c) in children.iter().enumerate() {
-            self.by_name.entry(c.name.to_lowercase()).or_insert(i);
-        }
+        self.by_name = FolderNames::new(children.iter().map(|c| c.name.as_str()));
         self.children = children;
     }
 
@@ -249,29 +253,19 @@ impl FolderInfo {
         if self.status != LoadStatus::Ready {
             return None;
         }
-        self.by_name
-            .get(&name.to_lowercase())
-            .and_then(|&ix| self.children.get(ix))
+        self.by_name.find(name).and_then(|ix| self.children.get(ix))
     }
 
     pub(super) fn add_child(&mut self, child: FolderChild) {
-        let lower = child.name.to_lowercase();
-        if let Some(&ix) = self.by_name.get(&lower) {
-            self.children[ix] = child;
-        } else {
-            let ix = self.children.len();
-            self.children.push(child);
-            self.by_name.insert(lower, ix);
-        }
-        self.children.sort_by(|a, b| {
+        let mut children = std::mem::take(&mut self.children);
+        children.retain(|c| c.name != child.name);
+        children.push(child);
+        children.sort_by(|a, b| {
             b.directory
                 .cmp(&a.directory)
                 .then_with(|| marklore_core::library::name_order(&a.name, &b.name))
         });
-        self.by_name.clear();
-        for (i, c) in self.children.iter().enumerate() {
-            self.by_name.entry(c.name.to_lowercase()).or_insert(i);
-        }
+        self.set_children(children);
     }
 }
 
@@ -282,7 +276,7 @@ pub(crate) struct SubfolderInfo {
     pub(crate) index_path: Option<PathBuf>,
     pub(crate) index_text: Option<String>,
     pub(crate) items: Vec<FolderChild>,
-    pub(crate) by_name: HashMap<String, usize>,
+    pub(super) by_name: FolderNames,
     pub(crate) seeded_tree_gen: Option<u64>,
     pub(crate) stale: bool,
 }
@@ -295,10 +289,19 @@ impl SubfolderInfo {
             index_path: None,
             index_text: None,
             items: Vec::new(),
-            by_name: HashMap::new(),
+            by_name: FolderNames::default(),
             seeded_tree_gen: None,
             stale: false,
         }
+    }
+
+    pub(super) fn set_items(&mut self, items: Vec<FolderChild>) {
+        self.by_name = FolderNames::new(items.iter().map(|c| c.name.as_str()));
+        self.items = items;
+    }
+
+    pub(super) fn child(&self, name: Option<&str>) -> Option<&FolderChild> {
+        self.by_name.find(name?).and_then(|ix| self.items.get(ix))
     }
 }
 
@@ -468,15 +471,83 @@ impl IndexSlot {
 }
 
 pub(crate) struct TitleEditState {
+    /// The row the field is in while its entry is `listed`.
     pub(crate) ix_id: String,
+    /// Whether the entry is in the page's list. Without it the field stands above the list.
+    pub(crate) listed: bool,
+    /// The list the entry was last seen in, its place there, and its title when the field opened.
+    pub(crate) seen: Rc<index_list::IndexScan>,
     pub(crate) entry_index: usize,
-    pub(crate) line: usize,
-    pub(crate) orig_title: String,
+    pub(crate) entry_title: String,
+    /// What the field opened with, in writable form (`index_list::writable_title`).
+    pub(crate) orig_writable: Option<String>,
     pub(crate) draft: String,
+    /// True while a note/folder rename for this title is queued or awaiting confirmation.
+    pub(crate) queued: bool,
     /// The kind of row the title is in.
     pub(crate) kind: crate::indexrow::RowKind,
     pub(crate) input: Entity<FindInput>,
     pub(crate) _left_subs: [Subscription; 2],
+}
+
+impl TitleEditState {
+    /// Where the entry stands in `now`. None when it is not there for certain, or has another
+    /// title than when the field opened.
+    pub(super) fn place_in(&self, now: &index_list::IndexScan) -> Option<usize> {
+        let at = index_list::same_entry(&self.seen, self.entry_index, now)?;
+        (now.entries[at].title == self.entry_title).then_some(at)
+    }
+
+    /// The entry is at `at` of `now`. The place it was last seen at stays when it is nowhere,
+    /// so that it is found when it comes back.
+    pub(super) fn stand_at(&mut self, at: Option<usize>, now: &Rc<index_list::IndexScan>) {
+        self.listed = at.is_some();
+        if let Some(at) = at {
+            self.ix_id = slots::own_row_id(now.entries[at].line);
+            self.entry_index = at;
+            self.seen = now.clone();
+        }
+    }
+
+    /// The new writable title in `typed`; None when it is empty or folds to what the field opened with.
+    pub(super) fn new_title(&self, typed: &str) -> Option<String> {
+        let next = index_list::writable_title(typed)?;
+        (Some(next.as_str()) != self.orig_writable.as_deref()).then_some(next)
+    }
+
+    pub(super) fn has_typed(&self) -> bool {
+        self.new_title(&self.draft).is_some()
+    }
+
+    pub(super) fn is_in_row(&self, ix_id: &str) -> bool {
+        self.listed && self.ix_id == ix_id
+    }
+}
+
+/// What handing in the title being typed came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitleHandIn {
+    /// Written into the page's text.
+    Written,
+    /// Nothing new was typed.
+    Nothing,
+    /// A note/folder rename is queued or awaiting confirmation; the field stays open.
+    Queued,
+    /// It cannot be written now: the field stays open with the words.
+    Held,
+}
+
+/// The state of an unfinished index title in an editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnfinishedTitle {
+    /// A note/folder rename is already queued or waiting for its link confirmation.
+    Renaming,
+    /// Handing it in will queue a note/folder rename.
+    WillRename,
+    /// Cannot be written right now; carries the reason.
+    Held(&'static str),
+    /// Can be written into the index page as a label edit.
+    Label,
 }
 
 pub(crate) struct NewPageState {
@@ -631,7 +702,6 @@ pub(crate) struct IndexViewState {
     pub(crate) relocate_seq: u64,
     pub(crate) relocate_task: Option<Task<()>>,
     pub(crate) focus_line_after: Option<usize>,
-    pub(crate) title_edit: Option<TitleEditState>,
     pub(crate) new_page: Option<NewPageState>,
     pub(crate) last_edit_delta: Option<(u64, u64, index_list::TextChange)>,
     pub(crate) pending_rename: Option<PendingIndexRename>,
@@ -718,7 +788,6 @@ impl IndexViewState {
             relocate_seq: 0,
             relocate_task: None,
             focus_line_after: None,
-            title_edit: None,
             new_page: None,
             last_edit_delta: None,
             pending_rename: None,
@@ -800,6 +869,7 @@ impl IndexViewState {
             f.statuses.clear();
             f.checking.clear();
             f.linked_folders.clear();
+            f.resolved_targets.clear();
             f.version += 1;
         }
         self.excerpt_queue.clear();
@@ -833,6 +903,7 @@ impl IndexViewState {
                 info.excerpts.clear();
                 info.asked.clear();
                 info.statuses.clear();
+                info.resolved_targets.clear();
                 info.checking.clear();
                 info.version += 1;
                 self.excerpt_queue.clear();
@@ -943,6 +1014,7 @@ impl IndexViewState {
                         f.excerpts.clear();
                         f.asked.clear();
                         f.statuses.clear();
+                        f.resolved_targets.clear();
                         f.checking.clear();
                         f.version += 1;
                     }
@@ -968,6 +1040,7 @@ impl IndexViewState {
                         if dir_lowers.iter().any(|d| d == &f_low) {
                             f.stale = true;
                             f.statuses.clear();
+                            f.resolved_targets.clear();
                             f.checking.clear();
                             f.version += 1;
                             root_touched = true;
@@ -976,6 +1049,7 @@ impl IndexViewState {
                             // prepared may hold the descendant's listing from before.
                             f.stale = true;
                             f.statuses.clear();
+                            f.resolved_targets.clear();
                             f.checking.clear();
                             for c in &mut f.children {
                                 if c.directory {
@@ -1168,7 +1242,7 @@ pub(super) fn fold_key_for(name: Option<&str>, href: &str, title: &str, scope: &
     if scope.is_empty() {
         format!("ix:{tail}")
     } else {
-        format!("ix:{scope}/{tail}")
+        format!("ix:{}/{tail}", scope.to_lowercase())
     }
 }
 
@@ -1199,32 +1273,16 @@ pub(super) fn set_entry_closed(
     }
 }
 
+pub(super) fn resolve_relative_target(folder: &Path, target: &LinkTarget) -> Option<PathBuf> {
+    let has_non_cur_segment = target.path.split(std::path::is_separator).any(|p| !p.is_empty() && p != ".");
+    if target.place != Place::Relative || !has_non_cur_segment {
+        return None;
+    }
+    target.file(&folder.join(treeops::starter_index_name_for(None)))
+}
+
 pub(super) fn resolve_relative_local_path(folder: &Path, href: &str) -> Option<PathBuf> {
-    let target = index_list::link_target(href);
-    let target = target.split(['#', '?']).next().unwrap_or("");
-    if target.is_empty() || !index_list::is_local_href(target) || target.starts_with(['/', '\\']) {
-        return None;
-    }
-    let decoded = treeops::percent_decode(target)?;
-    if decoded.is_empty()
-        || decoded.starts_with(['/', '\\'])
-        || !index_list::is_local_href(&decoded)
-    {
-        return None;
-    }
-    if decoded.len() >= 2 && decoded.as_bytes()[0].is_ascii_alphabetic() && decoded.as_bytes()[1] == b':' {
-        return None;
-    }
-    let rel_clean = decoded.replace('\\', "/");
-    let has_non_cur_segment = rel_clean.split('/').any(|p| !p.is_empty() && p != ".");
-    if !has_non_cur_segment
-        || Path::new(&rel_clean)
-            .components()
-            .any(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir))
-    {
-        return None;
-    }
-    Some(crate::links::normalize_path(folder, &rel_clean))
+    resolve_relative_target(folder, &LinkTarget::written(href))
 }
 
 pub(crate) fn entry_default_closed(
@@ -1322,19 +1380,7 @@ pub(crate) fn probe_index_link_target(
 }
 
 pub(super) fn resolve_library_path(library_root: Option<&Path>, path: &Path) -> Option<PathBuf> {
-    if let Some(root) = library_root {
-        let rel = strip_library_prefix(root, path)?;
-        if rel.as_os_str().is_empty() {
-            let meta = fs::symlink_metadata(root).ok()?;
-            if marklore_core::library::link(&meta) || !meta.is_dir() {
-                return None;
-            }
-            return Some(root.to_path_buf());
-        }
-        return marklore_core::library::resolve(root, &rel).ok();
-    }
-    let meta = fs::symlink_metadata(path).ok()?;
-    (!marklore_core::library::link(&meta)).then(|| path.to_path_buf())
+    marklore_core::library::resolve_path_on_disk(library_root, path).one()
 }
 
 pub(super) fn is_single_normal_component(name: &std::ffi::OsStr) -> bool {
@@ -1461,14 +1507,6 @@ impl Editor {
         }
     }
 
-    pub(crate) fn resolve_find_reveal_item(&self, fallback: usize) -> usize {
-        self.find
-            .as_ref()
-            .and_then(|f| f.matches.get(f.current?))
-            .and_then(|cur| self.find_match_list_item(cur.block, cur.raw_slot()))
-            .unwrap_or(fallback)
-    }
-
     pub(crate) fn open_doc_for_file(file: &Path, text: &str) -> Document {
         if is_index_file(file) {
             Document::open_index(text)
@@ -1502,9 +1540,10 @@ impl Editor {
 
     pub(crate) fn index_row_focused(&self) -> bool {
         self.is_index_view()
-            && self.index_view.as_ref().is_some_and(|ix| {
-                ix.focused_ix_id.is_some() || ix.title_edit.is_some() || ix.new_page.is_some()
-            })
+            && (self.title_edit().is_some()
+                || self.index_view.as_ref().is_some_and(|ix| {
+                    ix.focused_ix_id.is_some() || ix.new_page.is_some()
+                }))
     }
 
     pub(crate) fn clear_index_focus(&mut self) {
@@ -1650,8 +1689,13 @@ impl Editor {
     ) {
         let (index_page_op, index_line, cur_line) =
             (snap.index_page_op.clone(), snap.index_line, self.index_focused_entry_line());
+        let before = self.is_index_view().then(|| self.written_text());
         self.clear_image_on_history(cx);
         self.restore(snap, cx);
+        if let Some(before) = before {
+            let change = index_list::difference(&before, &self.written_text());
+            actions::lead_title_edit(self, &before, change.as_ref());
+        }
         if let Some(op) = index_page_op {
             here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);
         }
@@ -2183,10 +2227,9 @@ impl Editor {
                         .or(pe.name.as_deref())
                         .unwrap_or("");
                     folder_entry_row_title(
-                        &pe.label,
+                        &pe.title,
                         fname,
                         child_info.and_then(|c| c.title.as_deref()),
-                        None,
                     )
                 } else {
                     child_info
@@ -2698,37 +2741,69 @@ impl Editor {
         let ix = self.index_view.as_ref().filter(|_| self.is_index_view())?;
         let rows = ix.row_bounds.get(self.doc_rev())?;
         let line = rows.values().find(|b| b.bounds.contains(&pos))?.line;
-        line_byte_range(source_text, line)
+        marklore_core::properties::line_byte_range(source_text, line)
     }
 
+    pub(crate) fn has_index_inline_edit(&self) -> bool {
+        self.title_edit().is_some()
+            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
+    }
+
+    /// Takes what is typed on the page: a title is handed in, a name of a new page is dropped.
     pub(crate) fn commit_index_inline_edits(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> TitleHandIn {
         actions::commit_active_inline_edits(self, window, cx)
     }
 
+    /// As `commit_index_inline_edits`; true when a title cannot be written now or waits for a
+    /// rename. Its field keeps the focus when held, and what was to take its place must not happen.
+    pub(crate) fn index_title_keeps(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match actions::commit_active_inline_edits(self, window, cx) {
+            TitleHandIn::Held => actions::focus_open_title(self, window, cx),
+            TitleHandIn::Queued => true,
+            TitleHandIn::Written | TitleHandIn::Nothing => false,
+        }
+    }
+
     pub(crate) fn commit_index_title_edit_quiet(&mut self, cx: &mut Context<Self>) {
-        actions::commit_index_title_edit_quiet(self, cx);
+        actions::hand_in_index_title(self, false, None, cx);
+    }
+
+    /// The state of an unfinished title being typed on this page, if any.
+    pub(crate) fn unfinished_index_title(&self) -> Option<UnfinishedTitle> {
+        actions::unfinished_index_title(self)
+    }
+
+    pub(crate) fn has_unfinished_index_title(&self) -> bool {
+        self.unfinished_index_title().is_some()
+    }
+
+    pub(crate) fn reconcile_title_edit_after_replace(&mut self) {
+        actions::reconcile_title_edit_after_replace(self);
+    }
+
+    pub(crate) fn settle_index_rename(
+        &mut self,
+        input_id: gpui::EntityId,
+        committed: bool,
+        focus_field: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        actions::settle_index_rename(self, input_id, committed, focus_field, window, cx)
+    }
+
+    /// The title being typed whose entry is not in the list, for the place above the list.
+    pub(crate) fn render_unlisted_title(&self, cx: &App) -> Option<AnyElement> {
+        render::render_unlisted_title(self, cx)
     }
 
     pub(crate) fn pending_index_title_note_text(&self) -> Option<String> {
         actions::pending_index_title_note_text(self)
     }
-}
-
-/// The bytes of line `line` of `text`, without its line ending. Lines count
-/// from 0, as `IndexListEntry::line` does.
-fn line_byte_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
-    let mut start = 0;
-    for (ix, own) in text.split_inclusive('\n').enumerate() {
-        if ix == line {
-            return Some(start..start + own.trim_end_matches(['\r', '\n']).len());
-        }
-        start += own.len();
-    }
-    None
 }
 
 #[cfg(feature = "shot")]

@@ -4,17 +4,19 @@ mod suite {
     use std::path::{Path, PathBuf};
 
     use gpui::{
-        Context, Entity, IntoElement, ListOffset, Modifiers, MouseButton, ParentElement as _, Pixels, Point,
-        ScrollDelta, ScrollEvent, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px, size,
+        App, Context, Entity, Focusable as _, IntoElement, ListOffset, Modifiers, MouseButton, ParentElement as _, Pixels,
+        Point, ScrollDelta, ScrollEvent, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px, size,
     };
 
     use crate::editor::Editor;
     use crate::editor::state_tests::test_editor;
     use crate::modes::Mode;
     use crate::settings::IndexExcerptMode;
+    use crate::shell::{AfterClose, Choice, Shell};
 
     use super::super::{
-        EntryRowData, FolderChild, FolderInfo, IndexSlot, IndexViewState, LAYOUT_READS, LoadStatus, NewEntryKind,
+        ClickedRowTarget, EntryRowData, FolderChild, FolderInfo, IndexSlot, IndexViewState, LAYOUT_READS, LoadStatus,
+        NewEntryKind, TitleHandIn,
     };
 
     struct Host(Entity<Editor>);
@@ -277,7 +279,7 @@ mod suite {
                 let id = entry(e, "Note001").ix_id.clone();
                 e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
                 super::super::actions::start_focused_title_edit(e, window, cx);
-                e.index_view.as_ref().unwrap().title_edit.as_ref().expect("a title being typed").input.clone()
+                e.title_edit().expect("a title being typed").input.clone()
             })
         });
         let mut keys = vec![vcx.update(|_, cx| ed.read(cx).text_key(cx))];
@@ -288,6 +290,826 @@ mod suite {
         }
         assert!(keys[0] != keys[1] && keys[1] != keys[2]);
         vcx.update(|_, cx| assert!(ed.read(cx).text_key(cx) == keys[2], "nothing typed since"));
+    }
+
+    /// Opens the title of the first row named `title` and types `text` into it.
+    fn type_title_text(vcx: &mut VisualTestContext, ed: &Entity<Editor>, title: &str, text: &str) {
+        use gpui::EntityInputHandler as _;
+        let input = vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                let id = entry(e, title).ix_id.clone();
+                e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
+                super::super::actions::start_focused_title_edit(e, window, cx);
+                e.title_edit().expect("a title being typed").input.clone()
+            })
+        });
+        vcx.update(|window, cx| input.update(cx, |inp, cx| inp.replace_text_in_range(None, text, window, cx)));
+        vcx.run_until_parked();
+    }
+
+    /// Opens the title of the first row named `title` and types `Typed` into it.
+    fn type_title(vcx: &mut VisualTestContext, ed: &Entity<Editor>, title: &str) {
+        type_title_text(vcx, ed, title, "Typed");
+    }
+
+    /// Opens a real `Shell` on a temporary folder holding `files` (including `_目录.md`).
+    fn open_index_shell<'a>(
+        cx: &'a mut TestAppContext,
+        name: &str,
+        files: &[(&str, &str)],
+        with_root: bool,
+    ) -> (PathBuf, Entity<Shell>, Entity<Editor>, &'a mut VisualTestContext) {
+        let folder = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-ix-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for (rel, body) in files {
+            let p = folder.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, body).unwrap();
+        }
+        let root = marklore_core::paths::strip_verbatim_path(&folder.canonicalize().unwrap()).into_owned();
+        let file = root.join("_目录.md");
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current());
+        let (page, settings) = (file, root.join("settings.cfg"));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            Shell::new(Some(page), Default::default(), style, "test-index-title", 18, settings, window, cx)
+        });
+        if with_root {
+            let r = root.clone();
+            vcx.update(|_, cx| {
+                shell.update(cx, |s, cx| {
+                    let mut lib_roots = crate::settings::LibraryRoots::default();
+                    lib_roots.add(r);
+                    let mut tree = crate::tree::Tree::new(lib_roots, cx);
+                    tree.refresh_all(cx);
+                    s.tree = Some(tree);
+                    s.sync_library_services(cx);
+                });
+            });
+            vcx.run_until_parked();
+        }
+        vcx.simulate_resize(size(px(1280.0), px(900.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("the index page is open"));
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                if with_root {
+                    e.set_library_root(Some(root.clone()), cx);
+                }
+                e.set_mode(Mode::Edit, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        (root, shell, ed, vcx)
+    }
+
+    /// Writes `text` to `file`, refreshes from disk, and clicks "加载磁盘版本" in the conflict dialog.
+    fn reload_via_conflict_bar(
+        vcx: &mut VisualTestContext,
+        shell: &Entity<Shell>,
+        ed: &Entity<Editor>,
+        file: &Path,
+        text: &str,
+    ) {
+        std::fs::write(file, text).unwrap();
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.refresh_active_disk(window, cx)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.conflict_load(window, cx)));
+        vcx.run_until_parked();
+        let on_press = vcx.update(|_, cx| {
+            let dlg = ed.read(cx).modal_dialog.as_ref().expect("conflict-load dialog");
+            dlg.buttons
+                .iter()
+                .find(|b| b.id.as_ref() == "conflict-load")
+                .expect("conflict-load button")
+                .on_press
+                .clone()
+        });
+        vcx.update(|window, cx| on_press(window, cx));
+        vcx.run_until_parked();
+    }
+
+    /// Types into the title of `Note001` in the page of `open_pages` and replaces the
+    /// page's text, as an edit from elsewhere does. `then` runs before the page reads
+    /// the new text.
+    fn type_title_then_replace(
+        vcx: &mut VisualTestContext,
+        ed: &Entity<Editor>,
+        text: &str,
+        then: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>),
+    ) {
+        type_title(vcx, ed, "Note001");
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                super::super::actions::apply_index_text_direct(e, text.to_string(), None, cx);
+                let pending = super::super::actions::pending_index_title_note_text(e);
+                let typed = text.contains("- [Note001](n001.md)")
+                    .then(|| text.replace("[Note001]", "[Typed]"));
+                assert_eq!(pending, typed);
+                then(e, window, cx);
+            })
+        });
+    }
+
+    fn take_title(e: &mut Editor, quiet: bool, window: &mut Window, cx: &mut Context<Editor>) -> TitleHandIn {
+        let window = if quiet { None } else { Some(window) };
+        super::super::actions::hand_in_index_title(e, !quiet, window, cx)
+    }
+
+    /// The words in the open field and whether their entry is in the list.
+    fn typed_title(e: &Editor) -> Option<(&str, bool)> {
+        let te = e.title_edit()?;
+        Some((te.draft.as_str(), te.listed))
+    }
+
+    /// Whether the open field was drawn in the list, not above it.
+    fn field_among_rows(e: &Editor, cx: &App) -> bool {
+        let te = e.title_edit().unwrap();
+        let field = te.input.read(cx).bounds_for_script().expect("the field is drawn");
+        e.list.viewport_bounds().contains(&field.center())
+    }
+
+    #[test]
+    fn a_typed_title_goes_to_its_own_entry_after_another_came_above() {
+        const TEXT: &str = "- [New](new.md)\n- [Note000](n000.md)\n- [Note001](n001.md)\n- [Note002](n002.md)\n";
+        fn take(e: &mut Editor, quiet: bool, window: &mut Window, cx: &mut Context<Editor>) {
+            take_title(e, quiet, window, cx);
+            assert_eq!(e.note_text(), TEXT.replace("[Note001]", "[Typed]"), "{quiet}");
+            assert!(e.title_edit().is_none());
+        }
+        for quiet in [false, true] {
+            for read_first in [false, true] {
+                let mut cx = TestAppContext::single();
+                let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
+                if !read_first {
+                    type_title_then_replace(vcx, &ed, TEXT, |e, window, cx| take(e, quiet, window, cx));
+                    continue;
+                }
+                type_title_then_replace(vcx, &ed, TEXT, |_, _, _| {});
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    ed.update(cx, |e, cx| {
+                        // The row has the title that is written, not the one being typed.
+                        let row = entry(e, "Note001").ix_id.clone();
+                        let te = e.title_edit().expect("still being typed");
+                        assert_eq!((te.ix_id.as_str(), te.draft.as_str()), (row.as_str(), "Typed"));
+                        take(e, quiet, window, cx);
+                    })
+                });
+            }
+        }
+    }
+
+    /// Its title is another one meanwhile, or the entry is gone: nothing is written, the
+    /// words stay in the open field and go to the entry when it comes back.
+    #[test]
+    fn a_typed_title_waits_until_its_entry_is_back() {
+        for text in [
+            "- [Note000](n000.md)\n- [Other](n001.md)\n- [Note002](n002.md)\n",
+            "- [Note000](n000.md)\n- [Note002](n002.md)\n",
+        ] {
+            for quiet in [false, true] {
+                let mut cx = TestAppContext::single();
+                let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
+                let before = vcx.update(|_, cx| ed.read(cx).written_text());
+                type_title_then_replace(vcx, &ed, text, |e, window, cx| {
+                    assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Held);
+                    assert_eq!(e.note_text(), text);
+                    assert!(e.img_insert.toast.is_some());
+                    let te = e.title_edit().expect("the words stay");
+                    assert_eq!(te.input.read(cx).text, "Typed");
+                });
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    ed.update(cx, |e, cx| {
+                        assert_eq!(typed_title(e), Some(("Typed", false)));
+                        assert!(!field_among_rows(e, cx), "the field stands above the list");
+                        assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Held);
+                        assert_eq!(e.note_text(), text);
+                        super::super::actions::apply_index_text_direct(e, before.clone(), None, cx);
+                    })
+                });
+                vcx.run_until_parked();
+                vcx.update(|window, cx| {
+                    ed.update(cx, |e, cx| {
+                        assert_eq!(typed_title(e), Some(("Typed", true)));
+                        assert!(field_among_rows(e, cx));
+                        assert_eq!(take_title(e, quiet, window, cx), TitleHandIn::Written);
+                        assert_eq!(e.note_text(), before.replace("[Note001]", "[Typed]"));
+                        assert_eq!(typed_title(e), None);
+                    })
+                });
+            }
+        }
+    }
+
+    /// A change of the page's list does not take the title being typed with it, and each
+    /// of the two is one step back.
+    #[test]
+    fn a_change_of_the_page_and_a_title_being_typed_are_two_steps() {
+        use gpui::EntityInputHandler as _;
+        const INITIAL: &str = "- [Note000](n000.md)\n- [Note001](n001.md)\n- [Note002](n002.md)\n";
+        for background_create in [false, true] {
+            for hand_in in [true, false] {
+                let name = format!("two-steps-{background_create}-{hand_in}");
+                let mut cx = TestAppContext::single();
+                let (root, _shell, ed, vcx) =
+                    open_index_shell(&mut cx, &name, &[("_目录.md", INITIAL)], background_create);
+                let before = vcx.update(|_, cx| ed.read(cx).written_text());
+                if !background_create {
+                    type_title(vcx, &ed, "Note001");
+                    vcx.update(|_, cx| {
+                        ed.update(cx, |e, cx| {
+                            super::super::actions::add_unlisted_to_index(e, "new.md", false, "New", cx);
+                        });
+                    });
+                } else {
+                    // Queue a real background page creation, close its input, then open the title field
+                    // before the queued write lands.
+                    vcx.update(|window, cx| {
+                        ed.update(cx, |e, cx| {
+                            super::super::create::start_index_new_entry(
+                                e,
+                                NewEntryKind::Page,
+                                0,
+                                None,
+                                window,
+                                cx,
+                            );
+                            let inp = e
+                                .index_view
+                                .as_ref()
+                                .unwrap()
+                                .new_page
+                                .as_ref()
+                                .expect("new page input")
+                                .input
+                                .clone();
+                            inp.update(cx, |i, cx| i.replace_text_in_range(None, "New", window, cx));
+                            super::super::create::commit_index_new_page(e, window, cx);
+                            super::super::create::cancel_index_new_page(e, false, window, cx);
+                        });
+                    });
+                    type_title(vcx, &ed, "Note001");
+                }
+                vcx.run_until_parked();
+                let added = vcx.update(|_, cx| ed.read(cx).written_text());
+                let href = if background_create { "(New.md)" } else { "(new.md)" };
+                assert!(added.contains(href) && added.contains("[Note001]"), "{added}");
+                if background_create {
+                    assert!(root.join("New.md").exists());
+                }
+                let titled = added.replace("[Note001]", "[Typed]");
+                vcx.update(|window, cx| {
+                    ed.update(cx, |e, cx| {
+                        assert_eq!(typed_title(e), Some(("Typed", true)));
+                        assert_eq!((e.written_text(), e.note_text()), (added.clone(), titled.clone()));
+                        if hand_in {
+                            assert_eq!(take_title(e, false, window, cx), TitleHandIn::Written);
+                            assert_eq!(e.written_text(), titled);
+                        }
+                    })
+                });
+                vcx.run_until_parked();
+                let undo = |vcx: &mut VisualTestContext| {
+                    vcx.update(|window, cx| ed.update(cx, |e, cx| e.undo(&crate::editor::Undo, window, cx)));
+                    vcx.run_until_parked();
+                    vcx.update(|_, cx| ed.read(cx).written_text())
+                };
+                if hand_in {
+                    assert_eq!(undo(vcx), added);
+                }
+                assert_eq!(undo(vcx), before);
+                let still_typed = (!hand_in).then_some(("Typed", true));
+                vcx.update(|_, cx| assert_eq!(typed_title(ed.read(cx)), still_typed));
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+    }
+
+    /// Nothing takes the place of a title that cannot be written: not another title, a new
+    /// page or another mode. It counts as unsaved until it is given up.
+    #[test]
+    fn a_title_without_its_entry_keeps_its_field_and_the_page_as_it_is() {
+        const GONE: &str = "- [Note000](n000.md)\n- [Note002](n002.md)\n";
+        type Attempt = fn(&mut Editor, &mut Window, &mut Context<Editor>);
+        let attempts: [Attempt; 4] = [
+            |e, window, cx| {
+                let row = entry(e, "Note002").clone();
+                let kind = super::super::render::entry_row_kind(&row);
+                let target = ClickedRowTarget {
+                    ix_id: row.ix_id,
+                    entry_index: row.entry_index.unwrap(),
+                    line: row.line.unwrap(),
+                    line_start: row.line_start,
+                    href: row.href,
+                    doc_rev: e.doc_rev(),
+                };
+                super::super::actions::start_index_title_edit(e, target, kind, window, cx);
+            },
+            |e, window, cx| super::super::create::start_index_new_entry(e, NewEntryKind::Page, 0, None, window, cx),
+            |e, window, cx| e.set_mode(Mode::Read, window, cx),
+            |e, window, cx| e.set_mode(Mode::Source, window, cx),
+        ];
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
+        type_title_then_replace(vcx, &ed, GONE, |_, _, _| {});
+        vcx.run_until_parked();
+        for (n, attempt) in attempts.into_iter().enumerate() {
+            vcx.update(|window, cx| {
+                ed.update(cx, |e, cx| {
+                    window.focus(&e.focus.clone(), cx);
+                    attempt(e, window, cx);
+                    assert_eq!(typed_title(e), Some(("Typed", false)), "{n}");
+                    let ix = e.index_view.as_ref().unwrap();
+                    assert!(ix.new_page.is_none(), "{n}");
+                    let field = e.title_edit().unwrap().input.read(cx).focus_handle(cx);
+                    assert!(field.is_focused(window), "{n}");
+                    assert!(e.modes.mode == Mode::Edit, "{n}");
+                    assert_eq!(e.note_text(), GONE, "{n}");
+                })
+            });
+            vcx.run_until_parked();
+        }
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                e.mark_saved_external(GONE.to_string());
+                assert!(e.has_changes(), "the words are not in the file");
+                super::super::actions::cancel_index_title_edit(e, true, window, cx);
+                assert!(!e.has_changes());
+                assert_eq!((typed_title(e), e.note_text()), (None, GONE.to_string()));
+            })
+        });
+    }
+
+    /// Two entries with one address whose parents or headings change places: the title goes to
+    /// the entry under its own parent and heading, and to none when they cannot be told apart.
+    #[test]
+    fn a_typed_title_never_goes_to_the_other_entry_with_its_address() {
+        let own = |group: &str, other: &str| {
+            format!("- [{group}]({group}.md)\n  - [Same](x.md)\n  - [{other}]({other}.md)\n")
+        };
+        let cases = [
+            ("parents-distinct", "Same", own("P", "A"), own("Q", "B"), true),
+            ("parents-same", "Same", own("P", "A"), own("P", "B"), false),
+            (
+                "sections-distinct",
+                "X",
+                "## 甲\n- [X](https://x) 甲的说明\n\n".to_string(),
+                "## 乙\n- [X](https://x) 乙的说明\n\n".to_string(),
+                true,
+            ),
+            (
+                "sections-same",
+                "X",
+                "## 节\n- [X](https://x) 甲的说明\n\n".to_string(),
+                "## 节\n- [X](https://x) 乙的说明\n\n".to_string(),
+                false,
+            ),
+        ];
+        for (name, target, first, second, found) in cases {
+            let text = format!("{first}{second}");
+            let mut cx = TestAppContext::single();
+            let (root, shell, ed, vcx) =
+                open_index_shell(&mut cx, name, &[("_目录.md", &text)], false);
+            let file = root.join("_目录.md");
+            type_title(vcx, &ed, target);
+            let swapped = format!("{second}{first}");
+            reload_via_conflict_bar(vcx, &shell, &ed, &file, &swapped);
+            let typed = first.replace(&format!("[{target}]"), "[Typed]");
+            vcx.update(|window, cx| {
+                ed.update(cx, |e, cx| {
+                    assert_eq!(typed_title(e), Some(("Typed", found)), "{name}");
+                    let (answer, now) = if found {
+                        (TitleHandIn::Written, format!("{second}{typed}"))
+                    } else {
+                        (TitleHandIn::Held, swapped.clone())
+                    };
+                    assert_eq!(take_title(e, false, window, cx), answer, "{name}");
+                    assert_eq!(e.note_text(), now, "{name}");
+                })
+            });
+            if !found {
+                reload_via_conflict_bar(vcx, &shell, &ed, &file, &text);
+                vcx.update(|window, cx| {
+                    ed.update(cx, |e, cx| {
+                        assert_eq!(typed_title(e), Some(("Typed", true)), "{name}");
+                        assert_eq!(take_title(e, false, window, cx), TitleHandIn::Written, "{name}");
+                        assert_eq!(e.note_text(), format!("{typed}{second}"), "{name}");
+                    })
+                });
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// Closing the tab or the window asks about a title that cannot be written, and saving
+    /// writes the page without it and leaves the tab open.
+    #[test]
+    fn a_title_without_its_entry_is_asked_about_before_anything_closes() {
+        const INITIAL: &str = "- [Note000](n000.md)\n- [Note001](n001.md)\n";
+        const GONE: &str = "- [Note000](n000.md)\n";
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) =
+            open_index_shell(&mut cx, "title-close", &[("_目录.md", INITIAL)], false);
+        let file = root.join("_目录.md");
+        type_title(vcx, &ed, "Note001");
+        reload_via_conflict_bar(vcx, &shell, &ed, &file, GONE);
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                super::super::actions::add_unlisted_to_index(e, "Extra.md", false, "Extra", cx);
+            });
+        });
+        let edited = vcx.update(|_, cx| ed.read(cx).written_text());
+        assert!(edited != GONE && edited.contains("(Extra.md)"), "{edited}");
+        let stays = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                assert_eq!(shell.read(cx).tabs.len(), 1);
+                assert_eq!(typed_title(ed.read(cx)), Some(("Typed", false)));
+            });
+        };
+        for (closes_window, choice) in [
+            (true, Choice::Cancel),
+            (false, Choice::Cancel),
+            (false, Choice::Save),
+        ] {
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, cx| {
+                    if closes_window {
+                        assert!(!s.request_window_close(window, cx));
+                    } else {
+                        s.close(0, window, cx);
+                    }
+                    let asked = s.pending.as_ref().expect("a question about the title");
+                    assert_eq!(matches!(asked.after, AfterClose::Window), closes_window);
+                });
+            });
+            stays(vcx);
+            vcx.update(|window, cx| shell.update(cx, |s, cx| s.answer(choice, window, cx)));
+            stays(vcx);
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        // Window close -> Save also writes written text without the held title and stays open.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                super::super::actions::add_unlisted_to_index(e, "Extra2.md", false, "Extra2", cx);
+            });
+        });
+        let edited2 = vcx.update(|_, cx| ed.read(cx).written_text());
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(!s.request_window_close(window, cx));
+                assert!(matches!(s.pending.as_ref().expect("window close confirm").after, AfterClose::Window));
+            });
+        });
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.answer(Choice::Save, window, cx)));
+        stays(vcx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queued_rename_survives_close_cancel_and_disk_failure() {
+        use gpui::EntityInputHandler as _;
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) = open_index_shell(
+            &mut cx,
+            "queued-rename",
+            &[
+                ("_目录.md", "- [Alpha](Alpha.md)\n"),
+                ("Alpha.md", "# Alpha\n"),
+                ("Linker.md", "[Alpha](Alpha.md)\n"),
+            ],
+            true,
+        );
+        // Dirty the index page before starting the rename.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                super::super::actions::add_unlisted_to_index(e, "Extra.md", false, "Extra", cx);
+            });
+        });
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        // Closing the tab starts the rename and must not open the close confirm dialog.
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.close(0, window, cx);
+                assert!(s.pending.is_none());
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(matches!(
+                shell.read(cx).tree_dialog,
+                Some(crate::treedialogs::TreeDialog::AskLinks {
+                    kind: crate::treedialogs::AskLinksKind::Rename,
+                    ..
+                })
+            ));
+            let te = ed.read(cx).title_edit().expect("field stays open while asking");
+            assert!(te.queued);
+            assert_eq!(te.draft, "Beta");
+            let input = te.input.clone();
+            input.update(cx, |inp, cx| inp.replace_text_in_range(None, "X", window, cx));
+            assert_eq!(input.read(cx).text, "Beta", "read-only while queued");
+            // Conflict load must also refuse while the rename is queued.
+            shell.update(cx, |s, cx| {
+                s.disk.conflicts.insert(
+                    ed.entity_id(),
+                    crate::extsync::Conflict { disk: "other\n".into(), hidden: false },
+                );
+                s.conflict_load(window, cx);
+                assert!(ed.read(cx).modal_dialog.is_none());
+                assert!(
+                    s.toast
+                        .as_ref()
+                        .is_some_and(|t| t.message.contains(marklore_core::i18n::t("正在改名，暂未加载磁盘版本")))
+                );
+                s.disk.conflicts.remove(&ed.entity_id());
+                // Tab and window close are refused while AskLinks is open.
+                s.close(0, window, cx);
+                assert!(!s.request_window_close(window, cx));
+                assert!(s.tree_dialog.is_some());
+                // Cancelling AskLinks restores the editable field with its text.
+                s.close_tree_dialog(window, cx);
+                assert!(
+                    s.toast
+                        .as_ref()
+                        .is_some_and(|t| t.message.contains(marklore_core::i18n::t("已取消改名")))
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                let te = e.title_edit().expect("field restored after cancel");
+                assert!(!te.queued);
+                assert_eq!(te.draft, "Beta");
+                assert!(te.input.read(cx).focus_handle(cx).is_focused(window));
+            });
+        });
+        // A disk failure also restores the field and explains why: the name is taken while
+        // the link question is open. (Taken before that, the plan picks the next free name.)
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(take_title(e, false, window, cx), TitleHandIn::Queued);
+            });
+        });
+        vcx.run_until_parked();
+        std::fs::write(root.join("Beta.md"), "# Existing\n").unwrap();
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(root.join("Beta.md")).unwrap(), "# Existing\n");
+        assert!(root.join("Alpha.md").exists());
+        vcx.update(|window, cx| {
+            let te = ed.read(cx).title_edit().expect("field restored after failure");
+            assert!(!te.queued);
+            assert_eq!(te.draft, "Beta");
+            assert!(te.input.read(cx).focus_handle(cx).is_focused(window));
+            assert!(shell.read(cx).toast.is_some());
+        });
+        // Once the conflict is gone, handing in and confirming AskLinks completes the rename.
+        std::fs::remove_file(root.join("Beta.md")).unwrap();
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(take_title(e, false, window, cx), TitleHandIn::Queued);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.submit_tree_dialog(window, cx)));
+        vcx.run_until_parked();
+        assert!(root.join("Beta.md").exists());
+        assert!(!root.join("Alpha.md").exists());
+        assert!(std::fs::read_to_string(root.join("Linker.md")).unwrap().contains("Beta.md"));
+        vcx.update(|_, cx| assert!(ed.read(cx).title_edit().is_none()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_as_and_external_rename_keep_the_typed_title() {
+        const INITIAL: &str = "- [Note000](n000.md)\n- [Note001](n001.md)\n";
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) =
+            open_index_shell(&mut cx, "save-as-ext-rename", &[("_目录.md", INITIAL)], true);
+        // Paths in the spelling the tab holds.
+        let file = vcx.update(|_, cx| shell.read(cx).tabs[0].path.clone());
+        let copy = file.with_file_name("copy.md");
+        let renamed = file.with_file_name("notes.md");
+
+        // Save As while a listed title is open writes the written text to copy.md and keeps the original tab.
+        type_title(vcx, &ed, "Note001");
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.enqueue_save_as_to(0, &copy, None, None, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), INITIAL);
+        vcx.update(|_, cx| {
+            assert_eq!(shell.read(cx).tabs[0].path, file);
+            assert_eq!(typed_title(ed.read(cx)), Some(("Typed", true)));
+        });
+
+        // Save As while an unlisted title is open also leaves the tab and draft intact.
+        let copy2 = file.with_file_name("copy2.md");
+        reload_via_conflict_bar(vcx, &shell, &ed, &file, "- [Note000](n000.md)\n");
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.enqueue_save_as_to(0, &copy2, None, None, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&copy2).unwrap(), "- [Note000](n000.md)\n");
+        vcx.update(|_, cx| {
+            assert_eq!(shell.read(cx).tabs[0].path, file);
+            assert_eq!(typed_title(ed.read(cx)), Some(("Typed", false)));
+        });
+
+        // An external rename to a non-index file drops index_view but keeps the typed title within reach.
+        std::fs::rename(&file, &renamed).unwrap();
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.on_disk_batch(
+                    crate::watch::Batch { renames: vec![(file.clone(), renamed.clone())], ..Default::default() },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.executor().advance_clock(crate::extsync::RENAME_HOLD);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(e.file, renamed);
+                assert!(e.index_view.is_none());
+                assert_eq!(typed_title(e), Some(("Typed", false)));
+                assert!(e.render_unlisted_title(cx).is_some());
+                assert!(e.has_changes());
+                super::super::actions::cancel_index_title_edit(e, true, window, cx);
+                assert!(e.title_edit().is_none());
+            });
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_and_leaving_with_equivalent_whitespace_changes_nothing() {
+        const TEXT: &str = "- [ A ](https://x)\n- [A B](https://y)\n";
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) =
+            open_index_shell(&mut cx, "no-change-ws", &[("_目录.md", TEXT)], false);
+        let file = root.join("_目录.md");
+        vcx.update(|_, cx| assert_eq!(entry(ed.read(cx), "A").title, "A"));
+        // Opening "[ A ]" and leaving without typing changes nothing and holds nothing.
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                let id = entry(e, "A").ix_id.clone();
+                e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
+                super::super::actions::start_focused_title_edit(e, window, cx);
+                assert_eq!(take_title(e, false, window, cx), TitleHandIn::Nothing);
+                assert_eq!(e.written_text(), TEXT);
+                assert!(!e.has_changes());
+            });
+        });
+        // Even if the entry disappears while untouched, nothing is held.
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                let id = entry(e, "A").ix_id.clone();
+                e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
+                super::super::actions::start_focused_title_edit(e, window, cx);
+            });
+        });
+        reload_via_conflict_bar(vcx, &shell, &ed, &file, "- [A B](https://y)\n");
+        vcx.update(|_, cx| {
+            assert!(ed.read(cx).title_edit().is_none());
+            assert!(!ed.read(cx).has_changes());
+        });
+        // Typing "A  B" for "A B" folds to the same writable title: no change, not held.
+        type_title_text(vcx, &ed, "A B", "A  B");
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                assert!(!e.has_changes());
+                assert_eq!(take_title(e, false, window, cx), TitleHandIn::Nothing);
+                assert_eq!(e.written_text(), "- [A B](https://y)\n");
+            });
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_tab_whose_folder_finishes_loading_blocks_window_close() {
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) = open_index_shell(
+            &mut cx,
+            "bg-tab-load",
+            &[
+                ("_目录.md", "- [Alpha](Alpha.md)\n"),
+                ("Alpha.md", "# Alpha\n"),
+                ("other.md", "# Other\n"),
+            ],
+            true,
+        );
+        // Simulate the folder still refreshing while the user types "Beta" on Alpha.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, _| {
+                if let Some(f) = e.index_view.as_mut().and_then(|ix| ix.folder.as_mut()) {
+                    f.status = LoadStatus::Loading;
+                }
+            });
+        });
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        // Open other.md in a second tab and switch to it; the title stays held on tab 0.
+        let other = root.join("other.md");
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let ed2 = s.make_editor(other.clone(), "# Other\n".into(), Some(root.clone()), cx);
+                let ix = s.insert_tab(other, ed2, false, cx);
+                s.activate(ix, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        // Now tab 0's folder finishes loading with Alpha.md ready.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, _| {
+                if let Some(f) = e.index_view.as_mut().and_then(|ix| ix.folder.as_mut()) {
+                    f.status = LoadStatus::Ready;
+                }
+                assert!(e.has_changes());
+                assert_eq!(
+                    e.unfinished_index_title(),
+                    Some(super::super::UnfinishedTitle::WillRename)
+                );
+            });
+        });
+        // Closing the window must see tab 0's background title and queue its rename instead of closing.
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(!s.request_window_close(window, cx));
+                assert!(
+                    s.toast
+                        .as_ref()
+                        .is_some_and(|t| t.message.contains(marklore_core::i18n::t("文件正在保存，请完成后再关闭")))
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(root.join("Beta.md").exists());
+        vcx.update(|_, cx| assert!(ed.read(cx).title_edit().is_none()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn program_edit_follows_one_of_two_identical_entries_by_change() {
+        use gpui::EntityInputHandler as _;
+        const TEXT: &str = "- [Same](x.md)\n- [Same](x.md)\n";
+        let mut cx = TestAppContext::single();
+        let (root, _shell, ed, vcx) =
+            open_index_shell(&mut cx, "identical-program-edit", &[("_目录.md", TEXT)], false);
+        let input = vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                let id = {
+                    let row = entries(e)[1];
+                    assert_eq!(row.entry_index, Some(1));
+                    row.ix_id.clone()
+                };
+                e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
+                super::super::actions::start_focused_title_edit(e, window, cx);
+                e.title_edit().expect("a title being typed").input.clone()
+            })
+        });
+        vcx.update(|window, cx| input.update(cx, |inp, cx| inp.replace_text_in_range(None, "Typed", window, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let text = e.written_text();
+                let edit = marklore_core::index_list::insert_entry(
+                    &text,
+                    "Extra",
+                    "Extra.md",
+                    Some(0),
+                    marklore_core::index_list::Place::Before,
+                )
+                .expect("insert above first entry");
+                let focus_line = edit.line;
+                assert!(super::super::actions::apply_index_edit(e, edit, focus_line, None, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(typed_title(e), Some(("Typed", true)));
+                assert_eq!(e.title_edit().unwrap().entry_index, 2);
+                assert_eq!(take_title(e, false, window, cx), TitleHandIn::Written);
+                assert_eq!(
+                    e.written_text(),
+                    "- [Extra](Extra.md)\n- [Same](x.md)\n- [Typed](x.md)\n"
+                );
+            });
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -308,7 +1130,7 @@ mod suite {
                 let id = entry(e, "Note001").ix_id.clone();
                 e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
                 super::super::actions::start_focused_title_edit(e, window, cx);
-                let input = e.index_view.as_ref().unwrap().title_edit.as_ref().expect("a title being typed").input.clone();
+                let input = e.title_edit().expect("a title being typed").input.clone();
                 input.update(cx, |inp, cx| {
                     inp.select_range(1..3, cx);
                     inp.turn_selection();
@@ -320,7 +1142,7 @@ mod suite {
         resize(vcx, 1920.0, 14);
         let named = vcx.update(|window, cx| {
             ed.update(cx, |e, cx| {
-                let input = &e.index_view.as_ref().unwrap().title_edit.as_ref().expect("still being typed").input;
+                let input = &e.title_edit().expect("still being typed").input;
                 assert_eq!(input.entity_id(), typed);
                 let input = input.read(cx);
                 assert_eq!(input.name_style(), (Some(14.0), false));
@@ -950,5 +1772,55 @@ mod suite {
         let at = on_line(&ed, vcx, "Outer", "Inner");
         assert_eq!(lit_at(&ed, vcx, at).as_deref(), Some("Outer"));
         drawn_beside(vcx, at, &["Leaf", "Inner"]);
+    }
+
+    #[test]
+    fn index_entries_table_round_trips_and_builds_expected_rows() {
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/index-entries.tsv");
+        for row in table.lines().skip(1) {
+            let [what, text, entries_spec, _, _] = row.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("{row}");
+            };
+            let text = text.replace('␊', "\n").replace('␍', "\r").replace('␉', "\t").replace("<BOM>", "\u{feff}");
+            let (doc, ok) = marklore_core::Document::open_index_checked(&text);
+            assert!(ok, "{what}");
+            assert_eq!(doc.save(), text, "{what}");
+            let want: Vec<(usize, String)> = entries_spec
+                .split(" | ")
+                .map(|entry| {
+                    let [depth, _, title] = entry.splitn(3, ':').collect::<Vec<_>>()[..] else {
+                        panic!("{entry}");
+                    };
+                    (depth.parse::<usize>().unwrap() + 1, title.to_string())
+                })
+                .collect();
+            let mut cx = TestAppContext::single();
+            let folder = PathBuf::from("TableFolder");
+            let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view_of(&folder, Vec::new()), Mode::Read);
+            loop {
+                let closed_rows: Vec<(String, bool, Option<PathBuf>)> = vcx.update(|_, cx| {
+                    entries(ed.read(cx))
+                        .into_iter()
+                        .filter(|r| r.closed && r.expandable)
+                        .map(|r| (r.fold_key.clone(), r.default_closed, r.child_path.clone()))
+                        .collect()
+                });
+                if closed_rows.is_empty() {
+                    break;
+                }
+                vcx.update(|_, cx| {
+                    ed.update(cx, |e, cx| {
+                        for (key, by_default, path) in closed_rows {
+                            super::super::actions::set_index_fold(e, &key, by_default, false, path, cx);
+                        }
+                    });
+                });
+                vcx.run_until_parked();
+            }
+            let got: Vec<(usize, String)> = vcx.update(|_, cx| {
+                entries(ed.read(cx)).into_iter().map(|r| (r.level, r.title.clone())).collect()
+            });
+            assert_eq!(got, want, "{what}");
+        }
     }
 }

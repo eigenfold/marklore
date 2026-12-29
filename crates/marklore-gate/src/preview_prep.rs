@@ -1327,7 +1327,7 @@ pub(super) fn prepare_disk_preview_fast(
     }
 
     let read_t = Instant::now();
-    let text = std::fs::read_to_string(&path)?;
+    let text = marklore_core::library::read_text_capped(&path)?;
     let read_ms = read_t.elapsed().as_secs_f64() * 1000.0;
     let stamp = read_file_stamp(&path);
 

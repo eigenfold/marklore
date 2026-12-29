@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use pulldown_cmark::{Event, LinkType, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 
 use crate::model::{Block, Inline, RawKind};
 
@@ -100,8 +100,8 @@ struct Definition {
 /// The parts of `source` that belong to nothing the parser finds in it, front
 /// to back: its definitions, first ones and shadowed ones, and what quotes and
 /// lists put before a line. None when it has no definition.
-fn gaps(source: &str) -> Vec<std::ops::Range<usize>> {
-    let parser = Parser::new_ext(source, crate::read::options());
+fn gaps(source: &str, opts: Options) -> Vec<std::ops::Range<usize>> {
+    let parser = Parser::new_ext(source, opts);
     if parser.reference_definitions().iter().next().is_none() {
         return Vec::new();
     }
@@ -145,10 +145,14 @@ fn free_word(source: &str) -> String {
 /// all in their list, quote and code context. Spans always refer to the
 /// original source.
 fn definitions(source: &str) -> Vec<Definition> {
+    definitions_with_opts(source, crate::read::options())
+}
+
+fn definitions_with_opts(source: &str, opts: Options) -> Vec<Definition> {
     if !source.contains("]:") {
         return Vec::new();
     }
-    let gaps = gaps(source);
+    let gaps = gaps(source, opts);
     if gaps.is_empty() {
         return Vec::new();
     }
@@ -187,7 +191,7 @@ fn definitions(source: &str) -> Vec<Definition> {
         before => at - marks[before - 1].1,
     };
     let unmarked = |text: &str| -> String { text.split(fence.as_str()).step_by(2).collect() };
-    let parser = Parser::new_ext(&copy, crate::read::options());
+    let parser = Parser::new_ext(&copy, opts);
     let mut found: Vec<Definition> = parser
         .reference_definitions()
         .iter()
@@ -210,6 +214,11 @@ fn definitions(source: &str) -> Vec<Definition> {
 /// to back.
 pub(crate) fn definition_spans(source: &str) -> impl Iterator<Item = std::ops::Range<usize>> + use<> {
     definitions(source).into_iter().map(|def| def.span)
+}
+
+/// [`definition_spans`] parsed with the given parser options.
+pub(crate) fn definition_spans_with_opts(source: &str, opts: Options) -> Vec<std::ops::Range<usize>> {
+    definitions_with_opts(source, opts).into_iter().map(|def| def.span).collect()
 }
 
 fn counts(defs: impl IntoIterator<Item = Definition>) -> HashMap<Target, usize> {
