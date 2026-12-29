@@ -412,67 +412,88 @@ fn copy_block_ids(from: &Block, to: &mut Block) {
     }
 }
 
-fn collect_fold_states(block: &Block, out: &mut HashMap<BlockId, bool>) {
+/// What the reader folded in some blocks, and the text the places of folds in
+/// `html_details_open` belong to.
+#[derive(Default)]
+struct LiveFolds<'a> {
+    folded: HashMap<BlockId, bool>,
+    raw: HashMap<BlockId, (RawKind, &'a str)>,
+}
+
+fn collect_live_folds<'a>(block: &'a Block, out: &mut LiveFolds<'a>) {
     match block {
         Block::Details { fold, children } => {
-            out.insert(fold.id, fold.folded);
+            out.folded.insert(fold.id, fold.folded);
             for child in children {
-                collect_fold_states(child, out);
+                collect_live_folds(child, out);
             }
         }
         Block::Quote(children) => {
             for child in children {
-                collect_fold_states(child, out);
+                collect_live_folds(child, out);
             }
         }
         Block::List { items, .. } => {
             for item in items {
                 for child in &item.blocks {
-                    collect_fold_states(child, out);
+                    collect_live_folds(child, out);
                 }
             }
         }
         Block::Columns(cols) => {
             for col in cols {
                 for child in &col.blocks {
-                    collect_fold_states(child, out);
+                    collect_live_folds(child, out);
                 }
             }
         }
-        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } | Block::Raw { .. } => {}
+        Block::Raw { id, kind, source } => {
+            out.raw.insert(id.get(), (*kind, source.as_str()));
+        }
+        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } => {}
     }
 }
 
-fn apply_fold_states(block: &mut Block, states: &HashMap<BlockId, bool>) {
+fn apply_live_folds(
+    block: &mut Block,
+    live: &LiveFolds,
+    refs: &Arc<RefDefs>,
+    html_details_open: &mut HashMap<(BlockId, usize), bool>,
+) {
     match block {
         Block::Details { fold, children } => {
-            if let Some(&folded) = states.get(&fold.id) {
+            if let Some(&folded) = live.folded.get(&fold.id) {
                 fold.folded = folded;
             }
             for child in children {
-                apply_fold_states(child, states);
+                apply_live_folds(child, live, refs, html_details_open);
             }
         }
         Block::Quote(children) => {
             for child in children {
-                apply_fold_states(child, states);
+                apply_live_folds(child, live, refs, html_details_open);
             }
         }
         Block::List { items, .. } => {
             for item in items {
                 for child in &mut item.blocks {
-                    apply_fold_states(child, states);
+                    apply_live_folds(child, live, refs, html_details_open);
                 }
             }
         }
         Block::Columns(cols) => {
             for col in cols {
                 for child in &mut col.blocks {
-                    apply_fold_states(child, states);
+                    apply_live_folds(child, live, refs, html_details_open);
                 }
             }
         }
-        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } | Block::Raw { .. } => {}
+        Block::Raw { id, kind, source } => {
+            if let Some((_, was)) = live.raw.get(&id.get()).filter(|(k, _)| *k == *kind) {
+                remap_raw_folds(id.get(), *kind, was, source, refs, refs, html_details_open);
+            }
+        }
+        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } => {}
     }
 }
 
@@ -650,19 +671,17 @@ impl Document {
         None
     }
 
-    /// Preserves live `<details>` fold states from `before` onto matching blocks
-    /// in `after` by `BlockId` (used when restoring an undo snapshot).
-    pub fn preserve_live_folds(before: &[Entry], after: &mut [Entry]) {
-        let mut states = HashMap::new();
-        for entry in before {
-            collect_fold_states(&entry.block, &mut states);
+    /// Puts `older`, a former state of the blocks `span`, in their place. What
+    /// the reader folded stays as it is now.
+    pub fn restore_blocks(&mut self, span: std::ops::Range<usize>, mut older: Vec<Entry>) {
+        let mut live = LiveFolds::default();
+        for entry in &self.blocks[span.clone()] {
+            collect_live_folds(&entry.block, &mut live);
         }
-        if states.is_empty() {
-            return;
+        for entry in &mut older {
+            apply_live_folds(&mut entry.block, &live, &self.ref_defs, &mut self.html_details_open);
         }
-        for entry in after {
-            apply_fold_states(&mut entry.block, &states);
-        }
+        self.blocks.splice(span, older);
     }
 
     /// Remaps open/closed HTML `<details>` fold indices for raw block `id` when
@@ -1735,6 +1754,24 @@ mod tests {
         assert_eq!(&saved[ranges[4].clone()], "Beta *two*");
         assert_eq!(&saved[ranges[5].clone()], "Beta _two_");
         assert!(doc.saves_as(&saved));
+    }
+
+    #[test]
+    fn restored_html_keeps_the_folds_the_reader_set() {
+        let a = "<details><summary>A</summary>a</details>\n";
+        let b = "<details open><summary>B</summary>b</details>\n";
+        let mut doc = Document::open(&format!("<div>\n{a}{b}</div>\n"));
+        let p = TextPath::top(0);
+        assert!(!doc.toggle_html_details(&p, 1, true));
+        let older = doc.blocks.clone();
+
+        // A fold before it goes out of the source, and comes back with the older block.
+        doc.set_open_raw_block(Some(p.clone()));
+        let at = doc.flat(&p).unwrap().text.find(a).unwrap();
+        doc.delete_range(&p, at, at + a.len());
+        assert_eq!(doc.html_details_overrides(&p), HashMap::from([(0, false)]));
+        doc.restore_blocks(0..1, older);
+        assert_eq!(doc.html_details_overrides(&p), HashMap::from([(1, false)]));
     }
 
     #[test]

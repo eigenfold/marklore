@@ -270,14 +270,8 @@ impl UndoLog {
             .count();
         let old_hi = old_len - tail;
         let new_hi = target.len() - tail;
-        let mut replacement: Vec<marklore_core::Entry> = target[lo..new_hi]
-            .iter()
-            .map(|sb| sb.to_entry(doc))
-            .collect();
-        if trust_shadow {
-            Document::preserve_live_folds(&doc.blocks[lo..old_hi], &mut replacement);
-        }
-        doc.blocks.splice(lo..old_hi, replacement);
+        let older = target[lo..new_hi].iter().map(|sb| sb.to_entry(doc)).collect();
+        doc.restore_blocks(lo..old_hi, older);
         (lo, old_hi, new_hi)
     }
 
