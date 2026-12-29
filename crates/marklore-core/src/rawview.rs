@@ -112,7 +112,13 @@ fn parse_with_fold_tags(kind: RawKind, source: &str) -> (RawView, Vec<Range<usiz
             (RawView::Quote(blocks), tags)
         }
         RawKind::Code => {
-            let (lang, code) = parse_code(source);
+            let (lang, code) = match crate::codeblock::parse(source) {
+                Some(cb) => {
+                    let lang = cb.lang().map(ToString::to_string);
+                    (lang, cb.text)
+                }
+                None => (None, String::new()),
+            };
             (RawView::Code { lang, code }, Vec::new())
         }
         RawKind::Rule => (RawView::Rule, Vec::new()),
@@ -349,63 +355,6 @@ fn parse_quote_with_tags(source: &str) -> (Vec<Block>, Vec<Range<usize>>) {
     let (blocks, tags) = read::parse_blocks_with_fold_tags(&inner, 0);
     let mapped = tags.into_iter().map(|r| crate::quote::quote_range(&places, r).unwrap_or(0..0)).collect();
     (blocks, mapped)
-}
-
-/// Extracts optional info language and normalized body lines for fenced or indented code.
-fn parse_code(source: &str) -> (Option<String>, String) {
-    let norm = source.replace("\r\n", "\n");
-    let lines: Vec<&str> = norm.split('\n').collect();
-    let first = lines.first().copied().unwrap_or("");
-    let indent = first.len() - first.trim_start_matches(' ').len();
-    let after_indent = &first[indent..];
-
-    if indent <= 3 {
-        let fence_ch = after_indent.as_bytes().first().copied();
-        if matches!(fence_ch, Some(b'`') | Some(b'~')) {
-            let ch = fence_ch.unwrap() as char;
-            let fence_len = after_indent.bytes().take_while(|&b| b as char == ch).count();
-            let info = &after_indent[fence_len..];
-            if fence_len >= 3 && (ch == '~' || !info.contains('`')) {
-                let lang = crate::codeblock::params_lang(info).map(ToString::to_string);
-
-                let mut end = lines.len();
-                if end > 1 {
-                    let last = lines[end - 1];
-                    let li = last.len() - last.trim_start_matches(' ').len();
-                    let lt = &last[li..];
-                    if li <= 3 {
-                        let close_len = lt.bytes().take_while(|&b| b as char == ch).count();
-                        if close_len >= fence_len && lt[close_len..].trim().is_empty() {
-                            end -= 1;
-                        }
-                    }
-                }
-
-                let body: Vec<&str> = lines[1..end]
-                    .iter()
-                    .map(|l| strip_up_to_spaces(l, indent))
-                    .collect();
-                return (lang, body.join("\n"));
-            }
-        }
-    }
-
-    let body: Vec<&str> = lines
-        .iter()
-        .map(|l| {
-            if let Some(rest) = l.strip_prefix('\t') {
-                rest
-            } else {
-                strip_up_to_spaces(l, 4)
-            }
-        })
-        .collect();
-    (None, body.join("\n"))
-}
-
-fn strip_up_to_spaces(s: &str, max_spaces: usize) -> &str {
-    let spaces = s.bytes().take(max_spaces).take_while(|&b| b == b' ').count();
-    &s[spaces..]
 }
 
 /// How rendered text shows an inline raw atom (`Inline::Raw`), as Electron's

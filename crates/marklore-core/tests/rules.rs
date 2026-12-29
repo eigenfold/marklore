@@ -5,9 +5,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use marklore_core::edit::TextPath;
 use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops::CaseTwins;
-use marklore_core::{backlinks, breadcrumb, export, export_multi, images, index_list, library, treeops};
+use marklore_core::{
+    Block, Document, Entry, RawKind, backlinks, breadcrumb, codeblock, export, export_multi,
+    images, index_list, library, rawview, treeops,
+};
 
 fn no_twins() -> CaseTwins {
     CaseTwins::read::<&Path>([])
@@ -812,4 +816,45 @@ fn note_encoding() {
     assert_eq!(fs::read_to_string(&clean).unwrap(), "original\n");
     assert!(!fresh_note.exists());
     assert!(!save_backups.exists());
+}
+
+/// Code block body and language without fences or indent, through both the
+/// editing path (`codeblock::parse` / `Document`) and the read-only view (`rawview`).
+#[test]
+fn code_blocks() {
+    let table = include_str!("fixtures/rules/code-blocks.tsv");
+    for row in rows(table) {
+        let [source, lang, text, what] = row[..] else { panic!("{row:?}") };
+        let source = written(source);
+        let want_lang = (!lang.is_empty()).then_some(lang);
+        let want_text = written(text);
+
+        // Editing way in.
+        let mut doc = Document::open("");
+        doc.blocks = vec![Entry::new(Block::raw(source.clone(), RawKind::Code), None)];
+        let p = TextPath::top(0);
+        if source.is_empty() {
+            assert!(codeblock::parse(&source).is_none(), "{what}");
+            assert!(doc.code_at(&p).is_none(), "{what}");
+        } else {
+            let cb = doc.code_at(&p).unwrap_or_else(|| panic!("{what}: expected code block"));
+            assert_eq!((cb.lang(), cb.text.as_str()), (want_lang, want_text.as_str()), "{what}");
+            assert_eq!(doc.flat(&p).unwrap().text, want_text, "{what}");
+            let shown = doc.code_shown_at(&p).unwrap_or_else(|| panic!("{what}: expected shown code"));
+            assert_eq!((shown.lang(), shown.text()), (want_lang, want_text.as_str()), "{what}");
+        }
+
+        // Read-only view way in.
+        assert_eq!(
+            rawview::parse(RawKind::Code, &source),
+            rawview::RawView::Code {
+                lang: want_lang.map(str::to_string),
+                code: want_text.clone(),
+            },
+            "{what}",
+        );
+        let texts = rawview::raw_texts_cached(RawKind::Code, &source);
+        let slot = texts.get(0).unwrap_or_else(|| panic!("{what}: expected raw text slot"));
+        assert_eq!((slot.lang.as_deref(), slot.flat.text.as_str()), (want_lang, want_text.as_str()), "{what}");
+    }
 }

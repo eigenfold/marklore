@@ -397,15 +397,10 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
             (opts, cur)
         }
         "text-weight" => (
-            vec![
-                SelectOption::new("auto", t("自动（按屏幕）")),
-                SelectOption::new("300", t("细 300")),
-                SelectOption::new("350", t("较细 350")),
-                SelectOption::new("400", t("标准 400")),
-                SelectOption::new("450", t("适中 450")),
-                SelectOption::new("500", t("较浓 500")),
-                SelectOption::new("550", t("浓 550")),
-            ],
+            TextWeight::CHOICES
+                .into_iter()
+                .map(|(_, val, label)| SelectOption::new(val, t(label)))
+                .collect(),
             s.weight.as_setting(),
         ),
         "reading-style" => (
@@ -539,10 +534,8 @@ pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str
             )?;
         }
         "text-weight" | "weight" => {
-            if v != "auto" && !TextWeight::STEPS.iter().any(|n| n.to_string() == v) && v != "600" {
-                return Err(format!("invalid weight {value:?}"));
-            }
-            s.weight = TextWeight::from_setting(v);
+            s.weight = TextWeight::parse_setting(v)
+                .ok_or_else(|| format!("invalid weight {value:?}"))?;
         }
         "reading-style" | "reading_style" => {
             if !ReadingStyle::ALL.iter().any(|r| r.as_str() == v) {
