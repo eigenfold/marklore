@@ -460,7 +460,8 @@ mod suite {
 
         let (ed, src) = vcx.update(|w, cx| {
             let ed = shell.read(cx).editor().expect("active editor").clone();
-            ed.update(cx, |e, cx| e.apply_edit_split_settings(w, cx));
+            // The source stands beside the note only while it is edited.
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
             let src = ed
                 .read(cx)
                 .modes
@@ -706,7 +707,7 @@ mod suite {
             vcx.simulate_resize(size(px(800.0), px(600.0)));
             vcx.update(|_, cx| {
                 shell.update(cx, |s, cx| {
-                    for i in 1..=14 {
+                    for i in 1..=40 {
                         let tab_path = dir.path().join(format!("extra-long-tab-name-{i:02}.md"));
                         let ed = cx.new(|cx| {
                             Editor::from_text(
@@ -722,6 +723,7 @@ mod suite {
                         });
                         s.insert_tab(tab_path, ed, false, cx);
                     }
+                    cx.notify();
                 });
             });
             vcx.run_until_parked();
