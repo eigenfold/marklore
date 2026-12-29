@@ -4154,7 +4154,13 @@ mod tests {
 
             // 7. math_pop
             vcx.update(|_, cx| ed.update(cx, |e, cx| {
-                let atom_at = e.doc.flat(&p1).unwrap().text.find(marklore_core::edit::ATOM).unwrap();
+                // The footnote mark is an atom too and stands before the formula.
+                let flat = e.doc.flat(&p1).unwrap();
+                let (atom_at, _) = flat
+                    .text
+                    .match_indices(marklore_core::edit::ATOM)
+                    .find(|(at, _)| matches!(flat.atom_at(*at), Some(marklore_core::model::Inline::Math { .. })))
+                    .expect("formula in block 1");
                 assert!(e.open_math_inline(p1.clone(), atom_at, None, cx));
             }));
             vcx.run_until_parked();
