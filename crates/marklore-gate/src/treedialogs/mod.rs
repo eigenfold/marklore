@@ -1673,6 +1673,12 @@ impl Shell {
         self.tree_queue.is_busy()
     }
 
+    /// For a script: whether a tree write is still going on by itself.
+    #[cfg(feature = "shot")]
+    pub(crate) fn tree_ops_running(&self) -> bool {
+        self.tree_queue.is_busy() && !self.tree_queue.is_asking()
+    }
+
     pub(crate) fn last_move_token(&self) -> Option<u64> {
         self.tree_queue.last_move_token()
     }

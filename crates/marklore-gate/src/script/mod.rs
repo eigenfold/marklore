@@ -188,7 +188,7 @@ pub fn run(root: WindowHandle<Shell>, steps: Vec<String>, cx: &mut App) {
                 loop {
                     if cx.update(|cx| {
                         root.read(cx).is_ok_and(|s| {
-                            !s.tree_ops_busy() && s.tree.as_ref().is_none_or(|t| t.idle())
+                            !s.tree_ops_running() && s.tree.as_ref().is_none_or(|t| t.idle())
                         })
                     }) {
                         // Hit-test the completed tree even if the scan finished between frames.
@@ -830,7 +830,7 @@ async fn wait_ai_run(
 async fn wait_tree_ops_idle(root: WindowHandle<Shell>, any: AnyWindowHandle, cx: &mut AsyncApp) {
     const MAX_TREE_WAIT_ITERS: usize = 6000;
     for _ in 0..MAX_TREE_WAIT_ITERS {
-        let busy = cx.update(|cx| root.read(cx).is_ok_and(|s| s.tree_ops_busy()));
+        let busy = cx.update(|cx| root.read(cx).is_ok_and(|s| s.tree_ops_running()));
         if !busy {
             return;
         }
