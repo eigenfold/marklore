@@ -477,8 +477,8 @@ pub(super) fn execute_unify_with_undo_hook(
     ))
 }
 
-pub(super) fn resolve_index_link_target(href: &str, index_file: &str) -> Option<String> {
-    LinkTarget::written(href).split(&split_path(index_file)).map(|sp| join_split(&sp))
+fn resolve_index_link_target(link: &LinkTarget, index_file: &str) -> Option<String> {
+    link.split(&split_path(index_file)).map(|sp| join_split(&sp))
 }
 
 /// Markdown notes in `folder` not listed in its index (`desktop/note-repair.mjs`).
@@ -514,13 +514,14 @@ pub struct CheckableEntry {
     pub target: String,
 }
 
-/// Entries in a folder index that can be missing (`desktop/folder-index.mjs::checkableEntries`).
+/// Entries in a folder index that can be missing (`desktop/folder-index.mjs::checkableEntries`),
+/// of those spelled alike the first.
 pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for entry in scan_index(text).entries {
         let is_folder = index_list::folder_entry(&entry.href, |_| false);
-        let Some(target) = resolve_index_link_target(&entry.href, index_file) else {
+        let Some(target) = resolve_index_link_target(&entry.address.target, index_file) else {
             continue;
         };
         let kept = if let Some(ref child) = entry.name {
@@ -528,7 +529,7 @@ pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
         } else {
             is_markdown_path(&target)
         };
-        if !kept || !seen.insert(path_key(&target)) {
+        if !kept || !seen.insert(target.clone()) {
             continue;
         }
         out.push(CheckableEntry {
@@ -551,28 +552,38 @@ pub struct MissingIndexEntry {
     pub target: PathBuf,
 }
 
-/// Index entries whose note or folder does not exist on disk (`desktop/files.mjs::missingEntries`).
-pub fn missing_index_entries(folder: &Path, index_file: &Path, text: &str) -> Vec<MissingIndexEntry> {
-    let index_str = index_file.to_string_lossy().into_owned();
+/// The `checkable_entries` of `folder`'s index, each with the file or folder
+/// it means, once however many mean it: the one its folder lists, else what
+/// the entry spells.
+pub(crate) fn checked_targets(folder: &Path, index_file: &Path, text: &str) -> Vec<(CheckableEntry, PathBuf)> {
+    let (mut folders, mut seen) = (Listings::default(), HashSet::new());
     let mut out = Vec::new();
-    for item in checkable_entries(text, &index_str) {
-        let where_path = match &item.name {
+    for item in checkable_entries(text, &index_file.to_string_lossy()) {
+        let spelled = match &item.name {
             Some(name) => folder.join(name),
             None => index_target_path(&item.target),
         };
-        if fs::symlink_metadata(&where_path).is_ok() {
-            continue;
+        let target = folders.meant(&spelled).unwrap_or(spelled);
+        if seen.insert(target.clone()) {
+            out.push((item, target));
         }
-        let name = item.name.unwrap_or_else(|| file_label(&where_path));
-        out.push(MissingIndexEntry {
+    }
+    out
+}
+
+/// Index entries whose note or folder does not exist on disk (`desktop/files.mjs::missingEntries`).
+pub fn missing_index_entries(folder: &Path, index_file: &Path, text: &str) -> Vec<MissingIndexEntry> {
+    checked_targets(folder, index_file, text)
+        .into_iter()
+        .filter(|(_, target)| !library::index_link_present(target))
+        .map(|(item, target)| MissingIndexEntry {
             line: item.line,
             title: item.title,
             href: item.href,
-            name,
-            target: where_path,
-        });
-    }
-    out
+            name: item.name.unwrap_or_else(|| file_label(&target)),
+            target,
+        })
+        .collect()
 }
 
 pub(crate) fn index_target_path(target: &str) -> PathBuf {
@@ -671,8 +682,21 @@ pub(super) fn relocate_index_text(
     let idx_dir = path_key(&join_split(&dir_of(&idx_s)));
     let in_folder = path_key(&join_split(&dir_of(&to_s))) == idx_dir
         && path_key(&join_split(&dir_of(target_str))) == idx_dir;
-    // The entry names a file that is gone, whatever stands beside it.
-    let twins = CaseTwins::read([target_str]);
+    // The entry names a file that is gone, whatever stands beside it; one that
+    // is spelled otherwise names another.
+    let (note, missing) = (split_path(&idx_s), split_path(target_str));
+    let twins = scan_index(text)
+        .entries
+        .iter()
+        .filter_map(|entry| entry.address.target.split(&note))
+        .filter(|to| *to != missing)
+        .fold(CaseTwins::read([target_str]), |twins, to| {
+            let path = PathBuf::from(join_split(&to));
+            match (path.parent(), to.parts.last()) {
+                (Some(folder), Some(name)) => twins.with(folder, name),
+                _ => twins,
+            }
+        });
     if let Some(folder) = index_file.parent().filter(|_| in_folder) {
         let from_name = split_path(target_str).parts.pop().unwrap_or_default();
         let to_name = split_path(&to_s).parts.pop().unwrap_or_default();
@@ -697,7 +721,7 @@ pub fn apply_index_repair(
     let _lock = lock_tree_writes();
     tree_path_in_roots(roots, index_file)?;
     let idx_str = index_file.to_string_lossy().into_owned();
-    let target_str = resolve_index_link_target(href, &idx_str).ok_or_else(|| t("无效链接"))?;
+    let target_str = resolve_index_link_target(&LinkTarget::written(href), &idx_str).ok_or_else(|| t("无效链接"))?;
     let target_path = index_target_path(&target_str);
     let target_name = file_label(&target_path);
 

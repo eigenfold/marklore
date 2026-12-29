@@ -296,13 +296,16 @@ fn exported_link(main: &str, places: &[&str]) -> Option<usize> {
     (0..places.len()).find(|ix| html.contains(&format!("<a href=\"#n{}\" rel=\"noreferrer\">x</a>", ix + 2)))
 }
 
+include!("fixtures/rules/hold.rs");
+
 /// What an index page lists: each entry with how many stand above it, the name
-/// it stands for and its title.
+/// it stands for and its title; those the check for missing notes asks about;
+/// and the notes beside the page that it does not list.
 #[test]
 fn index_entries() {
     let table = include_str!("fixtures/rules/index-entries.tsv");
     for (i, row) in rows(table).enumerate() {
-        let [what, text, entries] = row[..] else { panic!("{row:?}") };
+        let [what, text, entries, checked, others] = row[..] else { panic!("{row:?}") };
         let text = &written(text);
         let want: Vec<(usize, &str, &str)> = entries
             .split(" | ")
@@ -343,37 +346,51 @@ fn index_entries() {
                 .collect();
             assert_eq!(treeops::subtree_of(text, want[i].1), under, "{what}: {}", want[i].2);
         }
-        // The check for missing notes asks about each path once, whatever its
-        // letter case, and about no web address.
-        let mut seen = Vec::new();
-        for (entry, (_, name, title)) in scan.entries.iter().zip(&want) {
-            if index_list::is_local_href(&entry.href) && !seen.iter().any(|(n, _): &(String, String)| n.eq_ignore_ascii_case(name)) {
-                seen.push((name.to_string(), title.to_string()));
+        // A new address leaves everything else as it is.
+        for i in 0..want.len() {
+            let edited = index_list::relink_entry(text, i, "new.md").unwrap().text;
+            let seen = |scan: index_list::IndexScan| -> Vec<_> {
+                scan.entries.into_iter().map(|e| (e.depth, e.name.unwrap_or_default(), e.title, e.rest)).collect()
+            };
+            let mut after = seen(index_list::scan_index(text));
+            after[i].1 = "new.md".to_string();
+            assert_eq!(seen(index_list::scan_index(&edited)), after, "{what}: {edited}");
+        }
+        // The check for missing notes.
+        let got = treeops::checkable_entries(text, "/lib/_目录.md");
+        let got: Vec<_> = got.into_iter().map(|e| format!("{}:{}", e.name.unwrap_or_default(), e.title)).collect();
+        assert_eq!(got.join(" | "), checked, "{what}");
+
+        // The same page in a folder that holds what it lists and other notes.
+        let dir = fresh(&format!("rule-index-entries-{i}"));
+        let index = dir.join("_目录.md");
+        fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        fs::write(&index, text).unwrap();
+        let others: Vec<&str> = others.split(" | ").collect();
+        let names = want.iter().map(|&(_, name, _)| name).filter(|name| !name.is_empty());
+        let apart = hold(&dir, names.chain(others.iter().copied()));
+        // Opening an entry.
+        for entry in &scan.entries {
+            if let Some(name) = &entry.name {
+                let file = entry.address.target.file(&index).unwrap();
+                assert!(file.starts_with(dir.join(name)), "{what}: {}", file.display());
             }
         }
-        let checked = treeops::checkable_entries(text, "/lib/_目录.md");
-        let checked: Vec<_> = checked.into_iter().map(|e| (e.name.unwrap_or_default(), e.title)).collect();
-        assert_eq!(checked, seen, "{what}");
-
-        // The same page in a folder that holds what it lists and `z.md`.
-        let dir = fresh(&format!("rule-index-entries-{i}"));
-        fs::create_dir_all(dir.join("a").join("b")).unwrap();
-        fs::write(dir.join("_目录.md"), text).unwrap();
-        fs::write(dir.join("z.md"), "").unwrap();
-        let mut held = true;
-        for i in (0..want.len()).filter(named) {
-            let path = dir.join(want[i].1);
-            held &= if want[i].1 == "sub" { fs::create_dir(path).is_ok() } else { fs::File::create_new(path).is_ok() };
-        }
-        if !held {
-            // The disk does not tell `A.md` from `a.md`.
+        // Only what lies further down is missing.
+        let missing = treeops::missing_index_entries(&dir, &index, text);
+        let missing: Vec<_> = missing.into_iter().map(|e| format!(":{}", e.title)).collect();
+        let deeper: Vec<_> = checked.split(" | ").filter(|entry| entry.starts_with(':')).collect();
+        assert_eq!(missing, deeper, "{what}");
+        if !apart {
             continue;
         }
         // Unifying names and entries.
-        assert_eq!(treeops::unlisted_notes(&dir, text), [dir.join("z.md")], "{what}");
-        // The folder tree: a level for each entry above that has a row.
+        let unlisted: Vec<_> = others.iter().map(|name| dir.join(name)).collect();
+        assert_eq!(treeops::unlisted_notes(&dir, text), unlisted, "{what}");
+        // The folder tree, which shows folders and notes: a level for each
+        // entry above that has a row.
         let listed: Vec<_> = (0..want.len())
-            .filter(named)
+            .filter(|&i| want[i].1 == "sub" || want[i].1.ends_with(".md"))
             .map(|i| (want[i].1.to_string(), above(i).iter().filter(|&up| named(up)).count()))
             .collect();
         let tree = library::list(&dir, &dir).unwrap().into_iter().skip(1).take(listed.len());

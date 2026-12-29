@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::backlinks::split_str_path;
 use crate::i18n::t;
 use crate::index_list::{self, entry_of, escape_label};
 use crate::library;
@@ -47,37 +48,49 @@ pub fn find_index_name<'a>(names: &[&'a str]) -> Option<&'a str> {
 
 /// The index page of `folder`: a real file, never a link.
 pub fn find_index_file(folder: &Path) -> Option<PathBuf> {
-    find_index_with(folder, |path| path)
+    find_index_in(&mut Listings::default(), folder)
+}
+
+/// `find_index_file` from what the operation listed before.
+pub(super) fn find_index_in(folders: &mut Listings, folder: &Path) -> Option<PathBuf> {
+    find_index_with(folders, folder, |_, path| path)
 }
 
 /// The index found as `find_index_file` finds it, selected through the handle
-/// `SelectedIndex::open` checks it with: the look at its name only picks it.
+/// `SelectedIndex::open_in` checks it with: the look at its name only picks it.
 pub(super) fn find_index_for_rewrite(folder: &Path) -> Option<SelectedIndex> {
-    find_index_with(folder, SelectedIndex::open)
+    find_index_with(&mut Listings::default(), folder, SelectedIndex::open_in)
 }
 
-pub(super) fn find_index_with<T>(folder: &Path, mut select: impl FnMut(PathBuf) -> T) -> Option<T> {
-    let mut check = |path: PathBuf| {
+/// The index page of `folder` as `select` takes it. `folders` is what the
+/// operation lists its folders to hold.
+pub(super) fn find_index_with<T>(
+    folders: &mut Listings,
+    folder: &Path,
+    mut select: impl FnMut(&mut Listings, PathBuf) -> T,
+) -> Option<T> {
+    let mut check = |folders: &mut Listings, path: PathBuf| {
         let meta = fs::symlink_metadata(&path).ok()?;
-        (meta.is_file() && !library::link(&meta)).then(|| select(path))
+        (meta.is_file() && !library::link(&meta)).then(|| select(folders, path))
     };
     // The usual name, which comes first anyway, without listing the folder.
-    if let Some(index) = check(folder.join(INDEX_NAMES[0])) {
+    if let Some(index) = check(folders, folder.join(INDEX_NAMES[0])) {
         return Some(index);
     }
-    let names: Vec<String> = fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
+    let names = folders.names(folder);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    in_index_order(&names).into_iter().find_map(|name| check(folder.join(name)))
+    in_index_order(&names).into_iter().find_map(|name| check(folders, folder.join(name)))
 }
 
 /// The file or folder directly in the index's folder that an entry `href`
 /// stands for: `a.md`, `sub`, or `sub/_目录.md` for `sub`.
 pub fn child_name(href: &str) -> Option<String> {
-    match LinkTarget::written(href).parts()?[..] {
+    child_of(&LinkTarget::written(href))
+}
+
+/// `child_name` of an address that is read already.
+pub(crate) fn child_of(target: &LinkTarget) -> Option<String> {
+    match target.parts()?[..] {
         [name] => Some(name.to_string()),
         [folder, index] if is_index_name(index) => Some(folder.to_string()),
         _ => None,
@@ -129,39 +142,29 @@ pub(super) fn edit_index_text(
     edit: &IndexEdit,
     is_folder: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    let entries = index_list::scan_index(text).entries;
-    let from = entry_of(&entries, name);
+    let scan = index_list::scan_index(text);
+    let entries = &scan.entries;
+    let from = entry_of(entries, name);
     let (to, place) = match edit {
         IndexEdit::Drop { target, place } => {
-            let to = entry_of(&entries, target)?;
+            let to = entry_of(entries, target)?;
             if *place == DropPlace::Into && (is_folder(name) || is_folder(target)) {
                 return None;
             }
             (to, *place)
         }
-        IndexEdit::Outdent => (entries[from?].parent?, DropPlace::After),
-        IndexEdit::Indent | IndexEdit::Shift { .. } => {
+        IndexEdit::Outdent => return index_list::outdent_entry(text, from?).map(|edit| edit.text),
+        IndexEdit::Indent => {
             let from = from?;
-            let down = matches!(edit, IndexEdit::Shift { up: false });
-            let mut siblings = entries.iter().filter(|e| e.parent == entries[from].parent);
-            let to = if down {
-                siblings.find(|e| e.index > from)?
-            } else {
-                siblings.rfind(|e| e.index < from)?
-            };
-            let place = if matches!(edit, IndexEdit::Indent) {
-                if index_list::folder_entry(&entries[from].href, &is_folder)
-                    || index_list::folder_entry(&to.href, &is_folder)
-                {
-                    return None;
-                }
-                DropPlace::Into
-            } else if down {
-                DropPlace::After
-            } else {
-                DropPlace::Before
-            };
-            (to.index, place)
+            let to = index_list::beside_across_headings(&scan, from, true)?;
+            if [from, to].iter().any(|&i| index_list::folder_entry(&entries[i].href, &is_folder)) {
+                return None;
+            }
+            (to, DropPlace::Into)
+        }
+        IndexEdit::Shift { up } => {
+            let place = if *up { DropPlace::Before } else { DropPlace::After };
+            (index_list::beside_across_headings(&scan, from?, *up)?, place)
         }
     };
     let edited = match from {
@@ -200,12 +203,14 @@ pub fn remove_entry(text: &str, name: &str) -> Option<String> {
     index_list::remove_entry(text, i).map(|edit| edit.text)
 }
 
+/// The index without its entries to the missing file `target`. No file tells
+/// what else they might mean, so only those spelled like it go.
 pub fn remove_entries_to(text: &str, index_file: &str, target: &str) -> Option<String> {
-    let want = path_key(target);
+    let (note, want) = (split_str_path(index_file), split_str_path(target));
     let entries = index_list::scan_index(text).entries;
     let mut out = text.to_string();
     for entry in entries.iter().rev() {
-        if resolve_index_link_target(&entry.href, index_file).is_some_and(|to| path_key(&to) == want)
+        if entry.address.target.split(&note).is_some_and(|to| to == want)
             && let Some(edit) = index_list::remove_entry(&out, entry.index)
         {
             out = edit.text;
@@ -276,44 +281,32 @@ fn rename_in_index_inner(
     directory: Option<bool>,
     title: Option<&str>,
 ) -> Option<String> {
-    let custom_title = title
-        .filter(|s| !s.trim().is_empty())
-        .map(|t| escape_label(t.split_whitespace().collect::<Vec<_>>().join(" ").trim()));
-
     let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+    let moved = path(from);
+    // Chosen before a link changes: afterwards an entry that read `to` all
+    // along looks like one of them.
+    let entries: Vec<_> = index_list::scan_index(text)
+        .entries
+        .into_iter()
+        .filter(|entry| entry.name.as_deref().is_some_and(|name| twins.under(&path(name), &moved)))
+        .collect();
     let mut next = if from == to {
         text.to_string()
     } else {
         let file = path("_index.md");
-        rewrite_links(text, &file, &file, &[(path(from), path(to))], twins, &[]).text
+        rewrite_links(text, &file, &file, &[(moved, path(to))], twins, &[]).text
     };
-
-    // The links of a renamed entry read exactly `to` by now, those of its
-    // neighbour `A.md` keep reading so beside `a.md`.
-    let mine = |name: &str| if from == to { twins.under(&path(name), &path(to)) } else { name == to };
-    next = edit_lines(&next, |next| {
-        let scan = index_list::scan_index(next);
-        let mut edits = Vec::new();
-        for entry in &scan.entries {
-            if !entry.name.as_deref().is_some_and(mine) {
-                continue;
-            }
-            let Some(line_start) = scan.lines.get(entry.line).map(|l| l.start) else {
-                continue;
-            };
-            let is_folder = directory
-                .unwrap_or_else(|| index_list::folder_entry(&entry.href, |_| false));
-            let old_title = escape_label(title_for(from, is_folder));
-            let new_title = escape_label(title_for(to, is_folder));
-            let replacement = match &custom_title {
-                Some(wanted) if entry.label != *wanted => wanted.clone(),
-                None if entry.label == old_title && new_title != old_title => new_title,
-                _ => continue,
-            };
-            edits.push((line_start + entry.label_from, line_start + entry.label_to, replacement));
+    for entry in entries {
+        let is_folder = directory.unwrap_or_else(|| index_list::folder_entry(&entry.href, |_| false));
+        let title = match title.filter(|title| !title.trim().is_empty()) {
+            Some(title) => title,
+            None if entry.title == title_for(from, is_folder) => title_for(to, is_folder),
+            None => continue,
+        };
+        if let Some(edit) = index_list::retitle_entry(&next, entry.index, title) {
+            next = edit.text;
         }
-        edits
-    })?;
+    }
     (next != text).then_some(next)
 }
 

@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, is_separator};
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window, point, px};
 use marklore_core::index_list::{self, IndexListEntry, IndexScan, Place as IndexPlace};
-use marklore_core::linktarget::{LinkTarget, Place};
+use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
 
 use crate::editor::{Editor, EditorEvent, OpenDisposition, OpenTarget};
@@ -509,7 +509,7 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
         );
         return;
     }
-    this_ed.open_link(&index_list::link_target(href), disposition, window, cx);
+    this_ed.open_link_target(LinkTarget::written(href), disposition, window, cx);
 }
 
 
@@ -1710,50 +1710,25 @@ pub(super) enum MissingCreateTarget {
 }
 
 pub(super) fn parse_missing_create_target(href: &str) -> Option<MissingCreateTarget> {
-    let LinkTarget { place, path, .. } = LinkTarget::written(href);
-    if place != Place::Relative || path.contains('\\') {
+    let link = LinkTarget::written(href);
+    let parts = link.parts()?;
+    let is_folder = link.path.ends_with(is_separator);
+    // `parts` passes over a level without a name; nothing is made from one.
+    let mut levels = link.path.strip_suffix(is_separator).unwrap_or(&link.path).split(is_separator);
+    if levels.any(str::is_empty) || parts.iter().any(|name| treeops::validate_single_child_name(name).is_err()) {
         return None;
     }
-    let rel = path.strip_prefix("./").unwrap_or(&path);
-    if rel.is_empty() || rel.starts_with('/') {
-        return None;
-    }
-    if let Some(folder) = rel.strip_suffix('/') {
-        if folder.contains('/') || treeops::validate_single_child_name(folder).is_err() {
-            return None;
+    match parts[..] {
+        [name] if !is_folder && treeops::is_markdown_path(name) => {
+            Some(MissingCreateTarget::Note { name: name.to_string() })
         }
-        return Some(MissingCreateTarget::Folder {
-            name: folder.to_string(),
-        });
-    }
-    let mut parts = rel.split('/');
-    let first = parts.next()?;
-    match (parts.next(), parts.next()) {
-        (None, None) => {
-            treeops::validate_single_child_name(first).ok()?;
-            if treeops::is_markdown_path(first) {
-                Some(MissingCreateTarget::Note {
-                    name: first.to_string(),
-                })
-            } else if !index_list::has_short_extension(first) {
-                Some(MissingCreateTarget::Folder {
-                    name: first.to_string(),
-                })
-            } else {
-                None
-            }
+        [name] if is_folder || !index_list::has_short_extension(name) => {
+            Some(MissingCreateTarget::Folder { name: name.to_string() })
         }
-        (Some(second), None) => {
-            if !treeops::is_index_name(second) {
-                return None;
-            }
-            treeops::validate_single_child_name(first).ok()?;
-            treeops::validate_single_child_name(second).ok()?;
-            Some(MissingCreateTarget::FolderWithIndex {
-                folder_name: first.to_string(),
-                index_name: second.to_string(),
-            })
-        }
+        [folder, index] if !is_folder && treeops::is_index_name(index) => Some(MissingCreateTarget::FolderWithIndex {
+            folder_name: folder.to_string(),
+            index_name: index.to_string(),
+        }),
         _ => None,
     }
 }

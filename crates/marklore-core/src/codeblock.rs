@@ -287,12 +287,10 @@ pub(crate) fn fence_source<'a>(
     found
 }
 
-fn col_width(s: &str) -> usize {
-    let mut cols = 0usize;
-    for ch in s.chars() {
-        cols += if ch == '\t' { 4 - (cols % 4) } else { 1 };
-    }
-    cols
+/// The column behind `text` that starts in column `from`: a tab goes on to the
+/// next multiple of four.
+pub(crate) fn column_after(from: usize, text: &str) -> usize {
+    text.chars().fold(from, |col, ch| col + if ch == '\t' { 4 - (col % 4) } else { 1 })
 }
 
 fn strip_quote_prefixes(mut line: &str, depth: usize) -> Option<&str> {
@@ -315,7 +313,7 @@ fn matches_container_source(
     let Some(after_quotes) = strip_quote_prefixes(first_prefix, quote_depth) else {
         return false;
     };
-    let list_cols = col_width(after_quotes);
+    let list_cols = column_after(0, after_quotes);
     let mut raw_lines = raw.lines();
     let mut source_lines = source.lines();
     let Some(raw_first) = raw_lines.next() else {

@@ -535,7 +535,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     n.clone()
                 }
             } else {
-                index_list::link_target(&entry.href)
+                entry.address.target.address.clone()
             };
 
             let can_create_missing = missing

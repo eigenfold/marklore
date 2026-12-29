@@ -118,11 +118,18 @@ fn with_line_end_of(lead: &str, yaml: &str) -> String {
 /// The lines of `yaml`, by the same line ends as the fences around it
 /// (`line_at`).
 pub(crate) fn split_lines(yaml: &str) -> Vec<&str> {
-    let (mut lines, mut at) = (Vec::new(), 0);
+    lines_from(yaml, 0).into_iter().map(|(_, line, _)| line).collect()
+}
+
+/// The lines of `text` from the byte `at` on (`line_at`): where each starts,
+/// what it holds and its line end.
+pub(crate) fn lines_from(text: &str, mut at: usize) -> Vec<(usize, &str, &str)> {
+    let mut lines = Vec::new();
     loop {
-        let (line, next) = line_at(yaml, at);
-        lines.push(line);
-        if next == at + line.len() {
+        let (line, next) = line_at(text, at);
+        let end = &text[at + line.len()..next];
+        lines.push((at, line, end));
+        if end.is_empty() {
             return lines;
         }
         at = next;

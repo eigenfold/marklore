@@ -33,6 +33,7 @@ pub(crate) use fs_io::{
     FileCheck, IdentityPolicy, check_file_unchanged_with,
     create_file_atomic_no_replace_with_id_locked, file_identity_from_file, lock_tree_writes,
 };
+pub(crate) use index_text::child_of;
 pub use index_text::{
     DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file,
     find_index_name, href_for, insert_entry, is_index_name, new_index_text,
@@ -41,7 +42,8 @@ pub use index_text::{
 };
 pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links};
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, edit_lines, find_destinations, note_eol, try_rewrite_links,
+    CodeLines, DestKind, DestMatch, InlineSpan, edit_lines, find_destinations, note_eol,
+    try_rewrite_links,
 };
 pub use move_undo::{
     BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
@@ -70,7 +72,7 @@ pub use unify_repair::{
     index_repair_candidates, missing_index_entries, plan_unify, execute_unify_with_undo,
     unify_key, unlisted_notes,
 };
-pub(crate) use unify_repair::index_target_path;
+pub(crate) use unify_repair::{checked_targets, index_target_path};
 
 use fs_io::{
     ReplaceCheckedError, collect_all_notes, decode_tree_text, disk_writes_have_drift,
@@ -85,7 +87,7 @@ use fs_io::{
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
-    edit_index_text, find_index_for_rewrite, rename_in_index_for_kind,
+    edit_index_text, find_index_for_rewrite, find_index_in, rename_in_index_for_kind,
     splice_byte_edits,
 };
 use link_rewrite::{Listings, change_lines, dir_of, is_index_path, same_entry};
@@ -98,4 +100,3 @@ use move_undo::{
 };
 use rename::{compute_affected_notes, relocate_path_checked};
 use undo_io::undo_escape;
-use unify_repair::resolve_index_link_target;

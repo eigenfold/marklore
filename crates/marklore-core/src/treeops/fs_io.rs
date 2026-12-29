@@ -2749,11 +2749,8 @@ pub(super) struct SelectedIndex {
 }
 
 impl SelectedIndex {
-    pub(super) fn open(path: PathBuf) -> Self {
-        Self::open_in(&mut Listings::default(), path)
-    }
-
-    /// `open` with what the operation lists its folders to hold.
+    /// The index at `path`. `folders` is what the operation lists its folders
+    /// to hold.
     pub(super) fn open_in(folders: &mut Listings, path: PathBuf) -> Self {
         let file = open_rewrite_file(&path);
         let entry = match &file {

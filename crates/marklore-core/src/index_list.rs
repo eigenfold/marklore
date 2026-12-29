@@ -10,11 +10,10 @@
 use std::collections::HashMap;
 use std::path::is_separator;
 
-use pulldown_cmark::{Event, Parser, Tag};
-
-use crate::linktarget::{LinkTarget, Place as LinkPlace};
-use crate::properties::{behind_front, front_lines};
-use crate::treeops;
+use crate::codeblock::column_after;
+use crate::linktarget::{InlineAddress, LinkTarget, Place as LinkPlace};
+use crate::properties::{behind_front, lines_from, split_front, split_lines};
+use crate::treeops::{self, CodeLines};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexLine {
@@ -35,12 +34,14 @@ pub struct IndexListEntry {
     pub gap: String,
     pub label: String,
     pub title: String,
+    /// What stands between the link's parentheses, a title behind the address
+    /// included.
     pub href: String,
+    /// The address in it, by its place in the line.
+    pub address: InlineAddress,
     pub name: Option<String>,
     pub label_from: usize,
     pub label_to: usize,
-    pub href_from: usize,
-    pub href_to: usize,
     pub rest: String,
     pub parent: Option<usize>,
     pub depth: usize,
@@ -95,33 +96,7 @@ pub struct CommentBlock {
     pub text: String,
 }
 
-fn columns(indent: &str) -> usize {
-    let mut width = 0usize;
-    for c in indent.chars() {
-        width = if c == '\t' {
-            width + 4 - (width % 4)
-        } else {
-            width + 1
-        };
-    }
-    width
-}
-
-fn is_fence_open(line: &str) -> Option<(char, usize, &str)> {
-    let b = line.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() && i < 3 && b[i] == b' ' {
-        i += 1;
-    }
-    let ch = *b.get(i)? as char;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let count = b[i..].iter().take_while(|&&x| x == ch as u8).count();
-    (count >= 3).then_some((ch, count, &line[i + count..]))
-}
-
-fn is_atx_heading_line(line: &str) -> bool {
+pub(crate) fn is_atx_heading_line(line: &str) -> bool {
     let b = line.as_bytes();
     let mut i = 0usize;
     while i < b.len() && i < 3 && b[i] == b' ' {
@@ -165,73 +140,50 @@ fn find_html_comment_open(line: &str) -> Option<usize> {
     None
 }
 
-/// Which `lines` of `text` hold no list entry: front matter, code and comments.
-fn index_skips(text: &str, lines: &[&str]) -> Vec<bool> {
-    let mut skip = vec![false; lines.len()];
-    let mut i = front_lines(text);
-    for s in &mut skip[..i] {
-        *s = true;
-    }
-    let mut fence: Option<(char, usize)> = None;
+/// For each of the `lines` of `text` whether it is front matter, code or a
+/// comment, and otherwise the list item with a link it holds.
+fn read_items(text: &str, lines: &[IndexLine]) -> (Vec<bool>, Vec<Option<ParsedItem>>) {
+    let front = split_front(text).map_or(0, |front| front.body);
+    let mut code = CodeLines::default();
     let mut comment = false;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((fch, flen)) = fence {
-            skip[i] = true;
-            if let Some((ch, len, rest)) = is_fence_open(line) {
-                if ch == fch && len >= flen && rest.trim().is_empty() {
-                    fence = None;
-                }
+    lines
+        .iter()
+        .map(|IndexLine { text: line, start, .. }| {
+            if *start < front {
+                return (true, None);
             }
-            i += 1;
-            continue;
-        }
-        if comment {
-            skip[i] = true;
-            if line.contains("-->") {
-                comment = false;
+            if comment {
+                comment = !line.contains("-->");
+                return (true, None);
             }
-            i += 1;
-            continue;
-        }
-        if let Some((ch, len, _)) = is_fence_open(line) {
-            fence = Some((ch, len));
-            skip[i] = true;
-            i += 1;
-            continue;
-        }
-        if let Some(item) = parse_item(line) {
-            let rest = &line[item.total_end..];
-            if let Some(at) = find_html_comment_open(rest)
-                && !rest[at + 4..].contains("-->")
-            {
-                comment = true;
+            if code.is_code(line) {
+                return (true, None);
             }
-        } else if let Some(at) = find_html_comment_open(line)
-            && !is_atx_heading_line(line)
-        {
-            skip[i] = true;
-            if !line[at + 4..].contains("-->") {
-                comment = true;
-            }
-        }
-        i += 1;
-    }
-    skip
+            let item = parse_item(line);
+            // In an item only what stands behind its link may be a comment.
+            let rest = &line[item.as_ref().map_or(0, |item| item.address.end)..];
+            let open = find_html_comment_open(rest).filter(|_| item.is_some() || !is_atx_heading_line(line));
+            comment = open.is_some_and(|at| !rest[at + 4..].contains("-->"));
+            (item.is_none() && open.is_some(), item)
+        })
+        .unzip()
 }
 
 struct ParsedItem {
-    lead_end: usize,
-    marker_end: usize,
-    gap_end: usize,
+    prefix: ItemPrefix,
     label_from: usize,
     label_to: usize,
-    href_from: usize,
-    href_to: usize,
-    total_end: usize,
+    address: InlineAddress,
 }
 
-fn parse_item(line: &str) -> Option<ParsedItem> {
+/// Where the parts in front of a list item's text end.
+struct ItemPrefix {
+    lead: usize,
+    marker: usize,
+    gap: usize,
+}
+
+fn item_prefix(line: &str) -> Option<ItemPrefix> {
     let b = line.as_bytes();
     let mut i = 0usize;
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
@@ -263,82 +215,25 @@ fn parse_item(line: &str) -> Option<ParsedItem> {
     if i == marker_end {
         return None;
     }
-    let gap_end = i;
-    if b.get(i) != Some(&b'[') {
+    Some(ItemPrefix { lead: lead_end, marker: marker_end, gap: i })
+}
+
+fn parse_item(line: &str) -> Option<ParsedItem> {
+    let b = line.as_bytes();
+    let prefix = item_prefix(line)?;
+    if b.get(prefix.gap) != Some(&b'[') {
         return None;
     }
-    i += 1;
-    let label_from = i;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            i += 2;
-            continue;
-        }
-        if b[i] == b']' || b[i] == b'\n' {
-            break;
-        }
-        i += 1;
+    let label_from = prefix.gap + 1;
+    let mut i = label_from;
+    while i < b.len() && b[i] != b']' {
+        i += if b[i] == b'\\' && i + 1 < b.len() { 2 } else { 1 };
     }
     if b.get(i) != Some(&b']') || b.get(i + 1) != Some(&b'(') {
         return None;
     }
-    let label_to = i;
-    i += 2;
-    let href_from = i;
-    if b.get(i) == Some(&b'<') {
-        i += 1;
-        while i < b.len() && b[i] != b'>' && b[i] != b'\n' {
-            i += 1;
-        }
-        if b.get(i) != Some(&b'>') {
-            return None;
-        }
-        i += 1;
-        let mut depth = 0usize;
-        while i < b.len() && b[i] != b'\n' {
-            if b[i] == b'(' {
-                depth += 1;
-            } else if b[i] == b')' {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            i += 1;
-        }
-    } else {
-        let mut depth = 0usize;
-        while i < b.len() && b[i] != b'\n' {
-            if b[i] == b'\\' && i + 1 < b.len() {
-                i += 2;
-                continue;
-            }
-            if b[i] == b'(' {
-                depth += 1;
-            } else if b[i] == b')' {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            i += 1;
-        }
-    }
-    if b.get(i) != Some(&b')') {
-        return None;
-    }
-    let href_to = i;
-    let total_end = i + 1;
-    Some(ParsedItem {
-        lead_end,
-        marker_end,
-        gap_end,
-        label_from,
-        label_to,
-        href_from,
-        href_to,
-        total_end,
-    })
+    let address = InlineAddress::read(line, i + 2)?;
+    Some(ParsedItem { prefix, label_from, label_to: i, address })
 }
 
 pub fn unescape_label(label: &str) -> String {
@@ -394,18 +289,6 @@ pub fn has_short_extension(name: &str) -> bool {
 
 pub fn is_attachment(name: &str) -> bool {
     has_short_extension(name) && !treeops::is_markdown_path(name)
-}
-
-/// The address of an entry `[…](href)` as the Markdown parser gives it
-/// ([`LinkTarget::read`]); what it reads no link in is its first word, as for
-/// [`LinkTarget::written`].
-pub fn link_target(href: &str) -> String {
-    Parser::new(&format!("[]({href})"))
-        .find_map(|event| match event {
-            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| href.split_whitespace().next().unwrap_or("").to_string())
 }
 
 /// Whether the entry `[…](href)` points to a path from the index's folder.
@@ -474,57 +357,18 @@ pub fn link_folder(href: &str) -> Option<LinkFolder> {
 
 pub fn scan_index(text: &str) -> IndexScan {
     let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
-    let body = &text[bom.len()..];
-    let mut lines = Vec::new();
-    let mut offset = bom.len();
-    let bytes = body.as_bytes();
-    let mut line_start = 0usize;
-    let mut i = 0usize;
-    while i <= bytes.len() {
-        if i == bytes.len() {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: String::new(),
-                start: offset,
-            });
-            break;
-        }
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: "\r\n".to_string(),
-                start: offset,
-            });
-            offset += own.len() + 2;
-            i += 2;
-            line_start = i;
-        } else if bytes[i] == b'\n' {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: "\n".to_string(),
-                start: offset,
-            });
-            offset += own.len() + 1;
-            i += 1;
-            line_start = i;
-        } else {
-            i += 1;
-        }
-    }
-
-    let line_refs: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
-    let skip = index_skips(text, &line_refs);
+    let lines: Vec<IndexLine> = lines_from(text, bom.len())
+        .into_iter()
+        .map(|(start, line, eol)| IndexLine { text: line.to_string(), eol: eol.to_string(), start })
+        .collect();
+    let (skip, items) = read_items(text, &lines);
     let mut entries: Vec<IndexListEntry> = Vec::new();
     let mut runs: Vec<IndexRun> = Vec::new();
     let mut current_run: Option<usize> = None;
     let mut stack: Vec<usize> = Vec::new();
 
-    for (k, line) in lines.iter().enumerate() {
-        let parsed = if skip[k] { None } else { parse_item(&line.text) };
-        let Some(p) = parsed else {
+    for (k, (line, item)) in lines.iter().zip(items).enumerate() {
+        let Some(ParsedItem { prefix, label_from, label_to, address }) = item else {
             if current_run.is_some() && !skip[k] && line.text.trim().is_empty() {
                 continue;
             }
@@ -547,13 +391,10 @@ pub fn scan_index(text: &str) -> IndexScan {
                 r
             }
         };
-        let lead = &line.text[..p.lead_end];
-        let marker = &line.text[p.lead_end..p.marker_end];
-        let gap = &line.text[p.marker_end..p.gap_end];
-        let label = &line.text[p.label_from..p.label_to];
-        let href = &line.text[p.href_from..p.href_to];
-        let indent = columns(lead);
-        let content = indent + marker.len() + columns(gap);
+        let lead = &line.text[..prefix.lead];
+        let label = &line.text[label_from..label_to];
+        let indent = column_after(0, lead);
+        let content = column_after(indent, &line.text[prefix.lead..prefix.gap]);
         while let Some(&top) = stack.last() {
             if indent < entries[top].content {
                 stack.pop();
@@ -571,17 +412,17 @@ pub fn scan_index(text: &str) -> IndexScan {
             lead: lead.to_string(),
             indent,
             content,
-            marker: marker.to_string(),
-            gap: gap.to_string(),
+            marker: line.text[prefix.lead..prefix.marker].to_string(),
+            gap: line.text[prefix.marker..prefix.gap].to_string(),
             label: label.to_string(),
             title: unescape_label(label),
-            href: href.to_string(),
-            name: treeops::child_name(href),
-            label_from: p.label_from,
-            label_to: p.label_to,
-            href_from: p.href_from,
-            href_to: p.href_to,
-            rest: line.text[p.total_end..].to_string(),
+            // Between `](` and `)`.
+            href: line.text[label_to + 2..address.end - 1].to_string(),
+            name: treeops::child_of(&address.target),
+            label_from,
+            label_to,
+            rest: line.text[address.end..].to_string(),
+            address,
             parent,
             depth,
             children: Vec::new(),
@@ -703,11 +544,10 @@ pub fn siblings(scan: &IndexScan, i: usize) -> &[usize] {
 }
 
 fn reindent(text: &str, width: usize, lead: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut w = 0usize;
-    while i < bytes.len() && w < width && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        w = if bytes[i] == b'\t' { w + 4 - (w % 4) } else { w + 1 };
+    let (mut i, mut w) = (0usize, 0usize);
+    let blanks = lead_of(text).len();
+    while i < blanks && w < width {
+        w = column_after(w, &text[i..=i]);
         i += 1;
     }
     let extra = w.saturating_sub(w.min(width));
@@ -723,7 +563,7 @@ fn child_lead(scan: &IndexScan, goal: &IndexListEntry) -> String {
     let nested: Vec<&IndexListEntry> = scan.entries.iter().filter(|e| e.parent.is_some()).collect();
     if goal.lead.contains('\t') || nested.iter().any(|e| e.lead.contains('\t')) {
         let lead = format!("{}\t", goal.lead);
-        let pad = goal.content.saturating_sub(columns(&lead));
+        let pad = goal.content.saturating_sub(column_after(0, &lead));
         return format!("{lead}{}", " ".repeat(pad));
     }
     let step = nested
@@ -860,6 +700,29 @@ fn finish(scan: &IndexScan, mut lines: Vec<LineBuf>, line: Option<usize>) -> Opt
     Some(IndexEdit { text, change, line })
 }
 
+/// Indents the entries `entries`, whose lines are in `block` as they stand in
+/// their new place, so that each reaches the text of the one it stands under
+/// as far as before. The text of an entry behind a tab does not move by as many
+/// columns as its indent.
+fn keep_nesting(scan: &IndexScan, entries: &[IndexListEntry], block: &mut [LineBuf]) {
+    let mut contents: HashMap<usize, usize> = HashMap::new();
+    let first = entries.first().map_or(0, |entry| entry.line);
+    for entry in entries {
+        let own = &mut block[entry.line - first].text;
+        if let Some(parent) = entry.parent
+            && let Some(content) = contents.get(&parent)
+        {
+            let need = content + entry.indent - scan.entries[parent].content;
+            let lead = lead_of(own);
+            let (at, have) = (lead.len(), column_after(0, lead));
+            own.insert_str(at, &" ".repeat(need.saturating_sub(have)));
+        }
+        if let Some(prefix) = item_prefix(own) {
+            contents.insert(entry.index, column_after(0, &own[..prefix.gap]));
+        }
+    }
+}
+
 pub fn move_entry(text: &str, i: usize, target: usize, place: Place) -> Option<IndexEdit> {
     let scan = scan_index(text);
     let from = scan.entries.get(i)?;
@@ -869,7 +732,8 @@ pub fn move_entry(text: &str, i: usize, target: usize, place: Place) -> Option<I
     }
     let spot = placement(&scan, goal, place);
     let start = from.line;
-    let end = scan.entries[last_under(&scan, i)].line;
+    let last = last_under(&scan, i);
+    let end = scan.entries[last].line;
     let mut lines = copy_lines(&scan);
     let mut block: Vec<LineBuf> = lines[start..=end]
         .iter()
@@ -894,25 +758,7 @@ pub fn move_entry(text: &str, i: usize, target: usize, place: Place) -> Option<I
         })
         .collect();
 
-    if let Some(head) = parse_item(&block[0].text) {
-        let head_lead = &block[0].text[..head.lead_end];
-        let head_marker = &block[0].text[head.lead_end..head.marker_end];
-        let head_gap = &block[0].text[head.marker_end..head.gap_end];
-        let content = columns(head_lead) + head_marker.len() + columns(head_gap);
-        for (k, blk_line) in block.iter_mut().enumerate().skip(1) {
-            let own = &lines[start + k].text;
-            if own.trim().is_empty() {
-                continue;
-            }
-            let need = (columns(lead_of(own)) + content).saturating_sub(from.content);
-            let lead = lead_of(&blk_line.text).to_string();
-            let have = columns(&lead);
-            if have < need {
-                let rest = &blk_line.text[lead.len()..];
-                blk_line.text = format!("{lead}{}{rest}", " ".repeat(need - have));
-            }
-        }
-    }
+    keep_nesting(&scan, &scan.entries[i..=last], &mut block);
 
     let mut at = spot.at;
     let block_len = block.len();
@@ -924,16 +770,26 @@ pub fn move_entry(text: &str, i: usize, target: usize, place: Place) -> Option<I
     finish(&scan, lines, Some(at))
 }
 
+/// The entry before `i` in `level`, or the one behind it.
+fn beside(level: &[usize], i: usize, before: bool) -> Option<usize> {
+    let at = level.iter().position(|&x| x == i)?;
+    level.get(if before { at.checked_sub(1)? } else { at + 1 }).copied()
+}
+
+/// The entry beside `i` as the tree shows them: it has no headings, so the
+/// list behind one goes on with the list before it.
+pub fn beside_across_headings(scan: &IndexScan, i: usize, before: bool) -> Option<usize> {
+    if scan.entries.get(i)?.parent.is_some() {
+        return beside(siblings(scan, i), i, before);
+    }
+    let roots: Vec<usize> = scan.runs.iter().flat_map(|run| run.roots.iter().copied()).collect();
+    beside(&roots, i, before)
+}
+
 pub fn indent_entry(text: &str, i: usize) -> Option<IndexEdit> {
     let scan = scan_index(text);
     scan.entries.get(i)?;
-    let level = siblings(&scan, i);
-    let at = level.iter().position(|&x| x == i)?;
-    if at > 0 {
-        move_entry(text, i, level[at - 1], Place::Into)
-    } else {
-        None
-    }
+    move_entry(text, i, beside(siblings(&scan, i), i, true)?, Place::Into)
 }
 
 pub fn outdent_entry(text: &str, i: usize) -> Option<IndexEdit> {
@@ -946,13 +802,7 @@ pub fn outdent_entry(text: &str, i: usize) -> Option<IndexEdit> {
 pub fn shift_entry(text: &str, i: usize, step: isize) -> Option<IndexEdit> {
     let scan = scan_index(text);
     scan.entries.get(i)?;
-    let level = siblings(&scan, i);
-    let pos = level.iter().position(|&x| x == i)? as isize;
-    let target_pos = pos + if step < 0 { -1 } else { 1 };
-    if target_pos < 0 || (target_pos as usize) >= level.len() {
-        return None;
-    }
-    let other = level[target_pos as usize];
+    let other = beside(siblings(&scan, i), i, step < 0)?;
     move_entry(
         text,
         i,
@@ -1057,14 +907,15 @@ pub fn remove_entry(text: &str, i: usize) -> Option<IndexEdit> {
     let scan = scan_index(text);
     let entry = scan.entries.get(i)?;
     let mut lines = copy_lines(&scan);
-    let end = scan.entries[last_under(&scan, i)].line;
     if let Some(&first_child) = entry.children.first() {
-        let width = scan.entries[first_child].indent;
-        for line in lines.iter_mut().take(end + 1).skip(entry.line + 1) {
+        let under = &scan.entries[first_child..=last_under(&scan, i)];
+        let block = &mut lines[under[0].line..=under[under.len() - 1].line];
+        for line in block.iter_mut() {
             if !line.text.trim().is_empty() {
-                line.text = reindent(&line.text, width, &entry.lead);
+                line.text = reindent(&line.text, under[0].indent, &entry.lead);
             }
         }
+        keep_nesting(&scan, under, block);
     }
     lines.remove(entry.line);
     let next = if !entry.children.is_empty() {
@@ -1077,23 +928,12 @@ pub fn remove_entry(text: &str, i: usize) -> Option<IndexEdit> {
     finish(&scan, lines, next)
 }
 
+/// The index with the title `title` for its entry `i`: words with one blank
+/// between them, as a heading shows them. None where that changes nothing.
 pub fn retitle_entry(text: &str, i: usize, title: &str) -> Option<IndexEdit> {
     let scan = scan_index(text);
     let entry = scan.entries.get(i)?;
-    let mut clean = String::with_capacity(title.len());
-    let mut prev_br = false;
-    for ch in title.chars() {
-        if ch == '\r' || ch == '\n' {
-            if !prev_br {
-                clean.push(' ');
-                prev_br = true;
-            }
-        } else {
-            prev_br = false;
-            clean.push(ch);
-        }
-    }
-    let clean = clean.trim();
+    let clean = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.is_empty() || clean == entry.title {
         return None;
     }
@@ -1102,7 +942,7 @@ pub fn retitle_entry(text: &str, i: usize, title: &str) -> Option<IndexEdit> {
     lines[entry.line].text = format!(
         "{}{}{}",
         &own[..entry.label_from],
-        escape_label(clean),
+        escape_label(&clean),
         &own[entry.label_to..]
     );
     finish(&scan, lines, Some(entry.line))
@@ -1111,58 +951,28 @@ pub fn retitle_entry(text: &str, i: usize, title: &str) -> Option<IndexEdit> {
 pub fn relink_entry(text: &str, i: usize, href: &str) -> Option<IndexEdit> {
     let scan = scan_index(text);
     let entry = scan.entries.get(i)?;
-    let raw = &entry.href;
-    let lead_ws = raw.bytes().take_while(|b| b.is_ascii_whitespace()).count();
-    let ws = &raw[..lead_ws];
-    let after_ws = &raw[lead_ws..];
-    let (target_tok, rest) = if let Some(inner) = after_ws.strip_prefix('<') {
-        if let Some(gt) = inner.find('>') {
-            (&after_ws[..gt + 2], &inner[gt + 1..])
-        } else {
-            ("", after_ws)
-        }
-    } else {
-        let tok_len = after_ws.bytes().take_while(|b| !b.is_ascii_whitespace()).count();
-        (&after_ws[..tok_len], &after_ws[tok_len..])
-    };
     // In angle brackets a space may stand as it is; the rest keeps the form
     // the writer of addresses gave it.
-    let replacement = if target_tok.starts_with('<') {
+    let replacement = if entry.address.angle {
         format!("<{}>", href.replace("%20", " "))
     } else {
         href.to_string()
     };
     let mut lines = copy_lines(&scan);
     let own = &lines[entry.line].text;
-    lines[entry.line].text = format!(
-        "{}{}{}{}{}",
-        &own[..entry.href_from],
-        ws,
-        replacement,
-        rest,
-        &own[entry.href_to..]
-    );
+    lines[entry.line].text = format!("{}{replacement}{}", &own[..entry.address.from], &own[entry.address.to..]);
     finish(&scan, lines, Some(entry.line))
 }
 
 pub fn comment_blocks(scan: &IndexScan) -> Vec<CommentBlock> {
     let lines = &scan.lines;
     let mut out = Vec::new();
-    let mut i = front_lines(&scan.source);
-    let mut fence: Option<(char, usize)> = None;
+    let front = split_front(&scan.source).map_or(0, |front| front.body);
+    let mut i = lines.iter().take_while(|line| line.start < front).count();
+    let mut code = CodeLines::default();
     while i < lines.len() {
         let text = &lines[i].text;
-        if let Some((fch, flen)) = fence {
-            if let Some((ch, len, rest)) = is_fence_open(text) {
-                if ch == fch && len >= flen && rest.trim().is_empty() {
-                    fence = None;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((ch, len, _)) = is_fence_open(text) {
-            fence = Some((ch, len));
+        if code.is_code(text) {
             i += 1;
             continue;
         }
@@ -1194,23 +1004,19 @@ pub fn comment_blocks(scan: &IndexScan) -> Vec<CommentBlock> {
 
 pub fn note_excerpt(text: &str, title: &str) -> String {
     let body = behind_front(text);
-    let mut fence = false;
+    let mut code = CodeLines::default();
     let mut comment = false;
     let mut heading: Option<String> = None;
 
-    for raw in body.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw).trim();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fence = !fence;
-            continue;
-        }
+    for raw in split_lines(body) {
+        let line = raw.trim();
         if comment {
             if line.contains("-->") {
                 comment = false;
             }
             continue;
         }
-        if fence || line.is_empty() {
+        if code.is_code(raw) || line.is_empty() {
             continue;
         }
         if line.starts_with("<!--") {
@@ -2057,6 +1863,11 @@ mod tests {
 
     #[test]
     fn the_address_of_an_entry_is_decoded_once() {
+        let address_of = |written: &str| {
+            let entry = scan_index(&format!("- [x]({written})\n")).entries.pop()?;
+            assert_eq!((entry.href.as_str(), &entry.address.target), (written, &LinkTarget::written(written)));
+            Some(entry.address.target.address)
+        };
         for (written, address) in [
             ("a&amp;b.md", "a&b.md"),
             ("a&amp;amp;b.md", "a&amp;b.md"),
@@ -2064,11 +1875,12 @@ mod tests {
             ("<a b.md> \"t\"", "a b.md"),
             ("a%20b.md#top 'x'", "a%20b.md#top"),
             ("https://x.org/?a=1&amp;b=2", "https://x.org/?a=1&b=2"),
-            ("My notes.md", "My"),
+            ("< a.pdf>", " a.pdf"),
         ] {
-            assert_eq!(link_target(written), address, "{written}");
-            assert_eq!(LinkTarget::read(&link_target(written)), LinkTarget::written(written), "{written}");
+            assert_eq!(address_of(written).as_deref(), Some(address), "{written}");
         }
+        // Markdown takes this for text, so it is no entry.
+        assert_eq!(address_of("My notes.md"), None);
         assert!(is_local_href("<a b.md>"));
         assert!(is_local_href("a&amp;b.md"));
         assert!(!is_local_href("https&#58;//x.org"));
@@ -2313,9 +2125,13 @@ mod tests {
         assert_eq!(titled.change.insert, " \\] 新");
         assert!(retitle_entry(&index, at(&index, "第二章"), "第二章").is_none());
         assert!(retitle_entry(&index, at(&index, "第二章"), "  ").is_none());
+        assert_eq!(retitle_entry("- [A](a.md)\n", 0, " B \r\n\tC  D ").unwrap().text, "- [B C D](a.md)\n");
         let angled = "- [A](<Old name.md> \"tip\") and more\n";
         assert_eq!(relink_entry(angled, 0, "New%20name.md").unwrap().text, "- [A](<New name.md> \"tip\") and more\n");
         assert_eq!(relink_entry(&index, at(&index, "附录 A"), "A2.md").unwrap().text, index.replace("(A.md)", "(A2.md)"));
+        // An escaped `>` ends no address, and the blanks around one stay.
+        let escaped = "- [A]( <a\\>b.md>  \"tip\" ) and more\n";
+        assert_eq!(relink_entry(escaped, 0, "New.md").unwrap().text, "- [A]( <New.md>  \"tip\" ) and more\n");
     }
 
     #[test]

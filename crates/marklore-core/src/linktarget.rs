@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf, is_separator};
 
+use pulldown_cmark::{Event, Parser, Tag};
+
 use crate::backlinks::{SplitPath, is_escaped, join_split, split_str_path};
 use crate::images::percent_decode;
 use crate::paths::strip_verbatim_prefix;
@@ -27,6 +29,9 @@ pub enum Place {
 /// A link's target, decoded: a malformed `%` stands for itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkTarget {
+    /// The address itself, free of entities and of backslash escapes: what a
+    /// web address is shown and opened as.
+    pub address: String,
     pub place: Place,
     /// Without the anchor, a query and `file://`.
     pub path: String,
@@ -43,8 +48,7 @@ impl LinkTarget {
         Self::of(Self::address(dest))
     }
 
-    /// The part of `dest` that `read` reads, as it stands: what a web address
-    /// is shown and opened as.
+    /// The part of `dest` that `read` reads, as it stands.
     pub fn address(dest: &str) -> &str {
         let dest = dest.trim_matches(ends_destination);
         dest.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(dest)
@@ -52,13 +56,7 @@ impl LinkTarget {
 
     /// `raw` as it stands in the Markdown source, perhaps with a title after it.
     pub fn written(raw: &str) -> Self {
-        let raw = raw.trim_matches(ends_destination);
-        let angle = raw.strip_prefix('<').and_then(|rest| {
-            let (end, _) = rest.match_indices('>').find(|&(i, _)| !is_escaped(rest.as_bytes(), i))?;
-            Some(&rest[..end])
-        });
-        let source = angle.unwrap_or_else(|| raw.split(ends_destination).next().unwrap_or(""));
-        Self::of(&decoded(source, DestKind::Inline))
+        Self::of(&decoded(source_address(raw.trim_matches(ends_destination)).0, DestKind::Inline))
     }
 
     /// A destination `treeops::find_destinations` found.
@@ -91,7 +89,7 @@ impl LinkTarget {
         } else {
             Place::Relative
         };
-        Self { place, path, anchor, scheme }
+        Self { address: text.to_string(), place, path, anchor, scheme }
     }
 
     /// The file or folder the link in the note `note` points to, whether it
@@ -157,6 +155,53 @@ impl LinkTarget {
             Place::Relative | Place::Absolute => is_markdown_path(&self.path),
             Place::Share | Place::NoFile => false,
         }
+    }
+}
+
+/// The address `raw` begins with as the text of a note writes it, and whether
+/// it stands in angle brackets, which are left out.
+fn source_address(raw: &str) -> (&str, bool) {
+    let angle = raw.strip_prefix('<').and_then(|rest| {
+        let (end, _) = rest.match_indices('>').find(|&(i, _)| !is_escaped(rest.as_bytes(), i))?;
+        Some(&rest[..end])
+    });
+    match angle {
+        Some(inner) => (inner, true),
+        None => (raw.split(ends_destination).next().unwrap_or(""), false),
+    }
+}
+
+/// The address of a link `[…](…)` in the text of a note, read once: where it
+/// stands there, and what it means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAddress {
+    /// Its first byte and the one behind it, with angle brackets around it if
+    /// it has them.
+    pub from: usize,
+    pub to: usize,
+    pub angle: bool,
+    /// Where the link ends, behind its `)`.
+    pub end: usize,
+    pub target: LinkTarget,
+}
+
+impl InlineAddress {
+    /// The address behind the `(` that ends at `at` in the line `line`; None
+    /// where the Markdown parser reads no link.
+    pub fn read(line: &str, at: usize) -> Option<Self> {
+        const OPEN: &str = "[](";
+        let link = format!("{OPEN}{}", &line[at..]);
+        let (address, end) = Parser::new(&link).into_offset_iter().find_map(|(event, range)| match event {
+            Event::Start(Tag::Link { dest_url, .. }) if range.start == 0 => {
+                Some((dest_url.to_string(), at + range.end - OPEN.len()))
+            }
+            _ => None,
+        })?;
+        let raw = &line[at..end - 1];
+        let from = at + raw.len() - raw.trim_start_matches(ends_destination).len();
+        let (source, angle) = source_address(&line[from..end - 1]);
+        let to = from + source.len() + if angle { 2 } else { 0 };
+        Some(Self { from, to, angle, end, target: LinkTarget::of(&address) })
     }
 }
 
@@ -275,6 +320,30 @@ mod tests {
         }
         assert_eq!(LinkTarget::found("a&amp;b.md", DestKind::Html).path, "a&b.md");
         assert_eq!(LinkTarget::read("a&amp;b.md").path, "a&amp;b.md");
+    }
+
+    /// Where an address stands and what it means, as the parser of Markdown
+    /// has it; what it takes for no link has no address.
+    #[test]
+    fn an_inline_address_is_found_and_read_at_once() {
+        for (link, stands, path, angle) in [
+            ("(a.md)", "a.md", "a.md", false),
+            ("( a.md  'x (y)' ) (z)", "a.md", "a.md", false),
+            ("(a(b).md)", "a(b).md", "a(b).md", false),
+            ("(< a.pdf>)", "< a.pdf>", " a.pdf", true),
+            (r#"(<a\>b.md> "t")"#, r"<a\>b.md>", "a>b.md", true),
+            ("(<a&amp;b.md>)", "<a&amp;b.md>", "a&b.md", true),
+            ("()", "", "", false),
+        ] {
+            let at = "- [x]".len();
+            let line = format!("- [x]{link}");
+            let read = InlineAddress::read(&line, at + 1).unwrap();
+            assert_eq!((&line[read.from..read.to], read.target.path.as_str(), read.angle), (stands, path, angle), "{link}");
+            assert_eq!(read.target, LinkTarget::written(&line[at + 1..read.end - 1]), "{link}");
+        }
+        for none in ["(a b.md)", "(<a.md)", "(<a<b.md>)", "(a.md", "(a.md 'x)"] {
+            assert_eq!(InlineAddress::read(none, 1), None, "{none}");
+        }
     }
 
     /// Only a space or a control character of ASCII ends a target; a space of

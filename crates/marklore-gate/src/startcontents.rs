@@ -1951,6 +1951,8 @@ mod tests {
         }
     }
 
+    include!("../../marklore-core/tests/fixtures/rules/hold.rs");
+
     /// The index texts of `marklore-core`'s table, in a folder that holds what
     /// they list, show every entry at its level under its title.
     #[test]
@@ -1963,26 +1965,21 @@ mod tests {
         }
         let table = include_str!("../../marklore-core/tests/fixtures/rules/index-entries.tsv");
         for row in table.lines().skip(1) {
-            let [what, text, entries] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("{row}") };
+            let [what, text, entries, _, others] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("{row}") };
             let text = text.replace('␊', "\n").replace('␍', "\r").replace('␉', "\t").replace("<BOM>", "\u{feff}");
             let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-entries-{}", std::process::id())));
             let _ = std::fs::remove_dir_all(dir.path());
             std::fs::create_dir_all(dir.path().join("a").join("b")).unwrap();
             std::fs::write(dir.path().join("_目录.md"), text).unwrap();
             let mut want = Vec::new();
-            let mut held = true;
+            let mut names = Vec::new();
             for entry in entries.split(" | ") {
                 let [depth, name, title] = entry.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("{entry}") };
                 want.push((depth.parse::<usize>().unwrap(), title.to_string()));
-                let path = dir.path().join(name);
-                held &= match name {
-                    "" => true,
-                    "sub" => std::fs::create_dir(path).is_ok(),
-                    _ => std::fs::File::create_new(path).is_ok(),
-                };
+                names.push(name);
             }
-            // Else the disk does not tell `A.md` from `a.md`.
-            if held {
+            let names = names.into_iter().filter(|name| !name.is_empty());
+            if hold(dir.path(), names.chain(others.split(" | "))) {
                 let mut got = Vec::new();
                 shown(&folder_data(dir.path()).unwrap().rows, 0, &mut got);
                 assert_eq!(got, want, "{what}");

@@ -318,12 +318,16 @@ pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Optio
 }
 
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
-    let link = LinkTarget::read(href);
+    resolve_target(base_file, LinkTarget::read(href))
+}
+
+/// `resolve_link` for a link that is read already.
+pub(crate) fn resolve_target(base_file: &Path, link: LinkTarget) -> ResolvedLink {
     if matches!(link.scheme.as_deref(), Some("http" | "https")) {
-        return ResolvedLink::Web(LinkTarget::address(href).to_string());
+        return ResolvedLink::Web(link.address);
     }
     let file = link.file(base_file);
-    let LinkTarget { place, path: target, anchor, .. } = link;
+    let LinkTarget { address, place, path: target, anchor, .. } = link;
     let display = match (place, &anchor) {
         (Place::Own, Some(anchor)) => return ResolvedLink::Heading { anchor: anchor.clone() },
         (Place::Own, None) => base_file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -337,7 +341,7 @@ pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
                 ResolvedLink::MissingNote { path: PathBuf::from(target), display, anchor }
             }
             Place::Relative => ResolvedLink::MissingLocalFile { path: PathBuf::from(target), display },
-            _ => ResolvedLink::Unsupported(LinkTarget::address(href).to_string()),
+            _ => ResolvedLink::Unsupported(address),
         };
     };
     if !is_markdown_path(&path) {
@@ -1199,9 +1203,14 @@ impl Editor {
     }
 
     pub(crate) fn open_link(&mut self, dest: &str, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_link_target(LinkTarget::read(dest), disposition, window, cx);
+    }
+
+    /// `open_link` for a link that is read already.
+    pub(crate) fn open_link_target(&mut self, link: LinkTarget, disposition: OpenDisposition, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(true, cx);
         self.stop_link_preview_wait(cx);
-        let resolved = resolve_link(&self.file, dest);
+        let resolved = resolve_target(&self.file, link);
         self.open_resolved_link(resolved, disposition, window, cx);
     }
 
@@ -1670,6 +1679,9 @@ mod tests {
             assert_eq!(resolve_link(&dir.join("main.md"), href), note, "{href:?}");
         }
         assert_eq!(resolve_link(&dir.join("main.md"), " <https://a.org> "), ResolvedLink::Web("https://a.org".into()));
+        // Nor does it lose a blank that angle brackets keep, once it is read.
+        let blank = resolve_target(&dir.join("main.md"), LinkTarget::written("< a.pdf>"));
+        assert_eq!(blank, ResolvedLink::MissingLocalFile { path: dir.join(" a.pdf"), display: " a.pdf".into() });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

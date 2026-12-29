@@ -602,6 +602,7 @@ mod suite {
                 (3, Some("Box"), "C:/kb/notes/Box"),
                 (5, None, "C:/kb/notes/deep/x.md"),
                 (6, None, "C:/kb/up.md"),
+                (8, Some("A.md"), "C:/kb/notes/A.md"),
                 (10, Some("T"), "C:/kb/notes/T/_目录.md"),
             ]
         );
@@ -623,12 +624,17 @@ mod suite {
         );
 
         assert_eq!(
-            remove_entries_to("- [a](a.md)\n  - [b](b.md)\n- [c](c.md)\n", "C:/kb/_目录.md", "c:\\KB\\a.md").as_deref(),
+            remove_entries_to("- [a](a.md)\n  - [b](b.md)\n- [c](c.md)\n", "C:/kb/_目录.md", "C:\\kb\\a.md").as_deref(),
             Some("- [b](b.md)\n- [c](c.md)\n")
         );
         assert_eq!(
-            remove_entries_to("- [a](a.md)\n- [x](x.md)\n- [a again](./A.md)\n", "C:/kb/_目录.md", "C:/kb/a.md").as_deref(),
-            Some("- [x](x.md)\n")
+            remove_entries_to(
+                "- [a](a.md)\n- [x](x.md)\n- [a again](./a.md)\n- [A](./A.md)\n",
+                "C:/kb/_目录.md",
+                "C:/kb/a.md"
+            )
+            .as_deref(),
+            Some("- [x](x.md)\n- [A](./A.md)\n")
         );
         assert_eq!(
             remove_entries_to("- [a](a.md)\n- [d](deep/d.md)\n", "C:/kb/_目录.md", "C:/kb/deep/d.md").as_deref(),
@@ -638,6 +644,39 @@ mod suite {
             remove_entries_to("- [a](a.md)\n", "C:/kb/_目录.md", "C:/kb/z.md"),
             None
         );
+    }
+
+    /// An entry means the file its folder lists, in other letter case only
+    /// while no other file differs from it so; one that means none is known by
+    /// its own spelling.
+    #[test]
+    fn a_missing_entry_is_told_from_one_in_other_letter_case() {
+        let dir = temp_dir("missing-other-case").canonicalize().unwrap();
+        let index = dir.join("_目录.md");
+        let missing = |text: &str| -> Vec<(String, PathBuf)> {
+            let links = library::index_links(&dir, &index, text);
+            let found = missing_index_entries(&dir, &index, text);
+            let gone: Vec<_> = links.into_iter().filter(|link| !link.present).map(|link| link.target).collect();
+            assert_eq!(gone, found.iter().map(|entry| entry.target.clone()).collect::<Vec<_>>());
+            found.into_iter().map(|entry| (entry.title, entry.target)).collect()
+        };
+        fs::write(dir.join("A.md"), "x\n").unwrap();
+        fs::create_dir(dir.join("Sub")).unwrap();
+        fs::write(dir.join("Sub").join("D.md"), "x\n").unwrap();
+        assert!(missing("- [a](a.md)\n- [sub](sub/)\n- [d](Sub/d.md)\n").is_empty());
+
+        let both = "- [b](b.md)\n- [B](B.md)\n- [A](A.md)\n";
+        assert_eq!(missing(both), [("b".to_string(), dir.join("b.md")), ("B".to_string(), dir.join("B.md"))]);
+        let page = index.to_string_lossy();
+        assert_eq!(
+            remove_entries_to(both, &page, &dir.join("b.md").to_string_lossy()).as_deref(),
+            Some("- [B](B.md)\n- [A](A.md)\n")
+        );
+        assert_eq!(
+            relocate_index_text(both, &index, &dir.join("b.md").to_string_lossy(), &dir.join("A.md")).as_deref(),
+            Some("- [A](A.md)\n- [B](B.md)\n- [A](A.md)\n")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3873,30 +3912,35 @@ mod suite {
     /// link to change differ in letter case only: the folder of the moved note
     /// and those above it, and the one a note moves to. A rename lists the
     /// first ones again right before it writes, to see changes made meanwhile.
+    /// Planning lists them once as well, also to find an index page that has
+    /// not the usual name.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_operation_lists_a_folder_once_for_all_its_notes() {
         let none = HashMap::new();
-        let reads = |notes: &[&str], rename: bool| {
+        let reads = |index: &str, notes: &[&str], rename: bool| {
             let dir = temp_dir("operation-one-listing");
             let root = dir.join("lib");
             let backups = dir.join("backups");
             fs::create_dir_all(root.join("Done")).unwrap();
             fs::write(root.join("T.md"), "x\n").unwrap();
-            fs::write(root.join("_目录.md"), "- [T](T.md)\n").unwrap();
+            fs::write(root.join(index), "- [T](T.md)\n").unwrap();
             for note in notes {
                 fs::write(root.join(note), "[t](T.md)\n").unwrap();
             }
             let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
             let above = |source: &Path| source.ancestors().count() - 1;
+            let start = FOLDER_READS.with(Cell::get);
             let (listed, folders, out) = if rename {
                 let plan = test_plan_rename(&root, &root, "T.md", "U", &none).unwrap();
                 let before = FOLDER_READS.with(Cell::get);
+                assert_eq!(before - start, above(&plan.source), "{index}");
                 let out = test_exec_rename(&root, &plan, true, &none, &backups).unwrap();
                 (FOLDER_READS.with(Cell::get) - before, 2 * above(&plan.source), out)
             } else {
                 let plan = plan_library_move(&root, &root.join("T.md"), &root.join("Done"), &none, scope).unwrap();
                 let before = FOLDER_READS.with(Cell::get);
+                assert_eq!(before - start, above(&plan.source) + 1, "{index}");
                 let out = execute_library_move_with_undo(scope, &plan, false, true, &none, &backups, None).unwrap();
                 (FOLDER_READS.with(Cell::get) - before, above(&plan.source) + 1, out)
             };
@@ -3906,9 +3950,11 @@ mod suite {
         };
         for rename in [false, true] {
             let pairs = ["ab.md", "Ab.md", "aB.md", "AB.md", "cd.md", "Cd.md"];
-            for notes in [&pairs[..1], &pairs[..]] {
-                let (listed, folders) = reads(notes, rename);
-                assert_eq!(listed, folders, "rename: {rename}, {notes:?}");
+            for index in ["_目录.md", "SUMMARY.md"] {
+                for notes in [&pairs[..1], &pairs[..]] {
+                    let (listed, folders) = reads(index, notes, rename);
+                    assert_eq!(listed, folders, "rename: {rename}, {index}, {notes:?}");
+                }
             }
         }
     }
@@ -4089,7 +4135,7 @@ mod suite {
         let usual = dir.join("_目录.md");
         std::os::unix::fs::symlink(&elsewhere, &usual).unwrap();
         let backups = dir.join("_backups");
-        let selected = SelectedIndex::open(usual.clone());
+        let selected = SelectedIndex::open_in(&mut Listings::default(), usual.clone());
         let res = rewrite_selected_index(selected, &backups, |t| Some(format!("{t}- [New](New.md)\n")));
         assert!(res.is_err(), "unexpected: {:?}", res.map(|c| c.map(|c| c.rewritten)));
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "# Elsewhere\n\n- [Old](Old.md)\n");
@@ -5752,6 +5798,12 @@ mod suite {
             rename_in_index("- [A](A.md)\n- [b](b.md)\n", Path::new("/lib"), "b.md", "a.md", &no_twins(), Some("New"))
                 .as_deref(),
             Some("- [A](A.md)\n- [New](a.md)\n")
+        );
+        // Nor to an entry that had the new name all along.
+        assert_eq!(
+            rename_in_index("- [x](a.md)\n- [b](b.md)\n", Path::new("/lib"), "b.md", "a.md", &no_twins(), Some("New"))
+                .as_deref(),
+            Some("- [x](a.md)\n- [New](a.md)\n")
         );
     }
 

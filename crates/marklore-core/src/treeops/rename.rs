@@ -231,13 +231,14 @@ pub(super) fn plan_rename_with(
         Vec::new()
     };
 
-    let own_index = find_index_file(&folder_canon).map(|p| path_key(&p.to_string_lossy()));
+    let mut folders = Listings::default();
+    let own_index = find_index_in(&mut folders, &folder_canon).map(|p| path_key(&p.to_string_lossy()));
     let (affected, planned_links) = scope
         .filter(|_| !moves.is_empty() || !anchors.is_empty())
         .map_or_else(
             || (Vec::new(), Vec::new()),
             |scope| {
-                let twins = CaseTwins::read_present(moves.iter().map(|(from, _)| from));
+                let twins = CaseTwins::present(&mut folders, moves.iter().map(|(from, _)| from));
                 compute_affected_notes(&scope.notes(), &moves, &twins, &anchors, own_index.as_deref(), drafts)
             },
         );
@@ -1081,7 +1082,7 @@ pub(super) fn execute_library_rename_with_hooks(
     let folder = plan.source.parent().ok_or_else(|| t("无效路径"))?;
     // What the folders held before anything moves, asked by every step below.
     let mut folders = Listings::default();
-    let own_index = index_text::find_index_with(folder, |path| SelectedIndex::open_in(&mut folders, path));
+    let own_index = index_text::find_index_with(&mut folders, folder, SelectedIndex::open_in);
     let is_own_index = own_index.as_ref().is_some_and(|i| same_path_ci(&i.path, &plan.source));
     let own_index_key = own_index.as_ref().map(|i| path_key(&i.path.to_string_lossy()));
 
@@ -1387,9 +1388,11 @@ pub(super) fn execute_library_rename_with_hooks(
             .source_id
             .as_ref()
             .is_some_and(|exp| path_identity(&plan.source).as_ref() != Some(exp));
-    let own_index_drifted = || {
+    // Asked anew: this looks for what changed since the first listing.
+    let mut now = Listings::default();
+    let own_index_drifted = |now: &mut Listings| {
         !is_own_index
-            && find_index_file(folder).is_some_and(|idx_path| {
+            && find_index_in(now, folder).is_some_and(|idx_path| {
                 let idx_str = idx_path.to_string_lossy().into_owned();
                 let idx_key = path_key(&idx_str);
                 !drafts.contains_key(&idx_key)
@@ -1401,7 +1404,7 @@ pub(super) fn execute_library_rename_with_hooks(
                     })
             })
     };
-    let links_drifted = || {
+    let links_drifted = |now: &mut Listings| {
         if !update_links || (moves_str.is_empty() && plan.anchors.is_empty()) {
             return false;
         }
@@ -1409,8 +1412,7 @@ pub(super) fn execute_library_rename_with_hooks(
         let (_, rechecked) = compute_affected_notes(
             &scope.notes(),
             &moves_str,
-            // Asked anew: this looks for what changed since the first listing.
-            &CaseTwins::read_present(moves_str.iter().map(|(from, _)| from)),
+            &CaseTwins::present(now, moves_str.iter().map(|(from, _)| from)),
             &plan.anchors,
             skip_idx,
             drafts,
@@ -1419,8 +1421,8 @@ pub(super) fn execute_library_rename_with_hooks(
     };
     if source_drifted
         || disk_writes_have_drift(&disk_writes)
-        || own_index_drifted()
-        || links_drifted()
+        || own_index_drifted(&mut now)
+        || links_drifted(&mut now)
     {
         if let Some(lmp) = last_move_path.filter(|_| pre_undo.is_some()) {
             restore_previous_last_move(lmp, prev_last_move)?;

@@ -543,7 +543,8 @@ fn plan_move_inner(
         return Err(t("不能把文件夹移到它自己里面").to_string());
     }
 
-    let index_text = find_index_file(&from_dir).and_then(|p| {
+    let from_index = find_index_in(folders, &from_dir);
+    let index_text = from_index.as_ref().and_then(|p| {
         let key = path_key(&p.to_string_lossy());
         drafts.get(&key).cloned().or_else(|| fs::read_to_string(p).ok())
     });
@@ -598,8 +599,8 @@ fn plan_move_inner(
             .collect()
     };
 
-    let skip_from = find_index_file(&from_dir).map(|p| path_key(&p.to_string_lossy()));
-    let skip_to = find_index_file(&to_dir).map(|p| path_key(&p.to_string_lossy()));
+    let skip_from = from_index.map(|p| path_key(&p.to_string_lossy()));
+    let skip_to = find_index_in(folders, &to_dir).map(|p| path_key(&p.to_string_lossy()));
     let notes = scope.map_or_else(Vec::new, LinkScope::notes);
     let mut filter_affected = |moves: Vec<(String, String)>| -> Vec<AffectedNote> {
         let twins = CaseTwins::present(folders, moves.iter().map(|(from, _)| from));
@@ -816,8 +817,8 @@ pub(super) fn execute_library_move_inner(
 
     // Prepare all draft patches and persist draft undo backups BEFORE moving anything.
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
-    let from_idx_opt = find_index_file(&plan.from_dir);
-    let to_idx_opt = find_index_file(&plan.to_dir);
+    let from_idx_opt = find_index_in(&mut folders, &plan.from_dir);
+    let to_idx_opt = find_index_in(&mut folders, &plan.to_dir);
     let apply_remove = |t: &str| -> Option<String> {
         let mut cur = t.to_string();
         for it in items.iter().rev() {

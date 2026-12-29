@@ -66,16 +66,9 @@ pub fn index_link_present(target: &Path) -> bool {
 /// [`crate::treeops::missing_index_entries`] does: the badge is the number
 /// not present.
 pub fn index_links(folder: &Path, index_path: &Path, text: &str) -> Vec<IndexLink> {
-    let index_str = index_path.to_string_lossy();
-    crate::treeops::checkable_entries(text, &index_str)
+    crate::treeops::checked_targets(folder, index_path, text)
         .into_iter()
-        .map(|item| {
-            let target = match &item.name {
-                Some(name) => folder.join(name),
-                // Verbatim Windows paths do not accept the slashes used by link resolution.
-                None if cfg!(windows) => PathBuf::from(item.target.replace('/', "\\")),
-                None => PathBuf::from(&item.target),
-            };
+        .map(|(_, target)| {
             let key = crate::backlinks::path_key(&target);
             IndexLink { present: index_link_present(&target), target, key }
         })

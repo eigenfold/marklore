@@ -7,6 +7,7 @@ use crate::backlinks::{
     is_list_item_prefix as is_list_item, join_split, relative_split,
     split_str_path as split_path, SplitPath,
 };
+use crate::index_list::{FolderNames, is_atx_heading_line};
 use crate::linktarget::{LinkTarget, Place, ends_destination, has_drive, in_form_of, path_and_anchor};
 use crate::properties::front_blanked;
 use super::*;
@@ -40,8 +41,8 @@ thread_local! {
 }
 
 impl Listings {
-    /// The entries of `folder` named `name` up to letter case.
-    fn alike(&mut self, folder: &Path, name: &OsStr) -> &[OsString] {
+    /// What `folder` holds.
+    fn list(&mut self, folder: &Path) -> &HashMap<String, Vec<OsString>> {
         if !self.0.contains_key(folder) {
             #[cfg(test)]
             FOLDER_READS.with(|reads| reads.set(reads.get() + 1));
@@ -52,7 +53,27 @@ impl Listings {
             }
             self.0.insert(folder.to_path_buf(), by_lower);
         }
-        self.0[folder].get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice)
+        &self.0[folder]
+    }
+
+    /// The names in `folder`.
+    pub(super) fn names(&mut self, folder: &Path) -> Vec<String> {
+        self.list(folder).values().flatten().filter_map(|name| name.to_str().map(str::to_string)).collect()
+    }
+
+    /// The entries of `folder` named `name` up to letter case.
+    fn alike(&mut self, folder: &Path, name: &OsStr) -> &[OsString] {
+        self.list(folder).get(&name.to_string_lossy().to_lowercase()).map_or(&[], Vec::as_slice)
+    }
+
+    /// The file or folder `path` means among those its folder lists
+    /// ([`FolderNames::find`]), spelled as listed.
+    pub(super) fn meant(&mut self, path: &Path) -> Option<PathBuf> {
+        let (folder, name) = (path.parent()?, path.file_name()?);
+        let alike = self.alike(folder, name);
+        let names: Vec<String> = alike.iter().map(|listed| listed.to_string_lossy().into_owned()).collect();
+        let at = FolderNames::new(names.iter().map(String::as_str)).find(&name.to_string_lossy())?;
+        Some(folder.join(&alike[at]))
     }
 
     /// `path` with its last name as its folder lists it: that name if listed,
@@ -294,6 +315,52 @@ pub(super) fn strip_quote_prefix(line: &str) -> &str {
     s
 }
 
+/// Which lines of a note are code, asked one after the other: fenced, or
+/// indented by four columns outside a list and not behind text they go on with.
+#[derive(Default)]
+pub(crate) struct CodeLines {
+    /// The mark of the open fence and how many of it opened it.
+    fence: Option<(u8, usize)>,
+    in_list: bool,
+    /// The line before was text a line may go on with.
+    after_text: bool,
+}
+
+impl CodeLines {
+    pub(crate) fn is_code(&mut self, line: &str) -> bool {
+        let rest = strip_quote_prefix(line);
+        let start = rest.trim_start_matches([' ', '\t']);
+        let mark = start.bytes().next().filter(|b| matches!(b, b'`' | b'~'));
+        let run = mark.map_or(0, |mark| start.bytes().take_while(|&b| b == mark).count());
+        let tail = &start[run..];
+        let fence = mark.filter(|_| run >= 3).map(|mark| (mark, run));
+        let after_text = std::mem::replace(&mut self.after_text, false);
+
+        if let Some((open, len)) = self.fence {
+            if tail.trim().is_empty() && fence.is_some_and(|(mark, run)| mark == open && run >= len) {
+                self.fence = None;
+            }
+            return true;
+        }
+        // A blank line neither starts nor ends an indented block.
+        if start.trim().is_empty() {
+            return false;
+        }
+        let indent = indent_width(rest);
+        if indent >= 4 && !self.in_list && !after_text {
+            return true;
+        }
+        self.fence = fence.filter(|(mark, _)| *mark == b'~' || !tail.contains('`'));
+        self.after_text = self.fence.is_none() && !is_atx_heading_line(rest);
+        if is_list_item(rest) {
+            self.in_list = true;
+        } else if indent == 0 && !(after_text && self.after_text) {
+            self.in_list = false;
+        }
+        self.fence.is_some()
+    }
+}
+
 /// Blanks fenced code blocks, indented code blocks, HTML comments, and
 /// paragraph-scoped inline code spans while preserving exact byte offsets.
 pub(super) fn mask_code(text: &str) -> Vec<u8> {
@@ -306,50 +373,13 @@ pub(super) fn mask_code(text: &str) -> Vec<u8> {
         }
     };
 
-    let mut fence: Option<(u8, usize)> = None;
+    let mut code = CodeLines::default();
     let mut at = 0usize;
-    let mut in_list = false;
-    let mut indented = false;
-    let mut prev_blank = true;
-
     for line in text.split('\n') {
         let end = at + line.len();
-        let rest = strip_quote_prefix(line);
-        let rest_trimmed = rest.trim_start_matches([' ', '\t']);
-        let open_fence = if rest_trimmed.starts_with("```") || rest_trimmed.starts_with("~~~") {
-            let ch = rest_trimmed.as_bytes()[0];
-            let len = rest_trimmed.bytes().take_while(|&b| b == ch).count();
-            Some((ch, len, &rest_trimmed[len..]))
-        } else {
-            None
-        };
-        let is_blank = rest.trim().is_empty();
-
-        if let Some((fch, flen)) = fence {
+        if code.is_code(line) {
             blank(&mut buf, at, end);
-            if let Some((ch, len, tail)) = open_fence {
-                if ch == fch && len >= flen && tail.trim().is_empty() {
-                    fence = None;
-                }
-            }
-        } else if let Some((ch, len, _tail)) = open_fence.filter(|(ch, _, tail)| !(*ch == b'`' && tail.contains('`'))) {
-            fence = Some((ch, len));
-            indented = false;
-            blank(&mut buf, at, end);
-        } else if is_blank {
-            // Blank lines neither start nor end an indented block.
-        } else if indent_width(rest) >= 4 && !in_list && (prev_blank || indented) {
-            indented = true;
-            blank(&mut buf, at, end);
-        } else {
-            indented = false;
-            if is_list_item(rest) {
-                in_list = true;
-            } else if prev_blank && indent_width(rest) == 0 {
-                in_list = false;
-            }
         }
-        prev_blank = is_blank;
         at = end + 1;
     }
 
