@@ -61,7 +61,7 @@ pub struct IndexOutlineEntry {
 /// (Electron `src/markdown.js::isAnchorParagraphTokens`).
 pub fn is_anchor_only(block: &Block) -> bool {
     match block {
-        Block::Raw { source, kind: RawKind::Html } => {
+        Block::Raw { source, kind: RawKind::Html, .. } => {
             let s = source.trim();
             s.starts_with("<a ") && s.ends_with("</a>") && !s[3..s.len() - 4].contains('<')
         }

@@ -329,7 +329,7 @@ impl Editor {
             p.cell.is_some()
                 || self.doc.is_frontmatter(p)
                 || self.is_math_open(p)
-                || self.raw_block_open.as_ref() == Some(p)
+                || self.is_raw_block_open(p)
                 || self.is_diagram_open(p)
         };
         (!isolated(from) && !isolated(to)) || from == to
@@ -830,7 +830,7 @@ impl Editor {
             .unwrap_or_else(|| table_of(&self.caret.path));
         let order = self.sorted_order(&table);
         let html_blocks = html.and_then(marklore_core::rawview::parse_clipboard_html);
-        let parsed_cells = if let Some([marklore_core::Block::Raw { kind: marklore_core::RawKind::Table, source }]) = html_blocks.as_deref() {
+        let parsed_cells = if let Some([marklore_core::Block::Raw { kind: marklore_core::RawKind::Table, source, .. }]) = html_blocks.as_deref() {
             marklore_core::Document::pasted_cells(source)
         } else if html_blocks.is_none() {
             markdown.then(|| marklore_core::Document::pasted_cells(text)).flatten()

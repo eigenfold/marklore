@@ -1172,7 +1172,7 @@ pub fn block_anchor_ids(doc: &Document, block_ix: usize) -> Vec<String> {
                 }
             }
         }
-    } else if let Block::Raw { source, kind: RawKind::Html | RawKind::Other } = &entry.block {
+    } else if let Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } = &entry.block {
         for (_, id) in scan_explicit_anchors(source) {
             if !ids.contains(&id) {
                 ids.push(id);

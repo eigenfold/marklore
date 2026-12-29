@@ -147,7 +147,7 @@ impl Document {
     /// YAML body of block 0 when the note starts with front matter.
     pub fn frontmatter_yaml(&self) -> Option<&str> {
         match self.blocks.first().map(|e| &e.block) {
-            Some(Block::Raw { source, kind: RawKind::FrontMatter }) => {
+            Some(Block::Raw { source, kind: RawKind::FrontMatter, .. }) => {
                 Some(split_frontmatter_block(source).yaml)
             }
             _ => None,
@@ -168,13 +168,7 @@ impl Document {
         };
         self.blocks.insert(
             0,
-            Entry {
-                block: Block::Raw {
-                    source,
-                    kind: RawKind::FrontMatter,
-                },
-                origin: None,
-            },
+            Entry::new(Block::raw(source, RawKind::FrontMatter), None),
         );
         true
     }
@@ -183,7 +177,7 @@ impl Document {
     /// no other line. One that was read blank does not count.
     pub fn frontmatter_emptied(&self) -> bool {
         self.blocks.first().is_some_and(|e| {
-            matches!(&e.block, Block::Raw { source, kind: RawKind::FrontMatter } if frontmatter_is_blank(source))
+            matches!(&e.block, Block::Raw { source, kind: RawKind::FrontMatter, .. } if frontmatter_is_blank(source))
                 && e.origin.and_then(|k| self.slot_node(k)) != Some(&e.block)
         })
     }
@@ -196,7 +190,7 @@ impl Document {
         }
         self.blocks.remove(0);
         if self.blocks.is_empty() {
-            self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+            self.blocks.push(Entry::new(Block::empty_paragraph(), None));
         }
         true
     }
@@ -262,7 +256,7 @@ fn find_inline_anchor(inlines: &[Inline]) -> Option<String> {
 
 pub(crate) fn anchor_only_block_id(block: &Block) -> Option<String> {
     match block {
-        Block::Raw { source, kind: RawKind::Html | RawKind::Other } => extract_anchor_attr(source),
+        Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } => extract_anchor_attr(source),
         Block::Paragraph(inlines) => {
             let mut found = None;
             for item in inlines {
@@ -292,7 +286,7 @@ pub(crate) fn anchor_only_block_id(block: &Block) -> Option<String> {
 pub(crate) fn block_explicit_anchor(block: &Block) -> Option<String> {
     match block {
         Block::Paragraph(inlines) => find_inline_anchor(inlines),
-        Block::Raw { source, kind: RawKind::Html | RawKind::Other } => extract_anchor_attr(source),
+        Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } => extract_anchor_attr(source),
         Block::Quote(children) => children.first().and_then(block_explicit_anchor),
         _ => None,
     }
@@ -356,7 +350,7 @@ pub fn block_display_label(block: &Block) -> String {
             .find(|s| !s.is_empty())
             .unwrap_or_default(),
         Block::MathDisplay { tex } => tex.clone(),
-        Block::Raw { source, kind } => raw_text(*kind, source),
+        Block::Raw { source, kind, .. } => raw_text(*kind, source),
         Block::List { items, .. } => items
             .first()
             .and_then(|it| it.blocks.first())
@@ -694,7 +688,7 @@ pub fn collect_taken_anchor_ids(doc: &Document) -> HashSet<String> {
                 collect_inline_anchor_ids(content, &mut taken);
             }
             Block::Paragraph(inlines) => collect_inline_anchor_ids(inlines, &mut taken),
-            Block::Raw { source, kind: RawKind::Html | RawKind::Other } => {
+            Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } => {
                 if let Some(id) = extract_anchor_attr(source) {
                     taken.insert(id);
                 }
@@ -807,7 +801,7 @@ impl Document {
                     }
                     self.blocks.insert(
                         path.block,
-                        Entry { block: anchor_only_block(id), origin: None },
+                        Entry::new(anchor_only_block(id), None),
                     );
                     return Some(AnchorInsertEffect::TopBlockInserted { at: path.block });
                 }
@@ -1199,7 +1193,7 @@ mod tests {
             children: vec![Block::empty_paragraph(), body],
         };
         assert_eq!(block_display_label(&own), "Details");
-        let html = |source: &str| block_display_label(&Block::Raw { source: source.into(), kind: RawKind::Html });
+        let html = |source: &str| block_display_label(&Block::raw(source, RawKind::Html));
         assert_eq!(html("<details>\n<p>Body</p>\n</details>"), "Details Body");
         assert_eq!(html("<details><summary>Sum</summary><p>Body</p></details>"), "Sum Body");
     }

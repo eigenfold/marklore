@@ -492,7 +492,7 @@ pub fn body_char_spans(
 
 fn reads_as_code(text: &str, node: &CodeBlock) -> Option<String> {
     let blocks = parse_blocks(text);
-    let [Block::Raw { source, kind: RawKind::Code }] = blocks.as_slice() else {
+    let [Block::Raw { source, kind: RawKind::Code, .. }] = blocks.as_slice() else {
         return None;
     };
     (parse(source).as_ref() == Some(node)).then(|| source.clone())
@@ -638,7 +638,7 @@ fn code_origin(doc: &Document, path: &TextPath, now: &CodeBlock) -> Option<(Stri
         }
         None
     } else {
-        let Some(Block::Raw { source, kind: RawKind::Code }) = doc.node(path) else {
+        let Some(Block::Raw { source, kind: RawKind::Code, .. }) = doc.node(path) else {
             return None;
         };
         let raw = source.strip_suffix('\n').unwrap_or(source);
@@ -652,7 +652,7 @@ impl Document {
         p.cell.is_none()
             && matches!(
                 self.node(p),
-                Some(Block::Raw { source, kind: RawKind::Code }) if parse(source).is_some()
+                Some(Block::Raw { source, kind: RawKind::Code, .. }) if parse(source).is_some()
             )
     }
 
@@ -662,7 +662,7 @@ impl Document {
             return None;
         }
         match self.node(p) {
-            Some(Block::Raw { source, kind: RawKind::Code }) => parse(source),
+            Some(Block::Raw { source, kind: RawKind::Code, .. }) => parse(source),
             _ => None,
         }
     }
@@ -739,7 +739,7 @@ impl Document {
         if now.params == params {
             return false;
         }
-        let Some(Block::Raw { source, kind: RawKind::Code }) = self.node(p) else {
+        let Some(Block::Raw { source, kind: RawKind::Code, .. }) = self.node(p) else {
             return false;
         };
         let (raw, extra_nl) = match source.strip_suffix('\n') {
@@ -816,7 +816,7 @@ impl Document {
         }
         let source = format!("{fence}{params}\n{fence}");
         if let Some(node) = self.node_mut(p) {
-            *node = Block::Raw { source, kind: RawKind::Code };
+            *node = Block::raw(source, RawKind::Code);
         }
         if p.steps.is_empty() {
             if let Some(entry) = self.blocks.get_mut(p.block) {
@@ -838,10 +838,7 @@ impl Document {
                 let next_block = p.block + 1;
                 self.blocks.insert(
                     next_block,
-                    Entry {
-                        block: Block::empty_paragraph(),
-                        origin: None,
-                    },
+                    Entry::new(Block::empty_paragraph(), None),
                 );
                 Some(Caret {
                     path: TextPath::top(next_block),

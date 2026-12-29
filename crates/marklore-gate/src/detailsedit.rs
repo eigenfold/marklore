@@ -50,6 +50,7 @@ impl Editor {
         if next_folded {
             self.clear_folded_image(cx);
         }
+        let raw_open = self.raw_block_open();
         if next_folded
             && fold_hides_focus(
                 &self.doc,
@@ -57,7 +58,7 @@ impl Editor {
                     Some(&self.caret.path),
                     self.anchor.as_ref().map(|a| &a.path),
                     self.node_selected(),
-                    self.raw_block_open.as_ref(),
+                    raw_open.as_ref(),
                     self.math_edit.open.as_ref(),
                     self.drag_state().diagram_open.as_ref(),
                     self.cells.sel.as_ref().map(|s| &s.table),
@@ -193,11 +194,11 @@ impl Editor {
     /// folded body (the browser's caret passes over what is not shown).
     pub(crate) fn shown_places_in(&self, block: usize) -> Vec<TextPath> {
         let mut v = self.doc.places_in(block);
-        if let Some(open) = &self.raw_block_open
+        if let Some(open) = self.raw_block_open()
             && open.block == block
-            && !v.contains(open)
+            && !v.contains(&open)
         {
-            v.push(open.clone());
+            v.push(open);
         }
         if v.iter().any(in_fold) {
             v.retain(|p| !self.doc.is_folded_away(p));
@@ -208,11 +209,11 @@ impl Editor {
     /// The text blocks of top-level block `block` that are shown.
     pub(crate) fn shown_text_paths_in(&self, block: usize) -> Vec<TextPath> {
         let mut v = self.doc.text_paths_in(block);
-        if let Some(open) = &self.raw_block_open
+        if let Some(open) = self.raw_block_open()
             && open.block == block
-            && !v.contains(open)
+            && !v.contains(&open)
         {
-            v.push(open.clone());
+            v.push(open);
         }
         if v.iter().any(in_fold) {
             v.retain(|p| !self.doc.is_folded_away(p));
@@ -220,11 +221,18 @@ impl Editor {
         v
     }
 
+    pub(crate) fn raw_block_open(&self) -> Option<TextPath> {
+        self.doc.open_raw_block()
+    }
+
+    pub(crate) fn is_raw_block_open(&self, path: &TextPath) -> bool {
+        self.doc.is_raw_block_open(path)
+    }
+
     pub(crate) fn set_raw_block_open(&mut self, path: Option<TextPath>) {
-        if let Some(old) = self.raw_block_open.take() && old.block < self.list.item_count() {
+        if let Some(old) = self.raw_block_open() && old.block < self.list.item_count() {
             self.list.remeasure_items(old.block..old.block + 1);
         }
-        self.raw_block_open = path.clone();
         self.doc.set_open_raw_block(path);
     }
 
@@ -236,7 +244,7 @@ impl Editor {
         if !self.editable || !self.doc.is_local_raw_block(&path) {
             return;
         }
-        if self.raw_block_open.as_ref() != Some(&path) {
+        if !self.is_raw_block_open(&path) {
             self.close_raw_block_quiet();
         }
         self.set_raw_block_open(Some(path.clone()));
@@ -270,8 +278,12 @@ impl Editor {
 
     /// Closes the open source of a raw block that stays the block it is.
     pub(crate) fn leave_raw_block(&mut self) {
-        if let Some(open) = self.raw_block_open.clone() {
-            self.clear_raw_block_open();
+        let open = self.raw_block_open();
+        self.doc.set_open_raw_block(None);
+        if let Some(open) = open {
+            if open.block < self.list.item_count() {
+                self.list.remeasure_items(open.block..open.block + 1);
+            }
             self.close_footnote_source(&open);
         }
     }
@@ -279,22 +291,23 @@ impl Editor {
     /// The note's text as it is once the footnote whose source is open has
     /// closed; `None` when that changes nothing.
     pub(crate) fn pending_footnote_note_text(&self) -> Option<String> {
-        let open = self.raw_block_open.as_ref()?;
+        let open = self.raw_block_open()?;
         // Asked at every change: the note is copied only when it matters.
-        if !self.doc.footnote_def_changes_on_close(open) {
+        if !self.doc.footnote_def_changes_on_close(&open) {
             return None;
         }
         let mut closed = self.doc.clone();
-        closed.close_footnote_def(open).then(|| closed.save())
+        closed.close_footnote_def(&open).then(|| closed.save())
     }
 
     /// Closes any open raw-block buffer and reclassifies it if syntax edits
     /// changed its kind (e.g. a broken footnote definition becomes a paragraph).
     pub(crate) fn close_raw_block_quiet(&mut self) -> bool {
-        let Some(old) = self.raw_block_open.take() else {
+        let open = self.raw_block_open();
+        self.doc.set_open_raw_block(None);
+        let Some(old) = open else {
             return false;
         };
-        self.doc.set_open_raw_block(None);
         if old.block < self.list.item_count() {
             self.list.remeasure_items(old.block..old.block + 1);
         }
@@ -323,7 +336,7 @@ impl Editor {
         }
         self.active = None;
         self.bump_rev();
-        self.follow_blocks(lo, old_hi, old_hi.saturating_add_signed(delta));
+        self.undo.sync_span(&self.doc, lo, old_hi, old_hi.saturating_add_signed(delta), self.doc_rev());
         self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
         self.footnotes_rev = self.doc_rev();
         self.invalidate_places_cache();
@@ -332,7 +345,7 @@ impl Editor {
     }
 
     pub(crate) fn exit_raw_block(&mut self, insert_after: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(old) = self.raw_block_open.clone() else {
+        let Some(old) = self.raw_block_open() else {
             return;
         };
         let reclassified = self.close_raw_block_quiet();
@@ -447,7 +460,7 @@ impl Editor {
     }
 
     pub(crate) fn raw_editor(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawEditor> {
-        if self.raw_block_open.as_ref() == Some(path) {
+        if self.is_raw_block_open(path) {
             return None;
         }
         let texts = self.raw_texts_cached(path)?;

@@ -1476,6 +1476,7 @@ pub(super) fn index_runs_sig(doc: &Document) -> u64 {
         if let Block::Raw {
             kind: RawKind::IndexRun,
             source,
+            ..
         } = &entry.block
         {
             bi.hash(&mut h);
@@ -1534,7 +1535,7 @@ impl Editor {
     /// Blocks `lo..old_hi` of the note became `lo..new_hi`: the list, the
     /// outline and what is kept by a block's place follow.
     pub(crate) fn blocks_edited(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
-        self.follow_blocks(lo, old_hi, new_hi);
+        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
         self.note_outline_touch(lo, old_hi, new_hi);
         self.sync_list_after_doc_edit(lo, old_hi, new_hi);
     }
@@ -1875,7 +1876,7 @@ impl Editor {
         if !self.is_index_view() {
             return false;
         }
-        let raw_open = self.raw_block_open.as_ref().map(|p| p.block);
+        let raw_open = self.raw_block_open().map(|p| p.block);
         let details_sig = details_state_sig(&self.doc);
         let (prev_raw_open, prev_details_sig) = self
             .index_view

@@ -4,13 +4,14 @@
 //! and `write` (`src/rich/markdown.js`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::discriminant;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::edit::TextPath;
 use crate::merge::merge_with_defs;
-use crate::model::{Block, RawKind};
+use crate::model::{Block, BlockId, RawKind};
 use crate::read::{Span, parse_blocks, parse_blocks_with_heading_spans, split, split_index, with_ref_defs_arc};
 use crate::refdefs::RefDefs;
 use crate::write::{joins_text_above, write_block};
@@ -22,6 +23,7 @@ fn is_index_run(block: &Block) -> bool {
 /// A block as read from the file.
 #[derive(Debug, Clone)]
 pub struct Slot {
+    pub id: BlockId,
     pub node: Block,
     /// Its own text, when the text read as this one block.
     pub text: Option<String>,
@@ -46,14 +48,29 @@ pub(crate) type LostDefs = Vec<(usize, usize)>;
 /// edits of that block; `None` for a new block).
 #[derive(Debug, Clone)]
 pub struct Entry {
+    pub id: BlockId,
     pub block: Block,
     pub origin: Option<usize>,
+}
+
+impl Entry {
+    pub fn new(block: Block, origin: Option<usize>) -> Self {
+        Self { id: BlockId::new(), block, origin }
+    }
+
+    pub fn with_id(id: BlockId, block: Block, origin: Option<usize>) -> Self {
+        Self { id, block, origin }
+    }
+
+    pub fn clone_fresh(&self) -> Self {
+        Self { id: BlockId::new(), block: self.block.clone_fresh(), origin: None }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Document {
     lead: String,
-    slots: Vec<Slot>,
+    slots: Arc<Vec<Slot>>,
     pub blocks: Vec<Entry>,
     /// Tables as Electron's tree holds them after a table edit, by the text
     /// written for them (a cell's alignment or kind the text cannot show).
@@ -67,259 +84,149 @@ pub struct Document {
     /// Document-wide link/image reference definitions (`[id]: url "title"`).
     ref_defs: Arc<RefDefs>,
     /// Raw block currently open for local editing (footnote definition or raw
-    /// HTML), kept addressable by block path through intermediate syntax edits.
-    open_raw_block: Option<crate::edit::TextPath>,
+    /// HTML), kept by its block ID across edits.
+    open_raw_block: Option<BlockId>,
     /// Transient open/closed state of `<details>` inside `RawKind::Html` blocks (never saved).
-    html_details_open: std::collections::HashMap<(crate::edit::TextPath, usize), bool>,
+    html_details_open: HashMap<(BlockId, usize), bool>,
 }
 
-/// Where one block of a note stands after an edit.
-#[derive(Debug)]
-enum BlockPlace {
-    Gone,
-    Exact(usize),
-    Changed {
-        to: usize,
-        pair: Option<(Block, Block)>,
-    },
+/// One entry in the editor's shadow. An original slot is immutable.
+#[derive(Clone, Debug)]
+pub enum BlockSnapshot {
+    Origin(usize),
+    Owned(Arc<Entry>),
 }
 
-/// Where the blocks of a note stand after an edit, for all that is kept by a block's place: a
-/// block that is still there takes it along, one changed where it stands keeps it, and it ends
-/// with a block that went.
-#[derive(Debug)]
-pub struct BlockMoves {
-    /// The first block of the edit.
-    lo: usize,
-    /// The place of each block the edit took, from `lo` on.
-    inside: Vec<BlockPlace>,
-    /// How many blocks stand in their place.
-    made: usize,
-    old_refs: Option<Arc<RefDefs>>,
-    new_refs: Option<Arc<RefDefs>>,
-}
-
-fn has_nested_places(b: &Block) -> bool {
-    matches!(
-        b,
-        Block::List { .. }
-            | Block::Quote(_)
-            | Block::Details { .. }
-            | Block::Columns(_)
-            | Block::Raw { kind: RawKind::Html | RawKind::Quote, .. }
-    )
-}
-
-/// Matches a sequence of `old` items (optional content + optional origin) to `new` items
-/// (content + optional origin). Returns `Some((new_ix, exact))` for each matched old item:
-/// `exact = true` means equal content, `exact = false` means changed where it stands.
-/// Order:
-/// 1. Unique `Some(origin)` on both sides with equal content.
-/// 2. Equal content in order (`sibling_matches`).
-/// 3. Equal content that stands exactly once among remaining unmatched on each side (covers swaps).
-/// 4. Same unique `Some(origin)` with `same_kind` (changed in place), then a single unmatched item
-///    on each side in a monotone gap with `same_kind`.
-fn match_seq<T: PartialEq>(
-    old: &[Option<(&T, Option<usize>)>],
-    new: &[(&T, Option<usize>)],
-    same_kind: impl Fn(&T, &T) -> bool,
-) -> Vec<Option<(usize, bool)>> {
-    let mut res: Vec<Option<(usize, bool)>> = vec![None; old.len()];
-    let mut new_used = vec![false; new.len()];
-    let mut anchors: Vec<(usize, usize)> = Vec::new();
-
-    // Count origins on both sides when any origin is present.
-    let any_origin = old.iter().any(|o| o.is_some_and(|(_, orig)| orig.is_some()))
-        && new.iter().any(|(_, orig)| orig.is_some());
-    let mut old_orig_ix: HashMap<usize, Option<usize>> = HashMap::new();
-    let mut new_orig_ix: HashMap<usize, Option<usize>> = HashMap::new();
-    if any_origin {
-        for (i, o) in old.iter().enumerate() {
-            if let Some((_, Some(orig))) = *o {
-                old_orig_ix
-                    .entry(orig)
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(i));
-            }
+impl BlockSnapshot {
+    pub fn from_entry(entry: &Entry, doc: &Document) -> Self {
+        if let Some(ix) = entry.origin
+            && doc.slots.get(ix).is_some_and(|s| s.id == entry.id && s.node == entry.block)
+        {
+            return Self::Origin(ix);
         }
-        for (j, (_, orig)) in new.iter().enumerate() {
-            if let Some(orig) = *orig {
-                new_orig_ix
-                    .entry(orig)
-                    .and_modify(|slot| *slot = None)
-                    .or_insert(Some(j));
-            }
-        }
-        // Pass 1: unique same origin + equal content.
-        for (&orig, &oi) in &old_orig_ix {
-            if let (Some(i), Some(Some(j))) = (oi, new_orig_ix.get(&orig))
-                && let Some((a, _)) = old[i]
-                && !new_used[*j]
-                && a == new[*j].0
-            {
-                res[i] = Some((*j, true));
-                new_used[*j] = true;
-                anchors.push((i, *j));
-            }
+        Self::Owned(Arc::new(entry.clone()))
+    }
+
+    pub fn to_entry(&self, doc: &Document) -> Entry {
+        match self {
+            Self::Origin(ix) => match doc.slots.get(*ix) {
+                Some(s) => Entry::with_id(s.id, s.node.clone(), Some(*ix)),
+                None => Entry::new(Block::empty_paragraph(), Some(*ix)),
+            },
+            Self::Owned(entry) => (**entry).clone(),
         }
     }
 
-    // Pass 2: equal content in order (`sibling_matches`) among remaining unmatched.
-    let rem_old: Vec<usize> = (0..old.len()).filter(|&i| res[i].is_none()).collect();
-    let rem_new: Vec<usize> = (0..new.len()).filter(|&j| !new_used[j]).collect();
-    if !rem_old.is_empty() && !rem_new.is_empty() {
-        let old_vals: Vec<Option<&T>> = rem_old.iter().map(|&i| old[i].map(|(v, _)| v)).collect();
-        let new_vals: Vec<Option<&T>> = rem_new.iter().map(|&j| Some(new[j].0)).collect();
-        let kept = crate::merge::sibling_matches(&old_vals, &new_vals).unwrap_or_default();
-        for (from, end, start) in kept {
-            for (oi, ni) in (from..end).zip(start..) {
-                let i = rem_old[oi];
-                let j = rem_new[ni];
-                if old[i].is_some() && res[i].is_none() && !new_used[j] {
-                    res[i] = Some((j, true));
-                    new_used[j] = true;
-                    anchors.push((i, j));
-                }
-            }
+    pub fn id(&self, doc: &Document) -> Option<BlockId> {
+        match self {
+            Self::Origin(ix) => doc.slots.get(*ix).map(|s| s.id),
+            Self::Owned(entry) => Some(entry.id),
         }
     }
 
-    // Pass 3: content appearing exactly once among still-unmatched items on each side (swaps).
-    let rem_old2: Vec<(usize, &T)> = (0..old.len())
-        .filter_map(|i| if res[i].is_none() { old[i].map(|(v, _)| (i, v)) } else { None })
+    /// Two snapshots are the same version when their block ID, origin, and content agree.
+    pub fn same_version(&self, other: &Self, doc: &Document) -> bool {
+        match (self, other) {
+            (Self::Origin(a), Self::Origin(b)) => a == b,
+            (Self::Owned(a), Self::Owned(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.id(doc) == other.id(doc)
+                && self.origin_of() == other.origin_of()
+                && self.block(doc) == other.block(doc),
+        }
+    }
+
+    pub fn eq_entry(&self, entry: &Entry, doc: &Document) -> bool {
+        match self {
+            Self::Origin(ix) => entry.origin == Some(*ix)
+                && doc.slots.get(*ix).is_some_and(|s| s.id == entry.id && s.node == entry.block),
+            Self::Owned(e) => e.id == entry.id && e.origin == entry.origin && e.block == entry.block,
+        }
+    }
+
+    pub fn make_owned_mut(&mut self, doc: &Document) -> &mut Entry {
+        if matches!(self, Self::Origin(_)) {
+            let entry = self.to_entry(doc);
+            *self = Self::Owned(Arc::new(entry));
+        }
+        match self {
+            Self::Owned(arc) => Arc::make_mut(arc),
+            Self::Origin(_) => unreachable!(),
+        }
+    }
+
+    pub fn origin_of(&self) -> Option<usize> {
+        match self {
+            Self::Origin(ix) => Some(*ix),
+            Self::Owned(e) => e.origin,
+        }
+    }
+
+    pub fn block<'a>(&'a self, doc: &'a Document) -> Option<&'a Block> {
+        match self {
+            Self::Origin(ix) => doc.slot_node(*ix),
+            Self::Owned(e) => Some(&e.block),
+        }
+    }
+}
+
+/// Equal values take the next unused occurrence in reading order. HashMap
+/// checks equality even on collisions. Only one compatible change between
+/// ordered neighbours is unambiguous when matching a fresh parse.
+fn match_seq<T: Eq + std::hash::Hash>(
+    old: &[&T],
+    new: &[&T],
+    compatible: impl Fn(&T, &T) -> bool,
+) -> Vec<Option<usize>> {
+    if let ([a], [b]) = (old, new) && compatible(*a, *b) {
+        return vec![Some(0)];
+    }
+    let mut positions: HashMap<&T, Vec<usize>> = HashMap::new();
+    for (i, &value) in new.iter().enumerate().rev() {
+        positions.entry(value).or_default().push(i);
+    }
+    let mut matched: Vec<_> = old.iter()
+        .map(|&v| positions.get_mut(v).and_then(Vec::pop))
         .collect();
-    let rem_new2: Vec<(usize, &T)> = (0..new.len())
-        .filter_map(|j| if !new_used[j] { Some((j, new[j].0)) } else { None })
-        .collect();
-    if !rem_old2.is_empty() && !rem_new2.is_empty() && rem_old2.len() <= 512 && rem_new2.len() <= 512 {
-        for &(i, a) in &rem_old2 {
-            if rem_old2.iter().filter(|(_, x)| *x == a).take(2).count() != 1 {
-                continue;
-            }
-            let mut found = None;
-            let mut count = 0usize;
-            for &(j, b) in &rem_new2 {
-                if !new_used[j] && b == a {
-                    found = Some(j);
-                    count += 1;
-                    if count > 1 {
-                        break;
-                    }
-                }
-            }
-            if count == 1
-                && let Some(j) = found
-            {
-                res[i] = Some((j, true));
-                new_used[j] = true;
-            }
+    let mut used = vec![false; new.len()];
+    for &j in matched.iter().flatten() {
+        used[j] = true;
+    }
+    // A crossing cannot delimit a gap. An ordered boundary has just
+    // as many matches on either side of it in both sequences.
+    let mut ranks = vec![0; new.len()];
+    let mut rank = 0;
+    for (j, &taken) in used.iter().enumerate() {
+        ranks[j] = rank;
+        rank += usize::from(taken);
+    }
+    let (mut from, mut to, mut seen, mut right) = (0, 0, 0, 0);
+    for i in 0..=old.len() {
+        let j = if i == old.len() {
+            new.len()
+        } else if let Some(j) = matched[i] {
+            let ordered = right <= j && ranks[j] == seen;
+            right = right.max(j + 1);
+            seen += 1;
+            if !ordered { continue }
+            j
+        } else {
+            continue;
+        };
+        let mut a = (from..i).filter(|&k| matched[k].is_none());
+        let mut b = (to..j).filter(|&k| !used[k]);
+        if let (Some(x), None, Some(y), None) = (a.next(), a.next(), b.next(), b.next())
+            && compatible(old[x], new[y])
+        {
+            matched[x] = Some(y);
         }
+        from = i + 1;
+        to = j + 1;
     }
-
-    // Pass 4a: unique same origin + same_kind among remaining unmatched.
-    if any_origin {
-        for (&orig, &oi) in &old_orig_ix {
-            if let (Some(i), Some(Some(j))) = (oi, new_orig_ix.get(&orig))
-                && res[i].is_none()
-                && !new_used[*j]
-                && let Some((a, _)) = old[i]
-                && same_kind(a, new[*j].0)
-            {
-                res[i] = Some((*j, false));
-                new_used[*j] = true;
-                anchors.push((i, *j));
-            }
-        }
-    }
-
-    // Pass 4b: in each monotone gap between non-crossing anchors, a single unmatched item on each
-    // side with the same kind is treated as changed where it stands.
-    anchors.sort_unstable_by_key(|&(i, j)| (i, j));
-    let mut prefix_max = vec![None::<usize>; anchors.len()];
-    let mut cur_max: Option<usize> = None;
-    for (k, &(_, j)) in anchors.iter().enumerate() {
-        prefix_max[k] = cur_max;
-        cur_max = Some(cur_max.map_or(j, |m| m.max(j)));
-    }
-    let mut suffix_min = vec![None::<usize>; anchors.len()];
-    let mut cur_min: Option<usize> = None;
-    for (k, &(_, j)) in anchors.iter().enumerate().rev() {
-        suffix_min[k] = cur_min;
-        cur_min = Some(cur_min.map_or(j, |m| m.min(j)));
-    }
-    let monotone: Vec<(usize, usize)> = anchors
-        .iter()
-        .enumerate()
-        .filter_map(|(k, &(i, j))| {
-            let before_ok = prefix_max[k].is_none_or(|mj| mj < j);
-            let after_ok = suffix_min[k].is_none_or(|mj| j < mj);
-            (before_ok && after_ok).then_some((i, j))
-        })
-        .collect();
-    let (mut at, mut to) = (0usize, 0usize);
-    for (ai, aj) in monotone.into_iter().chain([(old.len(), new.len())]) {
-        let gap_old: Vec<usize> = (at..ai).filter(|&i| res[i].is_none()).collect();
-        let gap_new: Vec<usize> = (to..aj).filter(|&j| !new_used[j]).collect();
-        if gap_old.len() == 1 && gap_new.len() == 1 {
-            let (i, j) = (gap_old[0], gap_new[0]);
-            if let Some((a, _)) = old[i]
-                && same_kind(a, new[j].0)
-            {
-                res[i] = Some((j, false));
-                new_used[j] = true;
-            }
-        }
-        at = ai.saturating_add(1);
-        to = aj.saturating_add(1);
-    }
-
-    res
+    matched
 }
 
-fn match_plain<T: PartialEq>(old: &[T], new: &[T], same_kind: impl Fn(&T, &T) -> bool) -> Vec<Option<(usize, bool)>> {
-    let old_w: Vec<Option<(&T, Option<usize>)>> = old.iter().map(|v| Some((v, None))).collect();
-    let new_w: Vec<(&T, Option<usize>)> = new.iter().map(|v| (v, None)).collect();
-    match_seq(&old_w, &new_w, same_kind)
-}
-
-fn remap_raw_slot(
-    old_texts: &crate::rawview::RawTexts,
-    new_texts: &crate::rawview::RawTexts,
-    slot: usize,
-) -> Option<usize> {
-    let old_slot = old_texts.get(slot)?;
-    if old_slot.kind == crate::rawview::HtmlSlotKind::Code {
-        let old_codes: Vec<(usize, (Option<&str>, &str))> = old_texts
-            .in_order()
-            .filter(|(_, t)| t.kind == crate::rawview::HtmlSlotKind::Code)
-            .map(|(n, t)| (n, (t.lang.as_deref(), t.flat.text.as_str())))
-            .collect();
-        let new_codes: Vec<(usize, (Option<&str>, &str))> = new_texts
-            .in_order()
-            .filter(|(_, t)| t.kind == crate::rawview::HtmlSlotKind::Code)
-            .map(|(n, t)| (n, (t.lang.as_deref(), t.flat.text.as_str())))
-            .collect();
-        let k = old_codes.iter().position(|(n, _)| *n == slot)?;
-        let old_vals: Vec<(Option<&str>, &str)> = old_codes.iter().map(|(_, v)| *v).collect();
-        let new_vals: Vec<(Option<&str>, &str)> = new_codes.iter().map(|(_, v)| *v).collect();
-        let matched = match_plain(&old_vals, &new_vals, |_, _| true);
-        let (nk, _) = matched.get(k).copied().flatten()?;
-        return Some(new_codes[nk].0);
-    }
-    let old_all: Vec<(usize, (crate::rawview::HtmlSlotKind, &str))> = old_texts
-        .in_order()
-        .map(|(n, t)| (n, (t.kind, t.flat.text.as_str())))
-        .collect();
-    let new_all: Vec<(usize, (crate::rawview::HtmlSlotKind, &str))> = new_texts
-        .in_order()
-        .map(|(n, t)| (n, (t.kind, t.flat.text.as_str())))
-        .collect();
-    let k = old_all.iter().position(|(n, _)| *n == slot)?;
-    let old_vals: Vec<(crate::rawview::HtmlSlotKind, &str)> = old_all.iter().map(|(_, v)| *v).collect();
-    let new_vals: Vec<(crate::rawview::HtmlSlotKind, &str)> = new_all.iter().map(|(_, v)| *v).collect();
-    let matched = match_plain(&old_vals, &new_vals, |a, b| a.0 == b.0);
-    let (nk, _) = matched.get(k).copied().flatten()?;
-    Some(new_all[nk].0)
+fn by_content<T: Eq + std::hash::Hash>(old: &[T], new: &[T], compatible: impl Fn(&T, &T) -> bool) -> Vec<Option<usize>> {
+    match_seq(&old.iter().collect::<Vec<_>>(), &new.iter().collect::<Vec<_>>(), compatible)
 }
 
 type FoldSig<'a> = (Option<(bool, &'a str)>, Vec<(crate::rawview::HtmlSlotKind, &'a str)>);
@@ -342,267 +249,269 @@ fn fold_signatures(texts: &crate::rawview::RawTexts) -> Vec<FoldSig<'_>> {
     out
 }
 
-fn read_raw_texts_with_refs(
+fn remap_raw_folds(
+    id: BlockId,
     kind: RawKind,
-    source: &str,
-    refs: Option<&Arc<RefDefs>>,
-) -> std::rc::Rc<crate::rawview::RawTexts> {
-    match refs {
-        Some(r) => with_ref_defs_arc(r, || crate::rawview::raw_texts_cached(kind, source)),
-        None => crate::rawview::raw_texts_cached(kind, source),
+    old_src: &str,
+    new_src: &str,
+    before: &Arc<RefDefs>,
+    after: &Arc<RefDefs>,
+    html_details_open: &mut HashMap<(BlockId, usize), bool>,
+) {
+    if old_src == new_src || !matches!(kind, RawKind::Html | RawKind::Quote) {
+        return;
+    }
+    if !html_details_open.keys().any(|&(k, _)| k == id) {
+        return;
+    }
+    let a = with_ref_defs_arc(before, || crate::rawview::raw_texts_cached(kind, old_src));
+    let b = with_ref_defs_arc(after, || crate::rawview::raw_texts_cached(kind, new_src));
+    let fold_map = by_content(&fold_signatures(&a), &fold_signatures(&b), |_, _| true);
+    let mut moved = Vec::new();
+    html_details_open.retain(|&(k, ix), &mut open| {
+        if k == id {
+            if let Some(Some(new_ix)) = fold_map.get(ix) {
+                moved.push(((id, *new_ix), open));
+            }
+            false
+        } else {
+            true
+        }
+    });
+    for (key, open) in moved {
+        html_details_open.insert(key, open);
     }
 }
 
-/// Walks `old` and `new` step by step along `steps`. Returns `Some((new_steps, raw_pair))`
-/// where `raw_pair` is `Some((old_kind, old_src, new_src))` when the final raw block itself
-/// was changed (needed lazily for `html_fold`).
-fn remap_steps(
+fn adopt_block(
     old: &Block,
-    new: &Block,
-    steps: &[crate::edit::Step],
-    old_refs: Option<&Arc<RefDefs>>,
-    new_refs: Option<&Arc<RefDefs>>,
-) -> Option<(Vec<crate::edit::Step>, Option<(RawKind, String, String)>)> {
-    use crate::edit::Step;
-    if steps.is_empty() {
-        let raw_pair = match (old, new) {
-            (Block::Raw { kind: ok, source: os }, Block::Raw { kind: nk, source: ns })
-                if ok == nk && os != ns =>
-            {
-                Some((*ok, os.clone(), ns.clone()))
+    new: &mut Block,
+    before: &Arc<RefDefs>,
+    after: &Arc<RefDefs>,
+    html_details_open: &mut HashMap<(BlockId, usize), bool>,
+) {
+    match (old, new) {
+        (Block::Raw { id: old_id, kind, source: old_src }, Block::Raw { id: new_id, kind: new_kind, source: new_src }) if kind == new_kind => {
+            *new_id = *old_id;
+            remap_raw_folds(old_id.get(), *kind, old_src, new_src, before, after, html_details_open);
+        }
+        (Block::Details { fold: old_fold, children: a }, Block::Details { fold: new_fold, children: b }) => {
+            new_fold.id = old_fold.id;
+            if old_fold.folded == old_fold.open {
+                new_fold.folded = old_fold.folded;
             }
-            _ => None,
-        };
-        return Some((Vec::new(), raw_pair));
-    }
-    let rest = &steps[1..];
-    match (old, new, steps[0]) {
-        (Block::List { items: oi, .. }, Block::List { items: ni, .. }, Step::List(item, blk)) => {
-            if item >= oi.len() {
-                return None;
-            }
-            let (new_item, item_exact) = match_plain(oi, ni, |_, _| true).get(item).copied().flatten()?;
-            if item_exact {
-                let mut out = Vec::with_capacity(steps.len());
-                out.push(Step::List(new_item, blk));
-                out.extend_from_slice(rest);
-                return Some((out, None));
-            }
-            let ob = &oi[item].blocks;
-            let nb = &ni[new_item].blocks;
-            if blk >= ob.len() {
-                return None;
-            }
-            let (new_blk, blk_exact) = match_plain(ob, nb, same_kind).get(blk).copied().flatten()?;
-            let mut out = Vec::with_capacity(steps.len());
-            out.push(Step::List(new_item, new_blk));
-            if blk_exact {
-                out.extend_from_slice(rest);
-                Some((out, None))
-            } else {
-                let (tail, rp) = remap_steps(&ob[blk], &nb[new_blk], rest, old_refs, new_refs)?;
-                out.extend(tail);
-                Some((out, rp))
+            if let (Some((_, a)), Some((_, b))) = (a.split_first(), b.split_first_mut()) {
+                adopt_block_slice(a, b, before, after, html_details_open);
             }
         }
-        (Block::Quote(oc), Block::Quote(nc), Step::Quote(ix)) => {
-            if ix >= oc.len() {
-                return None;
-            }
-            let (new_ix, exact) = match_plain(oc, nc, same_kind).get(ix).copied().flatten()?;
-            let mut out = Vec::with_capacity(steps.len());
-            out.push(Step::Quote(new_ix));
-            if exact {
-                out.extend_from_slice(rest);
-                Some((out, None))
-            } else {
-                let (tail, rp) = remap_steps(&oc[ix], &nc[new_ix], rest, old_refs, new_refs)?;
-                out.extend(tail);
-                Some((out, rp))
-            }
+        (Block::Quote(a), Block::Quote(b)) => {
+            adopt_block_slice(a, b, before, after, html_details_open);
         }
-        (Block::Details { children: oc, .. }, Block::Details { children: nc, .. }, Step::Details(ix)) => {
-            if ix == 0 {
-                let (o0, n0) = (oc.first()?, nc.first()?);
-                let mut out = Vec::with_capacity(steps.len());
-                out.push(Step::Details(0));
-                if o0 == n0 {
-                    out.extend_from_slice(rest);
-                    Some((out, None))
-                } else if same_kind(o0, n0) {
-                    let (tail, rp) = remap_steps(o0, n0, rest, old_refs, new_refs)?;
-                    out.extend(tail);
-                    Some((out, rp))
-                } else {
-                    None
+        (Block::List { items: a, .. }, Block::List { items: b, .. }) => {
+            if a == b {
+                for (ia, ib) in a.iter().zip(b.iter_mut()) {
+                    for (ba, bb) in ia.blocks.iter().zip(ib.blocks.iter_mut()) {
+                        adopt_block(ba, bb, before, after, html_details_open);
+                    }
                 }
-            } else {
-                let ob = oc.get(1..).unwrap_or(&[]);
-                let nb = nc.get(1..).unwrap_or(&[]);
-                let bi = ix - 1;
-                if bi >= ob.len() {
-                    return None;
+                return;
+            }
+            let items = by_content(a, b, |_, _| false);
+            let mut taken = vec![false; b.len()];
+            for (i, &target) in items.iter().enumerate() {
+                if let Some(j) = target {
+                    taken[j] = true;
+                    for (ba, bb) in a[i].blocks.iter().zip(b[j].blocks.iter_mut()) {
+                        adopt_block(ba, bb, before, after, html_details_open);
+                    }
                 }
-                let (new_bi, exact) = match_plain(ob, nb, same_kind).get(bi).copied().flatten()?;
-                let mut out = Vec::with_capacity(steps.len());
-                out.push(Step::Details(new_bi + 1));
-                if exact {
-                    out.extend_from_slice(rest);
-                    Some((out, None))
-                } else {
-                    let (tail, rp) = remap_steps(&ob[bi], &nb[new_bi], rest, old_refs, new_refs)?;
-                    out.extend(tail);
-                    Some((out, rp))
+            }
+            let av: Vec<&Block> = a.iter().enumerate()
+                .filter(|(i, _)| items[*i].is_none())
+                .flat_map(|(_, item)| item.blocks.iter())
+                .collect();
+            let mut b_pos = Vec::new();
+            let mut bv = Vec::new();
+            for (j, item) in b.iter().enumerate() {
+                if !taken[j] {
+                    for (k, blk) in item.blocks.iter().enumerate() {
+                        b_pos.push((j, k));
+                        bv.push(blk);
+                    }
+                }
+            }
+            let matched = match_seq(&av, &bv, same_kind);
+            for (i, target) in matched.into_iter().enumerate() {
+                if let Some(idx) = target {
+                    let (j, k) = b_pos[idx];
+                    adopt_block(av[i], &mut b[j].blocks[k], before, after, html_details_open);
                 }
             }
         }
-        (Block::Columns(oc), Block::Columns(nc), Step::Column(col, blk)) => {
-            if col >= oc.len() {
-                return None;
-            }
-            let (new_col, col_exact) = match_plain(oc, nc, |_, _| true).get(col).copied().flatten()?;
-            if col_exact {
-                let mut out = Vec::with_capacity(steps.len());
-                out.push(Step::Column(new_col, blk));
-                out.extend_from_slice(rest);
-                return Some((out, None));
-            }
-            let ob = &oc[col].blocks;
-            let nb = &nc[new_col].blocks;
-            if blk >= ob.len() {
-                return None;
-            }
-            let (new_blk, blk_exact) = match_plain(ob, nb, same_kind).get(blk).copied().flatten()?;
-            let mut out = Vec::with_capacity(steps.len());
-            out.push(Step::Column(new_col, new_blk));
-            if blk_exact {
-                out.extend_from_slice(rest);
-                Some((out, None))
-            } else {
-                let (tail, rp) = remap_steps(&ob[blk], &nb[new_blk], rest, old_refs, new_refs)?;
-                out.extend(tail);
-                Some((out, rp))
+        (Block::Columns(a), Block::Columns(b)) => {
+            for (i, target) in by_content(a, b, |_, _| true).into_iter().enumerate() {
+                if let Some(j) = target {
+                    adopt_block_slice(&a[i].blocks, &mut b[j].blocks, before, after, html_details_open);
+                }
             }
         }
-        (Block::Raw { kind: ok, source: os }, Block::Raw { kind: nk, source: ns }, Step::Details(slot))
-            if ok == nk && steps.len() == 1 =>
-        {
-            let old_texts = read_raw_texts_with_refs(*ok, os, old_refs);
-            let new_texts = read_raw_texts_with_refs(*nk, ns, new_refs);
-            let new_slot = remap_raw_slot(&old_texts, &new_texts, slot)?;
-            Some((vec![Step::Details(new_slot)], None))
-        }
-        _ => None,
+        _ => {}
     }
 }
 
-impl BlockMoves {
-    fn from_matched(
-        lo: usize,
-        old: &[Option<(&Block, Option<usize>)>],
-        new: &[Entry],
-        matched: Vec<Option<(usize, bool)>>,
-    ) -> Self {
-        let mut inside = Vec::with_capacity(old.len());
-        for (i, m) in matched.into_iter().enumerate() {
-            let place = match m {
-                None => BlockPlace::Gone,
-                Some((now, true)) => BlockPlace::Exact(lo + now),
-                Some((now, false)) => {
-                    let pair = match old[i] {
-                        Some((a, _)) if has_nested_places(a) => Some((a.clone(), new[now].block.clone())),
-                        _ => None,
-                    };
-                    BlockPlace::Changed { to: lo + now, pair }
+fn adopt_block_slice(
+    old: &[Block],
+    new: &mut [Block],
+    before: &Arc<RefDefs>,
+    after: &Arc<RefDefs>,
+    html_details_open: &mut HashMap<(BlockId, usize), bool>,
+) {
+    if old == new {
+        for (a, b) in old.iter().zip(new.iter_mut()) {
+            adopt_block(a, b, before, after, html_details_open);
+        }
+        return;
+    }
+    let matched = by_content(old, new, same_kind);
+    for (i, target) in matched.into_iter().enumerate() {
+        if let Some(j) = target {
+            adopt_block(&old[i], &mut new[j], before, after, html_details_open);
+        }
+    }
+}
+
+fn copy_block_ids(from: &Block, to: &mut Block) {
+    match (from, to) {
+        (Block::Raw { id: a, .. }, Block::Raw { id: b, .. }) => *b = *a,
+        (Block::Details { fold: fa, children: a }, Block::Details { fold: fb, children: b }) => {
+            fb.id = fa.id;
+            for (ca, cb) in a.iter().zip(b.iter_mut()) {
+                copy_block_ids(ca, cb);
+            }
+        }
+        (Block::Quote(a), Block::Quote(b)) => {
+            for (ca, cb) in a.iter().zip(b.iter_mut()) {
+                copy_block_ids(ca, cb);
+            }
+        }
+        (Block::List { items: a, .. }, Block::List { items: b, .. }) => {
+            for (ia, ib) in a.iter().zip(b.iter_mut()) {
+                for (ca, cb) in ia.blocks.iter().zip(ib.blocks.iter_mut()) {
+                    copy_block_ids(ca, cb);
                 }
-            };
-            inside.push(place);
+            }
         }
-        Self { lo, inside, made: new.len(), old_refs: None, new_refs: None }
-    }
-
-    /// After an edit put `new` in the place of `old`, which began at block `lo`; `None` for an
-    /// old block nothing is known of. Origins tell apart copies within the same document.
-    pub fn between(lo: usize, old: &[Option<(&Block, Option<usize>)>], new: &[Entry]) -> Self {
-        let new_refs: Vec<(&Block, Option<usize>)> = new.iter().map(|e| (&e.block, e.origin)).collect();
-        let matched = match_seq(old, &new_refs, same_kind);
-        Self::from_matched(lo, old, new, matched)
-    }
-
-    /// Across whole-document replacement, where `Entry.origin` indices come from different files.
-    pub fn between_docs(old: &[Entry], new: &[Entry]) -> Self {
-        let old_w: Vec<Option<(&Block, Option<usize>)>> = old.iter().map(|e| Some((&e.block, None))).collect();
-        let new_refs: Vec<(&Block, Option<usize>)> = new.iter().map(|e| (&e.block, None)).collect();
-        let matched = match_seq(&old_w, &new_refs, same_kind);
-        Self::from_matched(0, &old_w, new, matched)
-    }
-
-    pub fn with_ref_defs(mut self, old: Arc<RefDefs>, new: Arc<RefDefs>) -> Self {
-        self.old_refs = Some(old);
-        self.new_refs = Some(new);
-        self
-    }
-
-    /// Where block `block` stands now, if it is still there.
-    pub fn block(&self, block: usize) -> Option<usize> {
-        let Some(k) = block.checked_sub(self.lo) else { return Some(block) };
-        match self.inside.get(k) {
-            Some(BlockPlace::Gone) => None,
-            Some(BlockPlace::Exact(to) | BlockPlace::Changed { to, .. }) => Some(*to),
-            None => Some(block - self.inside.len() + self.made),
-        }
-    }
-
-    /// The place `path` of a block names, where that block stands now.
-    pub fn path(&self, path: &crate::edit::TextPath) -> Option<crate::edit::TextPath> {
-        let Some(k) = path.block.checked_sub(self.lo) else { return Some(path.clone()) };
-        match self.inside.get(k) {
-            None => Some(crate::edit::TextPath { block: path.block - self.inside.len() + self.made, ..path.clone() }),
-            Some(BlockPlace::Gone) => None,
-            Some(BlockPlace::Exact(to)) => Some(crate::edit::TextPath { block: *to, ..path.clone() }),
-            Some(BlockPlace::Changed { to, pair }) => {
-                if path.steps.is_empty() {
-                    return Some(crate::edit::TextPath { block: *to, steps: Vec::new(), cell: path.cell });
+        (Block::Columns(a), Block::Columns(b)) => {
+            for (ca, cb) in a.iter().zip(b.iter_mut()) {
+                for (ba, bb) in ca.blocks.iter().zip(cb.blocks.iter_mut()) {
+                    copy_block_ids(ba, bb);
                 }
-                let (old_b, new_b) = pair.as_ref()?;
-                let (steps, _) = remap_steps(old_b, new_b, &path.steps, self.old_refs.as_ref(), self.new_refs.as_ref())?;
-                Some(crate::edit::TextPath { block: *to, steps, cell: path.cell })
             }
         }
+        _ => {}
     }
+}
 
-    /// Where fold `fold` inside the raw block at `raw_path` stands after this edit.
-    pub fn html_fold(&self, raw_path: &crate::edit::TextPath, fold: usize) -> Option<(crate::edit::TextPath, usize)> {
-        let Some(k) = raw_path.block.checked_sub(self.lo) else {
-            return Some((raw_path.clone(), fold));
-        };
-        match self.inside.get(k) {
-            None => {
-                let to = raw_path.block - self.inside.len() + self.made;
-                Some((crate::edit::TextPath { block: to, ..raw_path.clone() }, fold))
-            }
-            Some(BlockPlace::Gone) => None,
-            Some(BlockPlace::Exact(to)) => {
-                Some((crate::edit::TextPath { block: *to, ..raw_path.clone() }, fold))
-            }
-            Some(BlockPlace::Changed { to, pair }) => {
-                let (old_b, new_b) = pair.as_ref()?;
-                let (steps, raw_pair) = remap_steps(old_b, new_b, &raw_path.steps, self.old_refs.as_ref(), self.new_refs.as_ref())?;
-                let new_raw = crate::edit::TextPath { block: *to, steps, cell: raw_path.cell };
-                let Some((kind, os, ns)) = raw_pair else {
-                    return Some((new_raw, fold));
-                };
-                let old_texts = read_raw_texts_with_refs(kind, &os, self.old_refs.as_ref());
-                let new_texts = read_raw_texts_with_refs(kind, &ns, self.new_refs.as_ref());
-                let old_folds = fold_signatures(&old_texts);
-                let new_folds = fold_signatures(&new_texts);
-                if fold >= old_folds.len() {
-                    return None;
-                }
-                let (new_fold, _) = match_plain(&old_folds, &new_folds, |_, _| true).get(fold).copied().flatten()?;
-                Some((new_raw, new_fold))
+/// What the reader folded in some blocks, and the text the places of folds in
+/// `html_details_open` belong to.
+#[derive(Default)]
+struct LiveFolds<'a> {
+    folded: HashMap<BlockId, bool>,
+    raw: HashMap<BlockId, (RawKind, &'a str)>,
+}
+
+fn collect_live_folds<'a>(block: &'a Block, out: &mut LiveFolds<'a>) {
+    match block {
+        Block::Details { fold, children } => {
+            out.folded.insert(fold.id, fold.folded);
+            for child in children {
+                collect_live_folds(child, out);
             }
         }
+        Block::Quote(children) => {
+            for child in children {
+                collect_live_folds(child, out);
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for child in &item.blocks {
+                    collect_live_folds(child, out);
+                }
+            }
+        }
+        Block::Columns(cols) => {
+            for col in cols {
+                for child in &col.blocks {
+                    collect_live_folds(child, out);
+                }
+            }
+        }
+        Block::Raw { id, kind, source } => {
+            out.raw.insert(id.get(), (*kind, source.as_str()));
+        }
+        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } => {}
+    }
+}
+
+fn apply_live_folds(
+    block: &mut Block,
+    live: &LiveFolds,
+    refs: &Arc<RefDefs>,
+    html_details_open: &mut HashMap<(BlockId, usize), bool>,
+) {
+    match block {
+        Block::Details { fold, children } => {
+            if let Some(&folded) = live.folded.get(&fold.id) {
+                fold.folded = folded;
+            }
+            for child in children {
+                apply_live_folds(child, live, refs, html_details_open);
+            }
+        }
+        Block::Quote(children) => {
+            for child in children {
+                apply_live_folds(child, live, refs, html_details_open);
+            }
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for child in &mut item.blocks {
+                    apply_live_folds(child, live, refs, html_details_open);
+                }
+            }
+        }
+        Block::Columns(cols) => {
+            for col in cols {
+                for child in &mut col.blocks {
+                    apply_live_folds(child, live, refs, html_details_open);
+                }
+            }
+        }
+        Block::Raw { id, kind, source } => {
+            if let Some((_, was)) = live.raw.get(&id.get()).filter(|(k, _)| *k == *kind) {
+                remap_raw_folds(id.get(), *kind, was, source, refs, refs, html_details_open);
+            }
+        }
+        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } => {}
+    }
+}
+
+fn check_dup_block(block: &Block, seen: &mut HashSet<BlockId>) -> Option<BlockId> {
+    if let Some(id) = block.id() && !seen.insert(id) {
+        return Some(id);
+    }
+    match block {
+        Block::Details { children, .. } | Block::Quote(children) => {
+            children.iter().find_map(|c| check_dup_block(c, seen))
+        }
+        Block::List { items, .. } => {
+            items.iter().flat_map(|it| &it.blocks).find_map(|c| check_dup_block(c, seen))
+        }
+        Block::Columns(cols) => {
+            cols.iter().flat_map(|col| &col.blocks).find_map(|c| check_dup_block(c, seen))
+        }
+        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } | Block::Raw { .. } => None,
     }
 }
 
@@ -658,11 +567,11 @@ impl Document {
                 let next = spans.get(i + 1).map(|n| n.from).unwrap_or(src.len());
                 let gap = &src[s.to..next];
                 let (made, spans_for_slot) = match s.raw {
-                    Some(kind) => (vec![Block::Raw { source: text.to_string(), kind }], Vec::new()),
+                    Some(kind) => (vec![Block::raw(text, kind)], Vec::new()),
                     None => {
                         let (b, hspans) = parse_blocks_with_heading_spans(text);
                         if b.is_empty() {
-                            (vec![Block::Raw { source: text.to_string(), kind: crate::model::RawKind::Other }], Vec::new())
+                            (vec![Block::raw(text, crate::model::RawKind::Other)], Vec::new())
                         } else {
                             (b, hspans)
                         }
@@ -673,7 +582,9 @@ impl Document {
                 let mut spans_slot = keep_spans.then_some(spans_for_slot);
                 let count = made.len();
                 for (k, node) in made.into_iter().enumerate() {
+                    let id = BlockId::new();
                     slots.push(Slot {
+                        id,
                         node,
                         text: one.then(|| text.to_string()),
                         gap: if k + 1 < count { default_gap.to_string() } else { gap.to_string() },
@@ -688,18 +599,20 @@ impl Document {
         let lead = format!("{bom}{}", &src[..spans.first().map(|s| s.from).unwrap_or(src.len())]);
         if slots.is_empty() {
             // A blank note: one empty paragraph standing for nothing.
+            let id = BlockId::new();
             slots.push(Slot {
+                id,
                 node: Block::empty_paragraph(),
                 text: Some(String::new()),
                 gap: src.to_string(),
                 span: bom.len()..bom.len(),
                 heading_spans: Vec::new(),
             });
-            let blocks = vec![Entry { block: Block::empty_paragraph(), origin: Some(0) }];
-            return Document { lead: bom.to_string(), slots, blocks, tables: Default::default(), cell_trees: Default::default(), table_writes: 0, ref_defs, open_raw_block: None, html_details_open: Default::default() };
+            let blocks = vec![Entry::with_id(id, Block::empty_paragraph(), Some(0))];
+            return Document { lead: bom.to_string(), slots: Arc::new(slots), blocks, tables: Default::default(), cell_trees: Default::default(), table_writes: 0, ref_defs, open_raw_block: None, html_details_open: Default::default() };
         }
-        let blocks = slots.iter().enumerate().map(|(i, s)| Entry { block: s.node.clone(), origin: Some(i) }).collect();
-        Document { lead, slots, blocks, tables: Default::default(), cell_trees: Default::default(), table_writes: 0, ref_defs, open_raw_block: None, html_details_open: Default::default() }
+        let blocks = slots.iter().enumerate().map(|(i, s)| Entry::with_id(s.id, s.node.clone(), Some(i))).collect();
+        Document { lead, slots: Arc::new(slots), blocks, tables: Default::default(), cell_trees: Default::default(), table_writes: 0, ref_defs, open_raw_block: None, html_details_open: Default::default() }
     }
 
     /// Builds a read-only in-memory document directly from parsed blocks (e.g. footnote preview).
@@ -711,11 +624,11 @@ impl Document {
     pub fn from_blocks_with_refs(blocks: Vec<Block>, ref_defs: Arc<RefDefs>) -> Document {
         let blocks = blocks
             .into_iter()
-            .map(|block| Entry { block, origin: None })
+            .map(|block| Entry::new(block, None))
             .collect();
         Document {
             lead: String::new(),
-            slots: Vec::new(),
+            slots: Arc::default(),
             blocks,
             tables: Default::default(),
             cell_trees: Default::default(),
@@ -726,80 +639,172 @@ impl Document {
         }
     }
 
-    pub fn html_details_is_open(&self, raw_path: &crate::edit::TextPath, detail_index: usize, default_open: bool) -> bool {
-        self.html_details_open.get(&(raw_path.clone(), detail_index)).copied().unwrap_or(default_open)
+    /// Top-level index of the block with `id`, if present.
+    pub fn block_index(&self, id: BlockId) -> Option<usize> {
+        self.blocks.iter().position(|e| e.id == id)
     }
 
-    pub fn toggle_html_details(&mut self, raw_path: &crate::edit::TextPath, detail_index: usize, default_open: bool) -> bool {
-        let next = !self.html_details_is_open(raw_path, detail_index, default_open);
-        self.html_details_open.insert((raw_path.clone(), detail_index), next);
+    /// Stable key for per-code-block view state (open/unwrapped): the raw code
+    /// block's own ID, or for a code box inside a raw HTML/quote block, the
+    /// enclosing raw block's ID and slot number.
+    pub fn code_key(&self, path: &TextPath) -> Option<(BlockId, Option<usize>)> {
+        let p = TextPath { cell: None, ..path.clone() };
+        if let Some(id) = self.node(&p).and_then(Block::id) {
+            return Some((id, None));
+        }
+        let (raw_path, slot) = Self::split_raw_html_path(&p)?;
+        let id = self.node(&raw_path).and_then(Block::id)?;
+        Some((id, Some(slot)))
+    }
+
+    /// Returns the first `BlockId` appearing more than once in this document (for test invariants).
+    pub fn duplicate_block_id(&self) -> Option<BlockId> {
+        let mut seen = HashSet::new();
+        for entry in &self.blocks {
+            if !seen.insert(entry.id) {
+                return Some(entry.id);
+            }
+            if let Some(dup) = check_dup_block(&entry.block, &mut seen) {
+                return Some(dup);
+            }
+        }
+        None
+    }
+
+    /// Puts `older`, a former state of the blocks `span`, in their place. What
+    /// the reader folded stays as it is now.
+    pub fn restore_blocks(&mut self, span: std::ops::Range<usize>, mut older: Vec<Entry>) {
+        let mut live = LiveFolds::default();
+        for entry in &self.blocks[span.clone()] {
+            collect_live_folds(&entry.block, &mut live);
+        }
+        for entry in &mut older {
+            apply_live_folds(&mut entry.block, &live, &self.ref_defs, &mut self.html_details_open);
+        }
+        self.blocks.splice(span, older);
+    }
+
+    /// Remaps open/closed HTML `<details>` fold indices for raw block `id` when
+    /// its source changes in place, using `match_seq` over that block's folds.
+    pub(crate) fn remap_html_details_for_block(
+        &mut self,
+        id: BlockId,
+        kind: RawKind,
+        old_src: &str,
+        new_src: &str,
+    ) {
+        let refs = Arc::clone(&self.ref_defs);
+        remap_raw_folds(id, kind, old_src, new_src, &refs, &refs, &mut self.html_details_open);
+    }
+
+    pub fn html_details_is_open(&self, raw_path: &TextPath, detail_index: usize, default_open: bool) -> bool {
+        let Some(id) = self.node(raw_path).and_then(Block::id) else {
+            return default_open;
+        };
+        self.html_details_open.get(&(id, detail_index)).copied().unwrap_or(default_open)
+    }
+
+    pub fn toggle_html_details(&mut self, raw_path: &TextPath, detail_index: usize, default_open: bool) -> bool {
+        let Some(id) = self.node(raw_path).and_then(Block::id) else {
+            return default_open;
+        };
+        let next = !self.html_details_open.get(&(id, detail_index)).copied().unwrap_or(default_open);
+        self.html_details_open.insert((id, detail_index), next);
         next
     }
 
     /// Whether `p` can stay open as a local raw block source editor.
-    fn can_hold_open_raw_block(&self, p: &crate::edit::TextPath) -> bool {
+    fn can_hold_open_raw_block(&self, p: &TextPath) -> bool {
         p.steps.is_empty()
             && p.cell.is_none()
             && matches!(self.node(p), Some(Block::Raw { kind: RawKind::Other | RawKind::Html, .. }))
             && !self.is_html_image_line(p)
     }
 
-    /// The folds of HTML opened or closed by hand, and any open raw block
-    /// source editor, go along with their blocks.
-    pub fn move_html_details(&mut self, moves: &BlockMoves) {
-        self.html_details_open = std::mem::take(&mut self.html_details_open)
-            .into_iter()
-            .filter_map(|((path, ix), open)| Some((moves.html_fold(&path, ix)?, open)))
-            .collect();
-        self.open_raw_block = self
-            .open_raw_block
-            .take()
-            .and_then(|p| moves.path(&p))
-            .filter(|p| self.can_hold_open_raw_block(p));
-    }
-
-    /// Takes over the folds of HTML opened or closed by hand and any open raw
-    /// block source editor from `old`, whose place this note takes; `moves`
-    /// says where the blocks of `old` stand in it.
-    pub fn adopt_html_details(&mut self, old: &mut Document, moves: &BlockMoves) {
+    /// Hands `old`'s `BlockId`s (and transient view state: HTML folds, native
+    /// fold overrides, and the open raw block editor) to this freshly parsed
+    /// document, using `match_seq` and syncing `self.slots` to match.
+    pub fn adopt_from(&mut self, old: &mut Document) {
         self.html_details_open = std::mem::take(&mut old.html_details_open);
         self.open_raw_block = old.open_raw_block.take();
-        self.move_html_details(moves);
+        let a: Vec<&Block> = old.blocks.iter().map(|e| &e.block).collect();
+        let b: Vec<&Block> = self.blocks.iter().map(|e| &e.block).collect();
+        let matched = match_seq(&a, &b, same_kind);
+        for (i, target) in matched.into_iter().enumerate() {
+            if let Some(j) = target {
+                self.blocks[j].id = old.blocks[i].id;
+                adopt_block(
+                    &old.blocks[i].block,
+                    &mut self.blocks[j].block,
+                    &old.ref_defs,
+                    &self.ref_defs,
+                    &mut self.html_details_open,
+                );
+            }
+        }
+        if !self.slots.is_empty() {
+            let slots = Arc::make_mut(&mut self.slots);
+            for entry in &self.blocks {
+                if let Some(k) = entry.origin
+                    && let Some(slot) = slots.get_mut(k)
+                {
+                    slot.id = entry.id;
+                    copy_block_ids(&entry.block, &mut slot.node);
+                }
+            }
+        }
+        if self.open_raw_block().is_none() {
+            self.open_raw_block = None;
+        }
     }
 
-    pub fn html_details_overrides(&self, raw_path: &crate::edit::TextPath) -> std::collections::HashMap<usize, bool> {
+    pub fn html_details_overrides(&self, raw_path: &TextPath) -> HashMap<usize, bool> {
+        let Some(id) = self.node(raw_path).and_then(Block::id) else {
+            return HashMap::new();
+        };
         self.html_details_open
             .iter()
-            .filter_map(|((p, ix), &open)| (p == raw_path).then_some((*ix, open)))
+            .filter_map(|(&(k, ix), &open)| (k == id).then_some((ix, open)))
             .collect()
     }
 
-    pub fn is_html_slot_hidden(&self, raw_path: &crate::edit::TextPath, slot: &crate::rawview::HtmlTextSlot) -> bool {
+    pub fn is_html_slot_hidden(&self, raw_path: &TextPath, slot: &crate::rawview::HtmlTextSlot) -> bool {
         slot.enclosing_details
             .iter()
             .any(|&(ix, def)| !self.html_details_is_open(raw_path, ix, def))
     }
 
-    /// Marks `path` as the raw block currently open for local editing, so
-    /// temporary syntax edits keep the buffer addressable until it closes.
-    pub fn set_open_raw_block(&mut self, path: Option<crate::edit::TextPath>) {
-        self.open_raw_block = path;
+    /// Marks `path` as the raw block currently open for local editing.
+    pub fn set_open_raw_block(&mut self, path: Option<TextPath>) {
+        self.open_raw_block = path
+            .filter(|p| self.can_hold_open_raw_block(p))
+            .and_then(|p| self.node(&p)?.id());
     }
 
-    pub fn open_raw_block(&self) -> Option<&crate::edit::TextPath> {
-        self.open_raw_block.as_ref()
+    pub fn open_raw_block(&self) -> Option<TextPath> {
+        let id = self.open_raw_block?;
+        let ix = self.blocks.iter().position(|e| e.block.id() == Some(id))?;
+        let p = TextPath::top(ix);
+        self.can_hold_open_raw_block(&p).then_some(p)
+    }
+
+    pub fn is_raw_block_open(&self, p: &TextPath) -> bool {
+        self.open_raw_block.is_some_and(|id| {
+            self.can_hold_open_raw_block(p) && self.node(p).and_then(Block::id) == Some(id)
+        })
+    }
+
+    pub fn has_open_raw_block_id(&self) -> bool {
+        self.open_raw_block.is_some()
     }
 
     /// Marks `block` as the footnote definition currently open for editing.
     pub fn set_open_footnote_def(&mut self, block: Option<usize>) {
-        self.open_raw_block = block.map(crate::edit::TextPath::top);
+        self.set_open_raw_block(block.map(TextPath::top));
     }
 
     pub fn open_footnote_def(&self) -> Option<usize> {
-        self.open_raw_block
-            .as_ref()
-            .filter(|p| p.steps.is_empty() && p.cell.is_none())
-            .map(|p| p.block)
+        self.open_raw_block().map(|p| p.block)
     }
 
     pub fn ref_defs(&self) -> &RefDefs {
@@ -821,6 +826,7 @@ impl Document {
         if next.hash() == self.ref_defs.hash() && *next == *self.ref_defs {
             return;
         }
+        let old_refs = Arc::clone(&self.ref_defs);
         self.ref_defs = Arc::clone(&next);
         with_ref_defs_arc(&next, || {
             for entry in &mut self.blocks {
@@ -838,7 +844,9 @@ impl Document {
                 }
                 let mut parsed = parse_blocks(&src);
                 if parsed.len() == 1 {
-                    entry.block = parsed.pop().unwrap();
+                    let mut next_block = parsed.pop().unwrap();
+                    adopt_block(&entry.block, &mut next_block, &old_refs, &next, &mut self.html_details_open);
+                    entry.block = next_block;
                 }
             }
         });
@@ -920,7 +928,7 @@ impl Document {
     /// preserving `origin` slots of untouched prose/other blocks and leaving
     /// `self.slots` immutable so existing `UndoLog` origins stay valid.
     pub fn sync_index_runs_from_text(&mut self, next_text: &str) -> (usize, usize) {
-        let parsed = Self::open_index(next_text);
+        let mut parsed = Self::open_index(next_text);
         let old_non: Vec<usize> = self
             .blocks
             .iter()
@@ -939,46 +947,50 @@ impl Document {
                 .zip(&new_non)
                 .all(|(&oi, &ni)| self.blocks[oi].block == parsed.blocks[ni].block);
 
-        let mut new_blocks = Vec::with_capacity(parsed.blocks.len());
+        parsed.adopt_from(self);
+        let mut new_blocks = parsed.blocks;
         if same_non {
             let mut old_start = 0usize;
             let mut new_start = 0usize;
             for (&oi, &ni) in old_non.iter().zip(&new_non) {
                 let old_gap = &self.blocks[old_start..oi];
-                let new_gap = &parsed.blocks[new_start..ni];
-                for (k, nb) in new_gap.iter().enumerate() {
-                    let origin = old_gap.get(k).and_then(|ob| ob.origin);
-                    new_blocks.push(Entry { block: nb.block.clone(), origin });
+                for (k, nb) in new_blocks[new_start..ni].iter_mut().enumerate() {
+                    nb.origin = old_gap.get(k).and_then(|ob| ob.origin);
                 }
-                new_blocks.push(self.blocks[oi].clone());
+                new_blocks[ni].origin = self.blocks[oi].origin;
                 old_start = oi + 1;
                 new_start = ni + 1;
             }
             let old_tail = &self.blocks[old_start..];
-            let new_tail = &parsed.blocks[new_start..];
-            for (k, nb) in new_tail.iter().enumerate() {
-                let origin = old_tail.get(k).and_then(|ob| ob.origin);
-                new_blocks.push(Entry { block: nb.block.clone(), origin });
+            for (k, nb) in new_blocks[new_start..].iter_mut().enumerate() {
+                nb.origin = old_tail.get(k).and_then(|ob| ob.origin);
             }
             if new_blocks.is_empty() {
-                new_blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+                new_blocks.push(Entry::new(Block::empty_paragraph(), None));
             }
         } else {
-            for nb in &parsed.blocks {
-                let origin = self
-                    .blocks
-                    .iter()
-                    .find(|ob| ob.block == nb.block)
-                    .and_then(|ob| ob.origin);
-                new_blocks.push(Entry { block: nb.block.clone(), origin });
+            let old_by_id: HashMap<BlockId, usize> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.id, i))
+                .collect();
+            for nb in &mut new_blocks {
+                nb.origin = old_by_id
+                    .get(&nb.id)
+                    .filter(|&&oi| self.blocks[oi].block == nb.block)
+                    .and_then(|&oi| self.blocks[oi].origin);
             }
         }
+        self.html_details_open = parsed.html_details_open;
+        self.open_raw_block = parsed.open_raw_block;
 
+        let same_entry = |a: &Entry, b: &Entry| a.id == b.id && a.origin == b.origin && a.block == b.block;
         let lo = self
             .blocks
             .iter()
             .zip(&new_blocks)
-            .take_while(|(a, b)| a.block == b.block)
+            .take_while(|(a, b)| same_entry(a, b))
             .count();
         let room = self.blocks.len().min(new_blocks.len()) - lo;
         let tail = self
@@ -986,7 +998,7 @@ impl Document {
             .iter()
             .rev()
             .zip(new_blocks.iter().rev())
-            .take_while(|(a, b)| a.block == b.block)
+            .take_while(|(a, b)| same_entry(a, b))
             .count()
             .min(room);
         let old_hi = (self.blocks.len() - tail).max(lo + 1).min(self.blocks.len().max(1));
@@ -1095,7 +1107,7 @@ impl Document {
         }
         let Some(defs) = self.hidden_defs_of(k) else { return 0 };
         let at = insert_at.min(self.blocks.len());
-        self.blocks.insert(at, Entry { block: Block::Raw { source: defs, kind: RawKind::Other }, origin: None });
+        self.blocks.insert(at, Entry::new(Block::raw(defs, RawKind::Other), None));
         1
     }
 
@@ -1158,7 +1170,7 @@ impl Document {
             // Seen by the next one: a definition goes back only once.
             rest = format!("{source}\n\n{rest}");
             let place = (at + added).min(self.blocks.len());
-            self.blocks.insert(place, Entry { block: Block::Raw { source, kind: RawKind::Other }, origin: None });
+            self.blocks.insert(place, Entry::new(Block::raw(source, RawKind::Other), None));
             added += 1;
             before_cut += usize::from(at <= cut);
         }
@@ -1420,39 +1432,70 @@ mod tests {
     use super::*;
     use crate::edit::{Caret, TextPath};
 
-    /// Where the blocks of `old`, which began at block `lo`, stand once `new` is in their place.
-    /// Origins come from separate `Document::open` calls here, so pass `None`.
-    fn moves(lo: usize, old: &Document, new: &Document) -> BlockMoves {
-        let m = if lo == 0 {
-            BlockMoves::between_docs(&old.blocks, &new.blocks)
-        } else {
-            let old_w: Vec<Option<(&Block, Option<usize>)>> = old.blocks.iter().map(|e| Some((&e.block, None))).collect();
-            let new_no_origin: Vec<Entry> =
-                new.blocks.iter().map(|e| Entry { block: e.block.clone(), origin: None }).collect();
-            BlockMoves::between(lo, &old_w, &new_no_origin)
+    #[test]
+    fn blocks_differing_only_in_id_are_equal_hash_equally_and_save_identically() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let hash_of = |b: &Block| {
+            let mut h = DefaultHasher::new();
+            b.hash(&mut h);
+            h.finish()
         };
-        m.with_ref_defs(old.ref_defs_arc().clone(), new.ref_defs_arc().clone())
+        let samples = [
+            (Block::raw("a: 1", RawKind::FrontMatter), Block::raw("a: 1", RawKind::FrontMatter)),
+            (Block::raw("<div>hi</div>", RawKind::Html), Block::raw("<div>hi</div>", RawKind::Html)),
+            (Block::raw("```\nx\n```", RawKind::Code), Block::raw("```\nx\n```", RawKind::Code)),
+            (Block::raw("| A |\n| - |", RawKind::Table), Block::raw("| A |\n| - |", RawKind::Table)),
+            (Block::raw("> q", RawKind::Quote), Block::raw("> q", RawKind::Quote)),
+            (Block::raw("---", RawKind::Rule), Block::raw("---", RawKind::Rule)),
+            (Block::raw("- [A](a.md)", RawKind::IndexRun), Block::raw("- [A](a.md)", RawKind::IndexRun)),
+            (Block::raw("[^1]: n", RawKind::Other), Block::raw("[^1]: n", RawKind::Other)),
+            (
+                Block::Details { fold: crate::details::Fold::new_default(), children: vec![Block::empty_paragraph(), Block::raw("```\nx\n```", RawKind::Code)] },
+                Block::Details { fold: crate::details::Fold::new_default(), children: vec![Block::empty_paragraph(), Block::raw("```\nx\n```", RawKind::Code)] },
+            ),
+            (
+                Block::Quote(vec![Block::raw("```\nx\n```", RawKind::Code)]),
+                Block::Quote(vec![Block::raw("```\nx\n```", RawKind::Code)]),
+            ),
+        ];
+        for (a, b) in samples {
+            // A quote has no number of its own, what stands in it has.
+            let own = |b: &Block| match b {
+                Block::Quote(children) => children[0].id(),
+                b => b.id(),
+            };
+            assert!(own(&a).is_some());
+            assert_ne!(own(&a), own(&b));
+            assert_eq!(a, b);
+            assert_eq!(hash_of(&a), hash_of(&b));
+            assert_eq!(write_block(&a), write_block(&b));
+        }
     }
 
     #[test]
-    fn a_block_keeps_its_place_through_an_edit_unless_it_went() {
-        for (old, new, want) in [
+    fn adopt_from_hands_ids_to_entries_and_slots() {
+        for (old_src, new_src, want) in [
             ("a\n\nb\n", "new\n\na\n\nb\n", vec![Some(1), Some(2)]),
             ("gone\n\na\n\nb\n", "a\n\nb\n", vec![None, Some(0), Some(1)]),
-            // Changed where it stands, also with another block put in above.
             ("a\n\nb\n\nc\n", "a\n\nb!\n\nc\n", vec![Some(0), Some(1), Some(2)]),
             ("a\n\n```\nx\n```\n\nc\n", "new\n\na\n\n```\ny\n```\n\nc\n", vec![Some(1), Some(2), Some(3)]),
-            // Another kind of block is another block.
             ("a\n\nb\n", "a\n\n# b\n", vec![Some(0), None]),
             ("a\n\nb\n", "# c\n", vec![None, None]),
         ] {
-            let moves = moves(0, &Document::open(old), &Document::open(new));
-            let places: Vec<_> = (0..want.len()).map(|block| moves.block(block)).collect();
-            assert_eq!(places, want, "{old:?} -> {new:?}");
+            let mut old = Document::open(old_src);
+            let old_ids: Vec<_> = old.blocks.iter().map(|e| e.id).collect();
+            let mut new = Document::open(new_src);
+            new.adopt_from(&mut old);
+            assert_eq!(new.duplicate_block_id(), None, "{old_src:?} -> {new_src:?}");
+            let got: Vec<_> = old_ids.iter().map(|&id| new.block_index(id)).collect();
+            assert_eq!(got, want, "{old_src:?} -> {new_src:?}");
+            for entry in &new.blocks {
+                if let Some(k) = entry.origin {
+                    assert_eq!(new.slots[k].id, entry.id, "slot id synced");
+                    assert_eq!(new.slots[k].node.id(), entry.block.id(), "slot node id synced");
+                }
+            }
         }
-        // The blocks above the edit stay, those below go along by what it added.
-        let moves = moves(5, &Document::open("a\n\nb\n"), &Document::open("a\n\nnew\n\nb\n"));
-        assert_eq!([3, 5, 6, 7].map(|block| moves.block(block)), [3, 5, 7, 8].map(Some));
     }
 
     #[test]
@@ -1463,13 +1506,11 @@ mod tests {
         assert!(old.toggle_html_details(&at, 0, false));
 
         let mut new = Document::open(&format!("New.\n\nFirst.\n\n{html}\n"));
-        let there = moves(0, &old, &new);
-        new.adopt_html_details(&mut old, &there);
+        new.adopt_from(&mut old);
         assert!(new.html_details_is_open(&below, 0, false) && !new.html_details_is_open(&at, 0, false));
 
         let mut without = Document::open("New.\n\nFirst.\n");
-        let gone = moves(0, &new, &without);
-        without.adopt_html_details(&mut new, &gone);
+        without.adopt_from(&mut new);
         assert!((0..4).all(|block| without.html_details_overrides(&TextPath::top(block)).is_empty()));
     }
 
@@ -1705,9 +1746,9 @@ mod tests {
         assert_eq!(doc.matching_slot(2).and_then(|s| s.text.as_deref()), Some("Beta _two_"));
 
         let dup = doc.blocks[1].block.clone();
-        doc.blocks.insert(1, Entry { block: dup.clone(), origin: None });
-        doc.blocks.insert(2, Entry { block: dup.clone(), origin: None });
-        doc.blocks.insert(3, Entry { block: dup, origin: None });
+        doc.blocks.insert(1, Entry::new(dup.clone_fresh(), None));
+        doc.blocks.insert(2, Entry::new(dup.clone_fresh(), None));
+        doc.blocks.insert(3, Entry::new(dup.clone_fresh(), None));
         let (saved, ranges) = doc.save_with_ranges();
         assert_eq!(doc.matching_slot(1).and_then(|s| s.text.as_deref()), Some("Beta *two*"));
         assert_eq!(doc.matching_slot(2).and_then(|s| s.text.as_deref()), Some("Beta _two_"));
@@ -1719,6 +1760,24 @@ mod tests {
         assert_eq!(&saved[ranges[4].clone()], "Beta *two*");
         assert_eq!(&saved[ranges[5].clone()], "Beta _two_");
         assert!(doc.saves_as(&saved));
+    }
+
+    #[test]
+    fn restored_html_keeps_the_folds_the_reader_set() {
+        let a = "<details><summary>A</summary>a</details>\n";
+        let b = "<details open><summary>B</summary>b</details>\n";
+        let mut doc = Document::open(&format!("<div>\n{a}{b}</div>\n"));
+        let p = TextPath::top(0);
+        assert!(!doc.toggle_html_details(&p, 1, true));
+        let older = doc.blocks.clone();
+
+        // A fold before it goes out of the source, and comes back with the older block.
+        doc.set_open_raw_block(Some(p.clone()));
+        let at = doc.flat(&p).unwrap().text.find(a).unwrap();
+        doc.delete_range(&p, at, at + a.len());
+        assert_eq!(doc.html_details_overrides(&p), HashMap::from([(0, false)]));
+        doc.restore_blocks(0..1, older);
+        assert_eq!(doc.html_details_overrides(&p), HashMap::from([(1, false)]));
     }
 
     #[test]
@@ -1782,71 +1841,56 @@ mod tests {
     }
 
     #[test]
-    fn block_moves_handles_swap_duplicate_nested_raw_wrap_and_open_raw_block() {
+    fn adopt_from_handles_swap_nested_html_folds_list_wrap_and_open_raw_block() {
         use crate::edit::Step;
 
         // 1. Swap of two code blocks across whole-document replacement.
-        let old = Document::open("```rust\nfn a() {}\n```\n\n```python\ndef b(): pass\n```\n");
-        let new = Document::open("```python\ndef b(): pass\n```\n\n```rust\nfn a() {}\n```\n");
-        let m = BlockMoves::between_docs(&old.blocks, &new.blocks);
-        assert_eq!((m.block(0), m.block(1)), (Some(1), Some(0)));
+        let mut old = Document::open("```rust\nfn a() {}\n```\n\n```python\ndef b(): pass\n```\n");
+        let (id0, id1) = (old.blocks[0].id, old.blocks[1].id);
+        let mut new = Document::open("```python\ndef b(): pass\n```\n\n```rust\nfn a() {}\n```\n");
+        new.adopt_from(&mut old);
+        assert_eq!((new.block_index(id0), new.block_index(id1)), (Some(1), Some(0)));
 
-        // 2. Copy put in before its original within the same document: origins distinguish them.
-        let mut same = Document::open("Alpha\n\nBeta\n");
-        let copy = same.blocks[1].block.clone();
-        let old: Vec<(Block, Option<usize>)> = same.blocks.iter().map(|e| (e.block.clone(), e.origin)).collect();
-        let old_w: Vec<Option<(&Block, Option<usize>)>> = old.iter().map(|(block, origin)| Some((block, *origin))).collect();
-        same.blocks.insert(0, Entry { block: copy, origin: None });
-        let m = BlockMoves::between(0, &old_w, &same.blocks);
-        assert_eq!((m.block(0), m.block(1)), (Some(1), Some(2)));
-
-        // 3. Text and a fold put in before an opened fold in the same HTML block.
+        // 2. Text and a fold put in before an opened fold in the same HTML block.
         let mut old_html = Document::open("<div>\n<details><summary>Keep</summary><p>body</p></details>\n</div>\n");
         assert!(old_html.toggle_html_details(&TextPath::top(0), 0, false));
-        let new_html = Document::open(
+        let mut moved = Document::open(
             "<div>\n<p>Added text</p>\n<details><summary>New</summary><p>x</p></details>\n<details><summary>Keep</summary><p>body</p></details>\n</div>\n",
         );
-        let m = BlockMoves::between_docs(&old_html.blocks, &new_html.blocks);
-        let mut moved = new_html;
-        moved.adopt_html_details(&mut old_html, &m);
+        moved.adopt_from(&mut old_html);
         assert!(!moved.html_details_is_open(&TextPath::top(0), 0, false));
         assert!(moved.html_details_is_open(&TextPath::top(0), 1, false));
 
-        // 4. Paragraph put in before opened code inside a list item.
-        let old_list = Document::open("- ```\n  let x = 1;\n  ```\n");
-        let new_list = Document::open("- Intro\n\n  ```\n  let x = 1;\n  ```\n");
-        let m = BlockMoves::between_docs(&old_list.blocks, &new_list.blocks);
-        let code_path = TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
-        assert_eq!(m.path(&code_path), Some(TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }));
+        // 3. Paragraph put in before opened code inside a list item.
+        let mut old_list = Document::open("- ```\n  let x = 1;\n  ```\n");
+        let code_id = old_list.node(&TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None }).unwrap().id();
+        let mut new_list = Document::open("- Intro\n\n  ```\n  let x = 1;\n  ```\n");
+        new_list.adopt_from(&mut old_list);
+        assert_eq!(new_list.node(&TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id(), code_id);
 
-        // 5. Block wrapped into a fold: old top-level path maps to None; sibling keeps its path.
-        let old_wrap = Document::open("Target.\n\nSibling.\n");
-        let new_wrap = Document::open("<details>\n<summary>Fold</summary>\n\nTarget.\n\n</details>\n\nSibling.\n");
-        let m = BlockMoves::between_docs(&old_wrap.blocks, &new_wrap.blocks);
-        assert_eq!(m.path(&TextPath::top(0)), None);
-        assert_eq!(m.path(&TextPath::top(1)), Some(TextPath::top(1)));
+        // 4. Block wrapped into a fold: sibling keeps its ID; old top-level ID is gone.
+        let mut old_wrap = Document::open("Target.\n\nSibling.\n");
+        let (target_id, sibling_id) = (old_wrap.blocks[0].id, old_wrap.blocks[1].id);
+        let mut new_wrap = Document::open("<details>\n<summary>Fold</summary>\n\nTarget.\n\n</details>\n\nSibling.\n");
+        new_wrap.adopt_from(&mut old_wrap);
+        assert_eq!(new_wrap.block_index(target_id), None);
+        assert_eq!(new_wrap.block_index(sibling_id), Some(1));
 
-        // 6. open_raw_block follows its block, closes when replaced by another kind or gone.
+        // 5. open_raw_block follows its block, closes when replaced by another kind or gone.
         let mut open_doc = Document::open("<div>raw</div>\n\nTail.\n");
         open_doc.set_open_raw_block(Some(TextPath::top(0)));
-        let inserted = Document::open("Head.\n\n<div>raw</div>\n\nTail.\n");
-        let m_ins = BlockMoves::between_docs(&open_doc.blocks, &inserted.blocks);
-        let mut next = inserted;
-        next.adopt_html_details(&mut open_doc, &m_ins);
-        assert_eq!(next.open_raw_block(), Some(&TextPath::top(1)));
+        let mut next = Document::open("Head.\n\n<div>raw</div>\n\nTail.\n");
+        next.adopt_from(&mut open_doc);
+        assert_eq!(next.open_raw_block(), Some(TextPath::top(1)));
 
-        let replaced = Document::open("Head.\n\nParagraph now.\n\nTail.\n");
-        let m_rep = BlockMoves::between_docs(&next.blocks, &replaced.blocks);
-        let mut after_rep = replaced;
-        after_rep.adopt_html_details(&mut next, &m_rep);
+        let mut after_rep = Document::open("Head.\n\nParagraph now.\n\nTail.\n");
+        after_rep.adopt_from(&mut next);
         assert_eq!(after_rep.open_raw_block(), None);
 
         let mut gone_src = Document::open("<div>raw</div>\n\nTail.\n");
         gone_src.set_open_raw_block(Some(TextPath::top(0)));
-        let gone_dst = Document::open("Tail.\n");
-        let m_gone = BlockMoves::between_docs(&gone_src.blocks, &gone_dst.blocks);
-        let mut after_gone = gone_dst;
-        after_gone.adopt_html_details(&mut gone_src, &m_gone);
+        let mut after_gone = Document::open("Tail.\n");
+        after_gone.adopt_from(&mut gone_src);
         assert_eq!(after_gone.open_raw_block(), None);
     }
 }

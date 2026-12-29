@@ -1443,7 +1443,7 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
             handle
                 .update(cx, |ed, window, cx| {
                     ed.open_raw_block(path, window, cx);
-                    format!("raw={:?}", ed.raw_block_open)
+                    format!("raw={:?}", ed.raw_block_open())
                 })
                 .map_err(|e| e.to_string())
         },
@@ -1454,7 +1454,7 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
                     "caret={:?} node={:?} raw={:?} math={:?}",
                     ed.caret.path,
                     ed.node_selected(),
-                    ed.raw_block_open,
+                    ed.raw_block_open(),
                     ed.math_edit.open
                 )
             })

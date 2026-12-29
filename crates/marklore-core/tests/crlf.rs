@@ -239,8 +239,8 @@ fn diff_block(loc: &str, a: &Block, b: &Block, diffs: &mut Vec<String>) {
             }
         }
         (
-            Block::Raw { source: sa, kind: ka },
-            Block::Raw { source: sb, kind: kb },
+            Block::Raw { source: sa, kind: ka, .. },
+            Block::Raw { source: sb, kind: kb, .. },
         ) => {
             if ka != kb {
                 diffs.push(format!("{loc} Raw kind differs: lf={ka:?} crlf={kb:?}"));

@@ -33,7 +33,7 @@ use crate::images::ImageGrants;
 use crate::index_list::{FolderNames, entry_of, scan_index};
 use crate::library::{link, name_order, read_text_capped, read_text_capped_limit, read_text_head};
 use crate::linktarget::{LinkTarget, Place};
-use crate::properties::{NoteFront, PropKind, behind_front, read_properties, split_front};
+use crate::properties::{NoteFront, behind_front, card_layout, split_front};
 use crate::treeops::{find_index_file, is_index_name, is_markdown_path};
 
 pub const MULTI_WARN_NOTES: usize = 50;
@@ -146,14 +146,7 @@ fn read_index_text_with_draft(path: &Path, open_drafts: &HashMap<String, String>
 }
 
 fn frontmatter_title(yaml: &str) -> Option<String> {
-    read_properties(yaml)
-        .into_iter()
-        .find(|f| {
-            f.key.eq_ignore_ascii_case("title")
-                && !matches!(f.kind, PropKind::List | PropKind::Bool | PropKind::Complex)
-                && !f.text.trim().is_empty()
-        })
-        .map(|f| f.text.trim().to_string())
+    card_layout(yaml, true).title.map(|f| f.text.trim().to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

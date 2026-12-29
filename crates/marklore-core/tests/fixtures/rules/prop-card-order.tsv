@@ -1,0 +1,12 @@
+yaml	leading heading	title above	shown	technical	when	card on a page
+title: Demo	no	Demo				no
+title: Demo	yes		title			no
+a: 1␊title: Demo␊b: 2	no	Demo	a b			yes
+a: 1␊title: Demo␊b: 2	yes		a title b			yes
+uuid: u␊a: 1␊_x: y␊b: 2␊page_id: 3	no		a b	uuid _x page_id		yes
+uuid: u␊title: Demo	no	Demo		uuid		yes
+uuid: u␊title: Demo	yes		title	uuid		yes
+title: [x, y]␊a: 1	no		title a			yes
+title:␊a: 1	no		title a			yes
+Title: Demo␊title: Two	no	Demo	title			yes
+updated: 2026-04-02␊date: 2026-04-01␊created:	no		updated date created		date	yes
