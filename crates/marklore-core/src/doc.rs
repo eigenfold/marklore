@@ -247,7 +247,7 @@ impl BlockSnapshot {
 /// Equal values take the next unused occurrence in reading order. HashMap
 /// checks equality even on collisions. Only one compatible change between
 /// ordered neighbours is unambiguous when matching a fresh parse.
-fn match_seq<T: Eq + std::hash::Hash>(
+fn match_seq<T: Eq + std::hash::Hash + ?Sized>(
     old: &[&T],
     new: &[&T],
     compatible: impl Fn(&T, &T) -> bool,
