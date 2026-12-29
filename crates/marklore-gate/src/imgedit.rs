@@ -506,8 +506,8 @@ impl Editor {
     /// in either text reads like it: a twin may have come to its place.
     pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
         let mut old = std::mem::replace(&mut self.doc, doc);
-        let was: Vec<_> = old.blocks.iter().map(|e| Some(&e.block)).collect();
-        let moves = marklore_core::BlockMoves::between(0, &was, &self.doc.blocks);
+        let moves = marklore_core::BlockMoves::between_docs(&old.blocks, &self.doc.blocks)
+            .with_ref_defs(old.ref_defs_arc().clone(), self.doc.ref_defs_arc().clone());
         self.doc.adopt_html_details(&mut old, &moves);
         self.move_block_states(&moves);
         self.drop_stray_gap();

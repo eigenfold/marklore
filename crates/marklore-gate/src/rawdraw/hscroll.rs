@@ -2,9 +2,10 @@
 //! matching Electron's `style.css` / `tables.css` for wide tables, wide
 //! display formulas and unwrapped code blocks.
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
-use std::rc::{Rc, Weak};
+use std::cell::Cell;
+use std::rc::Rc;
+#[cfg(feature = "shot")]
+use std::{cell::RefCell, collections::HashMap};
 
 use gpui::prelude::*;
 use gpui::{
@@ -14,34 +15,20 @@ use gpui::{
 };
 use marklore_core::edit::TextPath;
 
-use super::{DrawnText, TableBoxes, TableHits};
+use super::{DrawnText, TableHits};
 use crate::editor::Editor;
 
-/// A box that scrolls what it holds sideways.
+/// A box that scrolls what it holds sideways; lives with the drawn block record in `TableHits`.
 #[derive(Clone)]
-struct ScrollBox {
-    owner: Weak<RefCell<BTreeMap<TextPath, TableBoxes>>>,
-    handle: ScrollHandle,
+pub(super) struct ScrollBox {
+    pub(super) handle: ScrollHandle,
     /// How wide a table is before the handle has measured it.
-    inner_w: Option<Pixels>,
-    view: Option<Bounds<Pixels>>,
-}
-
-thread_local! {
-    /// By the editor (`TableHits::scope_id`) and the path of what scrolls: a
-    /// table, or the text of an unwrapped code box.
-    static SCROLL_BOXES: RefCell<HashMap<(usize, TextPath), ScrollBox>> =
-        RefCell::new(HashMap::new());
+    pub(super) inner_w: Option<Pixels>,
+    pub(super) view: Option<Bounds<Pixels>>,
 }
 
 fn register(hits: &TableHits, path: &TextPath, handle: &ScrollHandle, inner_w: Option<Pixels>) {
-    let key = (hits.scope_id(), path.clone());
-    SCROLL_BOXES.with(|m| {
-        let mut m = m.borrow_mut();
-        m.retain(|_, v| v.owner.strong_count() > 0);
-        let view = m.get(&key).and_then(|v| v.view);
-        m.insert(key, ScrollBox { owner: Rc::downgrade(hits.inner()), handle: handle.clone(), inner_w, view });
-    });
+    hits.register_scroll_box(path.clone(), ScrollBox { handle: handle.clone(), inner_w, view: None });
 }
 
 /// The code box of the text at `path` as drawn now: `handle` scrolls it, or
@@ -49,9 +36,7 @@ fn register(hits: &TableHits, path: &TextPath, handle: &ScrollHandle, inner_w: O
 pub(super) fn note_code_box(hits: &TableHits, path: &TextPath, handle: Option<&ScrollHandle>) {
     match handle {
         Some(handle) => register(hits, path, handle, None),
-        None => SCROLL_BOXES.with(|m| {
-            m.borrow_mut().remove(&(hits.scope_id(), path.clone()));
-        }),
+        None => hits.remove_scroll_box(path),
     }
 }
 
@@ -94,12 +79,14 @@ fn reveal_x(
     mut sel: Option<(Pixels, Pixels)>,
     margin: Pixels,
 ) -> bool {
-    let code = ed.doc.code_shown_at(path).map(|_| path.clone());
-    let table = ed.doc.cell_path(path).map(|cell| TextPath { cell: None, ..cell });
+    if !ed.drawn_layout_valid() {
+        return false;
+    }
+    let code = ed.code_shown_at_cached(path).map(|_| path.clone());
+    let table = ed.cell_path_cached(path).map(|cell| TextPath { cell: None, ..cell });
     let mut scrolled = false;
     for around in code.into_iter().chain(table) {
-        let entry = SCROLL_BOXES.with(|m| m.borrow().get(&(ed.table_hits.scope_id(), around)).cloned());
-        let Some(entry) = entry else {
+        let Some(entry) = ed.table_hits.scroll_box(&around) else {
             continue;
         };
         let view = entry.view.unwrap_or_else(|| entry.handle.bounds());
@@ -165,11 +152,22 @@ pub(crate) fn reveal_caret(
     reveal_x(ed, path, (cl, cr), sel_band, px(24.0))
 }
 
+/// Scrolls sideways to the already-computed `rects` of a match at `path`.
+pub(crate) fn reveal_match_rects(ed: &Editor, path: &TextPath, rects: &[Bounds<Pixels>]) -> bool {
+    let Some(first) = rects.first() else {
+        return false;
+    };
+    let all = rects.iter().copied().reduce(|acc, at| acc.union(&at)).unwrap_or(*first);
+    reveal_x(ed, path, (first.left(), first.right()), Some((all.left(), all.right())), px(24.0))
+}
+
 /// Scrolls sideways to the match `spans` of the text at `path`, drawn as `text`.
 pub(crate) fn reveal_match(ed: &Editor, path: &TextPath, text: &DrawnText, spans: &[crate::find::HitSpan]) -> bool {
-    let shown = spans.iter().flat_map(|span| text.rects(span)).reduce(|all, at| all.union(&at)).unwrap_or(text.bounds);
-    let band = (shown.left(), shown.right());
-    reveal_x(ed, path, band, Some(band), px(24.0))
+    if spans.is_empty() {
+        return reveal_match_rects(ed, path, &[text.bounds]);
+    }
+    let rects: Vec<Bounds<Pixels>> = spans.iter().flat_map(|span| text.rects(span)).collect();
+    reveal_match_rects(ed, path, &rects)
 }
 
 pub(crate) const LANE_H: f32 = 8.0;
@@ -469,11 +467,7 @@ impl RenderOnce for TableScrollFrame {
             wrap = wrap.on_children_prepainted(move |view, _, _| {
                 let vb = view.first().copied();
                 sink.clip(&path, vb);
-                SCROLL_BOXES.with(|m| {
-                    if let Some(entry) = m.borrow_mut().get_mut(&(sink.scope_id(), path.clone())) {
-                        entry.view = vb;
-                    }
-                });
+                sink.set_scroll_box_view(&path, vb);
             });
         }
         wrap.child(viewport).child(bar)

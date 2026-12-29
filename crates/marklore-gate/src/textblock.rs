@@ -2521,7 +2521,7 @@ impl Element for TextBlock {
                 crate::quoteedit::hides_text_caret(ed),
                 ed.dragging,
                 ed.has_pending_pin(),
-                !ed.editable || (ed.caret.path == self.path && ed.doc.raw_html_slot(&self.path).is_some()),
+                !ed.editable || (ed.caret.path == self.path && ed.raw_html_slot_cached(&self.path).is_some()),
                 ed.modes.is_read(),
                 ed.upstream,
                 ed.reveal,

@@ -32,31 +32,28 @@ pub(super) fn aligned_table_box(frame: AnyElement, wrap: WrapAlign) -> AnyElemen
     d.child(frame).into_any_element()
 }
 
-/// What the editor adds to raw HTML: its texts take a selection.
-#[derive(Clone)]
-pub(crate) struct HtmlSelectCtx {
-    pub(crate) editor: Entity<crate::editor::Editor>,
-    pub(crate) raw_path: TextPath,
-    pub(crate) paint_rev: u64,
-}
-
 /// What the editor adds to every raw block that shows texts: its folds and its
-/// code open and close, and each text says where it is drawn.
+/// code open and close, its HTML texts optionally take a selection, and each
+/// text says where it is drawn.
 #[derive(Clone)]
 pub(crate) struct RawEditor {
     pub(crate) editor: Entity<crate::editor::Editor>,
     pub(crate) raw_path: TextPath,
     pub(crate) paint_rev: u64,
+    /// Whether this raw block's slots take a caret/selection (HTML blocks with text slots).
+    pub(crate) selectable: bool,
     /// The folds around the caret.
     pub(crate) active: Rc<Vec<usize>>,
     pub(crate) fold_hits: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
     pub(crate) drawn: DrawnTexts,
 }
 
-impl HtmlSelectCtx {
-    /// The text `number` of `texts`; `None` for a line of images, which a
-    /// selection passes over.
-    fn text(&self, texts: &RawTexts, number: usize, style: &TextStyle, align: TextAlign) -> Option<TextBlock> {
+impl RawEditor {
+    /// The text `number` of `texts`; `None` when not selectable or for a line of images.
+    pub(crate) fn text(&self, texts: &RawTexts, number: usize, style: &TextStyle, align: TextAlign) -> Option<TextBlock> {
+        if !self.selectable {
+            return None;
+        }
         let slot = texts.slots.get(number)?;
         let path = Document::raw_html_path(&self.raw_path, number);
         let text = TextBlock::new(self.editor.clone(), path, style.clone()).with_flat(Rc::clone(&slot.flat));
@@ -94,16 +91,16 @@ impl RawHost<'_> {
     }
 
     pub(super) fn selectable(&self, number: usize, style: &TextStyle, align: TextAlign) -> Option<TextBlock> {
-        self.parts.html_select.as_ref()?.text(&self.texts, number, style, align)
+        self.parts.editor.as_ref()?.text(&self.texts, number, style, align)
     }
 
     /// Draws the cells of the table at `path` where they take a selection.
     pub(super) fn cells(&self, path: &TextPath) -> Option<CellBox> {
-        let select = self.parts.html_select.clone()?;
+        let editor = self.parts.editor.as_ref().filter(|e| e.selectable)?.clone();
         let (texts, table) = (Rc::clone(&self.texts), path.clone());
         Some(Box::new(move |row, col, style, align, _| {
             let cell = TextPath { cell: Some((row, col)), ..table.clone() };
-            let text = texts.at(&select.raw_path, &cell).and_then(|(number, _)| select.text(&texts, number, style, align));
+            let text = texts.at(&editor.raw_path, &cell).and_then(|(number, _)| editor.text(&texts, number, style, align));
             text.map_or_else(|| div().into_any_element(), IntoElement::into_any_element)
         }))
     }

@@ -1715,9 +1715,20 @@ impl Editor {
             }
             return;
         }
-        self.list.remeasure_items(lo..lo + 1);
-        if old_hi - lo > 1 || new_hi - lo != 1 {
-            self.list.splice(lo + 1..old_hi, new_hi - lo - 1);
+        if old_hi > lo && new_hi > lo {
+            self.list.remeasure_items(lo..lo + 1);
+            if old_hi != lo + 1 || new_hi != lo + 1 {
+                self.list.splice(lo + 1..old_hi, new_hi - lo - 1);
+            }
+        } else if old_hi != new_hi {
+            self.list.splice(lo..old_hi, new_hi - lo);
+            let count = self.list.item_count();
+            if new_hi < count {
+                self.list.remeasure_items(new_hi..new_hi + 1);
+            }
+            if lo > 0 && lo <= count {
+                self.list.remeasure_items(lo - 1..lo);
+            }
         }
     }
 

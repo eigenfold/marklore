@@ -145,10 +145,22 @@ impl ReadingPin {
     }
 }
 
+/// A queued request to scroll a text range (a find match or an AI mark) into view
+/// once the list has painted the current document revision and layout.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingReveal {
+    pub(crate) path: TextPath,
+    pub(crate) spans: Vec<crate::find::HitSpan>,
+    pub(crate) index_slot: Option<usize>,
+    pub(crate) block_fallback: bool,
+    pub(crate) tries: u8,
+}
+
 #[derive(Default)]
 pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
     drawn_texts: DrawnTexts,
+    pub(crate) pending_reveal: Option<PendingReveal>,
     pub(crate) head_writes: u64,
     pub(crate) last_pos: Option<gpui::Point<Pixels>>,
     /// The pointer moved, or the wheel turned, since the press: only then does a
@@ -1109,10 +1121,19 @@ impl Editor {
         self.drag_state().drawn_texts.clone()
     }
 
-    /// The text at `path` as last painted, whether or not a selection takes it.
+    /// The text at `path` as last painted for the current revision and layout,
+    /// whether or not a selection takes it.
     pub(crate) fn drawn_text(&self, path: &TextPath) -> Option<DrawnText> {
+        if !self.drawn_layout_valid() {
+            return None;
+        }
         let taken = self.painted.get(path).map(|(bounds, lay)| DrawnText::laid(*bounds, lay.clone(), gpui::TextAlign::Left));
         taken.or_else(|| self.drag_state().drawn_texts.borrow().get(path).cloned())
+    }
+
+    /// Whether drawn geometry matches the live document revision and layout epoch.
+    pub(crate) fn drawn_layout_valid(&self) -> bool {
+        self.paint_shows_doc() && self.drag_state().hit_epoch == Some(self.current_hit_epoch(self.last_list_w))
     }
 
     pub(crate) fn code_hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
@@ -1132,7 +1153,7 @@ impl Editor {
             .find_map(|(path, &(rev, clip))| {
                 (rev == self.doc_rev()
                     && clip.bounds().contains(&pos)
-                    && self.doc.code_shown_at(path).is_some())
+                    && self.code_shown_at_cached(path).is_some())
                 .then(|| path.clone())
             })
     }
@@ -1187,7 +1208,7 @@ impl Editor {
     pub fn selected_in(&self, path: &TextPath) -> Option<std::ops::Range<usize>> {
         if !self.editable
             && self.node_selection() == Some(None)
-            && (self.doc.frontmatter_card_slot(path).is_some() || self.doc.raw_html_slot(path).is_some())
+            && (self.doc.frontmatter_card_slot(path).is_some() || self.raw_html_slot_cached(path).is_some())
         {
             return Some(0..usize::MAX);
         }
@@ -1289,9 +1310,7 @@ impl Editor {
         if self.smooth_scroll.following_caret() {
             self.smooth_scroll.cancel();
         }
-        if let Some(f) = &mut self.find {
-            f.reveal = None;
-        }
+        self.clear_pending_reveal();
     }
 
     pub(crate) fn resolve_pointer_target(&self, pos: gpui::Point<Pixels>, for_drag: bool) -> Option<PointerTarget> {
@@ -2658,8 +2677,8 @@ impl Editor {
         d.fresh_blocks.borrow_mut().clear();
     }
 
-    pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
-        let epoch = HitEpoch {
+    fn current_hit_epoch(&self, list_w: f32) -> HitEpoch {
+        HitEpoch {
             doc_rev: self.doc_rev(),
             mode: self.modes.mode,
             fold_rev: self.modes.folds.rev(),
@@ -2670,7 +2689,11 @@ impl Editor {
             settings_rev: crate::settings::revision(),
             editable: self.editable,
             index_rows: self.index_view.as_ref().filter(|_| self.is_index_view()).map(|ix| ix.list_rev),
-        };
+        }
+    }
+
+    pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
+        let epoch = self.current_hit_epoch(list_w);
         let d = self.drag_state_mut();
         d.fresh_blocks.borrow_mut().clear();
         if d.hit_epoch != Some(epoch) {

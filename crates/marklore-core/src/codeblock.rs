@@ -22,6 +22,47 @@ pub struct CodeBlock {
     pub text: String,
 }
 
+/// A code block as shown on screen: either an editable block of the note or a
+/// lent code box from a raw block's cached reading (without copying its text).
+pub enum CodeShown {
+    Block(CodeBlock),
+    Raw { texts: std::rc::Rc<crate::rawview::RawTexts>, number: usize },
+}
+
+impl CodeShown {
+    pub fn from_block(block: CodeBlock) -> Self {
+        Self::Block(block)
+    }
+
+    pub fn from_raw(texts: std::rc::Rc<crate::rawview::RawTexts>, number: usize) -> Option<Self> {
+        let slot = texts.get(number)?;
+        (slot.kind == HtmlSlotKind::Code).then_some(Self::Raw { texts, number })
+    }
+
+    pub fn params(&self) -> &str {
+        match self {
+            Self::Block(cb) => &cb.params,
+            Self::Raw { texts, number } => texts
+                .get(*number)
+                .and_then(|t| t.lang.as_deref())
+                .unwrap_or(""),
+        }
+    }
+
+    pub fn lang(&self) -> Option<&str> {
+        params_lang(self.params())
+    }
+
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Block(cb) => &cb.text,
+            Self::Raw { texts, number } => texts
+                .get(*number)
+                .map_or("", |t| t.flat.text.as_str()),
+        }
+    }
+}
+
 /// First token of an info string (`CodeBlock::params`), if non-empty.
 pub fn params_lang(params: &str) -> Option<&str> {
     params
@@ -628,16 +669,13 @@ impl Document {
         }
     }
 
-    /// The code drawn at `p`: a code block of the note, or a code box of a raw block.
-    pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeBlock> {
-        self.code_at(p).or_else(|| {
-            let (_, number, texts) = self.raw_text_at(p)?;
-            texts.get(number).filter(|text| text.kind == HtmlSlotKind::Code).map(|text| CodeBlock {
-                markup: String::new(),
-                params: text.lang.clone().unwrap_or_default(),
-                text: text.flat.text.clone(),
-            })
-        })
+    /// A code block of the note, or a code box lent from a raw block's reading.
+    pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeShown> {
+        if let Some(cb) = self.code_at(p) {
+            return Some(CodeShown::from_block(cb));
+        }
+        let (_, number, texts) = self.raw_text_at(p)?;
+        CodeShown::from_raw(texts, number)
     }
 
     pub(crate) fn code_flat(&self, p: &TextPath) -> Option<Flat> {
@@ -876,10 +914,10 @@ mod tests {
         };
         let code = path_of("let x = 1;");
         let shown = doc.code_shown_at(&code).expect("code");
-        assert_eq!((shown.text.as_str(), shown.lang()), ("let x = 1;", Some("rust")));
+        assert_eq!((shown.text(), shown.lang()), ("let x = 1;", Some("rust")));
         // It is not code of the note: nothing edits it.
         assert!(doc.code_at(&code).is_none() && !doc.is_code(&code));
-        assert_eq!(doc.code_shown_at(&path_of("Text")), None);
+        assert!(doc.code_shown_at(&path_of("Text")).is_none());
         assert_eq!(doc.cell_path(&path_of("Text")), None);
         let cell = doc.cell_path(&path_of("cell")).expect("a cell");
         assert_eq!(cell.cell, Some((1, 0)));

@@ -2732,7 +2732,7 @@ mod tests {
             let origin = crate::read::parse_blocks(&src).remove(0);
             let fm = "---\ntitle: x\n---\n\n```\ncode".replace('\n', eol);
             let mut written = fm.clone();
-            crate::refdefs::keep_missing(&src, &origin, &mut written);
+            crate::refdefs::keep_missing_with(&src, &origin, &mut written, None, false);
             assert_eq!(written, fm);
             assert!(crate::Document::open(&written).is_frontmatter(&crate::edit::TextPath::top(0)));
 

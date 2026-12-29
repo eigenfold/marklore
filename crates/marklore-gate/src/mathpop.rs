@@ -560,16 +560,15 @@ impl Editor {
         let new_len = made.blocks.len();
         self.modes.note_press_change(math_press_paths(first, old_len, new_len));
         let rev = self.doc_rev();
-        let (lo, hi) = self.undo.apply_restore_live(&mut self.doc, made.blocks, rev);
+        let (lo, old_hi, new_hi) = self.undo.apply_restore_live(&mut self.doc, made.blocks, rev);
         self.caret = made.caret;
         self.anchor = made.anchor;
         self.active = None;
         if old_len != self.doc.blocks.len() {
-            self.edited_span(0, old_len, cx);
+            self.edited_range(lo, old_hi, new_hi, cx);
         } else {
             self.remeasure_block_keeping_reading_line(block);
             self.bump_rev();
-            let (lo, old_hi, new_hi) = self.span_after_edit(lo, hi);
             self.follow_blocks(lo, old_hi, new_hi);
             cx.notify();
         }

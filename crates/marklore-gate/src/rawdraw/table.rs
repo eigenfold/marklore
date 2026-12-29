@@ -137,6 +137,12 @@ pub(crate) struct NoteVersion {
     pub cjk_emphasis: bool,
 }
 
+#[derive(Default)]
+struct NoteRead {
+    table: Option<(NoteVersion, Rc<NoteTable>)>,
+    texts: Option<((u64, bool), Rc<RawTexts>)>,
+}
+
 /// The table at `path` of the note drawn into `hits`, read once for each
 /// version of the note.
 pub(crate) fn note_table(
@@ -147,7 +153,12 @@ pub(crate) fn note_table(
 ) -> Rc<NoteTable> {
     let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
     let kept = TABLE_CACHE.with(|c| {
-        c.borrow().notes.get(&place).filter(|(v, _)| *v == version).map(|(_, table)| Rc::clone(table))
+        c.borrow()
+            .notes
+            .get(&place)
+            .and_then(|n| n.table.as_ref())
+            .filter(|(v, _)| *v == version)
+            .map(|(_, table)| Rc::clone(table))
     });
     if let Some(table) = kept {
         return table;
@@ -155,8 +166,38 @@ pub(crate) fn note_table(
     #[cfg(test)]
     table_work::count(|w| w.tables_read += 1);
     let table = Rc::new(read());
-    TABLE_CACHE.with(|c| keep(&mut c.borrow_mut().notes, place, (version, Rc::clone(&table))));
+    TABLE_CACHE.with(|c| {
+        keep_entry(&mut c.borrow_mut().notes, place).table = Some((version, Rc::clone(&table)));
+    });
     table
+}
+
+/// The texts of the raw block at `path` of the note drawn into `hits`, kept by
+/// `(doc_rev, cjk_emphasis)` and path so lookups neither hash nor copy `source`.
+pub(crate) fn note_raw_texts(
+    hits: &TableHits,
+    path: &TextPath,
+    doc_rev: u64,
+    read: impl FnOnce() -> Rc<RawTexts>,
+) -> Rc<RawTexts> {
+    let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
+    let version = (doc_rev, marklore_core::read::cjk_emphasis());
+    let kept = TABLE_CACHE.with(|c| {
+        c.borrow()
+            .notes
+            .get(&place)
+            .and_then(|n| n.texts.as_ref())
+            .filter(|(v, _)| *v == version)
+            .map(|(_, texts)| Rc::clone(texts))
+    });
+    if let Some(texts) = kept {
+        return texts;
+    }
+    let texts = read();
+    TABLE_CACHE.with(|c| {
+        keep_entry(&mut c.borrow_mut().notes, place).texts = Some((version, Rc::clone(&texts)));
+    });
+    texts
 }
 
 #[derive(Clone, Default)]
@@ -293,16 +334,23 @@ impl TableLayout {
     }
 }
 
-/// What is kept of the tables drawn: each note's as read (`note_table`), and
-/// each table's last layout in a context, whose rows the next one takes over.
+/// What is kept of the tables and raw blocks drawn: each note's as read
+/// (`note_table`, `note_raw_texts`), and each table's last layout in a context.
 #[derive(Default)]
 struct TableCache {
-    notes: HashMap<TablePlace, (NoteVersion, Rc<NoteTable>)>,
+    notes: HashMap<TablePlace, NoteRead>,
     layouts: HashMap<(TablePlace, TableLayoutContext), Rc<TableLayout>>,
 }
 
 thread_local! {
     static TABLE_CACHE: RefCell<TableCache> = RefCell::default();
+}
+
+fn keep_entry<K: Eq + Hash, V: Default>(map: &mut HashMap<K, V>, key: K) -> &mut V {
+    if map.len() >= 128 && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.entry(key).or_default()
 }
 
 fn keep<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
@@ -1408,6 +1456,7 @@ struct TableVirtuals {
 #[derive(Clone, Default)]
 pub struct TableHits {
     boxes: Rc<RefCell<std::collections::BTreeMap<TextPath, TableBoxes>>>,
+    scroll_boxes: Rc<RefCell<std::collections::BTreeMap<TextPath, hscroll::ScrollBox>>>,
     virtuals: Rc<RefCell<TableVirtuals>>,
 }
 
@@ -1415,6 +1464,7 @@ impl TableHits {
     /// Called as the note is drawn again (with the painted text blocks).
     pub fn clear(&self) {
         self.boxes.borrow_mut().clear();
+        self.scroll_boxes.borrow_mut().clear();
         let mut v = self.virtuals.borrow_mut();
         v.bands.clear();
         v.entities.clear();
@@ -1422,6 +1472,7 @@ impl TableHits {
 
     pub(crate) fn clear_block(&self, block: usize) {
         self.boxes.borrow_mut().retain(|p, _| p.block != block);
+        self.scroll_boxes.borrow_mut().retain(|p, _| p.block != block);
         self.virtuals.borrow_mut().bands.retain(|p, _| p.block != block);
     }
 
@@ -1431,8 +1482,10 @@ impl TableHits {
         deltas: &HashMap<usize, Pixels>,
     ) {
         let mut tables = self.boxes.borrow_mut();
+        let mut scrolls = self.scroll_boxes.borrow_mut();
         if let Some(keep) = keep {
             tables.retain(|p, _| keep.contains(&p.block));
+            scrolls.retain(|p, _| keep.contains(&p.block));
             self.virtuals.borrow_mut().bands.retain(|p, _| keep.contains(&p.block));
         }
         for (p, boxes) in tables.iter_mut() {
@@ -1440,6 +1493,44 @@ impl TableHits {
                 boxes.shift_y(dy);
             }
         }
+        for (p, sb) in scrolls.iter_mut() {
+            if let Some(&dy) = deltas.get(&p.block)
+                && let Some(view) = &mut sb.view
+            {
+                view.origin.y += dy;
+            }
+        }
+    }
+
+    pub(super) fn register_scroll_box(&self, path: TextPath, mut box_info: hscroll::ScrollBox) {
+        let mut scrolls = self.scroll_boxes.borrow_mut();
+        if box_info.view.is_none() {
+            box_info.view = scrolls.get(&path).and_then(|old| old.view);
+        }
+        scrolls.insert(path, box_info);
+    }
+
+    pub(super) fn remove_scroll_box(&self, path: &TextPath) {
+        self.scroll_boxes.borrow_mut().remove(path);
+    }
+
+    pub(super) fn set_scroll_box_view(&self, path: &TextPath, view: Option<Bounds<Pixels>>) {
+        if let Some(entry) = self.scroll_boxes.borrow_mut().get_mut(path) {
+            entry.view = view;
+        }
+    }
+
+    pub(super) fn scroll_box(&self, path: &TextPath) -> Option<hscroll::ScrollBox> {
+        self.scroll_boxes.borrow().get(path).cloned()
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn scroll_box_bounds(&self, path: &TextPath) -> Option<Bounds<Pixels>> {
+        self.scroll_boxes
+            .borrow()
+            .get(path)
+            .map(|sb| sb.view.unwrap_or_else(|| sb.handle.bounds()))
     }
 
     fn viewport(&self) -> Option<TableViewport> {

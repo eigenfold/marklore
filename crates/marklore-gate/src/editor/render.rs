@@ -51,6 +51,10 @@ impl BlockHost for EditorHost<'_> {
         Some(&self.ed.footnotes)
     }
 
+    fn raw_texts(&self, path: &TextPath, kind: RawKind, source: &str) -> Rc<marklore_core::rawview::RawTexts> {
+        self.ed.raw_texts_any(path, kind, source)
+    }
+
     fn is_read(&self) -> bool {
         self.ed.modes.is_read()
     }
@@ -196,7 +200,6 @@ impl BlockHost for EditorHost<'_> {
             note: ed.note_table(path),
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
-            html_select: ed.html_select_ctx(this, path),
             editor: ed.raw_editor(this, path),
         }
     }
@@ -537,7 +540,7 @@ impl Editor {
         let mut pins = crate::rawdraw::TablePins::default();
         let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
         // Its cell in this table, a text of a raw block's too.
-        let cell_of = |p: &TextPath| self.doc.cell_path(p).filter(same_table).and_then(|cell| cell.cell);
+        let cell_of = |p: &TextPath| self.cell_path_cached(p).filter(same_table).and_then(|cell| cell.cell);
         let mut pin = |row: Option<usize>| {
             if let Some(r) = row
                 && !pins.rows.contains(&r)
@@ -565,6 +568,9 @@ impl Editor {
         }
         if let Some((path, _)) = &self.heading_refine {
             pin(row_of(path));
+        }
+        if let Some(req) = &self.drag.pending_reveal {
+            pin(row_of(&req.path));
         }
         if let Some(locate) = &self.locate {
             match &locate.loc {
@@ -1461,7 +1467,7 @@ impl Render for Editor {
                                 e.step_pending_heading(window, ecx);
                                 e.step_outline_target(window, ecx);
                                 e.step_outline_spy(ecx);
-                                e.step_find_reveal(window);
+                                e.step_pending_reveal(window);
                                 if e.zoom_pin.is_some() {
                                     e.scroll_block_to_reveal(e.caret.path.block);
                                     e.zoom_pin_tries += 1;

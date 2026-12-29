@@ -454,7 +454,7 @@ mod suite {
             .map(|line| format!("{quote}{line}\n"))
             .collect();
         let mut doc = marklore_core::Document::open(&src);
-        let raw = top(0);
+        let raw = marklore_core::quote::raw_quote_path(&doc, 0);
         assert!(matches!(doc.node(&raw), Some(marklore_core::Block::Raw { kind: marklore_core::RawKind::Quote, .. })));
         assert!(doc.toggle_html_details(&raw, 0, false)); // Open Sum.
         assert_eq!(export_markdown_with_live_folds(&doc), src.replacen("<details>", "<details open>", 1));
@@ -694,5 +694,14 @@ mod suite {
         let in_script = "<script>\n\\( </script> \\)\n\n<details>\n<summary>Real</summary>\n\nBody $a <details> b$\n\n</details>\n";
         let sspans = markdown_html_spans(in_script);
         assert_eq!(details_start_tags(in_script, 0..in_script.len(), &sspans).len(), 1);
+    }
+
+    #[test]
+    fn details_inside_pre_is_ignored_when_opening_sibling_fold() {
+        let src = "<div><pre><details>text</details></pre><details><summary>Real</summary><p>ok</p></details></div>\n";
+        let mut doc = marklore_core::Document::open(src);
+        assert!(doc.toggle_html_details(&top(0), 0, false));
+        let want = "<div><pre><details>text</details></pre><details open><summary>Real</summary><p>ok</p></details></div>\n";
+        assert_eq!(export_markdown_with_live_folds(&doc), want);
     }
 }

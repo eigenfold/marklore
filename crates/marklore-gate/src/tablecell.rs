@@ -313,7 +313,7 @@ impl Editor {
     /// Whether `pos` is beside the shown part of the table, scrolled sideways,
     /// that the text at `path` is in.
     pub(crate) fn table_hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
-        self.doc.cell_path(path).is_some_and(|cell| self.table_hits.hides(&cell, pos))
+        self.cell_path_cached(path).is_some_and(|cell| self.table_hits.hides(&cell, pos))
     }
 
     pub(crate) fn may_select_between(&self, from: &TextPath, to: &TextPath) -> bool {

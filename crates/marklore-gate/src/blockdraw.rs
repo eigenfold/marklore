@@ -28,7 +28,7 @@ use crate::codeedit::CodeBox;
 use crate::images::{IMG_GAP_Y, ImageContext};
 use crate::linkpreview::{PreviewHost, wrap_preview_target};
 use crate::motion::{FoldClip, FoldKey, fold_cancel, fold_record_open_height, fold_state};
-use crate::rawdraw::html::{HtmlSelectCtx, RawEditor, RawHost};
+use crate::rawdraw::html::{RawEditor, RawHost};
 use crate::rawdraw::{self, NoteTable, RawHitMap, RawMarksCtx, TableHits, TablePins};
 use crate::shell_style::{radius, space};
 use crate::tablecell::CellBox;
@@ -282,7 +282,6 @@ pub(crate) struct RawParts<'a> {
     pub(crate) note: Option<Rc<NoteTable>>,
     pub(crate) cells: Option<CellBox>,
     pub(crate) code: Option<CodeBox>,
-    pub(crate) html_select: Option<HtmlSelectCtx>,
     pub(crate) editor: Option<RawEditor>,
 }
 
@@ -293,6 +292,9 @@ pub(crate) trait BlockHost {
     fn doc(&self) -> &Document;
     fn formulas(&self) -> &Formulas;
     fn footnotes(&self) -> Option<&Arc<FootnoteIndex>>;
+    fn raw_texts(&self, _path: &TextPath, kind: RawKind, source: &str) -> Rc<marklore_core::rawview::RawTexts> {
+        marklore_core::rawview::raw_texts_cached(kind, source)
+    }
     /// Footnote numbers read as links.
     fn is_read(&self) -> bool;
 
@@ -573,7 +575,7 @@ fn draw_leaf(
         }
         Block::Raw { kind, source } => {
             if *kind == RawKind::Html
-                && let Some((_, image_align)) = marklore_core::imglayout::html_image_line_inlines(source)
+                && let Some(image_align) = host.raw_texts(path, *kind, source).image_line_align()
             {
                 return host.text(path, style.clone(), TextAlign::Left, image_align);
             }

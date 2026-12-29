@@ -251,6 +251,10 @@ mod suite {
             snippet_parts("<p>See <b>it</b> in <mark class=\"backlink-hit\">[Area](area.md)</mark> now</p>");
         assert_eq!(flat.text, "See it in [Area](area.md) now");
         assert_eq!(&flat.text[hit.unwrap()], "[Area](area.md)");
+        // A fold without summary inside `HtmlBlock::Blocks` uses the shared fallback name.
+        let (flat, hit) = snippet_parts("<div><ul><li>x</li></ul><details><p>Body</p></details></div>");
+        assert_eq!(flat.text, "Details");
+        assert!(hit.is_none());
     }
 
     #[test]

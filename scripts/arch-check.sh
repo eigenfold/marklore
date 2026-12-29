@@ -380,6 +380,7 @@ function walk_scopes(s,    changed) {
 # content (`block_kind`) have here. In each scope the types come first, until a
 # round over its statements finds no more: `use B::List` may stand above
 # `use Block as B`.
+# Does not track shadowed outer type names or Block::{self as B} group aliases.
 function read_block_names(    l, id, k, was) {
   block_ty = "Block"
   for (k in block_kind) delete block_kind[k]
