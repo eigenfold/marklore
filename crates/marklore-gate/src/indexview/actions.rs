@@ -414,8 +414,22 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
 ) {
     let ed_dir = this_ed.index_folder_path();
     let base_dir = owner_folder.as_deref().or(ed_dir.as_deref());
+    let cached_resolved = base_dir.and_then(|b| {
+        let s_key = status_check_key(b, href);
+        this_ed
+            .index_view
+            .as_ref()
+            .and_then(|ix| ix.folder.as_ref())
+            .and_then(|inf| inf.resolved_targets.get(&s_key))
+            .cloned()
+    });
     if let Some((idx_name, target_opt)) =
-        resolve_explicit_index_file(path.as_deref(), owner_folder.as_deref(), &this_ed.file, href)
+        resolve_explicit_index_file(
+            cached_resolved.as_deref().or(path.as_deref()),
+            owner_folder.as_deref(),
+            &this_ed.file,
+            href,
+        )
     {
         if let Some(target) = target_opt
             && fs::symlink_metadata(&target)
@@ -488,7 +502,13 @@ pub(super) fn open_index_target(this_ed: &mut Editor,
         );
         return;
     }
-    if let Some(resolved) = owner_folder.as_deref().and_then(|b| resolve_relative_local_path(b, href))
+    if let Some(resolved) = cached_resolved
+        .or_else(|| {
+            owner_folder
+                .as_deref()
+                .and_then(|b| resolve_relative_local_path(b, href))
+                .and_then(|p| marklore_core::library::resolve_path_on_disk(this_ed.library_root.as_deref(), &p).one())
+        })
         && fs::symlink_metadata(&resolved)
             .is_ok_and(|m| !marklore_core::library::link(&m) && m.is_file())
         && resolved
@@ -722,6 +742,7 @@ fn finish_missing_entry(
             }
             let s_key = status_check_key(&info.folder_path, entry_href);
             info.statuses.insert(s_key.clone(), true);
+            info.resolved_targets.insert(s_key.clone(), created.clone());
             info.checking.insert(s_key);
             info.version += 1;
             ix.focus_line_after = Some(entry_line);
@@ -1786,7 +1807,7 @@ pub(super) fn resolve_explicit_index_file(
 ) -> Option<(String, Option<PathBuf>)> {
     let idx_name = explicit_folder_index_name(href)?;
     let base_dir = owner_folder.or_else(|| self_file.parent());
-    let target = path
+    let candidate = path
         .map(|fp| {
             if fp.is_file() {
                 fp.to_path_buf()
@@ -1795,6 +1816,11 @@ pub(super) fn resolve_explicit_index_file(
             }
         })
         .or_else(|| base_dir.and_then(|b| resolve_relative_local_path(b, href)));
+    let target = candidate.map(|p| {
+        marklore_core::library::resolve_path_on_disk(None, &p)
+            .one()
+            .unwrap_or(p)
+    });
     Some((idx_name, target))
 }
 
@@ -1807,8 +1833,8 @@ pub(super) fn resolve_folder_index_target(
         return (Some(folder_path.to_path_buf()), anchor);
     }
     if let Some(idx_name) = explicit_folder_index_name(href) {
-        let explicit = folder_path.join(&idx_name);
-        return (explicit.is_file().then_some(explicit), anchor);
+        let explicit = marklore_core::library::resolve_path_on_disk(None, &folder_path.join(&idx_name)).one();
+        return (explicit.filter(|p| p.is_file()), anchor);
     }
     (treeops::find_index_file(folder_path), anchor)
 }
@@ -2218,28 +2244,31 @@ pub(super) fn index_row_menu_anchor(
     }
 }
 
-fn menu_path(ix: &IndexViewState, slot: usize) -> Option<(PathBuf, bool)> {
+pub(super) fn menu_path(ix: &IndexViewState, slot: usize) -> Option<(PathBuf, bool)> {
     let (path, is_dir) = match ix.slots.get(slot)? {
         IndexSlot::UnlistedItem { child, .. } => (&child.path, child.directory),
         IndexSlot::Entry(row) if !row.missing => {
             if !index_list::is_local_href(&row.href) {
                 return None;
             }
-            // A direct child comes from the listing. For a deeper link or an
-            // explicit index, wait for the check of the link itself as well.
-            if let Some(child) = &row.child_path && explicit_folder_index_name(&row.href).is_none() {
-                (child, row.is_folder)
-            } else {
-                let key = status_check_key(&row.owner_folder, &row.href);
-                let info = ix.folder.as_ref()?;
-                let (_, path, index_file, _, via_link) = info.status_targets.get(&key)?;
+            let key = status_check_key(&row.owner_folder, &row.href);
+            if let Some(info) = ix.folder.as_ref()
+                && let Some((_, _, index_file, _, via_link)) = info.status_targets.get(&key)
+            {
                 if *via_link || info.statuses.get(&key) != Some(&true) {
                     return None;
                 }
+                let path = info.resolved_targets.get(&key)?;
                 if *index_file {
                     return Some((path.parent()?.to_owned(), true));
                 }
                 (path, info.linked_folders.contains_key(&key))
+            } else if let Some(child) = &row.child_path
+                && explicit_folder_index_name(&row.href).is_none()
+            {
+                (child, row.is_folder)
+            } else {
+                return None;
             }
         }
         _ => return None,

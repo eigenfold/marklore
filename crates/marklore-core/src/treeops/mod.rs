@@ -33,7 +33,7 @@ pub(crate) use fs_io::{
     FileCheck, IdentityPolicy, check_file_unchanged_with,
     create_file_atomic_no_replace_with_id_locked, file_identity_from_file, lock_tree_writes,
 };
-pub(crate) use index_text::child_of;
+pub(crate) use index_text::{child_of, splice_byte_edits};
 pub use index_text::{
     DropPlace, IndexEdit, NewIndexChild, SubtreeItem, child_name, find_index_file,
     find_index_name, href_for, insert_entry, is_index_name, new_index_text,
@@ -42,7 +42,7 @@ pub use index_text::{
 };
 pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links};
 pub(crate) use link_rewrite::{
-    CodeLines, DestKind, DestMatch, InlineSpan, edit_lines, find_destinations, note_eol,
+    DestKind, DestMatch, InlineSpan, Listings, edit_lines, find_destinations, note_eol,
     try_rewrite_links,
 };
 pub use move_undo::{

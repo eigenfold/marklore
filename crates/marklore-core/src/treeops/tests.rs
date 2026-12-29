@@ -624,7 +624,7 @@ mod suite {
         );
 
         assert_eq!(
-            remove_entries_to("- [a](a.md)\n  - [b](b.md)\n- [c](c.md)\n", "C:/kb/_目录.md", "C:\\kb\\a.md").as_deref(),
+            remove_entries_to("- [a](a.md)\n  - [b](b.md)\n- [c](c.md)\n", "C:/kb/_目录.md", "c:\\KB\\a.md").as_deref(),
             Some("- [b](b.md)\n- [c](c.md)\n")
         );
         assert_eq!(
@@ -5805,6 +5805,101 @@ mod suite {
                 .as_deref(),
             Some("- [x](a.md)\n- [New](a.md)\n")
         );
+        // Finding 4: fence inside an HTML comment must not block link rewrite or leave only the title changed.
+        let comment_fence = "<!--\n~~~\n-->\n- [a](a.md)\n";
+        assert_eq!(
+            rename_in_index(comment_fence, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("B")).as_deref(),
+            Some("<!--\n~~~\n-->\n- [B](b.md)\n")
+        );
+        assert_eq!(
+            rewrite_links(
+                comment_fence,
+                "/lib/_目录.md",
+                "/lib/_目录.md",
+                &[("/lib/a.md".into(), "/lib/b.md".into())],
+                &no_twins(),
+                &[],
+            )
+            .text,
+            "<!--\n~~~\n-->\n- [a](b.md)\n"
+        );
+        // Finding 3: code inside list items must not be rewritten or hide later entries.
+        let list_fence = "- ~~~\n  - [code](a.md)\n  ~~~\n- [real](a.md)\n";
+        assert_eq!(
+            rename_in_index(list_fence, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Real")).as_deref(),
+            Some("- ~~~\n  - [code](a.md)\n  ~~~\n- [Real](b.md)\n")
+        );
+        let list_indented = "- [parent](p.md)\n\n      - [code](a.md)\n\n- [real](a.md)\n";
+        assert_eq!(
+            rename_in_index(list_indented, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Real")).as_deref(),
+            Some("- [parent](p.md)\n\n      - [code](a.md)\n\n- [Real](b.md)\n")
+        );
+        // Escaped `>` inside angle-bracket destination must be rewritten whole.
+        let escaped_gt = "- [A](<x/a\\>b.md>)\n";
+        assert_eq!(
+            rewrite_links(
+                escaped_gt,
+                "/lib/_目录.md",
+                "/lib/_目录.md",
+                &[("/lib/x/a>b.md".into(), "/lib/x/new.md".into())],
+                &no_twins(),
+                &[],
+            )
+            .text,
+            "- [A](<x/new.md>)\n"
+        );
+        // Bracketed labels and image labels keep structure intact and avoid overlapping edits.
+        assert_eq!(
+            rename_in_index("- [Version [1]](a.md)\n", Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Version [2]")).as_deref(),
+            Some("- [Version \\[2\\]](b.md)\n")
+        );
+        assert_eq!(
+            rename_in_index("- [![cover](c.png)](a.md)\n", Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Book")).as_deref(),
+            Some("- [Book](b.md)\n")
+        );
+        assert_eq!(
+            rename_in_index("- [![cover](a.md)](a.md)\n", Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("Book")).as_deref(),
+            Some("- [Book](b.md)\n")
+        );
+    }
+
+    #[test]
+    fn missing_entries_dedup_by_parent_identity_and_exact_last_name() {
+        let dir = temp_dir("missing-parent-id").canonicalize().unwrap();
+        let sub = dir.join("Sub");
+        fs::create_dir(&sub).unwrap();
+        let index = sub.join("_目录.md");
+        let alt_missing = dir.join("sub").join("gone.md");
+        let text = format!(
+            "- [first](gone.md)\n- [second]({})\n- [upper](Gone.md)\n",
+            alt_missing.to_string_lossy().replace('\\', "/")
+        );
+        // `resolve_path_on_disk_in` resolves `dir/sub` to `dir/Sub` when only
+        // `Sub` exists, so `checked_targets` and `remove_entries_to` deduplicate
+        // `gone.md` while keeping `Gone.md` distinct on both Linux and Windows.
+        let targets = checked_targets(&sub, &index, &text);
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert_eq!(
+            remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
+            Some("- [upper](Gone.md)\n")
+        );
+        // On a case-sensitive disk, two distinct parent dirs (`Sub` and `sub`)
+        // keep their missing `gone.md` entries separate.
+        if fs::create_dir(dir.join("sub")).is_ok() {
+            let distinct = checked_targets(&sub, &index, &text);
+            assert_eq!(distinct.len(), 3, "{distinct:?}");
+            assert_eq!(
+                remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
+                Some(
+                    format!(
+                        "- [second]({})\n- [upper](Gone.md)\n",
+                        alt_missing.to_string_lossy().replace('\\', "/")
+                    )
+                    .as_str()
+                )
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1995,14 +1995,18 @@ mod suite {
         for (text, rows) in [
             ("# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n", 2),
             ("# Title\r\n\r\n- [Alpha](alpha.md)\r\n- [Beta](beta.md)", 2),
+            ("# Title\r\r- [Alpha](alpha.md)\r- [Beta](beta.md)\r", 2),
             ("- [Alpha](alpha.md)\n", 1),
         ] {
             let entries = marklore_core::index_list::scan_index(text).entries;
             assert_eq!(entries.len(), rows);
             for (entry, own) in entries.iter().zip(["- [Alpha](alpha.md)", "- [Beta](beta.md)"]) {
-                assert_eq!(line_byte_range(text, entry.line).map(|r| &text[r]), Some(own));
+                assert_eq!(
+                    marklore_core::properties::line_byte_range(text, entry.line).map(|r| &text[r]),
+                    Some(own)
+                );
             }
-            assert_eq!(line_byte_range(text, 9), None);
+            assert_eq!(marklore_core::properties::line_byte_range(text, 9), None);
         }
     }
 
@@ -2431,13 +2435,86 @@ mod suite {
             "- [A](Sub/_目录.md)\n- [B](Sub/)\n- [C](Sub/Deep/_目录.md)\n- [D](Sub/Page.md)\n- [E](https://example.com/)\n",
         );
         let owner = Path::new("/kb");
-        let target = |i: usize| entry_target(owner, &scan.entries[i]);
-        let at = |rel: &str| Some(path_lower(&owner.join(rel)));
+        let target = |i: usize| entry_target(owner, &scan.entries[i], None, None);
+        let at = |rel: &str| Some(marklore_core::library::exact_path_key(&owner.join(rel)));
         assert_eq!(target(0), at("Sub"));
         assert_eq!(target(1), at("Sub"));
         assert_eq!(target(2), at("Sub/Deep"));
         assert_eq!(target(3), at("Sub/Page.md"));
         assert_eq!(target(4), None);
+    }
+
+    #[test]
+    fn case_different_deep_link_resolves_to_disk_spelling_across_status_and_menu() {
+        let dir = std::env::temp_dir().join(format!("marklore-ix-case-deep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let disk_note = sub.join("D.md");
+        fs::write(&disk_note, "# D\n").unwrap();
+        let index_text = "- [d](Sub/d.md)\n";
+        fs::write(dir.join("_目录.md"), index_text).unwrap();
+
+        let scan = index_list::scan_index(index_text);
+        let mut info = FolderInfo::new(dir.clone());
+        info.status = LoadStatus::Ready;
+        seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
+        let key = status_check_key(&dir, "Sub/d.md");
+        assert_eq!(info.statuses.get(&key).copied(), Some(true));
+        assert_eq!(info.resolved_targets.get(&key), Some(&disk_note));
+
+        let mut ix = IndexViewState::new();
+        ix.folder = Some(info);
+        let mut row = make_entry_slot("d", 1, false, false, "", None);
+        if let IndexSlot::Entry(r) = &mut row {
+            r.href = "Sub/d.md".into();
+            r.owner_folder = dir.clone();
+            r.child_path = Some(disk_note.clone());
+        }
+        ix.slots.push(row);
+        assert_eq!(menu_path(&ix, 0), Some((disk_note.clone(), false)));
+
+        let data = crate::startcontents::folder_data(&dir).unwrap();
+        assert!(
+            matches!(&data.rows[0].kind, crate::startcontents::Kind::Note(p) if p == &disk_note),
+            "{:?}",
+            data.rows[0]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_sensitive_sub_items_are_not_deduped_by_lowercase() {
+        let sub_dir = Path::new("/kb/sub");
+        let a_upper = sub_dir.join("A.md");
+        let a_lower = sub_dir.join("a.md");
+        let mut sub_info = SubfolderInfo::new(sub_dir.to_path_buf());
+        sub_info.status = LoadStatus::Ready;
+        sub_info.set_items(vec![
+            FolderChild {
+                name: "A.md".into(),
+                path: a_upper.clone(),
+                directory: false,
+                title: None,
+                heading: None,
+                excerpt: None,
+                page_count: None,
+            },
+            FolderChild {
+                name: "a.md".into(),
+                path: a_lower.clone(),
+                directory: false,
+                title: None,
+                heading: None,
+                excerpt: None,
+                page_count: None,
+            },
+        ]);
+        let mut resolved = resolve_subfolder(&sub_info, None).unwrap();
+        let listed = HashSet::from([marklore_core::library::exact_path_key(&a_upper)]);
+        let left = resolved.leave_out(sub_dir, Some(&sub_info), None, &listed);
+        assert_eq!(left, 1);
+        assert_eq!(resolved.items.unwrap()[0].path, a_lower);
     }
 
     #[test]

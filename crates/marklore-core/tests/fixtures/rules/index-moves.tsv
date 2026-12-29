@@ -19,3 +19,5 @@ text	entry	how	other	after
 - [A](a.md)␊␉- [B](b.md)␊␉␉- [C](c.md)␊	c.md	out		- [A](a.md)␊␉- [B](b.md)␊␉- [C](c.md)␊
 -␉[A](a.md)␊-␉[B](b.md)␊	b.md	in		-␉[A](a.md)␊    -␉[B](b.md)␊
 - [A](a.md)␍- [B](b.md)␍	b.md	up		- [B](b.md)␍- [A](a.md)␍
+- [A](a.md)␊  - [E](e.md)␊-␉[B](b.md)␊␉- [C](c.md)␊    - [D](d.md)␊	b.md	into	a.md	- [A](a.md)␊  - [E](e.md)␊  -␉[B](b.md)␊␉- [C](c.md)␊    - [D](d.md)␊
+- [A](a.md)␊1000. [B](b.md)␊      - [C](c.md)␊	b.md	after	a.md	- [A](a.md)␊- [B](b.md)␊  - [C](c.md)␊

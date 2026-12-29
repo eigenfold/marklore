@@ -1117,6 +1117,7 @@ pub(super) fn start_folder_load(this_ed: &mut Editor, folder_path: PathBuf, cx: 
                         info.status = LoadStatus::Ready;
                         info.has_presented = true;
                         info.statuses.clear();
+                        info.resolved_targets.clear();
                         info.checking.clear();
                     }
                     Err(_) => {
@@ -2038,7 +2039,7 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
                             .as_deref()
                             .filter(|_| exists)
                             .and_then(|valid| checked_folder(&key, valid, is_file_only));
-                        (key, exists, via_link, linked)
+                        (key, valid, exists, via_link, linked)
                     })
                     .collect::<Vec<_>>()
             })
@@ -2056,11 +2057,16 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
             // A new or changed mark: its target may need polling (#T358).
             let mut retarget = false;
             let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
-            for (key, exists, via_link, linked) in results {
+            for (key, valid, exists, via_link, linked) in results {
                 let folder_changed = match linked {
                     Some(linked) => info.linked_folders.insert(key.clone(), linked.clone()).as_ref() != Some(&linked),
                     None => info.linked_folders.remove(&key).is_some(),
                 };
+                if let Some(real) = valid.filter(|_| exists) {
+                    info.resolved_targets.insert(key.clone(), real);
+                } else {
+                    info.resolved_targets.remove(&key);
+                }
                 let mut via_changed = false;
                 if let Some(target) = info.status_targets.get_mut(&key) {
                     if let Some(obs_gen) = batch_obs_gen {
@@ -2285,7 +2291,7 @@ pub(super) fn seed_visible_status_checks_with_roots(
         if checked >= MAX_SYNC_STATUS_CHECKS {
             break;
         }
-        if !index_list::is_local_href(&entry.href) {
+        if entry.address.target.place != Place::Relative {
             continue;
         }
         let explicit_idx = explicit_folder_index_name(&entry.href);
@@ -2296,7 +2302,7 @@ pub(super) fn seed_visible_status_checks_with_roots(
         if info.checking.contains(&s_key) {
             continue;
         }
-        let Some(resolved) = resolve_relative_local_path(&folder_path, &entry.href) else {
+        let Some(resolved) = resolve_relative_target(&folder_path, &entry.address.target) else {
             continue;
         };
         let fname = resolved
@@ -2316,6 +2322,11 @@ pub(super) fn seed_visible_status_checks_with_roots(
             Some(linked) => info.linked_folders.insert(s_key.clone(), linked),
             None => info.linked_folders.remove(&s_key),
         };
+        if let Some(real) = valid.filter(|_| exists) {
+            info.resolved_targets.insert(s_key.clone(), real);
+        } else {
+            info.resolved_targets.remove(&s_key);
+        }
         info.checking.insert(s_key.clone());
         info.status_targets.insert(
             s_key.clone(),

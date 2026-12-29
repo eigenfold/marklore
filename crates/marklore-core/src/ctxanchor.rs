@@ -210,10 +210,6 @@ pub struct AnchorTarget {
     pub label: String,
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn extract_anchor_attr(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if !trimmed.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("<a"))
@@ -304,7 +300,7 @@ pub(crate) fn block_explicit_anchor(block: &Block) -> Option<String> {
 /// Collapses whitespace, strips trailing punctuation, and truncates to 40 chars
 /// (`38 + "…"`), matching `src/backlinks.js::blockLabel`.
 pub fn format_block_label(raw: &str) -> String {
-    let collapsed = collapse_ws(raw);
+    let collapsed = crate::index_list::collapse_whitespace(raw);
     let trimmed = collapsed.trim_end_matches(|c: char| {
         matches!(c, '。' | '．' | '.' | ':' | '：' | '，' | ',' | '；' | ';')
     });
@@ -477,9 +473,9 @@ fn resolve_heading_anchor(doc: &Document, target: &TextPath) -> Option<AnchorTar
         let raw = heading_text(content);
         let id = slugger.next(&raw);
         (path == target).then(|| {
-            let label = collapse_ws(&raw).replace(['[', ']'], "");
+            let label = crate::index_list::collapse_whitespace(&raw).replace(['[', ']'], "");
             let label =
-                if label.is_empty() { collapse_ws(&plain(content)).replace(['[', ']'], "") } else { label };
+                if label.is_empty() { crate::index_list::collapse_whitespace(&plain(content)).replace(['[', ']'], "") } else { label };
             AnchorTarget { id, label }
         })
     })

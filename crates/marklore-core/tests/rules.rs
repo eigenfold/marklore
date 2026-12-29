@@ -356,6 +356,32 @@ fn index_entries() {
             after[i].1 = "new.md".to_string();
             assert_eq!(seen(index_list::scan_index(&edited)), after, "{what}: {edited}");
         }
+        // Renaming and removing each unique local note entry works identically.
+        let twins = treeops::CaseTwins::read::<&Path>([]);
+        for i in (0..want.len()).filter(|&k| want[k].1.ends_with(".md")) {
+            let target = want[i].1;
+            let same_ci = want.iter().filter(|e| e.1.to_lowercase() == target.to_lowercase()).count();
+            if same_ci == 1 {
+                let renamed = treeops::rename_in_index(text, Path::new("/lib"), target, "renamed-target.md", &twins, Some("Renamed")).unwrap();
+                let r_names: Vec<_> = index_list::scan_index(&renamed)
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.depth, e.name.unwrap_or_default(), e.title))
+                    .collect();
+                let mut exp: Vec<_> = want.iter().map(|&(d, n, t)| (d, n.to_string(), t.to_string())).collect();
+                exp[i].1 = "renamed-target.md".to_string();
+                exp[i].2 = "Renamed".to_string();
+                assert_eq!(r_names, exp, "rename {what}: {renamed}");
+                if let Some(removed) = treeops::remove_entry(text, target) {
+                    let rem_names: Vec<_> = index_list::scan_index(&removed)
+                        .entries
+                        .into_iter()
+                        .map(|e| e.name.unwrap_or_default())
+                        .collect();
+                    assert!(!rem_names.iter().any(|n| n == target), "remove {what}: {removed}");
+                }
+            }
+        }
         // The check for missing notes.
         let got = treeops::checkable_entries(text, "/lib/_目录.md");
         let got: Vec<_> = got.into_iter().map(|e| format!("{}:{}", e.name.unwrap_or_default(), e.title)).collect();
@@ -411,7 +437,7 @@ fn index_moves() {
     let dir = fresh("rule-index-moves");
     let (root, backups) = (dir.join("lib"), dir.join("backups"));
     fs::create_dir(&root).unwrap();
-    for name in ["a.md", "b.md", "c.md", "d.md"] {
+    for name in ["a.md", "b.md", "c.md", "d.md", "e.md"] {
         fs::write(root.join(name), "x\n").unwrap();
     }
     for row in rows(table) {

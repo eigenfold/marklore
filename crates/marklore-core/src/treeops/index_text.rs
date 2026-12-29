@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::backlinks::split_str_path;
+use crate::backlinks::{SplitPath, join_split, split_str_path};
 use crate::i18n::t;
 use crate::index_list::{self, entry_of, escape_label};
 use crate::library;
-use crate::linktarget::LinkTarget;
+use crate::linktarget::{LinkTarget, has_drive};
 use super::*;
 
 // ---- Folder index (`desktop/folder-index.mjs`) ----
@@ -203,14 +203,54 @@ pub fn remove_entry(text: &str, name: &str) -> Option<String> {
     index_list::remove_entry(text, i).map(|edit| edit.text)
 }
 
-/// The index without its entries to the missing file `target`. No file tells
-/// what else they might mean, so only those spelled like it go.
+pub(super) fn parent_split(sp: &SplitPath) -> SplitPath {
+    let mut parts = sp.parts.clone();
+    parts.pop();
+    SplitPath { root: sp.root.clone(), parts }
+}
+
+pub(super) fn same_missing_parent(folders: &mut Listings, a: &SplitPath, b: &SplitPath) -> bool {
+    if a == b {
+        return true;
+    }
+    let pa = index_target_path(&join_split(a));
+    let pb = index_target_path(&join_split(b));
+    let id_of = |folders: &mut Listings, p: &Path| {
+        path_identity(p).or_else(|| {
+            library::resolve_path_on_disk_in(folders, None, p)
+                .one()
+                .and_then(|real| path_identity(&real))
+        })
+    };
+    match (id_of(folders, &pa), id_of(folders, &pb)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => {
+            has_drive(&a.root)
+                && has_drive(&b.root)
+                && a.root.eq_ignore_ascii_case(&b.root)
+                && a.parts.len() == b.parts.len()
+                && a.parts.iter().zip(&b.parts).all(|(x, y)| x.to_lowercase() == y.to_lowercase())
+        }
+    }
+}
+
+/// The index without its entries to the missing file `target`. Entries match
+/// when their last component matches exactly and their parent directory is the
+/// same folder on disk (or the same Windows drive path when not on disk).
 pub fn remove_entries_to(text: &str, index_file: &str, target: &str) -> Option<String> {
     let (note, want) = (split_str_path(index_file), split_str_path(target));
+    let want_name = want.parts.last()?;
+    let want_parent = parent_split(&want);
+    let mut folders = Listings::default();
     let entries = index_list::scan_index(text).entries;
     let mut out = text.to_string();
     for entry in entries.iter().rev() {
-        if entry.address.target.split(&note).is_some_and(|to| to == want)
+        let Some(to) = entry.address.target.split(&note) else {
+            continue;
+        };
+        if to.parts.last() == Some(want_name)
+            && same_missing_parent(&mut folders, &parent_split(&to), &want_parent)
             && let Some(edit) = index_list::remove_entry(&out, entry.index)
         {
             out = edit.text;
@@ -236,12 +276,16 @@ pub(super) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) 
 /// Destinations outside the links that list the folder's children. A second
 /// link on an entry line is still a reference.
 pub(super) fn index_references(text: &str) -> Vec<&str> {
-    let scan = index_list::scan_index(text);
-    let labels: HashSet<usize> = scan.entries.iter()
-        .filter(|entry| entry.name.is_some())
-        .map(|entry| scan.lines[entry.line].start + entry.label_from)
+    let parsed = index_list::parse_page(text, true, true);
+    let labels: HashSet<usize> = parsed
+        .items
+        .iter()
+        .filter(|item| item.name.is_some())
+        .map(|item| item.label_from)
         .collect();
-    find_destinations(text).into_iter()
+    parsed
+        .destinations
+        .into_iter()
         .filter(|d| d.inline.as_ref().is_none_or(|span| !labels.contains(&span.label_from)))
         .map(|d| &text[d.from..d.to])
         .collect()
@@ -283,30 +327,82 @@ fn rename_in_index_inner(
 ) -> Option<String> {
     let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
     let moved = path(from);
-    // Chosen before a link changes: afterwards an entry that read `to` all
-    // along looks like one of them.
-    let entries: Vec<_> = index_list::scan_index(text)
-        .entries
-        .into_iter()
-        .filter(|entry| entry.name.as_deref().is_some_and(|name| twins.under(&path(name), &moved)))
-        .collect();
-    let mut next = if from == to {
-        text.to_string()
-    } else {
-        let file = path("_index.md");
-        rewrite_links(text, &file, &file, &[(moved, path(to))], twins, &[]).text
-    };
-    for entry in entries {
-        let is_folder = directory.unwrap_or_else(|| index_list::folder_entry(&entry.href, |_| false));
-        let title = match title.filter(|title| !title.trim().is_empty()) {
-            Some(title) => title,
-            None if entry.title == title_for(from, is_folder) => title_for(to, is_folder),
-            None => continue,
-        };
-        if let Some(edit) = index_list::retitle_entry(&next, entry.index, title) {
-            next = edit.text;
+    let parsed = index_list::parse_page(text, true, true);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen_dests: HashSet<usize> = HashSet::new();
+    let mut rewritten_dests: HashSet<usize> = HashSet::new();
+
+    if from != to {
+        let index_file = path("_index.md");
+        let old_dir = dir_of(&index_file);
+        let from_split = split_str_path(&index_file);
+        let parsed_moves = vec![(split_str_path(&moved), split_str_path(&path(to)))];
+        let anchors: HashMap<String, &AnchorMove> = HashMap::new();
+        let self_key = path_key(&index_file);
+        for dest in &parsed.destinations {
+            seen_dests.insert(dest.from);
+            let raw = &text[dest.from..dest.to];
+            if let Some(insert) = link_rewrite::rewrite_destination(
+                raw,
+                dest.kind,
+                &from_split,
+                &old_dir,
+                None,
+                &parsed_moves,
+                twins,
+                &anchors,
+                &self_key,
+            ) {
+                rewritten_dests.insert(dest.from);
+                edits.push((dest.from, dest.to, insert));
+            }
         }
     }
+
+    let mut label_ranges: Vec<(usize, usize)> = Vec::new();
+    let same_ci = from.to_lowercase() == to.to_lowercase();
+    for item in &parsed.items {
+        let Some(ref name) = item.name else { continue };
+        if !twins.under(&path(name), &moved) {
+            continue;
+        }
+        let dest_changed = from == to
+            || rewritten_dests.contains(&item.dest_from)
+            || (same_ci && seen_dests.contains(&item.dest_from));
+        if !dest_changed {
+            continue;
+        }
+        let is_folder = directory.unwrap_or_else(|| {
+            index_list::folder_entry(&text[item.label_to + 2..item.link_end - 1], |_| false)
+        });
+        let cur_title = index_list::unescape_label(&text[item.label_from..item.label_to]);
+        let target_title = match title.and_then(index_list::writable_title) {
+            Some(clean) => clean,
+            None if cur_title == title_for(from, is_folder) => {
+                match index_list::writable_title(title_for(to, is_folder)) {
+                    Some(clean) => clean,
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        if target_title == cur_title {
+            continue;
+        }
+        label_ranges.push((item.label_from, item.label_to));
+        edits.push((item.label_from, item.label_to, escape_label(&target_title)));
+    }
+
+    if !label_ranges.is_empty() {
+        edits.retain(|&(ef, et, _)| {
+            !label_ranges.iter().any(|&(lf, lt)| ef >= lf && et <= lt && !(ef == lf && et == lt))
+        });
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|e| (e.0, e.1));
+    let next = splice_byte_edits(text, edits)?;
     (next != text).then_some(next)
 }
 

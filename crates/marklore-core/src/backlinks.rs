@@ -16,7 +16,8 @@ use crate::linktarget::{LinkTarget, Place};
 use crate::model::{Block, RawKind};
 use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
-    edit_lines, find_destinations, try_rewrite_links, CaseTwins, DestKind, InlineSpan, RewriteResult,
+    find_destinations, splice_byte_edits, try_rewrite_links, CaseTwins, DestKind, InlineSpan,
+    RewriteResult,
 };
 // Which names are notes and folder indexes, as `treeops` decides them.
 pub use crate::treeops::{is_index_name, is_markdown_path, is_note_file};
@@ -654,38 +655,6 @@ pub fn filter_link_picker(targets: &[LinkPickerNote], raw_query: &str) -> Vec<Li
 // Link Rewriting & Broken Link Repair (`desktop/link-rewrite.mjs`, `note-repair.mjs`)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn indent_width(line: &str) -> usize {
-    let mut w = 0;
-    for c in line.chars() {
-        match c {
-            ' ' => w += 1,
-            '\t' => w += 4 - (w % 4),
-            _ => break,
-        }
-    }
-    w
-}
-
-pub(crate) fn is_list_item_prefix(rest: &str) -> bool {
-    let mut spaces = 0;
-    let mut t = rest;
-    while let Some(r) = t.strip_prefix(' ') {
-        spaces += 1;
-        if spaces > 3 {
-            return false;
-        }
-        t = r;
-    }
-    if t.starts_with(['-', '*', '+']) && t[1..].chars().next().is_none_or(|c| c == ' ' || c == '\t') {
-        return true;
-    }
-    let d = t.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if (1..=9).contains(&d) && matches!(t.as_bytes().get(d), Some(b'.' | b')')) {
-        return t[d + 1..].chars().next().is_none_or(|c| c == ' ' || c == '\t');
-    }
-    false
-}
-
 pub(crate) fn is_escaped(bytes: &[u8], i: usize) -> bool {
     let mut n = 0;
     while i > n && bytes[i - 1 - n] == b'\\' {
@@ -701,33 +670,31 @@ pub fn unlink_target(text: &str, file: &Path, target: &Path, twins: &CaseTwins) 
     let note = split_str_path(&file.to_string_lossy());
     let want = split_str_path(&target.to_string_lossy());
 
-    let mut count = 0;
-    let text = edit_lines(text, |text| {
-        let mut links: Vec<InlineSpan> = find_destinations(text)
-            .into_iter()
-            .filter(|d| d.kind == DestKind::Inline)
-            .filter(|d| {
-                LinkTarget::found(&text[d.from..d.to], d.kind)
-                    .split(&note)
-                    .is_some_and(|to| twins.names(&to, &want))
-            })
-            .filter_map(|d| d.inline)
-            .collect();
-        links.sort_by(|a, b| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
+    let mut links: Vec<InlineSpan> = find_destinations(text)
+        .into_iter()
+        .filter(|d| d.kind == DestKind::Inline)
+        .filter(|d| {
+            LinkTarget::found(&text[d.from..d.to], d.kind)
+                .split(&note)
+                .is_some_and(|to| twins.names(&to, &want))
+        })
+        .filter_map(|d| d.inline)
+        .collect();
+    links.sort_by(|a, b| a.from.cmp(&b.from).then(b.to.cmp(&a.to)));
 
-        // What goes: an image, and of a link all but its label.
-        let mut gone: Vec<(usize, usize, String)> = Vec::new();
-        for sp in links {
-            let parts = if sp.image { vec![(sp.from, sp.to)] } else { vec![(sp.from, sp.label_from), (sp.label_to, sp.to)] };
-            if parts.iter().any(|&(from, to)| gone.iter().any(|g| from < g.1 && to > g.0)) {
-                continue;
-            }
-            gone.extend(parts.into_iter().map(|(from, to)| (from, to, String::new())));
-            count += 1;
+    // What goes: an image, and of a link all but its label.
+    let mut count = 0;
+    let mut gone: Vec<(usize, usize, String)> = Vec::new();
+    for sp in links {
+        let parts = if sp.image { vec![(sp.from, sp.to)] } else { vec![(sp.from, sp.label_from), (sp.label_to, sp.to)] };
+        if parts.iter().any(|&(from, to)| gone.iter().any(|g| from < g.1 && to > g.0)) {
+            continue;
         }
-        gone.sort_by_key(|g| g.0);
-        gone
-    })?;
+        gone.extend(parts.into_iter().map(|(from, to)| (from, to, String::new())));
+        count += 1;
+    }
+    gone.sort_by_key(|g| g.0);
+    let text = splice_byte_edits(text, gone)?;
     Some(RewriteResult { count, text })
 }
 

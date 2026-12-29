@@ -4,8 +4,6 @@
 
 use std::path::{Path, PathBuf, is_separator};
 
-use pulldown_cmark::{Event, Parser, Tag};
-
 use crate::backlinks::{SplitPath, is_escaped, join_split, split_str_path};
 use crate::images::percent_decode;
 use crate::paths::strip_verbatim_prefix;
@@ -64,7 +62,7 @@ impl LinkTarget {
         if kind == DestKind::Html { Self::read(&decoded(raw, kind)) } else { Self::written(raw) }
     }
 
-    fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
         let lead = verbatim_lead(text);
         let end = text[lead..].find(['#', '?']).map_or(text.len(), |at| lead + at);
         let (path, suffix) = text.split_at(end);
@@ -171,6 +169,41 @@ fn source_address(raw: &str) -> (&str, bool) {
     }
 }
 
+/// Where the destination inside `src[area_start..area_end]` stands, and
+/// whether it is wrapped in angle brackets.
+pub(crate) fn destination_span(src: &str, area_start: usize, area_end: usize) -> (usize, usize, bool) {
+    let bytes = src.as_bytes();
+    let mut from = area_start;
+    while from < area_end && matches!(bytes[from], b' ' | b'\t' | b'\r' | b'\n') {
+        from += 1;
+    }
+    if from >= area_end {
+        return (area_end, area_end, false);
+    }
+    if bytes[from] == b'<' {
+        let mut i = from + 1;
+        while i < area_end {
+            if bytes[i] == b'\\' && i + 1 < area_end {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'>' {
+                return (from, i + 1, true);
+            }
+            i += 1;
+        }
+        return (from, area_end, true);
+    }
+    let mut to = from;
+    while let Some(ch) = src[to..area_end].chars().next() {
+        if ends_destination(ch) {
+            break;
+        }
+        to += ch.len_utf8();
+    }
+    (from, to, false)
+}
+
 /// The address of a link `[…](…)` in the text of a note, read once: where it
 /// stands there, and what it means.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,26 +216,6 @@ pub struct InlineAddress {
     /// Where the link ends, behind its `)`.
     pub end: usize,
     pub target: LinkTarget,
-}
-
-impl InlineAddress {
-    /// The address behind the `(` that ends at `at` in the line `line`; None
-    /// where the Markdown parser reads no link.
-    pub fn read(line: &str, at: usize) -> Option<Self> {
-        const OPEN: &str = "[](";
-        let link = format!("{OPEN}{}", &line[at..]);
-        let (address, end) = Parser::new(&link).into_offset_iter().find_map(|(event, range)| match event {
-            Event::Start(Tag::Link { dest_url, .. }) if range.start == 0 => {
-                Some((dest_url.to_string(), at + range.end - OPEN.len()))
-            }
-            _ => None,
-        })?;
-        let raw = &line[at..end - 1];
-        let from = at + raw.len() - raw.trim_start_matches(ends_destination).len();
-        let (source, angle) = source_address(&line[from..end - 1]);
-        let to = from + source.len() + if angle { 2 } else { 0 };
-        Some(Self { from, to, angle, end, target: LinkTarget::of(&address) })
-    }
 }
 
 /// Whether a link's target without angle brackets ends at `c`: at a space or a
@@ -337,12 +350,14 @@ mod tests {
         ] {
             let at = "- [x]".len();
             let line = format!("- [x]{link}");
-            let read = InlineAddress::read(&line, at + 1).unwrap();
+            let entry = crate::index_list::scan_index(&line).entries.pop().unwrap();
+            let read = entry.address;
             assert_eq!((&line[read.from..read.to], read.target.path.as_str(), read.angle), (stands, path, angle), "{link}");
             assert_eq!(read.target, LinkTarget::written(&line[at + 1..read.end - 1]), "{link}");
         }
         for none in ["(a b.md)", "(<a.md)", "(<a<b.md>)", "(a.md", "(a.md 'x)"] {
-            assert_eq!(InlineAddress::read(none, 1), None, "{none}");
+            let line = format!("- [x]{none}");
+            assert!(crate::index_list::scan_index(&line).entries.is_empty(), "{none}");
         }
     }
 

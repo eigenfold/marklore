@@ -195,6 +195,8 @@ pub(crate) struct FolderInfo {
     /// the monotonic observation generation for target polling (#T358, #T368),
     /// and whether a directory ancestor under a library root is a link.
     pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64, bool)>,
+    /// The resolved on-disk path for each present status key, keeping disk spelling.
+    pub(crate) resolved_targets: HashMap<String, PathBuf>,
     pub(crate) version: u64,
 }
 
@@ -225,6 +227,7 @@ impl FolderInfo {
             checking: HashSet::new(),
             linked_folders: HashMap::new(),
             status_targets: HashMap::new(),
+            resolved_targets: HashMap::new(),
             version: 0,
         }
     }
@@ -846,6 +849,7 @@ impl IndexViewState {
             f.statuses.clear();
             f.checking.clear();
             f.linked_folders.clear();
+            f.resolved_targets.clear();
             f.version += 1;
         }
         self.excerpt_queue.clear();
@@ -879,6 +883,7 @@ impl IndexViewState {
                 info.excerpts.clear();
                 info.asked.clear();
                 info.statuses.clear();
+                info.resolved_targets.clear();
                 info.checking.clear();
                 info.version += 1;
                 self.excerpt_queue.clear();
@@ -989,6 +994,7 @@ impl IndexViewState {
                         f.excerpts.clear();
                         f.asked.clear();
                         f.statuses.clear();
+                        f.resolved_targets.clear();
                         f.checking.clear();
                         f.version += 1;
                     }
@@ -1014,6 +1020,7 @@ impl IndexViewState {
                         if dir_lowers.iter().any(|d| d == &f_low) {
                             f.stale = true;
                             f.statuses.clear();
+                            f.resolved_targets.clear();
                             f.checking.clear();
                             f.version += 1;
                             root_touched = true;
@@ -1022,6 +1029,7 @@ impl IndexViewState {
                             // prepared may hold the descendant's listing from before.
                             f.stale = true;
                             f.statuses.clear();
+                            f.resolved_targets.clear();
                             f.checking.clear();
                             for c in &mut f.children {
                                 if c.directory {
@@ -1245,13 +1253,16 @@ pub(super) fn set_entry_closed(
     }
 }
 
-pub(super) fn resolve_relative_local_path(folder: &Path, href: &str) -> Option<PathBuf> {
-    let target = LinkTarget::written(href);
+pub(super) fn resolve_relative_target(folder: &Path, target: &LinkTarget) -> Option<PathBuf> {
     let has_non_cur_segment = target.path.split(std::path::is_separator).any(|p| !p.is_empty() && p != ".");
     if target.place != Place::Relative || !has_non_cur_segment {
         return None;
     }
     target.file(&folder.join(treeops::starter_index_name_for(None)))
+}
+
+pub(super) fn resolve_relative_local_path(folder: &Path, href: &str) -> Option<PathBuf> {
+    resolve_relative_target(folder, &LinkTarget::written(href))
 }
 
 pub(crate) fn entry_default_closed(
@@ -1349,19 +1360,7 @@ pub(crate) fn probe_index_link_target(
 }
 
 pub(super) fn resolve_library_path(library_root: Option<&Path>, path: &Path) -> Option<PathBuf> {
-    if let Some(root) = library_root {
-        let rel = strip_library_prefix(root, path)?;
-        if rel.as_os_str().is_empty() {
-            let meta = fs::symlink_metadata(root).ok()?;
-            if marklore_core::library::link(&meta) || !meta.is_dir() {
-                return None;
-            }
-            return Some(root.to_path_buf());
-        }
-        return marklore_core::library::resolve(root, &rel).ok();
-    }
-    let meta = fs::symlink_metadata(path).ok()?;
-    (!marklore_core::library::link(&meta)).then(|| path.to_path_buf())
+    marklore_core::library::resolve_path_on_disk(library_root, path).one()
 }
 
 pub(super) fn is_single_normal_component(name: &std::ffi::OsStr) -> bool {
@@ -2767,7 +2766,7 @@ impl Editor {
         let ix = self.index_view.as_ref().filter(|_| self.is_index_view())?;
         let rows = ix.row_bounds.get(self.doc_rev())?;
         let line = rows.values().find(|b| b.bounds.contains(&pos))?.line;
-        line_byte_range(source_text, line)
+        marklore_core::properties::line_byte_range(source_text, line)
     }
 
     /// Takes what is typed on the page: a title is handed in, a name of a new page is dropped.
@@ -2808,19 +2807,6 @@ impl Editor {
     pub(crate) fn pending_index_title_note_text(&self) -> Option<String> {
         actions::pending_index_title_note_text(self)
     }
-}
-
-/// The bytes of line `line` of `text`, without its line ending. Lines count
-/// from 0, as `IndexListEntry::line` does.
-fn line_byte_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
-    let mut start = 0;
-    for (ix, own) in text.split_inclusive('\n').enumerate() {
-        if ix == line {
-            return Some(start..start + own.trim_end_matches(['\r', '\n']).len());
-        }
-        start += own.len();
-    }
-    None
 }
 
 #[cfg(feature = "shot")]

@@ -32,3 +32,10 @@ a tab behind an indented marker	- [A](a.md)␊  -␉[B](b.md)␊    - [C](c.md)�
 a blank first in angle brackets	- [A](< a.pdf>)␊- [B](b.md)␊	0: a.pdf:A | 0:b.md:B	b.md:B	z.md
 an escaped angle bracket	- [A](<x/a\>b.md>)␊- [B](b.md)␊	0::A | 0:b.md:B	:A | b.md:B	z.md
 no address for Markdown	- [My](My notes.md)␊- [A](a.md)␊	0:a.md:A	a.md:A	My notes.md | z.md
+fence behind marker	- ~~~␊  - [no](b.md)␊  ~~~␊- [A](a.md)␊	0:a.md:A	a.md:A	b.md | z.md
+indented code in list item	- [A](a.md)␊␊      - [no](b.md)␊␊- [C](c.md)␊	0:a.md:A | 0:c.md:C	a.md:A | c.md:C	b.md | z.md
+four-space continuation	Intro␊    - [no](b.md)␊␊- [A](a.md)␊	0:a.md:A	a.md:A	b.md | z.md
+fence in html comment	<!--␊~~~␊-->␊- [A](a.md)␊	0:a.md:A	a.md:A	z.md
+brackets in label	- [Version [1]](a.md)␊- [B](b.md)␊	0:a.md:Version [1] | 0:b.md:B	a.md:Version [1] | b.md:B	z.md
+image in label	- [![cover](c.png)](a.md)␊- [B](b.md)␊	0:a.md:![cover](c.png) | 0:b.md:B	a.md:![cover](c.png) | b.md:B	z.md
+task mark	- [ ] [no](b.md)␊- [A](a.md)␊	0:a.md:A	a.md:A	b.md | z.md

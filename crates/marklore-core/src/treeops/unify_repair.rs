@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::backlinks::{join_split, split_str_path as split_path};
+use crate::backlinks::{SplitPath, join_split, split_str_path as split_path};
 use crate::backups;
 use crate::i18n::{t, tf};
 use crate::index_list::{self, FolderNames, has_short_extension, scan_index};
@@ -554,18 +554,37 @@ pub struct MissingIndexEntry {
 
 /// The `checkable_entries` of `folder`'s index, each with the file or folder
 /// it means, once however many mean it: the one its folder lists, else what
-/// the entry spells.
+/// the entry spells. Missing entries are deduplicated by their parent folder's
+/// identity on disk (or normalized Windows drive path) and exact last name.
 pub(crate) fn checked_targets(folder: &Path, index_file: &Path, text: &str) -> Vec<(CheckableEntry, PathBuf)> {
-    let (mut folders, mut seen) = (Listings::default(), HashSet::new());
+    let mut folders = Listings::default();
+    let mut seen_present: HashSet<String> = HashSet::new();
+    let mut seen_missing: Vec<(SplitPath, String)> = Vec::new();
     let mut out = Vec::new();
     for item in checkable_entries(text, &index_file.to_string_lossy()) {
         let spelled = match &item.name {
             Some(name) => folder.join(name),
             None => index_target_path(&item.target),
         };
-        let target = folders.meant(&spelled).unwrap_or(spelled);
-        if seen.insert(target.clone()) {
-            out.push((item, target));
+        match library::resolve_path_on_disk_in(&mut folders, None, &spelled) {
+            crate::index_list::FolderMatch::One(real) => {
+                if seen_present.insert(library::exact_path_key(&real)) {
+                    out.push((item, real));
+                }
+            }
+            crate::index_list::FolderMatch::None | crate::index_list::FolderMatch::Ambiguous => {
+                let sp = split_path(&spelled.to_string_lossy());
+                let name = sp.parts.last().cloned().unwrap_or_default();
+                let parent_sp = index_text::parent_split(&sp);
+                let dup = seen_missing.iter().any(|(other_parent, other_name)| {
+                    other_name == &name
+                        && index_text::same_missing_parent(&mut folders, &parent_sp, other_parent)
+                });
+                if !dup {
+                    seen_missing.push((parent_sp, name));
+                    out.push((item, spelled));
+                }
+            }
         }
     }
     out

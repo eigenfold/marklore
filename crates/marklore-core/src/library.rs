@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::i18n::{t, tf};
-use crate::index_list::{FolderNames, IndexListEntry, scan_index};
+use crate::index_list::{FolderMatch, FolderNames, IndexListEntry, scan_index};
 use crate::treeops::{
     FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, find_index_name, is_index_name,
     is_markdown_path,
@@ -99,6 +99,111 @@ pub fn link(meta: &fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     meta.is_symlink()
+}
+
+/// Exact-case normalized key for a path: slashes normalized and verbatim
+/// prefix stripped, lowercasing ONLY a Windows drive or UNC prefix while
+/// preserving every directory and file name's letter case.
+pub fn exact_path_key(path: &Path) -> String {
+    let mut sp = crate::backlinks::split_str_path(&path.to_string_lossy());
+    if !sp.root.is_empty() {
+        sp.root = sp.root.to_lowercase();
+    }
+    crate::backlinks::join_split(&sp)
+}
+
+/// Resolves `spelled` against the entries actually present on disk, returning
+/// `FolderMatch::One(path)` (spelled as on disk), `FolderMatch::None`, or
+/// `FolderMatch::Ambiguous`. When `library_root` is `Some(root)`, checks
+/// containment, hidden names, and rejects links along the relative path.
+pub fn resolve_path_on_disk(library_root: Option<&Path>, spelled: &Path) -> FolderMatch<PathBuf> {
+    resolve_path_on_disk_in(&mut crate::treeops::Listings::default(), library_root, spelled)
+}
+
+pub(crate) fn resolve_path_on_disk_in(
+    folders: &mut crate::treeops::Listings,
+    library_root: Option<&Path>,
+    spelled: &Path,
+) -> FolderMatch<PathBuf> {
+    if let Some(root) = library_root {
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            return FolderMatch::None;
+        };
+        if link(&root_meta) {
+            return FolderMatch::None;
+        }
+        let Ok(rel) = relative_to_root(root, spelled) else {
+            return FolderMatch::None;
+        };
+        if rel.as_os_str().is_empty() {
+            return if root_meta.is_dir() {
+                FolderMatch::One(root.to_path_buf())
+            } else {
+                FolderMatch::None
+            };
+        }
+        let mut cur = root.to_path_buf();
+        for part in rel.components() {
+            let Component::Normal(name) = part else {
+                return FolderMatch::None;
+            };
+            if hidden(&name.to_string_lossy()) {
+                return FolderMatch::None;
+            }
+            let next = match folders.resolve(&cur.join(name)) {
+                FolderMatch::One(found) => found,
+                FolderMatch::None => return FolderMatch::None,
+                FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+            };
+            if next.file_name().is_some_and(|n| hidden(&n.to_string_lossy())) {
+                return FolderMatch::None;
+            }
+            let Ok(meta) = fs::symlink_metadata(&next) else {
+                return FolderMatch::None;
+            };
+            if link(&meta) {
+                return FolderMatch::None;
+            }
+            cur = next;
+        }
+        return FolderMatch::One(cur);
+    }
+
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = spelled;
+    let mut first = true;
+    let base = loop {
+        if !first && fs::symlink_metadata(cur).is_ok() {
+            break cur.to_path_buf();
+        }
+        first = false;
+        let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) else {
+            if let Ok(meta) = fs::symlink_metadata(cur) {
+                if !link(&meta) {
+                    return FolderMatch::One(cur.to_path_buf());
+                }
+            }
+            return FolderMatch::None;
+        };
+        rest.push(name.to_os_string());
+        cur = parent;
+    };
+    let mut resolved = base;
+    for name in rest.into_iter().rev() {
+        let next = match folders.resolve(&resolved.join(&name)) {
+            FolderMatch::One(found) => found,
+            FolderMatch::None => return FolderMatch::None,
+            FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+        };
+        let Ok(meta) = fs::symlink_metadata(&next) else {
+            return FolderMatch::None;
+        };
+        if link(&meta) {
+            return FolderMatch::None;
+        }
+        resolved = next;
+    }
+    FolderMatch::One(resolved)
 }
 
 /// Resolve an existing child without following links (also used by script opens).
@@ -902,12 +1007,17 @@ pub fn index_page_label(path: &Path) -> Option<String> {
 /// The folder on disk behind [`linked_folder`], with the link's own name for it.
 fn linked_folder_dir(base: &Path, href: &str) -> Option<(PathBuf, String)> {
     let target = crate::index_list::link_folder(href)?;
-    let dir = resolve(base, &target.rel_path()).ok()?;
+    let dir = resolve_path_on_disk(Some(base), &base.join(target.rel_path())).one()?;
     let meta = fs::symlink_metadata(&dir).ok()?;
     if link(&meta) || !meta.is_dir() {
         return None;
     }
-    Some((dir, target.name().to_string()))
+    let fallback = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| target.name().to_string());
+    Some((dir, fallback))
 }
 
 /// The folder a local link on an index page in `base` points to, at any

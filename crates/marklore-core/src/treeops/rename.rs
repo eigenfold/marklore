@@ -204,7 +204,7 @@ pub(super) fn plan_rename_with(
             .cloned()
             .or_else(|| fs::read_to_string(&source).ok());
         if let Some(found) = text.as_deref().and_then(leading_heading) {
-            let h = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let h = crate::index_list::collapse_whitespace(title);
             let et = plain_title(&h);
             let from_a = heading_anchor(&found.raw);
             let to_a = heading_anchor(&h);

@@ -69,6 +69,10 @@ pub fn options() -> Options {
     options_with_cjk(cjk_emphasis())
 }
 
+pub(crate) fn options_without_frontmatter() -> Options {
+    options_with_flags(cjk_emphasis(), false)
+}
+
 /// A top-level span of the note: `from..to` without trailing line breaks.
 #[derive(Debug, Clone)]
 pub struct Span {

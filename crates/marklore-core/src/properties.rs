@@ -1023,7 +1023,25 @@ pub fn front_blanked(text: &str) -> Cow<'_, str> {
 
 /// How many lines of a note its front matter takes.
 pub(crate) fn front_lines(text: &str) -> usize {
-    split_front(text).map_or(0, |front| text[..front.body].lines().count())
+    split_front(text).map_or(0, |front| split_lines(front.source).len())
+}
+
+/// The bytes of line `line` of `text` (behind any byte order mark), without
+/// its line ending. Lines count from 0, as `IndexListEntry::line` does, and a
+/// lone `\r` ends a line too.
+pub fn line_byte_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
+    let mut at = text.len() - text.strip_prefix('\u{feff}').unwrap_or(text).len();
+    for ix in 0.. {
+        let (own, next) = line_at(text, at);
+        if ix == line {
+            return Some(at..at + own.len());
+        }
+        if next == at + own.len() {
+            return None;
+        }
+        at = next;
+    }
+    None
 }
 
 /// Whether `text` opens front matter that it does not close.

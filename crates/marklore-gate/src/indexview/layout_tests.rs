@@ -1263,4 +1263,54 @@ mod suite {
         assert_eq!(lit_at(&ed, vcx, at).as_deref(), Some("Outer"));
         drawn_beside(vcx, at, &["Leaf", "Inner"]);
     }
+
+    #[test]
+    fn index_entries_table_round_trips_and_builds_expected_rows() {
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/index-entries.tsv");
+        for row in table.lines().skip(1) {
+            let [what, text, entries_spec, _, _] = row.split('\t').collect::<Vec<_>>()[..] else {
+                panic!("{row}");
+            };
+            let text = text.replace('␊', "\n").replace('␍', "\r").replace('␉', "\t").replace("<BOM>", "\u{feff}");
+            let (doc, ok) = marklore_core::Document::open_index_checked(&text);
+            assert!(ok, "{what}");
+            assert_eq!(doc.save(), text, "{what}");
+            let want: Vec<(usize, String)> = entries_spec
+                .split(" | ")
+                .map(|entry| {
+                    let [depth, _, title] = entry.splitn(3, ':').collect::<Vec<_>>()[..] else {
+                        panic!("{entry}");
+                    };
+                    (depth.parse::<usize>().unwrap() + 1, title.to_string())
+                })
+                .collect();
+            let mut cx = TestAppContext::single();
+            let folder = PathBuf::from("TableFolder");
+            let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view_of(&folder, Vec::new()), Mode::Read);
+            loop {
+                let closed_rows: Vec<(String, bool, Option<PathBuf>)> = vcx.update(|_, cx| {
+                    entries(ed.read(cx))
+                        .into_iter()
+                        .filter(|r| r.closed && r.expandable)
+                        .map(|r| (r.fold_key.clone(), r.default_closed, r.child_path.clone()))
+                        .collect()
+                });
+                if closed_rows.is_empty() {
+                    break;
+                }
+                vcx.update(|_, cx| {
+                    ed.update(cx, |e, cx| {
+                        for (key, by_default, path) in closed_rows {
+                            super::super::actions::set_index_fold(e, &key, by_default, false, path, cx);
+                        }
+                    });
+                });
+                vcx.run_until_parked();
+            }
+            let got: Vec<(usize, String)> = vcx.update(|_, cx| {
+                entries(ed.read(cx)).into_iter().map(|r| (r.level, r.title.clone())).collect()
+            });
+            assert_eq!(got, want, "{what}");
+        }
+    }
 }

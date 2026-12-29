@@ -751,8 +751,8 @@ pub(crate) fn count_not_listed<T: Copy>(
 
 /// The number a closed folder shows: the `nested` pages listed under it and its `own`, once they
 /// are read. Before that the `counted` ones stand in, unless some of them may be `listed` above
-/// the folder's contents as well: some target listed above lies inside the `folder` (a lowercase path
-/// with forward slashes). Zero: no number is known.
+/// the folder's contents as well: some target listed above lies inside the `folder` (both in the
+/// same normalized form, with forward slashes). Zero: no number is known.
 pub(crate) fn closed_count(
     nested: usize,
     own: Option<usize>,
@@ -768,7 +768,7 @@ pub(crate) fn closed_count(
     }
 }
 
-/// Whether some target in `listed` lies strictly inside `folder`; both in the same lowercase form.
+/// Whether some target in `listed` lies strictly inside `folder`; both in the same normalized form.
 fn listed_inside(folder: &str, listed: &HashSet<String>) -> bool {
     let folder = folder.trim_end_matches('/');
     listed.iter().any(|t| t.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/')))

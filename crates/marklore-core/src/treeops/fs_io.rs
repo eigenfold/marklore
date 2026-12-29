@@ -2730,10 +2730,10 @@ pub fn create_index(root: &Path, folder: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// `Listings::spelling` of one path.
+/// `Listings::present_spelling` of one path.
 #[cfg(test)]
 pub(super) fn disk_spelling(path: &Path) -> PathBuf {
-    Listings::default().spelling(path)
+    Listings::default().present_spelling(path)
 }
 
 /// The index selected by lookup, with its file open so its identity cannot
@@ -2754,7 +2754,7 @@ impl SelectedIndex {
     pub(super) fn open_in(folders: &mut Listings, path: PathBuf) -> Self {
         let file = open_rewrite_file(&path);
         let entry = match &file {
-            Ok((f, id)) => lookup_spelling_with(&path, f, id, |path| folders.spelling(path)),
+            Ok((f, id)) => lookup_spelling_with(&path, f, id, |path| folders.present_spelling(path)),
             Err(_) => path.clone(),
         };
         let twins = CaseTwins::present(folders, [&entry]);

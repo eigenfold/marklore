@@ -321,7 +321,7 @@ pub fn leading_heading(text: &str) -> Option<LeadingHeading> {
 }
 
 pub fn heading_text(name: &str) -> String {
-    let collapsed = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = crate::index_list::collapse_whitespace(name);
     let trimmed = collapsed.trim();
     let hash_count = trimmed.bytes().rev().take_while(|&b| b == b'#').count();
     if hash_count > 0 {

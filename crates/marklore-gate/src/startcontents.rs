@@ -26,6 +26,7 @@ use gpui::{
 };
 use marklore_core::index_list::{FolderNames, IndexListEntry, scan_index};
 use marklore_core::library;
+#[cfg(test)]
 use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
 
@@ -86,14 +87,6 @@ fn lower(p: &Path) -> String {
     crate::ai_settings::plain(p).replace('\\', "/").to_lowercase()
 }
 
-/// A link of an index that goes deeper than a direct child ("a/b.md"):
-/// its path under the folder; None for a site, an anchor or a way out.
-fn deeper_path(folder: &Path, href: &str) -> Option<PathBuf> {
-    let target = LinkTarget::written(href);
-    let parts = target.parts()?;
-    treeops::is_markdown_path(parts.last()?).then(|| parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FolderData {
     pub heading: Option<String>,
@@ -150,15 +143,26 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
                 return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
             let title = entry.title.clone();
-            match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
-                Some(path) => {
-                    let kind = if path.strip_prefix(folder).is_ok_and(|rel| library::resolve(folder, rel).is_ok()) {
-                        Kind::Note(path)
-                    } else {
-                        Kind::LinkedNote(path)
-                    };
-                    Node { kind, title, children: kids, page_count: None }
+            let deep = entry
+                .address
+                .target
+                .parts()
+                .filter(|parts| parts.last().is_some_and(|last| treeops::is_markdown_path(last)))
+                .map(|parts| parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)));
+            let resolved = deep.and_then(|spelled| {
+                if let Some(real) = library::resolve_path_on_disk(Some(folder), &spelled)
+                    .one()
+                    .filter(|p| p.is_file())
+                {
+                    return Some(Kind::Note(real));
                 }
+                if spelled.is_file() {
+                    return Some(Kind::LinkedNote(spelled));
+                }
+                None
+            });
+            match resolved {
+                Some(kind) => Node { kind, title, children: kids, page_count: None },
                 None => Node { kind: Kind::Missing, title, children: kids, page_count: None },
             }
         }
@@ -492,7 +496,7 @@ fn folds_path() -> PathBuf {
 
 fn node_target(node: &Node) -> Option<String> {
     match &node.kind {
-        Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) => Some(lower(p)),
+        Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) => Some(library::exact_path_key(p)),
         Kind::Missing | Kind::Group => None,
     }
 }
@@ -572,7 +576,7 @@ fn flatten_subtree(
         Kind::Group => node.children.len(),
         Kind::Folder(ref folder) => {
             let own = merged.as_ref().map(|rows| count_descendants(rows) - nested);
-            indexrow::closed_count(nested, own, node.page_count, &lower(folder), &listed)
+            indexrow::closed_count(nested, own, node.page_count, &library::exact_path_key(folder), &listed)
         }
         Kind::Note(_) | Kind::LinkedNote(_) => nested,
         Kind::Missing => 0,
@@ -2006,6 +2010,25 @@ mod tests {
     }
 
     #[test]
+    fn merge_folder_children_keeps_both_case_distinct_files() {
+        let a_upper = Node {
+            kind: Kind::Note(PathBuf::from("/kb/sub/A.md")),
+            title: "Upper".into(),
+            children: Vec::new(),
+            page_count: None,
+        };
+        let a_lower = Node {
+            kind: Kind::Note(PathBuf::from("/kb/sub/a.md")),
+            title: "Lower".into(),
+            children: Vec::new(),
+            page_count: None,
+        };
+        let listed = HashSet::from([library::exact_path_key(Path::new("/kb/sub/A.md"))]);
+        let merged = merge_folder_children(&[], &[a_upper, a_lower.clone()], &listed);
+        assert_eq!(merged, vec![a_lower]);
+    }
+
+    #[test]
     fn a_listed_folder_goes_by_its_own_index_heading() {
         let dir = fixture("own-heading");
         std::fs::write(dir.path().join("Part2").join("_目录.md"), "# Second Part\n\n- [Series](Series.md)\n").unwrap();
@@ -2127,12 +2150,18 @@ mod tests {
     #[test]
     fn deeper_paths_stay_inside() {
         let f = Path::new("F");
-        assert_eq!(deeper_path(f, "a/b.md"), Some(PathBuf::from("F").join("a").join("b.md")));
-        assert_eq!(deeper_path(f, "<a b/c.md>"), Some(PathBuf::from("F").join("a b").join("c.md")));
-        assert_eq!(deeper_path(f, "../x.md"), None);
-        assert_eq!(deeper_path(f, "https://x.org/a.md"), None);
-        assert_eq!(deeper_path(f, "/a.md"), None);
-        assert_eq!(deeper_path(f, "a/b"), None);
+        let deep = |href: &str| {
+            LinkTarget::written(href)
+                .parts()
+                .filter(|parts| parts.last().is_some_and(|last| treeops::is_markdown_path(last)))
+                .map(|parts| parts.iter().fold(f.to_path_buf(), |p, part| p.join(part)))
+        };
+        assert_eq!(deep("a/b.md"), Some(PathBuf::from("F").join("a").join("b.md")));
+        assert_eq!(deep("<a b/c.md>"), Some(PathBuf::from("F").join("a b").join("c.md")));
+        assert_eq!(deep("../x.md"), None);
+        assert_eq!(deep("https://x.org/a.md"), None);
+        assert_eq!(deep("/a.md"), None);
+        assert_eq!(deep("a/b"), None);
     }
 
     #[test]
