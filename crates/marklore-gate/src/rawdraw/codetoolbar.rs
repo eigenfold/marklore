@@ -889,7 +889,7 @@ fn render_lang_menu(
     Some(mount_in_window(anchor_pos, elevation::z::FLOAT_CARD, panel))
 }
 
-/// The text of a code card outside the editor, wrapped or not.
+/// A code card's text that no selection takes, wrapped or not.
 pub(crate) type CodeText = Box<dyn FnOnce(bool) -> AnyElement>;
 
 #[derive(IntoElement)]
@@ -903,7 +903,7 @@ pub(crate) struct CodeCard {
     pub flat: Rc<Flat>,
     pub highlights: Rc<Vec<CodeSpan>>,
     pub style: TextStyle,
-    /// Without an editor, which draws the text itself.
+    /// Where no selection takes the text; otherwise the editor's text block shows it.
     pub read_text: Option<CodeText>,
 }
 
@@ -1254,7 +1254,13 @@ impl RenderOnce for CodeCard {
                 }
             })
         });
-        let text = match &editor {
+        if let Some(ed) = &editor {
+            let shown = (!effective_wrap).then_some(&hscroll);
+            crate::rawdraw::hscroll::note_code_box(&ed.read(cx).table_hits, &path, shown);
+        }
+        // The editor whose carets and selections go into this text.
+        let selects = editor.clone().filter(|_| read_text.is_none());
+        let text = match &selects {
             Some(ed) => Some(
                 TextBlock::new(ed.clone(), path.clone(), code_style.clone())
                     .with_flat(Rc::clone(&flat))
@@ -1278,7 +1284,7 @@ impl RenderOnce for CodeCard {
             ));
         }
         inner = inner.children(text);
-        if let Some(ed) = editor.clone() {
+        if let Some(ed) = selects.clone() {
             let path = path.clone();
             inner = inner.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -1315,7 +1321,7 @@ impl RenderOnce for CodeCard {
                 p.code_ink,
             ),
         };
-        let body_el = if let Some(ed) = &editor {
+        let body_el = if let Some(ed) = &selects {
             // Where the body shows, for a right click in its padding, for drags
             // beside an unwrapped line and below the cut-off of a folded one.
             let folded = fold_anim.is_some() || is_collapsed;

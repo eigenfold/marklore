@@ -628,15 +628,14 @@ impl Document {
         }
     }
 
-    /// The code drawn at `p`: a code block of the note, or a code box of a
-    /// raw HTML block, which has no info string.
+    /// The code drawn at `p`: a code block of the note, or a code box of a raw block.
     pub fn code_shown_at(&self, p: &TextPath) -> Option<CodeBlock> {
         self.code_at(p).or_else(|| {
-            let (_, _, slot) = self.raw_html_slot_info(p)?;
-            (slot.kind == HtmlSlotKind::Code).then(|| CodeBlock {
+            let (_, number, texts) = self.raw_text_at(p)?;
+            texts.get(number).filter(|text| text.kind == HtmlSlotKind::Code).map(|text| CodeBlock {
                 markup: String::new(),
-                params: String::new(),
-                text: slot.flat.text.clone(),
+                params: text.lang.clone().unwrap_or_default(),
+                text: text.flat.text.clone(),
             })
         })
     }
@@ -867,7 +866,7 @@ mod tests {
     #[test]
     fn code_in_raw_html_is_shown_as_code_and_a_cell_there_knows_its_table() {
         let doc = Document::open(
-            "<div>\n<p>Text</p>\n<pre><code>let x = 1;</code></pre>\n<table><tr><th>A</th></tr><tr><td>cell</td></tr></table>\n</div>\n",
+            "<div>\n<p>Text</p>\n<pre><code class=\"language-rust\">let x = 1;</code></pre>\n<table><tr><th>A</th></tr><tr><td>cell</td></tr></table>\n</div>\n",
         );
         let raw = TextPath::top(0);
         let texts = doc.raw_texts(&raw).expect("its texts");
@@ -876,7 +875,8 @@ mod tests {
             Document::raw_html_path(&raw, number)
         };
         let code = path_of("let x = 1;");
-        assert_eq!(doc.code_shown_at(&code).expect("code").text, "let x = 1;");
+        let shown = doc.code_shown_at(&code).expect("code");
+        assert_eq!((shown.text.as_str(), shown.lang()), ("let x = 1;", Some("rust")));
         // It is not code of the note: nothing edits it.
         assert!(doc.code_at(&code).is_none() && !doc.is_code(&code));
         assert_eq!(doc.code_shown_at(&path_of("Text")), None);

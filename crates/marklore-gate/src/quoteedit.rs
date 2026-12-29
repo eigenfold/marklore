@@ -10,6 +10,7 @@ use marklore_core::edit::{Caret, Landing, Step, TextPath};
 use marklore_core::select::{SelectionRange, TaskSel};
 
 use crate::editor::{Editor, NodeEdit};
+use crate::rawdraw::{DrawnText, DrawnTexts};
 
 /// Endpoint flags for `Editor`: when `caret` or `anchor` sits at the outer
 /// boundary of a block atom (`before`/`after`) or inside a task item's leading
@@ -135,6 +136,7 @@ impl ReadingPin {
 #[derive(Default)]
 pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
+    drawn_texts: DrawnTexts,
     pub(crate) head_writes: u64,
     pub(crate) last_pos: Option<gpui::Point<Pixels>>,
     /// The pointer moved, or the wheel turned, since the press: only then does a
@@ -1088,6 +1090,17 @@ impl Editor {
 
     pub(crate) fn code_clips_sink(&self) -> CodeClips {
         self.drag_state().code_clips.clone()
+    }
+
+    /// Where the texts no selection takes say they are drawn.
+    pub(crate) fn drawn_texts_sink(&self) -> DrawnTexts {
+        self.drag_state().drawn_texts.clone()
+    }
+
+    /// The text at `path` as last painted, whether or not a selection takes it.
+    pub(crate) fn drawn_text(&self, path: &TextPath) -> Option<DrawnText> {
+        let taken = self.painted.get(path).map(|(bounds, lay)| DrawnText::laid(*bounds, lay.clone(), gpui::TextAlign::Left));
+        taken.or_else(|| self.drag_state().drawn_texts.borrow().get(path).cloned())
     }
 
     pub(crate) fn code_hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
@@ -2634,6 +2647,7 @@ impl Editor {
         self.footnote_bounds.borrow_mut().clear();
         let d = self.drag_state_mut();
         d.code_clips.borrow_mut().clear();
+        d.drawn_texts.borrow_mut().clear();
         d.diagram_bodies.borrow_mut().clear();
         d.row_ys.clear();
         d.fresh_blocks.borrow_mut().clear();
@@ -2678,6 +2692,7 @@ impl Editor {
         self.task_hits.borrow_mut().retain(|(p, _, _)| p.block != ix);
         self.fold_hits.borrow_mut().retain(|(p, _)| p.block != ix);
         self.drag_state().code_clips.borrow_mut().retain(|p, _| p.block != ix);
+        self.drag_state().drawn_texts.borrow_mut().retain(|p, _| p.block != ix);
         self.drag_state().diagram_bodies.borrow_mut().retain(|(p, _)| p.block != ix);
         self.backlinks.badge_hits.borrow_mut().remove(&ix);
         if ix == 0 {
@@ -2809,6 +2824,15 @@ impl Editor {
                 for (p, (_, clip)) in clips.iter_mut() {
                     if let Some(&dy) = deltas.get(&p.block) {
                         clip.shift_y(dy);
+                    }
+                }
+                let mut texts = self.drag_state().drawn_texts.borrow_mut();
+                if after_paint {
+                    texts.retain(|p, _| keep.contains(&p.block));
+                }
+                for (p, text) in texts.iter_mut() {
+                    if let Some(&dy) = deltas.get(&p.block) {
+                        text.bounds.origin.y += dy;
                     }
                 }
             }

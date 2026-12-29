@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::doc::{Document, Entry};
-use crate::edit::{Step, TextPath};
+use crate::edit::{Flat, Step, TextPath};
 use crate::i18n::t;
 use crate::localtime::LocalTime;
 use crate::model::{Block, Inline, RawKind, label_text, plain};
@@ -16,6 +16,7 @@ use crate::properties::{
     PropKind, WriteKind, field_lines, frontmatter_is_blank, is_yaml_number, read_properties,
     split_frontmatter_block, split_lines,
 };
+use crate::rawview::missing_summary;
 use crate::slug::{Slugger, for_each_heading, heading_slug, heading_text, walk_blocks};
 
 /// Default template from `desktop/settings-schema.mjs::DEFAULT_TEMPLATE`.
@@ -342,10 +343,14 @@ pub fn block_display_label(block: &Block) -> String {
     let raw = match block {
         Block::Heading { content, .. } => return label_text(content),
         Block::Paragraph(inlines) => strong_lead(inlines).unwrap_or_else(|| label_text(inlines)),
-        Block::Quote(children) | Block::Details { children, .. } => children
-            .first()
-            .map(block_display_label)
-            .unwrap_or_default(),
+        Block::Details { children, .. } => {
+            let (summary, _) = crate::details::parts(children);
+            match missing_summary(&Flat::from_inlines(summary)) {
+                Some(word) => word.to_string(),
+                None => children.first().map(block_display_label).unwrap_or_default(),
+            }
+        }
+        Block::Quote(children) => children.first().map(block_display_label).unwrap_or_default(),
         Block::Columns(cols) => cols
             .iter()
             .flat_map(|c| c.blocks.iter())
@@ -376,7 +381,7 @@ fn block_label(block: &Block) -> String {
 /// A raw block's rendered text in reading order (DOM `textContent`): table
 /// cells, code, HTML text without tags, a quote's or column's blocks.
 fn raw_text(kind: RawKind, source: &str) -> String {
-    use crate::rawview::{HtmlBlock, HtmlInline, RawView};
+    use crate::rawview::{HtmlBlock, HtmlInline, RawView, html_flow_to_inlines_rich};
     fn html(blocks: &[HtmlBlock], out: &mut Vec<String>) {
         for b in blocks {
             match b {
@@ -390,7 +395,10 @@ fn raw_text(kind: RawKind, source: &str) -> String {
                 ),
                 HtmlBlock::Aligned { blocks, .. } => html(blocks, out),
                 HtmlBlock::Details { summary, body, .. } => {
-                    html(&[HtmlBlock::Flow(summary.clone())], out);
+                    match missing_summary(&Flat::from_inlines(&html_flow_to_inlines_rich(summary))) {
+                        Some(word) => out.push(word.to_string()),
+                        None => html(&[HtmlBlock::Flow(summary.clone())], out),
+                    }
                     html(body, out);
                 }
                 HtmlBlock::Blocks(inner) => out.extend(inner.iter().map(block_display_label)),
@@ -1216,6 +1224,19 @@ mod tests {
             assert!(!after(kept), "{kept:?}");
         }
         assert!(!Document::open("Body.\n").frontmatter_emptied());
+    }
+
+    #[test]
+    fn a_fold_without_a_summary_is_named_by_the_word_shown_for_it() {
+        let body = Block::Paragraph(vec![Inline::Text { text: "Body".into(), marks: Default::default() }]);
+        let own = Block::Details {
+            fold: crate::details::Fold::new_default(),
+            children: vec![Block::empty_paragraph(), body],
+        };
+        assert_eq!(block_display_label(&own), "Details");
+        let html = |source: &str| block_display_label(&Block::Raw { source: source.into(), kind: RawKind::Html });
+        assert_eq!(html("<details>\n<p>Body</p>\n</details>"), "Details Body");
+        assert_eq!(html("<details><summary>Sum</summary><p>Body</p></details>"), "Sum Body");
     }
 
     #[test]

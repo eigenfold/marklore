@@ -1613,9 +1613,7 @@ impl Editor {
         self.upstream = false;
         let hi = (block + 1).min(self.doc.blocks.len());
         let lo = block.min(hi.saturating_sub(1));
-        self.undo.sync_span(&self.doc, lo, hi, hi, self.doc_rev());
-        self.note_outline_touch(lo, hi, hi);
-        self.sync_list_after_doc_edit(lo, hi, hi);
+        self.blocks_edited(lo, hi, hi);
         self.on_find_doc_edited(cx);
         cx.notify();
     }

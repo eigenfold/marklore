@@ -647,7 +647,8 @@ fn is_fence(block: &Block) -> bool {
         if crate::codeblock::fence_markup(source).is_some())
 }
 
-fn sibling_matches<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<(usize, usize, usize)>> {
+/// The runs of `old` that are still there in `new`, as `alignment` gives them.
+pub(crate) fn sibling_matches<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<(usize, usize, usize)>> {
     let prefix = old.iter().zip(new).take_while(|(a, b)| items_eq(a, b)).count();
     let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
         .take_while(|(a, b)| items_eq(a, b)).count();

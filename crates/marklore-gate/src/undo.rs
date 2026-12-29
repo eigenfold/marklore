@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use marklore_core::cell::CellRect;
-use marklore_core::doc::Document;
+use marklore_core::doc::{BlockMoves, Document};
 use marklore_core::edit::{Caret, TextPath};
 
 /// One block in an undo snapshot, sharing untouched blocks from the opened
@@ -38,6 +38,13 @@ impl SavedBlock {
                 origin: Some(*ix),
             },
             Self::Owned(entry) => (**entry).clone(),
+        }
+    }
+
+    fn block<'a>(&'a self, doc: &'a Document) -> Option<&'a marklore_core::Block> {
+        match self {
+            Self::Origin(ix) => doc.slot_node(*ix),
+            Self::Owned(entry) => Some(&entry.block),
         }
     }
 
@@ -163,22 +170,25 @@ impl UndoLog {
         st.0 = Some(doc_rev);
     }
 
-    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) {
+    /// Blocks `lo..old_hi` of the note became `lo..new_hi`. Gives where each block stands now.
+    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) -> BlockMoves {
         let mut st = self.shadow.borrow_mut();
         let len_ok = lo <= old_hi
             && old_hi <= st.1.len()
             && new_hi >= lo
             && st.1.len() - (old_hi - lo) + (new_hi - lo) == doc.blocks.len()
             && new_hi <= doc.blocks.len();
+        let new = doc.blocks.get(lo..new_hi).unwrap_or_default();
         if st.0.is_some() && len_ok {
-            st.1.splice(
-                lo..old_hi,
-                (lo..new_hi).map(|i| SavedBlock::Owned(Arc::new(doc.blocks[i].clone()))),
-            );
+            let old: Vec<_> = st.1[lo..old_hi].iter().map(|b| b.block(doc)).collect();
+            let moves = BlockMoves::between(lo, &old, new);
+            st.1.splice(lo..old_hi, new.iter().map(|entry| SavedBlock::Owned(Arc::new(entry.clone()))));
             st.0 = Some(doc_rev);
+            moves
         } else {
             st.0 = None;
             st.1.clear();
+            BlockMoves::between(lo, &vec![None; old_hi.saturating_sub(lo)], new)
         }
     }
 
@@ -293,7 +303,8 @@ impl UndoLog {
     }
 
     /// Restores `doc.blocks` to `target`, materializing only the differing middle
-    /// span and returning `(lo, old_len - tail)` for `edited_span`.
+    /// span and returning `(lo, old_len - tail)` for `edited_span`, which brings
+    /// the shadow up to date.
     pub(crate) fn apply_restore(
         &self,
         doc: &mut Document,
@@ -322,7 +333,7 @@ impl UndoLog {
         trust_shadow: bool,
     ) -> (usize, usize) {
         let old_len = doc.blocks.len();
-        let mut st = self.shadow.borrow_mut();
+        let st = self.shadow.borrow();
         let cur_len_ok = trust_shadow && st.0 == Some(doc_rev) && st.1.len() == old_len;
         let lo = if cur_len_ok {
             st.1.iter()
@@ -362,8 +373,6 @@ impl UndoLog {
             .map(|sb| sb.to_entry(doc))
             .collect();
         doc.blocks.splice(lo..old_hi, replacement);
-        st.1 = target;
-        st.0 = Some(doc_rev);
         (lo, old_hi.max(lo + 1))
     }
 

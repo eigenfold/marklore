@@ -2782,7 +2782,7 @@ fn snippet_flat(markdown: &str) -> Flat {
 /// What a snippet's line shows once rendered (Electron `renderMarkdown`): its
 /// inline content, or an HTML line's text without its tags.
 fn snippet_inlines(block: Block) -> Option<Vec<Inline>> {
-    use marklore_core::rawview::{HtmlBlock, HtmlInline, RawView};
+    use marklore_core::rawview::{HtmlBlock, HtmlInline, RawView, html_flow_to_inlines_rich, missing_summary};
     fn html(blocks: Vec<HtmlBlock>, out: &mut Vec<Inline>) {
         for b in blocks {
             match b {
@@ -2792,7 +2792,10 @@ fn snippet_inlines(block: Block) -> Option<Vec<Inline>> {
                     HtmlInline::Img { .. } => None,
                 })),
                 HtmlBlock::Aligned { blocks, .. } => html(blocks, out),
-                HtmlBlock::Details { summary, .. } => html(vec![HtmlBlock::Flow(summary)], out),
+                HtmlBlock::Details { summary, .. } => match missing_summary(&Flat::from_inlines(&html_flow_to_inlines_rich(&summary))) {
+                    Some(word) => out.push(Inline::Text { text: word.to_string(), marks: Default::default() }),
+                    None => html(vec![HtmlBlock::Flow(summary)], out),
+                },
                 HtmlBlock::Blocks(inner) => out.extend(inner.into_iter().filter_map(snippet_inlines).flatten()),
                 HtmlBlock::CommentOnly => {}
             }

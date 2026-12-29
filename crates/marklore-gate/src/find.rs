@@ -2688,23 +2688,19 @@ impl Editor {
         }
     }
 
-    /// The top and bottom of the current match where it is shown: of its text,
-    /// or of the whole block for a text of a raw block no selection takes.
+    /// The top and bottom of the current match where it is shown: in its text,
+    /// or of the whole block for one that has no such texts.
     fn current_match_band(&self) -> Option<(Pixels, Pixels)> {
         let f = self.find.as_ref()?;
         let m = f.matches.get(f.current?)?;
         let text = m.text_path(&self.doc);
         // A raw block open as its source shows another text than the one found.
-        if let Some((bounds, lay)) = self.painted.get(&text).filter(|_| !m.is_raw() || text != *m.path()) {
-            let hit = m.spans().first().and_then(|span| lay.span_rects(span).into_iter().next());
-            let (top, height) = hit.map_or((px(0.0), bounds.size.height), |hit| (hit.origin.y, hit.size.height));
-            return Some((bounds.top() + top, bounds.top() + top + height));
+        if let Some(shown) = self.drawn_text(&text).filter(|_| !m.is_raw() || text != *m.path()) {
+            let hit = m.spans().first().and_then(|span| shown.rects(span).into_iter().next()).unwrap_or(shown.bounds);
+            return Some((hit.top(), hit.bottom()));
         }
-        let MatchLocation::Raw { slot, .. } = &m.loc else { return None };
-        if self.doc.raw_html_slot_info(&text).is_some() {
-            return None;
-        }
-        let item_ix = self.find_match_list_item(m.block, Some(*slot))?;
+        let slot = m.raw_slot().filter(|_| text == *m.path())?;
+        let item_ix = self.find_match_list_item(m.block, Some(slot))?;
         let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
         self.list.bounds_for_item(item_ix).map(|b| (b.top() + inset, b.bottom()))
     }
@@ -2724,9 +2720,8 @@ impl Editor {
         }
         if let Some(m) = self.find.as_ref().and_then(|f| f.matches.get(f.current?))
             && let text = m.text_path(&self.doc)
-            && let Some(cell) = self.doc.cell_path(&text)
-            && let Some((bounds, lay)) = self.painted.get(&text)
-            && crate::rawdraw::hscroll::reveal_table_match(self.table_hits.scope_id(), &cell, bounds, m.spans(), lay)
+            && let Some(shown) = self.drawn_text(&text)
+            && crate::rawdraw::hscroll::reveal_match(self, &text, &shown, m.spans())
         {
             window.refresh();
         }
@@ -2748,18 +2743,17 @@ impl Editor {
             window.refresh();
             return;
         }
-        if self.scroll_to_index_find_match(window) {
-            return;
-        }
-        let Some((block, path)) = self
+        let Some((block, path, slot)) = self
             .find
             .as_ref()
             .and_then(|f| f.matches.get(f.current?))
-            .map(|m| (m.block, m.text_path(&self.doc)))
+            .map(|m| (m.block, m.text_path(&self.doc), m.raw_slot()))
         else {
             return;
         };
-        let unfolded = self.reveal_path_for_navigation(&path);
+        let unfolded = self.reveal_path_for_navigation(&path)
+            | slot.is_some_and(|slot| self.unfold_index_entry_for_find(block, slot));
+        let item_ix = self.find_match_list_item(block, slot).unwrap_or(block);
         self.smooth_scroll.cancel();
         if !unfolded && self.reveal_painted_find_match(window) {
             if let Some(f) = &mut self.find {
@@ -2776,14 +2770,14 @@ impl Editor {
             self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
             jumped_to_table_row = true;
         }
-        if !jumped_to_table_row && (!unfolded || self.list.bounds_for_item(block).is_none()) {
+        if !jumped_to_table_row && (!unfolded || self.list.bounds_for_item(item_ix).is_none()) {
             self.list.scroll_to(ListOffset {
-                item_ix: block.saturating_sub(2),
+                item_ix: item_ix.saturating_sub(2),
                 offset_in_item: px(0.0),
             });
         }
         if let Some(f) = &mut self.find {
-            f.reveal = Some((block, 0));
+            f.reveal = Some((item_ix, 0));
         }
         window.refresh();
     }
@@ -2912,7 +2906,7 @@ impl Editor {
         if !hits.is_empty() {
             return hits;
         }
-        let Some((raw_path, slot)) = self.doc.raw_html_slot(path) else { return Vec::new() };
+        let Some((raw_path, slot)) = marklore_core::Document::split_raw_html_path(path) else { return Vec::new() };
         f.hits.raw_hits_for(&raw_path).and_then(|m| m.get(&slot)).cloned().unwrap_or_default()
     }
 

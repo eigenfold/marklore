@@ -232,6 +232,21 @@ impl Editor {
         self.set_raw_block_open(None);
     }
 
+    /// The note was changed as a whole: the source stays open while the caret
+    /// is still in a block that has one.
+    pub(crate) fn keep_raw_block_open_at_caret(&mut self) {
+        if self.raw_block_open.as_ref().is_some_and(|p| {
+            !matches!(
+                self.doc.node(p),
+                Some(Block::Raw { kind: marklore_core::RawKind::Other | marklore_core::RawKind::Html, .. })
+            ) || self.caret.path != *p
+        }) {
+            self.clear_raw_block_open();
+        } else {
+            self.doc.set_open_raw_block(self.raw_block_open.clone());
+        }
+    }
+
     pub(crate) fn open_raw_block(&mut self, path: TextPath, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable || !self.doc.is_local_raw_block(&path) {
             return;
@@ -323,6 +338,7 @@ impl Editor {
         }
         self.active = None;
         self.bump_rev();
+        self.follow_blocks(lo, old_hi, old_hi.saturating_add_signed(delta));
         self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
         self.footnotes_rev = self.doc_rev();
         self.invalidate_places_cache();
@@ -414,8 +430,8 @@ impl Editor {
         })
     }
 
-    pub(crate) fn raw_folds(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawFolds> {
-        if self.raw_block_open.as_ref() == Some(path) || !self.doc.raw_texts(path)?.has_folds() {
+    pub(crate) fn raw_editor(&self, this: &Entity<Editor>, path: &TextPath) -> Option<crate::rawdraw::html::RawEditor> {
+        if self.raw_block_open.as_ref() == Some(path) || self.doc.raw_texts(path).is_none() {
             return None;
         }
         let active = if self.editable {
@@ -435,12 +451,13 @@ impl Editor {
         } else {
             Vec::new()
         };
-        Some(crate::rawdraw::html::RawFolds {
+        Some(crate::rawdraw::html::RawEditor {
             editor: this.clone(),
             raw_path: path.clone(),
             paint_rev: self.doc_rev(),
             active: Rc::new(active),
-            hits: self.fold_hits.clone(),
+            fold_hits: self.fold_hits.clone(),
+            drawn: self.drawn_texts_sink(),
         })
     }
 

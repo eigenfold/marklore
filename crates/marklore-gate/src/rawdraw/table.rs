@@ -264,8 +264,8 @@ struct TableLayout {
 }
 
 impl TableLayout {
-    /// The tops of the rows shown in `order`, the header's first when there
-    /// is one, and the end of the last.
+    /// The tops of the rows shown in `order`, the header's first (one that is
+    /// not there has no height), and the end of the last.
     fn row_ys(&self, order: &Rc<RowOrder>) -> Rc<Vec<Pixels>> {
         if let Some((shown, ys)) = &*self.row_ys.borrow()
             && Rc::ptr_eq(shown, order)
@@ -274,15 +274,12 @@ impl TableLayout {
         }
         #[cfg(test)]
         table_work::count(|w| w.orders_placed += 1);
-        let has_header = !self.table.header.is_empty();
         let last_row = order.len().saturating_sub(1);
-        let mut ys = Vec::with_capacity(usize::from(has_header) + order.len() + 1);
+        let mut ys = Vec::with_capacity(order.len() + 2);
         let mut y = px(0.0);
         ys.push(y);
-        if has_header {
-            y += self.heights[0];
-            ys.push(y);
-        }
+        y += self.heights[0];
+        ys.push(y);
         for (shown, &row) in order.iter().enumerate() {
             y += self.heights[row + 1];
             if shown < last_row {
@@ -455,19 +452,22 @@ fn render_prepared_cell(
     hits: Option<&[(Vec<HitSpan>, bool)]>,
     marks: Option<(&[crate::aimarks::Span], RawMarkClick)>,
     images: Option<&ImageContext>,
+    drawn: Option<DrawnAt>,
 ) -> AnyElement {
     // Hits and marks are places in the flat text.
     let shows_places = marks.is_some() || hits.is_some_and(|hits| !hits.is_empty());
     let flat = match (cell, raw_inlines) {
         (PreparedCell::Runs(..), Some(inlines)) if shows_places => Rc::new(Flat::from_inlines(inlines)),
         (PreparedCell::Runs(text, runs), _) => {
-            return styled_text_from_runs(text.clone(), runs.clone(), style, align);
+            let row = styled_text_from_runs(text.clone(), runs.clone(), style, align);
+            return html::drawn_in_children(row, drawn, vec![0..text.len()]).into_any_element();
         }
         (PreparedCell::Math(flat), _) => Rc::clone(flat),
     };
     let mut el = MathInlineElement::new(flat, style.clone(), formulas.clone(), align_to_text_align(align))
         .with_fn_occ(fn_occ)
         .with_hits(hits.unwrap_or(&[]).to_vec())
+        .with_drawn(drawn)
         .with_images(images.map(|c| (c, cell_path.clone())));
     if let Some((ai_marks, click)) = marks {
         el = el.with_ai_marks(ai_marks.to_vec(), click);
@@ -539,6 +539,14 @@ fn preview_of(preview_row: Option<(usize, u64)>, row: usize) -> Option<u64> {
     preview_row.filter(|(r, _)| *r == row).map(|(_, content)| content)
 }
 
+/// The raw block a table is in, whose texts its cells are.
+pub(super) struct TableTexts {
+    pub(super) texts: Rc<RawTexts>,
+    pub(super) raw: TextPath,
+    /// Where they say they are drawn.
+    pub(super) drawn: Option<DrawnTexts>,
+}
+
 #[derive(IntoElement)]
 struct TableElement {
     max_width: Pixels,
@@ -548,7 +556,7 @@ struct TableElement {
     formulas: Formulas,
     hits: Option<RawHitMap>,
     marks: Option<OwnedTableMarks>,
-    texts: Option<(Rc<RawTexts>, TextPath)>,
+    texts: Option<TableTexts>,
     order: Rc<RowOrder>,
     record: Option<(TableHits, TextPath)>,
     cells: Option<crate::tablecell::CellBox>,
@@ -597,7 +605,11 @@ impl TableElement {
             return cell_div.child(f(row, col, cstyle, align_to_text_align(align), (pad_x, pad_y, end))).into_any_element();
         }
         let cell_path = TextPath { cell: Some((row, col)), ..self.path.clone() };
-        let number = self.texts.as_ref().filter(|_| place.is_some()).and_then(|(texts, raw)| Some(texts.at(raw, &cell_path)?.0));
+        let within = self.texts.as_ref().filter(|_| place.is_some());
+        let number = within.and_then(|within| Some(within.texts.at(&within.raw, &cell_path)?.0));
+        let drawn = within.zip(number).and_then(|(within, number)| {
+            Some(DrawnAt { texts: within.drawn.clone()?, path: marklore_core::Document::raw_html_path(&within.raw, number) })
+        });
         let hits = self.hits.as_ref().zip(number).and_then(|(m, number)| m.get(&number)).map(Vec::as_slice);
         let marks = self.marks.as_ref().zip(number).and_then(|(m, number)| m.for_slot(number));
         let occ = match &self.fn_occ_map {
@@ -617,6 +629,7 @@ impl TableElement {
                 hits,
                 marks,
                 self.cell_images.as_ref(),
+                drawn,
             ))
             .into_any_element()
     }
@@ -970,12 +983,10 @@ impl Element for TableBody {
         in_doc_ctx(&drawn.doc_ctx, || {
             let total_w = layout.total_w;
             let header_h = layout.heights[0];
-            let has_header = !table.header.is_empty();
             let total_body = order.len();
-            let body_base = usize::from(has_header);
-            let has_visible_header = has_header && !look.head.hides_header();
-            let body_start_y = row_ys[body_base];
-            let body_end_y = row_ys[body_base + total_body];
+            let has_visible_header = !table.header.is_empty() && !look.head.hides_header();
+            let body_start_y = row_ys[1];
+            let body_end_y = row_ys[1 + total_body];
 
             let viewport = record.as_ref().and_then(|(sink, path)| {
                 sink.touch_band(path, cx);
@@ -1002,7 +1013,7 @@ impl Element for TableBody {
                     let draw_header = has_visible_header
                         && bounds.origin.y < win_bottom
                         && bounds.origin.y + header_h > win_top;
-                    let body_ys = &row_ys[body_base..=body_base + total_body];
+                    let body_ys = &row_ys[1..=1 + total_body];
                     let start = body_ys[1..].partition_point(|&y_end| f32::from(y_end) <= rel_top);
                     let end = body_ys[start..total_body].partition_point(|&y_start| f32::from(y_start) < rel_bottom) + start;
                     let vis = start..end;
@@ -1094,11 +1105,11 @@ impl Element for TableBody {
                 } else {
                     rdiv.into_any_element()
                 };
-                let row_origin = point(bounds.origin.x, bounds.origin.y + row_ys[body_base + shown]);
+                let row_origin = point(bounds.origin.x, bounds.origin.y + row_ys[1 + shown]);
                 let _size = el.layout_as_root(row_space, window, cx);
                 el.prepaint_at(row_origin, window, cx);
                 #[cfg(test)]
-                drawn_bounds.push((body_base + shown, Bounds::new(row_origin, _size)));
+                drawn_bounds.push((1 + shown, Bounds::new(row_origin, _size)));
                 drawn_rows.push(el);
             }
             #[cfg(test)]
@@ -1169,12 +1180,12 @@ pub(super) fn render_table(
     formulas: &Formulas,
     hits: Option<&RawHitMap>,
     marks: Option<&RawMarksCtx<'_>>,
-    texts: Option<(Rc<RawTexts>, TextPath)>,
+    texts: Option<TableTexts>,
     record: Option<(TableHits, TextPath)>,
     cells: Option<crate::tablecell::CellBox>,
     order: Option<Rc<RowOrder>>,
     cell_images: Option<&ImageContext>,
-    table_pins: Option<TablePins>,
+    pins: TablePins,
     wrap: WrapAlign,
 ) -> AnyElement {
     // The body rows in the order shown (`tablesort.rs`).
@@ -1184,8 +1195,8 @@ pub(super) fn render_table(
     // under one path. A table of the note has its cells' own paths.
     let noted = texts.as_ref().filter(|_| cells.is_none() && table.has_inline_footnotes);
     let (fn_occ_map, fn_occ_hash) = match noted {
-        Some((texts, raw)) => {
-            let (map, hash) = cell_notes(table, texts, raw, path);
+        Some(within) => {
+            let (map, hash) = cell_notes(table, &within.texts, &within.raw, path);
             (Some(Rc::new(map)), hash)
         }
         None => (None, 0),
@@ -1212,7 +1223,7 @@ pub(super) fn render_table(
         fn_occ_hash,
         doc_ctx,
         wrap,
-        pins: table_pins.unwrap_or_default(),
+        pins,
     }
     .into_any_element()
 }
@@ -1235,8 +1246,9 @@ fn table_row_key(table: &ElementId, ix: usize) -> crate::motion::OverlayKey {
 // caret in)
 // ---------------------------------------------------------------------------
 
-/// A drawn table's geometry (window origin, width, cumulative row Y offsets,
-/// header first) and column widths, as laid out in the last frame.
+/// A drawn table's geometry (window origin, width, cumulative row Y offsets)
+/// and column widths, as laid out in the last frame. Its rows count as those
+/// of a cell's path do: 0 is the header, of no height where there is none.
 #[derive(Debug, Clone)]
 pub struct TableBoxes {
     pub(crate) origin: Point<Pixels>,
@@ -1378,7 +1390,7 @@ struct TableBand {
     has_visible_header: bool,
     header_drawn: bool,
     header_h: Pixels,
-    /// The rows drawn, by where they are shown (0: the first), as laid out.
+    /// The rows drawn, by where they are shown (0: the header), as laid out.
     #[cfg(test)]
     drawn: Vec<(usize, Bounds<Pixels>)>,
 }
@@ -1520,14 +1532,11 @@ impl TableHits {
         })
     }
 
-    /// Whether `pos` is on a part of cell `path` scrolled out of view.
+    /// Whether `pos` is on a part of cell `path` scrolled out of view
+    /// (`Editor::table_hides` for any text).
     pub fn hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
-        let mut table = TextPath { cell: None, ..path.clone() };
-        // A text of raw HTML is known by its number there (`Document::raw_html_path`).
-        if path.cell.is_none() && !matches!(table.steps.pop(), Some(marklore_core::edit::Step::Details(_))) {
-            return false;
-        }
-        self.boxes.borrow().get(&table).is_some_and(|b| !b.shows(pos))
+        let table = TextPath { cell: None, ..path.clone() };
+        path.cell.is_some() && self.boxes.borrow().get(&table).is_some_and(|b| !b.shows(pos))
     }
 
     /// The drawn tables in reading order.
@@ -1537,7 +1546,7 @@ impl TableHits {
     }
 
     /// The rows of `table` last drawn, by where they are shown (0: the
-    /// first), each with the bounds it was laid out in.
+    /// header), each with the bounds it was laid out in.
     #[cfg(test)]
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn drawn_rows(&self, table: &TextPath) -> Vec<(usize, Bounds<Pixels>)> {
@@ -2101,7 +2110,7 @@ mod tests {
                     Some(cells),
                     None,
                     None,
-                    None,
+                    TablePins::default(),
                     WrapAlign::default(),
                 )
             })
@@ -2297,14 +2306,8 @@ mod tests {
                 assert!(e.table_hits.hides(&cell0, point(view.right() + px(20.0), view.center().y)));
                 assert!(!e.table_hits.hides(&cell0, point(view.left() + px(20.0), view.center().y)));
                 let last_cell = TextPath { cell: Some((1, 9)), ..table.clone() };
-                let (lb, lay) = e.painted.get(&last_cell).expect("last col cell painted");
-                assert!(hscroll::reveal_table_match(
-                    e.table_hits.scope_id(),
-                    &last_cell,
-                    lb,
-                    &[HitSpan::Flat(0..1)],
-                    lay,
-                ));
+                let text = e.drawn_text(&last_cell).expect("last col cell painted");
+                assert!(hscroll::reveal_match(e, &last_cell, &text, &[HitSpan::Flat(0..1)]));
                 (key, b.first_row().expect("first row").left())
             });
             vcx.update(|w, cx| {

@@ -458,23 +458,21 @@ impl Editor {
         let _ = self.insert_frontmatter_and_open_inner(yaml, cx);
     }
 
-    /// Moves everything that holds a block index along with the note when a
-    /// block goes in above it (`by` 1) or the top one goes away (`by` -1). What
-    /// was in the block that went ends; the caret goes to the first text.
-    fn shift_block_places(&mut self, by: isize) {
-        let path = |mut p: TextPath| {
-            p.block = p.block.checked_add_signed(by)?;
-            Some(p)
-        };
+    /// Moves everything that holds a block index along with the note when the
+    /// front matter goes in above it or goes away (`moves`), the caret and what
+    /// is open at it too: no text edit puts them where they belong. What was in
+    /// the block that went ends; the caret goes to the first text.
+    fn shift_block_places(&mut self, moves: &marklore_core::BlockMoves) {
+        let path = |p: TextPath| moves.path(&p);
         let caret = |c: Caret| Some(Caret { path: path(c.path)?, at: c.at });
         self.caret = caret(self.caret.clone()).unwrap_or_else(|| Caret {
             path: self.doc.first_text_path().unwrap_or(TextPath::top(0)),
             at: 0,
         });
         self.anchor = self.anchor.take().and_then(caret);
-        self.open_block = self.open_block.and_then(|b| b.checked_add_signed(by));
+        self.open_block = self.open_block.and_then(|b| moves.block(b));
         self.opened = self.opened.take().and_then(|(p, r)| Some((path(p)?, r)));
-        self.quote_gap = self.quote_gap.and_then(|(b, side)| Some((b.checked_add_signed(by)?, side)));
+        self.quote_gap = self.quote_gap.and_then(|(b, side)| Some((moves.block(b)?, side)));
         self.block_gap = self.block_gap.take().and_then(|(p, side)| Some((path(p)?, side)));
         self.math_edit.open = self.math_edit.open.take().and_then(path);
         let diagram = self.drag_state_mut().diagram_open.take().and_then(path);
@@ -490,9 +488,6 @@ impl Editor {
             rect.table = path(rect.table)?;
             Some(rect)
         });
-        let folds = &mut self.modes.folds;
-        folds.code_open = std::mem::take(&mut folds.code_open).into_iter().filter_map(path).collect();
-        folds.code_unwrapped = std::mem::take(&mut folds.code_unwrapped).into_iter().filter_map(path).collect();
     }
 
     /// Takes the front-matter block away, as part of the last undo step, and
@@ -504,7 +499,8 @@ impl Editor {
             return;
         }
         self.clear_image_on_history(cx);
-        self.shift_block_places(-1);
+        let moves = self.follow_blocks(0, 1, 0);
+        self.shift_block_places(&moves);
         self.prop_card.source_open = None;
         self.prop_card.focused_target = None;
         // What is being typed for one more property becomes the first one.
@@ -539,7 +535,8 @@ impl Editor {
         if !self.doc.insert_frontmatter(yaml) {
             return false;
         }
-        self.shift_block_places(1);
+        let moves = self.follow_blocks(0, 0, 1);
+        self.shift_block_places(&moves);
         self.modes.folds.changed();
         self.undo.close();
 
