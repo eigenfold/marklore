@@ -39,7 +39,7 @@ fn index_matches_heading_anchors_rule_table() {
             ambigs.push(cols[7].to_string());
         }
     }
-    let src = format!("{}\n\n[^1]: x\n[r]: bar.md\n[Logo]: logo.png\n", parts.join("\n\n"));
+    let src = format!("{}\n\n[r]: bar.md\n[Logo]: logo.png\n\n[^1]: x\n", parts.join("\n\n"));
     let parsed = parse_note(&src, "n.md");
     let got: Vec<(String, u32)> = parsed
         .anchors

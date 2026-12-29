@@ -1196,7 +1196,7 @@ struct ParseBuf<'a> {
     columns: &'a ColumnEvents<'a>,
     /// `markdown_labels` of the source.
     markdown_labels: &'a HashSet<usize>,
-    /// Line start byte offsets of `parse_src`.
+    /// Line starts of `orig_src`: masking a formula of several lines in `parse_src` takes its line breaks.
     line_starts: &'a [usize],
     /// 0-based whole-note line offset preceding `parse_src` (`None` inside footnotes).
     line_base: Option<usize>,
@@ -1484,7 +1484,7 @@ pub(super) fn render_nested_markdown(
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &events);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
     let line_starts = if line_base.is_some() {
-        source_line_starts(&prep.parse_src)
+        source_line_starts(&prep.orig_src)
     } else {
         Vec::new()
     };
@@ -1545,7 +1545,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         body_doc.blocks.iter().map(|e| e.block.clone()).collect()
     };
     ctx.footnotes.init(fn_index, top_blocks);
-    let line_starts = source_line_starts(&prep.parse_src);
+    let line_starts = source_line_starts(&prep.orig_src);
     let buf = ParseBuf {
         in_table_cell: false,
         parse_src: &prep.parse_src,

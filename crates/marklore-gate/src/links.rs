@@ -1224,19 +1224,22 @@ impl Editor {
         self.scroll_to_heading_internal(anchor, true, window, cx);
     }
 
-    /// Cached anchor lookup for the editor's current `doc_rev`.
-    pub(crate) fn anchor_lookup(&self) -> AnchorLookup<'_> {
+    /// The anchors of the open note, built once per `doc_rev`.
+    pub(crate) fn anchor_table(&self) -> Rc<DocAnchorTable> {
         let rev = self.doc_rev();
         let mut cache = self.link_hover.anchor_cache.borrow_mut();
-        let table = match cache.as_ref() {
+        match cache.as_ref() {
             Some((r, t)) if *r == rev => Rc::clone(t),
             _ => {
                 let built = Rc::new(DocAnchorTable::build(&self.doc));
                 *cache = Some((rev, Rc::clone(&built)));
                 built
             }
-        };
-        AnchorLookup::from_cached(&self.doc, table)
+        }
+    }
+
+    pub(crate) fn anchor_lookup(&self) -> AnchorLookup<'_> {
+        AnchorLookup::from_cached(&self.doc, self.anchor_table())
     }
 
     pub(crate) fn scroll_to_heading_internal(

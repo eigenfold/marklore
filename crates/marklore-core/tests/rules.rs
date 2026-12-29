@@ -1081,7 +1081,7 @@ fn heading_anchors() {
             ambiguous_links.push(ambig.to_string());
         }
     }
-    let body = format!("{}\n\n[^1]: x\n[r]: bar.md\n[Logo]: logo.png\n", parts.join("\n\n"));
+    let body = format!("{}\n\n[r]: bar.md\n[Logo]: logo.png\n\n[^1]: x\n", parts.join("\n\n"));
     let doc = Document::open(&body);
 
     let htable = slug::HeadingTable::from_doc_and_source(&doc, &body);

@@ -2439,7 +2439,7 @@ mod suite {
                 ambigs.push(cols[7].to_string());
             }
         }
-        let src = format!("{}\n\n[^1]: x\n[r]: bar.md\n[Logo]: logo.png\n", parts.join("\n\n"));
+        let src = format!("{}\n\n[r]: bar.md\n[Logo]: logo.png\n\n[^1]: x\n", parts.join("\n\n"));
         let doc = Document::open(&src);
         let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
         let places = sections::places(&refs, 16.0);

@@ -1800,7 +1800,7 @@ pub(super) fn try_reparsed_quote(
         HashSet::new()
     };
     let inner_line_starts = if buf.line_base.is_some() {
-        super::source_line_starts(&prep.parse_src)
+        super::source_line_starts(&prep.orig_src)
     } else {
         Vec::new()
     };
