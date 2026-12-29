@@ -139,21 +139,21 @@ pub fn move_to_gap(
     if alone && source.fold == gap.fold && (gap.index == source.index || gap.index == source.index + 1) {
         return None;
     }
-    let origin = from.line.steps.is_empty().then(|| doc.blocks[from.line.block].origin).flatten();
-    // The image, and what stays of its line.
-    let (moved, rest) = if alone {
-        let origin = origin.filter(|_| gap.fold.is_none());
-        let id = if from.line.steps.is_empty() {
-            doc.blocks[from.line.block].id
-        } else {
-            crate::model::BlockId::new()
-        };
-        let block = if from.line.steps.is_empty() {
-            doc.node(&from.line)?.clone()
-        } else {
-            doc.node(&from.line)?.clone_fresh()
-        };
-        (Entry::with_id(id, block, origin), None)
+    let mut edited = doc.clone();
+    let to = if alone {
+        let mut moved = take(&mut edited, &source)?;
+        if source.fold.is_none() && gap.fold.is_some() {
+            moved.origin = None;
+        }
+        if let Some(fold) = &source.fold
+            && let Some(children) = body(&mut edited, fold)
+            && children.len() == 1
+        {
+            children.push(Block::empty_paragraph());
+        }
+        let target_gap = Gap::before(&source.after_take(gap.line()))?;
+        put(&mut edited, &target_gap, moved)?;
+        target_gap.line()
     } else {
         let rest = if from.line.steps.is_empty() {
             line.images.remove(from.index);
@@ -166,28 +166,20 @@ pub fn move_to_gap(
             }
             rest
         };
-        (line_entry(vec![image])?, Some(rest))
-    };
-
-    let mut edited = doc.clone();
-    put(&mut edited, gap, moved)?;
-    let left = Gap::before(&gap.after_put(from.line.clone()))?;
-    let mut to = gap.line();
-    let rest = if let Some(rest) = rest {
+        put(&mut edited, gap, line_entry(vec![image])?)?;
+        let left = Gap::before(&gap.after_put(from.line.clone()))?;
         *edited.node_mut(&left.line())? = rest;
-        Some(left.line())
-    } else {
-        take(&mut edited, &left)?;
-        if let Some(fold) = &left.fold
-            && let Some(children) = body(&mut edited, fold)
-            && children.len() == 1
-        {
-            children.push(Block::empty_paragraph());
+        let to = gap.line();
+        if !moves_only_the_image(doc, &edited, &from.line, Some(&left.line()), &to, open)? {
+            return None;
         }
-        to = left.after_take(to);
-        None
+        let target = gap.fold.as_ref().map_or(gap.index..gap.index, |fold| fold.block..fold.block + 1);
+        let range = target.start.min(from.line.block)..target.end.max(from.line.block + 1);
+        let end = edited.blocks.len() - (doc.blocks.len() - range.end);
+        let entries = edited.blocks.drain(range.start..end).collect();
+        return Some(LayoutEdit { range, entries, selected: Some(ImagePlace { line: to, index: 0 }) });
     };
-    if !moves_only_the_image(doc, &edited, &from.line, rest.as_ref(), &to, open)? {
+    if !moves_only_the_image(doc, &edited, &from.line, None, &to, open)? {
         return None;
     }
 
@@ -489,5 +481,19 @@ mod tests {
             let src = "- a\n\n![A](a.png)\n\n- b\n\n<details open>\n<summary>S</summary>\n\n</details>\n".replace('\n', eol);
             refused(&src, image(1, &[], 0), in_fold(3, &[], 0));
         }
+    }
+
+    #[test]
+    fn moving_html_image_out_of_fold_keeps_its_block_id() {
+        let src = "<details open>\n<summary>S</summary>\n\n<img src=\"a.png\" width=\"50%\">\n\n</details>\n\nAfter\n";
+        let mut doc = Document::open(src);
+        let from = image(0, &[1], 0);
+        let before_id = doc.node(&from.line).and_then(Block::id);
+        assert!(before_id.is_some());
+        let edit = moved(&doc, &from, &Gap::in_note(0)).expect("move out of fold");
+        let selected = edit.selected.clone().expect("selected");
+        edit.apply(&mut doc);
+        assert_eq!(doc.node(&selected.line).and_then(Block::id), before_id);
+        assert_eq!(doc.duplicate_block_id(), None);
     }
 }

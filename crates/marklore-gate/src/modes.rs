@@ -520,13 +520,26 @@ impl Editor {
         self.marked.is_some()
             || self.prop_card.editing.is_some()
             || self.math_pop.is_some()
-            || self.has_index_inline_edit()
+            || self.has_pending_index_input()
     }
 
     /// A text patch can merge ordinary draft edits, but rebuilding the
     /// document would discard a live input session or its marked range.
     pub(crate) fn has_active_input(&self, cx: &App) -> bool {
-        self.has_uncommitted_inline_edit()
+        self.has_unfinished_index_title() || self.blocks_tree_patch(cx)
+    }
+
+    /// The frozen field belongs to the rename, not the page being rewritten.
+    /// Its place follows the page and its request survives a missing row.
+    pub(crate) fn blocks_tree_patch(&self, cx: &App) -> bool {
+        self.has_pending_index_input() || self.has_non_title_input(cx)
+    }
+
+    fn has_non_title_input(&self, cx: &App) -> bool {
+        self.marked.is_some()
+            || self.prop_card.editing.is_some()
+            || self.math_pop.is_some()
+            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
             || self.image_box_typed(cx)
             || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
     }
@@ -534,13 +547,7 @@ impl Editor {
     /// Like `has_active_input`, except a non-queued index title field is allowed
     /// to survive a confirmed disk reload (it re-matches its entry or moves above the list).
     pub(crate) fn has_active_input_blocking_reload(&self, cx: &App) -> bool {
-        self.marked.is_some()
-            || self.prop_card.editing.is_some()
-            || self.math_pop.is_some()
-            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
-            || self.title_edit().is_some_and(|te| te.queued)
-            || self.image_box_typed(cx)
-            || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
+        self.has_non_title_input(cx) || self.title_edit().is_some_and(|te| te.renaming())
     }
 
     /// The note's text where it is kept as text: source mode, a difference and a note the
@@ -577,12 +584,23 @@ impl Editor {
         self.text_kept_as_it_is().unwrap_or_else(|| self.doc.save())
     }
 
-    /// The note's text as saving writes it now: `written_text` with what is typed in an open field taken in.
-    pub(crate) fn note_text(&self) -> String {
+    /// An index title belongs to its field until handed in. Other open
+    /// inputs still participate in the page draft as they do on save.
+    pub(crate) fn text_before_index_title(&self) -> Option<String> {
         self.text_kept_as_it_is()
             .or_else(|| self.pending_prop_note_text())
             .or_else(|| self.pending_math_note_text())
             .or_else(|| self.pending_footnote_note_text())
+    }
+
+    /// The page as saving writes it now, without the title still in its field.
+    pub(crate) fn page_text(&self) -> String {
+        self.text_before_index_title().unwrap_or_else(|| self.doc.save())
+    }
+
+    /// The note's text as saving writes it now, including a pending label.
+    pub(crate) fn note_text(&self) -> String {
+        self.text_before_index_title()
             .or_else(|| self.pending_index_title_note_text())
             .unwrap_or_else(|| self.doc.save())
     }
@@ -604,10 +622,10 @@ impl Editor {
             formula: self.math_pop.as_ref().map(|p| p.typed()),
             title: self.title_edit().map(|te| {
                 (
-                    te.input.entity_id(),
-                    te.draft.clone(),
+                    te.input().entity_id(),
+                    te.text(),
                     self.index_view.as_ref().and_then(|ix| ix.folder.as_ref()).map(|f| f.status),
-                    te.queued,
+                    te.renaming(),
                 )
             }),
             source: self.modes.source.as_ref().map(|s| (s.entity_id(), s.read(cx).edit_revision())),

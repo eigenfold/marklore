@@ -974,6 +974,7 @@ pub(super) fn execute_library_move_inner(
     let notices = keep_last_move(last_move_path, true, undo.as_ref(), prev_last_move);
 
     Ok(OpOutcome {
+        rename: None,
         target_path: plan.to_dir.join(&plan.name),
         case_twins: twins,
         moves,
@@ -1610,6 +1611,7 @@ pub(super) fn undo_last_move_with_replacer(
 
     Ok((
         OpOutcome {
+            rename: None,
             target_path: back
                 .first()
                 .map(|(_, t)| t.clone())

@@ -505,16 +505,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     if need_scan {
         // The rows show what is written, a title being typed stands in the row of its entry.
         let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
-        if let Some(te) = this_ed.title_edit_mut() {
-            te.stand_at(te.place_in(&scan), &scan);
-        }
-        // Without its entry a field is there only for the words typed into it or a rename under way.
-        let drop_empty = this_ed
-            .title_edit()
-            .is_some_and(|te| !te.listed && !te.queued && !te.has_typed());
-        if drop_empty {
-            *this_ed.title_edit_slot() = None;
-        }
+        this_ed.relocate_title(Some(&scan), None, cx);
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;

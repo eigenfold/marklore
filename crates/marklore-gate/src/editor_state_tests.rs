@@ -363,6 +363,8 @@ fn block_state_follows_the_edit() {
         Proposal,
         Folds,
         TypeEqual,
+        TypeCharEqual,
+        AutoFormatEqual,
         ToggleTaskEqual,
         MergeLists,
         MergeQuotes,
@@ -415,6 +417,10 @@ fn block_state_follows_the_edit() {
         (forward.as_str(), Reload, reverse.as_str(), top(7), top(506)),
         ("- ax\n\n  ```\n  x\n  ```\n- a\n\n  ```\n  x\n  ```\n", TypeEqual,
             "- a\n\n  ```\n  x\n  ```\n- a\n\n  ```\n  x\n  ```\n", item(0, 1), item(0, 1)),
+        ("- a\n\n  ```\n  x\n  ```\n- ax\n\n  ```\n  x\n  ```\n", TypeCharEqual,
+            "- ax\n\n  ```\n  x\n  ```\n- ax\n\n  ```\n  x\n  ```\n", item(0, 1), item(0, 1)),
+        ("- a\n\n  ```\n  x\n  ```\n- a\n\n  ```\n  x\n  ```\n", AutoFormatEqual,
+            "- a\n\n  ```\n  x\n  ```\n- a **b**\n\n  ```\n  x\n  ```\n", item(1, 1), item(1, 1)),
         ("- [x] a\n\n  ```\n  x\n  ```\n- [ ] a\n\n  ```\n  x\n  ```\n", ToggleTaskEqual,
             "- [ ] a\n\n  ```\n  x\n  ```\n- [ ] a\n\n  ```\n  x\n  ```\n", item(0, 1), item(0, 1)),
         ("- a\n\n* b\n\n  ```\n  x\n  ```\n", MergeLists,
@@ -432,12 +438,12 @@ fn block_state_follows_the_edit() {
             TextPath { block: 0, steps: vec![Step::List(0, 1), Step::List(0, 1)], cell: None }, item(1, 1)),
         ("- a1\n- b2\n- c3\n- d\n\n  ```\n  x\n  ```\n", EnterSel,
             "- a\n- 3\n- d\n\n  ```\n  x\n  ```\n", item(3, 1), item(2, 1)),
-        ("- a1\n- b2\n- c\n\n  ```\n  x\n  ```\n", PasteSel,
-            "- aZ2\n- c\n\n  ```\n  x\n  ```\n", item(2, 1), item(1, 1)),
-        ("- a\n\n  ```\n  x\n  ```\n- b\n\n  ```\n  x\n  ```\n", PasteList,
-            "- ap1\n\n  ```\n  x\n  ```\n- p2\n- b\n\n  ```\n  x\n  ```\n", item(1, 1), item(2, 1)),
-        ("- abc\n\n  ```\n  x\n  ```\n- d\n\n  ```\n  x\n  ```\n", TwoEntersOneUndo,
-            "- a\n- \n- bc\n\n  ```\n  x\n  ```\n- d\n\n  ```\n  x\n  ```\n", item(0, 1), item(2, 1)),
+        ("- a1\n- b2\n- c\n\n  ```\n  x\n  ```\n- c\n\n  ```\n  x\n  ```\n", PasteSel,
+            "- aZ2\n- c\n\n  ```\n  x\n  ```\n- c\n\n  ```\n  x\n  ```\n", item(3, 1), item(2, 1)),
+        ("- a\n\n  ```\n  x\n  ```\n- a\n\n  ```\n  x\n  ```\n", PasteList,
+            "- ap1\n\n  ```\n  x\n  ```\n\n  ```\n  x\n  ```\n- p2\n- a\n\n  ```\n  x\n  ```\n", item(0, 1), item(0, 2)),
+        ("- abc\n\n  ```\n  x\n  ```\n- bc\n\n  ```\n  x\n  ```\n", TwoEntersOneUndo,
+            "- a\n- \n- bc\n\n  ```\n  x\n  ```\n- bc\n\n  ```\n  x\n  ```\n", item(0, 1), item(2, 1)),
         (details_table, RefusedTableThenType, details_table_after,
             TextPath { block: 0, steps: vec![Step::Details(1), Step::List(0, 3)], cell: None },
             TextPath { block: 0, steps: vec![Step::Details(1), Step::List(0, 3)], cell: None }),
@@ -521,6 +527,15 @@ fn block_state_follows_the_edit() {
                         e.move_to(Caret { path: item(0, 0), at: 2 }, false, cx);
                         e.delete_back(cx);
                     }
+                    TypeCharEqual => {
+                        e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
+                        e.replace_text_in_range(None, "x", w, cx);
+                    }
+                    AutoFormatEqual => {
+                        e.move_to(Caret { path: item(1, 0), at: 1 }, false, cx);
+                        e.replace_text_in_range(None, " **b**", w, cx);
+                        assert!(e.doc.save().contains("**b**"), "expected formatted bold: {}", e.doc.save());
+                    }
                     ToggleTaskEqual => {
                         e.toggle_task(&top(0), 0, cx);
                     }
@@ -552,7 +567,7 @@ fn block_state_follows_the_edit() {
                     }
                     PasteList => {
                         e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
-                        e.paste_text_with_mode("- p1\n- p2", true, cx);
+                        e.paste_text_with_mode("- p1\n\n  ```\n  x\n  ```\n- p2", true, cx);
                     }
                     TwoEntersOneUndo => {
                         e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
@@ -561,15 +576,30 @@ fn block_state_follows_the_edit() {
                         assert_eq!(e.undo.past.len(), 1, "two Enters must share one undo group");
                     }
                     RefusedTableThenType => {
+                        let before_saved = e.doc.save();
+                        let sample_path = TextPath { block: 0, steps: vec![Step::Details(1), Step::List(0, 1)], cell: None };
                         let after_path = TextPath { block: 0, steps: vec![Step::Details(1), Step::List(0, 2)], cell: None };
+                        assert!(!e.is_code_open(&sample_path) && e.is_code_wrapped(&sample_path));
                         e.move_to(Caret { path: after_path.clone(), at: 0 }, false, cx);
                         e.insert_shaped_table(
                             crate::editor::toolbar::markdown::TableShape { columns: 2, rows: 2, header: true, row_header: false },
                             cx,
                         );
-                        assert_eq!(e.doc.flat(&after_path).unwrap().text, "After");
+                        assert_eq!(e.doc.save(), before_saved);
+                        check(e, before, &from);
+                        assert!(!e.is_code_open(&sample_path) && e.is_code_wrapped(&sample_path));
+                        // Cancel an inline formula popover and verify whole content and every code state stay unchanged.
+                        e.move_to(Caret { path: after_path.clone(), at: 5 }, false, cx);
+                        e.replace_text_in_range(None, "$", w, cx);
+                        assert!(e.math_pop.is_some());
+                        assert!(e.finish_math_pop(false, cx));
+                        assert_eq!(e.doc.save(), before_saved);
+                        check(e, before, &from);
+                        assert!(!e.is_code_open(&sample_path) && e.is_code_wrapped(&sample_path));
                         e.move_to(Caret { path: after_path, at: 5 }, false, cx);
                         e.replace_text_in_range(None, "!", w, cx);
+                        assert_eq!(e.doc.save(), details_table_after);
+                        assert!(!e.is_code_open(&sample_path) && e.is_code_wrapped(&sample_path));
                     }
                 }
             }));
@@ -595,6 +625,8 @@ fn block_state_follows_the_edit() {
                         | Split
                         | Join
                         | TypeEqual
+                        | TypeCharEqual
+                        | AutoFormatEqual
                         | ToggleTaskEqual
                         | MergeLists
                         | MergeQuotes
@@ -615,51 +647,85 @@ fn block_state_follows_the_edit() {
         });
     }
 
-    // Native Block::Details folds survive editing, undo, and a reload swap.
+    // Native Block::Details folds changed AFTER the snapshot survive undo, redo, and reload swap.
     let details_note = "<details>\n<summary>A</summary>\n\nBody A\n\n</details>\n\n<details>\n<summary>B</summary>\n\nBody B\n\n</details>\n";
     let d_body = |b| TextPath { block: b, steps: vec![Step::Details(1)], cell: None };
     let d_sum = |b| TextPath { block: b, steps: vec![Step::Details(0)], cell: None };
     in_note(details_note, Mode::Edit, |ed, vcx| {
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
             assert!(e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
-            e.toggle_fold(&top(0), cx);
-            assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
+            // Snapshot taken while both folds are closed.
             e.move_to(Caret { path: d_sum(0), at: 1 }, false, cx);
             e.replace_text_in_range(None, "!", w, cx);
-            assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
+            // Toggle both folds AFTER the snapshot.
+            e.toggle_fold(&top(0), cx);
+            e.toggle_fold(&top(1), cx);
+            assert!(!e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
             e.undo(&Undo, w, cx);
+            assert!(!e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+            e.redo(&Redo, w, cx);
+            assert!(!e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+            // Close B after redo and verify swap moves A (open) to 1 and B (closed) to 0.
+            e.toggle_fold(&top(1), cx);
             assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
-            let swapped = "<details>\n<summary>B</summary>\n\nBody B\n\n</details>\n\n<details>\n<summary>A</summary>\n\nBody A\n\n</details>\n";
+            let swapped = "<details>\n<summary>B</summary>\n\nBody B\n\n</details>\n\n<details>\n<summary>A!</summary>\n\nBody A\n\n</details>\n";
             e.apply_document_text(swapped.into(), false, cx);
             assert!(e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
         }));
     });
 
-    // Diagram zoom follows its block across Enter, undo, redo, and reload with an equal twin.
+    // Diagram zoom follows its block across Enter, undo, redo, and reload with an equal twin,
+    // read from what is drawn (toolbar label and painted bounds), including changes after snapshot.
     let mer = "```mermaid\ngraph TD\nA-->B\n```\n";
     in_note(&format!("Intro\n\n{mer}\n{mer}"), Mode::Edit, |ed, vcx| {
         let ed_id = ed.entity_id();
-        let zoom_at = |e: &Editor, p: TextPath| {
-            e.doc.node(&p).and_then(marklore_core::Block::id).and_then(|id| crate::diagram_view::inline_zoom(ed_id, id))
+        let draw_and_check = |vcx: &mut gpui::VisualTestContext, fitted: usize, zoomed: usize, label: &str| {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let fit_snap = crate::rawdraw::codetoolbar::shot_diagram_copy(Some(ed_id), &top(fitted))
+                    .expect("fitted diagram toolbar painted");
+                let zoom_snap = crate::rawdraw::codetoolbar::shot_diagram_copy(Some(ed_id), &top(zoomed))
+                    .expect("zoomed diagram toolbar painted");
+                assert_eq!(zoom_snap.zoom_label, label, "zoomed label at {zoomed}");
+                assert_ne!(fit_snap.zoom_label, label, "fitted twin at {fitted} must not take zoom");
+                let (_, _, frames) = crate::diagram_view::paint_frame_snapshot(ed_id, e.doc_rev());
+                let width_of = |ix: usize| {
+                    frames
+                        .iter()
+                        .find(|(p, painted, _, _)| *p == top(ix) && *painted)
+                        .map(|(_, _, _, b)| f32::from(b.size.width))
+                        .unwrap_or_else(|| panic!("diagram {ix} not painted in {frames:?}"))
+                };
+                assert!(
+                    width_of(zoomed) > width_of(fitted) + 1.0,
+                    "expected zoomed width {} > fitted width {}",
+                    width_of(zoomed),
+                    width_of(fitted)
+                );
+            });
         };
         vcx.update(|_, cx| crate::diagram_view::set_inline_zoom(ed, &top(2), Some(1.5), cx));
+        draw_and_check(vcx, 1, 2, "150%");
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
-            assert_eq!(zoom_at(e, top(1)), None);
-            assert_eq!(zoom_at(e, top(2)), Some(1.5));
             e.move_to(Caret { path: top(0), at: 0 }, false, cx);
             e.enter(&Enter, w, cx);
-            assert_eq!(zoom_at(e, top(2)), None);
-            assert_eq!(zoom_at(e, top(3)), Some(1.5));
-            e.undo(&Undo, w, cx);
-            assert_eq!(zoom_at(e, top(1)), None);
-            assert_eq!(zoom_at(e, top(2)), Some(1.5));
-            e.redo(&Redo, w, cx);
-            assert_eq!(zoom_at(e, top(2)), None);
-            assert_eq!(zoom_at(e, top(3)), Some(1.5));
-            e.apply_document_text(format!("P\n\nIntro\n\n{mer}\n{mer}"), false, cx);
-            assert_eq!(zoom_at(e, top(2)), None);
-            assert_eq!(zoom_at(e, top(3)), Some(1.5));
         }));
+        draw_and_check(vcx, 2, 3, "150%");
+        // Change zoom AFTER the snapshot before undoing and redoing.
+        vcx.update(|_, cx| crate::diagram_view::set_inline_zoom(ed, &top(3), Some(2.0), cx));
+        draw_and_check(vcx, 2, 3, "200%");
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.undo(&Undo, w, cx)));
+        draw_and_check(vcx, 1, 2, "200%");
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.redo(&Redo, w, cx)));
+        draw_and_check(vcx, 2, 3, "200%");
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.apply_document_text(format!("P\n\nIntro\n\n{mer}\n{mer}"), false, cx);
+        }));
+        draw_and_check(vcx, 2, 3, "200%");
         crate::diagram_view::clear_editor_diagrams(ed_id);
     });
 
@@ -704,6 +770,144 @@ fn block_state_follows_the_edit() {
             assert!(e.sorted_order(&top(2)).is_none());
             e.undo(&Undo, w, cx);
             assert!(e.sorted_order(&top(2)).is_none());
+        }));
+    });
+}
+
+/// Regression test for review points 1 & 9: outdenting a code block out of a
+/// list item, pasting back an equal copy, editing and undoing must never hand
+/// the outer code block's `BlockId` back to the pasted copy.
+#[test]
+fn undo_after_outdent_and_paste_keeps_distinct_code_ids() {
+    use crate::editor::Undo;
+    use crate::modes::Mode;
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::{Caret, Step, TextPath};
+
+    let top = TextPath::top;
+    let item = |i, k| TextPath { block: 0, steps: vec![Step::List(i, k)], cell: None };
+    let note = "- ax\n- b\n\n  ~~~\n  x\n  ~~~\n";
+    in_note(note, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            assert!(e.set_code_open(&item(1, 1), true));
+            assert!(e.set_code_wrapped(&item(1, 1), false));
+            e.move_to(Caret { path: item(1, 0), at: 0 }, false, cx);
+            e.handle_tab(true, w, cx);
+            assert!(e.is_code_open(&top(2)) && !e.is_code_wrapped(&top(2)));
+            e.move_to(Caret { path: item(0, 0), at: 2 }, false, cx);
+            e.delete_back(cx);
+            e.paste_text_with_mode("- x\n- b\n\n  ~~~\n  x\n  ~~~\n", true, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            e.undo.close();
+            e.move_to(Caret { path: item(0, 0), at: 0 }, false, cx);
+            e.replace_text_in_range(None, "!", w, cx);
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert!(e.is_code_open(&top(2)) && !e.is_code_wrapped(&top(2)));
+            assert!(!e.is_code_open(&item(1, 1)) && e.is_code_wrapped(&item(1, 1)));
+            // Toggling the pasted copy must not affect the outer code block.
+            assert!(e.set_code_open(&item(1, 1), true));
+            assert!(e.set_code_open(&top(2), false));
+            assert!(e.is_code_open(&item(1, 1)) && !e.is_code_open(&top(2)));
+        }));
+    });
+}
+
+/// Regression test for review points 4 & 5: `<details>` and `<pre><code>`
+/// state inside raw HTML survives select-all paste (with reordering), typing
+/// over a selection, undo, and redo without losing state to the empty middle.
+#[test]
+fn raw_html_inner_code_and_details_survive_select_all_paste_type_over_and_undo() {
+    use crate::editor::{Redo, SelectAll, Undo};
+    use crate::modes::Mode;
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::{Caret, TextPath};
+
+    let top = TextPath::top;
+    let fold_a = "<details><summary>A</summary><p>alpha</p></details>";
+    let fold_b = "<details open><summary>B</summary><p>beta</p></details>";
+    let code_a = "<pre><code class=\"language-rust\">fn a() {}</code></pre>";
+    let code_b = "<pre><code class=\"language-python\">def b(): pass</code></pre>";
+    let initial = format!("<div>\n{fold_a}\n{code_a}\n{fold_b}\n{code_b}\n</div>\n");
+    let replaced = format!("<div>\n<p>Added</p>\n{code_b}\n{fold_b}\n{code_a}\n{fold_a}\n</div>\n");
+    let slot_of = |e: &Editor, needle: &str| {
+        let texts = e.doc.raw_texts(&top(0)).expect("raw HTML texts");
+        let slot = texts
+            .in_order()
+            .find(|(_, s)| s.flat.text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} not found"))
+            .0;
+        marklore_core::Document::raw_html_path(&top(0), slot)
+    };
+
+    in_note(&initial, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let ca = slot_of(e, "fn a()");
+            let cb = slot_of(e, "def b()");
+            assert!(e.set_code_open(&ca, true));
+            assert!(e.set_code_wrapped(&ca, false));
+            assert!(e.doc.toggle_html_details(&top(0), 0, false));
+            assert!(!e.doc.toggle_html_details(&top(0), 1, true));
+            assert!(e.is_code_open(&ca) && !e.is_code_wrapped(&ca));
+            assert!(!e.is_code_open(&cb) && e.is_code_wrapped(&cb));
+
+            // 1. Select all inside raw HTML, paste with parts reordered.
+            e.open_raw_block(top(0), w, cx);
+            e.select_all(&SelectAll, w, cx);
+            e.paste_text_with_mode(&replaced, true, cx);
+            e.close_raw_block_quiet();
+            let ca2 = slot_of(e, "fn a()");
+            let cb2 = slot_of(e, "def b()");
+            assert!(e.is_code_open(&ca2) && !e.is_code_wrapped(&ca2));
+            assert!(!e.is_code_open(&cb2) && e.is_code_wrapped(&cb2));
+            assert!(!e.doc.html_details_is_open(&top(0), 0, true));
+            assert!(e.doc.html_details_is_open(&top(0), 1, false));
+
+            // Undo & redo of select-all paste.
+            e.undo(&Undo, w, cx);
+            let ca_u = slot_of(e, "fn a()");
+            let cb_u = slot_of(e, "def b()");
+            assert!(e.is_code_open(&ca_u) && !e.is_code_wrapped(&ca_u));
+            assert!(!e.is_code_open(&cb_u) && e.is_code_wrapped(&cb_u));
+            assert!(e.doc.html_details_is_open(&top(0), 0, false));
+            assert!(!e.doc.html_details_is_open(&top(0), 1, true));
+
+            e.redo(&Redo, w, cx);
+            let ca_r = slot_of(e, "fn a()");
+            let cb_r = slot_of(e, "def b()");
+            assert!(e.is_code_open(&ca_r) && !e.is_code_wrapped(&ca_r));
+            assert!(!e.is_code_open(&cb_r) && e.is_code_wrapped(&cb_r));
+            assert!(!e.doc.html_details_is_open(&top(0), 0, true));
+            assert!(e.doc.html_details_is_open(&top(0), 1, false));
+
+            // 2. Type over a selection inside the open raw HTML block.
+            e.open_raw_block(top(0), w, cx);
+            let src = e.doc.flat(&top(0)).unwrap().text;
+            let pos = src.find("Added").expect("Added text");
+            e.move_to(Caret { path: top(0), at: pos }, false, cx);
+            e.move_to(Caret { path: top(0), at: pos + "Added".len() }, true, cx);
+            e.replace_text_in_range(None, "Changed", w, cx);
+            e.close_raw_block_quiet();
+            let ca_t = slot_of(e, "fn a()");
+            let cb_t = slot_of(e, "def b()");
+            assert!(e.is_code_open(&ca_t) && !e.is_code_wrapped(&ca_t));
+            assert!(!e.is_code_open(&cb_t) && e.is_code_wrapped(&cb_t));
+            assert!(!e.doc.html_details_is_open(&top(0), 0, true));
+            assert!(e.doc.html_details_is_open(&top(0), 1, false));
+
+            e.undo(&Undo, w, cx);
+            assert!(e.doc.save().contains("Added"));
+            let ca_tu = slot_of(e, "fn a()");
+            assert!(e.is_code_open(&ca_tu) && !e.is_code_wrapped(&ca_tu));
+            assert!(!e.doc.html_details_is_open(&top(0), 0, true));
+            assert!(e.doc.html_details_is_open(&top(0), 1, false));
+
+            e.redo(&Redo, w, cx);
+            assert!(e.doc.save().contains("Changed"));
+            let ca_tr = slot_of(e, "fn a()");
+            assert!(e.is_code_open(&ca_tr) && !e.is_code_wrapped(&ca_tr));
+            assert!(!e.doc.html_details_is_open(&top(0), 0, true));
+            assert!(e.doc.html_details_is_open(&top(0), 1, false));
         }));
     });
 }

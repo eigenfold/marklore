@@ -35,6 +35,49 @@ use crate::tabs::{Tab, TabId};
 use crate::textblock::TextStyle;
 use crate::shell_style::{radius, start as css};
 
+/// Captured before the native picker, carried by the save even if it waits.
+#[derive(Default)]
+pub(crate) struct SaveAsFocus {
+    focused: Option<gpui::WeakFocusHandle>,
+    title: Option<gpui::EntityId>,
+}
+
+impl SaveAsFocus {
+    pub(crate) fn capture(shell: &Shell, id: gpui::EntityId, window: &Window, cx: &App) -> Self {
+        let Some(ed) = shell.editor().filter(|ed| ed.entity_id() == id) else {
+            return Self::default();
+        };
+        Self {
+            focused: window.focused(cx).map(|f| f.downgrade()),
+            title: ed.read(cx).title_edit()
+                .filter(|f| f.input().read(cx).is_focused(window))
+                .map(|f| f.input().entity_id()),
+        }
+    }
+
+    pub(crate) fn restore(&self, shell: &mut Shell, id: gpui::EntityId, window: &mut Window, cx: &mut Context<Shell>) {
+        let Some(ed) = shell.editor().filter(|ed| ed.entity_id() == id) else { return };
+        if shell.shell_busy(cx) || !shell.accepting_input() { return; }
+        // What has the keyboard on screen keeps it: the person may have gone there meanwhile.
+        if window.focused(cx).is_some_and(|now| now != shell.focus && now.is_rendered(window)) { return; }
+        if let Some(field) = ed.read(cx).title_edit()
+            && !field.renaming()
+            && self.title == Some(field.input().entity_id())
+        {
+            window.focus(&gpui::Focusable::focus_handle(field.input().read(cx), cx), cx);
+            return;
+        }
+        if self.title.is_none()
+            && let Some(handle) = self.focused.as_ref().and_then(|h| h.upgrade())
+            && handle.is_rendered(window)
+        {
+            window.focus(&handle, cx);
+        } else {
+            shell.restore_focus(window, cx);
+        }
+    }
+}
+
 /// Where the wish to open something comes from: it decides the place of a new tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Opener {
@@ -1223,6 +1266,7 @@ impl Shell {
         if !self.tree_queue.begin_pick(id) {
             return self.abort_save_close(false, after.is_some(), window, cx);
         }
+        let focus = SaveAsFocus::capture(self, id, window, cx);
         let req = self.save_as_request(ix, cx);
         if after.is_some() {
             self.set_save_close_active(true);
@@ -1234,9 +1278,9 @@ impl Shell {
             }
             let (Some(ix), Some(chosen)) = (s.index_of(id), chosen) else {
                 s.cancel_save_close(after.is_some());
-                return s.restore_focus(w, cx);
+                return focus.restore(s, id, w, cx);
             };
-            s.enqueue_save_as_to(ix, &chosen, overwrite, after, w, cx);
+            s.save_as_picked(ix, &chosen, overwrite, after, focus, w, cx);
             cx.notify();
         });
     }
@@ -1252,7 +1296,6 @@ impl Shell {
         wrote_disk: bool,
         saved_id: Option<marklore_core::treeops::FileIdentity>,
         after: Option<crate::shell::AfterClose>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(usize, bool)> {
         let cur_ix = self.index_of(editor_id)?;
@@ -1292,11 +1335,7 @@ impl Shell {
         self.tabs[cur_ix].path = target.clone();
         self.tabs[cur_ix].untitled = false;
         self.tabs[cur_ix].invalidate_index_heading();
-        let switched_diff = ed.update(cx, |e, cx| {
-            if after.is_some() {
-                e.commit_pending_edits(window, cx);
-            }
-            let was_diff = e.is_diff();
+        ed.update(cx, |e, cx| {
             e.set_file_path_with_root(target.clone(), root.clone(), cx);
             if target != old_path {
                 // A copy of an index page: the pages stay the index's own.
@@ -1305,16 +1344,11 @@ impl Shell {
                     ix.on_document_replaced();
                 }
             }
-            let switched = was_diff != e.is_diff();
             e.apply_save_result(&text, wrote_disk.then_some(saved_id.clone()), cx);
-            switched
         });
         self.follow_new_target(cur_ix, was_shown, cx);
         self.tabs[cur_ix].sync_index_heading(cx);
         self.attach_missing_library_index(&ed, cx);
-        if switched_diff && after.is_none() {
-            self.restore_focus(window, cx);
-        }
         self.disk.forget(editor_id);
         notify_created(self, &target, folder, &root, &text, cx);
         self.follow_active_tree(cx);

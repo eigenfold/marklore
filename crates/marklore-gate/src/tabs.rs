@@ -163,8 +163,7 @@ impl Tab {
     pub(crate) fn open_draft_text(&self, cx: &App) -> Option<String> {
         match &self.body {
             TabBody::Editor(ed) => {
-                let e = ed.read(cx);
-                e.has_changes().then(|| e.file_text())
+                ed.read(cx).open_page_draft()
             }
             TabBody::Lazy(st) => (!self.untitled && !st.generated)
                 .then(|| st.file_draft.as_ref().filter(|fd| fd.text != fd.base).map(|fd| fd.text.clone()))

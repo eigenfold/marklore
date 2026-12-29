@@ -422,7 +422,7 @@ fn name_box(id: &'static str, after_icon: bool, p: &Palette) -> gpui::Stateful<g
 pub(super) fn render_unlisted_title(this_ed: &Editor, cx: &App) -> Option<AnyElement> {
     let te = this_ed
         .title_edit()
-        .filter(|te| !te.listed || !this_ed.is_index_view())?;
+        .filter(|te| !te.listed() || !this_ed.is_index_view())?;
     let p = theme::palette();
     let ui = crate::shell_style::ui_scale();
     let insets = this_ed.chrome_insets.get();
@@ -440,7 +440,7 @@ pub(super) fn render_unlisted_title(this_ed: &Editor, cx: &App) -> Option<AnyEle
             .text_size(px(ui.sm.size))
             .line_height(px(ui.sm.line_height))
             .text_color(p.muted)
-            .child(name_box("ix-unlisted-title-box", true, p).child(te.input.clone()))
+            .child(name_box("ix-unlisted-title-box", true, p).child(te.input().clone()))
             .child(div().flex_1().min_w_0().child(actions::unlisted_title_message(this_ed, te)))
             .into_any_element(),
     )
@@ -763,7 +763,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .title_edit()
         .filter(|t| t.is_in_row(&row.ix_id))
     {
-        name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input.clone()).into_any_element()
+        name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input().clone()).into_any_element()
     } else {
         let allow_link_hover = !row.missing && !ix.mode_is_edit;
         let find_hits = row

@@ -424,19 +424,20 @@ pub(crate) mod suite {
         assert!(!TreeOpJob::SaveNote {
             editor_id: ed_id,
             rename_heading: false,
-            after: SaveAfter::SaveAsClose(None),
+            after: SaveAfter::SaveAsClose(None, Default::default()),
             report: None,
         }
         .is_save_close());
         assert!(TreeOpJob::SaveNote {
             editor_id: ed_id,
             rename_heading: false,
-            after: SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window)),
+            after: SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window), Default::default()),
             report: None,
         }
         .is_save_close());
         assert!(!TreeOpJob::SaveAsOther {
             editor_id: ed_id,
+            focus: Default::default(),
             target: PathBuf::from("a.md"),
             folder: PathBuf::from("."),
             root: None,
@@ -447,6 +448,7 @@ pub(crate) mod suite {
         .is_save_close());
         assert!(TreeOpJob::SaveAsOther {
             editor_id: ed_id,
+            focus: Default::default(),
             target: PathBuf::from("a.md"),
             folder: PathBuf::from("."),
             root: None,
@@ -643,11 +645,11 @@ pub(crate) mod suite {
     #[test]
     fn save_after_is_closing_matches_closing_save_paths() {
         assert!(!SaveAfter::None.is_closing());
-        assert!(!SaveAfter::SaveAsClose(None).is_closing());
+        assert!(!SaveAfter::SaveAsClose(None, Default::default()).is_closing());
         assert!(SaveAfter::ConfirmClose(crate::shell::AfterClose::Tab).is_closing());
         assert!(SaveAfter::ConfirmClose(crate::shell::AfterClose::Window).is_closing());
-        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Tab)).is_closing());
-        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window)).is_closing());
+        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Tab), Default::default()).is_closing());
+        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window), Default::default()).is_closing());
     }
 
     #[test]
@@ -1595,6 +1597,7 @@ pub(crate) mod suite {
         let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
             &dir, scope, &plan, true, &drafts, &backups, None,
         ).unwrap() else { panic!("unchanged plan") };
+        assert_eq!(outcome.rename, Some(treeops::RenameEffect::Failed));
         assert_eq!(outcome.failed, ["New.md"]);
         assert!(outcome.undo.is_none());
 
@@ -3668,6 +3671,45 @@ pub(crate) mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_queued_rename_cannot_take_a_replacement_after_a_link_question() {
+        let _guard = tree_write_test_guard();
+        let root = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-queued-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("Sub");
+        std::fs::create_dir_all(&dest).unwrap();
+        let source = root.join("Alpha.md");
+        std::fs::write(&source, "# Alpha\n").unwrap();
+        std::fs::write(root.join("Move.md"), "# Move\n").unwrap();
+        std::fs::write(root.join("Link.md"), "[Move](Move.md)\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx, root.join("settings.json"), Some(vec![root.clone()]), false,
+        );
+        shell.update(&mut cx, |s, w, cx| s.confirm_move(&root.join("Move.md"), &dest, w, cx)).unwrap();
+        cx.run_until_parked();
+        shell.update(&mut cx, |s, w, cx| {
+            assert!(matches!(s.tree_dialog, Some(TreeDialog::AskLinks { kind: AskLinksKind::Move, .. })));
+            let job = TreeOpJob::plan_rename(source.clone(), "Beta".into(), "Alpha".into(), None, cx);
+            enqueue_tree_op(s, job, w, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        std::fs::rename(&source, root.join("Held.md")).unwrap();
+        std::fs::write(&source, "# Someone else\n").unwrap();
+        shell.update(&mut cx, |s, w, cx| s.close_tree_dialog(w, cx)).unwrap();
+        cx.run_until_parked();
+        shell.update(&mut cx, |s, _, _| {
+            assert!(!s.tree_ops_busy() && s.tree_dialog.is_none());
+            assert_eq!(s.toast.as_ref().unwrap().message, t("源文件已被修改或替换，请重试"));
+        }).unwrap();
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "# Someone else\n");
+        assert_eq!(std::fs::read_to_string(root.join("Held.md")).unwrap(), "# Alpha\n");
+        assert!(!root.join("Beta.md").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn lazy_file_draft_participates_in_rename_move_trash_and_link_rewrite() {
         let _guard = tree_write_test_guard();
         let dir = marklore_core::paths::canonical_temp_dir()
@@ -3738,14 +3780,9 @@ pub(crate) mod suite {
             .update(&mut cx, |s, w, cx| {
                 enqueue_tree_op(
                     s,
-                    TreeOpJob::PlanRename {
-                        root: lib.clone(),
-                        folder: lib.clone(),
-                        old_name: "target.md".into(),
-                        typed: "Renamed".into(),
-                        shown: "Target".into(),
-                        origin: None,
-                    },
+                    TreeOpJob::plan_rename(
+                        target.clone(), "Renamed".into(), "Target".into(), None, cx,
+                    ),
                     w,
                     cx,
                 );

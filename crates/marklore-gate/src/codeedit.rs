@@ -145,12 +145,15 @@ impl Editor {
     }
 
     pub(crate) fn set_code_open(&mut self, path: &TextPath, open: bool) -> bool {
-        let Some(key) = self.doc.code_key(path) else {
-            return false;
-        };
         let changed = if open {
+            let Some(key) = self.doc.ensure_code_key(path) else {
+                return false;
+            };
             self.modes.folds.code_open.insert(key)
         } else {
+            let Some(key) = self.doc.code_key(path) else {
+                return false;
+            };
             self.modes.folds.code_open.remove(&key)
         };
         if changed {
@@ -165,12 +168,15 @@ impl Editor {
     }
 
     pub(crate) fn set_code_wrapped(&mut self, path: &TextPath, wrapped: bool) -> bool {
-        let Some(key) = self.doc.code_key(path) else {
-            return false;
-        };
         let changed = if wrapped {
+            let Some(key) = self.doc.code_key(path) else {
+                return false;
+            };
             self.modes.folds.code_unwrapped.remove(&key)
         } else {
+            let Some(key) = self.doc.ensure_code_key(path) else {
+                return false;
+            };
             self.modes.folds.code_unwrapped.insert(key)
         };
         if changed {

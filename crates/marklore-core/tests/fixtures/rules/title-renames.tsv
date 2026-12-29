@@ -1,0 +1,5 @@
+case	source	heading	typed	blocked_backup	file_after	heading_after	applied
+clean	Alpha.md	Alpha	Beta	-	Beta.md	Beta	yes
+title-backup	New.md	Old	New	New.md	New.md	Old	no
+moved-title-backup	Alpha.md	Alpha	Beta	Beta.md	Beta.md	Alpha	no
+link-backup	Alpha.md	Alpha	Beta	Linker.md	Beta.md	Beta	yes

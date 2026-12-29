@@ -490,9 +490,9 @@ pub struct FoldState {
     /// fold state in the same step (e.g. Fold All), so the moving clip keeps
     /// drawing what was visible inside until the motion ends.
     clip_folded: HashMap<String, Rc<HashSet<String>>>,
-    pub(crate) code_open: HashSet<(marklore_core::BlockId, Option<usize>)>,
+    pub(crate) code_open: HashSet<marklore_core::BlockId>,
     /// The code blocks whose long lines run on instead of wrapping.
-    pub(crate) code_unwrapped: HashSet<(marklore_core::BlockId, Option<usize>)>,
+    pub(crate) code_unwrapped: HashSet<marklore_core::BlockId>,
 }
 
 impl FoldState {
@@ -765,7 +765,7 @@ impl Editor {
         if let Some(cb) = self.code_shown_at_cached(&code_path)
             && crate::rawdraw::codetoolbar::foldable_code_lines(editable_note_code, cb.params(), cb.text()).is_some()
         {
-            if let Some(key) = self.doc.code_key(&code_path)
+            if let Some(key) = self.doc.ensure_code_key(&code_path)
                 && self.modes.folds.code_open.insert(key)
             {
                 remeasure_block = true;

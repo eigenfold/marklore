@@ -273,9 +273,9 @@ impl Editor {
         let Some(ready) = prepared.take().filter(|p| p.doc_rev == self.doc_rev()) else {
             return false;
         };
-        let open = self.doc.open_raw_block();
+        let open = self.doc.open_raw_block_id();
         self.doc = ready.doc;
-        self.doc.set_open_raw_block(open);
+        self.doc.set_open_raw_block_id(open);
         self.caret = ready.caret;
         true
     }
@@ -646,5 +646,46 @@ mod tests {
             assert!(!placed.steps.is_empty(), "table escaped top-level for {src:?}");
             assert!(doc.table_cells(&placed).is_some());
         }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn commit_prepared_table_paste_keeps_open_raw_block_by_id_after_shift() {
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::editor::state_tests::test_style();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(
+                "TablePaste.md".into(),
+                "Top\n\n<div>raw</div>\n\n<div>raw</div>\n".into(),
+                None,
+                style,
+                "test",
+                18,
+                std::path::PathBuf::new(),
+                cx,
+            )
+        });
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                e.open_raw_block(TextPath::top(1), w, cx);
+                let raw_id = e.doc.open_raw_block_id();
+                assert!(raw_id.is_some());
+                let mut shifted = e.doc.clone();
+                let tbl = marklore_core::Block::raw(
+                    marklore_core::table::NEW_TABLE,
+                    marklore_core::RawKind::Table,
+                );
+                shifted.blocks.insert(0, Entry::new(tbl, None));
+                let mut prepared = Some(PreparedTablePaste {
+                    doc: shifted,
+                    caret: Caret { path: TextPath { block: 0, steps: vec![], cell: Some((0, 0)) }, at: 0 },
+                    doc_rev: e.doc_rev(),
+                });
+                assert!(e.commit_prepared_table_paste(&mut prepared));
+                assert_eq!(e.doc.open_raw_block_id(), raw_id);
+                assert_eq!(e.doc.open_raw_block(), Some(TextPath::top(2)));
+            });
+        });
     }
 }
