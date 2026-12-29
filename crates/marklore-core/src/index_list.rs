@@ -15,7 +15,7 @@ use pulldown_cmark::{Event, LinkType, Parser, Tag};
 
 use crate::codeblock::column_after;
 use crate::linktarget::{InlineAddress, LinkTarget, Place as LinkPlace, destination_span};
-use crate::properties::{behind_front, lines_from, split_front};
+use crate::properties::{behind_front, line_ranges, split_front};
 use crate::treeops::{self, DestKind, DestMatch, InlineSpan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -921,9 +921,13 @@ fn split_item_prefix(before_link: &str) -> (&str, &str, &str) {
 
 pub fn scan_index(text: &str) -> IndexScan {
     let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
-    let lines: Vec<IndexLine> = lines_from(text, bom.len())
-        .into_iter()
-        .map(|(start, line, eol)| IndexLine { text: line.to_string(), eol: eol.to_string(), start })
+    let body = &text[bom.len()..];
+    let lines: Vec<IndexLine> = line_ranges(body)
+        .map(|(range, next)| IndexLine {
+            start: bom.len() + range.start,
+            eol: body[range.end..next].to_string(),
+            text: body[range].to_string(),
+        })
         .collect();
     let parsed = parse_page(text, true, false);
     let mut skip = vec![false; lines.len()];
@@ -1350,8 +1354,8 @@ fn finish(scan: &IndexScan, mut lines: Vec<LineBuf>, line: Option<usize>) -> Opt
     }
     let mut text = String::from(scan.bom);
     for l in &lines {
-        text.push_str(&l.text);
-        text.push_str(&l.eol);
+        treeops::append_fragment(&mut text, &l.text);
+        treeops::append_fragment(&mut text, &l.eol);
     }
     let change = difference(&scan.source, &text)?;
     Some(IndexEdit { text, change, line })
@@ -1633,12 +1637,11 @@ pub fn note_excerpt(text: &str, title: &str) -> String {
     };
     let mut heading: Option<String> = None;
 
-    for (start, raw, _) in lines_from(body, 0) {
-        let end = start + raw.len();
-        if skipped.iter().any(|r| start < r.end && end > r.start) {
+    for (range, _) in line_ranges(body) {
+        if skipped.iter().any(|r| range.start < r.end && range.end > r.start) {
             continue;
         }
-        let line = raw.trim();
+        let line = body[range].trim();
         if line.is_empty() || line.starts_with("<!--") {
             continue;
         }

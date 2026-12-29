@@ -159,29 +159,10 @@ pub struct AppliedDraftPatch {
 }
 
 pub(super) fn split_line_byte_ranges(s: &str) -> Vec<(usize, usize)> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            let end = if bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + 1 };
-            out.push((start, end));
-            start = end;
-            i = end;
-        } else if bytes[i] == b'\n' {
-            let end = i + 1;
-            out.push((start, end));
-            start = end;
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    if start < bytes.len() {
-        out.push((start, bytes.len()));
-    }
-    out
+    crate::properties::line_ranges(s)
+        .filter(|(line, _)| line.start < s.len())
+        .map(|(line, next)| (line.start, next))
+        .collect()
 }
 
 pub(super) fn trim_hunk_edit(
@@ -435,53 +416,44 @@ pub(super) fn diff_text_edits_with_dests(
 
     let a_mid = &a_lines[lo..a_hi];
     let b_mid = &b_lines[lo..b_hi];
-    let a_byte_lo = if lo < a_lines.len() { a_lines[lo].0 } else { old.len() };
     let a_byte_hi = if a_hi < a_lines.len() { a_lines[a_hi].0 } else { old.len() };
-    let b_byte_lo = if lo < b_lines.len() { b_lines[lo].0 } else { new.len() };
     let b_byte_hi = if b_hi < b_lines.len() { b_lines[b_hi].0 } else { new.len() };
-
-    if a_mid.is_empty() || b_mid.is_empty() || a_mid.len().saturating_mul(b_mid.len()) > 250_000 {
-        let mut edits = Vec::new();
-        push_refined_hunk_edits(
-            old,
-            new,
-            a_byte_lo,
-            a_byte_hi,
-            b_byte_lo,
-            b_byte_hi,
-            old_dests,
-            new_dests,
-            &mut edits,
-        );
-        return edits;
-    }
 
     let m = a_mid.len();
     let n = b_mid.len();
-    let stride = n + 1;
-    let mut dp = vec![0u32; (m + 1) * stride];
-    for i in (0..m).rev() {
-        let a_s = &old[a_mid[i].0..a_mid[i].1];
-        for j in (0..n).rev() {
-            dp[i * stride + j] = if a_s == &new[b_mid[j].0..b_mid[j].1] {
-                dp[(i + 1) * stride + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-            };
+    let mut matches = Vec::new();
+    if m.saturating_mul(n) > 250_000 {
+        // Too large for the table: far apart changes still keep the lines between them.
+        let a: Vec<&str> = a_mid.iter().map(|&(start, end)| &old[start..end]).collect();
+        let b: Vec<&str> = b_mid.iter().map(|&(start, end)| &new[start..end]).collect();
+        for (from, end, to) in crate::merge::alignment(&a, &b, (m + n).min(1500)).unwrap_or_default() {
+            matches.extend((from..end).zip(to..));
         }
-    }
+    } else if m > 0 && n > 0 {
+        let stride = n + 1;
+        let mut dp = vec![0u32; (m + 1) * stride];
+        for i in (0..m).rev() {
+            let a_s = &old[a_mid[i].0..a_mid[i].1];
+            for j in (0..n).rev() {
+                dp[i * stride + j] = if a_s == &new[b_mid[j].0..b_mid[j].1] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
 
-    let mut matches: Vec<(usize, usize)> = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < m && j < n {
-        if old[a_mid[i].0..a_mid[i].1] == new[b_mid[j].0..b_mid[j].1] {
-            matches.push((i, j));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            i += 1;
-        } else {
-            j += 1;
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old[a_mid[i].0..a_mid[i].1] == new[b_mid[j].0..b_mid[j].1] {
+                matches.push((i, j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
         }
     }
     matches.push((m, n));
@@ -672,6 +644,8 @@ pub struct OpOutcome {
     /// Files left as they were (their backup or rewrite failed), by name
     /// (Electron's `failed`).
     pub failed: Vec<String>,
+    /// Files whose links could not be checked (unopenable or invalid UTF-8).
+    pub unchecked: Vec<String>,
     /// Read right after the moves committed: how their sources match paths
     /// spelled with other letter case (`CaseTwins`).
     pub case_twins: CaseTwins,
@@ -1298,6 +1272,7 @@ pub(crate) fn create_file_atomic_no_replace_with_id_locked(
     dest: &Path,
     bytes: &[u8],
 ) -> std::io::Result<FileIdentity> {
+    library::decode_note_str(bytes)?;
     dest.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| std::io::Error::other("invalid destination parent"))?;
@@ -2567,21 +2542,11 @@ fn rewrite_file_from_read(
     (before, expected_id, held): (Vec<u8>, FileIdentity, HeldFile),
     mut change: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<(FileRewriteRecord, Vec<u8>, Vec<u8>)>, String> {
-    let (text, bom) = decode_tree_text(&before)?;
-    let Some(updated) = change(&text).filter(|updated| *updated != text) else {
+    let text = library::decode_note_str(&before).map_err(|e| e.to_string())?;
+    let Some(updated) = change(text).filter(|updated| updated != text) else {
         return Ok(None);
     };
-    write_rewritten_text_bytes(file, backups, &before, &expected_id, &held, bom, &updated)
-}
-
-pub(super) fn encode_tree_text(bom: &[u8], final_text: &str) -> Vec<u8> {
-    let mut after = bom.to_vec();
-    if bom == [0xff, 0xfe] {
-        after.extend(final_text.encode_utf16().flat_map(u16::to_le_bytes));
-    } else {
-        after.extend_from_slice(final_text.as_bytes());
-    }
-    after
+    write_rewritten_text_bytes(file, backups, &before, &expected_id, &held, &updated)
 }
 
 pub(super) fn write_rewritten_text_bytes(
@@ -2590,10 +2555,10 @@ pub(super) fn write_rewritten_text_bytes(
     before: &[u8],
     expected_id: &FileIdentity,
     held: &HeldFile,
-    bom: &[u8],
     final_text: &str,
 ) -> Result<Option<(FileRewriteRecord, Vec<u8>, Vec<u8>)>, String> {
-    let after = encode_tree_text(bom, final_text);
+    library::decode_note_str(final_text.as_bytes()).map_err(|e| e.to_string())?;
+    let after = final_text.as_bytes().to_vec();
     let (backup, after_id) = replace_file(file, before, expected_id, held, &after, backups)?;
     Ok(Some((
         FileRewriteRecord {
@@ -2610,28 +2575,19 @@ pub(super) fn write_rewritten_text_bytes(
     )))
 }
 
-pub(super) fn decode_tree_text(bytes: &[u8]) -> Result<(String, &[u8]), String> {
-    let unsupported = || t("不支持二进制文件或 UTF-16BE，请转换为 UTF-8").to_string();
-    if let Some(body) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        let units = body.chunks_exact(2);
-        if !units.remainder().is_empty() {
-            return Err(unsupported());
-        }
-        let units: Vec<_> = units.map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        return String::from_utf16(&units).map(|text| (text, &bytes[..2])).map_err(|_| unsupported());
+pub(super) fn push_unchecked(unchecked: &mut Vec<PathBuf>, file: &Path) {
+    if !unchecked.iter().any(|path| path == file) {
+        unchecked.push(file.to_path_buf());
     }
-    if bytes.contains(&0) {
-        return Err(unsupported());
-    }
-    let bom_len = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
-    let text = std::str::from_utf8(&bytes[bom_len..]).map_err(|_| unsupported())?;
-    Ok((text.to_string(), &bytes[..bom_len]))
 }
 
-pub fn read_tree_text(file: &Path) -> Result<String, String> {
-    let bytes = fs::read(file).map_err(|e| e.to_string())?;
-    let (text, _) = decode_tree_text(&bytes)?;
-    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+/// Library-relative labels for files we could not inspect.
+pub fn unchecked_names(root: &Path, files: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<_> = files.iter().map(|path| {
+        crate::paths::display_path(path.strip_prefix(root).unwrap_or(path))
+    }).collect();
+    names.sort_by(|a, b| library::name_order(a, b));
+    names
 }
 
 /// After a rename or move every file is rewritten on its own: one that fails
@@ -2702,7 +2658,7 @@ pub fn edit_tree_index(
         edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase()))
     })
     .map(|write| write.map(|(record, before, after)| {
-        let text = String::from_utf8(before).ok().zip(String::from_utf8(after).ok());
+        let text = library::decode_note_bytes(before).ok().zip(library::decode_note_bytes(after).ok());
         (record.path, text)
     }))
 }
@@ -3619,7 +3575,7 @@ mod tests {
         let file = dir.join("Note.md");
         fs::write(&file, "See [A](A.md).\n").unwrap();
         let mut writes = Vec::new();
-        upsert_prepared_disk_write(&mut writes, &file, file.clone(), None, true, |t| {
+        upsert_prepared_disk_write(&mut writes, &file, file.clone(), None, true, &mut Vec::new(), |t| {
             Some(t.replace("A.md", "B.md"))
         })
         .unwrap();

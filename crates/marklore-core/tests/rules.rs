@@ -706,3 +706,110 @@ fn line_ends_of_single_edits() {
     treeops::edit_tree_index(&root, &root, "c.md", &after, &none, &backups).unwrap().expect("an entry");
     assert_eq!(read(), "# Index\n\n- [a](a.md)\n- [c](c.md)\r\n- [b](b.md)\r\nend\n");
 }
+
+#[test]
+fn note_encoding() {
+    let dir = fresh("rule-note-encoding");
+    let (root, backups) = (dir.join("lib"), dir.join("backups"));
+    fs::create_dir(&root).unwrap();
+    let samples = include!("fixtures/rules/note-bytes.rs");
+    let opts = export_multi::MultiExportOptions {
+        title: "x".to_string(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![root.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    let mut bad_names = Vec::new();
+    for (name, bytes, expected) in samples {
+        let p = root.join(name);
+        fs::write(&p, bytes).unwrap();
+        let capped = library::read_text_capped(&p).ok();
+        let note = library::read_note(&root, &p).ok();
+        let head = library::read_text_head(&p, 1024).ok();
+        let export_plan = export_multi::MultiExportPlan {
+            note_count: 1,
+            items: vec![export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(p.clone()),
+                title: name.to_string(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: bytes.len() as u64,
+            })],
+            ..Default::default()
+        };
+        let exported = export_multi::export_multi_html_document_with_assets(
+            &export_plan,
+            &HashMap::new(),
+            &opts,
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        );
+        let rewritten = treeops::rewrite_note(&p, &backups, |t| Some(format!("{t}x")));
+        match expected {
+            Some((want, _, _)) => {
+                assert_eq!(capped.as_deref(), Some(*want), "{name} capped");
+                assert_eq!(note.as_deref(), Some(*want), "{name} read_note");
+                assert_eq!(head.as_deref(), Some(*want), "{name} head");
+                assert!(rewritten.is_ok(), "{name} rewrite_note");
+                assert!(exported.is_ok(), "{name} export");
+            }
+            None => {
+                bad_names.push((*name).to_string());
+                assert!(capped.is_none(), "{name} capped should refuse");
+                assert!(note.is_none(), "{name} read_note should refuse");
+                assert!(head.is_none(), "{name} head should refuse");
+                assert!(rewritten.is_err(), "{name} rewrite_note should refuse");
+                assert!(exported.is_err(), "{name} export should refuse");
+            }
+        }
+    }
+    // Restore original sample bytes before testing rename unchecked reporting.
+    for (name, bytes, _) in samples {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    fs::write(root.join("Target.md"), "# Target\n").unwrap();
+    fs::write(root.join("asset.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+    let drafts = HashMap::new();
+    let roots = [root.clone()];
+    let scope = treeops::LinkScope { roots: &roots, excluded: &[] };
+    let plan = treeops::plan_library_rename(&root, &root, "Target.md", "Renamed", &drafts, scope).unwrap();
+    assert!(plan.affected.is_empty(), "preview stays silent on unreadable files");
+    let treeops::CommitRenameOutcome::Committed(out) =
+        treeops::execute_library_rename(&root, scope, &plan, true, &drafts, &backups, None).unwrap()
+    else {
+        panic!("expected committed rename");
+    };
+    bad_names.sort_by(|a, b| library::name_order(a, b));
+    assert_eq!(out.unchecked, bad_names);
+
+    // Every save path refuses NUL text before writing anything or creating a backup.
+    let nul_text = "ok\0bad";
+    let clean = root.join("Clean.md");
+    fs::write(&clean, "original\n").unwrap();
+    let save_backups = dir.join("save-backups");
+    let want_msg = marklore_core::i18n::t(library::ERR_NOT_UTF8);
+    assert_eq!(library::save_note(Some(&root), &clean, "original\n", nul_text, &save_backups).unwrap_err(), want_msg);
+    let fresh_note = root.join("Fresh.md");
+    assert_eq!(
+        library::save_new_or_existing_note_with_identity(Some(&root), &fresh_note, nul_text, &save_backups, None).unwrap_err(),
+        want_msg
+    );
+    let clean_id = treeops::file_identity(&clean).unwrap();
+    assert_eq!(
+        library::save_new_or_existing_note_with_identity(Some(&root), &clean, nul_text, &save_backups, Some(&clean_id)).unwrap_err(),
+        want_msg
+    );
+    assert_eq!(treeops::create_file_atomic_no_replace(&fresh_note, nul_text.as_bytes()).unwrap_err().to_string(), want_msg);
+    assert_eq!(treeops::rewrite_note(&clean, &save_backups, |_| Some(nul_text.to_string())).unwrap_err(), want_msg);
+    assert_eq!(fs::read_to_string(&clean).unwrap(), "original\n");
+    assert!(!fresh_note.exists());
+    assert!(!save_backups.exists());
+}

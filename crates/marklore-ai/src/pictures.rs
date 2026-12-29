@@ -218,7 +218,7 @@ fn wanted(images: Option<&Value>, note: &str, count: usize) -> Result<Vec<usize>
 
 pub(crate) fn read_images(access: &Access, args: &Value) -> Result<Vec<Value>> {
     let (note, content) = open_note(access, args)?;
-    let images = note_images(&content.text);
+    let images = note_images(content.prepared.text());
     let wanted = wanted(args.get("images"), &note.name, images.len())?;
     let mut shown = Vec::new();
     let mut skipped = Vec::new();

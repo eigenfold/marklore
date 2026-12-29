@@ -318,18 +318,6 @@ fn debug_bar_enabled() -> bool {
 }
 
 impl Editor {
-    pub fn new(
-        file: PathBuf,
-        style: TextStyle,
-        backend: &'static str,
-        body_size: u16,
-        settings_path: PathBuf,
-        cx: &mut Context<Self>,
-    ) -> Editor {
-        let src = std::fs::read_to_string(&file).unwrap_or_default();
-        Self::from_text(file, src, None, style, backend, body_size, settings_path, cx)
-    }
-
     pub(crate) fn from_text(
         file: PathBuf, src: String, library_root: Option<PathBuf>, style: TextStyle, backend: &'static str,
         body_size: u16, settings_path: PathBuf, cx: &mut Context<Self>,
@@ -2324,7 +2312,7 @@ impl Editor {
     }
 
     pub(crate) fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
-        if let Ok(text) = std::fs::read_to_string(&self.file) {
+        if let Ok(text) = marklore_core::library::read_text_capped(&self.file) {
             self.undo.clear();
             self.apply_document_text(text, false, cx);
         }

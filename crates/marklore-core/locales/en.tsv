@@ -71,6 +71,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 {cause} 临时文件夹未能确认身份，已保留在：{path}	{cause} Could not verify the temporary folder's identity; kept at: {path}
 {client}（后台）	{client} (background)
 {cols} 列 × {rows} 行	{cols} columns × {rows} rows
+{count} 个文件无法读取，未检查也未更新：{names}	{count} file(s) could not be read, checked or updated: {names}
 {count} 个文件未能更新：{names}	{count} file(s) not updated: {names}
 {count} 块	{count} blocks
 {count} 页	{count} pages
@@ -178,7 +179,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 不在笔记库中	not in the library
 不存在	Missing
 不存在的位置 #{frag}	Missing place #{frag}
-不支持二进制文件或 UTF-16BE，请转换为 UTF-8	Binary files and UTF-16BE are not supported; convert to UTF-8
 不支持打开网络路径	Opening network paths is not supported
 不支持此链接协议	Unsupported link protocol
 不支持的图片类型	Unsupported image type

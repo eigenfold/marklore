@@ -106,12 +106,7 @@ impl Server {
                 self.client = if name.is_null() || name == "" || name == false || name == 0 {
                     "unknown".into()
                 } else {
-                    String::from_utf16_lossy(
-                        &js_string(Some(name))
-                            .encode_utf16()
-                            .take(100)
-                            .collect::<Vec<_>>(),
-                    )
+                    crate::anchors::utf16_prefix(&js_string(Some(name)), 100).to_owned()
                 };
                 self.check_root();
                 if self.run.is_none() && self.session.is_none()
@@ -1196,7 +1191,7 @@ mod tests {
         let alpha = json!({"note": "Notes/Projects/Alpha.md"});
         let mut texts = Vec::new();
         let answer = crate::library::Access::by_choice_in_force(&fixture.store, |access| {
-            let read = tools::open_note(access, &alpha).map(|(_, content)| content.text);
+            let read = tools::open_note(access, &alpha).map(|(_, content)| content.prepared.into_text());
             texts.push(read.as_ref().ok().cloned());
             if texts.len() == 1 {
                 // The owner leaves the folder out after the note was read.
@@ -1213,7 +1208,7 @@ mod tests {
         let mut rounds = 0;
         let answer = crate::library::Access::by_choice_in_force(&fixture.store, |access| {
             rounds += 1;
-            let read = tools::open_note(access, &alpha).map(|(_, content)| content.text);
+            let read = tools::open_note(access, &alpha).map(|(_, content)| content.prepared.into_text());
             if rounds == 1 {
                 fixture.store.write_access(&json!({"libraries": [{"path": fixture.notes}]}))?;
             }
@@ -1346,7 +1341,7 @@ mod tests {
         assert!(access.content(&note).is_err());
         assert!(access.locate("Notes/Plan.md", true).is_err());
         let fresh = crate::library::Access::load(&fixture.store)?;
-        assert_eq!(fresh.content(&fresh.locate("Notes/Plan.md", true)?)?.text, "impostor\n");
+        assert_eq!(fresh.content(&fresh.locate("Notes/Plan.md", true)?)?.prepared.text(), "impostor\n");
         Ok(())
     }
 

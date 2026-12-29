@@ -231,14 +231,47 @@ pub fn resolve(root: &Path, relative: &Path) -> io::Result<PathBuf> {
 /// `desktop/files.mjs:52`; the gate keeps the text native and can hold more).
 pub const MAX_NOTE_BYTES: u64 = 128 * 1024 * 1024;
 pub const ERR_FILE_TOO_LARGE: &str = "文件过大（上限 128 MB）"; // i18n-key
+pub const ERR_NOT_UTF8: &str = "文件不是 UTF-8 文本"; // i18n-key
 
-pub fn read_text_capped(path: &Path) -> io::Result<String> {
-    read_text_capped_limit(path, MAX_NOTE_BYTES)
+fn checked_note<T: AsRef<str>, E>(decoded: Result<T, E>) -> io::Result<T> {
+    decoded.ok().filter(|s| !s.as_ref().as_bytes().contains(&0))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, t(ERR_NOT_UTF8)))
 }
 
-pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String> {
-    let file = File::open(path)?;
-    let meta = file.metadata()?;
+/// Checks that `bytes` is valid UTF-8 with no NUL byte (leading BOM kept).
+pub fn decode_note_str(bytes: &[u8]) -> io::Result<&str> {
+    checked_note(std::str::from_utf8(bytes))
+}
+
+/// Owned counterpart of [`decode_note_str`].
+pub fn decode_note_bytes(bytes: Vec<u8>) -> io::Result<String> {
+    checked_note(String::from_utf8(bytes))
+}
+
+/// Keep lookahead in the buffer for the next, larger prefix. A partial
+/// character may be omitted only after seeing its complete valid encoding.
+fn read_prefix(file: &mut File, buf: &mut Vec<u8>, limit: u64) -> io::Result<(String, bool)> {
+    Read::by_ref(file).take(limit.saturating_add(1) - buf.len() as u64).read_to_end(buf)?;
+    if buf.len() as u64 <= limit {
+        return decode_note_bytes(std::mem::take(buf)).map(|s| (s, false));
+    }
+    let end = limit as usize;
+    let mut visible = end;
+    if let Err(e) = std::str::from_utf8(&buf[..end])
+        && e.error_len().is_none()
+    {
+        visible = e.valid_up_to();
+        while std::str::from_utf8(&buf[visible..]).is_err_and(|e| e.error_len().is_none()) {
+            if Read::by_ref(file).take(1).read_to_end(buf)? == 0 {
+                break;
+            }
+        }
+        decode_note_str(&buf[visible..])?;
+    }
+    Ok((decode_note_str(&buf[..visible])?.to_owned(), true))
+}
+
+pub fn read_open_text_capped(file: File, meta: &fs::Metadata, max_bytes: u64) -> io::Result<String> {
     if !meta.is_file() || meta.len() > max_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidData, t(ERR_FILE_TOO_LARGE)));
     }
@@ -247,8 +280,24 @@ pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String>
     if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(io::ErrorKind::InvalidData, t("文件过大")));
     }
-    String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, t("文件不是 UTF-8 文本")))
+    decode_note_bytes(bytes)
+}
+
+pub fn read_text_capped(path: &Path) -> io::Result<String> {
+    read_text_capped_limit(path, MAX_NOTE_BYTES)
+}
+
+pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    read_open_text_capped(file, &meta, max_bytes)
+}
+
+/// Reads up to `max_bytes` from the start of `path` as valid UTF-8 with no NUL
+/// byte, trimming a partial trailing multi-byte sequence only when truncated.
+pub fn read_text_head(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    read_prefix(&mut file, &mut Vec::new(), max_bytes).map(|(text, _)| text)
 }
 
 pub fn read_note(root: &Path, path: &Path) -> io::Result<String> {
@@ -443,6 +492,7 @@ pub fn save_new_or_existing_note_with_identity(
     backups: &Path,
     overwrite_id: Option<&crate::treeops::FileIdentity>,
 ) -> Result<(Option<PathBuf>, Option<crate::treeops::FileIdentity>), String> {
+    decode_note_str(text.as_bytes()).map_err(|e| e.to_string())?;
     let _lock = crate::treeops::lock_tree_writes();
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
     if let Some(root) = root {
@@ -670,7 +720,7 @@ fn overwrite_existing_note_with_ops(
     }
     let mut current = Vec::with_capacity(handle_meta.len() as usize);
     dst_file.read_to_end(&mut current).map_err(|e| e.to_string())?;
-    let _baseline = String::from_utf8(current.clone())
+    let _baseline = decode_note_str(&current)
         .map_err(|_| tf!("“{name}”不是文本文件，未保存", name => name))?;
     if current == text.as_bytes() {
         return Ok((None, None));
@@ -771,6 +821,7 @@ fn save_note_with_identity_typed_locked_with(
     sleep: impl FnMut(std::time::Duration),
     mut path_identity_op: impl FnMut(&Path) -> io::Result<Option<FileIdentity>>,
 ) -> Result<Option<(PathBuf, Option<crate::treeops::FileIdentity>)>, SaveNoteError> {
+    decode_note_str(text.as_bytes()).map_err(|e| SaveNoteError::Other(e.to_string()))?;
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
     if let Some(root) = root {
         let relative = relative_to_root(root, path).map_err(SaveNoteError::Other)?;
@@ -904,35 +955,27 @@ pub fn folder_page_count(folder: &Path) -> Option<usize> {
     folder_meta(folder, true).0
 }
 
-fn needs_more_for_heading(buf: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(buf);
-    if crate::properties::has_unclosed_front(&text) {
+fn needs_more_for_heading(text: &str) -> bool {
+    if crate::properties::has_unclosed_front(text) {
         return true;
     }
     // The last line may be cut off, and a heading may need the line below it.
-    let lines: Vec<&str> = crate::properties::behind_front(&text).split('\n').collect();
+    let lines = crate::properties::split_lines(crate::properties::behind_front(text));
     let complete = lines.len() - 1;
     let first = lines[..complete].iter().position(|line| !line.trim().is_empty()).unwrap_or(complete);
     first + 1 >= complete
 }
 
-fn read_meta_prefix(file: &mut File) -> io::Result<Vec<u8>> {
+fn read_meta_prefix(file: &mut File) -> io::Result<(String, bool)> {
     let mut buf = Vec::new();
-    let max = META_READ_MAX_BYTES as usize;
-    let mut limit = META_READ_BYTES as usize;
+    let mut limit = META_READ_BYTES;
     loop {
-        let want = limit.saturating_sub(buf.len());
-        if want == 0 {
-            break;
+        let (text, truncated) = read_prefix(file, &mut buf, limit)?;
+        if !truncated || limit == META_READ_MAX_BYTES || !needs_more_for_heading(&text) {
+            return Ok((text, truncated));
         }
-        let before = buf.len();
-        Read::by_ref(file).take(want as u64).read_to_end(&mut buf)?;
-        if buf.len() - before < want || buf.len() >= max || !needs_more_for_heading(&buf) {
-            break;
-        }
-        limit = (limit * 2).min(max);
+        limit = (limit * 2).min(META_READ_MAX_BYTES);
     }
-    Ok(buf)
 }
 
 /// Leading `#` heading of a file, reading in bounded steps from `META_READ_BYTES`
@@ -944,8 +987,7 @@ pub fn file_leading_heading(path: &Path) -> Option<String> {
         return None;
     }
     let mut file = File::open(path).ok()?;
-    let buf = read_meta_prefix(&mut file).ok()?;
-    heading(&String::from_utf8_lossy(&buf))
+    heading(&read_meta_prefix(&mut file).ok()?.0)
 }
 
 /// [`file_leading_heading`] of a file in the library `root` (`None`: of no
@@ -1054,10 +1096,8 @@ pub fn probe_folder_index(folder: &Path) -> Option<(String, usize)> {
 pub fn probe_folder_index_links(folder: &Path) -> Option<((String, usize), Vec<IndexLink>)> {
     let index_path = crate::treeops::find_index_file(folder)?;
     let name = index_path.file_name()?.to_str()?.to_string();
-    let small = fs::metadata(&index_path).is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
-    let links = small
-        .then(|| fs::read_to_string(&index_path).ok())
-        .flatten()
+    let links = read_text_capped_limit(&index_path, LARGE_INDEX_BYTES)
+        .ok()
         .map_or_else(Vec::new, |text| index_links(folder, &index_path, &text));
     Some(((name, missing_links(&links)), links))
 }
@@ -1115,43 +1155,33 @@ fn child_folder_row(
         return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
     };
     let small = file.metadata().is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
-    let mut buf = Vec::new();
     let read = if small {
-        file.read_to_end(&mut buf)
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).and_then(|_| decode_note_bytes(buf))
     } else {
-        read_meta_prefix(&mut file).map(|b| {
-            let n = b.len();
-            buf = b;
-            n
-        })
+        read_meta_prefix(&mut file).map(|(text, _)| text)
     };
-    if read.is_err() {
-        return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
-    }
     // An unlisted folder's heading comes from the start of its index at any
     // size, as [`folder_heading`] reads it, so growing past the large size
     // keeps it (#T331); a listed one's from the whole small index.
-    let start_heading = |bytes: &[u8]| {
-        let end = bytes.len().min(META_READ_MAX_BYTES as usize);
-        heading(&String::from_utf8_lossy(&bytes[..end]))
+    let start_heading = |text: &str| {
+        if text.len() <= META_READ_MAX_BYTES as usize {
+            return heading(text);
+        }
+        heading(&text[..text.floor_char_boundary(META_READ_MAX_BYTES as usize)])
     };
-    match String::from_utf8(buf) {
+    match read {
         Ok(text) if small => {
             let pages = count.then(|| scan_index(&text).entries.len());
             *links = index_links(folder, &index_path, &text);
-            let title = if count { heading(&text) } else { start_heading(text.as_bytes()) };
+            let title = if count { heading(&text) } else { start_heading(&text) };
             (pages, title, Some((name, missing_links(links))))
         }
         Ok(text) => (None, heading(&text), Some((name, 0))),
-        // Not UTF-8: no entries to count or check; a whole one counts its items.
-        Err(e) => {
-            let title = if count && small {
-                heading(&String::from_utf8_lossy(e.as_bytes()))
-            } else {
-                start_heading(e.as_bytes())
-            };
+        // Not valid UTF-8 or contains NUL: no heading, entries or links.
+        Err(_) => {
             let pages = (count && small).then(|| folder_item_count(folder)).flatten();
-            (pages, title, Some((name, 0)))
+            (pages, None, Some((name, 0)))
         }
     }
 }
@@ -1168,12 +1198,9 @@ pub fn folder_meta(folder: &Path, count: bool) -> (Option<usize>, Option<String>
     // `find_index_file` gives only a real file, never a link.
     if let Some(index_path) = crate::treeops::find_index_file(folder) {
         if count {
-            if let Ok(mut file) = File::open(&index_path) {
-                let mut text = String::new();
-                if file.read_to_string(&mut text).is_ok() {
-                    let pages = scan_index(&text).entries.len();
-                    return (Some(pages), heading(&text));
-                }
+            if let Ok(text) = read_text_capped(&index_path) {
+                let pages = scan_index(&text).entries.len();
+                return (Some(pages), heading(&text));
             }
         } else {
             return (None, file_leading_heading(&index_path));
@@ -1272,7 +1299,7 @@ fn list_with_diffs_and_extras_with_meta(
 
     let files: Vec<&str> = pending.iter().filter(|p| !p.is_dir).map(|p| p.name.as_str()).collect();
     let index = find_index_name(&files)
-        .and_then(|name| fs::read_to_string(folder.join(name)).ok().map(|s| (name.to_string(), s)));
+        .and_then(|name| read_text_capped(&folder.join(name)).ok().map(|s| (name.to_string(), s)));
 
     let index_entries = index.as_ref().map_or(Vec::new(), |(_, text)| scan_index(text).entries);
     let names = FolderNames::new(pending.iter().map(|p| p.name.as_str()));
@@ -1310,8 +1337,8 @@ fn list_with_diffs_and_extras_with_meta(
                 listed_folders.insert(item.path.clone());
             }
         } else if !item.diff {
-            if let Ok(buf) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f)) {
-                let text = String::from_utf8_lossy(&buf);
+            if let Ok((text, _)) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f))
+            {
                 label = heading(&text);
                 if !is_index_name(&item.name) && with_excerpt {
                     let front = label.is_none().then(|| crate::treeops::front_title(&text)).flatten();
@@ -2687,6 +2714,30 @@ mod tests {
     }
 
     #[test]
+    fn heading_and_fixed_head_validate_the_character_across_the_boundary() {
+        let path = std::env::temp_dir().join(format!("marklore-head-{}.md", std::process::id()));
+        let mut prefix = b"# Title\n\n".to_vec();
+        prefix.resize(META_READ_BYTES as usize - 1, b' ');
+        for (tail, valid) in [
+            (&b"\xf0"[..], false),
+            (b"\xf0\x9f", false),
+            (b"\xf0\x9f\x98X", false),
+            (b"\xf0\x9f\x98\x80", true),
+        ] {
+            fs::write(&path, [prefix.as_slice(), tail].concat()).unwrap();
+            let head = read_text_head(&path, META_READ_BYTES);
+            if valid {
+                assert_eq!(head.unwrap().as_bytes(), prefix.as_slice());
+                assert_eq!(file_leading_heading(&path).as_deref(), Some("Title"));
+            } else {
+                assert_eq!(head.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(file_leading_heading(&path), None);
+            }
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn file_leading_heading_reads_past_4kib_frontmatter_in_bounded_steps() {
         let dir = std::env::temp_dir().join(format!("marklore-file-heading-long-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2720,9 +2771,10 @@ mod tests {
         }
         fs::write(&large, &text).unwrap();
         let mut file = File::open(&large).unwrap();
-        let buf = read_meta_prefix(&mut file).unwrap();
+        let (buf, truncated) = read_meta_prefix(&mut file).unwrap();
         assert_eq!(buf.len() as u64, META_READ_BYTES);
-        assert_eq!(heading(&String::from_utf8_lossy(&buf)).as_deref(), Some("Early Heading"));
+        assert!(truncated);
+        assert_eq!(heading(&buf).as_deref(), Some("Early Heading"));
         assert_eq!(file_leading_heading(&large).as_deref(), Some("Early Heading"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2803,5 +2855,38 @@ mod tests {
             order(&mut rows, Some(("SUMMARY.md", &scan_index(&note).entries[..])));
             assert_eq!(rows[1].name == "in.md", inner, "{note:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_note_does_not_follow_a_folder_replaced_by_a_link() {
+        let dir = std::env::temp_dir().join(format!("marklore-save-symlink-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("Notes");
+        let sub = root.join("Sub");
+        let outside = dir.join("Outside");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let orig = "# Plan\n";
+        fs::write(sub.join("Plan.md"), orig).unwrap();
+        fs::write(outside.join("Plan.md"), orig).unwrap();
+        fs::rename(&sub, root.join("Moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        assert!(save_note(Some(&root), &sub.join("Plan.md"), orig, "changed\n", &backups).is_err());
+        assert!(
+            save_new_or_existing_note_with_identity(
+                Some(&root),
+                &sub.join("New.md"),
+                "# New\n",
+                &backups,
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(outside.join("Plan.md")).unwrap(), orig);
+        assert_eq!(fs::read_to_string(root.join("Moved/Plan.md")).unwrap(), orig);
+        assert!(!outside.join("New.md").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

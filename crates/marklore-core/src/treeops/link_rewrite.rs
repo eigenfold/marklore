@@ -445,6 +445,23 @@ pub(super) fn is_index_path(path: &Path) -> bool {
         .is_some_and(is_index_name)
 }
 
+/// The text used for line-based edits and exact-text proposals.
+pub fn unix(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Joining a bare CR to an LF must still represent two breaks.
+pub(crate) fn append_fragment(out: &mut String, fragment: &str) {
+    if out.ends_with('\r') && fragment.starts_with('\n') {
+        out.push('\r');
+    }
+    out.push_str(fragment);
+}
+
 /// The line ending a note's new lines take (Electron's `eol`): CRLF when
 /// the note has one, else LF.
 pub(crate) fn note_eol(raw: &str) -> &'static str {
@@ -456,20 +473,18 @@ pub(crate) fn note_eol(raw: &str) -> &'static str {
 /// removed, all end with `raw`'s CRLF if it has one, and with `eol` when it
 /// holds no line end of its own.
 fn restore_line_endings_in(raw: &str, updated: &str, eol: &str) -> String {
-    let bytes = raw.as_bytes();
-    let eols: Vec<&str> = raw
-        .match_indices(['\r', '\n'])
-        .filter(|&(i, s)| s == "\r" || i == 0 || bytes[i - 1] != b'\r')
-        .map(|(i, s)| if s == "\r" && bytes.get(i + 1) == Some(&b'\n') { "\r\n" } else { s })
+    let eols: Vec<_> = crate::properties::line_ranges(raw)
+        .filter(|(line, next)| line.end != *next)
+        .map(|(line, next)| &raw[line.end..next])
         .collect();
     if updated.matches('\n').count() != eols.len() {
         let eol = if eols.is_empty() { eol } else { note_eol(raw) };
-        return updated.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol);
+        return unix(updated).replace('\n', eol);
     }
     let mut out = String::with_capacity(updated.len() + eols.len());
     for (line, eol) in updated.split('\n').zip(eols.into_iter().chain([""])) {
         out.push_str(line);
-        out.push_str(eol);
+        append_fragment(&mut out, eol);
     }
     out
 }
@@ -478,11 +493,11 @@ fn restore_line_endings_in(raw: &str, updated: &str, eol: &str) -> String {
 /// ranges of that text with what replaces them, sorted: each replaces its own
 /// bytes and every other byte stays, so a line keeps its line end also in a
 /// note that mixes them. None when two of the ranges overlap.
-pub(crate) fn edit_lines(raw: &str, edits: impl FnOnce(&str) -> Vec<(usize, usize, String)>) -> Option<String> {
+pub fn edit_lines(raw: &str, edits: impl FnOnce(&str) -> Vec<(usize, usize, String)>) -> Option<String> {
     if !raw.contains('\r') {
         return splice_byte_edits(raw, edits(raw));
     }
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = unix(raw);
     // Offset in `raw` of each byte of `normalized` (a CRLF's `\n` is its `\r`).
     let bytes = raw.as_bytes();
     let mut at: Vec<usize> = (0..bytes.len()).filter(|&i| !(bytes[i] == b'\n' && i > 0 && bytes[i - 1] == b'\r')).collect();
@@ -490,15 +505,28 @@ pub(crate) fn edit_lines(raw: &str, edits: impl FnOnce(&str) -> Vec<(usize, usiz
     // A line added where `raw` has no line end of its own (an empty range, or
     // part of one line) ends as the note's lines do.
     let eol = note_eol(raw);
-    let edits = edits(&normalized)
-        .into_iter()
-        .map(|(from, to, new)| (at[from], at[to], restore_line_endings_in(&raw[at[from]..at[to]], &new, eol)))
-        .collect();
-    splice_byte_edits(raw, edits)
+    let mut replacements = Vec::new();
+    let mut cursor = 0;
+    for (from, to, new) in edits(&normalized) {
+        if from < cursor {
+            return None;
+        }
+        cursor = to;
+        let old = normalized.get(from..to)?;
+        // An exact match may include many unchanged lines to make it unique.
+        // Refine inside that match, never across adjacent edits.
+        for part in super::fs_io::diff_text_edits_with_dests(old, &new, &[], &[]) {
+            let start = at[from + part.start];
+            let end = at[from + part.end];
+            let insert = restore_line_endings_in(&raw[start..end], &part.new, eol);
+            replacements.push((start, end, insert));
+        }
+    }
+    splice_byte_edits(raw, replacements)
 }
 
 /// `edit_lines` for a `change` that gives the whole new text: the ranges are
-/// those `diff_text_edits` finds. A change that knows its own ranges gives
+/// refined within the full note. A change that knows its own ranges gives
 /// them to `edit_lines` instead: lines that read alike cannot be told apart
 /// afterwards. None when nothing changed.
 pub(super) fn change_lines(raw: &str, change: impl FnOnce(&str) -> Option<String>) -> Option<String> {
@@ -506,8 +534,7 @@ pub(super) fn change_lines(raw: &str, change: impl FnOnce(&str) -> Option<String
         return change(raw).filter(|updated| updated != raw);
     }
     edit_lines(raw, |text| {
-        let updated = change(text).unwrap_or_else(|| text.to_string());
-        diff_text_edits(text, &updated).into_iter().map(|e| (e.start, e.end, e.new)).collect()
+        change(text).map(|updated| vec![(0, text.len(), updated)]).unwrap_or_default()
     })
     .filter(|updated| updated != raw)
 }

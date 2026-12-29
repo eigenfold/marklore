@@ -301,7 +301,10 @@ impl Shell {
                     let editor = if lib_root.is_some() {
                         shell.make_editor(canon.clone(), text, lib_root, cx)
                     } else {
-                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, body_size, shell.settings.clone(), cx));
+                        let ed = cx.new(|cx| Editor::from_text(
+                            display_path.clone(), text, None, shell.style.clone(), backend,
+                            body_size, shell.settings.clone(), cx,
+                        ));
                         shell.wire_editor(&ed, cx);
                         ed
                     };

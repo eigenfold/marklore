@@ -2183,7 +2183,7 @@ pub(crate) fn build_source_doc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marklore_ai::edits::{Edit, apply, locate, revisions};
+    use marklore_ai::edits::{Edit, PreparedNote, revisions};
 
     fn colors() -> ReviewColors {
         ReviewColors {
@@ -2237,15 +2237,15 @@ mod tests {
     #[test]
     fn revise_doc_marks_inline_add_del_and_deleted_blocks() {
         let before = "# Title\n\nWrite the draft.\n\nRemoved paragraph.\n\nEnd line.\n";
-        let changes = locate(
-            before,
+        let prepared = PreparedNote::new(before);
+        let changes = prepared.locate(
             &[
                 Edit { old_text: "the draft".into(), new_text: "the first draft".into() },
                 Edit { old_text: "Removed paragraph.\n\n".into(), new_text: "".into() },
             ],
         )
         .unwrap();
-        let after = apply(before, &changes);
+        let after = prepared.apply_unix(&changes);
         let revs = revisions(before, &changes);
         let doc = build_revise_doc(
             before,
@@ -2266,8 +2266,9 @@ mod tests {
         let revise = |before: &str, edits: &[(&str, &str)]| {
             let edits: Vec<Edit> =
                 edits.iter().map(|(old, new)| Edit { old_text: (*old).into(), new_text: (*new).into() }).collect();
-            let changes = locate(before, &edits).unwrap();
-            let after = apply(before, &changes);
+            let prepared = PreparedNote::new(before);
+            let changes = prepared.locate(&edits).unwrap();
+            let after = prepared.apply_unix(&changes);
             let revs = revisions(before, &changes);
             build_revise_doc(before, &after, &revs, &vec![ChangeState::Pending; revs.len()], &colors())
         };
@@ -2298,8 +2299,9 @@ mod tests {
     fn reviewed(before: &str, edits: &[(&str, &str)], states: &[ChangeState]) -> (ReviseDoc, CompareDoc) {
         let edits: Vec<Edit> =
             edits.iter().map(|(old, new)| Edit { old_text: (*old).into(), new_text: (*new).into() }).collect();
-        let changes = locate(before, &edits).unwrap();
-        let after = apply(before, &changes);
+        let prepared = PreparedNote::new(before);
+        let changes = prepared.locate(&edits).unwrap();
+        let after = prepared.apply_unix(&changes);
         let revs = revisions(before, &changes);
         (
             build_revise_doc(before, &after, &revs, states, &colors()),
@@ -2871,8 +2873,9 @@ mod tests {
     fn the_changes_view_goes_through_each_side_once() {
         let before = "- one\n- two\n- three\n- four\n";
         let edit = Edit { old_text: before.into(), new_text: "- uno\n- dos\n- tres\n- cuatro\n".into() };
-        let changes = locate(before, &[edit]).unwrap();
-        let after = apply(before, &changes);
+        let prepared = PreparedNote::new(before);
+        let changes = prepared.locate(&[edit]).unwrap();
+        let after = prepared.apply_unix(&changes);
         let revs = revisions(before, &changes);
         WALKS.with(|n| n.set(0));
         let cmp = build_compare_doc(before, &after, &revs, &[ChangeState::Pending], &colors());
@@ -2914,15 +2917,15 @@ mod tests {
     #[test]
     fn compare_doc_and_source_doc_match_electron_hunks() {
         let before = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\n";
-        let changes = locate(
-            before,
+        let prepared = PreparedNote::new(before);
+        let changes = prepared.locate(
             &[
                 Edit { old_text: "line 2".into(), new_text: "line two".into() },
                 Edit { old_text: "line 11".into(), new_text: "line eleven".into() },
             ],
         )
         .unwrap();
-        let after = apply(before, &changes);
+        let after = prepared.apply_unix(&changes);
         let revs = revisions(before, &changes);
 
         let cmp = build_compare_doc(before, &after, &revs, &[ChangeState::Pending, ChangeState::Rejected], &colors());
@@ -2965,8 +2968,9 @@ mod tests {
             Edit { old_text: "$$\\int_0^1 x\\,dx$$".into(), new_text: "$$\\int_0^1 x^2\\,dx$$".into() },
             Edit { old_text: "<summary>Old summary</summary>".into(), new_text: "<summary>New summary</summary>".into() },
         ];
-        let changes = locate(before, &edits).unwrap();
-        let after = apply(before, &changes);
+        let prepared = PreparedNote::new(before);
+        let changes = prepared.locate(&edits).unwrap();
+        let after = prepared.apply_unix(&changes);
         let revs = revisions(before, &changes);
         let states = vec![ChangeState::Pending; revs.len()];
 

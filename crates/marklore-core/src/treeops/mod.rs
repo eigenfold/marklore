@@ -26,8 +26,8 @@ pub use fs_io::{
     create_entry_with_template, create_file_atomic_no_replace,
     create_file_atomic_no_replace_with_id, create_folder, create_index, diff_text_edits,
     edit_tree_index, file_identity, free_name, list_library_folders, path_identity,
-    read_tree_text, rename_no_replace, rewrite_note, rewrite_note_links,
-    create_folder_with_index, validated_child_path,
+    create_folder_with_index, rename_no_replace, rewrite_note, rewrite_note_links,
+    unchecked_names, validated_child_path,
 };
 pub(crate) use fs_io::{
     FileCheck, IdentityPolicy, check_file_unchanged_with,
@@ -40,9 +40,9 @@ pub use index_text::{
     remove_entries_to, remove_entry, rename_in_index,
     starter_index_name_for, subtree_of, title_for,
 };
-pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links};
+pub use link_rewrite::{AnchorMove, RewriteResult, CaseTwins, is_under, path_key, rewrite_links, edit_lines, unix};
 pub(crate) use link_rewrite::{
-    DestKind, DestMatch, InlineSpan, Listings, edit_lines, find_destinations, note_eol,
+    DestKind, DestMatch, InlineSpan, Listings, append_fragment, find_destinations, note_eol,
     try_rewrite_links,
 };
 pub use move_undo::{
@@ -75,8 +75,8 @@ pub use unify_repair::{
 pub(crate) use unify_repair::{checked_targets, index_target_path};
 
 use fs_io::{
-    ReplaceCheckedError, collect_all_notes, decode_tree_text, disk_writes_have_drift,
-    encode_tree_text, ensure_inside_root, file_label, kept, prepare_backups,
+    ReplaceCheckedError, collect_all_notes, disk_writes_have_drift,
+    ensure_inside_root, file_label, kept, prepare_backups, push_unchecked,
     HELD_FILES_MAX, HeldFile, RestoreWrittenError, SelectedIndex, held_for_batch, held_for_write,
     restore_written,
     may_hold_through_batch, read_file_held, rewrite_selected_index,
@@ -92,7 +92,7 @@ use index_text::{
 use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{
     apply_prepared_disk_writes, build_draft_undos, draft_undos_in, drift_error,
-    finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,
+    validate_rewrites, finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,
     prepare_backups_for_writes, prepare_move_link_rewrites, refresh_draft_undo_ids,
     relocate_batch_or_rollback, restore_previous_last_move, upsert_disk_write, upsert_prepared_disk_write,
     write_prepared_disk_chunks,

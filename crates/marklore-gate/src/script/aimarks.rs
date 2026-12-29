@@ -239,7 +239,7 @@ pub(crate) fn script_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut 
                 shell.dismiss_stale_proposal(&prop.id, err, ix, cx);
             } else if let Some(id) = sub.strip_prefix("withdraw:") {
                 let store = shell.ai_marks.proposals.read(cx).store();
-                review::decide(&store, id, Decision::Whole(Verdict::Reject), Feedback::default(), None)
+                review::decide(&store, id, Decision::Reject, Feedback::default())
                     .map_err(|e| e.to_string())?;
                 let records = store.list_proposals(now()).map_err(|e| e.to_string())?;
                 let waiting = proposals::waiting(&records, now());

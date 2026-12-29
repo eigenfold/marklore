@@ -17,6 +17,53 @@ use crate::shell_style::elevation;
 
 use super::*;
 
+fn render_checkbox(
+    id: &'static str,
+    checked: bool,
+    focused: bool,
+    label: impl Into<gpui::SharedString>,
+    p: &crate::theme::Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let md = crate::shell_style::ui_scale().md;
+    let box_el = div()
+        .relative()
+        .size(px(crate::shell_style::space::S4))
+        .rounded(px(crate::shell_style::radius::SM))
+        .border_1()
+        .border_color(if checked { p.accent } else { p.line })
+        .bg(if checked { p.accent } else { p.paper })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |b| {
+            b.child(crate::icons::icon(
+                crate::icons::Icon::Check,
+                crate::icons::COMPACT_GLYPH,
+                p.paper,
+            ))
+        })
+        .when(focused, |b| b.child(crate::dialog::dialog_focus_ring()));
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(crate::shell_style::space::S2))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .relative()
+        .children(crate::dialog::focus_target(focused))
+        .child(box_el)
+        .child(
+            div()
+                .text_size(px(md.size))
+                .line_height(px(md.line_height))
+                .child(label.into()),
+        )
+        .into_any_element()
+}
+
 pub(super) fn render_tree_menu(this_shell: &Shell,
     window: &Window,
     cx: &mut Context<Shell>,
@@ -597,19 +644,22 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                     },
                 ));
             }
+            let unchecked = treeops::unchecked_names(&plan.folder, &plan.unchecked);
             let lead_text = if plan.notes.is_empty() {
-                t("名字都已统一，没有要改的。").to_string()
+                reports::unify_summary(&unchecked)
             } else {
                 t_plural(plan.notes.len(), "{n} 篇笔记会改变：", "{n} note will change:", "{n} notes will change:")
             };
-            d = d.child(
-                div()
-                    .text_size(px(md.size))
-                    .line_height(px(md.line_height))
-                    .font_features(crate::shell_style::tabular_nums())
-                    .text_color(p.muted)
-                    .child(lead_text),
-            );
+            if !lead_text.is_empty() {
+                d = d.child(
+                    div()
+                        .text_size(px(md.size))
+                        .line_height(px(md.line_height))
+                        .font_features(crate::shell_style::tabular_nums())
+                        .text_color(p.muted)
+                        .child(lead_text),
+                );
+            }
             if !plan.notes.is_empty() {
                 let mut list = div()
                     .id("unify-dialog-list")
@@ -677,6 +727,15 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                         .line_height(px(sm.line_height))
                         .text_color(p.muted)
                         .child(tf!("有未保存修改的笔记不改：{}", names.join(", "))),
+                );
+            }
+            if !unchecked.is_empty() {
+                d = d.child(
+                    div()
+                        .text_size(px(sm.size))
+                        .line_height(px(sm.line_height))
+                        .text_color(p.muted)
+                        .child(reports::with_unchecked(String::new(), &unchecked)),
                 );
             }
             d = d.child(

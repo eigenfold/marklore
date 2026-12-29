@@ -267,7 +267,7 @@ pub fn search_note(name: &str, text: &str, lower_text: &str, terms: &[String], m
     let mut fence: Option<String> = None;
     let mut stack: Vec<(usize, String, bool)> = Vec::new();
     let mut count = 0u32;
-    for (i, line) in js::split_lines(text).into_iter().enumerate() {
+    for (i, line) in marklore_core::properties::split_lines(text).into_iter().enumerate() {
         let open = fence_open(line);
         let open = open.as_ref().map(|c| c.get(1).unwrap().as_str());
         let mut heading: Option<(usize, String, bool)> = None;

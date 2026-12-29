@@ -26,7 +26,6 @@ use gpui::{
 };
 use marklore_core::index_list::{FolderNames, IndexListEntry, scan_index};
 use marklore_core::library;
-#[cfg(test)]
 use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
 
@@ -87,6 +86,13 @@ fn lower(p: &Path) -> String {
     crate::ai_settings::plain(p).replace('\\', "/").to_lowercase()
 }
 
+/// The note under `folder` that a link of its index names, as the link spells it;
+/// None for a site, an anchor, a folder or a way out.
+fn spelled_note(folder: &Path, target: &LinkTarget) -> Option<PathBuf> {
+    let parts = target.parts()?;
+    treeops::is_markdown_path(parts.last()?).then(|| parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FolderData {
     pub heading: Option<String>,
@@ -114,7 +120,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     let names = FolderNames::new(items.iter().map(|e| e.name.as_str()));
     let mut listed = vec![false; items.len()];
     let mut rows = Vec::new();
-    let text = treeops::find_index_file(folder).and_then(|p| std::fs::read_to_string(p).ok());
+    let text = treeops::find_index_file(folder).and_then(|p| library::read_text_capped(&p).ok());
     let heading = text
         .as_deref()
         .and_then(treeops::leading_heading)
@@ -143,13 +149,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
                 return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
             let title = entry.title.clone();
-            let deep = entry
-                .address
-                .target
-                .parts()
-                .filter(|parts| parts.last().is_some_and(|last| treeops::is_markdown_path(last)))
-                .map(|parts| parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)));
-            let resolved = deep.and_then(|spelled| {
+            let resolved = spelled_note(folder, &entry.address.target).and_then(|spelled| {
                 if let Some(real) = library::resolve_path_on_disk(Some(folder), &spelled)
                     .one()
                     .filter(|p| p.is_file())
@@ -2150,12 +2150,7 @@ mod tests {
     #[test]
     fn deeper_paths_stay_inside() {
         let f = Path::new("F");
-        let deep = |href: &str| {
-            LinkTarget::written(href)
-                .parts()
-                .filter(|parts| parts.last().is_some_and(|last| treeops::is_markdown_path(last)))
-                .map(|parts| parts.iter().fold(f.to_path_buf(), |p, part| p.join(part)))
-        };
+        let deep = |href: &str| spelled_note(f, &LinkTarget::written(href));
         assert_eq!(deep("a/b.md"), Some(PathBuf::from("F").join("a").join("b.md")));
         assert_eq!(deep("<a b/c.md>"), Some(PathBuf::from("F").join("a b").join("c.md")));
         assert_eq!(deep("../x.md"), None);

@@ -8,10 +8,13 @@ use marklore_core::treeops::{self, FolderOption, LinkScope, MovePlan, RenamePlan
 use crate::shell::Shell;
 
 use super::*;
+use super::reports::{show_rename_toast, with_ai_err, with_conflicts};
 
 /// The window's tree writes: the one running, those waiting for their turn,
 /// and the last move that can be undone.
 pub(crate) struct TreeWriteQueue {
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) note_writes: usize,
     queue: std::collections::VecDeque<TreeOpJob>,
     active: Option<(Option<gpui::EntityId>, gpui::Task<()>)>,
     picking: HashSet<gpui::EntityId>,
@@ -23,6 +26,8 @@ pub(crate) struct TreeWriteQueue {
 impl TreeWriteQueue {
     pub(crate) fn new(last_move: Option<treeops::UndoBatch>) -> Self {
         Self {
+            #[cfg(all(test, feature = "shot"))]
+            note_writes: 0,
             queue: std::collections::VecDeque::new(),
             active: None,
             picking: HashSet::new(),
@@ -353,7 +358,7 @@ fn read_outcome_reloads(
             return None;
         }
         let path = if next == old.as_ref() { original } else { PathBuf::from(next) };
-        let text = std::fs::read_to_string(&path).ok()?;
+        let text = marklore_core::library::read_text_capped(&path).ok()?;
         Some((id, (path, text)))
     }).collect()
 }
@@ -451,7 +456,7 @@ pub(super) fn apply_backlink_rewrite(
             cx.notify();
         });
     }
-    shell.show_toast(Shell::with_conflicts(message, conflicts), true, cx);
+    shell.show_toast(with_conflicts(message, conflicts), true, cx);
 }
 
 /// 1 when an open note did not take a rewrite of its file, so that the reader is told: neither a
@@ -604,37 +609,10 @@ pub(super) fn write_save_as_other_and_update_undo(
     Ok((wrote_disk, id, updated_undo))
 }
 
-fn with_ai_err(mut msg: String, ai_err: Option<&str>) -> String {
-    if let Some(err) = ai_err {
-        msg.push_str(t("；"));
-        msg.push_str(err);
-    }
-    msg
-}
-
 pub(super) fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, window: &mut Window, cx: &mut Context<Shell>) {
     shell.remap_after_rollback(&error, window, cx);
     let (message, can_undo) = shell.tree_queue.apply_batch_error(error);
     shell.show_toast(message, can_undo, cx);
-}
-
-fn show_rename_toast(
-    shell: &mut Shell,
-    msg: Option<String>,
-    recovery_msg: Option<String>,
-    ai_err: Option<String>,
-    can_undo: bool,
-    cx: &mut Context<Shell>,
-) {
-    if let Some(mut full) = msg {
-        if let Some(rec) = recovery_msg {
-            full.push_str(t("；"));
-            full.push_str(&rec);
-        }
-        shell.show_toast(with_ai_err(full, ai_err.as_deref()), can_undo, cx);
-    } else if let Some(err) = recovery_msg.map(|r| with_ai_err(r, ai_err.as_deref())).or(ai_err) {
-        shell.show_toast(err, false, cx);
-    }
 }
 
 pub(crate) struct PendingDraftUndoUpdate {
@@ -645,41 +623,6 @@ pub(crate) struct PendingDraftUndoUpdate {
 
 /// What `save_last_move` keeps, and the id of the record it belongs to.
 pub(super) type DeferredUndo = (Option<treeops::UndoBatch>, u64, Vec<PendingDraftUndoUpdate>);
-
-pub(crate) struct AppliedOutcome {
-    pub patched_count: usize,
-    pub patched_links: usize,
-    pub skipped_conflicts: usize,
-    pub recorded_move: bool,
-    pub deferred_undo: Option<DeferredUndo>,
-    pub(super) failed: Vec<String>,
-    pub(super) notices: Vec<String>,
-}
-
-impl AppliedOutcome {
-    pub(super) fn unify_report(&self, changed: usize, moved: usize, written: usize) -> String {
-        let total = written + self.patched_count;
-        let msg = if changed == 0 {
-            t("名字都已统一，没有要改的。").to_string()
-        } else if !self.recorded_move {
-            t("未能统一名字").to_string()
-        } else if !self.failed.is_empty() || self.skipped_conflicts > 0 {
-            tf!("已重命名 {moved} 个文件，更新了 {total} 个文件的内容", moved => moved, total => total)
-        } else {
-            tf!("已统一 {changed} 篇笔记的名字，更新了 {total} 个文件", changed => changed, total => total)
-        };
-        self.report(msg)
-    }
-
-    fn report(&self, message: String) -> String {
-        let mut msg = Shell::with_failed(message, &self.failed);
-        for notice in &self.notices {
-            msg.push_str(t("；"));
-            msg.push_str(notice);
-        }
-        Shell::with_conflicts(msg, self.skipped_conflicts)
-    }
-}
 
 pub(super) async fn finish_deferred_undo(
     this: &gpui::WeakEntity<Shell>,
@@ -947,12 +890,6 @@ pub(crate) type ShellApply = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Contex
 pub(crate) type AiEditWrite = Box<dyn FnOnce() -> AiEditApply + Send>;
 pub(crate) type AiEditApply =
     Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> Option<SaveReport> + Send>;
-/// Gets whether a `SaveNote` wrote the note, saw no change, or failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SaveOutcome { Written, Unchanged, Failed }
-pub(crate) fn save_report_outcome<T, E>(r: &Result<Option<T>, E>) -> SaveOutcome { match r { Ok(Some(_)) => SaveOutcome::Written, Ok(None) => SaveOutcome::Unchanged, Err(_) => SaveOutcome::Failed } }
-pub(crate) type SaveReport = Box<dyn FnOnce(SaveOutcome, &mut Window, &mut Context<Shell>)>;
-
 /// Enqueues the job `make` returns once the caller's leases have ended. An
 /// editor asking for a write cannot update Shell from its own update, and the
 /// pump reads every open editor when it starts a job.
@@ -1096,7 +1033,7 @@ pub(crate) fn note_has_subpages_capped(
     let key = treeops::path_key(&idx_path.to_string_lossy());
     let text = if let Some(draft) = open_drafts.get(&key) {
         draft.clone()
-    } else if let Some(head) = marklore_core::export_multi::read_note_head_utf8(&idx_path, TREE_MENU_READ_CAP) {
+    } else if let Some(head) = marklore_core::library::read_text_head(&idx_path, TREE_MENU_READ_CAP).ok() {
         head
     } else {
         return false;
@@ -1117,7 +1054,7 @@ pub(crate) fn probe_tree_menu_target_capped(
     open_drafts: &std::collections::HashMap<String, String>,
 ) -> TreeMenuProbeResult {
     let heading = if !target.is_dir && !target.is_index && need_heading {
-        marklore_core::export_multi::read_note_head_utf8(&target.path, TREE_MENU_READ_CAP)
+        marklore_core::library::read_text_head(&target.path, TREE_MENU_READ_CAP).ok()
             .as_deref()
             .and_then(treeops::leading_heading)
             .map(|lh| lh.raw)
@@ -1139,7 +1076,7 @@ pub(crate) fn probe_tree_menu_target_capped(
             let idx_text = if let Some(draft) = open_drafts.get(&key) {
                 Some(draft.clone())
             } else {
-                marklore_core::export_multi::read_note_head_utf8(idx_p, TREE_MENU_READ_CAP)
+                marklore_core::library::read_text_head(idx_p, TREE_MENU_READ_CAP).ok()
             };
             idx_text.map_or(0, |t| treeops::missing_index_entries(&target.path, idx_p, &t).len())
         } else {
@@ -1312,7 +1249,10 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             (moved || total > 0).then(|| updated(total))
         }
     }
-    .or_else(|| (conflicts > 0 || !applied.failed.is_empty() || !applied.notices.is_empty()).then(|| updated(0)));
+    .or_else(|| {
+        (conflicts > 0 || !applied.failed.is_empty() || !applied.unchecked.is_empty() || !applied.notices.is_empty())
+            .then(|| updated(0))
+    });
     let full = msg.map(|m| applied.report(m));
     show_rename_toast(this_shell, full, recovery_msg, ai_err, recorded_move, cx);
     applied.deferred_undo
@@ -1414,6 +1354,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     })
                     .await;
                 let _ = this.update_in(cx, |shell, window, cx| {
+                    #[cfg(all(test, feature = "shot"))]
+                    if matches!(&res, Ok((_, _, _, Some(_), _))) {
+                        shell.tree_queue.note_writes += 1;
+                    }
                     clear_active_task(shell, closing);
                     // The write's own result, told whether or not the tab
                     // is still open.
@@ -2372,7 +2316,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         let idx_key = treeops::path_key(&index_file.to_string_lossy());
                         let index_text = match drafts.get(&idx_key).cloned() {
                             Some(t) => t,
-                            None => treeops::read_tree_text(&index_file)?,
+                            None => marklore_core::library::read_text_capped(&index_file).map_err(|e| e.to_string())?,
                         };
                         let issues =
                             treeops::missing_index_entries(&folder, &index_file, &index_text);
@@ -2524,7 +2468,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             if had_changes {
                                 shell.show_toast(
                                     with_ai_err(
-                                        Shell::with_conflicts(message, applied.skipped_conflicts),
+                                        with_conflicts(message, applied.skipped_conflicts),
                                         ai_err.as_deref(),
                                     ),
                                     has_undo,
@@ -2596,9 +2540,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         let Some(write) = written else {
                             return refused.map_or(Ok(BacklinkRepairOutcome::Unchanged), Err);
                         };
-                        let disk_text = std::fs::read_to_string(&note_path).ok();
+                        let disk_text = marklore_core::library::read_text_capped(&note_path).ok();
                         let before_text = repair_base(
-                            std::fs::read_to_string(&write.backup).ok(),
+                            marklore_core::library::read_text_capped(&write.backup).ok(),
                             &write.after,
                             disk_text.as_deref(),
                         );

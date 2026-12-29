@@ -265,11 +265,11 @@ pub(crate) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) 
     let mut out = String::with_capacity(text.len());
     let mut at = 0usize;
     for (from, to, insert) in edits {
-        out.push_str(text.get(at..from)?);
-        out.push_str(&insert);
+        append_fragment(&mut out, text.get(at..from)?);
+        append_fragment(&mut out, &insert);
         at = to;
     }
-    out.push_str(&text[at..]);
+    append_fragment(&mut out, &text[at..]);
     Some(out)
 }
 

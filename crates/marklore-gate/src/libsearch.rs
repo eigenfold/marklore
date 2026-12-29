@@ -26,6 +26,7 @@ use gpui::{
     MouseButton, Pixels, Point, ScrollHandle, StyledText, Task, Window,
     actions, canvas, div, px,
 };
+use marklore_core::backlinks::line_col_byte;
 use marklore_core::collate::locale_compare;
 use marklore_core::edit::{ATOM, Flat};
 use marklore_core::model::MathDelim;
@@ -393,27 +394,6 @@ pub(crate) fn summary(
 pub(crate) fn hit_term(parts: &[(String, bool)], terms: &[String]) -> String {
     let text: String = parts.iter().map(|(t, _)| t.as_str()).collect::<String>().to_lowercase();
     terms.iter().find(|t| text.contains(t.as_str())).or(terms.first()).cloned().unwrap_or_default()
-}
-
-/// Byte offset of a 1-based line and UTF-16 column, clamped to the line.
-pub(crate) fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
-    let mut at = 0;
-    for (n, part) in text.split_inclusive('\n').enumerate() {
-        if n + 1 == line.max(1) {
-            break;
-        }
-        at += part.len();
-    }
-    let row = text[at..].split('\n').next().unwrap_or("");
-    let row = row.strip_suffix('\r').unwrap_or(row);
-    let mut units = 0;
-    for (b, c) in row.char_indices() {
-        if units + 1 >= col.max(1) {
-            return at + b;
-        }
-        units += c.len_utf16();
-    }
-    at + row.len()
 }
 
 /// Where a hit is in the note as the gate shows it: its top-level block,
@@ -2124,10 +2104,6 @@ mod tests {
         assert_eq!(hit_target(&doc, src, 4, 20, "proof"), Some((1, 2)));
         assert_eq!(hit_target(&doc, src, 7, 5, "proof").map(|t| t.1), Some(0));
         assert_eq!(hit_target(&doc, src, 0, 1, "proof"), None);
-        assert_eq!(line_col_byte("ab\n🙂x\n", 2, 3), 7);
-        assert_eq!(line_col_byte("ab\r\ncd\r\n", 1, 99), 2);
-        assert_eq!(line_col_byte("ab\r\ncd\r\n", 2, 2), 5);
-        assert_eq!(line_col_byte("ab\ncd", 99, 1), 5);
     }
 
     #[test]

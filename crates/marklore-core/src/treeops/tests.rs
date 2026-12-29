@@ -681,29 +681,125 @@ mod suite {
     }
 
     #[test]
-    fn unify_retitles_only_the_first_entry_and_preserves_utf16le() {
-        let dir = temp_dir("unify-retitle-utf16");
+    fn unchecked_indexes_are_distinct_across_rename_move_and_unify() {
+        let dir = temp_dir("unchecked-indexes");
+        let kb = dir.join("kb");
+        let backups = dir.join("backups");
+        write_tree(&kb, &[
+            ("A/SUMMARY.md", "# A\0"),
+            ("B/SUMMARY.md", "# B\0"),
+            ("Old.md", "# Old\rBody\r"),
+            ("Dest/", ""),
+        ]);
+        let kb = kb.canonicalize().unwrap();
+        let drafts = HashMap::new();
+        let names = [Path::new("A").join("SUMMARY.md"), Path::new("B").join("SUMMARY.md")]
+            .map(|p| p.display().to_string());
+        let plan = test_plan_rename(&kb, &kb, "Old.md", "New", &drafts).unwrap();
+        let renamed = test_exec_rename(&kb, &plan, true, &drafts, &backups).unwrap();
+        assert_eq!(renamed.unchecked, names);
+        assert_eq!(fs::read(kb.join("New.md")).unwrap(), b"# New\rBody\r");
+        let scope = LinkScope { roots: &[kb.clone()], excluded: &[] };
+        let plan = plan_library_move(&kb, &kb.join("New.md"), &kb.join("Dest"), &drafts, scope).unwrap();
+        let moved = execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, None).unwrap();
+        assert_eq!(moved.unchecked, names);
+        let unify = || execute_unify_with_undo(&kb, &kb, true, None, None, &drafts, &backups, None).unwrap();
+        let (nothing, count) = unify();
+        assert_eq!(count, 0);
+        assert_eq!(nothing.unchecked, names);
+        fs::write(kb.join("Dest/New.md"), "# Next\rBody\r").unwrap();
+        let (changed, count) = unify();
+        assert_eq!(count, 1);
+        assert_eq!(changed.unchecked, names);
+        assert_eq!(fs::read(kb.join("Dest/Next.md")).unwrap(), b"# Next\rBody\r");
+        fs::write(kb.join("Bad.md"), b"\xff\xfe").unwrap();
+        let bad = plan_unify(&kb, &kb, false, Some("Bad.md"), &drafts).unwrap();
+        assert!(bad.notes.is_empty());
+        assert_eq!(bad.unchecked, [kb.join("Bad.md")]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_keeps_the_mark_and_ignores_fenced_links() {
+        let dir = temp_dir("marked-links");
+        let kb = dir.join("kb");
+        write_tree(&kb, &[
+            ("Old.md", "# Old\n"),
+            ("Ref.md", "\u{feff}[ref]: Old.md\r\n"),
+            ("Code.md", "\u{feff}~~~\r[x](Old.md)\r~~~\r[x](Old.md)\r"),
+        ]);
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&kb, &kb, "Old.md", "New", &drafts).unwrap();
+        test_exec_rename(&kb, &plan, true, &drafts, &dir.join("backups")).unwrap();
+        assert_eq!(fs::read_to_string(kb.join("Ref.md")).unwrap(), "\u{feff}[ref]: New.md\r\n");
+        assert_eq!(fs::read_to_string(kb.join("Code.md")).unwrap(), "\u{feff}~~~\r[x](Old.md)\r~~~\r[x](New.md)\r");
+        let index = "---\rtitle: T\r---\r# Here\r- [one](One.md)\r- [two](Two.md)\r";
+        assert_eq!(leading_heading(index).unwrap().title, "Here");
+        assert_eq!(front_title(index).unwrap().value, "T");
+        let scan = scan_index(index);
+        assert_eq!(scan.entries.len(), 2);
+        assert_eq!(scan.entries[1].line, 5);
+        assert_eq!(retitle_entry(index, 1, "next").unwrap().text,
+            "---\rtitle: T\r---\r# Here\r- [one](One.md)\r- [next](Two.md)\r");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn invalid_rename_text_precedes_all_backups_and_moves() {
+        let dir = temp_dir("invalid-rewrite");
+        let kb = dir.join("kb");
+        let backups = dir.join("backups");
+        write_tree(&kb, &[("Old.md", "# Old\n"), ("Ref.md", "[x](Old.md)\n")]);
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&kb, &kb, "Old.md", "Ne\0w", &drafts).unwrap();
+        assert!(test_exec_rename(&kb, &plan, true, &drafts, &backups).is_err());
+        assert!(!backups.exists());
+        assert!(!plan.target.exists());
+        assert_eq!(fs::read(kb.join("Old.md")).unwrap(), b"# Old\n");
+        assert_eq!(fs::read(kb.join("Ref.md")).unwrap(), b"[x](Old.md)\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unify_retitles_only_the_first_entry_and_preserves_utf8_bom_crlf() {
+        let dir = temp_dir("unify-retitle-utf8-bom");
         let kb = dir.join("kb");
         let backups = dir.join("backups");
         fs::create_dir(&kb).unwrap();
+        let with_bom = |text: &str| {
+            [0xef, 0xbb, 0xbf].into_iter().chain(text.bytes()).collect::<Vec<_>>()
+        };
         let utf16 = |text: &str| {
             [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>()
         };
         let note = kb.join("Élan.md");
         let index = kb.join("_目录.md");
-        let note_before = utf16("---\r\ntitle: Old\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n");
-        let index_before = utf16("- [Old](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n");
+        let legacy = kb.join("Legacy.md");
+        let note_before = with_bom("---\r\ntitle: Old\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n");
+        let index_before = with_bom("- [Old](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n");
+        let legacy_before = utf16("# Legacy\r\n\r\nSee [Élan](Élan.md)\r\n");
         fs::write(&note, &note_before).unwrap();
         fs::write(&index, &index_before).unwrap();
+        fs::write(&legacy, &legacy_before).unwrap();
 
         let (outcome, changed) =
             execute_unify_with_undo(&kb, &kb, true, Some("élan.md"), None, &HashMap::new(), &backups, None).unwrap();
         assert_eq!(changed, 1);
-        assert_eq!(fs::read(&note).unwrap(), utf16("---\r\ntitle: Élan\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n"));
-        assert_eq!(fs::read(&index).unwrap(), utf16("- [Élan](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n"));
+        assert_eq!(fs::read(&note).unwrap(), with_bom("---\r\ntitle: Élan\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n"));
+        assert_eq!(fs::read(&index).unwrap(), with_bom("- [Élan](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n"));
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
+        assert!(outcome.unchecked.is_empty());
         test_undo(&outcome.undo.unwrap(), &HashMap::new(), &backups).unwrap();
         assert_eq!(fs::read(&note).unwrap(), note_before);
         assert_eq!(fs::read(&index).unwrap(), index_before);
+
+        // Renaming reports an unreadable UTF-16LE note in `unchecked`, never a non-note or preview.
+        fs::write(kb.join("pic.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+        let plan = test_plan_rename(&kb, &kb, "Élan.md", "NewName", &HashMap::new()).unwrap();
+        assert!(!plan.affected.iter().any(|a| a.name == "Legacy.md"));
+        let renamed = test_exec_rename(&kb, &plan, true, &HashMap::new(), &backups).unwrap();
+        assert_eq!(renamed.unchecked, vec!["Legacy.md"]);
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5643,11 +5739,11 @@ mod suite {
         std::os::unix::fs::symlink(&elsewhere, &idx).unwrap();
         let insert = |t: &str| Some(format!("{t}- [B](B.md)\n"));
         let mut writes = Vec::new();
-        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, insert).unwrap_err();
+        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, &mut Vec::new(), insert).unwrap_err();
         assert!(err.contains("刚被修改"), "unexpected: {err}");
         assert!(writes.is_empty());
         fs::remove_file(&idx).unwrap();
-        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, insert).unwrap();
+        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, &mut Vec::new(), insert).unwrap();
         assert!(writes.is_empty());
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "- [A](A.md)\n");
         let _ = fs::remove_dir_all(&dir);
@@ -5672,7 +5768,7 @@ mod suite {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
         let lookup = fs::symlink_metadata(&idx);
         let result = prepare_move_link_rewrites(
-            selected, &[(from, to)], &no_twins(), &HashMap::new(), &mut HashMap::new(), &mut writes,
+            selected, &[(from, to)], &no_twins(), &HashMap::new(), &mut HashMap::new(), &mut writes, &mut Vec::new(),
         );
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         if lookup.is_ok() {

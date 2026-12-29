@@ -245,14 +245,14 @@ fn search_notes(access: &Access, args: &Value) -> Result<Value> {
             return true;
         };
         let name = name.to_string_lossy().into_owned();
-        let lower = content.text.to_lowercase();
+        let lower = content.prepared.text().to_lowercase();
         if let Some(score) = search::rank(&search::bare_name(&name), &lower, &terms) {
             total += 1;
             ranked.push(Ranked {
                 score,
                 note,
                 name,
-                text: content.text,
+                text: content.prepared.into_text(),
                 lower,
             });
             ranked.sort_by(|a, b| {
@@ -274,7 +274,8 @@ fn search_notes(access: &Access, args: &Value) -> Result<Value> {
                 .into_iter()
                 .map(|h| {
                     let units: Vec<_> = h.snippet.into_iter().flat_map(|(text, _)| text).collect();
-                    json!({"line": h.line, "text": String::from_utf16_lossy(&units)})
+                    let text: String = char::decode_utf16(units).filter_map(std::result::Result::ok).collect();
+                    json!({"line": h.line, "text": text})
                 })
                 .collect();
             Some(json!({"note": r.note.name, "lines": lines}))
@@ -284,13 +285,12 @@ fn search_notes(access: &Access, args: &Value) -> Result<Value> {
 }
 
 pub(crate) fn cap(s: &str, max: usize) -> String {
-    let mut units = s.encode_utf16();
-    let start: Vec<_> = units.by_ref().take(max).collect();
-    let mut out = String::from_utf16_lossy(&start);
-    if units.next().is_some() {
-        out.push('…');
+    let prefix = crate::anchors::utf16_prefix(s, max);
+    if prefix.len() < s.len() {
+        format!("{prefix}…")
+    } else {
+        prefix.to_owned()
     }
-    out
 }
 
 fn workable(store: &Store, run: Option<&str>) -> Result<Vec<(PathBuf, Value)>> {
@@ -326,7 +326,7 @@ fn mark_view(
     if let Some(found) = found {
         let text = cache
             .entry(found.file.clone())
-            .or_insert_with(|| access.content(found).ok().map(|c| c.text));
+            .or_insert_with(|| access.content(found).ok().map(|c| c.prepared.into_text()));
         value["note"] = json!(found.name);
         value["quote"] = json!(cap(&unix(string(&mark["quote"])), 500));
         if let Some((text, at)) = text
@@ -416,7 +416,7 @@ fn context(access: &Access, store: &Store, run: Option<&str>) -> Result<Value> {
             json!({"open_note": null, "note": "The note open in Marklore is not in a library open to AI."}),
         );
     };
-    let content = access.content(&found).ok().map(|c| c.text);
+    let content = access.content(&found).ok().map(|c| c.prepared.into_text());
     let mut selection = Value::Null;
     let chosen = unix(string(&context["selection"]["text"]));
     let chosen = &*chosen;
@@ -577,8 +577,8 @@ fn read(name: &str, access: &Access, store: &Store, args: &Value, run: Option<&s
         "search_notes" => search_notes(access, args),
         "read_note" => {
             let (note, content) = open_note(access, args)?;
-            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text});
-            pictures::describe(&mut result, access, &note.file, &content.text);
+            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.prepared.text()});
+            pictures::describe(&mut result, access, &note.file, content.prepared.text());
             Ok(result)
         }
         "get_marks" => {
@@ -698,5 +698,18 @@ fn answer(
             Ok(json!({"mark_id": id, "status": "replied"}))
         }
         _ => unreachable!("server checks advertised tool name"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cap;
+
+    #[test]
+    fn cap_does_not_split_emoji_on_utf16_limit() {
+        let text = format!("{}😀tail", "a".repeat(5));
+        assert_eq!(cap(&text, 6), "aaaaa…");
+        assert_eq!(cap(&text, 7), "aaaaa😀…");
+        assert_eq!(cap("short", 10), "short");
     }
 }

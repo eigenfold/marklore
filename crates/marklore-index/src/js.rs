@@ -97,18 +97,6 @@ pub fn last_index_of16(hay: &[u16], needle: &[u16]) -> i64 {
         .map_or(-1, |i| i as i64)
 }
 
-/// `"text".split(/\r?\n/)`.
-pub fn split_lines(text: &str) -> Vec<&str> {
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    let last = lines.len() - 1;
-    for line in &mut lines[..last] {
-        if let Some(stripped) = line.strip_suffix('\r') {
-            *line = stripped;
-        }
-    }
-    lines
-}
-
 /// `decodeURIComponent` (reserved = "") and `decodeURI` (reserved =
 /// ";/?:@&=+$,#"): Err where JS throws a URIError.
 pub fn decode_uri(s: &str, reserved: &str) -> Result<String, ()> {
@@ -333,7 +321,6 @@ mod tests {
 
     #[test]
     fn lines_and_slices() {
-        assert_eq!(split_lines("a\r\nb\nc\r"), vec!["a", "b", "c\r"]);
         let u = utf16("a🙂b");
         assert_eq!(slice16(&u, 1, 2).len(), 1);
         assert_eq!(len16("a🙂b"), 4);

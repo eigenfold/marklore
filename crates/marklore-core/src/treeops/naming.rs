@@ -285,7 +285,7 @@ pub fn plain_title(raw: &str) -> String {
 
 pub fn leading_heading(text: &str) -> Option<LeadingHeading> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let lines = crate::properties::split_lines(body);
     let mut i = front_lines(text);
     while i < lines.len() && lines[i].trim().is_empty() {
         i += 1;
@@ -463,7 +463,7 @@ pub(super) fn yaml_value(value: &str) -> String {
 
 pub fn front_title(text: &str) -> Option<FrontTitle> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let lines = crate::properties::split_lines(body);
     let close = front_lines(text);
     if close == 0 {
         return None;

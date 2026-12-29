@@ -115,25 +115,22 @@ fn with_line_end_of(lead: &str, yaml: &str) -> String {
     split_lines(yaml).join(line_end(lead))
 }
 
-/// The lines of `yaml`, by the same line ends as the fences around it
-/// (`line_at`).
-pub(crate) fn split_lines(yaml: &str) -> Vec<&str> {
-    lines_from(yaml, 0).into_iter().map(|(_, line, _)| line).collect()
+/// Each line's byte range, excluding its break, and the offset after the
+/// break. Includes the empty line at EOF when the note ends with a break.
+pub fn line_ranges(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+    let mut at = Some(0);
+    std::iter::from_fn(move || {
+        let start = at?;
+        let (line, next) = line_at(text, start);
+        let end = start + line.len();
+        at = (next != end).then_some(next);
+        Some((start..end, next))
+    })
 }
 
-/// The lines of `text` from the byte `at` on (`line_at`): where each starts,
-/// what it holds and its line end.
-pub(crate) fn lines_from(text: &str, mut at: usize) -> Vec<(usize, &str, &str)> {
-    let mut lines = Vec::new();
-    loop {
-        let (line, next) = line_at(text, at);
-        let end = &text[at + line.len()..next];
-        lines.push((at, line, end));
-        if end.is_empty() {
-            return lines;
-        }
-        at = next;
-    }
+/// The lines of a note or its YAML, with CRLF, CR and LF treated alike.
+pub fn split_lines(text: &str) -> Vec<&str> {
+    line_ranges(text).map(|(range, _)| &text[range]).collect()
 }
 
 fn is_ws(c: char) -> bool {
@@ -1030,18 +1027,9 @@ pub(crate) fn front_lines(text: &str) -> usize {
 /// its line ending. Lines count from 0, as `IndexListEntry::line` does, and a
 /// lone `\r` ends a line too.
 pub fn line_byte_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
-    let mut at = text.len() - text.strip_prefix('\u{feff}').unwrap_or(text).len();
-    for ix in 0.. {
-        let (own, next) = line_at(text, at);
-        if ix == line {
-            return Some(at..at + own.len());
-        }
-        if next == at + own.len() {
-            return None;
-        }
-        at = next;
-    }
-    None
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = text.len() - body.len();
+    line_ranges(body).nth(line).map(|(range, _)| bom + range.start..bom + range.end)
 }
 
 /// Whether `text` opens front matter that it does not close.

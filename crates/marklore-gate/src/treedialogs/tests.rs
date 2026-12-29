@@ -2,6 +2,8 @@
 pub(crate) mod suite {
     use super::super::*;
     use super::super::queue::*;
+    #[cfg(feature = "shot")]
+    use marklore_core::i18n::t_plural;
 
     fn no_twins() -> treeops::CaseTwins {
         treeops::CaseTwins::read::<&Path>([])
@@ -1611,7 +1613,8 @@ pub(crate) mod suite {
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
         shell.update(&mut cx, |s, window, cx| {
             let previous = s.tree_queue.record_move(moved.undo.unwrap());
-            let not_renamed = Shell::with_failed(tf!("未改名为“{to_display}”", to_display => "New"), &outcome.failed);
+            let not_renamed = tf!("未改名为“{to_display}”", to_display => "New") + t("；")
+                + &tf!("{count} 个文件未能更新：{names}", count => 1, names => "New.md");
             for (affected_len, update_links) in [(plan.affected.len(), true), (1, false)] {
                 let _ = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(), None,
                     RenameSuccessKind::TreeOrIndex { affected_len, update_links },
@@ -1626,7 +1629,8 @@ pub(crate) mod suite {
             let ed = reload_test_editor(note.clone(), "# New\n", cx);
             s.insert_tab(note, ed.clone(), false, cx);
             let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
-            let expected = Shell::with_failed(zero, &saved.failed);
+            let expected = zero + t("；")
+                + &tf!("{count} 个文件未能更新：{names}", count => 1, names => "Other.md");
             let _ = apply_rename_committed(s, &saved_plan, saved, OutcomeReloads::new(), None,
                 RenameSuccessKind::SavedHeading { editor_id: ed.entity_id() }, None, None, window, cx);
             let toast = s.toast.as_ref().unwrap();
@@ -1691,7 +1695,13 @@ pub(crate) mod suite {
                 assert_eq!(ed.read(cx).file_text(), draft);
                 assert!(s.toast_gen > generation);
                 let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
-                assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(zero, conflicts));
+                let conflict = t_plural(
+                    conflicts,
+                    "{n} 处与正在输入的内容冲突，已保留你的输入",
+                    "{n} edit conflicted with your typing and kept your input",
+                    "{n} edits conflicted with your typing and kept your input",
+                );
+                assert_eq!(s.toast.as_ref().unwrap().message, zero + t("；") + &conflict);
 
                 // Nothing changed: the move before it is still the one to undo.
                 assert!(s.toast.as_ref().unwrap().move_id.is_none());
@@ -1874,18 +1884,28 @@ pub(crate) mod suite {
             recorded_move: false,
             deferred_undo: None,
             failed: vec!["SUMMARY.md".into()],
+            unchecked: Vec::new(),
             notices: Vec::new(),
         };
-        let failed = Shell::with_failed(t("未能统一名字").to_string(), &applied.failed);
+        let failure = tf!("{count} 个文件未能更新：{names}", count => 1, names => "SUMMARY.md");
+        let failed = t("未能统一名字").to_string() + t("；") + &failure;
         assert_eq!(applied.unify_report(1, 0, 0), failed);
         applied.recorded_move = true;
         applied.patched_count = 1;
         let partial = tf!("已重命名 {moved} 个文件，更新了 {total} 个文件的内容", moved => 1, total => 2);
-        let summary = Shell::with_failed(partial, &applied.failed);
+        let summary = partial + t("；") + &failure;
         assert_eq!(applied.unify_report(3, 1, 1), summary);
         let warning = tf!("撤销记录未能保存：{e}", e => "busy");
         applied.notices.push(warning.clone());
-        assert_eq!(applied.unify_report(3, 1, 1), summary + t("；") + &warning);
+        assert_eq!(applied.unify_report(3, 1, 1), summary.clone() + t("；") + &warning);
+        applied.unchecked = vec!["A/SUMMARY.md".into(), "B/SUMMARY.md".into()];
+        let unread = tf!("{count} 个文件无法读取，未检查也未更新：{names}",
+            count => 2, names => "A/SUMMARY.md, B/SUMMARY.md");
+        let expected = summary + t("；") + &unread + t("；") + &warning;
+        assert_eq!(applied.unify_report(3, 1, 1), expected);
+        applied.notices.clear();
+        applied.failed.clear();
+        assert_eq!(applied.unify_report(0, 0, 0), unread);
     }
 
     #[cfg(feature = "shot")]
@@ -1915,7 +1935,11 @@ pub(crate) mod suite {
             assert_eq!(std::fs::read_to_string(&note).unwrap(), "# New\n");
             assert!(outcome.moves.is_empty() && outcome.rewritten_count == 0);
             assert_eq!(outcome.failed.len(), usize::from(fail_index));
-            let expected = Shell::with_failed(tf!("已将标题改为“{to_display}”", to_display => "New"), &outcome.failed);
+            let mut expected = tf!("已将标题改为“{to_display}”", to_display => "New");
+            if fail_index {
+                expected = expected + t("；")
+                    + &tf!("{count} 个文件未能更新：{names}", count => 1, names => "SUMMARY.md");
+            }
             let mut cx = gpui::TestAppContext::single();
             let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
             shell.update(&mut cx, |s, window, cx| {
@@ -1965,7 +1989,17 @@ pub(crate) mod suite {
                 } else {
                     tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
                 };
-                assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(expected, usize::from(body != live_body)));
+                let expected = if body == live_body {
+                    expected
+                } else {
+                    expected + t("；") + &t_plural(
+                        1,
+                        "{n} 处与正在输入的内容冲突，已保留你的输入",
+                        "{n} edit conflicted with your typing and kept your input",
+                        "{n} edits conflicted with your typing and kept your input",
+                    )
+                };
+                assert_eq!(s.toast.as_ref().unwrap().message, expected);
                 assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.tree_queue.last_move_id()));
             }).unwrap();
             drop(cx);

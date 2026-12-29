@@ -73,7 +73,7 @@ fn main() {
     let mut per_kind: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
     let mut failed = Vec::new();
     for f in &files {
-        let Ok(src) = std::fs::read_to_string(f) else {
+        let Ok(src) = marklore_core::library::read_text_capped(f) else {
             unreadable += 1;
             continue;
         };

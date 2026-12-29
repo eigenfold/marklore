@@ -213,7 +213,7 @@ pub struct Parsed {
 
 pub fn parse_note(text: &str, file: &str) -> Parsed {
     let body = front_blanked(text);
-    let lines = js::split_lines(&body);
+    let lines = marklore_core::properties::split_lines(&body);
     let n = lines.len();
     let mut links = Vec::new();
     let mut anchors: Vec<Anchor> = Vec::new();
@@ -369,6 +369,14 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
 mod tests {
     use super::*;
     use marklore_core::slug::heading_slug;
+
+    #[test]
+    fn note_lines_count_lone_cr_in_headings_and_links() {
+        assert_eq!(marklore_core::properties::split_lines("a\r\nb\nc\r"), vec!["a", "b", "c", ""]);
+        let parsed = parse_note("# Here\r\r[link](Note.md)\r", "Index.md");
+        assert_eq!(parsed.anchors.len(), 1);
+        assert_eq!(parsed.links[0].line, 3);
+    }
 
     #[test]
     fn slugs() {

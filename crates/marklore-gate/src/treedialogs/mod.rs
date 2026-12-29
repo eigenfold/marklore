@@ -9,6 +9,7 @@
 //! - Ely-GPUI-Components `lists/tree/{mod,row}.rs` (MIT): a row's rename
 //!   box, taken on Enter or when it loses focus.
 
+mod reports;
 mod queue;
 mod render;
 #[cfg(test)]
@@ -20,10 +21,10 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyBinding, MouseButton, Pixels,
-    Point, ScrollHandle, Size, Subscription, Window, actions, div, px, size,
+    AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyBinding, Pixels,
+    Point, ScrollHandle, Size, Subscription, Window, actions, px, size,
 };
-use marklore_core::i18n::{t, t_plural, tf};
+use marklore_core::i18n::{t, tf};
 use marklore_core::treeops::{
     self, AffectedNote, FolderOption, MovePlan, RenamePlan, UndoBatch,
 };
@@ -33,7 +34,13 @@ use crate::editor::OpenDisposition;
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveOutcome, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, save_report_outcome, sync_ai_moves};
+pub(crate) use reports::{AppliedOutcome, SaveOutcome, SaveReport, save_report_outcome};
+pub(crate) use queue::{
+    AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince,
+    PendingDraftUndoUpdate, SaveAfter, ShellApply, TreeOpJob, TreeWriteQueue,
+    enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor,
+    reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves,
+};
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
     !crate::diffview::is_diff(target)
@@ -932,53 +939,6 @@ fn save_last_move(
             .map_err(|e| tf!("之前的撤销记录也未能作废（{e}），请勿用它撤销", e => e)),
     };
     (undo, saved.err())
-}
-
-pub(super) fn render_checkbox(
-    id: &'static str,
-    checked: bool,
-    focused: bool,
-    label: impl Into<gpui::SharedString>,
-    p: &crate::theme::Palette,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let md = crate::shell_style::ui_scale().md;
-    let box_el = div()
-        .relative()
-        .size(px(crate::shell_style::space::S4))
-        .rounded(px(crate::shell_style::radius::SM))
-        .border_1()
-        .border_color(if checked { p.accent } else { p.line })
-        .bg(if checked { p.accent } else { p.paper })
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(checked, |b| {
-            b.child(crate::icons::icon(
-                crate::icons::Icon::Check,
-                crate::icons::COMPACT_GLYPH,
-                p.paper,
-            ))
-        })
-        .when(focused, |b| b.child(crate::dialog::dialog_focus_ring()));
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(crate::shell_style::space::S2))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(on_click)
-        .relative()
-        .children(crate::dialog::focus_target(focused))
-        .child(box_el)
-        .child(
-            div()
-                .text_size(px(md.size))
-                .line_height(px(md.line_height))
-                .child(label.into()),
-        )
-        .into_any_element()
 }
 
 pub(crate) fn save_as_overwrite_id(
@@ -2757,36 +2717,14 @@ impl Shell {
             (!pending_updates.is_empty()).then_some((Some(undo), move_id, pending_updates))
         });
         AppliedOutcome {
-            patched_count, patched_links, skipped_conflicts, recorded_move, deferred_undo,
+            patched_count,
+            patched_links,
+            skipped_conflicts,
+            recorded_move,
+            deferred_undo,
             failed: outcome.failed,
+            unchecked: outcome.unchecked,
             notices: outcome.notices,
-        }
-    }
-
-    pub(crate) fn with_conflicts(mut msg: String, skipped_conflicts: usize) -> String {
-        if skipped_conflicts > 0 {
-            msg.push_str(t("；"));
-            msg.push_str(&t_plural(
-                skipped_conflicts,
-                "{n} 处与正在输入的内容冲突，已保留你的输入",
-                "{n} edit conflicted with your typing and kept your input",
-                "{n} edits conflicted with your typing and kept your input",
-            ));
-        }
-        msg
-    }
-
-    /// Electron's `reportMove`: files left as they were, named after the
-    /// message.
-    pub(crate) fn with_failed(msg: String, failed: &[String]) -> String {
-        if failed.is_empty() {
-            msg
-        } else {
-            format!(
-                "{msg}{}{}",
-                t("；"),
-                tf!("{count} 个文件未能更新：{names}", count => failed.len(), names => failed.join(", "))
-            )
         }
     }
 

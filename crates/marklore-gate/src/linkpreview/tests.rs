@@ -2097,6 +2097,24 @@ mod suite {
     }
 
     #[test]
+    fn disk_preview_checks_note_bytes() {
+        use super::super::prep::prepare_disk_preview_fast;
+        let dir = std::env::temp_dir().join(format!("marklore-preview-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let samples = include!("../../../marklore-core/tests/fixtures/rules/note-bytes.rs");
+        for (name, bytes, expected) in samples {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let result = prepare_disk_preview_fast(
+                path, None, &PeekLocation::Anchor("plan".into()), 16.0, 1.6, 512.0, false,
+                crate::settings::ReadingStyle::Standard, None, true, false,
+            );
+            assert_eq!(result.is_ok(), expected.is_some(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_piece_of_a_long_note_joins_no_break_to_an_inner_section() {
         use super::super::prep::prepare_disk_preview_fast;
 

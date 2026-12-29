@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -32,7 +31,7 @@ pub use export_folder::{
 use crate::i18n::{t, tf};
 use crate::images::ImageGrants;
 use crate::index_list::{FolderNames, entry_of, scan_index};
-use crate::library::{link, name_order, read_text_capped, read_text_capped_limit};
+use crate::library::{link, name_order, read_text_capped, read_text_capped_limit, read_text_head};
 use crate::linktarget::{LinkTarget, Place};
 use crate::properties::{NoteFront, PropKind, behind_front, read_properties, split_front};
 use crate::treeops::{find_index_file, is_index_name, is_markdown_path};
@@ -144,22 +143,6 @@ fn read_index_text_with_draft(path: &Path, open_drafts: &HashMap<String, String>
         return Some(draft.to_string());
     }
     read_text_capped_limit(path, PLAN_INDEX_MAX_BYTES).ok()
-}
-
-/// Reads up to `max_bytes` from the start of `path` as UTF-8, trimming any
-/// partial trailing multi-byte sequence when the read hits `max_bytes`.
-pub fn read_note_head_utf8(path: &Path, max_bytes: u64) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let limit = max_bytes.min(usize::MAX as u64);
-    let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 == limit
-        && let Err(err) = std::str::from_utf8(&bytes)
-        && err.error_len().is_none()
-    {
-        bytes.truncate(err.valid_up_to());
-    }
-    String::from_utf8(bytes).ok()
 }
 
 fn frontmatter_title(yaml: &str) -> Option<String> {
@@ -313,7 +296,8 @@ fn preview_note_info(
         return (title, draft.len() as u64);
     }
     let est_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let title = read_note_head_utf8(path, PLAN_TITLE_READ_BYTES)
+    let title = read_text_head(path, PLAN_TITLE_READ_BYTES)
+        .ok()
         .map(|s| preview_note_title(&s, index_label, &fallback).text().to_string())
         .unwrap_or_else(|| index_label.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&fallback).to_string());
     (title, est_bytes)
@@ -1950,7 +1934,7 @@ mod tests {
         huge.push_str("\n# 尾部标题\n");
         let huge_path = dir.join("huge.md");
         fs::write(&huge_path, &huge).unwrap();
-        let head = read_note_head_utf8(&huge_path, PLAN_TITLE_READ_BYTES).unwrap();
+        let head = read_text_head(&huge_path, PLAN_TITLE_READ_BYTES).unwrap();
         assert!(head.len() <= PLAN_TITLE_READ_BYTES as usize);
         assert!(head.starts_with("# 大笔记标题"));
 

@@ -100,7 +100,7 @@ impl LinkProbe {
         if let Some(has) = self.indexed {
             return if has { LinkStatus::Ok } else { LinkStatus::MissingAnchor };
         }
-        if let Ok(text) = std::fs::read_to_string(&self.file) {
+        if let Ok(text) = marklore_core::library::read_text_capped(&self.file) {
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             let parsed = marklore_index::parse::parse_note(text, &self.file.to_string_lossy());
             return if parsed.anchors.iter().any(|a| a.id == self.anchor) {
