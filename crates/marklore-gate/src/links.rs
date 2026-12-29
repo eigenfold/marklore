@@ -41,6 +41,52 @@ pub fn is_script_mode() -> bool {
     }
 }
 
+/// Who asked to bring something into view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RevealAsker {
+    Caret,
+    Find { scan_gen: u64, match_index: usize },
+    AiMark { id: String },
+    FootnoteLink { num: usize },
+    HeadingLink,
+}
+
+/// What should be brought into view.
+#[derive(Clone, Debug)]
+pub(crate) enum RevealTarget {
+    Caret { smooth_near: bool },
+    TextRange {
+        path: TextPath,
+        spans: Vec<crate::find::HitSpan>,
+        index_slot: Option<usize>,
+        block_fallback: bool,
+        align_top: bool,
+    },
+    FootnoteDef { num: usize, align_top: bool },
+    PendingAnchor(String),
+}
+
+/// One unified request to bring the caret, a find match, an AI mark, a
+/// footnote, or a heading link into view once the list paints the live
+/// document revision and layout.
+#[derive(Clone, Debug)]
+pub(crate) struct RevealRequest {
+    pub(crate) asker: RevealAsker,
+    pub(crate) doc_rev: u64,
+    pub(crate) target: RevealTarget,
+    pub(crate) tries: u8,
+    pub(crate) max_tries: u8,
+}
+
+impl RevealRequest {
+    pub(crate) fn pinned_path(&self) -> Option<&TextPath> {
+        match &self.target {
+            RevealTarget::TextRange { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// Opens an external HTTP(S) URL, or logs `opened web <url>` in script mode
 /// so automated tests never launch a browser.
 pub fn open_web_url(url: &str, cx: &mut App) {
@@ -952,8 +998,6 @@ impl Editor {
             || (!self.dragging && self.sel().is_some())
             || self.bubble.anchor.is_some()
             || self.bubble.is_shown()
-            || self.has_pending_heading()
-            || self.heading_refine.is_some()
             || self.outline_target.is_some()
             || self.spy_needs_update()
             || self.has_pending_reveal()
@@ -1446,25 +1490,22 @@ impl Editor {
                 self.scroll_to_outline_path(&marklore_core::edit::TextPath::top(entry.def_block), window, cx);
                 return;
             }
-            let view = self.list.viewport_bounds();
-            if view.size.height <= px(0.0) {
-                self.set_pending_heading(anchor.to_string());
+            if self.list.viewport_bounds().size.height <= px(0.0) {
+                self.queue_pending_anchor(anchor.to_string());
                 self.smooth_scroll.request_reveal_frame(window);
                 return;
             }
-            if let Some(b) = self.footnote_bounds.borrow().get(&entry.num).copied() {
-                let delta = f32::from(b.origin.y - view.origin.y) - 32.0;
-                if delta.abs() > 1.0 {
-                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
-                }
-                return;
-            }
-            if let Some(last_ix) = (0..self.doc.blocks.len()).rev().find(|&j| !self.folded_away(j)) {
-                self.stop_scrolling();
-                self.list.scroll_to_reveal_item(last_ix);
-                self.set_pending_heading(anchor.to_string());
-                self.smooth_scroll.request_reveal_frame(window);
-            }
+            self.queue_reveal(
+                RevealRequest {
+                    asker: RevealAsker::FootnoteLink { num: entry.num },
+                    doc_rev: self.doc_rev(),
+                    target: RevealTarget::FootnoteDef { num: entry.num, align_top: true },
+                    tries: 0,
+                    max_tries: crate::find::MAX_REVEAL_TRIES,
+                },
+                window,
+                Some(cx),
+            );
             return;
         }
         if self.modes.is_source() {
@@ -1513,7 +1554,7 @@ impl Editor {
                     target_path = Some(path);
                 }
             }
-            hit.map(|(ix, _)| ix)
+            hit.map(|(block_ix, _)| (block_ix, self.block_to_list_item(block_ix).unwrap_or(block_ix)))
         } else if self.is_index_view() {
             if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
                 let block_ix = path.block;
@@ -1521,7 +1562,7 @@ impl Editor {
                 if !path.steps.is_empty() || path.cell.is_some() {
                     target_path = Some(path);
                 }
-                self.block_to_list_item(block_ix)
+                self.block_to_list_item(block_ix).map(|item_ix| (block_ix, item_ix))
             } else {
                 None
             }
@@ -1531,11 +1572,11 @@ impl Editor {
             if !path.steps.is_empty() || path.cell.is_some() {
                 target_path = Some(path);
             }
-            Some(ix)
+            Some((ix, ix))
         } else {
             None
         };
-        let Some(ix) = target_ix else {
+        let Some((block_ix, item_ix)) = target_ix else {
             if is_script_mode() {
                 crate::log(&format!("opened missing-heading #{anchor}"));
             }
@@ -1546,14 +1587,14 @@ impl Editor {
             return;
         };
         if is_script_mode() {
-            crate::log(&format!("opened heading #{anchor} block={ix}"));
+            crate::log(&format!("opened heading #{anchor} block={item_ix}"));
         }
         let view = self.list.viewport_bounds();
         if view.size.height <= px(0.0) {
-            self.set_pending_heading(anchor.to_string());
+            self.queue_pending_anchor(anchor.to_string());
             if let Some(orig) = origin {
                 let dest = crate::history::NavAnchor {
-                    block: ix,
+                    block: item_ix,
                     in_source: false,
                     offset_y: 0.0,
                     caret_path: Some(self.caret.path.clone()),
@@ -1565,13 +1606,13 @@ impl Editor {
             self.smooth_scroll.request_reveal_frame(window);
             return;
         }
-        let refine_path = target_path.clone().unwrap_or_else(|| TextPath::top(ix));
+        let refine_path = target_path.clone().unwrap_or_else(|| TextPath::top(block_ix));
         if unfolded || (target_path.is_some() && self.painted.get(&refine_path).is_none()) {
             self.smooth_scroll.cancel();
-            self.heading_refine = Some((refine_path, 4));
-            if self.list.bounds_for_item(ix).is_none() {
+            self.settle_at_heading(refine_path, 4);
+            if self.list.bounds_for_item(item_ix).is_none() {
                 self.list.scroll_to(gpui::ListOffset {
-                    item_ix: ix,
+                    item_ix,
                     offset_in_item: px(0.0),
                 });
             }
@@ -1579,14 +1620,14 @@ impl Editor {
             self.smooth_scroll.request_reveal_frame(window);
         } else {
             let inset = self.block_jump_inset();
-            let item_inset = if ix == 0 { self.note_top_inset } else { px(0.0) };
+            let item_inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
             let delta = if let Some(tp) = target_path.as_ref()
                 && let Some((pb, _)) = self.painted.get(tp)
             {
-                self.heading_refine = None;
+                self.clear_pending_reveal();
                 f32::from(pb.top() - view.top() - inset)
-            } else if let Some(b) = self.list.bounds_for_item(ix) {
-                self.heading_refine = None;
+            } else if let Some(b) = self.list.bounds_for_item(item_ix) {
+                self.clear_pending_reveal();
                 f32::from(b.top() + item_inset - view.top() - inset)
             } else {
                 let (est_offset, est_content, _) = crate::scrollbar::estimated_metrics(&self.list);
@@ -1598,8 +1639,8 @@ impl Editor {
                 } else {
                     self.doc.blocks.len().max(1)
                 } as f32;
-                let est_y = f32::from(est_content) * (ix as f32 / n);
-                self.heading_refine = Some((refine_path, 3));
+                let est_y = f32::from(est_content) * (item_ix as f32 / n);
+                self.settle_at_heading(refine_path, 3);
                 est_y - f32::from(est_offset + inset)
             };
             if delta.abs() > 1.0 {
@@ -1608,7 +1649,7 @@ impl Editor {
         }
         if let Some(orig) = origin {
             let dest = crate::history::NavAnchor {
-                block: ix,
+                block: item_ix,
                 in_source: false,
                 offset_y: 0.0,
                 caret_path: Some(self.caret.path.clone()),
@@ -1616,62 +1657,6 @@ impl Editor {
                 target_id: Some(anchor.to_string()),
             };
             self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
-        }
-    }
-
-    pub(crate) fn step_pending_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.list.viewport_bounds();
-        if view.size.height <= px(0.0) {
-            return;
-        }
-        if let Some(anchor) = self.take_pending_heading() {
-            self.scroll_to_heading_internal(&anchor, false, window, cx);
-            if self.heading_refine.is_some() && !self.smooth_scroll.is_animating() {
-                self.smooth_scroll.request_reveal_frame(window);
-            }
-            return;
-        }
-        if let Some((tp, tries)) = self.heading_refine.clone() {
-            if self.smooth_scroll.is_animating() {
-                return;
-            }
-            let shown = if tp.steps.is_empty() && tp.cell.is_none() { None } else { self.drawn_text(&tp) };
-            if let Some(shown) = shown {
-                if crate::rawdraw::hscroll::reveal_match(self, &tp, &shown, &[]) {
-                    self.forget_paint();
-                    self.smooth_scroll.request_reveal_frame(window);
-                }
-                let delta = f32::from(shown.bounds.top() - view.top() - self.block_jump_inset());
-                self.heading_refine = None;
-                if delta.abs() > 4.0 {
-                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
-                }
-            } else if ((tp.steps.is_empty() && tp.cell.is_none()) || self.doc.flat(&tp).is_none() || tries <= 1)
-                && let Some(b) = self.list.bounds_for_item(tp.block)
-            {
-                let item_inset = if tp.block == 0 && tp.steps.is_empty() {
-                    self.note_top_inset
-                } else {
-                    px(0.0)
-                };
-                let delta = f32::from(b.top() + item_inset - view.top() - self.block_jump_inset());
-                self.heading_refine = None;
-                if delta.abs() > 4.0 {
-                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
-                }
-            } else if tries > 0 {
-                let block = tp.block;
-                self.heading_refine = Some((tp, tries - 1));
-                if self.list.bounds_for_item(block).is_none() {
-                    self.list.scroll_to(gpui::ListOffset {
-                        item_ix: block,
-                        offset_in_item: px(0.0),
-                    });
-                }
-                self.smooth_scroll.request_reveal_frame(window);
-            } else {
-                self.heading_refine = None;
-            }
         }
     }
 
@@ -1683,6 +1668,164 @@ impl Editor {
         self.drag_state_mut().pending_reveal = None;
     }
 
+    pub(crate) fn set_pending_reveal(&mut self, req: RevealRequest) {
+        self.reveal = 0;
+        self.drag_state_mut().pending_reveal = Some(req);
+    }
+
+    pub(crate) fn cancel_pending_reveal_for_find(&mut self) {
+        if matches!(
+            self.drag_state().pending_reveal.as_ref(),
+            Some(RevealRequest { asker: RevealAsker::Find { .. }, .. })
+        ) {
+            self.clear_pending_reveal();
+        }
+    }
+
+    fn has_ai_mark(&self, id: &str) -> bool {
+        self.ai_marks
+            .spans
+            .values()
+            .any(|spans| spans.iter().any(|s| s.id == id))
+            || self
+                .ai_marks
+                .raw
+                .values()
+                .any(|slots| slots.values().any(|spans| spans.iter().any(|s| s.id == id)))
+    }
+
+    pub(crate) fn prune_stale_ai_mark_reveal(&mut self) {
+        let stale = matches!(
+            self.drag_state().pending_reveal.as_ref(),
+            Some(RevealRequest { asker: RevealAsker::AiMark { id }, .. }) if !self.has_ai_mark(id)
+        );
+        if stale {
+            self.clear_pending_reveal();
+        }
+    }
+
+    /// Keeps `path` at the top of the view for at most `tries` frames, until it is painted.
+    pub(crate) fn settle_at_heading(&mut self, path: TextPath, tries: u8) {
+        self.set_pending_reveal(RevealRequest {
+            asker: RevealAsker::HeadingLink,
+            doc_rev: self.doc_rev(),
+            target: RevealTarget::TextRange {
+                block_fallback: path.steps.is_empty() && path.cell.is_none(),
+                path,
+                spans: Vec::new(),
+                index_slot: None,
+                align_top: true,
+            },
+            tries: 0,
+            max_tries: tries,
+        });
+    }
+
+    pub(crate) fn is_settling_at_heading(&self) -> bool {
+        self.drag_state().pending_reveal.as_ref().is_some_and(|req| req.asker == RevealAsker::HeadingLink)
+    }
+
+    pub(crate) fn queue_pending_anchor(&mut self, anchor: String) {
+        self.set_pending_reveal(RevealRequest {
+            asker: RevealAsker::HeadingLink,
+            doc_rev: self.doc_rev(),
+            target: RevealTarget::PendingAnchor(anchor),
+            tries: 0,
+            max_tries: crate::find::MAX_REVEAL_TRIES,
+        });
+    }
+
+    /// A move of the caret since the last frame asks to bring it into view.
+    pub(crate) fn queue_caret_reveal(&mut self) {
+        if self.reveal > 0 {
+            let smooth_near = self.reveal >= 2;
+            self.reveal = 0;
+            if !self.dragging && self.zoom_pin.is_none() && !self.has_pending_pin() {
+                self.set_pending_reveal(RevealRequest {
+                    asker: RevealAsker::Caret,
+                    doc_rev: self.doc_rev(),
+                    target: RevealTarget::Caret { smooth_near },
+                    tries: 0,
+                    max_tries: 6,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn reveal_ai_mark_by_id(
+        &mut self,
+        id: String,
+        path: TextPath,
+        range: Range<usize>,
+        selectable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selectable {
+            self.reveal_path_for_navigation(&path);
+            self.move_to(marklore_core::edit::Caret { path: path.clone(), at: range.start }, false, cx);
+            self.reveal = 0;
+        }
+        self.queue_reveal(
+            RevealRequest {
+                asker: RevealAsker::AiMark { id },
+                doc_rev: self.doc_rev(),
+                target: RevealTarget::TextRange {
+                    path,
+                    spans: vec![crate::find::HitSpan::Flat(range)],
+                    index_slot: None,
+                    block_fallback: false,
+                    align_top: false,
+                },
+                tries: 0,
+                max_tries: crate::find::MAX_REVEAL_TRIES,
+            },
+            window,
+            Some(cx),
+        );
+        cx.notify();
+    }
+
+    fn is_reveal_request_live(&self, req: &RevealRequest) -> bool {
+        // A heading by its name is looked up when the list is laid out, whatever the revision is by then.
+        let by_name = matches!(req.target, RevealTarget::PendingAnchor(_));
+        if !by_name && (self.modes.is_source() || req.doc_rev != self.doc_rev()) {
+            return false;
+        }
+        let target_ok = match &req.target {
+            RevealTarget::Caret { .. } => self.caret.path.block < self.doc.blocks.len(),
+            RevealTarget::TextRange { path, .. } => path.block < self.doc.blocks.len(),
+            RevealTarget::FootnoteDef { num, .. } => {
+                self.modes.is_read()
+                    && self.footnotes.entry_by_num(*num).is_some()
+                    && self.footnote_host_list_item().is_some()
+            }
+            RevealTarget::PendingAnchor(_) => true,
+        };
+        if !target_ok {
+            return false;
+        }
+        match &req.asker {
+            RevealAsker::Caret => {
+                !self.dragging && self.zoom_pin.is_none() && !self.has_pending_pin()
+            }
+            RevealAsker::Find { scan_gen, match_index } => self.find.as_ref().is_some_and(|f| {
+                f.source.is_none()
+                    && !f.invalid_regex
+                    && f.scan_gen == *scan_gen
+                    && f.current == Some(*match_index)
+                    && f.matches.get(*match_index).is_some()
+            }),
+            RevealAsker::AiMark { id } => self.has_ai_mark(id),
+            RevealAsker::FootnoteLink { num } => {
+                self.modes.is_read()
+                    && self.footnotes.entry_by_num(*num).is_some()
+                    && self.footnote_host_list_item().is_some()
+            }
+            RevealAsker::HeadingLink => true,
+        }
+    }
+
     /// The highest a match or mark may stand in the view, and where one is brought.
     pub(crate) fn match_reveal_y(&self, window: &Window) -> (Pixels, Pixels) {
         let view = self.list.viewport_bounds();
@@ -1692,76 +1835,164 @@ impl Editor {
         (min_y, (view.top() + cover + (view.size.height - cover) * 0.33).max(min_y))
     }
 
-    /// Unified navigation for find matches and AI marks: reveals `spans` of
-    /// `path`, fitting the union of all range rects when it fits in the view,
-    /// otherwise its start. If drawn geometry is stale or missing, queues the
-    /// request until the list paints the current revision and layout.
-    pub(crate) fn reveal_text_range(
+    fn scroll_toward_unpainted_target(
         &mut self,
-        req: crate::quoteedit::PendingReveal,
-        window: &mut Window,
+        path: &TextPath,
+        index_slot: Option<usize>,
+        tries: u8,
+        only_if_missing: bool,
+        window: &Window,
     ) {
-        let unfolded = self.reveal_path_for_navigation(&req.path)
-            | req.index_slot.is_some_and(|slot| self.unfold_index_entry_for_find(req.path.block, slot));
+        let mut jumped_to_table_row = false;
+        if self.drawn_layout_valid()
+            && let Some(cell) = self.cell_path_cached(path)
+            && let Some((r, _)) = cell.cell
+            && self.list.viewport_bounds().size.height > px(0.0)
+            && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
+        {
+            self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
+            self.forget_paint();
+            jumped_to_table_row = true;
+        }
+        if jumped_to_table_row {
+            return;
+        }
+        let item_ix = self.find_match_list_item(path.block, index_slot).unwrap_or(path.block);
+        if only_if_missing && self.list.bounds_for_item(item_ix).is_some() {
+            return;
+        }
+        let target_ix = if tries == 0 {
+            item_ix.saturating_sub(2)
+        } else if tries == 1 {
+            item_ix
+        } else {
+            item_ix.saturating_sub(1)
+        };
+        self.list.scroll_to(gpui::ListOffset {
+            item_ix: target_ix,
+            offset_in_item: px(0.0),
+        });
+        self.forget_paint();
+    }
+
+    pub(crate) fn queue_reveal(
+        &mut self,
+        req: RevealRequest,
+        window: &mut Window,
+        cx: Option<&mut Context<Self>>,
+    ) {
+        if !self.is_reveal_request_live(&req) {
+            self.clear_pending_reveal();
+            return;
+        }
+        self.reveal = 0;
+        let unfolded = match &req.target {
+            RevealTarget::TextRange { path, index_slot, .. } => {
+                self.reveal_path_for_navigation(path)
+                    | index_slot.is_some_and(|slot| self.unfold_index_entry_for_find(path.block, slot))
+            }
+            _ => false,
+        };
         if unfolded {
             self.forget_paint();
         }
-        let item_ix = self.find_match_list_item(req.path.block, req.index_slot).unwrap_or(req.path.block);
-        self.smooth_scroll.cancel();
-        if !unfolded && self.drawn_layout_valid() {
-            if self.try_reveal_drawn(&req, window) {
-                self.clear_pending_reveal();
-                return;
-            }
-            let mut jumped_to_table_row = false;
-            if let Some(cell) = self.cell_path_cached(&req.path)
-                && let Some((r, _)) = cell.cell
-                && self.list.viewport_bounds().size.height > px(0.0)
-                && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
-            {
-                self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
-                self.forget_paint();
-                jumped_to_table_row = true;
-            }
-            if !jumped_to_table_row && self.list.bounds_for_item(item_ix).is_none() {
-                self.list.scroll_to(gpui::ListOffset {
-                    item_ix: item_ix.saturating_sub(2),
-                    offset_in_item: px(0.0),
-                });
-                self.forget_paint();
-            }
+        if !matches!(req.asker, RevealAsker::Caret) || !self.smooth_scroll.following_caret() {
+            self.smooth_scroll.cancel();
         }
-        self.drag_state_mut().pending_reveal = Some(req);
+        if !unfolded && self.drawn_layout_valid() && self.try_reveal_drawn(&req, window, cx) {
+            self.clear_pending_reveal();
+            return;
+        }
+        match &req.target {
+            RevealTarget::TextRange { path, index_slot, .. } => {
+                let (path, index_slot) = (path.clone(), *index_slot);
+                self.scroll_toward_unpainted_target(&path, index_slot, 0, true, window);
+            }
+            RevealTarget::FootnoteDef { .. } => {
+                if let Some(host_item) = self.footnote_host_list_item()
+                    && self.list.bounds_for_item(host_item).is_none()
+                {
+                    self.stop_scrolling();
+                    self.list.scroll_to_reveal_item(host_item);
+                    self.forget_paint();
+                }
+            }
+            RevealTarget::Caret { .. } | RevealTarget::PendingAnchor(_) => {}
+        }
+        self.set_pending_reveal(req);
         self.smooth_scroll.request_reveal_frame(window);
     }
 
     /// Where what `req` asks for stands in the drawn view; `None` when it is not drawn.
-    pub(crate) fn drawn_rects(&self, req: &crate::quoteedit::PendingReveal) -> Option<Vec<Bounds<Pixels>>> {
+    pub(crate) fn drawn_rects(&self, req: &RevealRequest) -> Option<Vec<Bounds<Pixels>>> {
         if !self.drawn_layout_valid() {
             return None;
         }
-        if req.block_fallback {
-            let item_ix = self.find_match_list_item(req.path.block, req.index_slot)?;
-            let b = self.list.bounds_for_item(item_ix)?;
-            let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
-            return Some(vec![Bounds::from_corners(gpui::point(b.left(), b.top() + inset), b.bottom_right())]);
+        match &req.target {
+            RevealTarget::TextRange { path, spans, index_slot, block_fallback, .. } => {
+                if *block_fallback {
+                    let item_ix = self.find_match_list_item(path.block, *index_slot)?;
+                    let b = self.list.bounds_for_item(item_ix)?;
+                    let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
+                    return Some(vec![Bounds::from_corners(gpui::point(b.left(), b.top() + inset), b.bottom_right())]);
+                }
+                let shown = self.drawn_text(path)?;
+                let rects: Vec<Bounds<Pixels>> = if spans.is_empty() {
+                    vec![shown.bounds]
+                } else {
+                    spans.iter().flat_map(|span| shown.rects(span)).collect()
+                };
+                (!rects.is_empty()).then_some(rects)
+            }
+            RevealTarget::FootnoteDef { num, .. } => {
+                self.footnote_bounds.borrow().get(num).copied().map(|b| vec![b])
+            }
+            RevealTarget::Caret { .. } | RevealTarget::PendingAnchor(_) => None,
         }
-        let shown = self.drawn_text(&req.path)?;
-        let rects: Vec<Bounds<Pixels>> = if req.spans.is_empty() {
-            vec![shown.bounds]
-        } else {
-            req.spans.iter().flat_map(|span| shown.rects(span)).collect()
-        };
-        (!rects.is_empty()).then_some(rects)
     }
 
-    fn try_reveal_drawn(&mut self, req: &crate::quoteedit::PendingReveal, window: &mut Window) -> bool {
+    fn try_reveal_drawn(
+        &mut self,
+        req: &RevealRequest,
+        window: &mut Window,
+        cx: Option<&mut Context<Self>>,
+    ) -> bool {
         let Some(rects) = self.drawn_rects(req) else {
             return false;
         };
         let view = self.list.viewport_bounds();
         if view.size.height <= px(0.0) {
             return false;
+        }
+        let align_top = match &req.target {
+            RevealTarget::TextRange { align_top, .. } | RevealTarget::FootnoteDef { align_top, .. } => *align_top,
+            _ => false,
+        };
+        if align_top {
+            let mut moved = false;
+            if let RevealTarget::TextRange { path, block_fallback: false, .. } = &req.target
+                && crate::rawdraw::hscroll::reveal_match_rects(self, path, &rects)
+            {
+                moved = true;
+            }
+            let inset = match &req.target {
+                RevealTarget::FootnoteDef { .. } => px(32.0),
+                _ => self.block_jump_inset(),
+            };
+            let delta = f32::from(rects[0].top() - view.top() - inset);
+            if delta.abs() > 1.0 {
+                if let Some(cx) = cx {
+                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
+                } else {
+                    self.list.scroll_by(px(delta));
+                    moved = true;
+                }
+            }
+            if moved {
+                self.forget_paint();
+                self.smooth_scroll.request_reveal_frame(window);
+            }
+            return true;
         }
         let (min_y, target_y) = self.match_reveal_y(window);
         let max_y = (view.bottom() - px(40.0)).max(min_y);
@@ -1778,7 +2009,9 @@ impl Editor {
             self.list.scroll_by(top - want_top);
             moved = true;
         }
-        if !req.block_fallback && crate::rawdraw::hscroll::reveal_match_rects(self, &req.path, &rects) {
+        if let RevealTarget::TextRange { path, block_fallback: false, .. } = &req.target
+            && crate::rawdraw::hscroll::reveal_match_rects(self, path, &rects)
+        {
             moved = true;
         }
         if moved {
@@ -1788,45 +2021,164 @@ impl Editor {
         true
     }
 
-    /// Completes a queued find or AI-mark reveal after the list paints the
-    /// current revision and layout.
-    pub(crate) fn step_pending_reveal(&mut self, window: &mut Window) {
+    /// Completes a queued reveal request after the list paints the current
+    /// revision and layout.
+    pub(crate) fn step_pending_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue_caret_reveal();
         let Some(mut req) = self.drag_state_mut().pending_reveal.take() else {
             return;
         };
-        if self.try_reveal_drawn(&req, window) {
+        if !self.is_reveal_request_live(&req) {
             return;
         }
-        if req.tries < crate::find::MAX_REVEAL_TRIES {
-            if self.drawn_layout_valid()
-                && let Some(cell) = self.cell_path_cached(&req.path)
-                && let Some((r, _)) = cell.cell
-                && self.list.viewport_bounds().size.height > px(0.0)
-                && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
-            {
-                self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
-                self.forget_paint();
-                req.tries += 1;
-                self.drag_state_mut().pending_reveal = Some(req);
-                self.smooth_scroll.request_reveal_frame(window);
-                return;
+        let view = self.list.viewport_bounds();
+        match &req.target {
+            RevealTarget::PendingAnchor(anchor) => {
+                let anchor = anchor.clone();
+                if view.size.height <= px(0.0) {
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    return;
+                }
+                self.scroll_to_heading_internal(&anchor, false, window, cx);
             }
-            let item_ix = self.find_match_list_item(req.path.block, req.index_slot).unwrap_or(req.path.block);
-            let target_ix = if req.tries == 0 {
-                item_ix.saturating_sub(2)
-            } else if req.tries == 1 {
-                item_ix
-            } else {
-                item_ix.saturating_sub(1)
-            };
-            self.list.scroll_to(gpui::ListOffset {
-                item_ix: target_ix,
-                offset_in_item: px(0.0),
-            });
-            self.forget_paint();
-            req.tries += 1;
-            self.drag_state_mut().pending_reveal = Some(req);
-            self.smooth_scroll.request_reveal_frame(window);
+            RevealTarget::Caret { smooth_near } => {
+                let smooth_near = *smooth_near;
+                if self.drawn_layout_valid()
+                    && let Some((bounds, layout)) = self.painted.get(&self.caret.path).cloned()
+                {
+                    let c = layout.caret_rect(self.caret.at, self.upstream);
+                    let mut moved = false;
+                    if view.size.height > px(0.0) {
+                        let margin = px(f32::from(self.style.size) * 0.75);
+                        let shift = crate::smooth_scroll::bring_into_view_shift(
+                            bounds.origin.y + c.origin.y,
+                            bounds.origin.y + c.origin.y + c.size.height,
+                            (view.top() + self.toolbar_cover()).min(view.bottom()),
+                            view.bottom(),
+                            margin,
+                        );
+                        if shift != px(0.0) {
+                            crate::trace::count_scroll_adjust();
+                            let jump = f32::from(shift);
+                            if cx.reduce_motion() {
+                                self.list.scroll_by(shift);
+                                moved = true;
+                            } else if jump.abs() > f32::from(view.size.height) * 0.75 {
+                                self.smooth_scroll.clone().scroll_by_reveal(jump, window, cx);
+                            } else {
+                                self.smooth_scroll.clone().scroll_by_caret(jump, window, cx);
+                            }
+                        }
+                    }
+                    let selected = self.selected_in(&self.caret.path);
+                    if crate::rawdraw::hscroll::reveal_caret(
+                        self,
+                        &self.caret.path,
+                        bounds.origin.x,
+                        &c,
+                        selected.as_ref(),
+                        &layout,
+                    ) {
+                        moved = true;
+                    }
+                    if moved {
+                        self.forget_paint();
+                        self.smooth_scroll.request_reveal_frame(window);
+                    }
+                    return;
+                }
+                if self.doc.flat(&self.caret.path).is_none()
+                    && let Some(b) = self
+                        .block_to_list_item(self.caret.path.block)
+                        .and_then(|ix| self.list.bounds_for_item(ix))
+                    && view.size.height > px(0.0)
+                    && b.bottom() > (view.top() + self.toolbar_cover()).min(view.bottom())
+                    && b.top() < view.bottom()
+                {
+                    return;
+                }
+                if req.tries == 0
+                    && smooth_near
+                    && !cx.reduce_motion()
+                    && let Some(shift) = self.near_reveal_shift()
+                {
+                    self.smooth_scroll.clone().scroll_by_caret(f32::from(shift), window, cx);
+                    return;
+                }
+                if req.tries < req.max_tries {
+                    let path = self.caret.path.clone();
+                    if self.drawn_layout_valid()
+                        && let Some(cell) = self.cell_path_cached(&path)
+                        && let Some((r, _)) = cell.cell
+                        && view.size.height > px(0.0)
+                        && let Some(rb) = self.table_hits.row_bounds(&TextPath { cell: None, ..cell }, r)
+                    {
+                        self.list.scroll_by(rb.top() - self.match_reveal_y(window).1);
+                    } else {
+                        self.scroll_block_to_reveal(path.block);
+                    }
+                    self.forget_paint();
+                    req.tries += 1;
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    crate::trace::count_reveal_anim();
+                    self.smooth_scroll.request_reveal_frame(window);
+                }
+            }
+            RevealTarget::TextRange { path, index_slot, block_fallback, .. } => {
+                let (path, index_slot, block_fallback) = (path.clone(), *index_slot, *block_fallback);
+                if req.asker == RevealAsker::HeadingLink && self.smooth_scroll.is_animating() {
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    return;
+                }
+                if self.try_reveal_drawn(&req, window, Some(cx)) {
+                    return;
+                }
+                if req.asker == RevealAsker::HeadingLink
+                    && (block_fallback || self.doc.flat(&path).is_none() || req.tries + 1 >= req.max_tries)
+                    && view.size.height > px(0.0)
+                    && let Some(item_ix) = self.block_to_list_item(path.block)
+                    && let Some(b) = self.list.bounds_for_item(item_ix)
+                {
+                    let item_inset = if item_ix == 0 && path.steps.is_empty() {
+                        self.note_top_inset
+                    } else {
+                        px(0.0)
+                    };
+                    let delta = f32::from(b.top() + item_inset - view.top() - self.block_jump_inset());
+                    if delta.abs() > 4.0 {
+                        self.smooth_scroll.clone().scroll_by(delta, window, cx);
+                    }
+                    return;
+                }
+                if req.tries < req.max_tries {
+                    self.scroll_toward_unpainted_target(&path, index_slot, req.tries, false, window);
+                    req.tries += 1;
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    self.smooth_scroll.request_reveal_frame(window);
+                }
+            }
+            RevealTarget::FootnoteDef { .. } => {
+                if self.try_reveal_drawn(&req, window, Some(cx)) {
+                    return;
+                }
+                let Some(host_item) = self.footnote_host_list_item() else {
+                    return;
+                };
+                if req.tries > 0
+                    && self.drawn_layout_valid()
+                    && self.list.bounds_for_item(host_item).is_some()
+                {
+                    return;
+                }
+                if req.tries < req.max_tries {
+                    self.stop_scrolling();
+                    self.list.scroll_to_reveal_item(host_item);
+                    self.forget_paint();
+                    req.tries += 1;
+                    self.drag_state_mut().pending_reveal = Some(req);
+                    self.smooth_scroll.request_reveal_frame(window);
+                }
+            }
         }
     }
 

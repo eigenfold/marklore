@@ -365,6 +365,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         )
     });
 
+    let show_footnotes = this_ed.footnote_host_list_item() == Some(slot_ix);
     let bottom_pad = slot_bottom_pad(this_ed.viewport_h, slot_ix, ix.slots.len());
 
     div()
@@ -380,6 +381,19 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         .child(inner)
         .when(cta_after_inner, |d| d.children(gen_cta.take()))
         .children(fold_clip)
+        .when(show_footnotes, |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .max_w(col_w)
+                    .child(this_ed.render_footnotes_section(
+                        this,
+                        this_ed.list_item_to_block(slot_ix).unwrap_or(0),
+                        col_w,
+                        window,
+                    )),
+            )
+        })
         .into_any_element()
 }
 

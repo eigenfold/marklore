@@ -559,6 +559,24 @@ pub(crate) fn shot_diagram_copy(editor_id: Option<EntityId>, path: &TextPath) ->
     SHOT_DIAGRAM_COPY.with(|m| m.borrow().get(&(editor_id, path.clone())).cloned())
 }
 
+#[cfg(feature = "shot")]
+pub(crate) fn clear_editor_shot_toolbars(editor_id: EntityId) {
+    SHOT_TOOLBARS.with(|m| m.borrow_mut().retain(|(eid, _), _| *eid != Some(editor_id)));
+    SHOT_DIAGRAM_COPY.with(|m| m.borrow_mut().retain(|(eid, _), _| *eid != Some(editor_id)));
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn clear_block_shot_toolbars(editor_id: EntityId, block: usize) {
+    SHOT_TOOLBARS.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || p.block != block));
+    SHOT_DIAGRAM_COPY.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || p.block != block));
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn retain_shot_toolbars(editor_id: EntityId, keep: impl Fn(usize) -> bool) {
+    SHOT_TOOLBARS.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || keep(p.block)));
+    SHOT_DIAGRAM_COPY.with(|m| m.borrow_mut().retain(|(eid, p), _| *eid != Some(editor_id) || keep(p.block)));
+}
+
 fn place_lang_menu(field_bounds: Option<Bounds<Pixels>>, viewport: Size<Pixels>) -> Point<Pixels> {
     let anchor = field_bounds
         .unwrap_or_else(|| Bounds::new(point(px(16.0), px(60.0)), size(px(FIELD_WIDTH), px(0.0))));
@@ -1318,7 +1336,7 @@ impl RenderOnce for CodeCard {
                 p.code_ink,
             ),
         };
-        let body_el = if let Some(ed) = &selects {
+        let body_el = if let Some(ed) = &editor {
             // Where the body shows, for a right click in its padding, for drags
             // beside an unwrapped line and below the cut-off of a folded one.
             let folded = fold_anim.is_some() || is_collapsed;
@@ -1445,10 +1463,12 @@ impl RenderOnce for CodeCard {
         // The row clears its old geometry at the start of prepaint, after render.
         if let Some((hits, path, handle)) = scroll_box {
             card = card.on_children_prepainted(move |_, _, _| {
+                let painted_x = handle.offset().x;
                 hits.register_scroll_box(path.clone(), ScrollBox {
                     handle: handle.clone(),
                     inner_w: None,
                     view: None,
+                    painted_x,
                 });
             });
         }

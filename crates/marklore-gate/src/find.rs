@@ -1814,6 +1814,7 @@ impl Editor {
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_pending_find(cx);
         let Some(f) = self.find.take() else { return };
+        self.cancel_pending_reveal_for_find();
         if f.navigated && !self.select_source_match(&f, cx) {
             if let Some(MatchLocation::Text { path, flat_range, .. }) =
                 f.current.and_then(|i| f.matches.get(i)).map(|m| &m.loc)
@@ -1943,6 +1944,7 @@ impl Editor {
                     need_ed_notify = !f.hits.clear().is_empty();
                 }
             }
+            self.cancel_pending_reveal_for_find();
             self.notify_find_bar(cx);
             if need_src_notify {
                 self.notify_source_view(cx);
@@ -1974,6 +1976,7 @@ impl Editor {
             } else {
                 false
             };
+            self.cancel_pending_reveal_for_find();
             self.notify_find_bar(cx);
             if need_ed_notify {
                 cx.notify();
@@ -2011,7 +2014,7 @@ impl Editor {
         state.source = None;
         state.pending_full = true;
         self.find = Some(state);
-        self.clear_pending_reveal();
+        self.cancel_pending_reveal_for_find();
 
         self.notify_find_bar(cx);
         if !changed.is_empty() {
@@ -2244,7 +2247,7 @@ impl Editor {
             let changed = state.hits.clear();
             state.source = Some(Rc::new(hits));
             self.find = Some(state);
-            self.clear_pending_reveal();
+            self.cancel_pending_reveal_for_find();
             return (changed, None);
         }
         let compiled = crate::find_replace::CompiledQuery::compile(&query, opts);
@@ -2269,7 +2272,7 @@ impl Editor {
         state.navigated = navigated;
         state.source = None;
         self.find = Some(state);
-        self.clear_pending_reveal();
+        self.cancel_pending_reveal_for_find();
         (changed, cur_pos)
     }
 
@@ -2690,17 +2693,41 @@ impl Editor {
             return;
         }
         if let Some(req) = self.current_match_reveal() {
-            self.reveal_text_range(req, window);
+            self.queue_reveal(req, window, None);
         }
     }
 
     /// What has to be brought into view for the current match.
-    fn current_match_reveal(&self) -> Option<crate::quoteedit::PendingReveal> {
+    fn current_match_reveal(&self) -> Option<crate::links::RevealRequest> {
         let f = self.find.as_ref()?;
-        let m = f.matches.get(f.current?)?;
+        let cur_idx = f.current?;
+        let m = f.matches.get(cur_idx)?;
+        let asker = crate::links::RevealAsker::Find { scan_gen: f.scan_gen, match_index: cur_idx };
+        let doc_rev = self.doc_rev();
+        if self.modes.is_read() && m.path().steps.is_empty() && self.footnotes.is_def_block(m.block) {
+            return self.footnotes.entry_by_def_block(m.block).map(|entry| crate::links::RevealRequest {
+                asker,
+                doc_rev,
+                target: crate::links::RevealTarget::FootnoteDef { num: entry.num, align_top: false },
+                tries: 0,
+                max_tries: MAX_REVEAL_TRIES,
+            });
+        }
         let path = m.text_path(&self.doc);
         let block_fallback = m.raw_slot().is_some() && m.is_raw() && path == *m.path();
-        Some(crate::quoteedit::PendingReveal { path, spans: m.spans().to_vec(), index_slot: m.raw_slot(), block_fallback, tries: 0 })
+        Some(crate::links::RevealRequest {
+            asker,
+            doc_rev,
+            target: crate::links::RevealTarget::TextRange {
+                path,
+                spans: m.spans().to_vec(),
+                index_slot: m.raw_slot(),
+                block_fallback,
+                align_top: false,
+            },
+            tries: 0,
+            max_tries: MAX_REVEAL_TRIES,
+        })
     }
 
     fn current_match_is_drawn(&self) -> bool {

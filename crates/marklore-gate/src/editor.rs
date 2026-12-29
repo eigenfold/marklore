@@ -152,7 +152,6 @@ pub struct Editor {
     /// Bring the caret into view at the next paint (2: set this frame; 1:
     /// the caret's block was not painted, reveal the block instead).
     pub reveal: u8,
-    reveal_tries: u8,
     /// The caret sits at the end of a wrapped line rather than at the start
     /// of the next (after End): the same offset, shown upstream.
     pub upstream: bool,
@@ -249,8 +248,6 @@ pub struct Editor {
     note_peek: Option<Entity<crate::linkpreview::NotePeek>>,
     _lib_sub: Option<gpui::Subscription>,
     focus_origin_subs: Option<(Vec<FocusHandle>, Vec<gpui::Subscription>)>,
-    pending_heading: Option<String>,
-    pub(crate) heading_refine: Option<(TextPath, u8)>,
     pub(crate) stored_marks: Option<marklore_core::Marks>,
     /// The column Up and Down keep (`vertical_x`), with the place of the text
     /// column, the caret and the note revision it is good for.
@@ -466,7 +463,6 @@ impl Editor {
             autoscroll: None,
             autoscroll_task: None,
             reveal: 0,
-            reveal_tries: 0,
             upstream: false,
             places,
             marked: None,
@@ -527,8 +523,6 @@ impl Editor {
             note_peek: None,
             _lib_sub: None,
             focus_origin_subs: None,
-            pending_heading: None,
-            heading_refine: None,
             stored_marks: None,
             goal_x: None,
             bubble: crate::bubble::BubbleState::new(cx),
@@ -580,6 +574,12 @@ impl Editor {
         {
             let editor_id = cx.entity_id();
             cx.on_release(move |_, _| crate::diagram_view::clear_editor_paint_state(editor_id))
+                .detach();
+        }
+        #[cfg(feature = "shot")]
+        {
+            let editor_id = cx.entity_id();
+            cx.on_release(move |_, _| crate::rawdraw::codetoolbar::clear_editor_shot_toolbars(editor_id))
                 .detach();
         }
         ed
@@ -822,22 +822,6 @@ impl Editor {
         cx.emit(event);
     }
 
-    pub(crate) fn set_pending_heading(&mut self, anchor: String) {
-        self.pending_heading = Some(anchor);
-    }
-
-    pub(crate) fn clear_pending_heading(&mut self) {
-        self.pending_heading = None;
-    }
-
-    pub(crate) fn take_pending_heading(&mut self) -> Option<String> {
-        self.pending_heading.take()
-    }
-
-    pub(crate) fn has_pending_heading(&self) -> bool {
-        self.pending_heading.is_some()
-    }
-
     pub(crate) fn set_shell_modal_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.shell_modal_open = open;
         cx.notify();
@@ -1032,7 +1016,7 @@ impl Editor {
     }
 
     /// Keeps the caret in view: the painted caret block scrolls just enough
-    /// (`TextBlock::paint`); a block out of view is brought in first, by a
+    /// (`Editor::step_pending_reveal`); a block out of view is brought in first, by a
     /// short glide when it lies just past the edge (the frame after the list
     /// paints starts it, [`Editor::near_reveal_shift`]), else at once.
     pub(crate) fn request_reveal(&mut self) {
@@ -1046,7 +1030,6 @@ impl Editor {
             self.smooth_scroll.cancel();
         }
         self.reveal = 2;
-        self.reveal_tries = 0;
         let ix = self.block_to_list_item(self.caret.path.block).unwrap_or(self.caret.path.block);
         let off_screen = self.list.item_is_above_viewport(ix) == Some(true) || self.list.item_is_below_viewport(ix) == Some(true);
         if off_screen && self.near_reveal_shift().is_none() {
@@ -1057,7 +1040,7 @@ impl Editor {
     /// How far to scroll to show the caret's block when it lies wholly past
     /// the edge of the view but within a view's height of it: its first line
     /// below the view (the caret came down into it), its last line above
-    /// (the caret came up), with the margin `TextBlock::paint` keeps. `None`
+    /// (the caret came up), with the margin a reveal keeps. `None`
     /// when the block shows, lies farther, or its place is not known yet.
     pub(crate) fn near_reveal_shift(&self) -> Option<Pixels> {
         let item_ix = self.block_to_list_item(self.caret.path.block)?;
@@ -1796,7 +1779,7 @@ impl Editor {
                 let fold_or_html_press = (!shift
                     && !window.modifiers().control
                     && !window.modifiers().platform
-                    && self.heading_refine.is_none()
+                    && !self.is_settling_at_heading()
                     && (self.doc.raw_html_slot(&caret.path).is_some()
                         || (!self.editable && crate::detailsedit::details_fold_of_summary(&self.doc, &caret.path).is_some())))
                     .then(|| crate::quoteedit::PressedRange::inline_at(caret.clone(), caret.clone(), press_pos));
@@ -2491,7 +2474,7 @@ impl Editor {
                 let target_path = self.nav_anchor_reveal_path(anchor, off.item_ix);
                 self.reveal_path_for_navigation(&target_path);
                 if !target_path.steps.is_empty() && anchor.offset_y <= 0.5 {
-                    self.heading_refine = Some((target_path, 4));
+                    self.settle_at_heading(target_path, 4);
                 }
             }
             self.list.scroll_to(off);
@@ -2721,27 +2704,6 @@ impl Editor {
             self.drag.follows_page = true;
         }
         self.emit_event(EditorEvent::ManualScroll, cx);
-    }
-
-    pub(crate) fn reveal_ai_mark(
-        &mut self,
-        path: TextPath,
-        range: Range<usize>,
-        selectable: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if selectable {
-            self.reveal_path_for_navigation(&path);
-            self.move_to(Caret { path: path.clone(), at: range.start }, false, cx);
-            self.reveal = 0;
-        }
-        let spans = vec![crate::find::HitSpan::Flat(range)];
-        self.reveal_text_range(
-            crate::quoteedit::PendingReveal { path, spans, index_slot: None, block_fallback: false, tries: 0 },
-            window,
-        );
-        cx.notify();
     }
 
     pub(crate) fn scroll_to_outline_path(

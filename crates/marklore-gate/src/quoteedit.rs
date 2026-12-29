@@ -145,22 +145,13 @@ impl ReadingPin {
     }
 }
 
-/// A queued request to scroll a text range (a find match or an AI mark) into view
-/// once the list has painted the current document revision and layout.
-#[derive(Clone, Debug)]
-pub(crate) struct PendingReveal {
-    pub(crate) path: TextPath,
-    pub(crate) spans: Vec<crate::find::HitSpan>,
-    pub(crate) index_slot: Option<usize>,
-    pub(crate) block_fallback: bool,
-    pub(crate) tries: u8,
-}
-
 #[derive(Default)]
 pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
     drawn_texts: DrawnTexts,
-    pub(crate) pending_reveal: Option<PendingReveal>,
+    pub(crate) pending_reveal: Option<crate::links::RevealRequest>,
+    pub(crate) pressed_mark: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    pub(crate) fresh_fn_host: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) head_writes: u64,
     pub(crate) last_pos: Option<gpui::Point<Pixels>>,
     /// The pointer moved, or the wheel turned, since the press: only then does a
@@ -578,7 +569,7 @@ impl Editor {
     }
 
     pub(crate) fn is_selectable_atom(&self, path: &TextPath) -> bool {
-        if path.cell.is_some() || self.doc.is_folded_away(path) || self.doc.is_frontmatter(path) {
+        if path.cell.is_some() || self.is_folded_away_cached(path) || self.doc.is_frontmatter(path) {
             return false;
         }
         self.rule_at(path)
@@ -592,7 +583,7 @@ impl Editor {
         let mut q = TextPath { cell: None, ..from.clone() };
         loop {
             if let Some((sib, _)) = self.doc.sibling_block(&q, forward) {
-                if !self.doc.is_folded_away(&sib) && !self.doc.is_frontmatter(&sib) {
+                if !self.is_folded_away_cached(&sib) && !self.doc.is_frontmatter(&sib) {
                     return Some(sib);
                 }
                 q = sib;
@@ -610,7 +601,7 @@ impl Editor {
                     let mut n = q.clone();
                     let child = if forward { 0 } else { items[j].blocks.len().saturating_sub(1) };
                     n.steps.push(Step::List(j, child));
-                    if !self.doc.is_folded_away(&n) {
+                    if !self.is_folded_away_cached(&n) {
                         return Some(n);
                     }
                 }
@@ -1133,7 +1124,14 @@ impl Editor {
 
     /// Whether drawn geometry matches the live document revision and layout epoch.
     pub(crate) fn drawn_layout_valid(&self) -> bool {
-        self.paint_shows_doc() && self.drag_state().hit_epoch == Some(self.current_hit_epoch(self.last_list_w))
+        self.paint_shows_doc()
+            && self.drag_state().hit_epoch == Some(self.current_hit_epoch(self.last_list_w))
+            && !self.table_hits.any_hscroll_moved()
+    }
+
+    pub(crate) fn clear_pressed_mark(&self) {
+        *self.ai_marks.pressed_raw.borrow_mut() = None;
+        *self.drag_state().pressed_mark.borrow_mut() = None;
     }
 
     pub(crate) fn code_hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
@@ -1304,8 +1302,6 @@ impl Editor {
     pub(crate) fn clear_pointer_competing_scroll(&mut self) {
         self.reveal = 0;
         self.outline_target = None;
-        self.clear_pending_heading();
-        self.heading_refine = None;
         self.zoom_pin = None;
         if self.smooth_scroll.following_caret() {
             self.smooth_scroll.cancel();
@@ -1319,7 +1315,7 @@ impl Editor {
             view.size.height <= px(0.0) || (b.bottom() > view.top() && b.top() < view.bottom())
         };
         let keep_text = |&(p, b, _): &(&TextPath, Bounds<Pixels>, &crate::textblock::BlockLayout)| {
-            in_view(&b) && !self.folded_away(p.block) && !self.doc.is_folded_away(p) && (!for_drag || self.may_select_to(p))
+            in_view(&b) && !self.folded_away(p.block) && !self.is_folded_away_cached(p) && (!for_drag || self.may_select_to(p))
         };
         let mut text_items: Vec<_> = self.painted_beside(pos, false).filter(&keep_text).collect();
         let math_hits = self.math_edit.hits.borrow();
@@ -1333,9 +1329,9 @@ impl Editor {
                     && !(for_drag
                         && text_items
                             .iter()
-                            .any(|(tp, _, _)| self.doc.raw_html_slot(tp).is_some_and(|(rp, _)| rp == *p)))
+                            .any(|(tp, _, _)| self.raw_html_slot_cached(tp).is_some_and(|(rp, _)| rp == *p)))
                     && !self.folded_away(p.block)
-                    && !self.doc.is_folded_away(p)
+                    && !self.is_folded_away_cached(p)
                     && (!for_drag || self.may_select_to(p))
             })
             .map(|(p, b)| (p, *b))
@@ -2675,6 +2671,7 @@ impl Editor {
         d.diagram_bodies.borrow_mut().clear();
         d.row_ys.clear();
         d.fresh_blocks.borrow_mut().clear();
+        d.fresh_fn_host.set(false);
     }
 
     fn current_hit_epoch(&self, list_w: f32) -> HitEpoch {
@@ -2725,9 +2722,6 @@ impl Editor {
         self.backlinks.badge_hits.borrow_mut().remove(&ix);
         if ix == 0 {
             *self.prop_card.hits.borrow_mut() = Default::default();
-        }
-        if ix + 1 == self.doc.blocks.len() {
-            self.footnote_bounds.borrow_mut().clear();
         }
         if !self.ai_marks.raw_rects.borrow().is_empty() && !self.ai_marks.raw.is_empty() {
             let mut rects = self.ai_marks.raw_rects.borrow_mut();
@@ -2783,8 +2777,9 @@ impl Editor {
         }
         // The list moves its items; what they painted is kept by block.
         let block_of = |item: usize| self.list_item_to_block(item).filter(|&b| self.block_to_list_item(b) == Some(item));
+        let item_deltas = deltas;
         let deltas: std::collections::HashMap<usize, Pixels> =
-            deltas.into_iter().filter_map(|(item, dy)| Some((block_of(item)?, dy))).collect();
+            item_deltas.iter().filter_map(|(&item, &dy)| Some((block_of(item)?, dy))).collect();
         let keep: std::collections::HashSet<usize> = if after_paint {
             self.drag_state().row_ys.keys().filter_map(|&item| block_of(item)).collect()
         } else {
@@ -2793,9 +2788,10 @@ impl Editor {
         let active_block = self.caret.path.block;
         let active_in_vis = !after_paint || keep.contains(&active_block);
         let prop_in_vis = !after_paint || keep.contains(&0);
-        let last_ix = self.doc.blocks.len().saturating_sub(1);
-        let last_in_vis = !after_paint || keep.contains(&last_ix);
-        if after_paint || !deltas.is_empty() {
+        let fn_host_item = self.footnote_host_list_item();
+        let fn_host_fresh = after_paint && self.drag_state().fresh_fn_host.replace(false);
+        let fn_host_kept = fn_host_item.is_some_and(|item| !after_paint || self.drag_state().row_ys.contains_key(&item));
+        if after_paint || !item_deltas.is_empty() {
             if after_paint {
                 self.painted.retain(|p, _| keep.contains(&p.block));
             }
@@ -2890,9 +2886,11 @@ impl Editor {
                     vb.origin.y += dy;
                 }
             }
-            if self.doc.blocks.is_empty() || !last_in_vis {
+            if !fn_host_kept {
                 self.footnote_bounds.borrow_mut().clear();
-            } else if let Some(&dy) = deltas.get(&last_ix) {
+            } else if !fn_host_fresh
+                && let Some(&dy) = fn_host_item.and_then(|item| item_deltas.get(&item))
+            {
                 for b in self.footnote_bounds.borrow_mut().values_mut() {
                     b.origin.y += dy;
                 }

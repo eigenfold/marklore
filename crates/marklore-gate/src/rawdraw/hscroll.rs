@@ -25,6 +25,8 @@ pub(super) struct ScrollBox {
     /// How wide a table is before the handle has measured it.
     pub(super) inner_w: Option<Pixels>,
     pub(super) view: Option<Bounds<Pixels>>,
+    /// The handle's horizontal offset when this box was prepainted.
+    pub(super) painted_x: Pixels,
 }
 
 /// Computes the new horizontal `ScrollHandle` x-offset (`<= 0`) needed to bring
@@ -452,11 +454,13 @@ impl RenderOnce for TableScrollFrame {
         if let Some((sink, path)) = clip {
             wrap = wrap.on_children_prepainted(move |view, _, _| {
                 let vb = view.first().copied();
+                let painted_x = handle.offset().x;
                 sink.clip(&path, vb);
                 sink.register_scroll_box(path.clone(), ScrollBox {
                     handle: handle.clone(),
                     inner_w: Some(inner_w),
                     view: vb,
+                    painted_x,
                 });
             });
         }

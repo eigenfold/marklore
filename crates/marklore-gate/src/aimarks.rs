@@ -659,6 +659,7 @@ impl Shell {
                     editor.update(cx, |ed, cx| {
                         ed.ai_marks.spans = spans;
                         ed.ai_marks.raw = raw;
+                        ed.prune_stale_ai_mark_reveal();
                         cx.notify();
                     });
                 }
@@ -811,9 +812,11 @@ impl Shell {
         }
         self.sync_ai_marks(cx);
         if let Some((path, range)) = self.ai_marks.raw_starts.get(id).cloned() {
-            editor.update(cx, |ed, cx| ed.reveal_ai_mark(path, range, false, window, cx));
+            let mark_id = id.to_owned();
+            editor.update(cx, |ed, cx| ed.reveal_ai_mark_by_id(mark_id, path, range, false, window, cx));
         } else if let Some((path, range)) = self.ai_marks.passages.get(id).and_then(|p| p.first()).cloned() {
-            editor.update(cx, |ed, cx| ed.reveal_ai_mark(path, range, true, window, cx));
+            let mark_id = id.to_owned();
+            editor.update(cx, |ed, cx| ed.reveal_ai_mark_by_id(mark_id, path, range, true, window, cx));
         }
         let id = id.to_owned();
         let shell = cx.weak_entity();
@@ -3636,6 +3639,227 @@ mod tests {
         });
         assert!(opened, "clicking the end mark opens it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn pressing_a_raw_mark_then_scrolling_or_pressing_a_button_does_not_open_it_on_release() {
+        use super::{CardKind, MouseButton, Shell, marks, store_file};
+        use crate::find_replace::HitSpan;
+        use crate::rawdraw::codetoolbar::shot_toolbar;
+        use gpui::{Modifiers, px, size};
+        use marklore_core::Document;
+        use marklore_core::edit::TextPath;
+
+        const WORDS: &str = "gesture marked words";
+        let deep = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
+        let spacer: String = (1..=30).map(|i| format!("Spacer {i}.\n\n")).collect();
+        let note_body = format!("{deep}<p>the {WORDS}</p>\n\n```rust\nlet btn = 1;\n```\n\n{spacer}");
+
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-gesture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("a.md");
+        std::fs::write(&note, note_body).unwrap();
+        let store = Store::new(dir.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        store
+            .change_marks(&store_file(&note), |list| {
+                list.push(serde_json::json!({"id": "m1", "quote": WORDS, "text": "Explain"}));
+                Ok(())
+            })
+            .unwrap();
+        let snap = marks::snapshot(&store).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let style = crate::editor::state_tests::test_style();
+        let cfg_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(|window, cx| {
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.take_ai_marks(snap, w, cx);
+                s.open_note_link(note.clone(), None, w, cx);
+            })
+        });
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("note open"));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+        vcx.run_until_parked();
+
+        let (mark_pt, wrap_pt) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let raw = marklore_core::quote::raw_quote_path(&e.doc, 0);
+            let texts = e.doc.raw_texts(&raw).expect("raw quote texts");
+            let (number, text) = texts.in_order().find(|(_, t)| t.flat.text.contains(WORDS)).expect("marked text");
+            let path = Document::raw_html_path(&raw, number);
+            let at = text.flat.text.find(WORDS).expect("marked words");
+            let rects = e.drawn_text(&path).expect("drawn").rects(&HitSpan::Flat(at..at + WORDS.len()));
+            let card = shot_toolbar(Some(ed.entity_id()), &TextPath::top(1)).expect("code card");
+            (rects[0].center(), card.wrap_bounds.expect("wrap button bounds").center())
+        });
+        let opened = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                shell.read(cx).ai_marks.card.as_ref().is_some_and(|c| matches!(&c.kind, CardKind::Existing { id, .. } if id == "m1"))
+            })
+        };
+
+        // 1. Press on mark, scroll away, release -> must not open.
+        vcx.simulate_mouse_down(mark_pt, MouseButton::Left, Modifiers::default());
+        vcx.update(|w, cx| ed.update(cx, |e, _| { e.list.scroll_by(px(300.0)); w.refresh(); }));
+        vcx.run_until_parked();
+        vcx.simulate_mouse_up(mark_pt, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!opened(&mut *vcx), "press then scroll then release must not open mark");
+
+        // Scroll back to top.
+        vcx.update(|w, cx| ed.update(cx, |e, _| { e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) }); w.refresh(); }));
+        vcx.run_until_parked();
+
+        // 2. Press on mark, release with Shift, press on button stopping propagation, release on mark -> must not open.
+        vcx.simulate_mouse_down(mark_pt, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(mark_pt, MouseButton::Left, Modifiers { shift: true, ..Modifiers::default() });
+        vcx.run_until_parked();
+        vcx.simulate_mouse_down(wrap_pt, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(mark_pt, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!opened(&mut *vcx), "stale mark press must not survive button press");
+
+        // 3. Plain click opens the mark.
+        vcx.simulate_click(mark_pt, Modifiers::default());
+        vcx.run_until_parked();
+        assert!(opened(&mut *vcx), "plain click should open mark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn clicking_clipped_code_mark_outside_the_code_card_does_not_open_it() {
+        use super::{CardKind, OpenDisposition, Shell, marks, store_file};
+        use crate::find_replace::HitSpan;
+        use gpui::{Modifiers, px, size};
+        use marklore_core::Document;
+        use marklore_core::edit::TextPath;
+
+        const WORDS: &str = "hidden_mark_words";
+        let deep = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
+        let quote_raw = |body: &str| body.lines().map(|l| format!("{deep}{l}\n")).collect::<String>();
+        let long_line = format!("prefix {} {WORDS} {}", "word ".repeat(14), "tail ".repeat(20));
+        let long_before: String = (1..=22).map(|i| format!("let val_{i:02} = {i};\n")).collect();
+        let long_after: String = (23..=40).map(|i| format!("let val_{i:02} = {i};\n")).collect();
+        let cases = [
+            ("unwrapped-quote", quote_raw(&format!("```\n{long_line}\n```")), false, false),
+            ("folded-quote", quote_raw(&format!("```\n{long_before}let {WORDS} = 0;\n{long_after}```")), true, false),
+            ("unwrapped-html", format!("<div>\n<pre><code>{long_line}</code></pre>\n</div>\n"), false, true),
+        ];
+        for (name, block, folded, selectable) in cases {
+            let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-clip-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lib = dir.join("Notes");
+            std::fs::create_dir_all(&lib).unwrap();
+            let note = lib.join("a.md");
+            std::fs::write(&note, format!("Intro.\n\n{block}\nAfter.\n")).unwrap();
+            let store = Store::new(dir.join("ai"));
+            store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+            store
+                .change_marks(&store_file(&note), |list| {
+                    list.push(serde_json::json!({"id": "m1", "quote": WORDS, "text": "Explain"}));
+                    Ok(())
+                })
+                .unwrap();
+            let snap = marks::snapshot(&store).unwrap();
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let style = crate::editor::state_tests::test_style();
+            let cfg_path = dir.join("settings.cfg");
+            let (shell, vcx) = cx.add_window_view(|window, cx| {
+                Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
+            });
+            vcx.simulate_resize(size(px(1280.0), px(700.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.ai_marks.watcher = None;
+                    s.ai_marks.store = store.clone();
+                    s.take_ai_marks(snap, w, cx);
+                    s.open_note_link(note.clone(), None, w, cx);
+                })
+            });
+            vcx.run_until_parked();
+            let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("note open"));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+            vcx.run_until_parked();
+
+            let (path, span) = vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    let raw = if matches!(e.doc.node(&TextPath::top(1)), Some(marklore_core::Block::Quote(_))) {
+                        marklore_core::quote::raw_quote_path(&e.doc, 1)
+                    } else {
+                        TextPath::top(1)
+                    };
+                    let texts = e.doc.raw_texts(&raw).expect("raw texts");
+                    let (number, text) = texts.in_order().find(|(_, t)| t.flat.text.contains(WORDS)).expect("mark text");
+                    let path = Document::raw_html_path(&raw, number);
+                    assert_eq!(e.raw_html_slot_cached(&path).is_some(), selectable, "{name}");
+                    if !folded {
+                        e.set_code_wrapped(&path, false);
+                        cx.notify();
+                    }
+                    let at = text.flat.text.find(WORDS).expect("words offset");
+                    (path, HitSpan::Flat(at..at + WORDS.len()))
+                })
+            });
+            vcx.run_until_parked();
+            let hidden_pt = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let view = e.list.viewport_bounds();
+                let clip = e.code_clip(&path).expect("code clip recorded for every code card").bounds();
+                let rects = e.drawn_text(&path).expect("code drawn").rects(&span);
+                let pt = rects[0].center();
+                assert!(view.contains(&pt), "{name}: expected clipped mark {pt:?} inside viewport {view:?}");
+                assert!(!clip.contains(&pt), "{name}: expected mark {pt:?} outside clip {clip:?}");
+                assert!(e.code_hides(&path, pt), "{name}: expected code_hides to be true at {pt:?}");
+                pt
+            });
+            let opened = |vcx: &mut gpui::VisualTestContext| {
+                vcx.update(|_, cx| {
+                    shell.read(cx).ai_marks.card.as_ref().is_some_and(|c| matches!(&c.kind, CardKind::Existing { id, .. } if id == "m1"))
+                })
+            };
+            vcx.simulate_click(hidden_pt, Modifiers::default());
+            vcx.run_until_parked();
+            assert!(!opened(&mut *vcx), "{name}: click on clipped mark outside card must not open it");
+
+            // Reveal the mark, close the card, and verify clicking the visible mark opens it.
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.reveal_ai_mark("m1", OpenDisposition::Default, w, cx)));
+            for _ in 0..40 {
+                vcx.run_until_parked();
+                if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                    break;
+                }
+            }
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_ai_marks(false, w, cx)));
+            vcx.run_until_parked();
+            let shown_pt = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let rects = e.drawn_text(&path).expect("code drawn").rects(&span);
+                let pt = rects[0].center();
+                assert!(!e.code_hides(&path, pt), "{name}: mark should now be visible at {pt:?}");
+                pt
+            });
+            vcx.simulate_click(shown_pt, Modifiers::default());
+            vcx.run_until_parked();
+            assert!(opened(&mut *vcx), "{name}: clicking visible mark should open it");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// The panel's heading of a note previews it; a mark, and the heading of a

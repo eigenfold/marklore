@@ -1461,14 +1461,6 @@ impl Editor {
         }
     }
 
-    pub(crate) fn resolve_find_reveal_item(&self, fallback: usize) -> usize {
-        self.find
-            .as_ref()
-            .and_then(|f| f.matches.get(f.current?))
-            .and_then(|cur| self.find_match_list_item(cur.block, cur.raw_slot()))
-            .unwrap_or(fallback)
-    }
-
     pub(crate) fn open_doc_for_file(file: &Path, text: &str) -> Document {
         if is_index_file(file) {
             Document::open_index(text)

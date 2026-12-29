@@ -286,6 +286,18 @@ impl BlockHost for EditorHost<'_> {
 }
 
 impl Editor {
+    pub(crate) fn footnote_host_list_item(&self) -> Option<usize> {
+        if !self.modes.is_read() || self.footnotes.is_empty() {
+            return None;
+        }
+        if let Some(ix) = self.index_view.as_ref().filter(|_| self.is_index_view()) {
+            return ix.slots.len().checked_sub(1);
+        }
+        (0..self.doc.blocks.len())
+            .rev()
+            .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor))
+    }
+
     pub(super) fn estimate_note_heights(&self) -> Vec<Pixels> {
         let font_px = f32::from(self.style.size);
         let block_refs: Vec<&Block> = self.doc.blocks.iter().map(|e| &e.block).collect();
@@ -293,9 +305,7 @@ impl Editor {
         let top_inset = f32::from(self.note_top_inset).max(Self::breadcrumb_bar_height());
         let footnotes = crate::linkpreview::footnotes_now(self);
         let is_read = self.modes.is_read();
-        let last_visible = (0..self.doc.blocks.len())
-            .rev()
-            .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor));
+        let fn_host = (!self.is_index_view()).then(|| self.footnote_host_list_item()).flatten();
         crate::sections::estimate_block_heights(
             &block_refs,
             &self.places,
@@ -306,7 +316,7 @@ impl Editor {
             |ix| f32::from(self.last_visible_bottom_pad(ix)),
             |ix, anchor| {
                 let drawn_at_end = is_read && footnotes.is_def_block(ix);
-                let carries = is_read && !footnotes.is_empty() && last_visible == Some(ix);
+                let carries = fn_host == Some(ix);
                 crate::sections::undrawn_row_height(anchor, self.folded_away(ix), drawn_at_end, carries)
             },
         )
@@ -338,7 +348,7 @@ impl Editor {
         .then(|| (font_px, self.places.clone()))
     }
 
-    fn render_footnotes_section(
+    pub(crate) fn render_footnotes_section(
         &self,
         this: &Entity<Editor>,
         host_ix: usize,
@@ -351,7 +361,25 @@ impl Editor {
             viewport_h: images.viewport_h,
             ..PreviewHost::new(&self.doc, &self.formulas, &self.file, &ed_weak, Some(&images), Some(&self.footnotes))
         };
-        crate::blockdraw::render_footnotes_section(&host, max_width, &self.style, Some(&self.footnote_bounds), window)
+        let bounds = self.footnote_bounds.clone();
+        let fresh = self.drag_state().fresh_fn_host.clone();
+        let section = crate::blockdraw::render_footnotes_section(&host, max_width, &self.style, Some(&self.footnote_bounds), window);
+        div()
+            .w_full()
+            .relative()
+            .child(
+                canvas(
+                    move |_, _, _| {
+                        bounds.borrow_mut().clear();
+                        fresh.set(true);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_0(),
+            )
+            .child(section)
+            .into_any_element()
     }
 
     /// Whether top-level block `ix` is a footnote definition hidden from its
@@ -369,13 +397,13 @@ impl Editor {
 
     pub(crate) fn render_block(&self, this: &Entity<Editor>, ix: usize, window: &mut Window, cx: &App) -> AnyElement {
         #[cfg(feature = "shot")]
-        crate::diagram_view::begin_row_render(this.entity_id(), self.doc_rev, ix);
+        {
+            crate::diagram_view::begin_row_render(this.entity_id(), self.doc_rev, ix);
+            crate::rawdraw::codetoolbar::clear_block_shot_toolbars(this.entity_id(), ix);
+        }
         let Some(e) = self.doc.blocks.get(ix) else { return div().into_any_element() };
         let is_read_fn_def = self.is_read_footnote_def(ix);
-        let last_visible = (0..self.doc.blocks.len())
-            .rev()
-            .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor));
-        let show_footnotes = self.modes.is_read() && !self.footnotes.is_empty() && last_visible == Some(ix);
+        let show_footnotes = !self.is_index_view() && self.footnote_host_list_item() == Some(ix);
         if crate::sections::undrawn_row_height(false, self.folded_away(ix), is_read_fn_def, show_footnotes).is_some() {
             return div().into_any_element();
         }
@@ -567,11 +595,8 @@ impl Editor {
         if let Some(target) = &self.outline_target {
             pin(row_of(&target.path));
         }
-        if let Some((path, _)) = &self.heading_refine {
+        if let Some(path) = self.drag.pending_reveal.as_ref().and_then(|req| req.pinned_path()) {
             pin(row_of(path));
-        }
-        if let Some(req) = &self.drag.pending_reveal {
-            pin(row_of(&req.path));
         }
         if let Some(locate) = &self.locate {
             match &locate.loc {
@@ -808,6 +833,10 @@ impl Render for Editor {
         }
         // The list has this frame's rows now: what was painted is carried on
         // to them, or forgotten when it belongs to others.
+        if self.shell_modal_open {
+            self.clear_pressed_mark();
+        }
+        self.queue_caret_reveal();
         self.sync_cached_hit_positions();
         self.begin_hit_frame(self.last_list_w);
         self.snapshot_bubble_anchor();
@@ -975,7 +1004,19 @@ impl Render for Editor {
                     move |_, editor_hit, window, cx| {
                         ctx_mouse.read(cx).modes.note_page_hit(editor_hit.clone());
                         let ctx_mouse = ctx_mouse.clone();
+                        let up_mouse = ctx_mouse.clone();
                         let hit = editor_hit.clone();
+                        window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _window, cx| {
+                            if ev.button != MouseButton::Left {
+                                return;
+                            }
+                            if phase == DispatchPhase::Capture {
+                                let end = up_mouse.clone();
+                                cx.defer(move |cx| end.read(cx).clear_pressed_mark());
+                            } else if phase == DispatchPhase::Bubble {
+                                up_mouse.read(cx).clear_pressed_mark();
+                            }
+                        });
                         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble {
                                 if ctx_mouse.read(cx).modes.has_active_preview_press() {
@@ -986,6 +1027,7 @@ impl Render for Editor {
                             if phase != DispatchPhase::Capture {
                                 return;
                             }
+                            ctx_mouse.read(cx).clear_pressed_mark();
                             // A press is no rest: what was waiting for one does not open.
                             if ctx_mouse.read(cx).has_peek_wait() {
                                 ctx_mouse.update(cx, |e, cx| e.stop_peek_waits(cx));
@@ -1444,6 +1486,11 @@ impl Render for Editor {
                                     window.request_animation_frame();
                                 }
                                 e.sync_hit_geometry(window.scale_factor(), true);
+                                #[cfg(feature = "shot")]
+                                crate::rawdraw::codetoolbar::retain_shot_toolbars(post.entity_id(), |block| {
+                                    e.block_to_list_item(block)
+                                        .is_some_and(|item| e.drag_state().row_ys.contains_key(&item))
+                                });
                                 e.sync_math_pop_anchor(window, ecx);
                                 e.snapshot_images();
                                 if e.follow_note_with_drop_line() {
@@ -1465,10 +1512,9 @@ impl Render for Editor {
                                 };
                                 let top = scroll_top(e);
                                 e.sync_bubble_after_paint(window, ecx);
-                                e.step_pending_heading(window, ecx);
                                 e.step_outline_target(window, ecx);
                                 e.step_outline_spy(ecx);
-                                e.step_pending_reveal(window);
+                                e.step_pending_reveal(window, ecx);
                                 if e.zoom_pin.is_some() {
                                     e.scroll_block_to_reveal(e.caret.path.block);
                                     e.zoom_pin_tries += 1;
@@ -1476,39 +1522,6 @@ impl Render for Editor {
                                         e.smooth_scroll.request_reveal_frame(window);
                                     } else {
                                         e.zoom_pin = None;
-                                    }
-                                } else if e.reveal > 0 {
-                                    if e.dragging {
-                                        e.reveal = 0;
-                                    } else {
-                                        match e.reveal {
-                                        // The caret's block lies just past the
-                                        // edge: glide it in; the glide's end asks
-                                        // for the exact caret line.
-                                        2 if !ecx.reduce_motion() && e.near_reveal_shift().is_some() => {
-                                            let shift = e.near_reveal_shift().unwrap_or_default();
-                                            e.reveal = 0;
-                                            let smooth = e.smooth_scroll.clone();
-                                            smooth.scroll_by_caret(f32::from(shift), window, ecx);
-                                        }
-                                        2 => {
-                                            e.reveal = 1;
-                                            e.scroll_block_to_reveal(e.caret.path.block);
-                                            crate::trace::count_reveal_anim();
-                                            e.smooth_scroll.request_reveal_frame(window);
-                                        }
-                                        1 => {
-                                            e.scroll_block_to_reveal(e.caret.path.block);
-                                            e.reveal_tries += 1;
-                                            if e.reveal_tries < 6 {
-                                                crate::trace::count_reveal_anim();
-                                                e.smooth_scroll.request_reveal_frame(window);
-                                            } else {
-                                                e.reveal = 0;
-                                            }
-                                        }
-                                            _ => {}
-                                        }
                                     }
                                 }
                                 // The rows are painted already, and a refresh asked for
