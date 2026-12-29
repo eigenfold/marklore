@@ -65,9 +65,10 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
     let lo = lo.min(before_len).min(new_len);
     let old_hi = old_hi.clamp(lo, before_len);
     if let Some(new_hi) = (old_hi + new_len).checked_sub(before_len).filter(|&nh| nh >= lo && nh <= new_len) {
-        this_ed.undo.sync_span(&this_ed.doc, lo, old_hi, new_hi, this_ed.doc_rev());
+        this_ed.follow_blocks(lo, old_hi, new_hi);
         this_ed.note_outline_touch(lo, old_hi, new_hi);
     } else {
+        this_ed.follow_blocks(0, before_len, new_len);
         this_ed.undo.init_shadow(&this_ed.doc, false, this_ed.doc_rev());
         this_ed.note_outline_touch(0, before_len, new_len);
     }

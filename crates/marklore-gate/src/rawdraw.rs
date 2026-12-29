@@ -46,10 +46,8 @@ pub(crate) fn prose_shadow(amount: f32, rest_alpha: f32, rest_y: f32, rest_blur:
 pub(super) enum PreparedView {
     Table(Rc<PreparedTable>),
     Quote(Vec<Block>),
-    Code {
-        lang: Option<String>,
-        code: SharedString,
-    },
+    /// Its text and language are those of the raw block (`RawTexts`).
+    Code,
     Rule,
     Html(Vec<HtmlBlock>),
     /// Blocks side by side: each column's share and blocks.
@@ -219,10 +217,7 @@ fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
             PreparedView::Table(Rc::new(PreparedTable::new(Rc::new(view), shape.as_ref())))
         }
         RawView::Quote(blocks) => PreparedView::Quote(blocks),
-        RawView::Code { lang, code } => PreparedView::Code {
-            lang,
-            code: SharedString::from(code),
-        },
+        RawView::Code { .. } => PreparedView::Code,
         RawView::Rule => PreparedView::Rule,
         RawView::Html(blocks) => PreparedView::Html(blocks),
         RawView::Columns(columns) => PreparedView::Columns(columns),
@@ -423,21 +418,21 @@ fn draw_raw_view(
 ) -> AnyElement {
     let DrawCtx { style, max_width, wrap, .. } = ctx;
     let mut parts = host.raw_parts(path, kind, style);
-    let (note, pins, cells, code_box) = (parts.note.take(), parts.pins.take(), parts.cells.take(), parts.code.take());
+    let (note, cells, code_box) = (parts.note.take(), parts.cells.take(), parts.code.take());
     let view = note.as_ref().map_or_else(|| cached_view(kind, source), |note| Rc::clone(&note.view));
     let read_texts = || rawview::raw_texts_cached(kind, source);
     // Where a table's rows and columns are laid out is kept for the context menu (`TableHits`).
     let record = parts.table_hits.map(|sink| (sink.clone(), path.clone()));
     // A table or a code block of the note shows its own texts.
     match (&*view, code_box) {
-        (PreparedView::Code { .. }, Some(code_box)) => return code_box(style),
+        (PreparedView::Code, Some(code_box)) => return code_box(style),
         (PreparedView::Table(table), _) if kind == RawKind::Table && host.within_raw().is_none() => {
             let order = note.as_ref().and_then(|note| note.sorted.as_ref()).map(|sorted| Rc::clone(&sorted.order));
-            let numbered = cells.is_none().then(|| (read_texts(), path.clone()));
+            let numbered = cells.is_none().then(|| TableTexts { texts: read_texts(), raw: path.clone(), drawn: None });
             return render_table(
                 max_width, table, path, style, host.formulas(), parts.hits, parts.marks.as_ref(),
                 numbered, record, cells, order,
-                cell_images(table, parts.images.as_deref()).as_ref(), pins, wrap,
+                cell_images(table, parts.images.as_deref()).as_ref(), host.table_pins(path), wrap,
             );
         }
         _ => {}
@@ -450,17 +445,19 @@ fn draw_raw_view(
             &own
         }
     };
-    let text = inside.text_at(path).map(|(number, text)| (number, Rc::clone(&text.flat)));
-    match (&*view, text) {
-        (PreparedView::Code { lang, code }, Some((number, flat))) => {
-            render_code(inside, number, path, lang.as_deref(), code, flat, style)
-        }
+    match (&*view, inside.text_at(path)) {
+        (PreparedView::Code, Some((number, text))) => render_code(inside, number, path, text, style),
         // No form of its own, or nested too deep.
-        (_, Some((number, _))) => render_source(inside, number, source, style),
+        (_, Some((number, text))) => render_source(inside, number, &text.flat, style),
         (PreparedView::Table(table), None) => render_table(
             max_width, table, path, style, inside.formulas(), inside.parts.hits, inside.parts.marks.as_ref(),
-            Some((Rc::clone(&inside.texts), inside.raw_path.clone())), record, inside.cells(path), None,
-            cell_images(table, inside.parts.images.as_deref()).as_ref(), None, wrap,
+            Some(TableTexts {
+                texts: Rc::clone(&inside.texts),
+                raw: inside.raw_path.clone(),
+                drawn: inside.parts.editor.as_ref().map(|editor| editor.drawn.clone()),
+            }),
+            record, inside.cells(path), None,
+            cell_images(table, inside.parts.images.as_deref()).as_ref(), host.table_pins(path), wrap,
         ),
         (PreparedView::Quote(blocks), None) => draw_quote(inside, blocks, path, ctx, window),
         (PreparedView::Html(blocks), None) => {
@@ -474,104 +471,34 @@ fn draw_raw_view(
         }
         (PreparedView::Rule, None) => render_rule(style),
         (PreparedView::FrontMatter(keys), None) => render_frontmatter(*keys, style),
-        (PreparedView::Code { .. } | PreparedView::Fallback, None) => div().into_any_element(),
+        (PreparedView::Code | PreparedView::Fallback, None) => div().into_any_element(),
     }
 }
 
-/// A raw block as its source, the text `number` of the raw block it is in.
-fn render_source(inside: &RawHost<'_>, number: usize, source: &str, style: &TextStyle) -> AnyElement {
+/// A raw block as its source `flat`, the text `number` of the raw block it is in.
+fn render_source(inside: &RawHost<'_>, number: usize, flat: &Rc<Flat>, style: &TextStyle) -> AnyElement {
     let n = f32::from(style.size);
     let mut mono_style = style.clone();
     mono_style.font = style.mono.clone();
     mono_style.size = style.size * 0.85;
     mono_style.color = style.muted;
-    let mut col = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .font(mono_style.font.clone())
-        .text_size(mono_style.size)
-        .text_color(mono_style.color)
-        .bg(style.code_bg)
-        .px(px(0.5 * n))
-        .py(px(0.25 * n));
-    if let Some(text) = inside.selectable(number, &mono_style, TextAlign::Left) {
-        return col.child(text.as_code(Rc::default())).into_any_element();
+    let frame = div().w_full().flex().flex_col().bg(style.code_bg).px(px(0.5 * n)).py(px(0.25 * n));
+    match inside.selectable(number, &mono_style, TextAlign::Left) {
+        Some(text) => frame.child(text.as_code(Rc::default())).into_any_element(),
+        None => frame.child(code_text(inside, number, Rc::clone(flat), mono_style)).into_any_element(),
     }
-    let hits = inside.hits(number);
-    let slot_m = inside.marks(number);
-    let mut offset = 0usize;
-    for raw_line in source.split_inclusive('\n') {
-        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let line_start = offset;
-        let line_end = line_start + line.len();
-        offset += raw_line.len();
-        if line.is_empty() {
-            col = col.child(div().child(" "));
-            continue;
-        }
-        let local_hits: Vec<(Vec<HitSpan>, bool)> = hits
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(|(spans, cur)| {
-                let mut local = Vec::new();
-                for s in spans {
-                    if let HitSpan::Flat(r) = s {
-                        let a = r.start.max(line_start);
-                        let b = r.end.min(line_end);
-                        if a < b {
-                            local.push(HitSpan::Flat((a - line_start)..(b - line_start)));
-                        }
-                    }
-                }
-                (!local.is_empty()).then_some((local, *cur))
-            })
-            .collect();
-        let local_marks: Vec<crate::aimarks::Span> = slot_m
-            .as_ref()
-            .map(|(spans, _)| {
-                spans
-                    .iter()
-                    .filter_map(|s| {
-                        let a = s.range.start.max(line_start);
-                        let b = s.range.end.min(line_end);
-                        (a < b).then(|| crate::aimarks::Span {
-                            range: (a - line_start)..(b - line_start),
-                            id: s.id.clone(),
-                            taken: s.taken,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let (false, Some((_, click))) = (local_marks.is_empty(), &slot_m) {
-            col = col.child(
-                MathInlineElement::new(
-                    Rc::new(Flat::from_code(line)),
-                    mono_style.clone(),
-                    inside.formulas().clone(),
-                    TextAlign::Left,
-                )
-                .with_hits(local_hits)
-                .with_ai_marks(local_marks, click.clone()),
-            );
-        } else if local_hits.is_empty() {
-            col = col.child(div().child(line.to_string()));
-        } else {
-            let base = TextRun {
-                len: line.len(),
-                font: style.mono.clone(),
-                color: mono_style.color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let runs = apply_highlights_to_runs(&[base], &local_hits);
-            col = col.child(div().child(StyledText::new(SharedString::from(line.to_string())).with_runs(runs)));
-        }
+}
+
+/// The source or code `flat`, the text `number` of `inside`, which takes no
+/// selection there.
+fn code_text(inside: &RawHost<'_>, number: usize, flat: Rc<Flat>, style: TextStyle) -> MathInlineElement {
+    let text = MathInlineElement::new(flat, style, inside.formulas().clone(), TextAlign::Left)
+        .with_hits(inside.hits(number).unwrap_or(&[]).to_vec())
+        .with_drawn(inside.drawn(number));
+    match inside.marks(number) {
+        Some((spans, click)) => text.with_ai_marks(spans.to_vec(), click),
+        None => text,
     }
-    col.into_any_element()
 }
 
 /// Color lookups aligned with Electron `style.css` / `tables.css` / `code-blocks.css`.
@@ -875,80 +802,14 @@ pub(crate) fn inlines_to_runs(inlines: &[Inline], style: &TextStyle) -> (SharedS
     (text, runs)
 }
 
-fn apply_highlights_to_runs(runs: &[TextRun], hits: &[(Vec<HitSpan>, bool)]) -> Vec<TextRun> {
-    if hits.is_empty() || runs.is_empty() {
-        return runs.to_vec();
-    }
-    let total: usize = runs.iter().map(|r| r.len).sum();
-    let mut intervals: Vec<(Range<usize>, bool)> = Vec::new();
-    for (spans, cur) in hits {
-        for s in spans {
-            if let HitSpan::Flat(r) = s {
-                let a = r.start.min(total);
-                let b = r.end.min(total);
-                if a < b {
-                    intervals.push((a..b, *cur));
-                }
-            }
-        }
-    }
-    if intervals.is_empty() {
-        return runs.to_vec();
-    }
-    let mut out = Vec::with_capacity(runs.len() + intervals.len() * 2);
-    let mut pos = 0usize;
-    for run in runs {
-        let r_start = pos;
-        let r_end = pos + run.len;
-        pos = r_end;
-        let mut cuts = vec![r_start, r_end];
-        for (iv, _) in &intervals {
-            if iv.start > r_start && iv.start < r_end {
-                cuts.push(iv.start);
-            }
-            if iv.end > r_start && iv.end < r_end {
-                cuts.push(iv.end);
-            }
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        for w in cuts.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if a >= b {
-                continue;
-            }
-            let mut sub = run.clone();
-            sub.len = b - a;
-            let mut has_match = false;
-            let mut has_current = false;
-            for (iv, cur) in &intervals {
-                if iv.start < b && a < iv.end {
-                    has_match = true;
-                    if *cur {
-                        has_current = true;
-                        break;
-                    }
-                }
-            }
-            if has_current {
-                sub.background_color = Some(current_match_bg());
-            } else if has_match {
-                sub.background_color = Some(match_bg());
-            }
-            out.push(sub);
-        }
-    }
-    out
-}
-
 fn styled_text_from_runs(
     text: SharedString,
     runs: Vec<TextRun>,
     style: &TextStyle,
     align: Align,
-) -> AnyElement {
+) -> gpui::Div {
     if text.is_empty() {
-        return div().w_full().h(style.size * style.line_height).into_any_element();
+        return div().w_full().h(style.size * style.line_height);
     }
     let d = div()
         .w_full()
@@ -960,7 +821,6 @@ fn styled_text_from_runs(
         Align::Right => d.text_right(),
         Align::None | Align::Left => d.text_left(),
     }
-    .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +915,8 @@ struct MathInlineElement {
     hits: Vec<(Vec<HitSpan>, bool)>,
     ai_marks: Vec<crate::aimarks::Span>,
     mark_click: Option<RawMarkClick>,
+    no_wrap: bool,
+    drawn: Option<DrawnAt>,
     cell: Rc<RefCell<Option<Rc<BlockLayout>>>>,
 }
 
@@ -1073,8 +935,20 @@ impl MathInlineElement {
             hits: Vec::new(),
             ai_marks: Vec::new(),
             mark_click: None,
+            no_wrap: false,
+            drawn: None,
             cell: Rc::new(RefCell::new(None)),
         }
+    }
+
+    fn no_wrap(mut self, on: bool) -> Self {
+        self.no_wrap = on;
+        self
+    }
+
+    fn with_drawn(mut self, drawn: Option<DrawnAt>) -> Self {
+        self.drawn = drawn;
+        self
     }
 
     fn with_images(mut self, images: Option<(&crate::images::ImageContext, TextPath)>) -> Self {
@@ -1150,8 +1024,8 @@ impl Element for MathInlineElement {
         _cx: &mut App,
     ) -> (LayoutId, ()) {
         let el = self.clone();
-        let id = window.request_measured_layout(crate::textblock::text_element_style(false), move |known, available, window, cx| {
-            let text = crate::textblock::measure_text(false, known, available, &el.cell, |width| el.lay_out(width, window, cx));
+        let id = window.request_measured_layout(crate::textblock::text_element_style(self.no_wrap), move |known, available, window, cx| {
+            let text = crate::textblock::measure_text(el.no_wrap, known, available, &el.cell, |width| el.lay_out(width, window, cx));
             size(text.width, text.height.max(el.style.size * el.style.line_height))
         });
         (id, ())
@@ -1166,7 +1040,7 @@ impl Element for MathInlineElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (Rc<BlockLayout>, Vec<AnyElement>) {
-        let lay = crate::textblock::laid_text(false, bounds.size.width, &self.cell, |width| self.lay_out(width, window, cx));
+        let lay = crate::textblock::laid_text(self.no_wrap, bounds.size.width, &self.cell, |width| self.lay_out(width, window, cx));
         let cards = self.images.as_ref()
             .map(|(ctx, img_path)| lay.prepaint_images(&ctx.store, img_path, bounds.origin, window, cx))
             .unwrap_or_default();
@@ -1185,6 +1059,9 @@ impl Element for MathInlineElement {
     ) {
         let (lay, cards) = state;
         let paint_align = if self.images.is_some() { TextAlign::Left } else { self.align };
+        if let Some(drawn) = &self.drawn {
+            drawn.record(DrawnText::laid(bounds, Rc::clone(lay), paint_align));
+        }
         lay.paint_backgrounds(bounds.origin, bounds.size.width, paint_align, window, cx);
         if let Some(click) = &self.mark_click {
             let mark_hits = lay.paint_ai_marks(bounds.origin, bounds.size.width, paint_align, &self.ai_marks, window);
@@ -1237,78 +1114,32 @@ pub(crate) fn align_to_text_align(align: Align) -> TextAlign {
 
 pub(crate) use codetoolbar::render_code_card;
 
-/// The code `number` of `inside`, whose text is `flat`.
+/// The code `text`, the text `number` of `inside`.
 fn render_code(
     inside: &RawHost<'_>,
     number: usize,
     path: &TextPath,
-    lang: Option<&str>,
-    code: &SharedString,
-    flat: Rc<Flat>,
+    text: &marklore_core::rawview::HtmlTextSlot,
     style: &TextStyle,
 ) -> AnyElement {
-    let card = codetoolbar::CodeCard {
-        editor: None,
-        path: path.clone(),
+    // The editor's card finds a text as the note's own code does.
+    let shown = inside.parts.editor.as_ref();
+    let read_text = inside.parts.html_select.is_none().then(|| {
+        let body = code_text(inside, number, Rc::clone(&text.flat), crate::codeedit::readonly_code_style(style));
+        Box::new(move |wrap: bool| body.no_wrap(!wrap).into_any_element()) as codetoolbar::CodeText
+    });
+    codetoolbar::CodeCard {
+        editor: shown.map(|shown| shown.editor.clone()),
+        path: shown.map_or_else(|| path.clone(), |shown| marklore_core::doc::Document::raw_html_path(&shown.raw_path, number)),
         editable: false,
-        paint_rev: 0,
-        params: lang.unwrap_or("").to_string(),
-        flat: Rc::clone(&flat),
+        paint_rev: shown.map_or(0, |shown| shown.paint_rev),
+        params: text.lang.clone().unwrap_or_default(),
+        flat: Rc::clone(&text.flat),
         highlights: Rc::default(),
         style: style.clone(),
-        read_text: None,
-    };
-    // A text of the editor: its card finds the text as the note's own code does.
-    if let Some(select) = &inside.parts.html_select {
-        return codetoolbar::CodeCard {
-            editor: Some(select.editor.clone()),
-            path: marklore_core::doc::Document::raw_html_path(&select.raw_path, number),
-            paint_rev: select.paint_rev,
-            ..card
-        }
-        .into_any_element();
+        read_text,
     }
-    let (hits, marks) = (inside.hits(number), inside.marks(number));
-    let p = crate::theme::palette();
-    let code_fg = p.code_ink;
-    let lh = crate::settings::current().code_line_height();
-    let allow_unwrapped = marks.is_none();
-    let code_body = if code.is_empty() {
-        div().child(SharedString::from(" "))
-    } else if let Some((ai_marks, click)) = marks {
-        let mut mono_style = style.clone();
-        mono_style.font = style.mono.clone();
-        mono_style.size = style.size * 0.84;
-        mono_style.line_height = lh;
-        mono_style.color = code_fg;
-        div().child(
-            MathInlineElement::new(flat, mono_style, inside.formulas().clone(), TextAlign::Left)
-                .with_hits(hits.unwrap_or(&[]).to_vec()).with_ai_marks(ai_marks.to_vec(), click),
-        )
-    } else if let Some(hits) = hits.filter(|h| !h.is_empty()) {
-        let base = TextRun { len: code.len(), font: style.mono.clone(), color: code_fg, background_color: None, underline: None, strikethrough: None };
-        div().child(StyledText::new(code.clone()).with_runs(apply_highlights_to_runs(&[base], hits)))
-    } else {
-        div().child(code.clone())
-    };
-    let (own_style, lines) = (style.clone(), code.clone());
-    let read_text = move |wrap: bool| {
-        let body = if wrap || !allow_unwrapped {
-            code_body.w_full()
-        } else {
-            let mut col = div().min_w_full().flex_none().flex().flex_col();
-            for line in lines.split('\n') {
-                col = col.child(div().whitespace_nowrap().child(if line.is_empty() { " ".to_string() } else { line.to_string() }));
-            }
-            col
-        };
-        body.font(own_style.mono.clone())
-            .text_size(own_style.size * 0.84)
-            .line_height(relative(lh))
-            .text_color(code_fg)
-            .into_any_element()
-    };
-    codetoolbar::CodeCard { read_text: Some(Box::new(read_text)), ..card }.into_any_element()
+    .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,9 +1251,12 @@ fn render_frontmatter(keys: usize, style: &TextStyle) -> AnyElement {
 pub(crate) mod html;
 pub(crate) mod hscroll;
 pub(crate) mod codetoolbar;
+mod drawn;
 mod table;
+use drawn::DrawnAt;
+pub(crate) use drawn::{DrawnText, DrawnTexts};
 use html::{HtmlBox, RawHost, render_html_blocks};
-use table::{PreparedTable, cell_images, render_table};
+use table::{PreparedTable, TableTexts, cell_images, render_table};
 pub use table::{TableBoxes, TableHits, TablePins};
 pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_table};
 #[cfg(test)]

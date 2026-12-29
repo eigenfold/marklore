@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, Window, point, px};
+use marklore_core::BlockMoves;
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
@@ -135,6 +136,27 @@ pub(crate) fn readonly_code_style(style: &TextStyle) -> TextStyle {
 }
 
 impl Editor {
+    /// Blocks `lo..old_hi` of the note became `lo..new_hi`: what is kept by
+    /// the place of a block goes along with it.
+    pub(crate) fn follow_blocks(&mut self, lo: usize, old_hi: usize, new_hi: usize) -> BlockMoves {
+        let moves = self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
+        self.doc.move_html_details(&moves);
+        self.move_block_states(&moves);
+        moves
+    }
+
+    /// Long code opened or unwrapped, and diagrams zoomed, stay so where their
+    /// blocks stand after `moves`.
+    pub(crate) fn move_block_states(&mut self, moves: &BlockMoves) {
+        let folds = &mut self.modes.folds;
+        for paths in [&mut folds.code_open, &mut folds.code_unwrapped] {
+            *paths = std::mem::take(paths).iter().filter_map(|path| moves.path(path)).collect();
+        }
+        if let Some(owner) = folds.owner_id() {
+            crate::diagram_view::move_editor_diagrams(owner, moves);
+        }
+    }
+
     pub(crate) fn is_code_open(&self, path: &TextPath) -> bool {
         self.modes.folds.code_open.contains(path)
     }
@@ -254,7 +276,7 @@ impl Editor {
                 }
                 Some(CodeClip::Body(_)) | None => {}
             }
-            (!self.table_hits.hides(path, pos)).then_some((path, shown, &**lay))
+            (!self.table_hides(path, pos)).then_some((path, shown, &**lay))
         })
     }
 

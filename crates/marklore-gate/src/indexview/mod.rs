@@ -1439,13 +1439,19 @@ impl Editor {
     }
 
     pub(crate) fn finish_edited_doc(&mut self, lo: usize, old_hi: usize, new_hi: usize, cx: &mut Context<Self>) {
-        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
-        self.note_outline_touch(lo, old_hi, new_hi);
-        self.sync_list_after_doc_edit(lo, old_hi, new_hi);
+        self.blocks_edited(lo, old_hi, new_hi);
         self.settle();
         self.on_find_doc_edited(cx);
         self.request_reveal();
         cx.notify();
+    }
+
+    /// Blocks `lo..old_hi` of the note became `lo..new_hi`: the list, the
+    /// outline and what is kept by a block's place follow.
+    pub(crate) fn blocks_edited(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
+        self.follow_blocks(lo, old_hi, new_hi);
+        self.note_outline_touch(lo, old_hi, new_hi);
+        self.sync_list_after_doc_edit(lo, old_hi, new_hi);
     }
 
     pub(crate) fn find_match_list_item(&self, block: usize, slot: Option<usize>) -> Option<usize> {
@@ -1455,62 +1461,11 @@ impl Editor {
         }
     }
 
-    pub(crate) fn scroll_to_index_find_match(&mut self, window: &mut Window) -> bool {
-        let Some((block, path, raw_slot)) = self
-            .find
-            .as_ref()
-            .and_then(|f| f.matches.get(f.current?))
-            .map(|m| {
-                let slot = match &m.loc {
-                    crate::find_replace::MatchLocation::Raw { slot, .. } => Some(*slot),
-                    _ => None,
-                };
-                (m.block, m.path().clone(), slot)
-            })
-        else {
-            return true;
-        };
-        if !self.is_index_view() {
-            return false;
-        }
-        let mut unfolded = self.reveal_path_for_navigation(&path);
-        if let Some(slot) = raw_slot
-            && self.unfold_index_entry_for_find(block, slot)
-        {
-            unfolded = true;
-        }
-        let item_ix = self.find_match_list_item(block, raw_slot).unwrap_or(block);
-        self.smooth_scroll.cancel();
-        if !unfolded && self.reveal_painted_find_match(window) {
-            if let Some(f) = &mut self.find {
-                f.reveal = None;
-            }
-            return true;
-        }
-        if !unfolded || self.list.bounds_for_item(item_ix).is_none() {
-            self.list.scroll_to(gpui::ListOffset {
-                item_ix: item_ix.saturating_sub(2),
-                offset_in_item: px(0.0),
-            });
-        }
-        if let Some(f) = &mut self.find {
-            f.reveal = Some((item_ix, 0));
-        }
-        window.refresh();
-        true
-    }
-
     pub(crate) fn resolve_find_reveal_item(&self, fallback: usize) -> usize {
         self.find
             .as_ref()
             .and_then(|f| f.matches.get(f.current?))
-            .and_then(|cur| {
-                let slot = match &cur.loc {
-                    crate::find_replace::MatchLocation::Raw { slot, .. } => Some(*slot),
-                    _ => None,
-                };
-                self.find_match_list_item(cur.block, slot)
-            })
+            .and_then(|cur| self.find_match_list_item(cur.block, cur.raw_slot()))
             .unwrap_or(fallback)
     }
 

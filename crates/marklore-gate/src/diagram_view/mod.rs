@@ -885,6 +885,24 @@ pub(crate) fn clear_editor_diagrams(editor_id: EntityId) {
     });
 }
 
+/// The zoom of a diagram, and how far it is scrolled, go along with its block.
+pub(crate) fn move_editor_diagrams(editor_id: EntityId, moves: &marklore_core::BlockMoves) {
+    fn follow<V>(kept: &mut HashMap<(EntityId, TextPath), V>, editor_id: EntityId, moves: &marklore_core::BlockMoves) {
+        *kept = std::mem::take(kept)
+            .into_iter()
+            .filter_map(|((ed, path), value)| {
+                let path = if ed == editor_id { moves.path(&path)? } else { path };
+                Some(((ed, path), value))
+            })
+            .collect();
+    }
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        follow(&mut s.inline_zooms, editor_id, moves);
+        follow(&mut s.inline_scrolls, editor_id, moves);
+    });
+}
+
 pub(crate) fn snapshot_known_sizes() -> Vec<(u64, usize, f32, f32)> {
     STORE.with(|s| s.borrow().last_sizes.snapshot_sorted())
 }

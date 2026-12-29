@@ -687,6 +687,7 @@ impl Editor {
             .count()
             .min(room);
         self.caret = sanitize_caret(&self.doc, self.caret.clone());
+        self.keep_raw_block_open_at_caret();
         self.dragging = false;
         self.anchor = None;
         self.marked = None;
@@ -1091,6 +1092,13 @@ impl Editor {
         self.undo.ended(&self.caret);
         self.active = None;
         self.upstream = false;
+        let (lo, old_hi, new_hi) = self.span_after_edit(lo, old_hi);
+        self.finish_edited_doc(lo, old_hi, new_hi, cx);
+    }
+
+    /// What an edit of blocks `lo..old_hi` replaced: `lo..old_hi` as they were
+    /// became `lo..new_hi`.
+    pub(crate) fn span_after_edit(&self, lo: usize, old_hi: usize) -> (usize, usize, usize) {
         let (old, new) = (
             if self.is_index_view() { self.undo.shadow_len() } else { self.list.item_count() },
             self.doc.blocks.len(),
@@ -1098,7 +1106,7 @@ impl Editor {
         let lo = lo.min(old.saturating_sub(1)).min(new.saturating_sub(1));
         let old_hi = old_hi.clamp(lo + 1, old.max(lo + 1));
         let new_hi = (old_hi + new).saturating_sub(old).max(lo + 1);
-        self.finish_edited_doc(lo, old_hi.min(old), new_hi.min(new), cx);
+        (lo, old_hi.min(old), new_hi.min(new))
     }
 
     /// Before an edit: the note as it is goes into the history, unless this
@@ -1195,15 +1203,8 @@ impl Editor {
         {
             self.raw_block_open = Some(self.caret.path.clone());
             self.doc.set_open_raw_block(self.raw_block_open.clone());
-        } else if self.raw_block_open.as_ref().is_some_and(|p| {
-            !matches!(
-                self.doc.node(p),
-                Some(Block::Raw { kind: marklore_core::RawKind::Other | marklore_core::RawKind::Html, .. })
-            ) || self.caret.path != *p
-        }) {
-            self.clear_raw_block_open();
         } else {
-            self.doc.set_open_raw_block(self.raw_block_open.clone());
+            self.keep_raw_block_open_at_caret();
         }
         self.math_edit.closed_sole = snap
             .node_sel
@@ -2691,9 +2692,11 @@ impl Editor {
         self.move_to(Caret { path, at }, false, cx);
     }
 
+    /// To a mark that begins in a text no selection takes.
     pub(crate) fn reveal_ai_raw_mark(&mut self, path: TextPath, cx: &mut Context<Self>) {
         self.reveal_path_for_navigation(&path);
         self.scroll_block_to_reveal(path.block);
+        self.heading_refine = Some((path, 4));
         cx.notify();
     }
 
@@ -2819,12 +2822,16 @@ impl Editor {
         if view.size.height <= px(0.0) {
             return;
         }
-        if self.painted.get(&target.path).is_none() && self.reveal_path_for_navigation(&target.path) {
+        let shown = self.drawn_text(&target.path);
+        if shown.is_none() && self.reveal_path_for_navigation(&target.path) {
             cx.notify();
             window.request_animation_frame();
             return;
         }
-        let painted_y = self.painted.get(&target.path).map(|(b, _)| f32::from(b.origin.y));
+        if shown.as_ref().is_some_and(|shown| crate::rawdraw::hscroll::reveal_match(self, &target.path, shown, &[])) {
+            window.refresh();
+        }
+        let painted_y = shown.map(|shown| f32::from(shown.bounds.origin.y));
         let block_overlaps_view = self
             .list
             .bounds_for_item(target.path.block)

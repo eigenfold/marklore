@@ -73,6 +73,65 @@ pub struct Document {
     html_details_open: std::collections::HashMap<(crate::edit::TextPath, usize), bool>,
 }
 
+/// Where the blocks of a note stand after an edit, for all that is kept by a block's place: a
+/// block that is still there takes it along, one changed where it stands keeps it, and it ends
+/// with a block that went.
+#[derive(Debug)]
+pub struct BlockMoves {
+    /// The first block of the edit.
+    lo: usize,
+    /// The place of each block the edit took, from `lo` on.
+    inside: Vec<Option<usize>>,
+    /// How many blocks stand in their place.
+    made: usize,
+}
+
+impl BlockMoves {
+    /// After an edit put `new` in the place of `old`, which began at block `lo`; `None` for an
+    /// old block nothing is known of.
+    pub fn between(lo: usize, old: &[Option<&Block>], new: &[Entry]) -> Self {
+        let new: Vec<Option<&Block>> = new.iter().map(|e| Some(&e.block)).collect();
+        let mut inside = vec![None; old.len()];
+        let kept = crate::merge::sibling_matches(old, &new).unwrap_or_default();
+        let (mut at, mut to) = (0, 0);
+        for (from, end, start) in kept.into_iter().chain([(old.len(), old.len(), new.len())]) {
+            for (was, now) in (at..from).zip(to..start) {
+                if let (Some(a), Some(b)) = (old[was], new[now])
+                    && same_kind(a, b)
+                {
+                    inside[was] = Some(lo + now);
+                }
+            }
+            for (was, now) in (from..end).zip(start..) {
+                inside[was] = Some(lo + now);
+            }
+            (at, to) = (end, start + (end - from));
+        }
+        Self { lo, inside, made: new.len() }
+    }
+
+    /// Where block `block` stands now, if it is still there.
+    pub fn block(&self, block: usize) -> Option<usize> {
+        let Some(k) = block.checked_sub(self.lo) else { return Some(block) };
+        match self.inside.get(k) {
+            Some(place) => *place,
+            None => Some(block - self.inside.len() + self.made),
+        }
+    }
+
+    /// The place `path` of a block names, where that block stands now.
+    pub fn path(&self, path: &crate::edit::TextPath) -> Option<crate::edit::TextPath> {
+        Some(crate::edit::TextPath { block: self.block(path.block)?, ..path.clone() })
+    }
+}
+
+fn same_kind(a: &Block, b: &Block) -> bool {
+    match (a, b) {
+        (Block::Raw { kind: a, .. }, Block::Raw { kind: b, .. }) => a == b,
+        _ => discriminant(a) == discriminant(b),
+    }
+}
+
 pub(crate) fn has_blank_line(gap: &str) -> bool {
     let mut seen_break = false;
     for c in gap.chars() {
@@ -194,6 +253,21 @@ impl Document {
         let next = !self.html_details_is_open(raw_path, detail_index, default_open);
         self.html_details_open.insert((raw_path.clone(), detail_index), next);
         next
+    }
+
+    /// The folds of HTML opened or closed by hand go along with their blocks.
+    pub fn move_html_details(&mut self, moves: &BlockMoves) {
+        self.html_details_open = std::mem::take(&mut self.html_details_open)
+            .into_iter()
+            .filter_map(|((path, ix), open)| Some(((moves.path(&path)?, ix), open)))
+            .collect();
+    }
+
+    /// Takes over the folds of HTML opened or closed by hand in `old`, whose place this note
+    /// takes; `moves` says where the blocks of `old` stand in it.
+    pub fn adopt_html_details(&mut self, old: &mut Document, moves: &BlockMoves) {
+        self.html_details_open = std::mem::take(&mut old.html_details_open);
+        self.move_html_details(moves);
     }
 
     pub fn html_details_overrides(&self, raw_path: &crate::edit::TextPath) -> std::collections::HashMap<usize, bool> {
@@ -848,6 +922,51 @@ fn truncate_utf8_prefix(mut s: String, max_bytes: usize) -> String {
 mod tests {
     use super::*;
     use crate::edit::{Caret, TextPath};
+
+    /// Where the blocks of `old`, which began at block `lo`, stand once `new` is in their place.
+    fn moves(lo: usize, old: &Document, new: &Document) -> BlockMoves {
+        let old: Vec<Option<&Block>> = old.blocks.iter().map(|e| Some(&e.block)).collect();
+        BlockMoves::between(lo, &old, &new.blocks)
+    }
+
+    #[test]
+    fn a_block_keeps_its_place_through_an_edit_unless_it_went() {
+        for (old, new, want) in [
+            ("a\n\nb\n", "new\n\na\n\nb\n", vec![Some(1), Some(2)]),
+            ("gone\n\na\n\nb\n", "a\n\nb\n", vec![None, Some(0), Some(1)]),
+            // Changed where it stands, also with another block put in above.
+            ("a\n\nb\n\nc\n", "a\n\nb!\n\nc\n", vec![Some(0), Some(1), Some(2)]),
+            ("a\n\n```\nx\n```\n\nc\n", "new\n\na\n\n```\ny\n```\n\nc\n", vec![Some(1), Some(2), Some(3)]),
+            // Another kind of block is another block.
+            ("a\n\nb\n", "a\n\n# b\n", vec![Some(0), None]),
+            ("a\n\nb\n", "# c\n", vec![None, None]),
+        ] {
+            let moves = moves(0, &Document::open(old), &Document::open(new));
+            let places: Vec<_> = (0..want.len()).map(|block| moves.block(block)).collect();
+            assert_eq!(places, want, "{old:?} -> {new:?}");
+        }
+        // The blocks above the edit stay, those below go along by what it added.
+        let moves = moves(5, &Document::open("a\n\nb\n"), &Document::open("a\n\nnew\n\nb\n"));
+        assert_eq!([3, 5, 6, 7].map(|block| moves.block(block)), [3, 5, 7, 8].map(Some));
+    }
+
+    #[test]
+    fn a_fold_of_html_opened_by_hand_goes_along_with_its_block() {
+        let html = "<details><summary>Sum</summary><p>Body</p></details>";
+        let (at, below) = (TextPath::top(1), TextPath::top(2));
+        let mut old = Document::open(&format!("First.\n\n{html}\n"));
+        assert!(old.toggle_html_details(&at, 0, false));
+
+        let mut new = Document::open(&format!("New.\n\nFirst.\n\n{html}\n"));
+        let there = moves(0, &old, &new);
+        new.adopt_html_details(&mut old, &there);
+        assert!(new.html_details_is_open(&below, 0, false) && !new.html_details_is_open(&at, 0, false));
+
+        let mut without = Document::open("New.\n\nFirst.\n");
+        let gone = moves(0, &new, &without);
+        without.adopt_html_details(&mut new, &gone);
+        assert!((0..4).all(|block| without.html_details_overrides(&TextPath::top(block)).is_empty()));
+    }
 
     #[test]
     fn save_with_ranges_matches_save_and_utf8_boundaries_after_edit() {

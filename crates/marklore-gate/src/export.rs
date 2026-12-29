@@ -679,7 +679,7 @@ pub(crate) fn render_pdf_html(markdown: &str, opts: &ExportOptions) -> Result<Ex
 /// not pair one to one with its folds is kept as saved.
 pub(crate) fn export_markdown_with_live_folds(doc: &marklore_core::Document) -> String {
     use marklore_core::edit::{Step, TextPath};
-    use marklore_core::{Block, RawKind};
+    use marklore_core::Block;
 
     // The wanted `open` state of each `<details>` start tag in `block`, in
     // source order (`None`: keep as written).
@@ -715,15 +715,11 @@ pub(crate) fn export_markdown_with_live_folds(doc: &marklore_core::Document) -> 
                     }
                 }
             }
-            Block::Raw { source, kind: RawKind::Html } => {
-                let overrides = doc.html_details_overrides(path);
-                let count = details_start_tags(
-                    source,
-                    0..source.len(),
-                    &[HtmlScope::whole(source.len())],
-                )
-                .len();
-                out.extend((0..count).map(|i| overrides.get(&i).copied()));
+            Block::Raw { .. } => {
+                if let Some(texts) = doc.raw_texts(path) {
+                    let overrides = doc.html_details_overrides(path);
+                    out.extend((0..texts.fold_count()).map(|i| overrides.get(&i).copied()));
+                }
             }
             _ => {}
         }
@@ -766,12 +762,6 @@ pub(crate) fn export_markdown_with_live_folds(doc: &marklore_core::Document) -> 
 struct HtmlScope {
     range: std::ops::Range<usize>,
     spans: Vec<std::ops::Range<usize>>,
-}
-
-impl HtmlScope {
-    fn whole(len: usize) -> Self {
-        Self { range: 0..len, spans: vec![0..len] }
-    }
 }
 
 /// Raw HTML spans in `markdown`, grouped by CommonMark block scope and read as

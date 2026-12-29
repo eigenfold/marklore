@@ -172,7 +172,7 @@ impl BlockHost for EditorHost<'_> {
         self.ed.render_diagram(self.this, path, kind, source, ctx.max_width, window)
     }
 
-    fn raw_parts(&self, path: &TextPath, kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
+    fn raw_parts(&self, path: &TextPath, _kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
         let Self { ed, this } = *self;
         let mut images = ed.image_context(path.block);
         if self.arranges_images(path) {
@@ -194,12 +194,15 @@ impl BlockHost for EditorHost<'_> {
             }),
             table_hits: Some(&ed.table_hits),
             note: ed.note_table(path),
-            pins: (kind == RawKind::Table).then(|| ed.table_pins_for(path)),
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
             html_select: ed.html_select_ctx(this, path),
-            folds: ed.raw_folds(this, path),
+            editor: ed.raw_editor(this, path),
         }
+    }
+
+    fn table_pins(&self, path: &TextPath) -> crate::rawdraw::TablePins {
+        self.ed.table_pins_for(path)
     }
 
     fn wrap_raw(&self, path: &TextPath, el: AnyElement) -> AnyElement {
@@ -533,18 +536,18 @@ impl Editor {
         use std::hash::{Hash, Hasher};
         let mut pins = crate::rawdraw::TablePins::default();
         let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
-        let row_of = |p: &TextPath| p.cell.map(|(r, _)| r);
-        let mut pin = |p: &TextPath, row: Option<usize>| {
+        // Its cell in this table, a text of a raw block's too.
+        let cell_of = |p: &TextPath| self.doc.cell_path(p).filter(same_table).and_then(|cell| cell.cell);
+        let mut pin = |row: Option<usize>| {
             if let Some(r) = row
-                && same_table(p)
                 && !pins.rows.contains(&r)
             {
                 pins.rows.push(r);
             }
         };
-        pin(&self.caret.path, row_of(&self.caret.path));
-        if same_table(&self.caret.path)
-            && let Some((r, c)) = self.caret.path.cell
+        let row_of = |p: &TextPath| cell_of(p).map(|(r, _)| r);
+        pin(row_of(&self.caret.path));
+        if let Some((r, c)) = cell_of(&self.caret.path)
             && self.marked.is_some()
         {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -555,30 +558,28 @@ impl Editor {
         if let Some(f) = &self.find
             && let Some(m) = f.current.and_then(|i| f.matches.get(i))
         {
-            pin(m.path(), row_of(m.path()));
+            pin(row_of(&m.text_path(&self.doc)));
         }
         if let Some(target) = &self.outline_target {
-            pin(&target.path, row_of(&target.path));
+            pin(row_of(&target.path));
         }
         if let Some((path, _)) = &self.heading_refine {
-            pin(path, row_of(path));
+            pin(row_of(path));
         }
         if let Some(locate) = &self.locate {
             match &locate.loc {
-                crate::editsplit::PreviewLocation::Text { path, .. } => pin(path, row_of(path)),
+                crate::editsplit::PreviewLocation::Text { path, .. } => pin(row_of(path)),
                 crate::editsplit::PreviewLocation::Block {
                     path,
                     kind: marklore_core::srcmap::LocatedBlockKind::TableCell(r, _),
-                } => pin(path, Some(*r)),
+                } => pin(Some(*r).filter(|_| same_table(path))),
                 _ => {}
             }
         }
         if let Some(pop) = &self.math_pop {
             let p = pop.target.path();
-            pin(p, row_of(p));
-            if same_table(p)
-                && let Some((r, c)) = p.cell
-            {
+            pin(row_of(p));
+            if let Some((r, c)) = cell_of(p) {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 pins.preview_row.hash(&mut h);
                 c.hash(&mut h);

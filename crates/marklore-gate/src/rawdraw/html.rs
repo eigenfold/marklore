@@ -40,15 +40,17 @@ pub(crate) struct HtmlSelectCtx {
     pub(crate) paint_rev: u64,
 }
 
-/// What the editor adds to every raw block with folds: they open and close.
+/// What the editor adds to every raw block that shows texts: its folds and its
+/// code open and close, and each text says where it is drawn.
 #[derive(Clone)]
-pub(crate) struct RawFolds {
+pub(crate) struct RawEditor {
     pub(crate) editor: Entity<crate::editor::Editor>,
     pub(crate) raw_path: TextPath,
     pub(crate) paint_rev: u64,
     /// The folds around the caret.
     pub(crate) active: Rc<Vec<usize>>,
-    pub(crate) hits: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
+    pub(crate) fold_hits: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
+    pub(crate) drawn: DrawnTexts,
 }
 
 impl HtmlSelectCtx {
@@ -84,6 +86,13 @@ impl RawHost<'_> {
         slot_marks(self.parts.marks.as_ref(), number)
     }
 
+    /// Where the text `number` says it is drawn; one that takes a selection
+    /// says so itself (`Editor::painted`).
+    pub(super) fn drawn(&self, number: usize) -> Option<DrawnAt> {
+        let texts = self.parts.editor.as_ref()?.drawn.clone();
+        Some(DrawnAt { texts, path: Document::raw_html_path(self.raw_path, number) })
+    }
+
     pub(super) fn selectable(&self, number: usize, style: &TextStyle, align: TextAlign) -> Option<TextBlock> {
         self.parts.html_select.as_ref()?.text(&self.texts, number, style, align)
     }
@@ -102,7 +111,7 @@ impl RawHost<'_> {
     /// The fold at `path`, which the source opens or not.
     fn fold<'s>(&self, path: &TextPath, open: bool, style: &'s TextStyle) -> DetailsFrame<'s> {
         let number = self.texts.fold_at(self.raw_path, path);
-        let folds = self.parts.folds.as_ref().zip(number);
+        let folds = self.parts.editor.as_ref().zip(number);
         DetailsFrame {
             key: format!("fold:{}", self.math_id(path)),
             style,
@@ -123,7 +132,7 @@ impl RawHost<'_> {
                 let mut summary = path.clone();
                 summary.steps.push(Step::Details(0));
                 let (text, _) = self.text_at(&summary)?;
-                Some((folds.hits.clone(), Document::raw_html_path(self.raw_path, text)))
+                Some((folds.fold_hits.clone(), Document::raw_html_path(self.raw_path, text)))
             }),
             motion: None,
             on_rows: None,
@@ -136,12 +145,15 @@ impl RawHost<'_> {
         if !html_flow_is_special(flow) {
             return self.text(path, ctx.style.clone(), align, None);
         }
-        let Some((number, _)) = self.text_at(path) else { return div().into_any_element() };
+        let Some((number, text)) = self.text_at(path) else { return div().into_any_element() };
         match self.selectable(number, ctx.style, align) {
             Some(text) => div().w_full().py(px(f32::from(ctx.style.size) * 0.1)).child(text).into_any_element(),
             None => {
                 let images = self.parts.images.as_deref();
-                render_html_flow(flow, ctx.wrap.text, bx, ctx.style, images, self.hits(number), self.marks(number), number)
+                render_html_flow(
+                    flow, &text.flat, ctx.wrap.text, bx, ctx.style, images, self.hits(number), self.marks(number), number,
+                    self.drawn(number),
+                )
             }
         }
     }
@@ -173,6 +185,7 @@ impl BlockHost for RawHost<'_> {
             .with_images(images.as_ref().map(|images| (images, path.clone())))
             .with_image_align(image_align)
             .with_fn_occ(text.notes_in(self.raw_path))
+            .with_drawn(self.drawn(number))
             .with_hits(self.hits(number).unwrap_or(&[]).to_vec());
         if let Some((spans, click)) = self.marks(number) {
             el = el.with_ai_marks(spans.to_vec(), click);
@@ -206,8 +219,14 @@ impl BlockHost for RawHost<'_> {
         Err(None)
     }
 
+    /// Of the parts of the block around it a block inside has a place of its
+    /// own for one: where a table's rows are.
     fn raw_parts(&self, _path: &TextPath, _kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
-        RawParts::default()
+        RawParts { table_hits: self.parts.table_hits, ..RawParts::default() }
+    }
+
+    fn table_pins(&self, path: &TextPath) -> TablePins {
+        self.around.table_pins(path)
     }
 
     fn within_raw(&self) -> Option<&RawHost<'_>> {
@@ -383,9 +402,22 @@ fn caption_wash(hits: Option<&[(Vec<HitSpan>, bool)]>, at: usize) -> Option<Hsla
     Some(if hits.any(|current| current) { current_match_bg() } else { match_bg() })
 }
 
+/// `row`, whose children are the parts `parts` of a text, says for the text
+/// where it is drawn.
+pub(super) fn drawn_in_children(row: gpui::Div, drawn: Option<DrawnAt>, parts: Vec<Range<usize>>) -> gpui::Div {
+    let Some(drawn) = drawn else { return row };
+    row.on_children_prepainted(move |boxes, _, _| {
+        if let Some(text) = DrawnText::pieces(parts.iter().cloned().zip(boxes)) {
+            drawn.record(text);
+        }
+    })
+}
+
+/// The flow whose text is `flat`, the text `flow_ix` of its raw block.
 #[allow(clippy::too_many_arguments)]
 fn render_html_flow(
     flow: &[HtmlInline],
+    flat: &Flat,
     align: Align,
     bx: HtmlBox,
     style: &TextStyle,
@@ -393,20 +425,20 @@ fn render_html_flow(
     hits: Option<&[(Vec<HitSpan>, bool)]>,
     marks: Option<(&[crate::aimarks::Span], RawMarkClick)>,
     flow_ix: usize,
+    drawn: Option<DrawnAt>,
 ) -> AnyElement {
     // Pure-image HTML line: single block image or side-by-side `.image-row`.
     if rawview::html_flow_is_pure_images(flow) {
-        let mut only_imgs = Vec::new();
-        let mut at = 0usize;
-        for node in flow {
-            if let HtmlInline::Img { src, alt, title, width } = node {
-                only_imgs.push((src, alt.as_str(), title.as_deref(), *width, caption_wash(hits, at)));
-            }
-            at += match node {
-                HtmlInline::Text { text, .. } => text.len(),
-                HtmlInline::Img { .. } | HtmlInline::Break => ATOM.len_utf8(),
-            };
-        }
+        let imgs = flow.iter().filter_map(|node| match node {
+            HtmlInline::Img { src, alt, title, width } => Some((src, alt.as_str(), title.as_deref(), *width)),
+            _ => None,
+        });
+        let places: Vec<usize> = flat.objects().map(|(at, _)| at).collect();
+        let only_imgs: Vec<_> = imgs
+            .zip(&places)
+            .map(|((src, alt, title, width), &at)| (src, alt, title, width, caption_wash(hits, at)))
+            .collect();
+        let parts = places.iter().map(|&at| at..at + ATOM.len_utf8()).collect();
         let for_image = |index| images.filter(|ctx| index != 0 && ctx.layout.is_some()).map(|ctx| {
             let mut ctx = ctx.clone();
             if let Some(layout) = ctx.layout.as_mut() {
@@ -442,7 +474,7 @@ fn render_html_flow(
                     src, alt, title, wash, width, align, true, room, false, style, for_image(index).as_ref().or(images), (flow_ix, index),
                 ));
             }
-            return row.into_any_element();
+            return drawn_in_children(row, drawn, parts).into_any_element();
         }
         let mut col = div().w_full().flex().flex_col();
         for (index, (src, alt, title, width, wash)) in only_imgs.into_iter().enumerate() {
@@ -450,7 +482,7 @@ fn render_html_flow(
                 src, alt, title, wash, width, align, false, f32::from(bx.room), bx.margins, style, for_image(index).as_ref().or(images), (flow_ix, index),
             ));
         }
-        return col.into_any_element();
+        return drawn_in_children(col, drawn, parts).into_any_element();
     }
 
     let sz = f32::from(style.size);
@@ -468,10 +500,14 @@ fn render_html_flow(
     };
 
     let mut cur_cluster: Vec<AnyElement> = Vec::new();
-    let flush_cluster = |wrap: gpui::Div, cluster: &mut Vec<AnyElement>| -> gpui::Div {
+    // Which part of the text each child of `wrap` shows.
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    let flush_cluster = |wrap: gpui::Div, cluster: &mut Vec<AnyElement>, parts: &mut Vec<Range<usize>>, end: usize| -> gpui::Div {
         if cluster.is_empty() {
             return wrap;
         }
+        let start = parts.last().map_or(0, |part| part.end);
+        parts.push(start..end);
         let mut row = div().flex().flex_row().items_baseline();
         for el in cluster.drain(..) {
             row = row.child(el);
@@ -486,15 +522,17 @@ fn render_html_flow(
     for node in flow {
         match node {
             HtmlInline::Break => {
+                wrap = flush_cluster(wrap, &mut cur_cluster, &mut parts, cursor);
+                parts.push(cursor..cursor + ATOM.len_utf8());
                 cursor += ATOM.len_utf8();
-                wrap = flush_cluster(wrap, &mut cur_cluster);
                 wrap = wrap.child(div().w_full().h(px(0.0)));
             }
             HtmlInline::Img {
                 src, alt, width, ..
             } => {
+                wrap = flush_cluster(wrap, &mut cur_cluster, &mut parts, cursor);
+                parts.push(cursor..cursor + ATOM.len_utf8());
                 cursor += ATOM.len_utf8();
-                wrap = flush_cluster(wrap, &mut cur_cluster);
                 wrap = wrap.child(crate::images::render_html_image(
                     src, alt, None, None, *width, align, false, f32::from(bx.room), true, style, images, (flow_ix, cursor),
                 ));
@@ -516,7 +554,7 @@ fn render_html_flow(
                                 let m = m.and_then(|(id, taken)| mark_click.map(|c| (id, taken, c.clone())));
                                 cur_cluster.push(render_html_span(frag, *marks, *sub, *sup, bg, m, style, &cfg, sz));
                             }
-                            wrap = flush_cluster(wrap, &mut cur_cluster);
+                            wrap = flush_cluster(wrap, &mut cur_cluster, &mut parts, cursor);
                         }
                         rest = tail;
                     } else {
@@ -532,8 +570,8 @@ fn render_html_flow(
             }
         }
     }
-    wrap = flush_cluster(wrap, &mut cur_cluster);
-    wrap.into_any_element()
+    wrap = flush_cluster(wrap, &mut cur_cluster, &mut parts, cursor);
+    drawn_in_children(wrap, drawn, parts).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]

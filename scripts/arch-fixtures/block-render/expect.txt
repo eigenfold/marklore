@@ -6,3 +6,7 @@ block-render:crates/marklore-gate/src/imported_kinds.rs 1
 block-render:crates/marklore-gate/src/renamed_block.rs 2
 # Only `blockdraw.rs` of the crate itself is the owner.
 block-render:crates/marklore-gate/src/sub/blockdraw.rs 1
+# Names count where they are imported, and `Block as B` below `B::{..}` too; the
+# steps of a path under the same names in the same file are not found.
+block-render:crates/marklore-gate/src/names_by_scope.rs 3
+block-render:crates/marklore-gate/src/hidden_names.rs 1

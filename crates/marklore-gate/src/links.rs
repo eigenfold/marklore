@@ -1635,11 +1635,12 @@ impl Editor {
             if self.smooth_scroll.is_animating() {
                 return;
             }
-            let painted_y = (!tp.steps.is_empty() || tp.cell.is_some())
-                .then(|| self.painted.get(&tp).map(|(b, _)| b.top()))
-                .flatten();
-            if let Some(y) = painted_y {
-                let delta = f32::from(y - view.top() - self.block_jump_inset());
+            let shown = if tp.steps.is_empty() && tp.cell.is_none() { None } else { self.drawn_text(&tp) };
+            if let Some(shown) = shown {
+                if crate::rawdraw::hscroll::reveal_match(self, &tp, &shown, &[]) {
+                    window.refresh();
+                }
+                let delta = f32::from(shown.bounds.top() - view.top() - self.block_jump_inset());
                 self.heading_refine = None;
                 if delta.abs() > 4.0 {
                     self.smooth_scroll.clone().scroll_by(delta, window, cx);

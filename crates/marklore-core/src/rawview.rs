@@ -364,12 +364,7 @@ fn parse_code(source: &str) -> (Option<String>, String) {
             let fence_len = after_indent.bytes().take_while(|&b| b as char == ch).count();
             let info = &after_indent[fence_len..];
             if fence_len >= 3 && (ch == '~' || !info.contains('`')) {
-                let lang = info
-                    .trim()
-                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                let lang = crate::codeblock::params_lang(info).map(ToString::to_string);
 
                 let mut end = lines.len();
                 if end > 1 {
@@ -1126,15 +1121,8 @@ impl HtmlParser {
         attrs: &[(String, String)],
         style: HtmlStyle,
     ) -> Option<HtmlBlock> {
-        if self_close {
-            return Some(HtmlBlock::Details {
-                open: false,
-                summary: Vec::new(),
-                body: Vec::new(),
-            });
-        }
         let open = attrs.iter().any(|(k, _)| k == "open");
-        let (summary, body) = self.parse_details(style)?;
+        let (summary, body) = if self_close { Default::default() } else { self.parse_details(style)? };
         Some(HtmlBlock::Details { open, summary, body })
     }
 
@@ -1720,6 +1708,26 @@ impl<'a> Conv<'a> {
     fn block(&mut self, name: &str, self_close: bool, attrs: &[(String, String)], out: &mut Vec<Block>) -> Option<()> {
         match name {
             "hr" => out.push(Block::Raw { source: "---".into(), kind: RawKind::Rule }),
+            // A closed tag alone is a fold with nothing in it, as in `HtmlParser`.
+            "details" => {
+                let mut children = vec![Block::empty_paragraph()];
+                if !self_close {
+                    let mut summary = Vec::new();
+                    while matches!(self.tokens.get(self.pos), Some(Token::Comment)) || matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty()) {
+                        self.pos += 1;
+                    }
+                    if matches!(self.tokens.get(self.pos), Some(Token::Open { name, self_close: false, .. }) if name == "summary") {
+                        self.pos += 1;
+                        self.inlines("summary", Marks::default(), &mut summary)?;
+                    }
+                    children = vec![Block::Paragraph(tidy(summary))];
+                    children.extend(self.blocks(Some("details"))?);
+                }
+                let open = attr(attrs, "open").is_some();
+                let mut fold = crate::details::Fold { folded: !open, ..crate::details::Fold::new_default() };
+                fold.set_open_attr(open);
+                out.push(Block::Details { fold, children });
+            }
             _ if self_close => {}
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let mut content = Vec::new();
@@ -1730,21 +1738,6 @@ impl<'a> Conv<'a> {
             "blockquote" => out.push(Block::Quote(self.blocks(Some(name))?)),
             "pre" => out.push(self.pre()),
             "table" => out.push(self.table()?),
-            "details" => {
-                let mut summary = Vec::new();
-                while matches!(self.tokens.get(self.pos), Some(Token::Comment)) || matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty()) {
-                    self.pos += 1;
-                }
-                if matches!(self.tokens.get(self.pos), Some(Token::Open { name, self_close: false, .. }) if name == "summary") {
-                    self.pos += 1;
-                    self.inlines("summary", Marks::default(), &mut summary)?;
-                }
-                let mut children = vec![Block::Paragraph(tidy(summary))];
-                children.extend(self.blocks(Some("details"))?);
-                let open = attr(attrs, "open").is_some();
-                let fold = crate::details::Fold { head: String::new(), tail: String::new(), close: String::new(), open, folded: !open };
-                out.push(Block::Details { fold, children });
-            }
             _ => out.extend(self.blocks(Some(name))?),
         }
         Some(())
@@ -1996,6 +1989,8 @@ pub struct HtmlTextSlot {
     /// Whether the source holds this text; not so for the word shown for a
     /// fold without a summary.
     pub written: bool,
+    /// The language a code box names.
+    pub lang: Option<String>,
 }
 
 impl HtmlTextSlot {
@@ -2027,6 +2022,8 @@ pub struct RawTexts {
     places: HashMap<TextPath, usize>,
     /// The number of the fold at a place (`Document::html_details_is_open`).
     folds: HashMap<TextPath, usize>,
+    /// Whether the block is a line of images written as HTML (`imglayout`).
+    image_line: bool,
 }
 
 /// `place` in the raw block at `raw` as a path of the note.
@@ -2060,9 +2057,19 @@ impl RawTexts {
         self.folds.get(&place_in(raw, path)).copied()
     }
 
-    pub fn has_folds(&self) -> bool {
-        !self.folds.is_empty()
+    /// How many folds there are, numbered from 0 in reading order.
+    pub fn fold_count(&self) -> usize {
+        self.folds.len()
     }
+
+    pub fn is_image_line(&self) -> bool {
+        self.image_line
+    }
+}
+
+/// The word a browser shows for a fold whose summary shows nothing.
+pub fn missing_summary(summary: &Flat) -> Option<&'static str> {
+    summary.text.is_empty().then_some("Details")
 }
 
 /// Whether an [`HtmlInline`] flow contains only images and whitespace (no selectable text).
@@ -2164,25 +2171,32 @@ impl TextWalk {
             place: self.place.clone(),
             notes,
             written: true,
+            lang: None,
         };
         self.texts.push((slot, selectable));
+    }
+
+    fn code(&mut self, code: &str, lang: Option<String>) {
+        self.text(Flat::from_code(code), HtmlSlotKind::Code, None, true);
+        if let Some((slot, _)) = self.texts.last_mut() {
+            slot.lang = lang;
+        }
     }
 
     fn inlines(&mut self, inlines: &[Inline], kind: HtmlSlotKind) {
         self.text(Flat::from_inlines(inlines), kind, None, true);
     }
 
-    /// A fold: its summary's text at its first step, and its body. An empty
-    /// summary shows the word a browser shows for it.
+    /// A fold: its summary's text at its first step, and its body.
     fn fold(&mut self, open: bool, summary: Option<Flat>, body: impl FnOnce(&mut Self)) {
         let fold = (self.folds.len(), open);
         self.folds.insert(self.place.clone(), fold.0);
         if let Some(flat) = summary {
             let at = self.texts.len();
-            let written = !flat.text.is_empty();
-            let flat = if written { flat } else { Flat::from_code("Details") };
+            let missing = missing_summary(&flat);
+            let flat = missing.map_or(flat, Flat::from_code);
             self.inside(Step::Details(0), true, |w| w.text(flat, HtmlSlotKind::Summary, Some(fold), true));
-            self.texts[at].0.written = written;
+            self.texts[at].0.written = missing.is_none();
         }
         self.details_stack.push(fold);
         body(self);
@@ -2272,7 +2286,7 @@ impl TextWalk {
                 } else if depth >= crate::quote::MAX_QUOTE_DEPTH && matches!(kind, RawKind::Quote | RawKind::Html) {
                     // Nested too deep: shown as its source, which its text here
                     // tells the drawing.
-                    self.text(Flat::from_code(source), HtmlSlotKind::Code, None, true);
+                    self.code(source, None);
                 } else {
                     self.raw(*kind, source, depth + 1);
                 }
@@ -2288,7 +2302,7 @@ impl TextWalk {
             RawView::Html(blocks) => self.html_blocks(&blocks, Align::None, depth),
             RawView::Table(tv) => self.table(&tv),
             RawView::Quote(blocks) => self.quoted(&blocks, HtmlSlotKind::Quote, depth),
-            RawView::Code { code, .. } => self.text(Flat::from_code(&code), HtmlSlotKind::Code, None, true),
+            RawView::Code { lang, code } => self.code(&code, lang),
             RawView::Columns(cols) => {
                 for (c, (_, blocks)) in cols.iter().enumerate() {
                     for (i, b) in blocks.iter().enumerate() {
@@ -2296,7 +2310,7 @@ impl TextWalk {
                     }
                 }
             }
-            RawView::Fallback => self.text(Flat::from_code(source), HtmlSlotKind::Code, None, true),
+            RawView::Fallback => self.code(source, None),
             RawView::Rule | RawView::FrontMatter(_) => {}
         }
         if noted.is_some() {
@@ -2317,7 +2331,8 @@ fn raw_texts(kind: RawKind, source: &str) -> RawTexts {
     };
     walk.raw(kind, source, 1);
     let selectable = walk.texts.iter().filter(|(_, selectable)| *selectable).count();
-    let mut read = RawTexts { folds: walk.folds, ..RawTexts::default() };
+    let image_line = kind == RawKind::Html && crate::imglayout::is_html_image_line(source);
+    let mut read = RawTexts { folds: walk.folds, image_line, ..RawTexts::default() };
     for (slot, selectable_text) in walk.texts {
         let number = if selectable_text { read.slots.len() } else { selectable + read.image_lines.len() };
         read.order.push(number);
@@ -2726,6 +2741,36 @@ mod tests {
     /// The texts of an HTML block a selection takes.
     fn html_text_slots(source: &str) -> Vec<HtmlTextSlot> {
         raw_texts(RawKind::Html, source).slots
+    }
+
+    #[test]
+    fn a_fold_written_as_one_closed_tag_is_a_fold_whatever_stands_after_it() {
+        // The list has the whole block read by the other of the two readers of HTML.
+        for after in ["<p>After</p>", "<ul><li>After</li></ul>"] {
+            for (tag, open) in [("<details open/>", true), ("<details/>", false)] {
+                let texts = raw_texts(RawKind::Html, &format!("{tag}\n{after}"));
+                assert_eq!(texts.fold_count(), 1, "{tag}{after}");
+                let [summary, body] = texts.slots.as_slice() else { panic!("two texts: {tag}{after}") };
+                assert_eq!(summary.flat.text, "Details");
+                assert_eq!((summary.details_summary, summary.written), (Some((0, open)), false), "{tag}{after}");
+                assert_eq!(body.flat.text, "After");
+                assert!(body.enclosing_details.is_empty(), "{tag}{after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fold_from_the_clipboard_is_written_with_its_tags_and_reads_back() {
+        for (tag, open) in [("<details open>", true), ("<details>", false)] {
+            let pasted = parse_clipboard_html(&format!("{tag}<summary>More</summary><p>Body</p></details>")).expect("blocks");
+            let [Block::Details { children, .. }] = pasted.as_slice() else { panic!("a fold: {pasted:?}") };
+            let written = crate::write::write_block(&pasted[0]);
+            assert!(written.starts_with(tag) && written.ends_with("</details>"), "{written}");
+            let doc = crate::Document::open(&written);
+            assert_eq!(doc.blocks.len(), 1);
+            let Block::Details { fold, children: read } = &doc.blocks[0].block else { panic!("a fold: {written}") };
+            assert_eq!((fold.open, read), (open, children), "{written}");
+        }
     }
 
     #[test]

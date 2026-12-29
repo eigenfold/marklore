@@ -3442,6 +3442,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A mark far down a raw block is brought into sight by going to it, in a
+    /// cell a selection takes and behind a fold where none does, and a click
+    /// on its words as drawn opens it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn going_to_a_mark_in_a_long_raw_block_shows_it_and_a_click_on_it_opens_it() {
+        use super::{CardKind, OpenDisposition, Shell, marks, store_file};
+        use crate::find_replace::HitSpan;
+        use gpui::{Modifiers, VisualTestContext, px, size};
+        use marklore_core::Document;
+        use marklore_core::edit::TextPath;
+
+        const WORDS: &str = "marked words";
+        let rows = |word: &str| (1..=120).map(|i| format!("<tr><td>{word} {i}</td></tr>\n")).collect::<String>();
+        let table = format!("<table>\n{}<tr><td>the {WORDS}</td></tr>\n{}</table>\n", rows("Above"), rows("Below"));
+        let lines = |word: &str| (1..=60).map(|i| format!("<p>{word} {i}</p>\n")).collect::<String>();
+        let fold = format!(
+            "{}<details><summary>Fold</summary>\n{}<p>the {WORDS}</p>\n{}</details>\n",
+            lines("Shown"), lines("Hidden"), lines("Below"),
+        );
+        let deep = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
+        let quote: String = fold.lines().map(|line| format!("{deep}{line}\n")).collect();
+        for (name, block, selectable) in [("table", table, true), ("quote", quote, false)] {
+            let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-far-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lib = dir.join("Notes");
+            std::fs::create_dir_all(&lib).unwrap();
+            let note = lib.join("a.md");
+            std::fs::write(&note, format!("Intro.\n\n{block}\nEnd.\n")).unwrap();
+            let store = Store::new(dir.join("ai"));
+            store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+            store
+                .change_marks(&store_file(&note), |list| {
+                    list.push(serde_json::json!({"id": "m1", "quote": WORDS, "text": "Explain"}));
+                    Ok(())
+                })
+                .unwrap();
+            let snap = marks::snapshot(&store).unwrap();
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let style = crate::editor::state_tests::test_style();
+            let cfg_path = dir.join("settings.cfg");
+            let (shell, vcx) = cx.add_window_view(|window, cx| {
+                Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
+            });
+            vcx.simulate_resize(size(px(1000.0), px(800.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.ai_marks.watcher = None;
+                    s.ai_marks.store = store.clone();
+                    s.take_ai_marks(snap, w, cx);
+                    s.open_note_link(note.clone(), None, w, cx);
+                })
+            });
+            vcx.run_until_parked();
+            let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("the note is open"));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+            vcx.run_until_parked();
+
+            let raw = TextPath::top(1);
+            let (path, words) = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let texts = e.doc.raw_texts(&raw).expect("a raw block");
+                let (number, text) = texts.in_order().find(|(_, text)| text.flat.text.contains(WORDS)).expect("the marked text");
+                let path = Document::raw_html_path(&raw, number);
+                assert_eq!(e.doc.raw_html_slot(&path).is_some(), selectable, "{name}");
+                assert!(e.drawn_text(&path).is_none(), "{name}: the mark is far down");
+                let at = text.flat.text.find(WORDS).expect("the marked words");
+                (path, HitSpan::Flat(at..at + WORDS.len()))
+            });
+            let opened = |vcx: &mut VisualTestContext| {
+                vcx.update(|_, cx| {
+                    let card = &shell.read(cx).ai_marks.card;
+                    card.as_ref().is_some_and(|card| matches!(&card.kind, CardKind::Existing { id, .. } if id == "m1"))
+                })
+            };
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.reveal_ai_mark("m1", OpenDisposition::Default, w, cx)));
+            // Until no frame is asked for any more.
+            let rests = (0..40).any(|_| {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0
+            });
+            assert!(rests, "{name}: the view keeps moving");
+            assert!(opened(&mut *vcx), "{name}: going to a mark opens it");
+
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_ai_marks(false, w, cx)));
+            vcx.run_until_parked();
+            assert!(!opened(&mut *vcx));
+            let at = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let rects = e.drawn_text(&path).expect("the mark is drawn").rects(&words);
+                let view = e.list.viewport_bounds();
+                assert!(!rects.is_empty() && rects.iter().all(|at| at.is_contained_within(&view)), "{name}: {rects:?} in {view:?}");
+                rects[0].center()
+            });
+            vcx.simulate_click(at, Modifiers::default());
+            vcx.run_until_parked();
+            assert!(opened(&mut *vcx), "{name}: a click on the marked words opens the mark");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// The panel's heading of a note previews it; a mark, and the heading of a
     /// note that is gone, do not, nor does a page behind the panel.
     #[cfg(feature = "shot")]

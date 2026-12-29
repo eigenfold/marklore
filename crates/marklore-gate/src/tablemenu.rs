@@ -495,14 +495,8 @@ impl Editor {
         self.mark_dirty();
         self.active = None;
         self.upstream = false;
-        let (old, new) = (self.list.item_count(), self.doc.blocks.len());
-        let lo = lo.min(old.saturating_sub(1)).min(new.saturating_sub(1));
-        let old_hi = old_hi.clamp(lo + 1, old.max(lo + 1));
-        let new_hi = (old_hi + new).saturating_sub(old).max(lo + 1);
-        self.list.remeasure_items(lo..lo + 1);
-        if old_hi - lo > 1 || new_hi - lo != 1 {
-            self.list.splice(lo + 1..old_hi.min(old), new_hi - lo - 1);
-        }
+        let (lo, old_hi, new_hi) = self.span_after_edit(lo, old_hi);
+        self.blocks_edited(lo, old_hi, new_hi);
         self.settle();
         self.on_find_doc_edited(cx);
         cx.notify();

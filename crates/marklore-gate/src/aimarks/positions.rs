@@ -853,6 +853,7 @@ mod tests {
             "<details>\n<p>Details of the plan</p>\n</details>\n",
             "<details><summary></summary><p>Details of the plan</p>\n</details>\n",
             "<details>\n<ul><li>Details of the plan</li></ul>\n</details>\n",
+            "<details/>\n<p>Details of the plan</p>\n",
         ] {
             let at = md.find("Details of").unwrap();
             let doc = Document::open(md);

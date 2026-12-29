@@ -2521,7 +2521,7 @@ impl Element for TextBlock {
                 crate::quoteedit::hides_text_caret(ed),
                 ed.dragging,
                 ed.has_pending_pin(),
-                !ed.editable || ed.doc.raw_html_slot(&self.path).is_some(),
+                !ed.editable || (ed.caret.path == self.path && ed.doc.raw_html_slot(&self.path).is_some()),
                 ed.modes.is_read(),
                 ed.upstream,
                 ed.reveal,
@@ -2592,9 +2592,7 @@ impl Element for TextBlock {
                         }
                     }
                     let ed = self.editor.read(cx);
-                    if let Some(cell) = ed.doc.cell_path(&self.path)
-                        && crate::rawdraw::hscroll::reveal_table_caret(ed.table_hits.scope_id(), &cell, bounds.origin.x, &c, selected.as_ref(), &layout)
-                    {
+                    if crate::rawdraw::hscroll::reveal_caret(ed, &self.path, bounds.origin.x, &c, selected.as_ref(), &layout) {
                         window.request_animation_frame();
                     }
                     self.editor.update(cx, |e, _| e.reveal = 0);
@@ -2742,7 +2740,7 @@ impl Element for TextBlock {
                 if let Some((_, id)) = hits.iter().find(|(hit, _)| hit.contains(&hit_pos)) {
                     let ed = editor.read(cx);
                     if !ed.preview_hit_is_stale(paint_rev)
-                        && !ed.table_hits.hides(&path, ev.position)
+                        && !ed.table_hides(&path, ev.position)
                         && ed.caret.path == path
                         && ed.sel().is_none()
                         && ed.cells.sel.is_none()
@@ -2772,7 +2770,7 @@ impl Element for TextBlock {
                     && !bubble_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !color_picker_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !mark_popup.get().is_some_and(|b| b.contains(&ev.position))
-                    && !editor.read(cx).table_hits.hides(&path, ev.position)
+                    && !editor.read(cx).table_hides(&path, ev.position)
                     && !editor.read(cx).code_hides(&path, ev.position)
                 {
                     let local = ev.position - live_bounds.origin;
