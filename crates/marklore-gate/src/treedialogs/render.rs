@@ -650,14 +650,16 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             } else {
                 t_plural(plan.notes.len(), "{n} 篇笔记会改变：", "{n} note will change:", "{n} notes will change:")
             };
-            d = d.child(
-                div()
-                    .text_size(px(md.size))
-                    .line_height(px(md.line_height))
-                    .font_features(crate::shell_style::tabular_nums())
-                    .text_color(p.muted)
-                    .child(reports::with_unchecked(lead_text, &unchecked)),
-            );
+            if !lead_text.is_empty() {
+                d = d.child(
+                    div()
+                        .text_size(px(md.size))
+                        .line_height(px(md.line_height))
+                        .font_features(crate::shell_style::tabular_nums())
+                        .text_color(p.muted)
+                        .child(lead_text),
+                );
+            }
             if !plan.notes.is_empty() {
                 let mut list = div()
                     .id("unify-dialog-list")
@@ -725,6 +727,15 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                         .line_height(px(sm.line_height))
                         .text_color(p.muted)
                         .child(tf!("有未保存修改的笔记不改：{}", names.join(", "))),
+                );
+            }
+            if !unchecked.is_empty() {
+                d = d.child(
+                    div()
+                        .text_size(px(sm.size))
+                        .line_height(px(sm.line_height))
+                        .text_color(p.muted)
+                        .child(reports::with_unchecked(String::new(), &unchecked)),
                 );
             }
             d = d.child(

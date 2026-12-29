@@ -64,7 +64,7 @@ pub fn enough_overlap(shared: usize, a: usize, b: usize) -> usize {
 
 /// Runs of equal text between `a` and `b` as `(a_from, a_to, b_from)`, by
 /// Myers' diff; `None` when they differ by more than `limit` edits.
-fn alignment<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> Option<Vec<(usize, usize, usize)>> {
+pub(crate) fn alignment<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> Option<Vec<(usize, usize, usize)>> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let off = limit as isize + 1;

@@ -1630,6 +1630,23 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `marklore-core`'s table of note bytes, as the title of a linked note is read.
+    #[test]
+    fn note_bytes() {
+        let dir = std::env::temp_dir().join(format!("marklore-title-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let samples = include!("../../marklore-core/tests/fixtures/rules/note-bytes.rs");
+        for (name, bytes, expected) in samples {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let title = expected.map(|(_, _, text)| {
+                if text.starts_with("# Plan") { "Plan" } else { name.trim_end_matches(".md") }
+            });
+            assert_eq!(read_note_title(&path).as_deref(), title, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `marklore-core`'s table of link targets, as a click opens them.
     #[test]
     fn link_targets() {

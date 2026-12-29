@@ -452,7 +452,7 @@ impl Editor {
         else {
             return false;
         };
-        let at = crate::libsearch::line_col_byte(source.read(cx).text(), line, col);
+        let at = marklore_core::backlinks::line_col_byte(source.read(cx).text(), line, col);
         self.jump_source_to_offset(at, true, window, cx)
     }
 

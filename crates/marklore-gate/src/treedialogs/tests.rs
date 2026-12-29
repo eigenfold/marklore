@@ -1899,7 +1899,7 @@ pub(crate) mod suite {
         applied.notices.push(warning.clone());
         assert_eq!(applied.unify_report(3, 1, 1), summary.clone() + t("；") + &warning);
         applied.unchecked = vec!["A/SUMMARY.md".into(), "B/SUMMARY.md".into()];
-        let unread = tf!("{count} 个文件无法读取，未检查链接：{names}",
+        let unread = tf!("{count} 个文件无法读取，未检查也未更新：{names}",
             count => 2, names => "A/SUMMARY.md, B/SUMMARY.md");
         let expected = summary + t("；") + &unread + t("；") + &warning;
         assert_eq!(applied.unify_report(3, 1, 1), expected);

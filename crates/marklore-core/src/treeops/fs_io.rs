@@ -423,21 +423,11 @@ pub(super) fn diff_text_edits_with_dests(
     let n = b_mid.len();
     let mut matches = Vec::new();
     if m.saturating_mul(n) > 250_000 {
-        // Still separate unchanged lines when a full LCS table is too large.
-        // Take the next equal line in order, so adding a line between distant
-        // changes does not take the intervening lines' original endings away.
-        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (j, &(start, end)) in b_mid.iter().enumerate() {
-            positions.entry(&new[start..end]).or_default().push(j);
-        }
-        let mut next = 0;
-        for (i, &(start, end)) in a_mid.iter().enumerate() {
-            if let Some(js) = positions.get(&old[start..end])
-                && let Some(&j) = js.get(js.partition_point(|&j| j < next))
-            {
-                matches.push((i, j));
-                next = j + 1;
-            }
+        // Too large for the table: far apart changes still keep the lines between them.
+        let a: Vec<&str> = a_mid.iter().map(|&(start, end)| &old[start..end]).collect();
+        let b: Vec<&str> = b_mid.iter().map(|&(start, end)| &new[start..end]).collect();
+        for (from, end, to) in crate::merge::alignment(&a, &b, (m + n).min(1500)).unwrap_or_default() {
+            matches.extend((from..end).zip(to..));
         }
     } else if m > 0 && n > 0 {
         let stride = n + 1;

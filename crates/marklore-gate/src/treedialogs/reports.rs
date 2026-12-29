@@ -61,7 +61,7 @@ pub(super) fn with_unchecked(mut msg: String, unchecked: &[String]) -> String {
             msg.push_str(t("；"));
         }
         msg.push_str(&tf!(
-            "{count} 个文件无法读取，未检查链接：{names}",
+            "{count} 个文件无法读取，未检查也未更新：{names}",
             count => unchecked.len(),
             names => unchecked.join(", ")
         ));

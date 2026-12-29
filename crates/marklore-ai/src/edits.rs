@@ -849,6 +849,14 @@ mod tests {
         let prepared = PreparedNote::new(&raw);
         let changes = prepared.locate(&[edit(&old, &new)]).unwrap();
         assert_eq!(prepared.apply_raw(&changes), format!("new\r\nadded\r\n{}end", "keep\n".repeat(510)));
+        // A blank line goes at the start; the next one, far below, is not taken for it.
+        let body: String = (0..520).map(|n| format!("line {n}\n")).collect();
+        let raw = format!("first\r\n\r\n{body}\nlast");
+        let old = format!("first\n\n{body}\nlast");
+        let new = format!("new\n{body}\nend");
+        let prepared = PreparedNote::new(&raw);
+        let changes = prepared.locate(&[edit(&old, &new)]).unwrap();
+        assert_eq!(prepared.apply_raw(&changes), format!("new\r\n{body}\nend"));
     }
 
     #[test]

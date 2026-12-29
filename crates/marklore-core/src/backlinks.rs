@@ -1101,7 +1101,7 @@ pub fn block_for_line_col(doc: &Document, source: &str, line: usize, col: usize)
 
 /// Byte offset of a 1-based `(line, col)` position (col in UTF-16 units, as
 /// Electron counts it) in `text`, clamped to the line as Electron's `jump` is.
-fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
+pub fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
     let Some((range, _)) = crate::properties::line_ranges(text).nth(line.max(1) - 1) else {
         return text.len();
     };
@@ -1226,6 +1226,19 @@ mod tests {
             "…Done item · Next item"
         );
         assert_eq!(tidy_snippet("> - Bullet text"), "Bullet text");
+    }
+
+    #[test]
+    fn line_col_byte_counts_every_line_end_and_stays_in_the_line() {
+        for (text, line, col, at) in [
+            ("ab\n🙂x\n", 2, 3, 7),
+            ("ab\r\ncd\r\n", 1, 99, 2),
+            ("ab\r\ncd\r\n", 2, 2, 5),
+            ("ab\rcd\ref", 3, 2, 7),
+            ("ab\ncd", 99, 1, 5),
+        ] {
+            assert_eq!(line_col_byte(text, line, col), at, "{text:?} {line}:{col}");
+        }
     }
 
     #[test]
