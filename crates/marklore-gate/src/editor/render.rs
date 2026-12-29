@@ -189,6 +189,7 @@ impl BlockHost for EditorHost<'_> {
             images: Some(Cow::Owned(images)),
             hits: ed.find_raw_hits(path),
             marks: ed.ai_marks.raw.get(path).map(|spans| crate::rawdraw::RawMarksCtx {
+                raw_path: path.clone(),
                 spans,
                 editor: this.clone(),
                 popup: ed.ai_marks.popup.clone(),
@@ -1472,7 +1473,7 @@ impl Render for Editor {
                                     e.scroll_block_to_reveal(e.caret.path.block);
                                     e.zoom_pin_tries += 1;
                                     if e.zoom_pin_tries < 6 {
-                                        window.request_animation_frame();
+                                        e.smooth_scroll.request_reveal_frame(window);
                                     } else {
                                         e.zoom_pin = None;
                                     }
@@ -1494,14 +1495,14 @@ impl Render for Editor {
                                             e.reveal = 1;
                                             e.scroll_block_to_reveal(e.caret.path.block);
                                             crate::trace::count_reveal_anim();
-                                            window.request_animation_frame();
+                                            e.smooth_scroll.request_reveal_frame(window);
                                         }
                                         1 => {
                                             e.scroll_block_to_reveal(e.caret.path.block);
                                             e.reveal_tries += 1;
                                             if e.reveal_tries < 6 {
                                                 crate::trace::count_reveal_anim();
-                                                window.request_animation_frame();
+                                                e.smooth_scroll.request_reveal_frame(window);
                                             } else {
                                                 e.reveal = 0;
                                             }
@@ -1513,7 +1514,7 @@ impl Render for Editor {
                                 // The rows are painted already, and a refresh asked for
                                 // while drawing is dropped: draw the new place next.
                                 if scroll_top(e) != top {
-                                    window.request_animation_frame();
+                                    e.smooth_scroll.request_reveal_frame(window);
                                 }
                             });
                         }

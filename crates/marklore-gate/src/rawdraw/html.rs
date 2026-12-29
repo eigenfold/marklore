@@ -621,7 +621,7 @@ fn render_html_span(
         el = el.relative().child(
             canvas(
                 |_, _, _| (),
-                move |bounds, _, window, _| {
+                move |bounds, _, window, cx| {
                     if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
                         return;
                     }
@@ -647,7 +647,7 @@ fn render_html_span(
                     let hits = vec![(bounds, id.clone())];
                     record_raw_mark_rects(&click.rects, &hits);
                     if !click.has_dialog {
-                        register_raw_mark_clicks(hits, click.clone(), |_| false, window);
+                        register_raw_mark_clicks(hits, click.clone(), |_| false, window, cx);
                     }
                 },
             )

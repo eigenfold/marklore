@@ -2551,7 +2551,7 @@ impl Element for TextBlock {
                     let diff = (caret_y - view.origin.y) - target_rel;
                     if f32::from(diff).abs() > 1.0 {
                         list.scroll_by(diff);
-                        window.request_animation_frame();
+                        smooth_scroll.request_reveal_frame(window);
                     }
                 }
                 self.editor.update(cx, |e, _| {
@@ -2581,7 +2581,7 @@ impl Element for TextBlock {
                             let jump = f32::from(shift);
                             if cx.reduce_motion() {
                                 list.scroll_by(shift);
-                                window.request_animation_frame();
+                                smooth_scroll.request_reveal_frame(window);
                             } else if jump.abs() > f32::from(view.size.height) * 0.75 {
                                 smooth_scroll.scroll_by_reveal(jump, window, cx);
                             } else {
@@ -2593,7 +2593,7 @@ impl Element for TextBlock {
                     }
                     let ed = self.editor.read(cx);
                     if crate::rawdraw::hscroll::reveal_caret(ed, &self.path, bounds.origin.x, &c, selected.as_ref(), &layout) {
-                        window.request_animation_frame();
+                        smooth_scroll.request_reveal_frame(window);
                     }
                     self.editor.update(cx, |e, _| e.reveal = 0);
                 }

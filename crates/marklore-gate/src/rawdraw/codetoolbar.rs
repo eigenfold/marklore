@@ -28,7 +28,7 @@ use crate::find::{FindInput, SearchEvent, SearchField};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
 use crate::icons::{Icon, icon};
 use crate::quoteedit::CodeClip;
-use crate::rawdraw::hscroll::{HScrollbar, LANE_H};
+use crate::rawdraw::hscroll::{HScrollbar, LANE_H, ScrollBox};
 use crate::settings::ReadingStyle;
 use crate::shell_style::{elevation, mono_font, space, ui_font};
 use crate::textblock::{
@@ -1252,10 +1252,9 @@ impl RenderOnce for CodeCard {
                 }
             })
         });
-        if let Some(ed) = &editor {
-            let shown = (!effective_wrap).then_some(&hscroll);
-            crate::rawdraw::hscroll::note_code_box(&ed.read(cx).table_hits, &path, shown);
-        }
+        let scroll_box = editor.as_ref().filter(|_| !effective_wrap).map(|ed| {
+            (ed.read(cx).table_hits.clone(), path.clone(), hscroll.clone())
+        });
         // The editor whose carets and selections go into this text.
         let selects = editor.clone().filter(|_| read_text.is_none());
         let text = match &selects {
@@ -1442,6 +1441,17 @@ impl RenderOnce for CodeCard {
             .flex_col()
             .child(toolbar)
             .child(body_el);
+
+        // The row clears its old geometry at the start of prepaint, after render.
+        if let Some((hits, path, handle)) = scroll_box {
+            card = card.on_children_prepainted(move |_, _, _| {
+                hits.register_scroll_box(path.clone(), ScrollBox {
+                    handle: handle.clone(),
+                    inner_w: None,
+                    view: None,
+                });
+            });
+        }
 
         #[cfg(feature = "shot")]
         {

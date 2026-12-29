@@ -1449,7 +1449,7 @@ impl Editor {
             let view = self.list.viewport_bounds();
             if view.size.height <= px(0.0) {
                 self.set_pending_heading(anchor.to_string());
-                window.refresh();
+                self.smooth_scroll.request_reveal_frame(window);
                 return;
             }
             if let Some(b) = self.footnote_bounds.borrow().get(&entry.num).copied() {
@@ -1463,7 +1463,7 @@ impl Editor {
                 self.stop_scrolling();
                 self.list.scroll_to_reveal_item(last_ix);
                 self.set_pending_heading(anchor.to_string());
-                window.refresh();
+                self.smooth_scroll.request_reveal_frame(window);
             }
             return;
         }
@@ -1562,7 +1562,7 @@ impl Editor {
                 };
                 self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
             }
-            window.refresh();
+            self.smooth_scroll.request_reveal_frame(window);
             return;
         }
         let refine_path = target_path.clone().unwrap_or_else(|| TextPath::top(ix));
@@ -1576,7 +1576,7 @@ impl Editor {
                 });
             }
             cx.notify();
-            window.refresh();
+            self.smooth_scroll.request_reveal_frame(window);
         } else {
             let inset = self.block_jump_inset();
             let item_inset = if ix == 0 { self.note_top_inset } else { px(0.0) };
@@ -1627,7 +1627,7 @@ impl Editor {
         if let Some(anchor) = self.take_pending_heading() {
             self.scroll_to_heading_internal(&anchor, false, window, cx);
             if self.heading_refine.is_some() && !self.smooth_scroll.is_animating() {
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
             return;
         }
@@ -1639,7 +1639,7 @@ impl Editor {
             if let Some(shown) = shown {
                 if crate::rawdraw::hscroll::reveal_match(self, &tp, &shown, &[]) {
                     self.forget_paint();
-                    window.refresh();
+                    self.smooth_scroll.request_reveal_frame(window);
                 }
                 let delta = f32::from(shown.bounds.top() - view.top() - self.block_jump_inset());
                 self.heading_refine = None;
@@ -1668,7 +1668,7 @@ impl Editor {
                         offset_in_item: px(0.0),
                     });
                 }
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             } else {
                 self.heading_refine = None;
             }
@@ -1732,7 +1732,7 @@ impl Editor {
             }
         }
         self.drag_state_mut().pending_reveal = Some(req);
-        window.refresh();
+        self.smooth_scroll.request_reveal_frame(window);
     }
 
     /// Where what `req` asks for stands in the drawn view; `None` when it is not drawn.
@@ -1783,8 +1783,7 @@ impl Editor {
         }
         if moved {
             self.forget_paint();
-            window.refresh();
-            window.request_animation_frame();
+            self.smooth_scroll.request_reveal_frame(window);
         }
         true
     }
@@ -1809,7 +1808,7 @@ impl Editor {
                 self.forget_paint();
                 req.tries += 1;
                 self.drag_state_mut().pending_reveal = Some(req);
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
                 return;
             }
             let item_ix = self.find_match_list_item(req.path.block, req.index_slot).unwrap_or(req.path.block);
@@ -1827,7 +1826,7 @@ impl Editor {
             self.forget_paint();
             req.tries += 1;
             self.drag_state_mut().pending_reveal = Some(req);
-            window.request_animation_frame();
+            self.smooth_scroll.request_reveal_frame(window);
         }
     }
 

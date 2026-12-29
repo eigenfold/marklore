@@ -27,19 +27,6 @@ pub(super) struct ScrollBox {
     pub(super) view: Option<Bounds<Pixels>>,
 }
 
-fn register(hits: &TableHits, path: &TextPath, handle: &ScrollHandle, inner_w: Option<Pixels>) {
-    hits.register_scroll_box(path.clone(), ScrollBox { handle: handle.clone(), inner_w, view: None });
-}
-
-/// The code box of the text at `path` as drawn now: `handle` scrolls it, or
-/// its lines wrap.
-pub(super) fn note_code_box(hits: &TableHits, path: &TextPath, handle: Option<&ScrollHandle>) {
-    match handle {
-        Some(handle) => register(hits, path, handle, None),
-        None => hits.remove_scroll_box(path),
-    }
-}
-
 /// Computes the new horizontal `ScrollHandle` x-offset (`<= 0`) needed to bring
 /// `[target_l, target_r]` inside `[view_l, view_r]` with `margin`, or `None` if already visible.
 pub(crate) fn reveal_x_offset(
@@ -463,11 +450,14 @@ impl RenderOnce for TableScrollFrame {
 
         let mut wrap = div().w_full().flex().flex_col();
         if let Some((sink, path)) = clip {
-            register(&sink, &path, &handle, Some(inner_w));
             wrap = wrap.on_children_prepainted(move |view, _, _| {
                 let vb = view.first().copied();
                 sink.clip(&path, vb);
-                sink.set_scroll_box_view(&path, vb);
+                sink.register_scroll_box(path.clone(), ScrollBox {
+                    handle: handle.clone(),
+                    inner_w: Some(inner_w),
+                    view: vb,
+                });
             });
         }
         wrap.child(viewport).child(bar)
