@@ -15,7 +15,6 @@ use crate::export::{
     escape_html, render_markdown_body, render_properties_card,
     render_properties_card_with_title_mode, validate_css,
 };
-use crate::slug::Slugger;
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
 use crate::linktarget::{LinkTarget, Place};
@@ -1091,7 +1090,9 @@ pub(crate) fn stage_html_folder_with_assets(
             formulas,
             highlighter,
             assets,
-            slugger: Slugger::default(),
+            heading_anchors: Vec::new().into_iter(),
+            own_anchor_lookup: None,
+            own_authored_ids: HashSet::new(),
             headings: Vec::new(),
             warnings: std::mem::take(&mut warnings),
             left_out_images,
@@ -1259,7 +1260,9 @@ pub(crate) fn stage_html_folder_with_assets(
                 formulas,
                 highlighter,
                 assets,
-                slugger: Slugger::default(),
+                heading_anchors: Vec::new().into_iter(),
+                own_anchor_lookup: None,
+                own_authored_ids: HashSet::new(),
                 headings: Vec::new(),
                 warnings: std::mem::take(&mut warnings),
                 left_out_images,

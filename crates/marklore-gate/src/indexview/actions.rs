@@ -2555,8 +2555,5 @@ fn open_index_ctx_menu_inner(
     if items.is_empty() {
         return;
     }
-    if let Some(ix) = &mut this_ed.index_view {
-        ix.close_relocate();
-    }
     this_ed.open_custom_ctx_menu(pos, items, anchor_ctx.map(|a| a.spot), window, cx);
 }

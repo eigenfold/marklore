@@ -72,6 +72,7 @@ pub mod tablesort;
 pub mod tablewidths;
 #[allow(unsafe_code)]
 pub mod treeops;
+pub mod utf16;
 pub mod write;
 
 pub use doc::{Document, Entry, round_trips};

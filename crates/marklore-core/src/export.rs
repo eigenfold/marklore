@@ -25,9 +25,9 @@ use crate::images::{
     ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
     image_density, resolve_image_source,
 };
-use crate::linktarget::{LinkTarget, has_drive};
+use crate::linktarget::{LinkTarget, Place, has_drive};
 use crate::properties::{behind_front, split_front};
-use crate::slug::Slugger;
+use crate::footnotes::FootnoteIndex;
 
 #[path = "export_html.rs"]
 mod export_html;
@@ -626,17 +626,12 @@ pub(crate) struct FootnoteDef {
     markdown_labels: Arc<HashSet<usize>>,
 }
 
-pub(crate) struct ExportFootnote {
-    pub(crate) ref_count: usize,
-    pub(crate) body_html: Option<String>,
-    pub(crate) def_label: Option<String>,
-}
-
 #[derive(Default)]
 pub(crate) struct FootnoteState {
     pub(crate) defs: HashMap<String, FootnoteDef>,
-    pub(crate) entries: Vec<ExportFootnote>,
-    pub(crate) by_label: HashMap<String, usize>,
+    pub(crate) index: FootnoteIndex,
+    used_refs: Vec<usize>,
+    inline_cursor: usize,
     pub(crate) ref_defs: Arc<crate::refdefs::RefDefs>,
     inline_depth: usize,
     column_depth: usize,
@@ -647,30 +642,26 @@ pub(crate) struct FootnoteState {
 }
 
 impl FootnoteState {
-    fn register_ref(&mut self, label: &str) -> (usize, usize) {
-        if let Some(&idx) = self.by_label.get(label) {
-            let sub = self.entries[idx].ref_count;
-            self.entries[idx].ref_count += 1;
-            return (idx + 1, sub);
-        }
-        let idx = self.entries.len();
-        self.by_label.insert(label.to_string(), idx);
-        self.entries.push(ExportFootnote {
-            ref_count: 1,
-            body_html: None,
-            def_label: Some(label.to_string()),
-        });
-        (idx + 1, 0)
+    fn init_index(&mut self, index: FootnoteIndex) {
+        self.used_refs = vec![0; index.entries.len()];
+        self.inline_cursor = 0;
+        self.note_labels = index.defined_labels().clone();
+        self.index = index;
     }
 
-    fn alloc_inline(&mut self) -> usize {
-        let idx = self.entries.len();
-        self.entries.push(ExportFootnote {
-            ref_count: 1,
-            body_html: Some(String::new()),
-            def_label: None,
-        });
-        idx + 1
+    fn next_named(&mut self, label: &str) -> Option<(usize, String)> {
+        let n = self.index.number_for(label)?;
+        let sub = self.used_refs[n - 1];
+        self.used_refs[n - 1] += 1;
+        Some((n, FootnoteIndex::backref_id(n, sub)))
+    }
+
+    fn next_inline(&mut self) -> Option<(usize, String)> {
+        let idx = (self.inline_cursor..self.index.entries.len())
+            .find(|&i| self.index.inline_body(i + 1).is_some())?;
+        self.inline_cursor = idx + 1;
+        self.used_refs[idx] += 1;
+        Some((idx + 1, FootnoteIndex::backref_id(idx + 1, 0)))
     }
 }
 
@@ -679,7 +670,9 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) formulas: &'a mut dyn FormulaRenderer,
     pub(crate) highlighter: &'a dyn CodeHighlighter,
     pub(crate) assets: &'a mut dyn ExportAssets,
-    pub(crate) slugger: Slugger,
+    pub(crate) heading_anchors: std::vec::IntoIter<String>,
+    pub(crate) own_anchor_lookup: Option<crate::slug::HeadingAnchorMap>,
+    pub(crate) own_authored_ids: HashSet<String>,
     pub(crate) headings: Vec<HeadingEntry>,
     pub(crate) warnings: Vec<String>,
     /// How many of `warnings`, all at its start, are about pictures left out
@@ -1503,7 +1496,7 @@ fn render_inline_markdown(
     let prep = prepare_export_source(&wrapped);
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
-    let events = parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker);
+    let events = part_events(&prep, &ctx.footnotes);
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &events);
     let buf = ParseBuf {
         in_table_cell: false,
@@ -1585,8 +1578,6 @@ fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<Stri
     render_block_sequence(&buf, &events, ctx)
 }
 
-const MAX_INLINE_FOOTNOTE_DEPTH: usize = 16;
-
 pub(crate) fn with_export_events<R>(
     src: &str,
     f: impl FnOnce(&PreparedExport, &[(Event<'_>, std::ops::Range<usize>)]) -> R,
@@ -1605,13 +1596,25 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
-    ctx.footnotes.note_labels = events
-        .iter()
-        .filter_map(|(event, _)| match event {
-            Event::Start(Tag::FootnoteDefinition(label)) => Some(unmask(label, prep.marker)),
-            _ => None,
-        })
-        .collect();
+    let body_doc = crate::slug::open_body_doc(src);
+    ctx.heading_anchors = crate::slug::heading_anchors(&body_doc)
+        .into_iter()
+        .map(|h| h.id)
+        .collect::<Vec<_>>()
+        .into_iter();
+    if ctx.link_resolver.is_none() {
+        for (ev, _) in &events {
+            if let Event::Html(h) | Event::InlineHtml(h) = ev {
+                crate::export_multi::collect_authored_ids_from_html(&unmask(h, prep.marker), &mut ctx.own_authored_ids);
+            }
+        }
+        ctx.own_anchor_lookup = Some(crate::slug::HeadingAnchorMap::build(&body_doc, src));
+    }
+    ctx.footnotes.init_index(FootnoteIndex::build(&body_doc));
+    ctx.footnotes.note_labels.extend(events.iter().filter_map(|(event, _)| match event {
+        Event::Start(Tag::FootnoteDefinition(label)) => Some(unmask(label, prep.marker)),
+        _ => None,
+    }));
     collect_footnote_defs(&prep, &events, &columns, &labels, ctx);
     let buf = ParseBuf {
         in_table_cell: false,
@@ -1663,7 +1666,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                 let rendered = render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx);
                 let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
                 let (inner_html, plain_text, toc_label) = rendered?;
-                let slug = ctx.slugger.next(&plain_text);
+                let slug = ctx.heading_anchors.next().unwrap_or_else(|| crate::slug::heading_slug(&plain_text));
                 let id = ctx.prefix_id(&slug);
                 let at = events[i].1.start;
                 let folded = section_spans.iter().position(|r| r.contains(&at)).is_some_and(|k| ctx.opts.folded_headings.contains(&k));
@@ -1680,7 +1683,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     (lvl.saturating_add(ctx.heading_shift)).min(6)
                 };
 
-                if !plain_text.trim().is_empty() {
+                if !plain_text.trim().is_empty() || toc_label.contains("<img") {
                     ctx.headings.push(HeadingEntry {
                         id: id.clone(),
                         level: out_lvl,
@@ -1763,11 +1766,18 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         flush_section(&mut stack, &mut top_out, interactive);
     }
 
-    let mut fn_idx = 0usize;
-    while fn_idx < ctx.footnotes.entries.len() {
-        if ctx.footnotes.entries[fn_idx].body_html.is_none() {
-            let label = ctx.footnotes.entries[fn_idx].def_label.clone();
-            let body = if let Some(def) = label.as_deref().and_then(|l| ctx.footnotes.defs.get(l)) {
+    let fn_count = ctx.footnotes.index.entries.len();
+    let mut fn_bodies = Vec::with_capacity(fn_count);
+    for fn_idx in 0..fn_count {
+        let n = fn_idx + 1;
+        let body = if let Some(inline_src) = ctx.footnotes.index.inline_body(n).map(str::to_owned) {
+            ctx.footnotes.inline_depth += 1;
+            let res = render_nested_markdown(&inline_src, ctx);
+            ctx.footnotes.inline_depth -= 1;
+            res?
+        } else {
+            let label = ctx.footnotes.index.entries[fn_idx].label.clone();
+            if let Some(def) = ctx.footnotes.defs.get(&label) {
                 let def_events = def.events.clone();
                 let orig = Arc::clone(&def.orig_src);
                 let parse = Arc::clone(&def.parse_src);
@@ -1787,32 +1797,31 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     markdown_labels: &labels,
                 };
                 render_block_sequence(&def_buf, &def_events, ctx)?
+            } else if let Some(def_src) = ctx.footnotes.index.def_body(n).map(str::to_owned) {
+                render_nested_markdown(&def_src, ctx)?
             } else {
                 String::new()
-            };
-            ctx.footnotes.entries[fn_idx].body_html = Some(body);
-        }
-        fn_idx += 1;
+            }
+        };
+        fn_bodies.push(body);
     }
 
-    if !ctx.footnotes.entries.is_empty() {
+    if fn_count > 0 {
         top_out.push_str("<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n");
-        for (idx, entry) in ctx.footnotes.entries.iter().enumerate() {
+        for (idx, body) in fn_bodies.into_iter().enumerate() {
             let n = idx + 1;
-            let fn_id = ctx.prefix_id(&format!("fn{n}"));
-            let mut backrefs = Vec::with_capacity(entry.ref_count.max(1));
-            for sub in 0..entry.ref_count {
-                let ref_id = if sub == 0 {
-                    ctx.prefix_id(&format!("fnref{n}"))
-                } else {
-                    ctx.prefix_id(&format!("fnref{n}:{sub}"))
-                };
-                backrefs.push(format!(
-                    "<a href=\"#{ref_id}\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a>"
-                ));
-            }
-            let backref_html = backrefs.join(" ");
-            let body = entry.body_html.as_deref().unwrap_or("");
+            let fn_id = ctx.prefix_id(&FootnoteIndex::note_id(n));
+            let backref_html = ctx
+                .footnotes
+                .index
+                .backref_ids(n)
+                .into_iter()
+                .map(|raw| {
+                    let ref_id = ctx.prefix_id(&raw);
+                    format!("<a href=\"#{ref_id}\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a>")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             let trimmed_end = body.trim_end();
             let with_backref = if let Some(prefix) = trimmed_end.strip_suffix("</p>") {
                 format!("{prefix} {backref_html}</p>{}", &body[trimmed_end.len()..])
@@ -2073,9 +2082,9 @@ fn render_single_block(
             let lvl = (*level as u8).saturating_add(ctx.heading_shift).min(6);
             let (inner_html, plain, toc_label) =
                 render_inlines_for_heading(buf, &events[1..events.len() - 1], ctx)?;
-            let slug = ctx.slugger.next(&plain);
+            let slug = ctx.heading_anchors.next().unwrap_or_else(|| crate::slug::heading_slug(&plain));
             let id = ctx.prefix_id(&slug);
-            if !plain.trim().is_empty() {
+            if !plain.trim().is_empty() || toc_label.contains("<img") {
                 ctx.headings.push(HeadingEntry {
                     id: id.clone(),
                     level: lvl,
@@ -2355,8 +2364,12 @@ pub(crate) fn heading_plain_text(
     math_tokens: Option<&HashMap<usize, crate::mathdelim::MathToken>>,
 ) -> String {
     let mut plain = String::new();
+    let mut img_depth = 0usize;
     for (ev, r) in events {
         match ev {
+            Event::Start(Tag::Image { .. }) => img_depth += 1,
+            Event::End(TagEnd::Image) => img_depth = img_depth.saturating_sub(1),
+            _ if img_depth > 0 => {}
             Event::Text(t) | Event::Code(t) | Event::InlineMath(t) => {
                 plain.push_str(&unmask(t, marker));
             }
@@ -2499,22 +2512,15 @@ fn render_inlines_with(
                 let r_start = events[i].1.start;
                 match buf.math_tokens.and_then(|m| m.get(&r_start)) {
                     Some(tok) if tok.kind == crate::mathdelim::MathTokenKind::InlineFootnote => {
-                        if ctx.footnotes.inline_depth >= MAX_INLINE_FOOTNOTE_DEPTH {
+                        if let Some((n, ref_id)) = ctx.footnotes.next_inline() {
+                            let fn_id = ctx.prefix_id(&FootnoteIndex::note_id(n));
+                            let ref_id = ctx.prefix_id(&ref_id);
+                            out.push_str(&format!(
+                                "<sup class=\"footnote-ref\"><a href=\"#{fn_id}\" id=\"{ref_id}\">[{n}]</a></sup>"
+                            ));
+                        } else {
                             out.push_str(&escape_html(&unmask(&buf.orig_src[r_start..tok.end], marker)));
-                            i += 1;
-                            continue;
                         }
-                        let raw_body = unmask(&buf.orig_src[r_start + 2..tok.end - 1], marker);
-                        let n = ctx.footnotes.alloc_inline();
-                        ctx.footnotes.inline_depth += 1;
-                        let body_html = render_nested_markdown(&raw_body, ctx);
-                        ctx.footnotes.inline_depth -= 1;
-                        ctx.footnotes.entries[n - 1].body_html = Some(body_html?);
-                        let fn_id = ctx.prefix_id(&format!("fn{n}"));
-                        let ref_id = ctx.prefix_id(&format!("fnref{n}"));
-                        out.push_str(&format!(
-                            "<sup class=\"footnote-ref\"><a href=\"#{fn_id}\" id=\"{ref_id}\">[{n}]</a></sup>"
-                        ));
                     }
                     Some(tok) if tok.kind == crate::mathdelim::MathTokenKind::InlineParen => {
                         let raw = unmask(&tok.tex, marker);
@@ -2556,6 +2562,19 @@ fn render_inlines_with(
                 let t = unmask(title, marker);
                 let raw_href = if *link_type == LinkType::Email && !dest.starts_with("mailto:") {
                     format!("mailto:{dest}")
+                } else if ctx.link_resolver.is_none() {
+                    let link = LinkTarget::read(&dest);
+                    if link.place == Place::Own
+                        && let Some(anchor) = link.anchor.as_deref()
+                        && !anchor.is_empty()
+                        && !anchor.starts_with("fn")
+                        && !ctx.own_authored_ids.contains(anchor)
+                        && let Some(real) = ctx.own_anchor_lookup.as_ref().and_then(|m| m.resolve(anchor))
+                    {
+                        format!("#{real}")
+                    } else {
+                        dest
+                    }
                 } else {
                     dest
                 };
@@ -2632,19 +2651,14 @@ fn render_inlines_with(
             }
             Event::FootnoteReference(label) => {
                 let key = unmask(label, marker);
-                if !ctx.footnotes.defs.contains_key(&key) {
-                    out.push_str(&escape_html(&format!("[^{key}]")));
-                } else {
-                    let (n, sub) = ctx.footnotes.register_ref(&key);
-                    let fn_id = ctx.prefix_id(&format!("fn{n}"));
-                    let ref_id = if sub == 0 {
-                        ctx.prefix_id(&format!("fnref{n}"))
-                    } else {
-                        ctx.prefix_id(&format!("fnref{n}:{sub}"))
-                    };
+                if let Some((n, ref_id)) = ctx.footnotes.next_named(&key) {
+                    let fn_id = ctx.prefix_id(&FootnoteIndex::note_id(n));
+                    let ref_id = ctx.prefix_id(&ref_id);
                     out.push_str(&format!(
                         "<sup class=\"footnote-ref\"><a href=\"#{fn_id}\" id=\"{ref_id}\">[{n}]</a></sup>"
                     ));
+                } else {
+                    out.push_str(&escape_html(&format!("[^{key}]")));
                 }
             }
             _ => {}
@@ -2843,7 +2857,9 @@ pub fn export_html_document_with_assets(
         formulas,
         highlighter,
         assets,
-        slugger: Slugger::default(),
+        heading_anchors: Vec::new().into_iter(),
+        own_anchor_lookup: None,
+        own_authored_ids: HashSet::new(),
         headings: Vec::new(),
         warnings: Vec::new(),
         left_out_images: 0,
@@ -3019,13 +3035,12 @@ mod tests {
 
     #[test]
     fn slugger_matches_electron_desktop_slug() {
-        let mut s = Slugger::default();
-        assert_eq!(s.next("A"), "a");
-        assert_eq!(s.next("A-1"), "a-1");
-        assert_eq!(s.next("A"), "a-2");
-        assert_eq!(s.next("中文 标题!"), "中文-标题");
-        assert_eq!(s.next("!!!"), "section");
-        assert_eq!(s.next("???"), "section-1");
+        let md = "## A\n\n## A-1\n\n## A\n\n## 中文 标题!\n\n## !!!\n\n## ???\n";
+        let ids: Vec<String> = crate::slug::heading_anchors(&crate::Document::open(md))
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(ids, ["a", "a-1", "a-2", "中文-标题", "section", "section-1"]);
     }
 
     #[test]
@@ -4314,8 +4329,8 @@ mod tests {
         opts.folded_headings.insert(1);
         let html = export_html_document(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html;
         let art = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
-        assert!(art.contains(r#"<details class="note-section" open=""><summary class="section-head"><h2 id="plan-sketch">"#), "{art}");
-        assert!(art.contains(r#"<details class="note-section"><summary class="section-head"><h2 id="plan-sketch-1">Plan sketch</h2>"#), "{art}");
+        assert!(art.contains(r#"<details class="note-section" open=""><summary class="section-head"><h2 id="plan">"#), "{art}");
+        assert!(art.contains(r#"<details class="note-section"><summary class="section-head"><h2 id="plan-sketch">Plan sketch</h2>"#), "{art}");
     }
 
     #[test]
@@ -4737,7 +4752,9 @@ mod tests {
                 formulas: &mut formulas,
                 highlighter: &hl,
                 assets: &mut assets,
-                slugger: Slugger::default(),
+                heading_anchors: Vec::new().into_iter(),
+                own_anchor_lookup: None,
+                own_authored_ids: HashSet::new(),
                 headings: Vec::new(),
                 warnings: Vec::new(),
                 left_out_images: 0,

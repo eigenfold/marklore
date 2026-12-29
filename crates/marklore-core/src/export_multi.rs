@@ -17,7 +17,7 @@ use crate::export::{
     render_markdown_body, render_properties_card_with_title_mode, skip_event, split_tags_and_text,
     unmask, with_export_events,
 };
-use crate::slug::Slugger;
+use crate::slug::HeadingAnchorMap;
 
 #[path = "export_folder.rs"]
 mod export_folder;
@@ -1014,11 +1014,11 @@ pub(crate) struct PrescannedNote {
     pub(crate) markdown: String,
     pub(crate) title_source: NoteTitleSource,
     pub(crate) min_body_heading: u8,
-    pub(crate) heading_slugs: HashMap<String, String>,
+    pub(crate) heading_anchors: HeadingAnchorMap,
     pub(crate) authored_ids: HashSet<String>,
 }
 
-fn collect_authored_ids_from_html(raw_html: &str, out: &mut HashSet<String>) {
+pub(crate) fn collect_authored_ids_from_html(raw_html: &str, out: &mut HashSet<String>) {
     for part in split_tags_and_text(raw_html) {
         if !(part.starts_with('<') && part.ends_with('>')) {
             continue;
@@ -1101,7 +1101,9 @@ pub(crate) fn prescan_note(
         .as_deref()
         .and_then(note_fallback_name)
         .unwrap_or_else(|| note.title.clone());
-    let (title_source, heading_slugs, authored_ids, min_body_heading) = with_export_events(rest_src, |prep, events| {
+    let body_doc = crate::slug::open_body_doc(rest_src);
+    let heading_anchors = HeadingAnchorMap::build(&body_doc, rest_src);
+    let (title_source, authored_ids, min_body_heading) = with_export_events(rest_src, |prep, events| {
         let title_source = resolve_note_title(
             front,
             leading_single_h1_plain(prep, events),
@@ -1109,8 +1111,6 @@ pub(crate) fn prescan_note(
             &fallback_name,
         );
 
-        let mut slugger = Slugger::default();
-        let mut heading_slugs = HashMap::new();
         let mut authored_ids = HashSet::new();
         let mut min_body_heading = 6u8;
         let mut skipped_leading_h1 = false;
@@ -1122,18 +1122,11 @@ pub(crate) fn prescan_note(
                 Event::Start(Tag::Heading { level, .. }) => {
                     let end = skip_event(events, i);
                     let lvl = *level as u8;
-                    let plain = heading_plain_text(
-                        &events[i + 1..end - 1],
-                        prep.marker,
-                        Some(&prep.math_tokens),
-                    );
                     for (ev, _) in &events[i + 1..end - 1] {
                         if let Event::InlineHtml(h) = ev {
                             collect_authored_ids_from_html(&unmask(h, prep.marker), &mut authored_ids);
                         }
                     }
-                    let slug = slugger.next(&plain);
-                    heading_slugs.entry(slug.clone()).or_insert(slug);
                     let is_leading_title = matches!(title_source, NoteTitleSource::LeadingH1(_))
                         && depth == 0
                         && lvl == 1
@@ -1155,7 +1148,7 @@ pub(crate) fn prescan_note(
             }
             i += 1;
         }
-        (title_source, heading_slugs, authored_ids, min_body_heading)
+        (title_source, authored_ids, min_body_heading)
     });
 
     Ok(PrescannedNote {
@@ -1163,7 +1156,7 @@ pub(crate) fn prescan_note(
         markdown,
         title_source,
         min_body_heading,
-        heading_slugs,
+        heading_anchors,
         authored_ids,
     })
 }
@@ -1180,11 +1173,10 @@ pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) ->
     if target.authored_ids.contains(trimmed) {
         return format!("{}-{trimmed}", target.prefix);
     }
-    let slug = crate::slug::heading_slug(trimmed);
-    if let Some(real) = target.heading_slugs.get(&slug) {
+    if let Some(real) = target.heading_anchors.resolve(trimmed) {
         return format!("{}-{real}", target.prefix);
     }
-    format!("{}-{slug}", target.prefix)
+    format!("{}-{}", target.prefix, crate::slug::heading_slug(trimmed))
 }
 
 pub(crate) fn resolve_local_target_keys(base_file: Option<&Path>, link: &LinkTarget) -> Vec<String> {
@@ -1412,7 +1404,9 @@ pub fn export_multi_html_document_with_assets(
                     formulas,
                     highlighter,
                     assets,
-                    slugger: Slugger::default(),
+                    heading_anchors: Vec::new().into_iter(),
+                    own_anchor_lookup: None,
+                    own_authored_ids: HashSet::new(),
                     headings: Vec::new(),
                     warnings: std::mem::take(&mut warnings),
                     left_out_images,

@@ -7,6 +7,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use marklore_core::utf16::clamp_range;
+
 /// What an edit was: typing and deleting group with the edits before them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -51,20 +53,6 @@ pub fn line_starts(text: &str) -> Vec<usize> {
     let mut v = vec![0];
     v.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1));
     v
-}
-
-pub(crate) fn clamp_char_boundary(s: &str, mut at: usize) -> usize {
-    at = at.min(s.len());
-    while at > 0 && !s.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
-}
-
-pub(crate) fn clamp_range(s: &str, r: Range<usize>) -> Range<usize> {
-    let start = clamp_char_boundary(s, r.start);
-    let end = clamp_char_boundary(s, r.end).max(start);
-    start..end
 }
 
 /// The note's line break: `\r\n` when more breaks are `\r\n` than `\n` alone.
@@ -137,7 +125,7 @@ impl Buffer {
 
     /// The place before `at`: a character back, `\r\n` as one.
     pub fn prev(&self, at: usize) -> usize {
-        let at = clamp_char_boundary(&self.text, at);
+        let at = self.text.floor_char_boundary(at);
         if at == 0 {
             return 0;
         }
@@ -154,7 +142,7 @@ impl Buffer {
 
     /// The place after `at`.
     pub fn next(&self, at: usize) -> usize {
-        let at = clamp_char_boundary(&self.text, at);
+        let at = self.text.floor_char_boundary(at);
         let len = self.text.len();
         if at >= len {
             return len;
@@ -421,7 +409,7 @@ impl Buffer {
         let old = self.text[r.clone()].to_string();
         let at = r.start;
         let splice = self.replace_raw(r, s);
-        let sel = (clamp_char_boundary(&self.text, sel.0), clamp_char_boundary(&self.text, sel.1));
+        let sel = (self.text.floor_char_boundary(sel.0), self.text.floor_char_boundary(sel.1));
         (self.anchor, self.head) = sel;
         self.record(Step { at, old, new: s.to_string(), before, after: sel, kind: Kind::Other, when: now });
         splice
@@ -452,8 +440,8 @@ impl Buffer {
             return None;
         }
         let splice = self.replace_raw(step.at..end, &step.old);
-        self.anchor = clamp_char_boundary(&self.text, step.before.0);
-        self.head = clamp_char_boundary(&self.text, step.before.1);
+        self.anchor = self.text.floor_char_boundary(step.before.0);
+        self.head = self.text.floor_char_boundary(step.before.1);
         self.redo.push(step);
         Some(splice)
     }
@@ -473,8 +461,8 @@ impl Buffer {
             return None;
         }
         let splice = self.replace_raw(step.at..end, &step.new);
-        self.anchor = clamp_char_boundary(&self.text, step.after.0);
-        self.head = clamp_char_boundary(&self.text, step.after.1);
+        self.anchor = self.text.floor_char_boundary(step.after.0);
+        self.head = self.text.floor_char_boundary(step.after.1);
         self.undo.push(step);
         Some(splice)
     }
@@ -508,7 +496,7 @@ impl Buffer {
     /// The word left or right of `at` within its line, or across the line
     /// break at the line's edge (Ctrl+Left / Ctrl+Right).
     pub fn word_edge(&self, at: usize, right: bool) -> usize {
-        let at = clamp_char_boundary(&self.text, at);
+        let at = self.text.floor_char_boundary(at);
         let line = self.line_of(at);
         let r = self.line_range(line);
         let rel = at.min(r.end) - r.start;
@@ -528,7 +516,7 @@ impl Buffer {
 
     /// The word at `at` (a double click).
     pub fn word_at(&self, at: usize) -> Range<usize> {
-        let at = clamp_char_boundary(&self.text, at);
+        let at = self.text.floor_char_boundary(at);
         let r = self.line_range(self.line_of(at));
         let w = crate::words::word_at(&self.text[r.clone()], at.min(r.end) - r.start);
         r.start + w.start..r.start + w.end

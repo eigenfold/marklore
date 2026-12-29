@@ -1,0 +1,8 @@
+what	markdown	order	body_nums	backrefs
+nested_two_deep	A^[one ^[two ^[three]]] B[^b]␊␊[^b]: end	one,end,two,three	1,2	1,1,1,1
+inline_and_named_mixed	A^[outer ^[inner] and [^a]] B[^b]␊␊[^a]: alpha␊[^b]: beta	outer,beta,inner,alpha	1,2	1,1,1,1
+repeated_and_nested	A[^b] B^[see [^b]] C[^b]␊␊[^b]: rep	rep,see	1,2,1	3,1
+cycle	A[^a] B[^b]␊␊[^a]: to-b[^b]␊[^b]: to-a[^a]	to-b,to-a	1,2	2,2
+unused_and_missing	A[^no] B[^u]␊␊[^u]: used␊[^never]: dead	used	1	1
+summary_nested	<details><summary>S^[sum ^[deep]] [^a]</summary>␊␊Body[^b]␊␊</details>␊␊[^a]: alpha␊[^b]: beta	sum,alpha,beta,deep	1,2,3	1,1,1,1
+columns_in_list	- intro␊␊  <div class="columns">␊  <div class="column">␊␊  X^[col ^[sub]] [^1] [^2]␊␊  [^2]: inside␊␊  </div>␊  </div>␊␊[^1]: outside	col,outside,inside,sub	1,2,3	1,1,1,1

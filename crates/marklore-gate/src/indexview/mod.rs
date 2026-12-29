@@ -843,7 +843,7 @@ impl IndexViewState {
         was_unpresented_loading
     }
 
-    pub(super) fn close_relocate(&mut self) -> bool {
+    pub(crate) fn close_relocate(&mut self) -> bool {
         self.relocate_task = None;
         self.relocate.take().is_some()
     }

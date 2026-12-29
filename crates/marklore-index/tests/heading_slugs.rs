@@ -15,6 +15,27 @@ fn index_anchors_match_the_shared_table() {
     assert_eq!(ids, want);
 }
 
+#[test]
+fn index_matches_heading_anchors_rule_table() {
+    let table = include_str!("../../marklore-core/tests/fixtures/rules/heading-anchors.tsv");
+    let mut parts = Vec::new();
+    let mut want = Vec::new();
+    for line in table.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let md = cols[1].replace("␊", "\n").replace("<BOM>", "\u{feff}");
+        parts.push(md);
+        want.push(cols[2]);
+    }
+    let src = format!("{}\n\n[^1]: x\n", parts.join("\n\n"));
+    let ids: Vec<String> = parse_note(&src, "n.md")
+        .anchors
+        .into_iter()
+        .filter(|a| a.heading_kind)
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(ids, want);
+}
+
 /// `desktop/slug.mjs::headingSlug` written with the JS regular expressions.
 fn js_slug(text: &str, strip: &Regex, spaces: &Regex) -> String {
     let lower = text.to_lowercase();

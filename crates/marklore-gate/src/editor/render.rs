@@ -706,6 +706,21 @@ impl Editor {
             .collect();
         self.focus_origin_subs = Some((handles, subs));
     }
+
+    pub(crate) fn stop_drag_and_autoscroll(&mut self) {
+        self.stop_drag();
+        self.autoscroll_task = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_autoscroll_task(&self) -> bool {
+        self.autoscroll_task.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_composition_before(&self) -> bool {
+        self.composition_before.is_some()
+    }
 }
 
 impl Render for Editor {
@@ -1094,31 +1109,19 @@ impl Render for Editor {
                                     cx.stop_propagation();
                                 }
                             }
-                            let (ctx_hit, bar_bounds, link_bounds, picker_nav_bounds, bl_card_bounds, preview_card_bounds, bubble_bounds, picker_bounds, prop_bounds, bc_menu_bounds, math_pop_bounds, math_pop_formula_hit, view_bounds, has_menu, has_link_box, has_bl_card, has_preview, has_color_picker, has_prop_edit, has_bc_menu, bc_anchor_hit, has_math_pop, has_dialog) = {
+                            let (ctx_hit, bar_bounds, link_hit, in_card, bubble_hit, picker_hit, view_bounds, has_menu, has_float, has_dialog) = {
                                 let e = ctx_mouse.read(cx);
                                 (
                                     e.ctx_menu_contains(ev.position),
                                     e.find_bar_bounds(),
-                                    e.link_box_bounds(),
-                                    e.link_picker_bounds(),
-                                    e.backlinks.card_bounds(),
-                                    e.preview_contains(ev.position, cx),
-                                    e.bubble_bounds(),
-                                    e.color_picker_bounds(),
-                                    e.prop_edit_bounds(),
-                                    e.breadcrumb.menu_bounds.get(),
-                                    e.math_pop_bounds(),
-                                    e.math_pop_formula_contains(ev.position),
+                                    e.link_box.is_some() && e.link_box_bounds().is_some_and(|b| b.contains(&ev.position)),
+                                    e.backlinks.card_bounds().is_some_and(|b| b.contains(&ev.position))
+                                        || e.preview_contains(ev.position, cx),
+                                    e.bubble_bounds().is_some_and(|b| b.contains(&ev.position)),
+                                    e.color_picker.open.is_some() && e.color_picker_bounds().is_some_and(|b| b.contains(&ev.position)),
                                     e.list.viewport_bounds(),
                                     e.ctx_menu.is_some(),
-                                    e.link_box.is_some(),
-                                    e.backlinks.card.is_some(),
-                                    e.is_preview_visible(cx),
-                                    e.color_picker.open.is_some(),
-                                    e.prop_card.editing.is_some(),
-                                    e.breadcrumb.has_open_menu(),
-                                    e.breadcrumb_anchor_contains(ev.position),
-                                    e.math_pop.is_some(),
+                                    e.has_dismissible_float(cx),
                                     e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some() || e.diagram_viewer.is_some(),
                                 )
                             };
@@ -1161,20 +1164,19 @@ impl Render for Editor {
                                     }
                                 });
                             }
-                            if has_math_pop
-                                && !math_pop_bounds.is_some_and(|b| b.contains(&ev.position))
-                                && !math_pop_formula_hit
-                            {
+                            if has_float {
+                                let restore_focus = ev.button != MouseButton::Right && in_view;
                                 ctx_mouse.update(cx, |e, cx| {
-                                    e.finish_math_pop(true, cx);
+                                    e.dismiss_floats(
+                                        crate::ctxmenu::FloatDismiss::ForPress {
+                                            pos: ev.position,
+                                            in_view,
+                                            restore_focus,
+                                        },
+                                        window,
+                                        cx,
+                                    );
                                 });
-                            }
-                            if has_bc_menu
-                                && !bc_menu_bounds.is_some_and(|b| b.contains(&ev.position))
-                                && !bc_anchor_hit
-                                && !preview_card_bounds
-                            {
-                                ctx_mouse.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
                             }
                             if ev.button == MouseButton::Left && in_preview {
                                 ctx_mouse.update(cx, |e, cx| {
@@ -1183,47 +1185,10 @@ impl Render for Editor {
                                     }
                                 });
                             }
-                            let in_card = bl_card_bounds.is_some_and(|b| b.contains(&ev.position))
-                                || preview_card_bounds;
-                            if has_bl_card && !in_card && !ctx_mouse.read(cx).backlinks.badge_hits.borrow().values().any(|b| b.contains(&ev.position)) {
-                                ctx_mouse.update(cx, |e, cx| e.close_backlinks_card(cx));
-                            }
-                            if has_preview && !in_card {
-                                if let Some(pk) = ctx_mouse.read(cx).note_peek().cloned()
-                                    && pk.read(cx).has_ctx_menu()
-                                {
-                                    pk.update(cx, |p, cx| p.close_ctx_menu(cx));
-                                }
-                                if in_view {
-                                    ctx_mouse.update(cx, |e, cx| e.dismiss_link_preview(false, cx));
-                                }
-                            }
-                            if has_prop_edit && !prop_bounds.is_some_and(|b| b.contains(&ev.position)) {
-                                ctx_mouse.update(cx, |e, cx| e.commit_prop_edit_only(false, window, cx));
-                            }
-                            if has_link_box
-                                && !link_bounds.is_some_and(|b| b.contains(&ev.position))
-                                && !picker_nav_bounds.is_some_and(|b| b.contains(&ev.position))
-                                && !preview_card_bounds
-                            {
-                                let restore = ev.button != MouseButton::Right && in_view;
-                                ctx_mouse.update(cx, |e, cx| e.close_link_box(restore, window, cx));
-                            }
-                            if has_color_picker
-                                && !picker_bounds.is_some_and(|b| b.contains(&ev.position))
-                                && !bubble_bounds.is_some_and(|b| b.contains(&ev.position))
-                            {
-                                let restore = ev.button != MouseButton::Right && in_view;
-                                ctx_mouse.update(cx, |e, cx| e.close_color_picker(restore, window, cx));
-                            }
                             if ev.button == MouseButton::Right {
-                                if ctx_hit
-                                    || (has_link_box && link_bounds.is_some_and(|b| b.contains(&ev.position)))
-                                    || bubble_bounds.is_some_and(|b| b.contains(&ev.position))
-                                    || (has_color_picker && picker_bounds.is_some_and(|b| b.contains(&ev.position)))
-                                {
+                                if ctx_hit || link_hit || bubble_hit || picker_hit {
                                     // Let overlay buttons handle right-click without opening ctx_menu.
-                                    if !(bubble_bounds.is_some_and(|b| b.contains(&ev.position))) {
+                                    if !bubble_hit {
                                         cx.stop_propagation();
                                     }
                                 } else if in_view

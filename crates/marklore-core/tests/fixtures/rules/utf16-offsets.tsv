@@ -1,0 +1,25 @@
+case	kind	text	in_a	in_b	out_a	out_b
+ascii-start	to16	abc	0	0	0	0
+ascii-mid	to16	abc	2	0	2	0
+cjk-boundary	to16	a中😀b	4	0	2	0
+cjk-mid-byte	to16	a中😀b	2	0	1	0
+emoji-mid-byte	to16	a中😀b	6	0	2	0
+emoji-end	to16	a中😀b	8	0	4	0
+past-end-to16	to16	a中😀b	99	0	5	0
+from16-ascii	from16	a中😀b	1	0	1	0
+from16-cjk	from16	a中😀b	2	0	4	0
+from16-pair-mid-head	from16	😀a	1	0	4	0
+from16-pair-mid	from16	a中😀b	3	0	8	0
+from16-end	from16	a中😀b	5	0	9	0
+from16-past-end	from16	a中😀b	99	0	9	0
+from16-empty	from16		3	0	0	0
+rfrom16-normal	rfrom16	a中😀b	1	4	1	8
+rfrom16-pair-mid	rfrom16	a中😀b	2	3	4	8
+rfrom16-past-end	rfrom16	a中😀b	2	99	4	9
+rfrom16-both-past-end	rfrom16	a中😀b	50	99	9	9
+rfrom16-reversed	rfrom16	a中😀b	4	2	8	8
+rfrom16-reversed-mid	rfrom16	a中😀b	3	1	8	8
+rto16-normal	rto16	a中😀b	1	8	1	4
+rto16-mid-bytes	rto16	a中😀b	2	6	1	2
+rto16-past-end	rto16	a中😀b	4	99	2	5
+rto16-reversed	rto16	a中😀b	8	4	4	4

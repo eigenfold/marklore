@@ -19,7 +19,7 @@ use crate::properties::{
     split_frontmatter_block, split_lines,
 };
 use crate::rawview::missing_summary;
-use crate::slug::{Slugger, for_each_heading, heading_slug, heading_text, walk_blocks};
+use crate::slug::{for_each_heading_anchor, heading_slug, heading_text, walk_blocks};
 
 /// Default template from `desktop/settings-schema.mjs::DEFAULT_TEMPLATE`.
 pub const DEFAULT_PROPERTY_TEMPLATE: &str = "title: {title}\ncreated: {datetime}\ntags: []";
@@ -470,11 +470,9 @@ pub enum AnchorInsertEffect {
 pub const ANCHOR_ID_MAX_CHARS: usize = 60;
 
 fn resolve_heading_anchor(doc: &Document, target: &TextPath) -> Option<AnchorTarget> {
-    let mut slugger = Slugger::default();
-    for_each_heading(doc, |path, _, content, _| {
-        let raw = heading_text(content);
-        let id = slugger.next(&raw);
+    for_each_heading_anchor(doc, |path, _, content, _, id| {
         (path == target).then(|| {
+            let raw = heading_text(content);
             let label = crate::index_list::collapse_whitespace(&raw).replace(['[', ']'], "");
             let label =
                 if label.is_empty() { crate::index_list::collapse_whitespace(&plain(content)).replace(['[', ']'], "") } else { label };
@@ -679,14 +677,14 @@ fn collect_inline_anchor_ids(inlines: &[Inline], taken: &mut HashSet<String>) {
 /// Collects all heading slugs and explicit `<a id|name=...>` anchors in `doc`
 /// (`src/link-here.js::collectRichIds`).
 pub fn collect_taken_anchor_ids(doc: &Document) -> HashSet<String> {
-    let mut slugger = Slugger::default();
     let mut taken = HashSet::new();
+    for_each_heading_anchor(doc, |_, _, _, _, id| {
+        taken.insert(id);
+        None::<()>
+    });
     walk_blocks(doc, |_, block, _| {
         match block {
-            Block::Heading { content, .. } => {
-                taken.insert(slugger.next(&heading_text(content)));
-                collect_inline_anchor_ids(content, &mut taken);
-            }
+            Block::Heading { content, .. } => collect_inline_anchor_ids(content, &mut taken),
             Block::Paragraph(inlines) => collect_inline_anchor_ids(inlines, &mut taken),
             Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } => {
                 if let Some(id) = extract_anchor_attr(source) {

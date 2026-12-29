@@ -5,7 +5,7 @@
 //! the target without running full-document `pulldown_cmark` parsing on the first frame.
 
 use crate::backlinks::parse_line_col_anchor;
-use crate::slug::Slugger;
+use crate::slug::HeadingLineAnchor;
 
 /// Files smaller than 32 KiB parse quickly in full without slicing.
 pub const PARTIAL_THRESHOLD_BYTES: usize = 32 * 1024;
@@ -83,7 +83,7 @@ impl LineStarts {
         let Some(row) = self.line_slice(source, line) else {
             return false;
         };
-        col <= row.encode_utf16().count() + 1
+        col <= crate::utf16::utf16_len(row) + 1
     }
 
     /// Byte offset inside the BOM-stripped body for 1-based `(line, col)` (UTF-16 units), matching
@@ -92,17 +92,7 @@ impl LineStarts {
         let body = &source[self.bom_len..];
         let line_1 = line.max(1).min(self.offsets.len());
         let (start, end) = self.line_body_range(body, line_1)?;
-        let row = &body[start..end];
-        let mut units = 0usize;
-        let mut off = 0usize;
-        for ch in row.chars() {
-            if units + 1 >= col.max(1) {
-                break;
-            }
-            units += ch.len_utf16();
-            off += ch.len_utf8();
-        }
-        Some(start + off)
+        Some(start + crate::utf16::utf16_to_byte(&body[start..end], col.saturating_sub(1)))
     }
 
     /// Returns the 1-based line containing `body_byte`.
@@ -211,14 +201,14 @@ fn line_has_explicit_anchor(line: &str, anchor: &str) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ContainerMarker {
+pub(crate) enum ContainerMarker {
     Quote,
     List,
 }
 
 /// Strips one leading blockquote (`>`) or list item (`-`, `*`, `+`, `1.`, `1)`)
 /// marker after up to three leading spaces.
-fn strip_container_marker(line: &str) -> Option<(ContainerMarker, &str)> {
+pub(crate) fn strip_container_marker(line: &str) -> Option<(ContainerMarker, &str)> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return None;
@@ -256,27 +246,6 @@ fn nested_setext_heading(mut row: &str, mut next_row: &str) -> bool {
     list_body && next_row.starts_with([' ', '\t']) && is_setext_underline(next_row.trim_start())
 }
 
-/// Whether `s` contains an HTML character entity (`&amp;`, `&#38;`, `&#x26;`),
-/// which `raw_heading_plain` does not decode.
-fn has_html_entity(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while let Some(rel) = s[i..].find('&') {
-        let start = i + rel + 1;
-        if let Some(end_rel) = s[start..].find(';') {
-            let body = &bytes[start..start + end_rel];
-            if (1..=32).contains(&body.len())
-                && (body[0] == b'#' || body[0].is_ascii_alphabetic())
-                && body.iter().skip(1).all(|b| b.is_ascii_alphanumeric())
-            {
-                return true;
-            }
-        }
-        i = start;
-    }
-    false
-}
-
 /// An ATX heading after quote (`>`) or list item (`-`, `*`, `+`, `1.`, `1)`)
 /// markers.
 fn nested_atx_heading(line: &str) -> bool {
@@ -289,7 +258,8 @@ fn nested_atx_heading(line: &str) -> bool {
     nested && parse_atx_heading(rest).is_some()
 }
 
-fn parse_atx_heading(line: &str) -> Option<&str> {
+/// The text of an ATX heading line, closing `#` left out.
+pub(crate) fn parse_atx_heading(line: &str) -> Option<&str> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return None;
@@ -315,7 +285,7 @@ fn parse_atx_heading(line: &str) -> Option<&str> {
     Some(text)
 }
 
-fn is_setext_underline(line: &str) -> bool {
+pub(crate) fn is_setext_underline(line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return false;
@@ -328,114 +298,47 @@ fn is_setext_underline(line: &str) -> bool {
     (first == b'=' || first == b'-') && trimmed.bytes().all(|b| b == first)
 }
 
-/// Extracts approximate visible heading text from raw inline Markdown (`links.rs::heading_text`).
-fn raw_heading_plain(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            '`' => {
-                let mut n = 1usize;
-                while chars.peek() == Some(&'`') {
-                    chars.next();
-                    n += 1;
-                }
-                let mut found = false;
-                let mut buf = String::new();
-                while let Some(ch) = chars.next() {
-                    if ch == '`' {
-                        let mut m = 1usize;
-                        while chars.peek() == Some(&'`') {
-                            chars.next();
-                            m += 1;
-                        }
-                        if m == n {
-                            out.push_str(&buf);
-                            found = true;
-                            break;
-                        }
-                        for _ in 0..m {
-                            buf.push('`');
-                        }
-                    } else {
-                        buf.push(ch);
-                    }
-                }
-                if !found {
-                    for _ in 0..n {
-                        out.push('`');
-                    }
-                    out.push_str(&buf);
-                }
-            }
-            '<' => {
-                // Skip raw inline HTML tags (`<a id="...">`, `</a>`, `<span>`) without dropping inner text.
-                let mut skipped = String::new();
-                let mut closed = false;
-                for ch in chars.by_ref() {
-                    if ch == '>' {
-                        closed = true;
-                        break;
-                    }
-                    skipped.push(ch);
-                }
-                if !closed {
-                    out.push('<');
-                    out.push_str(&skipped);
-                }
-            }
-            '[' => {
-                // Link `[label](dest)` -> keep `label`.
-                let mut label = String::new();
-                let mut closed = false;
-                for ch in chars.by_ref() {
-                    if ch == ']' {
-                        closed = true;
-                        break;
-                    }
-                    label.push(ch);
-                }
-                if closed && chars.peek() == Some(&'(') {
-                    let _ = chars.next();
-                    let mut depth = 1usize;
-                    for ch in chars.by_ref() {
-                        if ch == '(' {
-                            depth += 1;
-                        } else if ch == ')' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    out.push_str(&raw_heading_plain(&label));
-                } else {
-                    out.push('[');
-                    out.push_str(&label);
-                    if closed {
-                        out.push(']');
-                    }
-                }
-            }
-            '*' | '_' | '~' => {
-                // Keep literal `_` inside identifiers (`foo_bar`), strip emphasis wrappers only when flanking whitespace/edges.
-                if c == '_' {
-                    let prev_alnum = out.chars().next_back().is_some_and(char::is_alphanumeric);
-                    let next_alnum = chars.peek().copied().is_some_and(char::is_alphanumeric);
-                    if prev_alnum && next_alnum {
-                        out.push('_');
-                    }
-                }
-            }
-            _ => out.push(c),
+/// Whether `s` might hold a Markdown reference link (`[foo]`, `[foo][bar]`),
+/// which a single line cannot resolve without the note's link definitions.
+fn has_possible_ref_link(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
         }
+        if bytes[i] == b'[' {
+            if bytes.get(i + 1) == Some(&b'^') {
+                i += 2;
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b'[' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b']' if depth > 0 => {
+                        depth -= 1;
+                        j += 1;
+                    }
+                    b']' => {
+                        if bytes.get(j + 1) != Some(&b'(') {
+                            return true;
+                        }
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+        }
+        i += 1;
     }
-    out
+    false
 }
 
 fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option<AnchorHit> {
@@ -443,7 +346,7 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
     let block_id_target = anchor.strip_prefix('^').filter(|s| !s.is_empty());
     let suffix_pat = block_id_target.map(|id| format!("^{id}"));
 
-    let mut slugger = Slugger::default();
+    let mut headings = HeadingLineAnchor::default();
     let mut ci_match: Option<AnchorHit> = None;
     let mut block_id_line: Option<usize> = None;
 
@@ -474,10 +377,10 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
             return Some(AnchorHit::Line(line_ix));
         }
 
-        // A heading in a quote or list item takes its place in the numbering
-        // of repeats (`slug::for_each_heading`), which these lines cannot
-        // follow: leave the rest to the full parse.
-        if nested_atx_heading(row) {
+        // Headings inside columns, quotes or list items take their place in the
+        // numbering of repeats (`slug::for_each_heading`), which these lines
+        // cannot follow: leave the rest to the full parse.
+        if contains_ci_tag(row, "<div class=\"columns\"") || nested_atx_heading(row) {
             return None;
         }
 
@@ -490,22 +393,21 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
                 return None;
             }
             if is_setext_underline(next_row) && !row.trim_start().starts_with('>') {
+                if line_ix > 1 {
+                    let (ps, pe) = starts.line_body_range(body, line_ix - 1)?;
+                    if !body[ps..pe].trim().is_empty() {
+                        return None;
+                    }
+                }
                 heading_src = Some(row.trim());
             }
         }
 
         if let Some(h_raw) = heading_src {
-            if has_html_entity(h_raw) {
+            if has_possible_ref_link(h_raw) {
                 return None;
             }
-            let label = raw_heading_plain(h_raw);
-            // Lowercasing `Σ` depends on its neighbours, which the markup
-            // just stripped may have been (`A*Σ`): leave it to the full parse.
-            // `ς` lowercases to itself wherever it stands.
-            if label != h_raw && h_raw.contains('Σ') {
-                return None;
-            }
-            let (slug, duplicate) = slugger.next_repeat(&label);
+            let (slug, duplicate) = headings.next_line(h_raw);
 
             let hit = if duplicate {
                 AnchorHit::DuplicateHeadingLine(line_ix)
@@ -799,11 +701,14 @@ mod tests {
     }
 
     #[test]
-    fn stripped_markup_next_to_sigma_falls_back_to_full() {
-        // Full parse: `a*σ` (not final) then `aς`; stripping `*` first would
-        // make the first heading `aς` too.
+    fn stripped_markup_next_to_sigma_matches_full_parse() {
+        // Full parse and scanner both use `slug::HeadingLineAnchor`, so
+        // `A*Σ` becomes `aσ` and `Aς` resolves directly to line 8195.
         let md = format!("## A*Σ\n\n{}## Aς\n", "filler\n\n".repeat(4096));
-        assert_eq!(slice_for_preview(&md, Some("aς")), ScanResult::FallbackFull);
+        match slice_for_preview(&md, Some("aς")) {
+            ScanResult::Slice(s) => assert_eq!(s.target_line, Some(8195)),
+            other => panic!("unexpected {other:?}"),
+        }
         let doc = crate::doc::Document::open(&md);
         let ids: Vec<String> = crate::outline::extract_outline(&doc).into_iter().map(|i| i.id).collect();
         assert_eq!(ids, ["aσ", "aς"]);
@@ -851,12 +756,15 @@ mod tests {
     }
 
     #[test]
-    fn html_entity_heading_falls_back_to_full() {
+    fn html_entity_heading_matches_full_parse() {
         let md = format!(
             "## **Tom &amp; Jerry ς**\n\n{}## Tom amp Jerry ς\n",
             "filler\n\n".repeat(4096),
         );
-        assert_eq!(slice_for_preview(&md, Some("tom-amp-jerry-ς")), ScanResult::FallbackFull);
+        match slice_for_preview(&md, Some("tom-amp-jerry-ς")) {
+            ScanResult::Slice(s) => assert_eq!(s.target_line, Some(8195)),
+            other => panic!("unexpected {other:?}"),
+        }
         let doc = crate::doc::Document::open(&md);
         let ids: Vec<String> = crate::outline::extract_outline(&doc).into_iter().map(|i| i.id).collect();
         assert_eq!(ids, ["tom-jerry-ς", "tom-amp-jerry-ς"]);

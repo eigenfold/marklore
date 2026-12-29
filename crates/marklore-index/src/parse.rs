@@ -9,7 +9,7 @@ use crate::snippet::{protected_spans, safe_truncate, safe_window};
 use fancy_regex::Regex;
 use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
-use marklore_core::slug::Slugger;
+use marklore_core::slug::{markdown_headings, MarkdownHeading};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -34,8 +34,6 @@ pub static FENCE: LazyLock<Regex> = LazyLock::new(|| js::re(FENCE_SRC));
 static EMPTY_A: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<a(?:>|[^>\w][^>]*>)\s*<\/a>"));
 static CLOSE_A: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<\/a>"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| js::re(r"\s+"));
-static HTML_TEST: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<[a-z/][^>]*>"));
-static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| js::re(r"<[^>]+>"));
 static BOLD_LEAD: LazyLock<Regex> =
     LazyLock::new(|| js::re(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s*)?\*\*(.+?)\*\*"));
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| js::re(r"[。．.:：，,；;]+$"));
@@ -137,14 +135,6 @@ pub fn plain_text(text: &str) -> String {
     trim(&t).to_string()
 }
 
-fn heading_label(raw: &str) -> String {
-    if has_tag(raw) && HTML_TEST.is_match(raw).unwrap() {
-        js::replace_all(&HTML_TAG, raw, "")
-    } else {
-        raw.to_string()
-    }
-}
-
 fn anchor_label(line: &str) -> Vec<u16> {
     let line = drop_empty_a(line);
     let bold = BOLD_LEAD.captures(&line).unwrap();
@@ -211,13 +201,30 @@ pub struct Parsed {
     pub anchors: Vec<Anchor>,
 }
 
+/// Adds the anchor of heading `h`; the anchors waiting in `pending` belong to it.
+fn push_heading(h: &MarkdownHeading, anchors: &mut Vec<Anchor>, pending: &mut Vec<usize>) {
+    anchors.push(Anchor {
+        id: h.id.clone(),
+        heading_kind: true,
+        level: h.level as u32,
+        line: h.line,
+        label: js::utf16(&h.label),
+        section: String::new(),
+        heading: None,
+    });
+    for a in pending.drain(..) {
+        anchors[a].heading = Some(h.id.clone());
+    }
+}
+
 pub fn parse_note(text: &str, file: &str) -> Parsed {
     let body = front_blanked(text);
     let lines = marklore_core::properties::split_lines(&body);
     let n = lines.len();
     let mut links = Vec::new();
     let mut anchors: Vec<Anchor> = Vec::new();
-    let mut slugger = Slugger::default();
+    let headings = markdown_headings(text);
+    let mut h_ix = 0usize;
     let mut section = String::new();
     let mut pending: Vec<usize> = Vec::new();
     // Paragraph boundaries for snippets: blank lines, headings and fences.
@@ -252,6 +259,14 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             continue;
         }
         let line = lines[i];
+        let line_no = i as u32 + 1;
+        let mut hit_heading = false;
+        while let Some(h) = headings.get(h_ix).filter(|h| h.line <= line_no) {
+            hit_heading |= h.line == line_no;
+            push_heading(h, &mut anchors, &mut pending);
+            section = h.label.clone();
+            h_ix += 1;
+        }
         let atx = atx(line);
         let setext = atx.is_none()
             && i + 1 < n
@@ -259,36 +274,7 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
             && !trim(line).is_empty()
             && !LISTLIKE.is_match(line).unwrap()
             && SETEXT.is_match(lines[i + 1]).unwrap();
-        if atx.is_some() || setext {
-            let raw = match &atx {
-                Some(c) => c.get(2).map_or("", |m| m.as_str()),
-                None => trim(line),
-            };
-            let id = slugger.next(&heading_label(raw));
-            section = plain_text(raw);
-            let level = match &atx {
-                Some(c) => c.get(1).unwrap().as_str().len() as u32,
-                None => {
-                    if trim(lines[i + 1]).starts_with('=') {
-                        1
-                    } else {
-                        2
-                    }
-                }
-            };
-            anchors.push(Anchor {
-                id: id.clone(),
-                heading_kind: true,
-                level,
-                line: i as u32 + 1,
-                label: js::utf16(&section),
-                section: String::new(),
-                heading: None,
-            });
-            for &a in &pending {
-                anchors[a].heading = Some(id.clone());
-            }
-            pending.clear();
+        if hit_heading && (atx.is_some() || setext) {
             if setext {
                 i += 1;
             }
@@ -362,6 +348,9 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
         }
         i += 1;
     }
+    for h in &headings[h_ix..] {
+        push_heading(h, &mut anchors, &mut pending);
+    }
     Parsed { links, anchors }
 }
 
@@ -384,14 +373,16 @@ mod tests {
         assert_eq!(heading_slug("Lemma B.7 — Hoeffding’s Lemma"), "lemma-b7-hoeffdings-lemma");
         assert_eq!(heading_slug("常用 性质"), "常用-性质");
         assert_eq!(heading_slug("!!!"), "section");
-        let mut s = Slugger::default();
-        assert_eq!(s.next("定义"), "定义");
-        assert_eq!(s.next("定义"), "定义-1");
-        let mut s = Slugger::default();
-        assert_eq!(s.next("A"), "a");
-        assert_eq!(s.next("A-1"), "a-1");
-        assert_eq!(s.next("A"), "a-2");
-        assert_eq!(s.next("A"), "a-3");
+        let ids = |md: &str| -> Vec<String> {
+            parse_note(md, "n.md")
+                .anchors
+                .into_iter()
+                .filter(|a| a.heading_kind)
+                .map(|a| a.id)
+                .collect()
+        };
+        assert_eq!(ids("# 定义\n\n# 定义\n"), vec!["定义", "定义-1"]);
+        assert_eq!(ids("# A\n\n# A-1\n\n# A\n\n# A\n"), vec!["a", "a-1", "a-2", "a-3"]);
     }
 
     #[test]

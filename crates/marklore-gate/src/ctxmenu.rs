@@ -1109,6 +1109,20 @@ impl CtxMenuView {
     }
 }
 
+/// Why [`Editor::dismiss_floats`] is closing transient editor popovers.
+pub(crate) enum FloatDismiss {
+    /// Before opening any context menu: close every float without restoring
+    /// focus to its opener.
+    ForContextMenu,
+    /// On a window mouse-down in capture phase: leave a float open when the
+    /// press lands inside that float or its anchor.
+    ForPress {
+        pos: Point<Pixels>,
+        in_view: bool,
+        restore_focus: bool,
+    },
+}
+
 pub struct ContextMenuState {
     pub pos: Point<Pixels>,
     pub items: Vec<MenuEntry>,
@@ -1223,6 +1237,118 @@ impl Editor {
         }
     }
 
+    pub(crate) fn has_dismissible_float(&self, cx: &App) -> bool {
+        self.math_pop.is_some()
+            || self.breadcrumb.has_open_menu()
+            || self.backlinks.card.is_some()
+            || self.is_preview_visible(cx)
+            || self.prop_card.editing.is_some()
+            || self.link_box.is_some()
+            || self.color_picker.open.is_some()
+    }
+
+    /// Closes the shared set of transient editor floats. For a mouse press,
+    /// any float containing the press position (or its anchor) stays open.
+    pub(crate) fn dismiss_floats(
+        &mut self,
+        why: FloatDismiss,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (pos_opt, in_view, restore_focus) = match why {
+            FloatDismiss::ForContextMenu => (None, true, false),
+            FloatDismiss::ForPress { pos, in_view, restore_focus } => (Some(pos), in_view, restore_focus),
+        };
+        let preview_hit = pos_opt.is_some_and(|p| self.preview_contains(p, cx));
+        let in_card = pos_opt
+            .is_some_and(|p| self.backlinks.card_bounds().is_some_and(|b| b.contains(&p)))
+            || preview_hit;
+        if self.math_pop.is_some()
+            && !pos_opt.is_some_and(|p| {
+                self.math_pop_bounds().is_some_and(|b| b.contains(&p))
+                    || self.math_pop_formula_contains(p)
+            })
+        {
+            self.finish_math_pop(true, cx);
+        }
+        if self.breadcrumb.has_open_menu()
+            && !pos_opt.is_some_and(|p| {
+                self.breadcrumb.menu_bounds.get().is_some_and(|b| b.contains(&p))
+                    || self.breadcrumb_anchor_contains(p)
+                    || preview_hit
+            })
+        {
+            self.close_breadcrumb_menu(cx);
+        }
+        if self.backlinks.card.is_some()
+            && !in_card
+            && !pos_opt.is_some_and(|p| {
+                self.backlinks.badge_hits.borrow().values().any(|b| b.contains(&p))
+            })
+        {
+            self.close_backlinks_card(cx);
+        }
+        if self.is_preview_visible(cx) && !in_card {
+            if let Some(pk) = self.note_peek().cloned()
+                && pk.read(cx).has_ctx_menu()
+            {
+                pk.update(cx, |p, cx| p.close_ctx_menu(cx));
+            }
+            if in_view {
+                self.dismiss_link_preview(false, cx);
+            }
+        }
+        if self.prop_card.editing.is_some()
+            && !pos_opt.is_some_and(|p| self.prop_edit_bounds().is_some_and(|b| b.contains(&p)))
+        {
+            self.commit_prop_edit_only(false, window, cx);
+        }
+        if self.link_box.is_some()
+            && !pos_opt.is_some_and(|p| {
+                self.link_box_bounds().is_some_and(|b| b.contains(&p))
+                    || self.link_picker_bounds().is_some_and(|b| b.contains(&p))
+                    || preview_hit
+            })
+        {
+            self.close_link_box(restore_focus, window, cx);
+        }
+        if self.color_picker.open.is_some()
+            && !pos_opt.is_some_and(|p| {
+                self.color_picker_bounds().is_some_and(|b| b.contains(&p))
+                    || self.bubble_bounds().is_some_and(|b| b.contains(&p))
+            })
+        {
+            self.close_color_picker(restore_focus, window, cx);
+        }
+    }
+
+    /// Clears every transient float, commits any active IME composition, and
+    /// ends drags and autoscroll before opening any editor context menu.
+    fn prepare_for_ctx_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Drop any old menu and its subscriptions before creating new ones.
+        self.ctx_menu = None;
+        self.finish_composition(cx);
+        self.end_source_composition(cx);
+        self.stop_drag_and_autoscroll();
+        if let Some(src) = self.modes.source.clone() {
+            src.update(cx, |s, _| s.end_drag());
+        }
+        if self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
+            self.cancel_index_drag(cx);
+        }
+        if let Some(ix) = &mut self.index_view {
+            ix.close_relocate();
+        }
+        self.stop_peek_waits(cx);
+        self.dismiss_link_tooltip(false, cx);
+        self.dismiss_floats(FloatDismiss::ForContextMenu, window, cx);
+        if !self.is_preview_visible(cx) {
+            self.dismiss_link_preview(false, cx);
+        }
+        self.close_toolbar_popups(cx);
+        self.bubble.clear_shown();
+    }
+
     /// Opens the Source-mode right-click context menu (`剪切`, `复制`, `粘贴`,
     /// `全选`) with Electron's CodeMirror states.
     pub(crate) fn open_source_ctx_menu(
@@ -1239,7 +1365,7 @@ impl Editor {
         else {
             return;
         };
-        self.ctx_menu = None;
+        self.prepare_for_ctx_menu(window, cx);
         let (editable, has_sel, has_text, composing) = {
             let s = src.read(cx);
             (!s.is_read_only(), s.buf.has_sel(), s.has_text(), s.marked.is_some())
@@ -1268,7 +1394,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ctx_menu = None;
+        self.prepare_for_ctx_menu(window, cx);
         self.ctx_menu = Some(self.make_ctx_menu(
             pos,
             items,
@@ -1297,14 +1423,7 @@ impl Editor {
             self.commit_pending_source(cx);
             return;
         }
-        // Drop any old menu and its subscriptions before creating new ones.
-        self.ctx_menu = None;
-        self.close_link_box(false, window, cx);
-        self.dismiss_link_tooltip(false, cx);
-        self.dragging = false;
-        self.autoscroll = None;
-        self.pressed = None;
-        self.marked = None;
+        self.prepare_for_ctx_menu(window, cx);
         self.sync_cached_hit_positions();
 
         let mut hit_link = None;
@@ -1439,13 +1558,7 @@ impl Editor {
             self.commit_pending_source(cx);
             return;
         }
-        self.ctx_menu = None;
-        self.close_link_box(false, window, cx);
-        self.dismiss_link_tooltip(false, cx);
-        self.dragging = false;
-        self.autoscroll = None;
-        self.pressed = None;
-        self.marked = None;
+        self.prepare_for_ctx_menu(window, cx);
 
         let valid_cell = self.valid_cell_sel();
         let table_cell = valid_cell
@@ -3810,5 +3923,432 @@ mod tests {
             assert!(doc.is_code(&quote_code), "code block stays at quote(1)");
             assert!(doc.table_cells(&quote_after).is_some(), "table goes right after the code block");
         });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn opening_any_ctx_menu_clears_all_floats_commits_ime_and_ends_drag() {
+        struct RestoreSettings(crate::settings::Settings);
+        impl Drop for RestoreSettings {
+            fn drop(&mut self) {
+                crate::settings::set(self.0.clone());
+            }
+        }
+        let saved = crate::settings::current();
+        let _restore = RestoreSettings(saved.clone());
+        let mut s = saved;
+        s.rich_edit = true;
+        s.edit_split = true;
+        s.formula_edit = crate::settings::FormulaEditMode::Popover;
+        s.link_preview = crate::settings::LinkPreviewMode::Hover;
+        crate::settings::set(s);
+
+        let mut note = String::from(
+            "---\ntitle: Demo\n---\n\nAlpha [link](https://example.com) [^a] and $x$ here.\n\n[^a]: footnote preview\n\n",
+        );
+        for i in 0..40 {
+            note.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = shot_editor(&mut cx, &note);
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+
+        // Install a real NotePeek so hover-preview dismissal is exercised.
+        let peek = vcx.update(|_, cx| {
+            let host = crate::linkpreview::NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(|_, _, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (None, true, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path: std::path::PathBuf::new(),
+            };
+            let peek = cx.new(|cx| crate::linkpreview::NotePeek::new(shot_style(), host, cx));
+            ed.update(cx, |e, _| e.set_note_peek(peek.clone()));
+            peek
+        });
+
+        let p1 = TextPath::top(1);
+        let text_pos = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.editable && e.is_split_shown(), "need both rich and source panes");
+            let (b, lay) = e.painted.get(&p1).expect("block 1 painted");
+            let r = lay.caret_rect(1, false);
+            b.origin + r.origin + point(px(1.0), r.size.height / 2.0)
+        });
+
+        #[derive(Clone, Copy, Debug)]
+        enum Entry {
+            Mouse,
+            Keyboard,
+            Source,
+            Custom,
+        }
+        let open_entry = |entry: Entry, e: &mut Editor, pos: Point<Pixels>, w: &mut Window, cx: &mut Context<Editor>| {
+            match entry {
+                Entry::Mouse => e.open_ctx_menu(pos, w, cx),
+                Entry::Keyboard => e.open_ctx_menu_at_caret(w, cx),
+                Entry::Source => e.open_source_ctx_menu(pos, w, cx),
+                Entry::Custom => e.open_custom_ctx_menu(
+                    pos,
+                    vec![MenuEntry::Item {
+                        id: "ctx-copy",
+                        label: "复制",
+                        shortcut: "",
+                        action: CtxAction::Copy,
+                        disabled: false,
+                    }],
+                    None,
+                    w,
+                    cx,
+                ),
+            }
+        };
+        let assert_cleared = |e: &Editor, cx: &App, label: &str| {
+            assert!(e.ctx_menu.is_some(), "{label}: context menu opened");
+            assert!(e.link_box.is_none() && !e.link_picker.open, "{label}: link_box closed");
+            assert!(!e.link_hover.is_visible() && !e.link_hover.has_pending(), "{label}: link_tooltip closed");
+            assert!(e.color_picker.open.is_none(), "{label}: color_picker closed");
+            assert!(!e.breadcrumb.has_open_menu(), "{label}: breadcrumb menu closed");
+            assert!(e.backlinks.card.is_none(), "{label}: backlinks card closed");
+            assert!(!e.is_preview_visible(cx), "{label}: note_peek closed");
+            assert!(e.math_pop.is_none(), "{label}: math_pop closed");
+            assert!(e.prop_card.editing.is_none(), "{label}: prop_card editing closed");
+            assert!(!e.has_toolbar_popup(), "{label}: toolbar popups closed");
+            assert!(!e.bubble.is_shown(), "{label}: bubble hidden");
+            assert!(!e.dragging && e.autoscroll.is_none() && !e.has_autoscroll_task() && e.pressed.is_none(), "{label}: drag and autoscroll stopped");
+            assert!(e.marked.is_none() && !e.has_composition_before(), "{label}: rich IME committed");
+        };
+
+        for entry in [Entry::Mouse, Entry::Keyboard, Entry::Source, Entry::Custom] {
+            // 1. link_box
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.anchor = Some(Caret { path: p1.clone(), at: 0 });
+                e.caret = Caret { path: p1.clone(), at: 5 };
+                assert!(e.open_link_box(w, cx));
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/link_box"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 2. link_tooltip
+            let link_pos = vcx.update(|_, cx| {
+                let (b, lay) = &ed.read(cx).painted[&p1];
+                b.origin + lay.rects(lay.links[0].0.clone())[0].center()
+            });
+            vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, gpui::Modifiers::default());
+            vcx.simulate_mouse_move(link_pos, None, gpui::Modifiers::default());
+            vcx.executor().advance_clock(crate::tooltip::DEFAULT_DELAY);
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                assert!(e.link_hover.is_visible(), "{entry:?}/link_tooltip: setup");
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/link_tooltip"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 3. color_picker
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.anchor = Some(Caret { path: p1.clone(), at: 0 });
+                e.caret = Caret { path: p1.clone(), at: 5 };
+                let anchor = Bounds::new(point(px(100.0), px(100.0)), size(px(24.0), px(24.0)));
+                e.open_color_picker(marklore_core::htmlmark::PaintKind::Highlight, anchor, w, cx);
+                assert!(e.color_picker.open.is_some(), "{entry:?}/color_picker: setup");
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/color_picker"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 4. breadcrumb menu
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.open_breadcrumb_menu(0, true, true, w, cx);
+                assert!(e.breadcrumb.has_open_menu(), "{entry:?}/breadcrumb: setup");
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/breadcrumb"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 5. backlinks card
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.backlinks.targets = vec![crate::backlinks::BacklinkTarget {
+                    block_ix: 1,
+                    is_title: false,
+                    has_missing: false,
+                    count: 1,
+                    own_count: 1,
+                    groups: vec![("组".into(), vec![marklore_core::backlinks::BacklinkEntry {
+                        source: std::path::PathBuf::from("a.md"),
+                        name: "a.md".into(),
+                        fragment: String::new(),
+                        section: String::new(),
+                        snippet: "hit".into(),
+                        line: 1,
+                        column: 1,
+                    }])],
+                }];
+                let anchor = Bounds::new(point(px(200.0), px(120.0)), size(px(40.0), px(20.0)));
+                let fh = e.open_backlinks_card(1, true, anchor, cx).expect("backlinks card");
+                w.focus(&fh, cx);
+                assert!(e.backlinks.card.is_some(), "{entry:?}/backlinks: setup");
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/backlinks"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 6. note_peek (unpinned footnote hover card)
+            vcx.update(|_, cx| {
+                let owner = ed.entity_id();
+                let (notes, doc_file) = {
+                    let e = ed.read(cx);
+                    (e.footnotes.clone(), e.file.clone())
+                };
+                let link = crate::links::HoveredLink {
+                    path: p1.clone(),
+                    range: 0..1,
+                    dest: "#fn1".into(),
+                    title: String::new(),
+                    anchor_bounds: Bounds::default(),
+                };
+                let at = crate::linkpreview::PeekPlacement::InlineRect(Bounds::new(
+                    point(px(300.0), px(80.0)),
+                    size(px(60.0), px(20.0)),
+                ));
+                peek.update(cx, |pk, cx| {
+                    pk.show_prose_link(
+                        &doc_file,
+                        None,
+                        &link,
+                        at,
+                        crate::linkpreview::PeekTrigger::Explicit,
+                        owner,
+                        None,
+                        None,
+                        Some((&notes, &std::sync::Arc::new(Default::default()))),
+                        cx,
+                    );
+                });
+                assert!(ed.read(cx).is_preview_visible(cx), "{entry:?}/note_peek: setup");
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/note_peek"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 7. math_pop
+            vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                // The footnote mark is an atom too and stands before the formula.
+                let flat = e.doc.flat(&p1).unwrap();
+                let (atom_at, _) = flat
+                    .text
+                    .match_indices(marklore_core::edit::ATOM)
+                    .find(|(at, _)| matches!(flat.atom_at(*at), Some(marklore_core::model::Inline::Math { .. })))
+                    .expect("formula in block 1");
+                assert!(e.open_math_inline(p1.clone(), atom_at, None, cx));
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/math_pop"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 8. prop_card editing
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.ask_property(w, cx);
+                assert!(e.prop_card.editing.is_some(), "{entry:?}/prop_edit: setup");
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/prop_edit"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 9. toolbar style_menu
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.open_style_menu_from_button(w, cx);
+                assert!(e.has_toolbar_popup(), "{entry:?}/style_menu: setup");
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/style_menu"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 10. toolbar table_picker
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.toggle_table_picker(w, cx);
+                assert!(e.has_toolbar_popup(), "{entry:?}/table_picker: setup");
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/table_picker"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 11. bubble
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.anchor = Some(Caret { path: p1.clone(), at: 0 });
+                e.caret = Caret { path: p1.clone(), at: 5 };
+                w.focus(&e.focus, cx);
+                cx.notify();
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                assert!(e.bubble.is_shown(), "{entry:?}/bubble: setup");
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/bubble"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+
+            // 12. drag + autoscroll + autoscroll_task
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.click(Caret { path: p1.clone(), at: 0 }, false, 1, None, w, cx);
+                let view = e.effective_drag_viewport();
+                let out = point(view.center().x, view.bottom() + px(40.0));
+                e.drag_move(
+                    &gpui::MouseMoveEvent {
+                        position: out,
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: gpui::Modifiers::default(),
+                    },
+                    w,
+                    cx,
+                );
+                assert!(e.dragging && e.autoscroll.is_some() && e.has_autoscroll_task(), "{entry:?}/drag: setup");
+                open_entry(entry, e, text_pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/drag"));
+                e.close_ctx_menu(false, w, cx);
+            }));
+        }
+
+        // 13. Rich IME composition committed (not dropped) across all four entries,
+        // and keyboard menu position computed after commit.
+        for entry in [Entry::Mouse, Entry::Keyboard, Entry::Source, Entry::Custom] {
+            let (before_text, pos) = vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.click(Caret { path: p1.clone(), at: 0 }, false, 1, None, w, cx);
+                e.release(w, cx);
+                let before_text = e.doc.flat(&p1).expect("block 1 flat").text;
+                gpui::EntityInputHandler::replace_and_mark_text_in_range(e, None, "中", Some(0..0), w, cx);
+                assert!(e.marked.is_some() && e.has_composition_before(), "{entry:?}/ime: setup");
+                let (b, lay) = &e.painted[&p1];
+                let r = lay.caret_rect(0, false);
+                let pos = b.origin + r.origin + point(px(1.0), r.size.height / 2.0);
+                (before_text, pos)
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                let past = e.undo.past.len();
+                let zero_x = {
+                    let (b, lay) = &e.painted[&p1];
+                    (b.origin + lay.caret_rect(0, false).origin).x
+                };
+                open_entry(entry, e, pos, w, cx);
+                assert_cleared(e, cx, &format!("{entry:?}/ime"));
+                assert_eq!(
+                    e.doc.flat(&p1).unwrap().text,
+                    format!("中{before_text}"),
+                    "{entry:?}/ime: composition committed into document"
+                );
+                assert_eq!(e.undo.past.len(), past + 1, "{entry:?}/ime: undo entry recorded");
+                if matches!(entry, Entry::Keyboard) {
+                    assert_eq!(e.caret.at, "中".len());
+                    assert!(
+                        e.ctx_menu.as_ref().unwrap().pos.x > zero_x + px(space::S2),
+                        "keyboard menu anchored after committed composition"
+                    );
+                }
+                e.close_ctx_menu(false, w, cx);
+            }));
+            vcx.run_until_parked();
+        }
+
+        // 14. SourceView IME composition committed by open_source_ctx_menu.
+        vcx.update(|w, cx| {
+            let src = ed.read(cx).modes.source.clone().expect("split source");
+            src.update(cx, |s, cx| {
+                gpui::EntityInputHandler::replace_and_mark_text_in_range(s, None, "源", None, w, cx);
+                assert!(s.marked.is_some(), "source ime: setup");
+            });
+            ed.update(cx, |e, cx| {
+                e.open_source_ctx_menu(text_pos, w, cx);
+                assert!(e.ctx_menu.is_some());
+                e.close_ctx_menu(false, w, cx);
+            });
+            let s = src.read(cx);
+            assert!(s.marked.is_none(), "source ime: committed");
+            assert!(s.text().contains("源"), "source ime: text kept");
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn press_inside_float_keeps_it_open_and_outside_closes_it() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = shot_editor(&mut cx, "Alpha [link](https://example.com) text.\n\nSecond paragraph.\n");
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.run_until_parked();
+
+        let p0 = TextPath::top(0);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.anchor = Some(Caret { path: p0.clone(), at: 0 });
+            e.caret = Caret { path: p0.clone(), at: 5 };
+            assert!(e.open_link_box(w, cx));
+        }));
+        vcx.run_until_parked();
+
+        let (inside, outside) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let b = e.link_box_bounds().expect("link box painted");
+            let (p0b, _) = &e.painted[&p0];
+            let outside = point(p0b.left() + px(8.0), b.bottom() + px(80.0));
+            assert!(e.list.viewport_bounds().contains(&outside), "outside point lies on the page");
+            assert!(!b.contains(&outside), "outside point misses link box");
+            (b.center(), outside)
+        });
+
+        let press = |position: Point<Pixels>, vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| {
+                w.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+        };
+
+        press(inside, vcx);
+        vcx.update(|_, cx| assert!(ed.read(cx).link_box.is_some(), "press inside link box keeps it open"));
+
+        press(outside, vcx);
+        vcx.update(|_, cx| assert!(ed.read(cx).link_box.is_none(), "press outside link box closes it"));
     }
 }

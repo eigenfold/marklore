@@ -1164,11 +1164,7 @@ pub(super) fn try_cached_disk_preview(
 
 fn block_matches_duplicate_heading(block: &Block, anchor: &str) -> bool {
     let Block::Heading { content, .. } = block else { return false };
-    let base = marklore_core::slug::heading_slug(&marklore_core::slug::heading_text(content));
-    anchor.len() > base.len() + 1
-        && anchor.as_bytes()[..base.len()].eq_ignore_ascii_case(base.as_bytes())
-        && anchor.as_bytes()[base.len()] == b'-'
-        && anchor.as_bytes()[base.len() + 1..].iter().all(u8::is_ascii_digit)
+    marklore_core::slug::is_duplicate_heading_anchor(content, anchor)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -2414,4 +2414,74 @@ mod suite {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn gate_matches_heading_anchors_rule_table() {
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/heading-anchors.tsv");
+        let mut parts = Vec::new();
+        let mut want = Vec::new();
+        let mut legacies: Vec<(usize, String)> = Vec::new();
+        for (k, line) in table.lines().skip(1).enumerate() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let md = cols[1].replace("␊", "\n").replace("<BOM>", "\u{feff}");
+            parts.push(md);
+            want.push(cols[2].to_string());
+            for old in [cols[3], cols[4], cols[5]] {
+                if old != "-" && old != "none" && old != cols[2] {
+                    legacies.push((k, old.to_string()));
+                }
+            }
+        }
+        let src = format!("{}\n\n[^1]: x\n", parts.join("\n\n"));
+        let doc = Document::open(&src);
+        let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = sections::places(&refs, 16.0);
+        let heads = marklore_core::slug::heading_anchors(&doc);
+        assert_eq!(heads.len(), want.len());
+
+        for (k, (head, anchor)) in heads.iter().zip(want.iter()).enumerate() {
+            assert_eq!(&head.id, anchor, "row {k}");
+            let (found, _) = crate::links::find_anchor_path(&doc, anchor)
+                .unwrap_or_else(|| panic!("find_anchor_path missing {anchor}"));
+            assert_eq!(found, head.path, "find_anchor_path {anchor}");
+            let (preview_path, _) =
+                resolve_preview_target(&doc, &src, &places, Some(anchor), false);
+            assert_eq!(preview_path.map(|p| p.block), Some(head.path.block), "preview {anchor}");
+        }
+        for (k, old) in legacies {
+            let (found, _) = crate::links::find_anchor_path(&doc, &old)
+                .unwrap_or_else(|| panic!("legacy anchor missing: {old}"));
+            assert_eq!(found, heads[k].path, "legacy anchor {old}");
+        }
+        let picker = crate::linkpicker::live_self_target(Path::new("n.md"), &src);
+        let picker_ids: Vec<&str> = picker
+            .anchors
+            .iter()
+            .filter(|a| a.kind == marklore_core::backlinks::AnchorKind::Heading)
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(picker_ids, want.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn gate_matches_footnote_order_rule_table() {
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/footnote-order.tsv");
+        for line in table.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let what = cols[0];
+            let md = cols[1].replace("␊", "\n");
+            let order: Vec<&str> = cols[2].split(',').collect();
+            let backrefs: Vec<usize> = cols[4].split(',').map(|s| s.parse().unwrap()).collect();
+
+            let doc = Document::open(&md);
+            let idx = FootnoteIndex::build(&doc);
+            assert_eq!(idx.entries.len(), order.len(), "{what}: entry count");
+            for (k, (&marker, &bcount)) in order.iter().zip(backrefs.iter()).enumerate() {
+                let n = k + 1;
+                let src = idx.inline_body(n).or_else(|| idx.def_body(n)).unwrap_or("");
+                assert!(src.contains(marker), "{what}: fn{n} ({src:?}) missing {marker:?}");
+                assert_eq!(idx.backref_ids(n).len(), bcount, "{what}: fn{n} backref_ids");
+            }
+        }
+    }
 }

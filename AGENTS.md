@@ -55,7 +55,10 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | overlays-dialogs | `crates/marklore-gate/src/dialog.rs`, `crates/marklore-gate/src/floating.rs`, `crates/marklore-gate/src/tooltip.rs`, `crates/marklore-gate/src/ctxmenu.rs` | How modal frames, anchored popovers, tooltips, and context menus open and close |
 | i18n | `crates/marklore-core/src/i18n.rs`, `crates/marklore-core/locales/en.tsv` | What localized text a UI key resolves to |
 | input-drag | `crates/marklore-gate/src/input_drag.rs` | How text field drag selection, edge scrolling, and single-line caret reveal behave |
+| utf16 | `crates/marklore-core/src/utf16.rs` | How UTF-8 byte offsets/ranges convert to and from UTF-16 code-unit offsets/ranges and clamp to a valid slice range (`clamp_range`, `utf16_len`, `byte_to_utf16`, `utf16_to_byte`, `range_to_utf16`, `range_from_utf16`) |
+| buf-ime | `crates/marklore-gate/src/bufime.rs` | How multi-line `Buffer` fields (`SourceView`, `MathInput`, `TemplateInput`) handle IME line ranges, selection, candidate bounds, point hit-testing, and composition commit/cancel (`BufIme`) |
 | wheel | `crates/marklore-gate/src/smooth_scroll.rs` | How far one turn of the wheel moves, and which steps a turn with Ctrl makes (`wheel_px`, `wheel_dy`, `ctrl_wheel_zoom`, `on_ctrl_wheel_zoom`) |
+| words | `crates/marklore-gate/src/words.rs` | Which word a double click selects, where Ctrl+arrows stop, and what one visible character step takes (`word_at`, `word_left`, `word_right`, `grapheme_prev`, `grapheme_next`) |
 <!-- /OWNERS -->
 
 ## Changing a Shared Rule
