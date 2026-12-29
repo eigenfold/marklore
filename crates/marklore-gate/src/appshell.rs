@@ -57,13 +57,15 @@ impl SaveAsFocus {
 
     pub(crate) fn restore(&self, shell: &mut Shell, id: gpui::EntityId, window: &mut Window, cx: &mut Context<Shell>) {
         let Some(ed) = shell.editor().filter(|ed| ed.entity_id() == id) else { return };
-        if shell.tree_dialog.is_some() || !shell.accepting_input() { return; }
-        if let Some(field) = ed.read(cx).title_edit() {
-            if self.title == Some(field.input().entity_id()) {
-                window.focus(&gpui::Focusable::focus_handle(field.input().read(cx), cx), cx);
-                return;
-            }
-            if field.input().read(cx).is_focused(window) { return; }
+        if shell.shell_busy(cx) || !shell.accepting_input() { return; }
+        // What has the keyboard on screen keeps it: the person may have gone there meanwhile.
+        if window.focused(cx).is_some_and(|now| now != shell.focus && now.is_rendered(window)) { return; }
+        if let Some(field) = ed.read(cx).title_edit()
+            && !field.renaming()
+            && self.title == Some(field.input().entity_id())
+        {
+            window.focus(&gpui::Focusable::focus_handle(field.input().read(cx), cx), cx);
+            return;
         }
         if self.title.is_none()
             && let Some(handle) = self.focused.as_ref().and_then(|h| h.upgrade())

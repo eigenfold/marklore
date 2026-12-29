@@ -88,6 +88,11 @@ impl TitleEditState {
         self.input.update(cx, |field, cx| field.set_read_only(false, cx));
     }
 
+    /// The field goes away: an input method still composing in it ends with it.
+    pub(crate) fn close(self, cx: &mut Context<Editor>) {
+        self.input.update(cx, |field, cx| field.end_composition(cx));
+    }
+
     fn next(&self) -> Option<String> {
         let next = index_list::writable_title(&self.text())?;
         (Some(&next) != self.first.as_ref()).then_some(next)

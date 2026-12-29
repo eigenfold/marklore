@@ -505,7 +505,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     if need_scan {
         // The rows show what is written, a title being typed stands in the row of its entry.
         let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
-        this_ed.relocate_title(Some(&scan), None);
+        this_ed.relocate_title(Some(&scan), None, cx);
         let ix = this_ed.index_view.as_mut().unwrap();
         ix.doc_rev = doc_rev;
         ix.scan = scan;

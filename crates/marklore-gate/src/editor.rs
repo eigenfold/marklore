@@ -2124,8 +2124,9 @@ impl Editor {
     }
 
     pub(crate) fn has_changes(&self) -> bool {
-        (self.dirty || self.composition_before.is_some() || self.has_uncommitted_inline_edit())
-            && (self.baseline.differs(&self.note_text()) || self.has_unfinished_index_title())
+        self.has_unfinished_index_title()
+            || (self.dirty || self.composition_before.is_some() || self.has_uncommitted_inline_edit())
+                && self.baseline.differs(&self.note_text())
     }
 
     pub(crate) fn title_edit(&self) -> Option<&crate::indexview::TitleEditState> { self.index_title.as_ref() }
@@ -2133,8 +2134,19 @@ impl Editor {
         self.index_title.get_or_insert(field);
     }
 
-    pub(crate) fn give_up_title(&mut self) -> bool {
-        self.index_title.take_if(|field| !field.renaming()).is_some()
+    pub(crate) fn give_up_title(&mut self, cx: &mut Context<Self>) -> bool {
+        self.close_title_if(|field| !field.renaming(), cx)
+    }
+
+    /// The only way the open field goes away.
+    fn close_title_if(
+        &mut self,
+        gone: impl FnOnce(&mut crate::indexview::TitleEditState) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(field) = self.index_title.take_if(gone) else { return false };
+        field.close(cx);
+        true
     }
 
     pub(crate) fn submit_title_rename(&mut self, cx: &mut Context<Self>) -> Option<crate::indexview::RenameRequest> {
@@ -2149,10 +2161,9 @@ impl Editor {
     ) -> bool {
         let Some(field) = self.index_title.as_mut().filter(|f| f.waiting_for(request)) else { return false };
         if done {
-            self.index_title = None;
-        } else {
-            field.retry(cx);
+            return self.close_title_if(|_| true, cx);
         }
+        field.retry(cx);
         true
     }
 
@@ -2160,8 +2171,9 @@ impl Editor {
         &mut self,
         scan: Option<&std::rc::Rc<marklore_core::index_list::IndexScan>>,
         edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
+        cx: &mut Context<Self>,
     ) {
-        self.index_title.take_if(|field| !field.relocate(scan, edit));
+        self.close_title_if(|field| !field.relocate(scan, edit), cx);
     }
 
     /// A tree operation may take only changes to the page itself. A pending
@@ -2170,7 +2182,7 @@ impl Editor {
         if !self.dirty && self.composition_before.is_none() && !self.has_uncommitted_inline_edit() {
             return None;
         }
-        let text = self.text_before_index_title().unwrap_or_else(|| self.doc.save());
+        let text = self.page_text();
         self.baseline.differs(&text).then_some(text)
     }
 
@@ -2293,7 +2305,7 @@ impl Editor {
         } else if !want {
             let had_subs = self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty());
             self.index_view = None;
-            self.reconcile_title_edit_after_replace();
+            self.reconcile_title_edit_after_replace(cx);
             if had_subs {
                 self.notify_shell_follow_disk(cx);
             }
@@ -2330,7 +2342,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
-        self.reconcile_title_edit_after_replace();
+        self.reconcile_title_edit_after_replace(cx);
         self.places.clear();
         self.places_cache.invalidate();
         self.places_rev = 0;
@@ -2534,7 +2546,8 @@ impl Editor {
         if self.is_diff() || !crate::settings::current().stamp_modified || !self.can_save() {
             return;
         }
-        let cur = self.note_text();
+        // A title still being typed is not on the page yet.
+        let cur = self.page_text();
         if cur == *self.saved_text() {
             return;
         }

@@ -951,8 +951,10 @@ pub struct PreparedDiskWrite {
     pub counts_as_link_rewrite: bool,
 }
 
-/// A committed batch can have missed its primary change. A patch of an
-/// open draft only counts after the editor actually took the requested title.
+/// Whether the title asked for was written: the note's heading, or the entry
+/// of a page without one. A committed batch can have missed it, also after the
+/// file moved. A patch of an open draft only counts after the editor actually
+/// took the requested title.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameEffect {
     InPlace,
@@ -1212,13 +1214,17 @@ pub(super) fn execute_library_rename_with_hooks(
         }
     }
 
-    let mut rename = RenameEffect::InPlace;
+    // Without a file name or a heading to change, the entry is all that was asked for.
+    let only_entry = (!moved && plan.heading.is_none())
+        .then(|| disk_writes.first().map(|w| w.now_path.clone()))
+        .flatten();
+    let mut rename = if only_entry.is_some() { RenameEffect::Failed } else { RenameEffect::InPlace };
     if let Some(h) = &plan.heading {
         let src_key = path_key(&plan.source.to_string_lossy());
         let dst_key = path_key(&plan.target.to_string_lossy());
         let et = plan.entry_title.as_deref();
         let h_opt = (!plan.keep_heading).then_some(h.as_str());
-        if !moved && let Some(heading) = h_opt {
+        if let Some(heading) = h_opt {
             rename = if drafts.contains_key(&src_key) {
                 RenameEffect::DraftTitle(heading.to_owned())
             } else {
@@ -1548,6 +1554,9 @@ pub(super) fn execute_library_rename_with_hooks(
                     && let Some(heading) = plan.heading.as_deref()
                     && has_requested_heading(&as_, heading)
                 {
+                    rename = RenameEffect::InPlace;
+                }
+                if only_entry.as_ref() == Some(&w.now_path) {
                     rename = RenameEffect::InPlace;
                 }
                 disk_rewrites.push((w.now_path.clone(), bs, as_));
