@@ -1008,7 +1008,7 @@ mod tests {
 
     #[cfg(feature = "shot")]
     mod shot {
-        use super::TemplateInput;
+        use super::super::TemplateInput;
         use gpui::{EntityInputHandler, TestAppContext, WeakEntity, font, point, px, size};
 
         #[test]

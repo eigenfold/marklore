@@ -695,7 +695,7 @@ impl SourceView {
 
     /// Shows the line holding `at` at the top, the caret at its start.
     pub fn show_offset(&mut self, at: usize) {
-        self.commit();
+        self.ime.commit(&mut self.buf, &mut self.marked);
         let line = self.buf.line_of(at.min(self.buf.text.len()));
         self.buf.move_to(self.buf.starts[line], false);
         self.jump_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
@@ -703,7 +703,7 @@ impl SourceView {
 
     /// Shows the line holding `at` and places the caret at `at` (clamped to char boundary).
     pub fn show_caret_at(&mut self, at: usize) {
-        self.commit();
+        self.ime.commit(&mut self.buf, &mut self.marked);
         let clamped = self.buf.text.floor_char_boundary(at);
         let line = self.buf.line_of(clamped);
         self.buf.move_to(clamped, false);
@@ -826,7 +826,7 @@ impl SourceView {
         {
             return false;
         }
-        self.commit();
+        self.ime.commit(&mut self.buf, &mut self.marked);
         let text = if normalize {
             std::borrow::Cow::Owned(self.buf.normalize(replacement))
         } else {
