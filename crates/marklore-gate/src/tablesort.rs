@@ -424,8 +424,7 @@ mod tests {
 
             // Editing the sorted table ends its sort, and restoring does not bring it back.
             let mut edited = doc.clone();
-            let target = TextPath::top(at + 1);
-            if let Some(Block::Raw { source, .. }) = edited.node_mut(&target) {
+            if let Block::Raw { source, .. } = &mut edited.blocks[at + 1].block {
                 *source = OTHER.to_string();
             }
             let version = sorts.version();
@@ -437,8 +436,7 @@ mod tests {
             let mut doc = Document::open(&both_src);
             let mut sorts = TableSorts::default();
             sort_names(&mut sorts, &doc, at);
-            let other = TextPath::top(1 - at);
-            if let Some(Block::Raw { source, .. }) = doc.node_mut(&other) {
+            if let Block::Raw { source, .. } = &mut doc.blocks[1 - at].block {
                 *source = OTHER.to_string();
             }
             assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(at)]);
