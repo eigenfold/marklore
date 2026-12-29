@@ -330,7 +330,7 @@ mod suite {
             }
             std::fs::write(&p, body).unwrap();
         }
-        let root = marklore_core::paths::strip_verbatim_path(folder.canonicalize().unwrap());
+        let root = marklore_core::paths::strip_verbatim_path(&folder.canonicalize().unwrap()).into_owned();
         let file = root.join("_目录.md");
         cx.update(|cx| {
             cx.set_reduce_motion(true);
