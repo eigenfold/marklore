@@ -1183,6 +1183,7 @@ impl Editor {
         if !edit(&mut self.doc) {
             return false;
         }
+        self.doc.edited_in_place();
         self.undo.isolated(snap);
         self.edited_span(lo, hi, cx);
         true

@@ -103,13 +103,6 @@ pub fn parse(kind: RawKind, source: &str) -> RawView {
     parse_with_fold_tags(kind, source).0
 }
 
-fn map_range_through(places: &[usize], r: Range<usize>) -> Range<usize> {
-    let s = places.get(r.start).copied().unwrap_or(0);
-    let e_ix = r.end.max(r.start + 1).saturating_sub(1);
-    let e = places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
-    s..e
-}
-
 fn parse_with_fold_tags(kind: RawKind, source: &str) -> (RawView, Vec<Range<usize>>) {
     match kind {
         RawKind::Table => (parse_table(source).map_or(RawView::Fallback, RawView::Table), Vec::new()),
@@ -368,7 +361,7 @@ fn parse_quote_with_tags(source: &str) -> (Vec<Block>, Vec<Range<usize>>) {
     }
     let places = crate::quote::quote_places(source, &inner, 0);
     let (blocks, tags) = read::parse_blocks_with_fold_tags(&inner, 0);
-    let mapped = tags.into_iter().map(|r| map_range_through(&places, r)).collect();
+    let mapped = tags.into_iter().map(|r| crate::quote::quote_range(&places, r).unwrap_or(0..0)).collect();
     (blocks, mapped)
 }
 
@@ -1997,7 +1990,7 @@ impl<'a> Conv<'a> {
 }
 
 /// Visual role of a text extracted from a raw block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HtmlSlotKind {
     Flow { align: Align },
     Summary,

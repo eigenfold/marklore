@@ -848,6 +848,11 @@ impl Document {
     }
 
     pub(crate) fn node_mut(&mut self, p: &TextPath) -> Option<&mut Block> {
+        // The code editor writes through this path for both text and
+        // language changes. Equal siblings keep their own positions.
+        if !p.steps.is_empty() && matches!(self.node(p), Some(Block::Raw { kind: RawKind::Code, .. })) {
+            self.edited_in_place();
+        }
         block_at_mut(&mut self.blocks.get_mut(p.block)?.block, &p.steps)
     }
 
@@ -1232,38 +1237,13 @@ impl Document {
 
     /// Inserts `blocks` right after the block at `p`, in the same container.
     pub(crate) fn insert_after_block(&mut self, p: &TextPath, blocks: Vec<Block>) {
-        match p.steps.last() {
-            None => {
-                for (k, b) in blocks.into_iter().enumerate() {
-                    self.blocks.insert(p.block + 1 + k, Entry { block: b, origin: None });
-                }
-            }
-            Some(&Step::List(i, c)) => {
-                let parent = &p.steps[..p.steps.len() - 1];
-                if let Some(Block::List { items, .. }) = block_at_mut(&mut self.blocks[p.block].block, parent) {
-                    items[i].blocks.splice(c + 1..c + 1, blocks);
-                }
-            }
-            Some(&Step::Quote(i) | &Step::Details(i)) => {
-                let parent = &p.steps[..p.steps.len() - 1];
-                if let Some(children) = block_at_mut(&mut self.blocks[p.block].block, parent).and_then(seq_mut) {
-                    children.splice(i + 1..i + 1, blocks);
-                }
-            }
-            Some(&Step::Column(c, i)) => {
-                let parent = &p.steps[..p.steps.len() - 1];
-                if let Some(Block::Columns(cols)) = block_at_mut(&mut self.blocks[p.block].block, parent)
-                    && let Some(col) = cols.get_mut(c)
-                {
-                    col.blocks.splice(i + 1..i + 1, blocks);
-                }
-            }
-        }
+        self.insert_blocks_at(p, false, blocks);
     }
 
     /// Inserts `blocks` immediately before or after `p` in its container,
     /// returning the path of the first inserted block.
     pub(crate) fn insert_blocks_at(&mut self, p: &TextPath, before: bool, blocks: Vec<Block>) -> TextPath {
+        let added = blocks.len();
         let mut out = p.clone();
         match p.steps.last() {
             None => {
@@ -1306,11 +1286,13 @@ impl Document {
                 }
             }
         }
+        self.block_splice(&out, 0, added);
         out
     }
 
     /// Replaces the single block at `p` in its immediate container with `blocks`.
     pub(crate) fn replace_block_with(&mut self, p: &TextPath, blocks: Vec<Block>) {
+        self.block_splice(p, 1, blocks.len());
         match p.steps.last() {
             None => {
                 let origin = self.hidden_defs_origin(p.block);
@@ -1548,6 +1530,7 @@ impl Document {
             if child_ix + 1 == items[item_ix].blocks.len() {
                 let b = items[item_ix].blocks.pop().unwrap();
                 items.insert(item_ix + 1, ListItem::new(None, vec![b]));
+                self.list_break(TextPath { block: top, steps: parent_steps.clone(), cell: None }, item_ix, child_ix, 0, true);
                 let mut steps = parent_steps;
                 steps.push(Step::List(item_ix + 1, 0));
                 return Caret { path: TextPath { block: top, steps, cell: None }, at: 0 };
@@ -1576,6 +1559,7 @@ impl Document {
             ListItem::new(task, blocks)
         };
         items.insert(item_ix + 1, new_item);
+        self.list_break(TextPath { block: top, steps: parent_steps.clone(), cell: None }, item_ix, child_ix + 1, 1, true);
         let mut steps = parent_steps;
         steps.push(Step::List(item_ix + 1, 0));
         Caret { path: TextPath { block: top, steps, cell: None }, at: 0 }
@@ -2122,6 +2106,7 @@ impl Document {
         let prev = &mut items[item_ix - 1];
         let base = prev.blocks.len();
         prev.blocks.extend(item.blocks);
+        self.list_break(TextPath { block: top, steps: parent.clone(), cell: None }, item_ix - 1, base, 0, false);
         let mut steps = parent;
         steps.push(Step::List(item_ix - 1, base));
         Some(Caret { path: TextPath { block: top, steps, cell: None }, at: 0 })
@@ -2206,6 +2191,7 @@ impl Document {
         let mut p = p.clone();
         loop {
             let Some(&last) = p.steps.last() else {
+                self.note_splice(p.block, 1, 0);
                 self.blocks.remove(p.block);
                 return p;
             };
@@ -2215,6 +2201,7 @@ impl Document {
                     let Some(Block::List { items, .. }) = block_at_mut(&mut self.blocks[p.block].block, &parent) else { return p };
                     items[item_ix].blocks.remove(child_ix);
                     if !items[item_ix].blocks.is_empty() {
+                        self.block_splice(&p, 1, 0);
                         return p;
                     }
                     items.remove(item_ix);
@@ -2228,6 +2215,7 @@ impl Document {
                     let Some(children) = block_at_mut(&mut self.blocks[p.block].block, &parent).and_then(seq_mut) else { return p };
                     children.remove(child_ix);
                     if !children.is_empty() {
+                        self.block_splice(&p, 1, 0);
                         return p;
                     }
                 }
@@ -2238,6 +2226,7 @@ impl Document {
                         if col.blocks.is_empty() {
                             col.blocks.push(Block::empty_paragraph());
                         }
+                        self.block_splice(&p, 1, 0);
                     }
                     return p;
                 }

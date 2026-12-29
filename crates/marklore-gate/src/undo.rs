@@ -5,85 +5,13 @@
 //! note changes by another edit (an edit that changes nothing keeps them).
 
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use marklore_core::cell::CellRect;
 use marklore_core::doc::{BlockMoves, Document};
 use marklore_core::edit::{Caret, TextPath};
 
-/// One block in an undo snapshot, sharing untouched blocks from the opened
-/// document's slots and `Arc`-sharing edited blocks so snapshots are O(N)
-/// shallow copies instead of deep-cloning every block tree on each undo group.
-#[derive(Clone)]
-pub(crate) enum SavedBlock {
-    Origin(usize),
-    Owned(Arc<marklore_core::Entry>),
-}
-
-impl SavedBlock {
-    fn from_entry(entry: &marklore_core::Entry, doc: &Document) -> Self {
-        if let Some(ix) = entry.origin
-            && doc.slot_node(ix).is_some_and(|b| *b == entry.block)
-        {
-            return Self::Origin(ix);
-        }
-        Self::Owned(Arc::new(entry.clone()))
-    }
-
-    pub(crate) fn to_entry(&self, doc: &Document) -> marklore_core::Entry {
-        match self {
-            Self::Origin(ix) => marklore_core::Entry {
-                block: doc.slot_node(*ix).cloned().unwrap_or_else(marklore_core::Block::empty_paragraph),
-                origin: Some(*ix),
-            },
-            Self::Owned(entry) => (**entry).clone(),
-        }
-    }
-
-    fn block<'a>(&'a self, doc: &'a Document) -> Option<&'a marklore_core::Block> {
-        match self {
-            Self::Origin(ix) => doc.slot_node(*ix),
-            Self::Owned(entry) => Some(&entry.block),
-        }
-    }
-
-    pub(crate) fn same_ptr(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Origin(a), Self::Origin(b)) => a == b,
-            (Self::Owned(a), Self::Owned(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn eq_entry(&self, entry: &marklore_core::Entry, doc: &Document) -> bool {
-        match self {
-            Self::Origin(ix) => entry.origin == Some(*ix) && doc.slot_node(*ix).is_some_and(|b| *b == entry.block),
-            Self::Owned(e) => e.origin == entry.origin && e.block == entry.block,
-        }
-    }
-
-    pub(crate) fn origin_of(&self) -> Option<usize> {
-        match self {
-            Self::Origin(ix) => Some(*ix),
-            Self::Owned(e) => e.origin,
-        }
-    }
-
-    pub(crate) fn make_owned_mut(&mut self, doc: &Document) -> &mut marklore_core::Entry {
-        if let Self::Origin(ix) = *self {
-            let entry = marklore_core::Entry {
-                block: doc.slot_node(ix).cloned().unwrap_or_else(marklore_core::Block::empty_paragraph),
-                origin: Some(ix),
-            };
-            *self = Self::Owned(Arc::new(entry));
-        }
-        match self {
-            Self::Owned(arc) => Arc::make_mut(arc),
-            Self::Origin(_) => unreachable!(),
-        }
-    }
-}
+pub(crate) use marklore_core::doc::BlockSnapshot as SavedBlock;
 
 /// The note at one point of its history.
 pub(crate) struct Snapshot {
@@ -180,26 +108,21 @@ impl UndoLog {
             && new_hi <= doc.blocks.len();
         let new = doc.blocks.get(lo..new_hi).unwrap_or_default();
         if st.0.is_some() && len_ok {
-            let old: Vec<_> = st.1[lo..old_hi]
-                .iter()
-                .map(|b| b.block(doc).map(|blk| (blk, b.origin_of())))
-                .collect();
-            let refs = doc.ref_defs_arc().clone();
-            let moves = BlockMoves::between(lo, &old, new).with_ref_defs(refs.clone(), refs);
-            st.1.splice(lo..old_hi, new.iter().map(|entry| SavedBlock::Owned(Arc::new(entry.clone()))));
+            let (moves, next) = BlockMoves::for_edit(doc, lo, &st.1[lo..old_hi], new);
+            st.1.splice(lo..old_hi, next);
             st.0 = Some(doc_rev);
             moves
         } else {
             st.0 = None;
             st.1.clear();
-            BlockMoves::between(lo, &vec![None; old_hi.saturating_sub(lo)], new)
+            BlockMoves::missing(doc, lo, old_hi.saturating_sub(lo), new.len())
         }
     }
 
     pub(crate) fn sync_block(&self, doc: &Document, k: usize, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
         if st.0.is_some() && st.1.len() == doc.blocks.len() && k < st.1.len() {
-            st.1[k] = SavedBlock::Owned(Arc::new(doc.blocks[k].clone()));
+            st.1[k] = st.1[k].updated(&doc.blocks[k]);
             st.0 = Some(doc_rev);
         } else {
             st.0 = None;
@@ -240,8 +163,8 @@ impl UndoLog {
     pub(crate) fn detach_origins(&mut self, old_doc: &Document) {
         for snap in self.past.iter_mut().chain(self.future.iter_mut()) {
             for sb in &mut snap.blocks {
-                if let SavedBlock::Origin(ix) = *sb {
-                    *sb = SavedBlock::Owned(Arc::new(SavedBlock::Origin(ix).to_entry(old_doc)));
+                if matches!(sb, SavedBlock::Origin(_)) {
+                    sb.make_owned_mut(old_doc);
                 }
             }
         }
@@ -282,12 +205,7 @@ impl UndoLog {
         }
         let mut st = self.shadow.borrow_mut();
         let cur = Self::ensure_shadow(&mut st, doc, doc_rev);
-        for (i, (s, c)) in saved.iter().zip(cur.iter()).enumerate() {
-            if !s.same_ptr(c) && !s.eq_entry(&doc.blocks[i], doc) {
-                return false;
-            }
-        }
-        true
+        saved.iter().zip(cur).all(|(s, c)| s.same_version(c, doc))
     }
 
     pub(crate) fn same_blocks_live(&self, saved: &[SavedBlock], doc: &Document) -> bool {
@@ -338,43 +256,29 @@ impl UndoLog {
         let old_len = doc.blocks.len();
         let st = self.shadow.borrow();
         let cur_len_ok = trust_shadow && st.0 == Some(doc_rev) && st.1.len() == old_len;
-        let lo = if cur_len_ok {
-            st.1.iter()
-                .zip(target.iter())
-                .enumerate()
-                .take_while(|(i, (c, t))| c.same_ptr(t) || t.eq_entry(&doc.blocks[*i], doc))
-                .count()
-        } else {
-            doc.blocks
-                .iter()
-                .zip(target.iter())
-                .take_while(|(e, t)| t.eq_entry(e, doc))
-                .count()
+        let same = |oi: usize, ti: usize| {
+            if cur_len_ok {
+                target[ti].same_version(&st.1[oi], doc)
+            } else {
+                target[ti].eq_entry(&doc.blocks[oi], doc)
+            }
         };
-        let room = old_len.min(target.len()) - lo;
-        let tail = if cur_len_ok {
-            (0..room)
-                .take_while(|&k| {
-                    let oi = old_len - 1 - k;
-                    let ti = target.len() - 1 - k;
-                    st.1[oi].same_ptr(&target[ti]) || target[ti].eq_entry(&doc.blocks[oi], doc)
-                })
-                .count()
-        } else {
-            (0..room)
-                .take_while(|&k| {
-                    let oi = old_len - 1 - k;
-                    let ti = target.len() - 1 - k;
-                    target[ti].eq_entry(&doc.blocks[oi], doc)
-                })
-                .count()
-        };
+        let common = old_len.min(target.len());
+        let lo = (0..common).take_while(|&i| same(i, i)).count();
+        let tail = (0..common - lo)
+            .take_while(|&k| same(old_len - 1 - k, target.len() - 1 - k))
+            .count();
         let old_hi = old_len - tail;
         let new_hi = target.len() - tail;
         let replacement: Vec<marklore_core::Entry> = target[lo..new_hi]
             .iter()
             .map(|sb| sb.to_entry(doc))
             .collect();
+        if trust_shadow {
+            doc.restoring_blocks(lo..old_hi, target[lo..new_hi].to_vec());
+        } else {
+            doc.clear_block_edit();
+        }
         doc.blocks.splice(lo..old_hi, replacement);
         (lo, old_hi, new_hi)
     }
@@ -525,7 +429,7 @@ impl UndoLog {
                     doc.slot_node(*ix),
                     Some(Block::Raw { source, kind: RawKind::FrontMatter }) if source == old_fm
                 ),
-                SavedBlock::Owned(e) => matches!(
+                SavedBlock::Owned(e, _) => matches!(
                     &e.block,
                     Block::Raw { source, kind: RawKind::FrontMatter } if source == old_fm
                 ),
@@ -545,7 +449,7 @@ impl UndoLog {
     pub(crate) fn drop_emptied_frontmatter_steps(&mut self, doc: &Document) {
         use marklore_core::model::{Block, RawKind};
         let emptied = |b: &SavedBlock| {
-            matches!(b, SavedBlock::Owned(e) if matches!(
+            matches!(b, SavedBlock::Owned(e, _) if matches!(
                 &e.block,
                 Block::Raw { source, kind: RawKind::FrontMatter }
                     if marklore_core::properties::frontmatter_is_blank(source)
@@ -642,7 +546,7 @@ mod tests {
         assert!(!log.same_blocks(&snap0, &doc, 2));
         let snap1 = log.snapshot_blocks(&doc, 2);
         assert!(matches!(snap1[0], SavedBlock::Origin(0)));
-        assert!(matches!(snap1[1], SavedBlock::Owned(_)));
+        assert!(matches!(snap1[1], SavedBlock::Owned(_, _)));
         assert!(matches!(snap1[2], SavedBlock::Origin(2)));
 
         // Split block 2 (simulating Enter / multi-block paste).

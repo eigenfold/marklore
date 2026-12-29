@@ -885,6 +885,13 @@ pub(crate) fn clear_editor_diagrams(editor_id: EntityId) {
     });
 }
 
+pub(crate) fn has_editor_diagrams(editor_id: EntityId) -> bool {
+    STORE.with(|s| {
+        let s = s.borrow();
+        s.inline_zooms.keys().chain(s.inline_scrolls.keys()).any(|(ed, _)| *ed == editor_id)
+    })
+}
+
 /// The zoom of a diagram, and how far it is scrolled, go along with its block.
 pub(crate) fn move_editor_diagrams(editor_id: EntityId, moves: &marklore_core::BlockMoves) {
     fn follow<V>(kept: &mut HashMap<(EntityId, TextPath), V>, editor_id: EntityId, moves: &marklore_core::BlockMoves) {

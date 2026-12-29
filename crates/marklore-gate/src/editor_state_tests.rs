@@ -327,6 +327,169 @@ mod outside_presses {
     }
 }
 
+fn in_note(
+    text: &str, mode: crate::modes::Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext),
+) {
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = cx.add_window_view(|_, cx| {
+        Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 18, PathBuf::new(), cx)
+    });
+    vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(700.0)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+    vcx.run_until_parked();
+    test(&ed, vcx);
+}
+
+/// Exercise the transfers through the editor, including the source view's
+/// input handler and a second paste before a block with no file slot.
+#[test]
+fn block_state_follows_the_edit() {
+    use crate::editor::{Enter, Redo, Undo};
+    use crate::modes::Mode;
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::{Caret, Step, TextPath};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op { Replace, SwapText, Paste, PasteTwice, Split, Join, Source, Reload, Proposal, Folds }
+    use Op::*;
+    let top = TextPath::top;
+    let item = |i, k| TextPath { block: 0, steps: vec![Step::List(i, k)], cell: None };
+    let x = "```\nx\n```\n";
+    let pair = "```\nx\n```\n\n```\nxx\n```\n";
+    let twice = "```\nx\n```\n\n```\nx\n```\n";
+    let list = "- ab\n\n  ```\n  x\n  ```\n";
+    let split = "- a\n- b\n\n  ```\n  x\n  ```\n";
+    let blocks = |order: Vec<usize>| {
+        order.into_iter().map(|i| format!("```\n{i}\n```\n")).collect::<Vec<_>>().join("\n")
+    };
+    let forward = blocks((0..514).collect());
+    let reverse = blocks((0..514).rev().collect());
+    for (before, op, after, from, to) in [
+        (pair, Replace, "```\nxx\n```\n\n```\nxxxx\n```\n", top(1), top(1)),
+        ("> ```\n> x\n> ```\n>\n> ```\n> xx\n> ```\n", Replace,
+            "> ```\n> xx\n> ```\n>\n> ```\n> xxxx\n> ```\n",
+            TextPath { steps: vec![Step::Quote(1)], ..top(0) },
+            TextPath { steps: vec![Step::Quote(1)], ..top(0) }),
+        ("```\nxy\n```\n\n```\nyx\n```\n", SwapText, "```\nyx\n```\n\n```\nxy\n```\n", top(1), top(1)),
+        (x, Paste, twice, top(0), top(1)),
+        (x, PasteTwice, twice, top(0), top(1)),
+        ("> ```\n> x\n> ```\n", Paste, "> ```\n> x\n> ```\n>\n> ```\n> x\n> ```\n",
+            TextPath { steps: vec![Step::Quote(0)], ..top(0) },
+            TextPath { steps: vec![Step::Quote(1)], ..top(0) }),
+        (list, Split, split, item(0, 1), item(1, 1)),
+        (split, Join, "- a\n\n  b\n\n  ```\n  x\n  ```\n", item(1, 1), item(0, 2)),
+        (pair, Source, "```\nxx\n```\n\n```\nx\n```\n", top(1), top(0)),
+        (twice, Reload, "P\n\n```\nx\n```\n\n```\nx\n```\n", top(1), top(2)),
+        ("- ```\n  x\n  ```\n", Proposal, "- Intro\n\n  ```\n  x\n  ```\n", item(0, 0), item(0, 1)),
+        ("<div>\n<details><summary>A</summary>a</details>\n<details open><summary>B</summary>b</details>\n</div>\n\n```\nx\n```\n",
+            Folds,
+            "```\nx\n```\n\n<div>\n<details open><summary>B</summary>b</details>\n<details><summary>A</summary>a</details>\n</div>\n",
+            top(1), top(0)),
+        ("- A\n\n  ```\n  x\n  ```\n- B\n\n  ```\n  x\n  ```\n", Reload,
+            "- B\n\n  ```\n  x\n  ```\n- A\n\n  ```\n  x\n  ```\n", item(0, 1), item(1, 1)),
+        (forward.as_str(), Reload, reverse.as_str(), top(7), top(506)),
+    ] {
+        let initial = if matches!(op, PasteTwice) { "" } else { before };
+        in_note(initial, Mode::Edit, |ed, vcx| {
+            let check = |e: &Editor, expected: &str, at: &TextPath| {
+                let want = Document::open(expected);
+                assert_eq!(e.doc.blocks.len(), want.blocks.len(), "{op:?}");
+                let codes = |doc: &Document| {
+                    let mut out = Vec::new();
+                    let _ = marklore_core::slug::walk_blocks(doc, |p, _, _| {
+                        if let Some(code) = doc.code_at(p) {
+                            out.push((p.clone(), code.params, code.text));
+                        }
+                        None::<()>
+                    });
+                    out
+                };
+                assert_eq!(codes(&e.doc), codes(&want), "{op:?}");
+                for k in 0..want.blocks.len() {
+                    let paths = want.text_paths_in(k);
+                    assert_eq!(e.doc.text_paths_in(k), paths, "{op:?}");
+                    for p in paths {
+                        assert_eq!(e.doc.flat(&p).unwrap().text, want.flat(&p).unwrap().text, "{op:?}");
+                    }
+                }
+                assert!(e.doc.is_code(at), "{op:?} {at:?}");
+                assert!(e.is_code_open(at) && !e.is_code_wrapped(at), "{op:?} {at:?}");
+                assert_eq!(e.modes.folds.code_open.len(), 1, "{op:?}");
+                assert_eq!(e.modes.folds.code_unwrapped.len(), 1, "{op:?}");
+            };
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                if matches!(op, PasteTwice) {
+                    e.paste_text_with_mode(before, true, cx);
+                    assert!(e.doc.blocks[0].origin.is_none());
+                }
+                e.set_code_open(&from, true);
+                e.set_code_wrapped(&from, false);
+                check(e, before, &from);
+                match op {
+                    Replace | SwapText => {
+                        e.open_find_replace(w, cx);
+                        let (query, value) = if matches!(op, SwapText) {
+                            e.toggle_find_regex(w, cx);
+                            ("(.)(.)", "$2$1")
+                        } else {
+                            ("x", "xx")
+                        };
+                        e.find_input.update(cx, |input, cx| input.set_text(query, cx));
+                        e.refresh_find(true, cx);
+                        let replace = e.find.as_ref().unwrap().replace_input.clone();
+                        replace.update(cx, |input, cx| input.set_text(value, cx));
+                        e.replace_all_find(w, cx);
+                    }
+                    Paste | PasteTwice => {
+                        e.caret = Caret { path: from.clone(), at: 0 };
+                        e.block_gap = Some((from.clone(), false));
+                        e.paste_text_with_mode(x, true, cx);
+                    }
+                    Split => {
+                        e.move_to(Caret { path: item(0, 0), at: 1 }, false, cx);
+                        e.enter(&Enter, w, cx);
+                    }
+                    Join => {
+                        e.move_to(Caret { path: item(1, 0), at: 0 }, false, cx);
+                        e.delete_back(cx);
+                    }
+                    Folds => {
+                        assert!(e.doc.toggle_html_details(&top(0), 0, false));
+                        assert!(!e.doc.toggle_html_details(&top(0), 1, true));
+                        e.apply_document_text(after.into(), false, cx);
+                        let states = e.doc.html_details_overrides(&top(1));
+                        assert_eq!(states.get(&0), Some(&false));
+                        assert_eq!(states.get(&1), Some(&true));
+                    }
+                    Source => e.set_mode(Mode::Source, w, cx),
+                    Reload => e.apply_document_text(after.into(), false, cx),
+                    Proposal => e.apply_proposal_text(after.into(), cx),
+                }
+            }));
+            if matches!(op, Source) {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| {
+                    let source = ed.read(cx).modes.source.clone().unwrap();
+                    source.update(cx, |s, cx| {
+                        s.select_all_text(cx);
+                        s.replace_text_in_range(None, after, w, cx);
+                    });
+                });
+                vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+            }
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                check(e, after, &to);
+                if matches!(op, Replace | SwapText | Paste | PasteTwice | Split | Join) {
+                    e.undo(&Undo, w, cx);
+                    check(e, before, &from);
+                    e.redo(&Redo, w, cx);
+                    check(e, after, &to);
+                }
+            }));
+        });
+    }
+}
+
 mod drag {
     use super::*;
     use crate::modes::Mode;
@@ -338,17 +501,6 @@ mod drag {
 
     fn with_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut Window, &mut App)) {
         in_note(text, mode, |ed, vcx| vcx.update(|w, cx| test(ed, w, cx)));
-    }
-
-    fn in_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext)) {
-        let mut cx = gpui::TestAppContext::single();
-        let (ed, vcx) = cx.add_window_view(|_, cx| {
-            Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 18, PathBuf::new(), cx)
-        });
-        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
-        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
-        vcx.run_until_parked();
-        test(&ed, vcx);
     }
 
     fn position(ed: &Editor, path: &TextPath, at: usize) -> Point<Pixels> {

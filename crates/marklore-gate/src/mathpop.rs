@@ -528,7 +528,7 @@ impl Editor {
                         .blocks
                         .iter()
                         .zip(&before.blocks)
-                        .all(|(a, b)| a.same_ptr(b) || b.eq_entry(&a.to_entry(&self.doc), &self.doc))
+                        .all(|(a, b)| a.same_version(b, &self.doc))
             });
             if !dup {
                 self.push_undo(before);

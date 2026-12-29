@@ -60,6 +60,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 
 ## Invariants
 
+- **Block identity.** `doc::BlockMoves` carries view state through edits. An edit's known moves and surviving snapshot identities take precedence over content. Only a fresh parse or unknown siblings use equality in occurrence order, without a size cutoff. Compare children once per pair and only on demand.
 - **Versioned derived data.** Layouts, hit maps, rename plans and caches carry the revision or epoch they were built from and are checked against the live one before use; stale ones are rebuilt or dropped, never applied to newer text. (review)
 - **No reentrancy.** A callback never re-enters the entity that is calling it; defer with `window.defer` / `cx.defer`. (review)
 - **Check, then act on the same object.** File identity is checked at the write, not only in planning. (review)

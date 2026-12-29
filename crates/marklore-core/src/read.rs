@@ -1326,12 +1326,7 @@ fn read_block_into(
                 let to = trim_breaks(text, start, range.end.min(text.len()));
                 let outer = &text[start..to];
                 let places = crate::quote::quote_places(outer, &source, start);
-                let map_span = |r: Range<usize>| -> Range<usize> {
-                    let s = places.get(r.start).copied().unwrap_or(start);
-                    let e_ix = r.end.max(r.start + 1).saturating_sub(1);
-                    let e = places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
-                    s..e
-                };
+                let map_span = |r| crate::quote::quote_range(&places, r).unwrap_or(start..start);
                 let raw_tags: Vec<Range<usize>> = crate::rawview::raw_texts_cached(RawKind::Html, &source)
                     .fold_tags()
                     .iter()

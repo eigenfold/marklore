@@ -5,6 +5,13 @@
 
 pub use crate::htmlmark::HtmlMark;
 
+// Fold equality ignores its transient view state. Hash only the authored tags.
+impl std::hash::Hash for crate::details::Fold {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&(&self.head, &self.tail, &self.close, self.open), state);
+    }
+}
+
 /// Inline formatting carried by a run of text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Marks {
@@ -61,7 +68,7 @@ impl LinkRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Inline {
     Text { text: String, marks: Marks },
     /// An inline formula: one unit for caret and selection (L6).
@@ -84,7 +91,7 @@ pub enum Inline {
     HardBreak,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ListItem {
     /// `Some(checked)` for a task item.
     pub task: Option<bool>,
@@ -99,7 +106,7 @@ impl ListItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Block {
     Paragraph(Vec<Inline>),
     Heading { level: u8, content: Vec<Inline> },
@@ -123,7 +130,7 @@ pub enum Block {
 }
 
 /// One column in a `<div class="columns">` container (`columns.rs`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ColumnBlock {
     pub width: Option<String>,
     pub blocks: Vec<Block>,

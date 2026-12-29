@@ -506,10 +506,16 @@ impl Editor {
     /// in either text reads like it: a twin may have come to its place.
     pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
         let mut old = std::mem::replace(&mut self.doc, doc);
-        let moves = marklore_core::BlockMoves::between_docs(&old.blocks, &self.doc.blocks)
-            .with_ref_defs(old.ref_defs_arc().clone(), self.doc.ref_defs_arc().clone());
-        self.doc.adopt_html_details(&mut old, &moves);
-        self.move_block_states(&moves);
+        let folds = &self.modes.folds;
+        if !folds.code_open.is_empty() || !folds.code_unwrapped.is_empty()
+            || folds.owner_id().is_some_and(crate::diagram_view::has_editor_diagrams)
+            || old.has_block_state()
+        {
+            let shadow = self.undo.snapshot_blocks(&old, self.doc_rev());
+            let moves = marklore_core::BlockMoves::between_docs(&old, &self.doc, &shadow);
+            self.doc.adopt_html_details(&mut old, &moves);
+            self.move_block_states(&moves);
+        }
         self.drop_stray_gap();
         if let Some((_, source, _)) = &self.img_edit.selected_id
             && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)
