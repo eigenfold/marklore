@@ -221,7 +221,8 @@ mod suite {
         assert_eq!(drop("\u{feff}1. [a](a.md)\r\n2. [b](b.md)\r\n", "New page (2).md", "a.md", After),
             Some("\u{feff}1. [a](a.md)\r\n2. [New page (2)](New%20page%20%282%29.md)\r\n2. [b](b.md)\r\n".into()));
         assert_eq!(drop("1. [a](a.md)\n2. [b](b.md)\n", "b.md", "a.md", Into),
-            Some("1. [a](a.md)\n   2. [b](b.md)\n".into()));
+            // Directly under text a list has to begin with 1, or it is no list.
+            Some("1. [a](a.md)\n   1. [b](b.md)\n".into()));
     }
 
     #[test]

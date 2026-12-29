@@ -2229,8 +2229,9 @@ mod tests {
         assert_eq!(rows.len(), 31);
         assert!(rows[..30].iter().all(|r| matches!(r.kind, Kind::Note(_))));
         assert_eq!(rows[30].kind, Kind::Group);
-        // Root `F` and child `Sub` are each listed at most once through `Listings`.
-        assert!(treeops::take_folder_reads() <= 2);
+        // However many entries there are: `Sub` once for its own row, then `F`
+        // and `Sub` once each for all the entries together.
+        assert_eq!(treeops::take_folder_reads(), 3);
 
         // On a case-sensitive disk, two spellings differing only in case yield
         // `Kind::Ambiguous` rather than `Kind::Missing`.
