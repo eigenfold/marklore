@@ -375,26 +375,6 @@ pub fn blocks(column: &Column) -> Vec<Block> {
     parse_blocks(&column.body)
 }
 
-/// Rebuild a container around its original Markdown bodies.
-pub(crate) fn write(columns: &[Column]) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("<div class=\"columns\">\n");
-    for col in columns {
-        out.push_str("<div class=\"column\"");
-        if let Some(width) = col.width {
-            let _ = write!(out, " data-width=\"{}\"", crate::imglayout::percent(width));
-        }
-        out.push_str(">\n");
-        if !col.body.is_empty() {
-            out.push_str(&col.body);
-            out.push('\n');
-        }
-        out.push_str("</div>\n");
-    }
-    out.push_str("</div>");
-    out
-}
-
 /// Update the two headers while preserving everything else in the container.
 pub(crate) fn with_shares(source: &str, left: usize, shares: [f32; 2]) -> Option<String> {
     let mut scan = Scan::new(source);

@@ -1184,16 +1184,17 @@ impl Editor {
         if self.prop_card.source_open.is_some_and(|b| !self.doc.is_frontmatter(&TextPath::top(b)) || snap.caret.path != TextPath::top(b)) {
             self.close_frontmatter_source_quiet();
         }
-        if self.raw_block_open().is_none()
-            && self.editable
-            && self.block_gap.is_none()
-            && self.quote_gap.is_none()
-            && snap.node_sel.is_none()
-            && self.doc.is_local_raw_block(&snap.caret.path)
-        {
-            self.set_raw_block_open(Some(snap.caret.path.clone()));
-        } else if self.raw_block_open().as_ref().is_some_and(|p| *p != snap.caret.path) {
-            self.clear_raw_block_open();
+        if !self.is_raw_block_open(&snap.caret.path) {
+            if self.raw_block_open().is_some() {
+                self.clear_raw_block_open();
+            } else if self.editable
+                && self.block_gap.is_none()
+                && self.quote_gap.is_none()
+                && snap.node_sel.is_none()
+                && self.doc.is_local_raw_block(&snap.caret.path)
+            {
+                self.set_raw_block_open(Some(snap.caret.path.clone()));
+            }
         }
         self.caret = sanitize_caret(&self.doc, snap.caret);
         self.anchor = snap.anchor.map(|a| sanitize_caret(&self.doc, a));
@@ -1329,7 +1330,7 @@ impl Editor {
         if self.prop_card.source_open.is_some_and(|b| self.caret.path != TextPath::top(b)) {
             self.close_frontmatter_source_quiet();
         }
-        if self.raw_block_open().as_ref().is_some_and(|p| self.caret.path != *p) {
+        if self.doc.has_open_raw_block_id() && !self.is_raw_block_open(&self.caret.path) {
             self.close_raw_block_quiet();
         }
         self.sync_open_math();
@@ -2203,6 +2204,7 @@ impl Editor {
     pub(crate) fn bump_rev(&mut self) -> u64 {
         #[cfg(test)]
         assert_eq!(self.doc.duplicate_block_id(), None, "duplicate BlockId in document");
+        self.doc.sync_raw_inner();
         self.table_sorts.follow(&self.doc);
         let prev = self.doc_rev; self.doc_rev = prev.wrapping_add(1); prev
     }

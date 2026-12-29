@@ -50,7 +50,7 @@ impl Editor {
         if next_folded {
             self.clear_folded_image(cx);
         }
-        let raw_open = self.raw_block_open();
+        let raw_open = next_folded.then(|| self.raw_block_open()).flatten();
         if next_folded
             && fold_hides_focus(
                 &self.doc,
@@ -194,11 +194,9 @@ impl Editor {
     /// folded body (the browser's caret passes over what is not shown).
     pub(crate) fn shown_places_in(&self, block: usize) -> Vec<TextPath> {
         let mut v = self.doc.places_in(block);
-        if let Some(open) = self.raw_block_open()
-            && open.block == block
-            && !v.contains(&open)
-        {
-            v.push(open);
+        let top = TextPath::top(block);
+        if self.is_raw_block_open(&top) && !v.contains(&top) {
+            v.push(top);
         }
         if v.iter().any(in_fold) {
             v.retain(|p| !self.doc.is_folded_away(p));
@@ -209,11 +207,9 @@ impl Editor {
     /// The text blocks of top-level block `block` that are shown.
     pub(crate) fn shown_text_paths_in(&self, block: usize) -> Vec<TextPath> {
         let mut v = self.doc.text_paths_in(block);
-        if let Some(open) = self.raw_block_open()
-            && open.block == block
-            && !v.contains(&open)
-        {
-            v.push(open);
+        let top = TextPath::top(block);
+        if self.is_raw_block_open(&top) && !v.contains(&top) {
+            v.push(top);
         }
         if v.iter().any(in_fold) {
             v.retain(|p| !self.doc.is_folded_away(p));
@@ -222,6 +218,12 @@ impl Editor {
     }
 
     pub(crate) fn raw_block_open(&self) -> Option<TextPath> {
+        if !self.doc.has_open_raw_block_id() {
+            return None;
+        }
+        if self.is_raw_block_open(&self.caret.path) {
+            return Some(self.caret.path.clone());
+        }
         self.doc.open_raw_block()
     }
 

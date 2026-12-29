@@ -968,19 +968,10 @@ impl Document {
         if !self.is_open_raw_block(p) {
             return;
         }
-        let changed = match self.node_mut(p) {
-            Some(Block::Raw { id, kind, source: dst }) if *dst != source => {
-                let prev = std::mem::replace(dst, source);
-                Some((id.get(), *kind, prev))
-            }
-            _ => None,
-        };
-        if let Some((id, kind, old_src)) = changed {
-            let new_src = match self.node(p) {
-                Some(Block::Raw { source: s, .. }) => s.clone(),
-                _ => String::new(),
-            };
-            self.remap_html_details_for_block(id, kind, &old_src, &new_src);
+        if let Some(Block::Raw { source: dst, .. }) = self.node_mut(p)
+            && *dst != source
+        {
+            *dst = source;
         }
         self.refresh_ref_defs();
     }
@@ -1203,7 +1194,12 @@ impl Document {
             let block = crate::imglayout::html_image_line_from_inlines(&inlines, align)
                 .unwrap_or(Block::Paragraph(inlines));
             if let Some(slot) = self.node_mut(p) {
-                *slot = block;
+                match (slot, block) {
+                    (Block::Raw { source, .. }, Block::Raw { source: next, kind: RawKind::Html, .. }) => {
+                        *source = next;
+                    }
+                    (slot, block) => *slot = block,
+                }
             }
             return;
         }
@@ -3209,5 +3205,19 @@ mod tests {
         assert_eq!(doc.delete_node(&math_in_inner), Some(Landing::Node(rule_in_outer.clone())));
         assert_eq!(doc.delete_node(&rule_in_outer), Some(Landing::Caret(at(0, 1))));
         assert_eq!(doc.save(), "A\n");
+    }
+
+    #[test]
+    fn set_flat_on_html_image_line_keeps_its_block_id() {
+        let mut doc = Document::open("<p align=\"center\"><img src=\"a.png\" alt=\"A\"></p>\n");
+        let p = TextPath::top(0);
+        let before_id = doc.node(&p).and_then(Block::id);
+        assert!(before_id.is_some());
+        let mut flat = doc.flat(&p).unwrap();
+        let at = flat.text.len();
+        flat.splice(at, at, &Flat::object_piece(Inline::Raw { source: "![B](b.png)".into() }, None, Vec::new()));
+        doc.set_flat(&p, &flat);
+        assert_eq!(doc.node(&p).and_then(Block::id), before_id);
+        assert_eq!(doc.duplicate_block_id(), None);
     }
 }
