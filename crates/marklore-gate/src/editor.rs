@@ -292,7 +292,6 @@ pub struct Editor {
     pending_index_scroll: Option<crate::history::NavAnchor>,
     pub(crate) footnotes: std::sync::Arc<marklore_core::footnotes::FootnoteIndex>,
     pub(crate) footnotes_rev: u64,
-    pub(crate) raw_block_open: Option<TextPath>,
     sel_edge: crate::quoteedit::SelEdge,
     pub(crate) footnote_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub(crate) index_view: Option<crate::indexview::IndexViewState>,
@@ -549,7 +548,6 @@ impl Editor {
             ai_marks: Default::default(),
             footnotes,
             footnotes_rev: 1,
-            raw_block_open: None,
             sel_edge: Default::default(),
             footnote_bounds: Default::default(),
             index_view: initial_index_view,
@@ -659,7 +657,7 @@ impl Editor {
         }
         let (new_doc, next_diff) = self.open_reader_doc(text);
         self.diff_offsets = next_diff;
-        let old_open = self.raw_block_open.clone();
+        let old_open = self.raw_block_open();
         let mut old = self.replace_doc(new_doc);
         let new = &self.doc.blocks;
         let lo = old
@@ -682,7 +680,7 @@ impl Editor {
         if !self.editable {
             self.clear_raw_block_open();
         } else if old_open.as_ref() == Some(&self.caret.path)
-            && let Some(new_open) = self.raw_block_open.clone()
+            && let Some(new_open) = self.raw_block_open()
         {
             self.caret.path = new_open;
         }
@@ -1156,7 +1154,6 @@ impl Editor {
         if !edit(&mut self.doc) {
             return false;
         }
-        self.doc.edited_in_place();
         self.undo.isolated(snap);
         self.edited_span(lo, hi, cx);
         true
@@ -1171,8 +1168,7 @@ impl Editor {
         if self.composition_before.is_none() {
             self.mark_dirty();
         }
-        // Move states (including `raw_block_open` and `html_details_open`) using the exact span
-        // before sanitizing the caret or settling the open raw block editor.
+        // Keep `raw_block_open` aligned before sanitizing the caret or settling.
         self.blocks_edited(lo, old_hi, new_hi);
         self.picked_inline = false;
         self.marked = None;
@@ -1188,7 +1184,7 @@ impl Editor {
         if self.prop_card.source_open.is_some_and(|b| !self.doc.is_frontmatter(&TextPath::top(b)) || snap.caret.path != TextPath::top(b)) {
             self.close_frontmatter_source_quiet();
         }
-        if self.raw_block_open.is_none()
+        if self.raw_block_open().is_none()
             && self.editable
             && self.block_gap.is_none()
             && self.quote_gap.is_none()
@@ -1196,7 +1192,7 @@ impl Editor {
             && self.doc.is_local_raw_block(&snap.caret.path)
         {
             self.set_raw_block_open(Some(snap.caret.path.clone()));
-        } else if self.raw_block_open.as_ref().is_some_and(|p| *p != snap.caret.path) {
+        } else if self.raw_block_open().as_ref().is_some_and(|p| *p != snap.caret.path) {
             self.clear_raw_block_open();
         }
         self.caret = sanitize_caret(&self.doc, snap.caret);
@@ -1333,7 +1329,7 @@ impl Editor {
         if self.prop_card.source_open.is_some_and(|b| self.caret.path != TextPath::top(b)) {
             self.close_frontmatter_source_quiet();
         }
-        if self.raw_block_open.as_ref().is_some_and(|p| self.caret.path != *p) {
+        if self.raw_block_open().as_ref().is_some_and(|p| self.caret.path != *p) {
             self.close_raw_block_quiet();
         }
         self.sync_open_math();
@@ -1989,7 +1985,7 @@ impl Editor {
         }
         // In a source opened in place (its own editor in Electron): its text.
         let block = self.caret.path.block;
-        if self.prop_card.source_open == Some(block) || self.raw_block_open.as_ref() == Some(&self.caret.path) || self.is_math_open(&self.caret.path) || self.is_diagram_open(&self.caret.path) {
+        if self.prop_card.source_open == Some(block) || self.is_raw_block_open(&self.caret.path) || self.is_math_open(&self.caret.path) || self.is_diagram_open(&self.caret.path) {
             let len = self.flat().text.len();
             self.move_to(Caret { path: self.caret.path.clone(), at: 0 }, false, cx);
             self.move_to(Caret { path: self.caret.path.clone(), at: len }, true, cx);
@@ -2163,6 +2159,8 @@ impl Editor {
     pub(crate) fn refresh_dirty(&mut self, live: &str) { self.dirty = self.baseline.differs(live); }
     /// Next `doc_rev`, returning the previous one; undo and redo do not follow (see `bump_rev_keep_redo`).
     pub(crate) fn bump_rev(&mut self) -> u64 {
+        #[cfg(test)]
+        assert_eq!(self.doc.duplicate_block_id(), None, "duplicate BlockId in document");
         self.table_sorts.follow(&self.doc);
         let prev = self.doc_rev; self.doc_rev = prev.wrapping_add(1); prev
     }
@@ -2272,7 +2270,7 @@ impl Editor {
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();
         let (next_doc, next_diff) = self.open_reader_doc(&text);
-        let old_open = self.raw_block_open.clone();
+        let old_open = self.raw_block_open();
         let mut old_doc = self.replace_doc(next_doc);
         // The place beside a block holds as long as that very block is there.
         let gap = self.gap_at_caret().filter(|(p, _)| old_doc.node(p) == self.doc.node(p));
@@ -2308,7 +2306,7 @@ impl Editor {
         self.stop_scrolling();
         if gap.is_none() {
             if old_open.as_ref() == Some(&self.caret.path)
-                && let Some(new_open) = self.raw_block_open.clone()
+                && let Some(new_open) = self.raw_block_open()
             {
                 self.caret.path = new_open;
             }

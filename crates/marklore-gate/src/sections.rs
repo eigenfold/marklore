@@ -122,7 +122,7 @@ impl BlockShape {
             Block::Quote(_) => Self::Quote,
             Block::Details { .. } => Self::Details,
             Block::Columns(_) => Self::RawHtmlColumns,
-            Block::Raw { kind, source } => match kind {
+            Block::Raw { kind, source, .. } => match kind {
                 RawKind::Table => Self::RawTable,
                 RawKind::Code => Self::RawCode,
                 RawKind::Quote => Self::RawQuote,
@@ -911,7 +911,7 @@ fn estimate_block_body(
             }
             if stacked { heights.into_iter().sum::<f32>() } else { heights.into_iter().fold(0.0f32, f32::max) }.max(font_px * line_height)
         }
-        Block::Raw { kind, source } => match kind {
+        Block::Raw { kind, source, .. } => match kind {
             RawKind::FrontMatter => 40.0,
             RawKind::Rule => font_px * 1.5,
             RawKind::Code => {
@@ -1054,13 +1054,13 @@ mod tests {
             code_src.push_str(&format!("let x_{i} = {i};\n"));
         }
         code_src.push_str("```");
-        let code = Block::Raw { kind: RawKind::Code, source: code_src };
+        let code = Block::raw(code_src, RawKind::Code);
 
         let mut table_src = String::from("| A | B |\n| :--- | :--- |\n");
         for i in 0..12 {
             table_src.push_str(&format!("| r{i} | v{i} |\n"));
         }
-        let table = Block::Raw { kind: RawKind::Table, source: table_src };
+        let table = Block::raw(table_src, RawKind::Table);
         let math = Block::MathDisplay {
             tex: "a = b \\\\ c = d \\\\ e = f".to_string(),
         };
@@ -1072,6 +1072,7 @@ mod tests {
         };
         let folded = Block::Details {
             fold: Fold {
+                id: marklore_core::BlockId::new(),
                 head: "<details><summary>".into(),
                 tail: "</summary>".into(),
                 close: "</details>".into(),
@@ -1082,6 +1083,7 @@ mod tests {
         };
         let open = Block::Details {
             fold: Fold {
+                id: marklore_core::BlockId::new(),
                 head: "<details open><summary>".into(),
                 tail: "</summary>".into(),
                 close: "</details>".into(),
@@ -1201,10 +1203,7 @@ mod tests {
         assert!(!ch.is_empty());
 
         // 3. Last body block -> Rule at end of top-level section (its own margins).
-        doc.blocks[4].block = Block::Raw {
-            source: "---".to_string(),
-            kind: RawKind::Rule,
-        };
+        doc.blocks[4].block = Block::raw("---", RawKind::Rule);
         let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 4, old_hi: 5, new_hi: 5, rev: 4 }), 3, 4);
         assert!(!ch.is_empty());
 
@@ -1223,29 +1222,26 @@ mod tests {
         let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 3, old_hi: 4, new_hi: 4, rev: 6 }), 5, 6);
 
         // 6. Anchor toggle.
-        doc.blocks[2].block = Block::Raw {
-            source: "<a id=\"x\"></a>".to_string(),
-            kind: RawKind::Html,
-        };
+        doc.blocks[2].block = Block::raw("<a id=\"x\"></a>", RawKind::Html);
         let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 7 }), 6, 7);
 
         // 7. Splice body blocks (Enter split + 20-block paste) inside section and at EOF.
         doc.blocks[2].block = para("Normal");
         let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 8 }), 7, 8);
-        doc.blocks.splice(2..3, (0..21).map(|k| marklore_core::Entry { block: para(&format!("P{k}")), origin: None }));
+        doc.blocks.splice(2..3, (0..21).map(|k| marklore_core::Entry::new(para(&format!("P{k}")), None)));
         let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 23, rev: 9 }), 8, 9);
         assert!(ch.is_empty());
         let last_ix = doc.blocks.len() - 1;
         doc.blocks.splice(last_ix..last_ix + 1, [
-            marklore_core::Entry { block: para("Last A"), origin: None },
-            marklore_core::Entry { block: para("Last B"), origin: None },
+            marklore_core::Entry::new(para("Last A"), None),
+            marklore_core::Entry::new(para("Last B"), None),
         ]);
         let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: last_ix, old_hi: last_ix + 1, new_hi: last_ix + 2, rev: 10 }), 9, 10);
         assert_eq!(ch, vec![last_ix]);
         let end_ix = doc.blocks.len() - 1;
         doc.blocks.splice(end_ix..end_ix + 1, [
-            marklore_core::Entry { block: para("Last B1"), origin: None },
-            marklore_core::Entry { block: para("Last B2"), origin: None },
+            marklore_core::Entry::new(para("Last B1"), None),
+            marklore_core::Entry::new(para("Last B2"), None),
         ]);
         let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: end_ix, old_hi: end_ix + 1, new_hi: end_ix + 2, rev: 11 }), 10, 11);
         assert!(ch.is_empty());

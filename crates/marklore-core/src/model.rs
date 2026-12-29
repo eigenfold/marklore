@@ -3,7 +3,46 @@
 //! untouched block compares equal to the block as it was read, which is how
 //! saving knows to write its original bytes (L2).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 pub use crate::htmlmark::HtmlMark;
+
+/// Process-unique identity of a live block (`Entry`, `Block::Raw`, or `Block::Details`).
+/// Never written to a note; used as a map key so reader state travels with its block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockId(u64);
+
+impl BlockId {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Wrapper that carries a [`BlockId`] on a tree node while remaining invisible
+/// to structural `PartialEq` and `Hash` (so derives on `Block` ignore it).
+#[derive(Debug, Clone, Copy, Eq)]
+pub struct TransientId(pub BlockId);
+
+impl TransientId {
+    pub fn new() -> Self {
+        Self(BlockId::new())
+    }
+
+    pub fn get(self) -> BlockId {
+        self.0
+    }
+}
+
+impl PartialEq for TransientId {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::hash::Hash for TransientId {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
 
 // Fold equality ignores its transient view state. Hash only the authored tags.
 impl std::hash::Hash for crate::details::Fold {
@@ -126,7 +165,7 @@ pub enum Block {
     Columns(Vec<ColumnBlock>),
     /// Anything the prototype does not edit (tables, code, HTML,
     /// front matter, rules, deep quotes): kept byte for byte and shown as source.
-    Raw { source: String, kind: RawKind },
+    Raw { id: TransientId, source: String, kind: RawKind },
 }
 
 /// One column in a `<div class="columns">` container (`columns.rs`).
@@ -168,6 +207,60 @@ impl Inline {
 impl Block {
     pub fn empty_paragraph() -> Block {
         Block::Paragraph(Vec::new())
+    }
+
+    pub fn raw(source: impl Into<String>, kind: RawKind) -> Block {
+        Block::Raw { id: TransientId::new(), source: source.into(), kind }
+    }
+
+    pub fn raw_with_id(id: BlockId, source: impl Into<String>, kind: RawKind) -> Block {
+        Block::Raw { id: TransientId(id), source: source.into(), kind }
+    }
+
+    pub fn id(&self) -> Option<BlockId> {
+        match self {
+            Block::Raw { id, .. } => Some(id.0),
+            Block::Details { fold, .. } => Some(fold.id),
+            _ => None,
+        }
+    }
+
+    pub fn refresh_ids(&mut self) {
+        match self {
+            Block::Raw { id, .. } => *id = TransientId::new(),
+            Block::Details { fold, children } => {
+                fold.id = BlockId::new();
+                for child in children {
+                    child.refresh_ids();
+                }
+            }
+            Block::Quote(children) => {
+                for child in children {
+                    child.refresh_ids();
+                }
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    for child in &mut item.blocks {
+                        child.refresh_ids();
+                    }
+                }
+            }
+            Block::Columns(cols) => {
+                for col in cols {
+                    for child in &mut col.blocks {
+                        child.refresh_ids();
+                    }
+                }
+            }
+            Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. } => {}
+        }
+    }
+
+    pub fn clone_fresh(&self) -> Block {
+        let mut copy = self.clone();
+        copy.refresh_ids();
+        copy
     }
 }
 

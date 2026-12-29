@@ -1493,7 +1493,7 @@ pub fn wrapper_aligns<'a>(blocks: impl Iterator<Item = &'a Block> + Clone, inher
     blocks
         .map(|block| {
             let align = stack.last().map_or(inherited, |(_, a)| *a);
-            if let Block::Raw { kind: RawKind::Html, source } = block {
+            if let Block::Raw { kind: RawKind::Html, source, .. } = block {
                 advance_html_wrapper_stack(source, &mut stack, inherited);
             }
             align
@@ -1582,7 +1582,7 @@ fn table_view_to_block(tv: TableView) -> Block {
         rows.push(row.into_iter().zip(&tv.align).map(|(c, &a)| to_cell(c, a, false)).collect());
     }
     let table = crate::table::Table { padded: false, rows };
-    Block::Raw { source: crate::table::write_table(None, &table), kind: RawKind::Table }
+    Block::raw(crate::table::write_table(None, &table), RawKind::Table)
 }
 
 struct Conv<'a> {
@@ -1727,7 +1727,7 @@ impl<'a> Conv<'a> {
     /// The block element `name`, its start tag read.
     fn block(&mut self, name: &str, self_close: bool, attrs: &[(String, String)], out: &mut Vec<Block>) -> Option<()> {
         match name {
-            "hr" => out.push(Block::Raw { source: "---".into(), kind: RawKind::Rule }),
+            "hr" => out.push(Block::raw("---", RawKind::Rule)),
             // A closed tag alone is a fold with nothing in it, as in `HtmlParser`.
             "details" => {
                 if let Some(span) = self.spans.get(self.pos - 1) {
@@ -1845,7 +1845,7 @@ impl<'a> Conv<'a> {
         let text = text.strip_suffix('\n').unwrap_or(text);
         let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
         let fence = "`".repeat((longest + 1).max(3));
-        Block::Raw { source: format!("{fence}{lang}\n{text}\n{fence}"), kind: RawKind::Code }
+        Block::raw(format!("{fence}{lang}\n{text}\n{fence}"), RawKind::Code)
     }
 
     /// A table, its start tag read: kept as its own HTML, drawn as a table.
@@ -1864,7 +1864,7 @@ impl<'a> Conv<'a> {
                     if self.clipboard {
                         return Some(table_view_to_block(tv));
                     }
-                    return Some(Block::Raw { source: source.to_string(), kind: RawKind::Html });
+                    return Some(Block::raw(source, RawKind::Html));
                 }
                 _ => {}
             }
@@ -2321,7 +2321,7 @@ impl TextWalk {
                 }
             }
             Block::MathDisplay { tex } => self.text(Flat::from_code(tex), HtmlSlotKind::Math, None, true),
-            Block::Raw { kind, source } => {
+            Block::Raw { kind, source, .. } => {
                 if *kind == RawKind::Html
                     && let Some((images, _)) = crate::imglayout::html_image_line_inlines(source)
                 {
@@ -2640,7 +2640,7 @@ mod tests {
         assert!(matches!(&b[1], Block::List { start: Some(3), items, .. } if items.len() == 2));
         assert!(matches!(&b[2], Block::Quote(q) if q.len() == 1));
         assert!(matches!(&b[3], Block::Raw { kind: RawKind::Rule, .. }));
-        assert_eq!(b[4], Block::Raw { source: "````rs\na < b\n```\n````".into(), kind: RawKind::Code });
+        assert_eq!(b[4], Block::raw("````rs\na < b\n```\n````", RawKind::Code));
         // Figures: the image, then its caption; entities decoded in text and attributes.
         let b = html_blocks("<figure><img src=\"a.png\" alt=\"Area &copy;\"><figcaption>Area &copy;&#x1F600;</figcaption></figure>");
         assert!(matches!(&b[0], Block::Paragraph(p) if matches!(&p[..], [Inline::Raw { source }]
@@ -2679,7 +2679,7 @@ mod tests {
         fn tables(blocks: &[Block], out: &mut Vec<String>) {
             for b in blocks {
                 match b {
-                    Block::Raw { kind: RawKind::Table, source } => out.push(source.clone()),
+                    Block::Raw { kind: RawKind::Table, source, .. } => out.push(source.clone()),
                     Block::Quote(c) | Block::Details { children: c, .. } => tables(c, out),
                     Block::List { items, .. } => items.iter().for_each(|i| tables(&i.blocks, out)),
                     _ => {}
@@ -2737,7 +2737,7 @@ mod tests {
         let kinds: Vec<_> = blocks
             .iter()
             .filter_map(|b| match b {
-                Block::Raw { kind, source } => Some((*kind, parse(*kind, source))),
+                Block::Raw { kind, source, .. } => Some((*kind, parse(*kind, source))),
                 _ => None,
             })
             .collect();
@@ -2759,7 +2759,7 @@ mod tests {
         assert_eq!(crate::write::write_block(&b[0]), "plain and [link](https://example.com)");
 
         let b = parse_clipboard_html("<table><tr><th>H</th></tr><tr><td><b>v</b></td></tr></table>").unwrap();
-        assert!(matches!(&b[0], Block::Raw { kind: RawKind::Table, source } if source.contains("| H |") && source.contains("| **v** |")));
+        assert!(matches!(&b[0], Block::Raw { kind: RawKind::Table, source, .. } if source.contains("| H |") && source.contains("| **v** |")));
     }
 
     #[test]

@@ -493,7 +493,7 @@ pub(super) fn open_diagram_viewer(ed: &mut Editor, path: &TextPath, window: &mut
         &ed.style,
         effective_card_width(
             px(col),
-            measured_card_width(cx.entity_id(), path).or_else(|| Some(ed.live_column_width(px(col)))),
+            ed.doc.node(path).and_then(Block::id).and_then(|id| measured_card_width(cx.entity_id(), id)).or_else(|| Some(ed.live_column_width(px(col)))),
         ),
     );
     if let Some(compiled) = lookup_any_compiled(source, font_px, inner_w) {

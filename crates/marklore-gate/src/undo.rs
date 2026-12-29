@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use marklore_core::cell::CellRect;
-use marklore_core::doc::{BlockMoves, Document};
+use marklore_core::doc::Document;
 use marklore_core::edit::{Caret, TextPath};
 
 pub(crate) use marklore_core::doc::BlockSnapshot as SavedBlock;
@@ -98,31 +98,31 @@ impl UndoLog {
         st.0 = Some(doc_rev);
     }
 
-    /// Blocks `lo..old_hi` of the note became `lo..new_hi`. Gives where each block stands now.
-    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) -> BlockMoves {
+    /// Blocks `lo..old_hi` of the note became `lo..new_hi`.
+    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
         let len_ok = lo <= old_hi
             && old_hi <= st.1.len()
             && new_hi >= lo
             && st.1.len() - (old_hi - lo) + (new_hi - lo) == doc.blocks.len()
             && new_hi <= doc.blocks.len();
-        let new = doc.blocks.get(lo..new_hi).unwrap_or_default();
         if st.0.is_some() && len_ok {
-            let (moves, next) = BlockMoves::for_edit(doc, lo, &st.1[lo..old_hi], new);
+            let next: Vec<_> = doc.blocks[lo..new_hi]
+                .iter()
+                .map(|e| SavedBlock::from_entry(e, doc))
+                .collect();
             st.1.splice(lo..old_hi, next);
             st.0 = Some(doc_rev);
-            moves
         } else {
             st.0 = None;
             st.1.clear();
-            BlockMoves::missing(doc, lo, old_hi.saturating_sub(lo), new.len())
         }
     }
 
     pub(crate) fn sync_block(&self, doc: &Document, k: usize, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
         if st.0.is_some() && st.1.len() == doc.blocks.len() && k < st.1.len() {
-            st.1[k] = st.1[k].updated(&doc.blocks[k]);
+            st.1[k] = SavedBlock::from_entry(&doc.blocks[k], doc);
             st.0 = Some(doc_rev);
         } else {
             st.0 = None;
@@ -270,14 +270,12 @@ impl UndoLog {
             .count();
         let old_hi = old_len - tail;
         let new_hi = target.len() - tail;
-        let replacement: Vec<marklore_core::Entry> = target[lo..new_hi]
+        let mut replacement: Vec<marklore_core::Entry> = target[lo..new_hi]
             .iter()
             .map(|sb| sb.to_entry(doc))
             .collect();
         if trust_shadow {
-            doc.restoring_blocks(lo..old_hi, target[lo..new_hi].to_vec());
-        } else {
-            doc.clear_block_edit();
+            Document::preserve_live_folds(&doc.blocks[lo..old_hi], &mut replacement);
         }
         doc.blocks.splice(lo..old_hi, replacement);
         (lo, old_hi, new_hi)
@@ -427,11 +425,11 @@ impl UndoLog {
             let matches_old = match sb {
                 SavedBlock::Origin(ix) => matches!(
                     doc.slot_node(*ix),
-                    Some(Block::Raw { source, kind: RawKind::FrontMatter }) if source == old_fm
+                    Some(Block::Raw { source, kind: RawKind::FrontMatter, .. }) if source == old_fm
                 ),
-                SavedBlock::Owned(e, _) => matches!(
+                SavedBlock::Owned(e) => matches!(
                     &e.block,
-                    Block::Raw { source, kind: RawKind::FrontMatter } if source == old_fm
+                    Block::Raw { source, kind: RawKind::FrontMatter, .. } if source == old_fm
                 ),
             };
             if matches_old {
@@ -449,9 +447,9 @@ impl UndoLog {
     pub(crate) fn drop_emptied_frontmatter_steps(&mut self, doc: &Document) {
         use marklore_core::model::{Block, RawKind};
         let emptied = |b: &SavedBlock| {
-            matches!(b, SavedBlock::Owned(e, _) if matches!(
+            matches!(b, SavedBlock::Owned(e) if matches!(
                 &e.block,
-                Block::Raw { source, kind: RawKind::FrontMatter }
+                Block::Raw { source, kind: RawKind::FrontMatter, .. }
                     if marklore_core::properties::frontmatter_is_blank(source)
             ))
         };
@@ -546,13 +544,13 @@ mod tests {
         assert!(!log.same_blocks(&snap0, &doc, 2));
         let snap1 = log.snapshot_blocks(&doc, 2);
         assert!(matches!(snap1[0], SavedBlock::Origin(0)));
-        assert!(matches!(snap1[1], SavedBlock::Owned(_, _)));
+        assert!(matches!(snap1[1], SavedBlock::Owned(_)));
         assert!(matches!(snap1[2], SavedBlock::Origin(2)));
 
         // Split block 2 (simulating Enter / multi-block paste).
         doc.blocks.splice(2..3, [
-            marklore_core::Entry { block: marklore_core::Block::empty_paragraph(), origin: None },
-            marklore_core::Entry { block: marklore_core::Block::empty_paragraph(), origin: None },
+            marklore_core::Entry::new(marklore_core::Block::empty_paragraph(), None),
+            marklore_core::Entry::new(marklore_core::Block::empty_paragraph(), None),
         ]);
         log.sync_span(&doc, 2, 3, 4, 3);
         assert_eq!(log.snapshot_blocks(&doc, 3).len(), doc.blocks.len());

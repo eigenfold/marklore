@@ -504,18 +504,9 @@ impl Editor {
     /// Puts `doc` in place of the whole note and gives the old one back. Which image is which is
     /// known only from their source then, so the picked one stays picked only when nothing else
     /// in either text reads like it: a twin may have come to its place.
-    pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
-        let mut old = std::mem::replace(&mut self.doc, doc);
-        let folds = &self.modes.folds;
-        if !folds.code_open.is_empty() || !folds.code_unwrapped.is_empty()
-            || folds.owner_id().is_some_and(crate::diagram_view::has_editor_diagrams)
-            || old.has_block_state()
-        {
-            let shadow = self.undo.snapshot_blocks(&old, self.doc_rev());
-            let moves = marklore_core::BlockMoves::between_docs(&old, &self.doc, &shadow);
-            self.doc.adopt_html_details(&mut old, &moves);
-            self.move_block_states(&moves);
-        }
+    pub(crate) fn replace_doc(&mut self, mut doc: marklore_core::Document) -> marklore_core::Document {
+        doc.adopt_from(&mut self.doc);
+        let old = std::mem::replace(&mut self.doc, doc);
         self.drop_stray_gap();
         if let Some((_, source, _)) = &self.img_edit.selected_id
             && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)

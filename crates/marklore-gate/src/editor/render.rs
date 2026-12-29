@@ -125,11 +125,11 @@ impl BlockHost for EditorHost<'_> {
         let Self { ed, this } = *self;
         match block {
             Block::MathDisplay { tex } => ed.render_edited_math(this, path, tex),
-            Block::Raw { kind: RawKind::FrontMatter, source } if ed.prop_card.source_open == Some(path.block) => {
+            Block::Raw { kind: RawKind::FrontMatter, source, .. } if ed.prop_card.source_open == Some(path.block) => {
                 Some(ed.render_frontmatter_source(this, path, source, style))
             }
-            Block::Raw { kind: RawKind::Html | RawKind::Other, source }
-                if ed.raw_block_open.as_ref() == Some(path) && !ed.doc.is_html_image_line(path) =>
+            Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. }
+                if ed.is_raw_block_open(path) && !ed.doc.is_html_image_line(path) =>
             {
                 Some(ed.render_open_raw_block(this, path, source))
             }
@@ -232,7 +232,7 @@ impl BlockHost for EditorHost<'_> {
             || ed.doc.is_html_image_line(path);
         let core = if ((is_text_shell || columns) && !ed.node_covers(path))
             || ed.is_math_open(path)
-            || ed.raw_block_open.as_ref() == Some(path)
+            || ed.is_raw_block_open(path)
             || ed.prop_card.source_open == Some(path.block)
             || ed.is_diagram_open(path)
         {
@@ -1002,7 +1002,7 @@ impl Render for Editor {
                     e.close_find(window, cx);
                 } else if e.prop_card.source_open.is_some() {
                     e.exit_frontmatter_source(window, cx);
-                } else if e.raw_block_open.is_some() {
+                } else if e.raw_block_open().is_some() {
                     e.exit_raw_block(false, window, cx);
                 } else if e.close_diagram_escape(window, cx) {
                 } else if e.math_pop.is_some() {

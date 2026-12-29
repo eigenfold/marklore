@@ -164,13 +164,13 @@ fn parse_quote_children_inner(
                         crate::read::FoldNode::Raw(tags)
                     });
                 }
-                out.push(Block::Raw { source: text.to_string(), kind });
+                out.push(Block::raw(text, kind));
             }
             None => {
                 if want_folds {
                     let (b, mut bf) = crate::read::parse_blocks_depth_with_folds(text, next_depth);
                     if b.is_empty() {
-                        out.push(Block::Raw { source: text.to_string(), kind: RawKind::Other });
+                        out.push(Block::raw(text, RawKind::Other));
                         folds.push(crate::read::FoldNode::None);
                     } else {
                         for f in &mut bf {
@@ -182,7 +182,7 @@ fn parse_quote_children_inner(
                 } else {
                     let b = parse_blocks_depth(text, next_depth);
                     if b.is_empty() {
-                        out.push(Block::Raw { source: text.to_string(), kind: RawKind::Other });
+                        out.push(Block::raw(text, RawKind::Other));
                     } else {
                         out.extend(b);
                     }
@@ -294,7 +294,7 @@ impl PmWriter {
             }
             Block::Quote(sub) => self.render_quote(sub, escaping),
             Block::Details { fold, children } => self.render_details(fold, children, escaping),
-            Block::Raw { source, kind: RawKind::Code }
+            Block::Raw { source, kind: RawKind::Code, .. }
                 if crate::codeblock::parse(source).is_some() =>
             {
                 let cb = crate::codeblock::parse(source).unwrap();
@@ -448,8 +448,7 @@ impl Document {
     /// (`after == true`) top-level block `block` (for `leaveBlock` gap cursor typing).
     pub fn insert_paragraph_beside_quote(&mut self, block: usize, after: bool) -> Caret {
         let ix = if after { (block + 1).min(self.blocks.len()) } else { block.min(self.blocks.len()) };
-        self.note_splice(ix, 0, 1);
-        self.blocks.insert(ix, Entry { block: Block::empty_paragraph(), origin: None });
+        self.blocks.insert(ix, Entry::new(Block::empty_paragraph(), None));
         Caret { path: TextPath::top(ix), at: 0 }
     }
 

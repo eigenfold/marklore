@@ -373,7 +373,7 @@ fn is_image_inline(inline: &Inline) -> bool {
 
 fn is_image_block(block: &Block) -> bool {
     match block {
-        Block::Raw { kind: RawKind::Html, source } => {
+        Block::Raw { kind: RawKind::Html, source, .. } => {
             marklore_core::imglayout::is_html_image_line(source)
         }
         Block::Paragraph(inlines) => {
@@ -417,7 +417,7 @@ fn is_special_block(block: &Block) -> bool {
 fn is_table_or_code(block: &Block) -> bool {
     match block {
         Block::Raw { kind: RawKind::Table, .. } => true,
-        Block::Raw { kind: RawKind::Code, source } => {
+        Block::Raw { kind: RawKind::Code, source, .. } => {
             let low = source.trim_start();
             !(low.starts_with("```mermaid") || low.starts_with("~~~mermaid"))
         }

@@ -292,7 +292,7 @@ fn preshape_block(block: &Block, ctx: &PrefetchContext) {
                 }
             }
         }
-        Block::Raw { kind: RawKind::Table, source } => {
+        Block::Raw { kind: RawKind::Table, source, .. } => {
             if let RawView::Table(t) = parse_raw(RawKind::Table, source) {
                 let mut cell_style = ctx.style.clone();
                 cell_style.line_height = ctx.cfg.table_line_height();
@@ -316,7 +316,7 @@ fn preshape_block(block: &Block, ctx: &PrefetchContext) {
                 }
             }
         }
-        Block::Raw { kind: RawKind::Quote, source } => {
+        Block::Raw { kind: RawKind::Quote, source, .. } => {
             if let RawView::Quote(blocks) = parse_raw(RawKind::Quote, source) {
                 for b in &blocks {
                     if ctx.cancelled() {
@@ -326,7 +326,7 @@ fn preshape_block(block: &Block, ctx: &PrefetchContext) {
                 }
             }
         }
-        Block::Raw { kind: RawKind::Code, source } => {
+        Block::Raw { kind: RawKind::Code, source, .. } => {
             if let RawView::Code { lang, code } = parse_raw(RawKind::Code, source) {
                 preshape_code(lang.as_deref(), &code, ctx);
             }

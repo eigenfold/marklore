@@ -456,20 +456,21 @@ impl Editor {
     }
 
     /// Moves everything that holds a block index along with the note when the
-    /// front matter goes in above it or goes away (`moves`), the caret and what
-    /// is open at it too: no text edit puts them where they belong. What was in
-    /// the block that went ends; the caret goes to the first text.
-    fn shift_block_places(&mut self, moves: &marklore_core::BlockMoves) {
-        let path = |p: TextPath| moves.path(&p);
+    /// front matter goes in above it or goes away (`old_ids` are the block IDs
+    /// before the change). What was in a block that went ends; the caret goes
+    /// to the first text.
+    fn shift_block_places(&mut self, old_ids: &[marklore_core::BlockId]) {
+        let block = |b: usize| old_ids.get(b).and_then(|&id| self.doc.block_index(id));
+        let path = |p: TextPath| Some(TextPath { block: block(p.block)?, ..p });
         let caret = |c: Caret| Some(Caret { path: path(c.path)?, at: c.at });
         self.caret = caret(self.caret.clone()).unwrap_or_else(|| Caret {
             path: self.doc.first_text_path().unwrap_or(TextPath::top(0)),
             at: 0,
         });
         self.anchor = self.anchor.take().and_then(caret);
-        self.open_block = self.open_block.and_then(|b| moves.block(b));
+        self.open_block = self.open_block.and_then(block);
         self.opened = self.opened.take().and_then(|(p, r)| Some((path(p)?, r)));
-        self.quote_gap = self.quote_gap.and_then(|(b, side)| Some((moves.block(b)?, side)));
+        self.quote_gap = self.quote_gap.and_then(|(b, side)| Some((block(b)?, side)));
         self.block_gap = self.block_gap.take().and_then(|(p, side)| Some((path(p)?, side)));
         self.math_edit.open = self.math_edit.open.take().and_then(path);
         let diagram = self.drag_state_mut().diagram_open.take().and_then(path);
@@ -490,12 +491,13 @@ impl Editor {
     pub(crate) fn remove_frontmatter_block(&mut self, cx: &mut Context<Self>) {
         self.modes.note_press_change(0..self.doc.blocks.len());
         let alone = self.doc.blocks.len() == 1;
+        let old_ids: Vec<_> = self.doc.blocks.iter().map(|e| e.id).collect();
         if !self.doc.remove_frontmatter() {
             return;
         }
         self.clear_image_on_history(cx);
-        let moves = self.follow_blocks(0, 1, 0);
-        self.shift_block_places(&moves);
+        self.undo.sync_span(&self.doc, 0, 1, usize::from(alone), self.doc_rev());
+        self.shift_block_places(&old_ids);
         self.prop_card.source_open = None;
         self.prop_card.focused_target = None;
         // What is being typed for one more property becomes the first one.
@@ -527,11 +529,12 @@ impl Editor {
     }
 
     fn insert_frontmatter_and_open_inner(&mut self, yaml: &str, cx: &mut Context<Self>) -> bool {
+        let old_ids: Vec<_> = self.doc.blocks.iter().map(|e| e.id).collect();
         if !self.doc.insert_frontmatter(yaml) {
             return false;
         }
-        let moves = self.follow_blocks(0, 0, 1);
-        self.shift_block_places(&moves);
+        self.undo.sync_span(&self.doc, 0, 0, 1, self.doc_rev());
+        self.shift_block_places(&old_ids);
         self.modes.folds.changed();
         self.undo.close();
 

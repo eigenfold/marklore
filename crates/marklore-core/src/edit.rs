@@ -691,7 +691,7 @@ fn inlines_of_mut(b: &mut Block) -> Option<&mut Vec<Inline>> {
 }
 
 fn collect(block: &Block, base: &TextPath, out: &mut Vec<TextPath>) {
-    if is_text(block) || matches!(block, Block::Raw { kind: RawKind::Html, source } if crate::imglayout::is_html_image_line(source)) {
+    if is_text(block) || matches!(block, Block::Raw { kind: RawKind::Html, source, .. } if crate::imglayout::is_html_image_line(source)) {
         out.push(base.clone());
     } else if let Block::List { items, .. } = block {
         for (i, item) in items.iter().enumerate() {
@@ -725,7 +725,7 @@ fn collect(block: &Block, base: &TextPath, out: &mut Vec<TextPath>) {
 }
 
 fn first_text_in(block: &Block, base: &TextPath) -> Option<TextPath> {
-    if is_text(block) || matches!(block, Block::Raw { kind: RawKind::Html, source } if crate::imglayout::is_html_image_line(source)) {
+    if is_text(block) || matches!(block, Block::Raw { kind: RawKind::Html, source, .. } if crate::imglayout::is_html_image_line(source)) {
         return Some(base.clone());
     }
     match block {
@@ -848,11 +848,6 @@ impl Document {
     }
 
     pub(crate) fn node_mut(&mut self, p: &TextPath) -> Option<&mut Block> {
-        // The code editor writes through this path for both text and
-        // language changes. Equal siblings keep their own positions.
-        if !p.steps.is_empty() && matches!(self.node(p), Some(Block::Raw { kind: RawKind::Code, .. })) {
-            self.edited_in_place();
-        }
         block_at_mut(&mut self.blocks.get_mut(p.block)?.block, &p.steps)
     }
 
@@ -861,8 +856,8 @@ impl Document {
             && p.cell.is_none()
             && matches!(
                 self.node(p),
-                Some(Block::Raw { kind: crate::model::RawKind::Other, source })
-                    if self.open_raw_block() == Some(p)
+                Some(Block::Raw { kind: crate::model::RawKind::Other, source, .. })
+                    if self.is_raw_block_open(p)
                         || crate::footnotes::is_footnote_def_source(source)
             )
     }
@@ -880,7 +875,7 @@ impl Document {
     }
 
     pub fn is_open_raw_block(&self, p: &TextPath) -> bool {
-        self.is_footnote_def(p) || (self.open_raw_block() == Some(p) && self.is_raw_html_block(p))
+        self.is_footnote_def(p) || (self.is_raw_block_open(p) && self.is_raw_html_block(p))
     }
 
     /// Reclassifies an open raw block after its local buffer closes (Electron
@@ -893,7 +888,7 @@ impl Document {
             return None;
         }
         let (kind, source) = match &self.blocks.get(p.block)?.block {
-            Block::Raw { kind: kind @ (RawKind::Other | RawKind::Html), source } => (*kind, source.clone()),
+            Block::Raw { kind: kind @ (RawKind::Other | RawKind::Html), source, .. } => (*kind, source.clone()),
             _ => return None,
         };
         if kind == RawKind::Other && crate::footnotes::is_footnote_def_source(&source) {
@@ -901,7 +896,7 @@ impl Document {
         }
         if source.trim().is_empty() {
             let delta = if self.blocks.len() == 1 {
-                self.blocks[0] = Entry { block: Block::empty_paragraph(), origin: None };
+                self.blocks[0] = Entry::new(Block::empty_paragraph(), None);
                 0
             } else {
                 self.blocks.remove(p.block);
@@ -923,7 +918,7 @@ impl Document {
             parsed.push(Block::Paragraph(vec![Inline::Text { text: source, marks: Marks::default() }]));
         }
         let delta = parsed.len() as isize - 1;
-        let entries = parsed.into_iter().map(|block| Entry { block, origin: None });
+        let entries = parsed.into_iter().map(|block| Entry::new(block, None));
         self.blocks.splice(p.block..p.block + 1, entries);
         self.refresh_ref_defs();
         Some((p.block, p.block + 1, delta))
@@ -973,8 +968,19 @@ impl Document {
         if !self.is_open_raw_block(p) {
             return;
         }
-        if let Some(Block::Raw { source: dst, .. }) = self.node_mut(p) {
-            *dst = source;
+        let changed = match self.node_mut(p) {
+            Some(Block::Raw { id, kind, source: dst }) if *dst != source => {
+                let prev = std::mem::replace(dst, source);
+                Some((id.get(), *kind, prev))
+            }
+            _ => None,
+        };
+        if let Some((id, kind, old_src)) = changed {
+            let new_src = match self.node(p) {
+                Some(Block::Raw { source: s, .. }) => s.clone(),
+                _ => String::new(),
+            };
+            self.remap_html_details_for_block(id, kind, &old_src, &new_src);
         }
         self.refresh_ref_defs();
     }
@@ -1077,7 +1083,7 @@ impl Document {
     /// The block and the number `p` names if that block is raw and not open
     /// as its source (`raw_html_path`).
     fn raw_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
-        Self::split_raw_html_path(p).filter(|(raw_path, _)| self.open_raw_block() != Some(raw_path))
+        Self::split_raw_html_path(p).filter(|(raw_path, _)| !self.is_raw_block_open(raw_path))
     }
 
     /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
@@ -1089,7 +1095,7 @@ impl Document {
     /// The kept reading of the raw block of `kind` at `p`.
     fn raw_reading(&self, p: &TextPath, of: RawKind) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
         match self.node(p) {
-            Some(Block::Raw { kind, source }) if *kind == of && p.cell.is_none() => {
+            Some(Block::Raw { kind, source, .. }) if *kind == of && p.cell.is_none() => {
                 Some(crate::read::with_ref_defs_arc(self.ref_defs_arc(), || crate::rawview::raw_texts_cached(of, source)))
             }
             _ => None,
@@ -1100,7 +1106,7 @@ impl Document {
     /// front matter, index runs, rules, and HTML image lines).
     pub fn raw_texts(&self, raw_path: &TextPath) -> Option<std::rc::Rc<crate::rawview::RawTexts>> {
         match self.node(raw_path) {
-            Some(Block::Raw { kind, source })
+            Some(Block::Raw { kind, source, .. })
                 if raw_path.cell.is_none()
                     && !matches!(kind, RawKind::FrontMatter | RawKind::IndexRun | RawKind::Rule) =>
             {
@@ -1171,7 +1177,7 @@ impl Document {
         if self.is_math_display(p) {
             return self.math_display_flat(p);
         }
-        if let Some(Block::Raw { kind: RawKind::Html, source }) = self.node(p)
+        if let Some(Block::Raw { kind: RawKind::Html, source, .. }) = self.node(p)
             && let Some((inlines, _)) = crate::imglayout::html_image_line_inlines(source)
         {
             return Some(Flat::from_inlines_with_refs(&inlines, self.ref_defs()));
@@ -1202,7 +1208,7 @@ impl Document {
         }
         if self.is_html_image_line(p) {
             let align = match self.node(p) {
-                Some(Block::Raw { kind: RawKind::Html, source }) => {
+                Some(Block::Raw { kind: RawKind::Html, source, .. }) => {
                     crate::imglayout::html_image_line_inlines(source).and_then(|(_, a)| a)
                 }
                 _ => None,
@@ -1243,13 +1249,12 @@ impl Document {
     /// Inserts `blocks` immediately before or after `p` in its container,
     /// returning the path of the first inserted block.
     pub(crate) fn insert_blocks_at(&mut self, p: &TextPath, before: bool, blocks: Vec<Block>) -> TextPath {
-        let added = blocks.len();
         let mut out = p.clone();
         match p.steps.last() {
             None => {
                 let at = if before { p.block } else { p.block + 1 };
                 for (k, b) in blocks.into_iter().enumerate() {
-                    self.blocks.insert(at + k, Entry { block: b, origin: None });
+                    self.blocks.insert(at + k, Entry::new(b, None));
                 }
                 out.block = at;
             }
@@ -1286,19 +1291,17 @@ impl Document {
                 }
             }
         }
-        self.block_splice(&out, 0, added);
         out
     }
 
     /// Replaces the single block at `p` in its immediate container with `blocks`.
     pub(crate) fn replace_block_with(&mut self, p: &TextPath, blocks: Vec<Block>) {
-        self.block_splice(p, 1, blocks.len());
         match p.steps.last() {
             None => {
                 let origin = self.hidden_defs_origin(p.block);
                 self.blocks.splice(
                     p.block..=p.block,
-                    blocks.into_iter().map(|b| Entry { block: b, origin }),
+                    blocks.into_iter().map(|b| Entry::new(b, origin)),
                 );
             }
             Some(&Step::List(i, c)) => {
@@ -1474,7 +1477,7 @@ impl Document {
         let Some(mut left) = self.flat(p) else { return caret.clone() };
         if self.is_html_image_line(p) {
             let align = match self.node(p) {
-                Some(Block::Raw { kind: RawKind::Html, source }) => {
+                Some(Block::Raw { kind: RawKind::Html, source, .. }) => {
                     crate::imglayout::html_image_line_inlines(source).and_then(|(_, a)| a)
                 }
                 _ => None,
@@ -1530,7 +1533,6 @@ impl Document {
             if child_ix + 1 == items[item_ix].blocks.len() {
                 let b = items[item_ix].blocks.pop().unwrap();
                 items.insert(item_ix + 1, ListItem::new(None, vec![b]));
-                self.list_break(TextPath { block: top, steps: parent_steps.clone(), cell: None }, item_ix, child_ix, 0, true);
                 let mut steps = parent_steps;
                 steps.push(Step::List(item_ix + 1, 0));
                 return Caret { path: TextPath { block: top, steps, cell: None }, at: 0 };
@@ -1559,7 +1561,6 @@ impl Document {
             ListItem::new(task, blocks)
         };
         items.insert(item_ix + 1, new_item);
-        self.list_break(TextPath { block: top, steps: parent_steps.clone(), cell: None }, item_ix, child_ix + 1, 1, true);
         let mut steps = parent_steps;
         steps.push(Step::List(item_ix + 1, 0));
         Caret { path: TextPath { block: top, steps, cell: None }, at: 0 }
@@ -1912,7 +1913,7 @@ impl Document {
                 }
                 let (cut, restored) = self.remove_preserving_defs(p);
                 if self.blocks.is_empty() {
-                    self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+                    self.blocks.push(Entry::new(Block::empty_paragraph(), None));
                 }
                 let landing = if restored > 0 {
                     self.land_after_cut(cut, restored)
@@ -1927,7 +1928,7 @@ impl Document {
             if self.is_frontmatter(p) {
                 self.remove_text_block(p);
                 if self.blocks.is_empty() {
-                    self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+                    self.blocks.push(Entry::new(Block::empty_paragraph(), None));
                 }
                 return Some((self.land_on_remaining(TextPath::top(0), true), true));
             }
@@ -2046,7 +2047,7 @@ impl Document {
         }
         let (cut, restored) = self.remove_preserving_defs(p);
         if self.blocks.is_empty() {
-            self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+            self.blocks.push(Entry::new(Block::empty_paragraph(), None));
             return Some(Landing::Caret(Caret { path: TextPath::top(0), at: 0 }));
         }
         Some(self.land_after_cut(cut, restored))
@@ -2106,7 +2107,6 @@ impl Document {
         let prev = &mut items[item_ix - 1];
         let base = prev.blocks.len();
         prev.blocks.extend(item.blocks);
-        self.list_break(TextPath { block: top, steps: parent.clone(), cell: None }, item_ix - 1, base, 0, false);
         let mut steps = parent;
         steps.push(Step::List(item_ix - 1, base));
         Some(Caret { path: TextPath { block: top, steps, cell: None }, at: 0 })
@@ -2191,7 +2191,6 @@ impl Document {
         let mut p = p.clone();
         loop {
             let Some(&last) = p.steps.last() else {
-                self.note_splice(p.block, 1, 0);
                 self.blocks.remove(p.block);
                 return p;
             };
@@ -2201,7 +2200,6 @@ impl Document {
                     let Some(Block::List { items, .. }) = block_at_mut(&mut self.blocks[p.block].block, &parent) else { return p };
                     items[item_ix].blocks.remove(child_ix);
                     if !items[item_ix].blocks.is_empty() {
-                        self.block_splice(&p, 1, 0);
                         return p;
                     }
                     items.remove(item_ix);
@@ -2215,7 +2213,6 @@ impl Document {
                     let Some(children) = block_at_mut(&mut self.blocks[p.block].block, &parent).and_then(seq_mut) else { return p };
                     children.remove(child_ix);
                     if !children.is_empty() {
-                        self.block_splice(&p, 1, 0);
                         return p;
                     }
                 }
@@ -2226,7 +2223,6 @@ impl Document {
                         if col.blocks.is_empty() {
                             col.blocks.push(Block::empty_paragraph());
                         }
-                        self.block_splice(&p, 1, 0);
                     }
                     return p;
                 }
@@ -2351,7 +2347,7 @@ impl Document {
             None => {
                 let origin = self.hidden_defs_origin(top);
                 let at = if list_empty { self.blocks.remove(top); top } else { top + 1 };
-                self.blocks.splice(at..at, blocks.into_iter().map(|block| Entry { block, origin }));
+                self.blocks.splice(at..at, blocks.into_iter().map(|block| Entry::new(block, origin)));
                 at
             }
             Some(Step::Quote(qi) | Step::Details(qi)) => {

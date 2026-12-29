@@ -644,7 +644,7 @@ enum TableAnchor {
 }
 
 fn is_fence(block: &Block) -> bool {
-    matches!(block, Block::Raw { source, kind: RawKind::Code }
+    matches!(block, Block::Raw { source, kind: RawKind::Code, .. }
         if crate::codeblock::fence_markup(source).is_some())
 }
 
@@ -844,7 +844,7 @@ pub(crate) fn sibling_fence_range(source: &str, path: &[Step]) -> Option<Range<u
 
 fn raw_table(block: &Block) -> Option<&str> {
     match block {
-        Block::Raw { source, kind: RawKind::Table } => Some(source),
+        Block::Raw { source, kind: RawKind::Table, .. } => Some(source),
         _ => None,
     }
 }
@@ -868,7 +868,7 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
         let (event, range, container) = sibling_event(source, &prev_path)?;
         match (run.anchor, event) {
             (TableAnchor::AfterFence, Event::Start(Tag::CodeBlock(_))) => {
-                let Block::Raw { source: code, kind: RawKind::Code } = block_at(node, &prev_path)? else { return None };
+                let Block::Raw { source: code, kind: RawKind::Code, .. } = block_at(node, &prev_path)? else { return None };
                 let quote_depth = prev_path.iter().filter(|step| matches!(step, Step::Quote(_))).count();
                 let fence = crate::codeblock::fence_source(source, &(range.start..range.start + 1), code, quote_depth)?;
                 let (line, ending) = fence.closer?;
@@ -1913,7 +1913,7 @@ pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
 }
 
 pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_defs: bool) -> String {
-    if let Block::Raw { kind: crate::model::RawKind::IndexRun, source } = node {
+    if let Block::Raw { kind: crate::model::RawKind::IndexRun, source, .. } = node {
         return source.clone();
     }
     if let (Block::MathDisplay { .. }, Block::MathDisplay { tex }) = (origin, node) {
@@ -2564,7 +2564,7 @@ mod tests {
                 doc.insert_text(&Caret { path, at }, "!");
             }
             let code = TextPath { steps: vec![Step::List(2, 0)], ..TextPath::top(0) };
-            let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+            let table = Block::raw("| H |\n| --- |", RawKind::Table);
             doc.place_block_after(&code, table).unwrap();
             let want = format!("- First!\n- {def}\n  Middle\n- ```\n  code\n  ```\n  | H |\n  | --- |\n- Last!\n");
             assert_eq!(doc.save(), want);
@@ -2628,7 +2628,7 @@ mod tests {
                 let Block::List { items: edited, .. } = crate::read::parse_blocks(text).remove(0) else { panic!() };
                 items[item].blocks = edited[0].blocks.clone();
             }
-            items[2].blocks.push(Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table });
+            items[2].blocks.push(Block::raw("| H |\n| --- |", RawKind::Table));
             let merged = merge(&src, &origin, &node);
             assert!(merged.contains("[//]: # (comment)"), "{merged:?}");
             for text in ["First!", "Middle", "Last!", "| H |"] {
@@ -2740,10 +2740,10 @@ mod tests {
             // Prepending keeps a definition already written in the new block.
             let src = "- [r]: /old\n- [s]: /kept\n  old\n\n[old][r] [kept][s]\n".replace('\n', eol);
             let mut doc = crate::Document::open(&src);
-            doc.blocks[0].block = Block::Raw {
-                kind: RawKind::Other,
-                source: "[r]: /new\n\n```\ncode".replace('\n', eol),
-            };
+            doc.blocks[0].block = Block::raw(
+                "[r]: /new\n\n```\ncode".replace('\n', eol),
+                RawKind::Other,
+            );
             let saved = doc.save();
             assert_eq!(
                 saved,
@@ -2770,7 +2770,7 @@ mod tests {
                 let mut doc = crate::Document::open(&src);
                 assert_eq!(doc.save(), src);
                 let path = crate::edit::TextPath { block: 0, steps, cell: None };
-                let Some(Block::Raw { kind: RawKind::Other, source }) = doc.node_mut(&path) else {
+                let Some(Block::Raw { kind: RawKind::Other, source, .. }) = doc.node_mut(&path) else {
                     panic!("missing definition block in {src:?}");
                 };
                 *source = "[new]: /url".to_string();
@@ -3383,7 +3383,7 @@ mod tests {
                 // One edit and the table beside it are one splice, which the check before an
                 // insertion lets through; the edit past the link comes after it.
                 doc.insert_text(&Caret { path: at(0, 0), at: 1 }, "!");
-                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                let table = Block::raw("| H |\n| --- |", RawKind::Table);
                 doc.place_block_after(&at(0, after), table).unwrap();
                 doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
                 assert_eq!(doc.save(), want.replace('\n', eol));
@@ -3412,7 +3412,7 @@ mod tests {
                 let src = src.replace('\n', eol);
                 let mut doc = crate::Document::open(&src);
                 let at = |item, child| TextPath { steps: vec![Step::List(item, child)], ..TextPath::top(0) };
-                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                let table = Block::raw("| H |\n| --- |", RawKind::Table);
                 doc.place_block_after(&at(0, 0), table).unwrap();
                 doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
                 assert_eq!(doc.save(), want.replace('\n', eol));

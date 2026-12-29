@@ -373,7 +373,7 @@ fn collect_editable(doc: &Document, block: &Block, base: &TextPath, out: &mut Ve
                 }
             }
         }
-        Block::Raw { kind: RawKind::Html, source } if marklore_core::imglayout::is_html_image_line(source) => {
+        Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source) => {
             out.push(base.clone());
         }
         Block::Raw { kind: RawKind::Table, .. } => {
@@ -510,7 +510,7 @@ fn walk_raw_inner(
                 }
             }
         }
-        Block::Raw { kind, source } => {
+        Block::Raw { kind, source, .. } => {
             let skip = *kind == RawKind::FrontMatter
                 || (*kind == RawKind::Table && doc.table_cells(base).is_some())
                 || (*kind == RawKind::Code && doc.is_code(base))

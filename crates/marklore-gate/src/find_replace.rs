@@ -667,7 +667,7 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
             }
         }
         Block::MathDisplay { .. } => {}
-        Block::Raw { kind: marklore_core::RawKind::Code, source }
+        Block::Raw { kind: marklore_core::RawKind::Code, source, .. }
             if marklore_core::codeblock::parse(source).is_some() =>
         {
             let cb = marklore_core::codeblock::parse(source).unwrap();
@@ -676,7 +676,7 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
                 searchable: SearchableFlat::from_code(&cb.text),
             });
         }
-        Block::Raw { kind: marklore_core::RawKind::Table, source }
+        Block::Raw { kind: marklore_core::RawKind::Table, source, .. }
             if marklore_core::cell::grid(source).is_some_and(|g| g.editable) =>
         {
             let grid = marklore_core::cell::grid(source).unwrap();
@@ -689,7 +689,7 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
                 }
             }
         }
-        Block::Raw { kind: marklore_core::RawKind::IndexRun, source } => {
+        Block::Raw { kind: marklore_core::RawKind::IndexRun, source, .. } => {
             fn walk_entries(
                 scan: &marklore_core::index_list::IndexScan,
                 ei: usize,
@@ -716,7 +716,7 @@ fn collect_block_units(block: &Block, path: &TextPath, out: &mut Vec<IndexedUnit
                 }
             }
         }
-        Block::Raw { kind, source } => {
+        Block::Raw { kind, source, .. } => {
             // A line of images is a text of the note, written as HTML or not.
             if *kind == marklore_core::RawKind::Html
                 && let Some((images, _)) = marklore_core::imglayout::html_image_line_inlines(source)

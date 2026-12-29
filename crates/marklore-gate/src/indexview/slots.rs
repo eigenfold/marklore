@@ -1124,7 +1124,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 &doc_entry.block,
                 Block::Raw {
                     kind: RawKind::Html,
-                    source
+                    source,
+                    ..
                 } if is_comment_only_html(source)
             );
             if !is_edit && is_comment {

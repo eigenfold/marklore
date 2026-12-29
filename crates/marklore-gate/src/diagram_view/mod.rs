@@ -12,7 +12,7 @@ pub use viewer::{Viewer, bind_keys};
 #[cfg(feature = "shot")]
 pub(crate) use viewer::viewer_shot_bounds;
 #[cfg(feature = "shot")]
-pub(crate) use zoom::diagram_ctrl_wheel_step;
+pub(crate) use zoom::{diagram_ctrl_wheel_step, set_inline_zoom};
 pub(crate) use zoom::{diagram_takes_scroll, inline_zoom, with_error};
 
 use std::cell::RefCell;
@@ -30,7 +30,7 @@ use gpui::{
     Pixels, Point, RenderImage, SharedString, SvgSize, WeakEntity, Window, px, size,
 };
 use marklore_core::edit::{Caret, TextPath};
-use marklore_core::{Block, RawKind};
+use marklore_core::{Block, BlockId, RawKind};
 
 use crate::diagram::{self, CompileKey, Fit, RasterKey};
 use crate::editor::Editor;
@@ -274,11 +274,11 @@ pub(super) struct Store {
     compile_over_logged: bool,
     row_doc_rev: HashMap<EntityId, u64>,
     row_diagrams: HashMap<(EntityId, bool, usize), Vec<(CompileKey, RasterPicture, RasterKey)>>,
-    host_widths: HashMap<(EntityId, TextPath), f32>,
+    host_widths: HashMap<(EntityId, BlockId), f32>,
     defer_raster: bool,
-    pub(super) inline_zooms: HashMap<(EntityId, TextPath), f32>,
+    pub(super) inline_zooms: HashMap<(EntityId, BlockId), f32>,
     pub(super) inline_zoom_gen: u64,
-    pub(super) inline_scrolls: HashMap<(EntityId, TextPath), gpui::ScrollHandle>,
+    pub(super) inline_scrolls: HashMap<(EntityId, BlockId), gpui::ScrollHandle>,
     #[cfg(any(feature = "shot", test))]
     evicted_compiles: HashMap<CompileKey, (u64, u64)>,
     #[cfg(any(feature = "shot", test))]
@@ -882,31 +882,6 @@ pub(crate) fn clear_editor_diagrams(editor_id: EntityId) {
         s.inline_zooms.retain(|(ed, _), _| *ed != editor_id);
         s.inline_zoom_gen = s.inline_zoom_gen.wrapping_add(1);
         s.inline_scrolls.retain(|(ed, _), _| *ed != editor_id);
-    });
-}
-
-pub(crate) fn has_editor_diagrams(editor_id: EntityId) -> bool {
-    STORE.with(|s| {
-        let s = s.borrow();
-        s.inline_zooms.keys().chain(s.inline_scrolls.keys()).any(|(ed, _)| *ed == editor_id)
-    })
-}
-
-/// The zoom of a diagram, and how far it is scrolled, go along with its block.
-pub(crate) fn move_editor_diagrams(editor_id: EntityId, moves: &marklore_core::BlockMoves) {
-    fn follow<V>(kept: &mut HashMap<(EntityId, TextPath), V>, editor_id: EntityId, moves: &marklore_core::BlockMoves) {
-        *kept = std::mem::take(kept)
-            .into_iter()
-            .filter_map(|((ed, path), value)| {
-                let path = if ed == editor_id { moves.path(&path)? } else { path };
-                Some(((ed, path), value))
-            })
-            .collect();
-    }
-    STORE.with(|s| {
-        let mut s = s.borrow_mut();
-        follow(&mut s.inline_zooms, editor_id, moves);
-        follow(&mut s.inline_scrolls, editor_id, moves);
     });
 }
 
@@ -1559,18 +1534,18 @@ pub(super) fn effective_card_width(max_width: Pixels, measured: Option<Pixels>) 
     }
 }
 
-pub(super) fn measured_card_width(editor_id: EntityId, path: &TextPath) -> Option<Pixels> {
-    STORE.with(|s| s.borrow().host_widths.get(&(editor_id, path.clone())).copied().map(px))
+pub(super) fn measured_card_width(editor_id: EntityId, id: BlockId) -> Option<Pixels> {
+    STORE.with(|s| s.borrow().host_widths.get(&(editor_id, id)).copied().map(px))
 }
 
-pub(super) fn record_host_width(editor_id: EntityId, path: &TextPath, body_w: f32) -> bool {
+pub(super) fn record_host_width(editor_id: EntityId, id: BlockId, body_w: f32) -> bool {
     let card_w = (body_w + 2.0 * CARD_BORDER).round();
     if card_w <= 40.0 {
         return false;
     }
     STORE.with(|s| {
         let mut st = s.borrow_mut();
-        let prev = st.host_widths.insert((editor_id, path.clone()), card_w);
+        let prev = st.host_widths.insert((editor_id, id), card_w);
         prev.is_none_or(|p| (p - card_w).abs() >= 1.0)
     })
 }
@@ -1614,7 +1589,10 @@ impl Editor {
         if self.is_diagram_open(path) {
             return Err(None);
         }
-        let (font_px, inner_w) = diagram_metrics(&self.style, effective_card_width(max_width, measured_card_width(this.entity_id(), path)));
+        let Some(block_id) = self.doc.node(path).and_then(Block::id) else {
+            return Err(None);
+        };
+        let (font_px, inner_w) = diagram_metrics(&self.style, effective_card_width(max_width, measured_card_width(this.entity_id(), block_id)));
         let fit_inputs = FitInputs {
             inner_w,
             viewport_h: self.viewport_height(Some(window)),
@@ -1625,7 +1603,7 @@ impl Editor {
             Lookup::Ready(Outcome::Failed(message)) => Err(Some(message)),
             Lookup::Ready(Outcome::Drawn(compiled)) => {
                 let fit = fit_inputs.fit(compiled.width, compiled.height);
-                Ok(diagram_card(this, self.doc_rev(), path.clone(), compiled, fit, inner_w, &self.style, self.editable))
+                Ok(diagram_card(this, self.doc_rev(), path.clone(), block_id, compiled, fit, inner_w, &self.style, self.editable))
             }
             Lookup::Pending { key, text, known_size } => {
                 let (editor, block) = (this.downgrade(), path.block);
@@ -1635,7 +1613,7 @@ impl Editor {
                 let frame = pending_frame(key, source.into(), text, known_size, fit_inputs, waiter, target);
                 let id = SharedString::from(format!("diagram-{}", zoom::path_key(path)));
                 let card_id: gpui::ElementId = SharedString::from(format!("diagram-host-pending-{}", zoom::path_key(path))).into();
-                Ok(host_card(card_id, Some(this.clone()), Some(path.clone()), Some(self.doc_rev()), copy_source, None, None, frame.id(id), None, &self.style))
+                Ok(host_card(card_id, Some(this.clone()), Some(path.clone()), Some(block_id), Some(self.doc_rev()), copy_source, None, None, frame.id(id), None, &self.style))
             }
         }
     }
@@ -1781,7 +1759,7 @@ pub(crate) fn render_static(
             let waiter = move |window: &Window| waiter_for(&preview, window);
             let frame = pending_frame(key, source.into(), text, known_size, fit_inputs, waiter, None);
             let card_id: gpui::ElementId = ids.pending_host.into();
-            Ok(host_card(card_id, None, None, None, copy_source, None, None, frame, None, style))
+            Ok(host_card(card_id, None, None, None, None, copy_source, None, None, frame, None, style))
         }
         Lookup::Ready(Outcome::Drawn(compiled)) => {
             let fit = fit_inputs.fit(compiled.width, compiled.height);
@@ -1796,7 +1774,7 @@ pub(crate) fn render_static(
             .id(ids.frame);
             let Some(target) = preview.filter(|_| fit.reduced()) else {
                 let card_id: gpui::ElementId = ids.host.into();
-                return Ok(host_card(card_id, None, None, None, copy_source, None, None, frame, None, style));
+                return Ok(host_card(card_id, None, None, None, None, copy_source, None, None, frame, None, style));
             };
             let target_click = target.clone();
             let compiled_click = compiled.clone();
@@ -1807,7 +1785,7 @@ pub(crate) fn render_static(
             let expand = icon_button(ids.expand, Icon::FullScreen, move |window, cx| {
                 open_viewer_from_preview(&target, &compiled, window, cx);
             });
-            Ok(hover_card(ids.card, "preview-diagram-card", None, None, None, copy_source, None, None, frame, None, Some(expand.into_any_element()), style))
+            Ok(hover_card(ids.card, "preview-diagram-card", None, None, None, None, copy_source, None, None, frame, None, Some(expand.into_any_element()), style))
         }
     }
 }
@@ -1845,7 +1823,7 @@ fn collect_diagram_paths(entries: &[marklore_core::doc::Entry]) -> Vec<TextPath>
 
 fn collect_block_diagrams(block: &Block, path: &TextPath, out: &mut Vec<TextPath>) {
     match block {
-        Block::Raw { kind: RawKind::Code, source }
+        Block::Raw { kind: RawKind::Code, source, .. }
             if diagram::may_be_mermaid(source) && diagram::mermaid_source(source).is_some() =>
         {
             out.push(path.clone());
@@ -2104,51 +2082,53 @@ mod tests {
         let mer = "```mermaid\ngraph TD\nA-->B\n```".to_string();
         let code = "```rust\nfn x() {}\n```".to_string();
         let entries = vec![
-            Entry {
-                block: Block::List {
+            Entry::new(
+                Block::List {
                     start: None,
                     marker: '-',
                     tight: true,
                     items: vec![ListItem::new(
                         None,
                         vec![
-                            Block::Raw { kind: RawKind::Code, source: code.clone() },
-                            Block::Raw { kind: RawKind::Code, source: mer.clone() },
+                            Block::raw(code, RawKind::Code),
+                            Block::raw(mer.clone(), RawKind::Code),
                         ],
                     )],
                 },
-                origin: None,
-            },
-            Entry {
-                block: Block::Quote(vec![Block::Raw { kind: RawKind::Code, source: mer.clone() }]),
-                origin: None,
-            },
-            Entry {
-                block: Block::Details {
+                None,
+            ),
+            Entry::new(
+                Block::Quote(vec![Block::raw(mer.clone(), RawKind::Code)]),
+                None,
+            ),
+            Entry::new(
+                Block::Details {
                     fold: Fold {
+                        id: BlockId::new(),
                         head: String::new(),
                         tail: String::new(),
                         close: String::new(),
                         open: true,
                         folded: false,
                     },
-                    children: vec![Block::empty_paragraph(), Block::Raw { kind: RawKind::Code, source: mer.clone() }],
+                    children: vec![Block::empty_paragraph(), Block::raw(mer.clone(), RawKind::Code)],
                 },
-                origin: None,
-            },
-            Entry {
-                block: Block::Details {
+                None,
+            ),
+            Entry::new(
+                Block::Details {
                     fold: Fold {
+                        id: BlockId::new(),
                         head: String::new(),
                         tail: String::new(),
                         close: String::new(),
                         open: false,
                         folded: true,
                     },
-                    children: vec![Block::empty_paragraph(), Block::Raw { kind: RawKind::Code, source: mer }],
+                    children: vec![Block::empty_paragraph(), Block::raw(mer, RawKind::Code)],
                 },
-                origin: None,
-            },
+                None,
+            ),
         ];
         assert_eq!(
             collect_diagram_paths(&entries),
@@ -2434,25 +2414,25 @@ mod tests {
     fn host_width_measurement_tracks_changes_and_clears_per_editor() {
         let ed1 = EntityId::from(901u64);
         let ed2 = EntityId::from(902u64);
-        let p = TextPath::top(3);
+        let id = BlockId::new();
         clear_editor_diagrams(ed1);
         clear_editor_diagrams(ed2);
 
-        assert_eq!(effective_card_width(px(680.0), measured_card_width(ed1, &p)), px(680.0));
-        assert!(!record_host_width(ed1, &p, 30.0));
-        assert!(record_host_width(ed1, &p, 520.0));
-        assert_eq!(measured_card_width(ed1, &p), Some(px(522.0)));
-        assert_eq!(effective_card_width(px(680.0), measured_card_width(ed1, &p)), px(522.0));
+        assert_eq!(effective_card_width(px(680.0), measured_card_width(ed1, id)), px(680.0));
+        assert!(!record_host_width(ed1, id, 30.0));
+        assert!(record_host_width(ed1, id, 520.0));
+        assert_eq!(measured_card_width(ed1, id), Some(px(522.0)));
+        assert_eq!(effective_card_width(px(680.0), measured_card_width(ed1, id)), px(522.0));
         // Sub-pixel jitter below 1 px is suppressed.
-        assert!(!record_host_width(ed1, &p, 520.3));
+        assert!(!record_host_width(ed1, id, 520.3));
         // Real width change retriggers remeasure.
-        assert!(record_host_width(ed1, &p, 480.0));
-        assert_eq!(effective_card_width(px(680.0), measured_card_width(ed1, &p)), px(482.0));
+        assert!(record_host_width(ed1, id, 480.0));
+        assert_eq!(effective_card_width(px(680.0), measured_card_width(ed1, id)), px(482.0));
 
-        assert!(record_host_width(ed2, &p, 500.0));
+        assert!(record_host_width(ed2, id, 500.0));
         clear_editor_diagrams(ed1);
-        assert_eq!(measured_card_width(ed1, &p), None);
-        assert_eq!(measured_card_width(ed2, &p), Some(px(502.0)));
+        assert_eq!(measured_card_width(ed1, id), None);
+        assert_eq!(measured_card_width(ed2, id), Some(px(502.0)));
         clear_editor_diagrams(ed2);
     }
 
@@ -2471,28 +2451,28 @@ mod tests {
         let ed1 = EntityId::from(911u64);
         let ed2 = EntityId::from(912u64);
         let p1 = TextPath::top(1);
-        let p2 = TextPath::top(4);
+        let (id1, id2) = (BlockId::new(), BlockId::new());
         clear_editor_diagrams(ed1);
         clear_editor_diagrams(ed2);
 
         let b1 = Bounds::new(point(px(40.0), px(100.0)), size(px(300.0), px(200.0)));
-        let bodies = [(p1.clone(), b1)];
+        let bodies = [(p1, b1)];
         STORE.with(|s| {
             let mut st = s.borrow_mut();
-            st.inline_zooms.insert((ed1, p1.clone()), 1.5);
-            st.inline_zooms.insert((ed2, p1.clone()), 0.75);
+            st.inline_zooms.insert((ed1, id1), 1.5);
+            st.inline_zooms.insert((ed2, id1), 0.75);
         });
-        assert_eq!(inline_zoom(ed1, &p1), Some(1.5));
-        assert_eq!(inline_zoom(ed1, &p2), None);
-        assert_eq!(inline_zoom(ed2, &p1), Some(0.75));
+        assert_eq!(inline_zoom(ed1, id1), Some(1.5));
+        assert_eq!(inline_zoom(ed1, id2), None);
+        assert_eq!(inline_zoom(ed2, id1), Some(0.75));
         assert!(diagram_takes_scroll(&bodies, point(px(100.0), px(150.0)), true));
         assert!(!diagram_takes_scroll(&bodies, point(px(100.0), px(150.0)), false));
         assert!(!diagram_takes_scroll(&bodies, point(px(10.0), px(150.0)), true));
         assert!(!diagram_takes_scroll(&[], point(px(100.0), px(150.0)), true));
 
         clear_editor_diagrams(ed1);
-        assert_eq!(inline_zoom(ed1, &p1), None);
-        assert_eq!(inline_zoom(ed2, &p1), Some(0.75));
+        assert_eq!(inline_zoom(ed1, id1), None);
+        assert_eq!(inline_zoom(ed2, id1), Some(0.75));
         clear_editor_diagrams(ed2);
     }
 

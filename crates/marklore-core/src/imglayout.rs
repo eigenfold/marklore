@@ -845,7 +845,7 @@ pub fn line_of(block: &Block) -> Option<Line> {
 fn line_of_inner(block: &Block, normalize: bool) -> Option<Line> {
     let maybe_norm = |s: String| if normalize { normalize_link(&s) } else { s };
     match block {
-        Block::Raw { kind: crate::model::RawKind::Html, source } => {
+        Block::Raw { kind: crate::model::RawKind::Html, source, .. } => {
             let mut line = read_html_line(source)?;
             for image in &mut line.images {
                 image.src = maybe_norm(std::mem::take(&mut image.src));

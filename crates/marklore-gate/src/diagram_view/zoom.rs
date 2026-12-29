@@ -9,6 +9,7 @@ use gpui::{
     SharedString, TransformationMatrix, Window, canvas, div, linear_color_stop, linear_gradient,
     point, px,
 };
+use marklore_core::BlockId;
 use marklore_core::edit::TextPath;
 
 use super::{
@@ -44,25 +45,28 @@ pub(super) fn format_zoom_pct(scale: f32) -> String {
     format!("{:.0}%", scale * 100.0)
 }
 
-pub(crate) fn inline_zoom(editor_id: EntityId, path: &TextPath) -> Option<f32> {
-    STORE.with(|s| s.borrow().inline_zooms.get(&(editor_id, path.clone())).copied())
+pub(crate) fn inline_zoom(editor_id: EntityId, id: BlockId) -> Option<f32> {
+    STORE.with(|s| s.borrow().inline_zooms.get(&(editor_id, id)).copied())
 }
 
-fn inline_scroll_handle(editor_id: EntityId, path: &TextPath) -> gpui::ScrollHandle {
+fn inline_scroll_handle(editor_id: EntityId, id: BlockId) -> gpui::ScrollHandle {
     STORE.with(|s| {
         s.borrow_mut()
             .inline_scrolls
-            .entry((editor_id, path.clone()))
+            .entry((editor_id, id))
             .or_default()
             .clone()
     })
 }
 
-fn set_inline_zoom(ed: &Entity<Editor>, path: &TextPath, zoom: Option<f32>, cx: &mut App) {
+pub(crate) fn set_inline_zoom(ed: &Entity<Editor>, path: &TextPath, zoom: Option<f32>, cx: &mut App) {
     let ed_id = ed.entity_id();
+    let Some(block_id) = ed.read(cx).doc.node(path).and_then(marklore_core::Block::id) else {
+        return;
+    };
     STORE.with(|s| {
         let mut st = s.borrow_mut();
-        let key = (ed_id, path.clone());
+        let key = (ed_id, block_id);
         match zoom {
             Some(z) => {
                 st.inline_zooms.insert(key, z.clamp(ZOOM_MIN, ZOOM_MAX));
@@ -84,7 +88,10 @@ fn set_inline_zoom(ed: &Entity<Editor>, path: &TextPath, zoom: Option<f32>, cx: 
 }
 
 fn inline_zoom_step(ed: &Entity<Editor>, path: &TextPath, base_fit_scale: f32, dir: i32, cx: &mut App) {
-    let cur = inline_zoom(ed.entity_id(), path).unwrap_or(base_fit_scale);
+    let Some(block_id) = ed.read(cx).doc.node(path).and_then(marklore_core::Block::id) else {
+        return;
+    };
+    let cur = inline_zoom(ed.entity_id(), block_id).unwrap_or(base_fit_scale);
     let next = if dir > 0 { step_zoom_in(cur) } else { step_zoom_out(cur) };
     set_inline_zoom(ed, path, Some(next), cx);
 }
@@ -149,6 +156,7 @@ pub(super) fn diagram_card(
     this: &Entity<Editor>,
     doc_rev: u64,
     path: TextPath,
+    block_id: BlockId,
     compiled: Rc<Compiled>,
     fit: Fit,
     inner_w: f32,
@@ -157,7 +165,7 @@ pub(super) fn diagram_card(
 ) -> AnyElement {
     let (drawn, paint_path) = (compiled.clone(), path.clone());
     let (editor, editor_id, block) = (this.downgrade(), this.entity_id(), path.block);
-    let explicit_zoom = inline_zoom(editor_id, &path);
+    let explicit_zoom = inline_zoom(editor_id, block_id);
     let effective_scale = explicit_zoom.unwrap_or(fit.scale);
     let reduced = fit.reduced();
     let code = editable.then(|| {
@@ -235,7 +243,7 @@ pub(super) fn diagram_card(
                 .size_full(),
             );
         if drawn_w > inner_w + 0.5 {
-            let hscroll = inline_scroll_handle(editor_id, &path);
+            let hscroll = inline_scroll_handle(editor_id, block_id);
             let hscroll_key = format!("diagram:{editor_id:?}:{path:?}");
             let scroll_id: gpui::ElementId = SharedString::from(format!("diagram-scroll-{}", path_key(&path))).into();
             crate::rawdraw::codetoolbar::diagram_hscroll_frame(
@@ -254,7 +262,7 @@ pub(super) fn diagram_card(
         }
     };
     let id = SharedString::from(format!("diagram-card-{}", path_key(&path)));
-    hover_card(id, "diagram-card", Some(this.clone()), Some(path), Some(doc_rev), copy_source, Some(zoom_controls), Some(fit.scale), frame, code, expand, style)
+    hover_card(id, "diagram-card", Some(this.clone()), Some(path), Some(block_id), Some(doc_rev), copy_source, Some(zoom_controls), Some(fit.scale), frame, code, expand, style)
 }
 
 pub(super) fn path_key(path: &TextPath) -> String {
@@ -338,6 +346,7 @@ pub(super) fn host_card(
     id: gpui::ElementId,
     editor: Option<Entity<Editor>>,
     path: Option<TextPath>,
+    block_id: Option<BlockId>,
     doc_rev: Option<u64>,
     copy_source: Option<String>,
     zoom: Option<crate::rawdraw::codetoolbar::DiagramZoomControls>,
@@ -358,7 +367,9 @@ pub(super) fn host_card(
                     let _ = ed_w.update(cx, |e, _| {
                         e.drag_state().diagram_bodies.borrow_mut().push((at_w.clone(), bounds));
                     });
-                    if record_host_width(ed_id, &at_w, f32::from(bounds.size.width)) {
+                    if let Some(bid) = block_id
+                        && record_host_width(ed_id, bid, f32::from(bounds.size.width))
+                    {
                         let waiter = Waiter::row(&ed_w, at_w.block);
                         cx.defer(move |cx| {
                             waiter.wake_remeasure(cx);
@@ -406,6 +417,7 @@ struct DiagramHoverCard {
     group: &'static str,
     editor: Option<Entity<Editor>>,
     path: Option<TextPath>,
+    block_id: Option<BlockId>,
     doc_rev: Option<u64>,
     copy_source: Option<String>,
     zoom: Option<crate::rawdraw::codetoolbar::DiagramZoomControls>,
@@ -434,7 +446,7 @@ impl RenderOnce for DiagramHoverCard {
             .group(group)
             .relative()
             .w_full()
-            .child(host_card(card_id, self.editor, self.path, self.doc_rev, self.copy_source, self.zoom, self.fit_scale, self.frame, Some(buttons), &self.style));
+            .child(host_card(card_id, self.editor, self.path, self.block_id, self.doc_rev, self.copy_source, self.zoom, self.fit_scale, self.frame, Some(buttons), &self.style));
         if let Some(overlay) = crate::motion::current_hover_overlay(window) {
             let id: gpui::ElementId = self.id.into();
             return crate::motion::attach_note_hover(
@@ -462,6 +474,7 @@ pub(super) fn hover_card(
     group: &'static str,
     editor: Option<Entity<Editor>>,
     path: Option<TextPath>,
+    block_id: Option<BlockId>,
     doc_rev: Option<u64>,
     copy_source: Option<String>,
     zoom: Option<crate::rawdraw::codetoolbar::DiagramZoomControls>,
@@ -476,6 +489,7 @@ pub(super) fn hover_card(
         group,
         editor,
         path,
+        block_id,
         doc_rev,
         copy_source,
         zoom,
@@ -535,5 +549,6 @@ pub(crate) fn diagram_ctrl_wheel_step(
         })
         .unwrap_or(1.0);
     inline_zoom_step(ent, path, fit_scale, dir, cx);
-    Ok(format!("takes_ctrl={takes_ctrl} takes_plain={takes_plain} zoom={:?}", inline_zoom(ed_id, path)))
+    let zoom = ent.read(cx).doc.node(path).and_then(marklore_core::Block::id).and_then(|id| inline_zoom(ed_id, id));
+    Ok(format!("takes_ctrl={takes_ctrl} takes_plain={takes_plain} zoom={zoom:?}"))
 }
