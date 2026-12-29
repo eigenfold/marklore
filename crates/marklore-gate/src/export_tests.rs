@@ -484,8 +484,8 @@ mod suite {
         let mut opts = kept_folds_pdf_opts();
         opts.folded_headings = live.folded_headings;
         let html = render_pdf_html(&live.markdown, &opts).unwrap().html;
-        assert!(html.contains(r#"<details class="note-section" open=""><summary class="section-head"><h2 id="plan-sketch">"#), "{html}");
-        assert!(html.contains(r#"<details class="note-section"><summary class="section-head"><h2 id="plan-sketch-1">Plan sketch</h2>"#), "{html}");
+        assert!(html.contains(r#"<details class="note-section" open=""><summary class="section-head"><h2 id="plan">"#), "{html}");
+        assert!(html.contains(r#"<details class="note-section"><summary class="section-head"><h2 id="plan-sketch">Plan sketch</h2>"#), "{html}");
     }
 
     #[test]

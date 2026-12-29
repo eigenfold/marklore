@@ -26,7 +26,7 @@ quote_after_code	>     ## Fake␊>␊> ## Target	54	target	none	-	-	-	fallback	n
 column_heading	<div class="columns">␊<div class="column">␊␊## In Col␊␊</div>␊</div>	59	in-col	none	-	-	-	fallback	no
 multiline_setext	Top Alpha␊Top Beta␊---	64-66	top-alpha-top-beta	top-beta	-	-	-	fallback	no
 hindi_base	## हनद	68	हनद	-	-	-	-	fallback	yes
-hindi_old	## हिन्दी	70	हनद-1	-	-	हिन्दी	-	fallback	no
+hindi_old	## हिन्दी	70	हनद-1	-	-	हिनदी	-	fallback	no
 fn_prefix	## Fn ![Q](x.png)	72	fn	fn-qxpng	fn-q	-	-	fallback	yes
 new_wins_old	## Plan ![sketch](sketch.png)	74	plan	plan-sketchsketchpng	shadow:plan-sketch	-	-	fallback	yes
 new_wins_target	## Plan sketch	76	plan-sketch	-	-	-	-	fallback	yes
