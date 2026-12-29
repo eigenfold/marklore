@@ -13,7 +13,7 @@ use crate::indexrow::{
     self, Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep,
 };
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{index_page as ix_css, sidebar, space};
+use crate::shell_style::{sidebar, space};
 use super::*;
 
 /// The id of the row of the page's own entry in this line.
@@ -422,10 +422,24 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     }
                 }
             }
-            let child = if nested {
-                sub_info.and_then(|s| s.child(entry.name.as_deref()))
+            let (child, child_ambiguous) = if nested {
+                match sub_info.filter(|s| s.status == LoadStatus::Ready).zip(entry.name.as_deref()) {
+                    Some((s, n)) => match s.by_name.resolve(n) {
+                        index_list::FolderMatch::One(ix) => (s.items.get(ix), false),
+                        index_list::FolderMatch::Ambiguous => (None, true),
+                        index_list::FolderMatch::None => (None, false),
+                    },
+                    None => (None, false),
+                }
             } else {
-                ctx.info.and_then(|inf| inf.child(entry.name.as_deref()))
+                match ctx.info.filter(|inf| inf.status == LoadStatus::Ready).zip(entry.name.as_deref()) {
+                    Some((inf, n)) => match inf.by_name.resolve(n) {
+                        index_list::FolderMatch::One(ix) => (inf.children.get(ix), false),
+                        index_list::FolderMatch::Ambiguous => (None, true),
+                        index_list::FolderMatch::None => (None, false),
+                    },
+                    None => (None, false),
+                }
             };
             let parent_ready = if nested {
                 sub_info.is_some_and(|s| s.status == LoadStatus::Ready)
@@ -436,7 +450,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 .info
                 .and_then(|inf| inf.statuses.get(&s_key).copied())
                 == Some(false);
-            let missing = if !is_local {
+            let missing = if !is_local || child_ambiguous {
                 false
             } else if explicit_idx.is_some() {
                 if entry.name.is_some() {
@@ -2209,15 +2223,6 @@ pub(super) fn remap_scroll_top_after_placeholder(
     ListOffset { item_ix: target_ix.unwrap_or_else(|| saved_top.item_ix.min(new_slots.len().saturating_sub(1))), offset_in_item: saved_top.offset_in_item }
 }
 
-fn estimate_excerpt_lines(text: &str, avail_w: f32, font_px: f32) -> f32 {
-    let cap_em = (avail_w / font_px).max(1.0);
-    let text_em: f32 = text
-        .chars()
-        .map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.52 })
-        .sum();
-    (text_em / cap_em).ceil().clamp(1.0, 8.0)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn estimate_slot_heights(
     slots: &[IndexSlot],
@@ -2241,23 +2246,23 @@ pub(super) fn estimate_slot_heights(
                 } else {
                     space::S0
                 };
-                let excerpt_text = if row.missing || row.is_folder {
-                    None
-                } else if !row.rest.trim().is_empty() {
-                    Some(row.rest.trim())
-                } else {
-                    row.excerpt_key
+                let ex_lines = if excerpt_mode == IndexExcerptMode::Below {
+                    let cached = row
+                        .excerpt_key
                         .as_ref()
                         .and_then(|ek| excerpts.and_then(|m| m.get(ek)))
-                        .map(String::as_str)
-                        .filter(|ex| !ex.is_empty())
+                        .map(String::as_str);
+                    let excerpt_text =
+                        indexrow::row_excerpt_text(row.missing, row.is_folder, &row.rest, cached);
+                    if excerpt_text.is_empty() {
+                        0.0
+                    } else {
+                        let metrics = indexrow::excerpt_metrics(col_w, row.level.saturating_sub(1), ui);
+                        indexrow::estimate_excerpt_lines(&excerpt_text, metrics)
+                    }
+                } else {
+                    0.0
                 };
-                let below = excerpt_mode == IndexExcerptMode::Below;
-                let ex_lines = excerpt_text.filter(|_| below).map_or(0.0, |ex_text| {
-                    let indent = indexrow::indent_px(row.level.saturating_sub(1));
-                    let overhead = ix_css::TWISTY_W + sidebar::NOTE_RIGHT + ix_css::ROW_BORDER * 2.0;
-                    estimate_excerpt_lines(ex_text, col_w - indent - overhead, indexrow::excerpt_size(ui.sm.size))
-                });
                 px(top + indexrow::row_height(ex_lines, ui))
             }
             IndexSlot::Prose { block_ix, space_above } => {

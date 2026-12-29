@@ -2489,15 +2489,25 @@ mod suite {
             let md = cols[1].replace("␊", "\n");
             let order: Vec<&str> = cols[2].split(',').collect();
             let backrefs: Vec<usize> = cols[4].split(',').map(|s| s.parse().unwrap()).collect();
+            let expected_ids: Vec<Vec<&str>> = cols[5]
+                .split(';')
+                .map(|g| g.split(',').collect())
+                .collect();
 
             let doc = Document::open(&md);
             let idx = FootnoteIndex::build(&doc);
             assert_eq!(idx.entries.len(), order.len(), "{what}: entry count");
-            for (k, (&marker, &bcount)) in order.iter().zip(backrefs.iter()).enumerate() {
+            for (k, ((&marker, &bcount), want_ids)) in order
+                .iter()
+                .zip(backrefs.iter())
+                .zip(expected_ids.iter())
+                .enumerate()
+            {
                 let n = k + 1;
                 let src = idx.inline_body(n).or_else(|| idx.def_body(n)).unwrap_or("");
                 assert!(src.contains(marker), "{what}: fn{n} ({src:?}) missing {marker:?}");
-                assert_eq!(idx.backref_ids(n).len(), bcount, "{what}: fn{n} backref_ids");
+                assert_eq!(idx.entries[k].refs.len(), bcount, "{what}: fn{n} refs");
+                assert_eq!(idx.backref_ids(n), *want_ids, "{what}: fn{n} backref_ids");
             }
         }
     }

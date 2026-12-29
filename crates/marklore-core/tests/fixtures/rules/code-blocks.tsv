@@ -1,0 +1,11 @@
+source	lang	text	what
+  ␉foo		foo	mixed space and tab indent
+```␊a␊```␊		a␊	in-memory trailing newline sentinel
+```␊```␊		␊	empty fenced block with sentinel
+  ~~~rust,no_run␊  let x = 1;␊  ~~~	rust	let x = 1;	indented tilde fence with info
+    a␊␉b		a␊b	four spaces and tab indented
+```js␍␊const x = 1;␍␊```	js	const x = 1;	crlf fenced block
+````md␊```␊code␊```␊````	md	```␊code␊```	four backticks containing three
+```py␊print(1)	py	print(1)	unclosed fence
+   ```␊    x␊  y␊   ```		 x␊y	indented fence strips up to fence indent
+			empty source

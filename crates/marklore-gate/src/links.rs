@@ -1259,7 +1259,7 @@ impl Editor {
                 crate::log(&format!("opened footnote #{anchor} num={}", entry.num));
             }
             if !self.modes.is_read() {
-                self.scroll_to_outline_path(&marklore_core::edit::TextPath::top(entry.def_block), window, cx);
+                self.scroll_to_outline_path(&self.doc.footnote_def_target(&entry), window, cx);
                 return;
             }
             if self.list.viewport_bounds().size.height <= px(0.0) {

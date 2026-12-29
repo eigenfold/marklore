@@ -392,9 +392,10 @@ mod tests {
         assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(0)]);
         doc = adopt(&mut doc, &format!("{OTHER}\n{NAMES}"));
         assert_eq!(sorted(&doc, &mut sorts), [TextPath::top(1)]);
-        let quoted = adopt(&mut doc, &format!("> {}\n", NAMES.trim_end().replace('\n', "\n> ")));
-        let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(0) };
-        assert_eq!(sorted(&quoted, &mut sorts), [inside]);
+        let table = doc.blocks[1].block.clone();
+        doc.blocks[1].block = Block::Quote(vec![table]);
+        let inside = TextPath { steps: vec![marklore_core::edit::Step::Quote(0)], ..TextPath::top(1) };
+        assert_eq!(sorted(&doc, &mut sorts), [inside]);
         let gone = Document::open(OTHER);
         assert!(sorted(&gone, &mut sorts).is_empty());
         assert_eq!(sorts.version(), 2);

@@ -29,8 +29,13 @@ pub fn note_images(text: &str) -> Vec<NoteImage> {
     let doc = Document::open(text);
     let footnotes = FootnoteIndex::build(&doc);
     // One written in a line of text stands behind the one it is in.
-    let shown: HashMap<usize, &[Block]> =
-        footnotes.entries.iter().rev().map(|entry| (entry.def_block, &entry.blocks[..])).collect();
+    let shown: HashMap<usize, &[Block]> = footnotes
+        .entries
+        .iter()
+        .rev()
+        .filter(|entry| !entry.label.starts_with('^') && entry.def_path.steps.is_empty())
+        .map(|entry| (entry.def_path.block, &entry.blocks[..]))
+        .collect();
     with_ref_defs_arc(doc.ref_defs_arc(), || {
         let mut finder = Finder {
             text,

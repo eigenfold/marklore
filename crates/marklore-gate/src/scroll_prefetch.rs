@@ -357,7 +357,7 @@ fn preshape_code(lang: Option<&str>, code: &str, ctx: &PrefetchContext) {
     }
     let spans = crate::codeedit::prewarm_highlight_code(lang, code);
     let pal = palette_for(ctx.theme);
-    let code_size = ctx.style.size * 0.84;
+    let code_size = ctx.style.size * crate::codeedit::CODE_SIZE;
     let sw = ctx.cfg.serif_weights_active();
     let probe_run = [make_run(PROBE.len(), ctx.style.mono.clone(), pal.code_ink)];
     if let Some(split) = crate::fonts::apply_serif_cjk_weights(PROBE, &probe_run, sw) {

@@ -1005,7 +1005,7 @@ fn render_html_blocks_rendered(blocks: &[HtmlBlock], html: &mut String, text_par
                 }
                 text_parts.extend(it);
             }
-            HtmlBlock::Details { open, summary, body } => {
+            HtmlBlock::Details { open, summary, body, .. } => {
                 let mut sh = String::new();
                 let mut st = String::new();
                 render_html_inlines_rendered(summary, &mut sh, &mut st);

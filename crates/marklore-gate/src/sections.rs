@@ -6,10 +6,12 @@
 //! blocks is the larger of the first's bottom and the second's top margin.
 
 use gpui::{Pixels, px};
+use marklore_core::codeblock::CodeBlock;
 use marklore_core::edit::{Step, TextPath};
 use marklore_core::model::{Block, Inline, ListItem, RawKind};
 
 use crate::blockdraw::{DETAILS_INSET, NESTED_MIN_W};
+use crate::rawdraw::codetoolbar::{CodeLook, code_card_height};
 
 /// Heading sizes, `--h1-scale` … `--h6-scale`.
 pub const HEAD_SCALE: [f32; 6] = [1.85, 1.5, 1.25, 1.1, 1.0, 0.95];
@@ -726,8 +728,8 @@ pub(crate) fn estimate_block_heights(
     top_inset: f32,
     bottom_pad: impl Fn(usize) -> f32,
     undrawn: impl Fn(usize, bool) -> Option<Pixels>,
+    code_look: CodeLooks<'_>,
 ) -> Vec<Pixels> {
-    let scales = head_scale();
     blocks
         .iter()
         .enumerate()
@@ -737,11 +739,19 @@ pub(crate) fn estimate_block_heights(
                 return h;
             }
             let eff_w = (col_w - place.indent).max(120.0);
-            let body = estimate_block_body(block, None, font_px, line_height, eff_w, &scales, &|_, _| None);
+            let body = block_height_hint_for(block, TextPath::top(ix), font_px, line_height, eff_w, code_look);
             let first_pad = if ix == 0 { top_inset } else { 0.0 };
             px((place.space_above + first_pad + body + bottom_pad(ix)).max(0.0))
         })
         .collect()
+}
+
+/// How a code block is shown, by its path.
+pub(crate) type CodeLooks<'a> = &'a dyn Fn(&TextPath, &CodeBlock) -> CodeLook;
+
+/// A code block as a view that only shows it draws it, on a page of the usual scale.
+fn read_only_code(font_px: f32) -> impl Fn(&TextPath, &CodeBlock) -> CodeLook {
+    move |_, block| CodeLook::read_only(block, font_px, 0.0, 1.0)
 }
 
 pub(crate) fn block_height_hint(
@@ -750,8 +760,7 @@ pub(crate) fn block_height_hint(
     line_height: f32,
     eff_w: f32,
 ) -> f32 {
-    let scales = head_scale();
-    estimate_block_body(block, None, font_px, line_height, eff_w, &scales, &|_, _| None)
+    block_height_hint_for(block, TextPath::top(0), font_px, line_height, eff_w, &read_only_code(font_px))
 }
 
 pub(crate) fn block_height_hint_for(
@@ -760,10 +769,10 @@ pub(crate) fn block_height_hint_for(
     font_px: f32,
     line_height: f32,
     eff_w: f32,
-    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+    code_look: CodeLooks<'_>,
 ) -> f32 {
     let scales = head_scale();
-    estimate_block_body(block, Some(&mut path), font_px, line_height, eff_w, &scales, code_cap)
+    estimate_block_body(block, &mut path, font_px, line_height, eff_w, &scales, code_look)
 }
 
 /// The height of the item `i` of `items` in a row of its own, `eff_w` wide with its marker.
@@ -775,7 +784,8 @@ pub(crate) fn list_item_height_hint(
     eff_w: f32,
 ) -> f32 {
     let inner_w = (eff_w - 1.6 * font_px).max(NESTED_MIN_W);
-    estimate_list_item(items, i, None, font_px, line_height, inner_w, &head_scale(), &|_, _| None)
+    let (path, look) = (&mut TextPath::top(0), read_only_code(font_px));
+    estimate_list_item(items, i, path, font_px, line_height, inner_w, &head_scale(), &look)
 }
 
 /// One item with the gap to the item before it; `inner_w` is the width beside the marker.
@@ -783,12 +793,12 @@ pub(crate) fn list_item_height_hint(
 fn estimate_list_item(
     items: &[ListItem],
     i: usize,
-    mut path: Option<&mut TextPath>,
+    path: &mut TextPath,
     font_px: f32,
     line_height: f32,
     inner_w: f32,
     scales: &[f32; 6],
-    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+    code_look: CodeLooks<'_>,
 ) -> f32 {
     let rs = crate::settings::with_current(|s| s.reading_style);
     let item = &items[i];
@@ -800,25 +810,21 @@ fn estimate_list_item(
         if j > 0 {
             total += list_child_gap(&item.blocks[j - 1], b, rs, font_px);
         }
-        if let Some(p) = path.as_deref_mut() {
-            p.steps.push(Step::List(i, j));
-        }
-        total += estimate_block_body(b, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
-        if let Some(p) = path.as_deref_mut() {
-            p.steps.pop();
-        }
+        path.steps.push(Step::List(i, j));
+        total += estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
+        path.steps.pop();
     }
     total
 }
 
 fn estimate_block_body(
     block: &Block,
-    mut path: Option<&mut TextPath>,
+    path: &mut TextPath,
     font_px: f32,
     line_height: f32,
     eff_w: f32,
     scales: &[f32; 6],
-    code_cap: &dyn Fn(&TextPath, &str) -> Option<f32>,
+    code_look: CodeLooks<'_>,
 ) -> f32 {
     match block {
         Block::Paragraph(inlines) => {
@@ -836,7 +842,7 @@ fn estimate_block_body(
             let inner_w = (eff_w - 1.6 * font_px).max(NESTED_MIN_W);
             let mut total = 0.0;
             for i in 0..items.len() {
-                total += estimate_list_item(items, i, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
+                total += estimate_list_item(items, i, path, font_px, line_height, inner_w, scales, code_look);
             }
             total.max(font_px * line_height)
         }
@@ -847,13 +853,9 @@ fn estimate_block_body(
                 if j > 0 {
                     total += 0.5 * font_px;
                 }
-                if let Some(p) = path.as_deref_mut() {
-                    p.steps.push(Step::Quote(j));
-                }
-                total += estimate_block_body(b, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
-                if let Some(p) = path.as_deref_mut() {
-                    p.steps.pop();
-                }
+                path.steps.push(Step::Quote(j));
+                total += estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
+                path.steps.pop();
             }
             total.max(font_px * line_height)
         }
@@ -861,13 +863,9 @@ fn estimate_block_body(
             let inner_w = (eff_w - DETAILS_INSET).max(NESTED_MIN_W);
             let summary = match children.first() {
                 Some(b) => {
-                    if let Some(p) = path.as_deref_mut() {
-                        p.steps.push(Step::Details(0));
-                    }
-                    let h = estimate_block_body(b, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
-                    if let Some(p) = path.as_deref_mut() {
-                        p.steps.pop();
-                    }
+                    path.steps.push(Step::Details(0));
+                    let h = estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
+                    path.steps.pop();
                     h
                 }
                 None => font_px * line_height,
@@ -877,13 +875,9 @@ fn estimate_block_body(
             } else {
                 let mut total = summary;
                 for (i, b) in children.iter().enumerate().skip(1) {
-                    if let Some(p) = path.as_deref_mut() {
-                        p.steps.push(Step::Details(i));
-                    }
-                    total += font_px + estimate_block_body(b, path.as_deref_mut(), font_px, line_height, inner_w, scales, code_cap);
-                    if let Some(p) = path.as_deref_mut() {
-                        p.steps.pop();
-                    }
+                    path.steps.push(Step::Details(i));
+                    total += font_px + estimate_block_body(b, path, font_px, line_height, inner_w, scales, code_look);
+                    path.steps.pop();
                 }
                 total
             }
@@ -899,13 +893,9 @@ fn estimate_block_body(
             for ((ci, c), cw) in cols.iter().enumerate().zip(widths) {
                 let mut h = 0.0f32;
                 for (bi, b) in c.blocks.iter().enumerate() {
-                    if let Some(p) = path.as_deref_mut() {
-                        p.steps.push(Step::Column(ci, bi));
-                    }
-                    h += estimate_block_body(b, path.as_deref_mut(), font_px, line_height, cw, scales, code_cap);
-                    if let Some(p) = path.as_deref_mut() {
-                        p.steps.pop();
-                    }
+                    path.steps.push(Step::Column(ci, bi));
+                    h += estimate_block_body(b, path, font_px, line_height, cw, scales, code_look);
+                    path.steps.pop();
                 }
                 heights.push(h);
             }
@@ -914,18 +904,8 @@ fn estimate_block_body(
         Block::Raw { kind, source, .. } => match kind {
             RawKind::FrontMatter => 40.0,
             RawKind::Rule => font_px * 1.5,
-            RawKind::Code => {
-                let est = if source.trim_start().starts_with("```mermaid") {
-                    240.0
-                } else {
-                    let lines = source.lines().count().saturating_sub(2).max(1) as f32;
-                    lines * (font_px * 0.85 * 1.5) + font_px * 1.2
-                };
-                match path.as_deref().and_then(|p| code_cap(p, source)) {
-                    Some(cap) => est.min(cap),
-                    None => est,
-                }
-            }
+            RawKind::Code => marklore_core::codeblock::parse(source)
+                .map_or(font_px * line_height, |code| code_card_height(source, &code, code_look(path, &code), font_px, eff_w)),
             RawKind::Table => {
                 let non_empty = source.lines().filter(|l| !l.trim().is_empty()).count();
                 let rows = non_empty.saturating_sub(1).max(1) as f32;
@@ -964,47 +944,61 @@ fn text_em(text: &str) -> f32 {
     text.chars().map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.52 }).sum()
 }
 
+fn code_em(text: &str) -> f32 {
+    text.chars().map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.58 }).sum()
+}
+
+/// The rows `text` takes as code that wraps at `cap_em`, or does not wrap.
+pub(crate) fn code_rows(text: &str, cap_em: Option<f32>) -> usize {
+    let rows = |line: &str| {
+        let mut rows = 1;
+        if let Some(cap_em) = cap_em {
+            push_em(code_em(line), cap_em.max(1.0), &mut rows, &mut 0.0);
+        }
+        rows
+    };
+    text.split('\n').map(rows).sum()
+}
+
+/// Puts `em` more after `line_em` in the last of `lines`, `cap_em` wide.
+fn push_em(em: f32, cap_em: f32, lines: &mut usize, line_em: &mut f32) {
+    if *line_em > 0.0 && *line_em + em > cap_em {
+        let extra = ((*line_em + em) / cap_em).floor() as usize;
+        *lines += extra.max(1);
+        *line_em = (*line_em + em) % cap_em;
+    } else if em > cap_em {
+        let extra = (em / cap_em).floor() as usize;
+        *lines += extra;
+        *line_em = em % cap_em;
+    } else {
+        *line_em += em;
+    }
+}
+
 fn estimate_inlines_walk(
     inlines: &[Inline],
     cap_em: f32,
     lines: &mut usize,
     line_em: &mut f32,
 ) {
-    let push_em = |em: f32, lines: &mut usize, line_em: &mut f32| {
-        if *line_em > 0.0 && *line_em + em > cap_em {
-            let extra = ((*line_em + em) / cap_em).floor() as usize;
-            *lines += extra.max(1);
-            *line_em = (*line_em + em) % cap_em;
-        } else if em > cap_em {
-            let extra = (em / cap_em).floor() as usize;
-            *lines += extra;
-            *line_em = em % cap_em;
-        } else {
-            *line_em += em;
-        }
-    };
     for inl in inlines {
         match inl {
             Inline::Text { text, .. } => {
-                push_em(text_em(text), lines, line_em);
+                push_em(text_em(text), cap_em, lines, line_em);
             }
             Inline::Code { text, .. } => {
-                let em: f32 = text
-                    .chars()
-                    .map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.58 })
-                    .sum();
-                push_em(em, lines, line_em);
+                push_em(code_em(text), cap_em, lines, line_em);
             }
             Inline::Math { tex, .. } => {
                 let em = tex.chars().count() as f32 * 0.55 + 0.5;
-                push_em(em, lines, line_em);
+                push_em(em, cap_em, lines, line_em);
             }
             Inline::Link { children, .. } | Inline::Html { children, .. } => {
                 estimate_inlines_walk(children, cap_em, lines, line_em);
             }
             Inline::Raw { source } => {
                 let em = source.chars().count() as f32 * 0.52;
-                push_em(em, lines, line_em);
+                push_em(em, cap_em, lines, line_em);
             }
             Inline::SoftBreak | Inline::HardBreak => {
                 *lines += 1;
@@ -1016,7 +1010,13 @@ fn estimate_inlines_walk(
 
 #[cfg(test)]
 mod tests {
-    use super::{estimate_block_heights, list_child_gap, list_item_gap, list_item_height_hint, places};
+    use super::{
+        block_height_hint, block_height_hint_for, estimate_block_heights, list_child_gap, list_item_gap, list_item_height_hint, places,
+        read_only_code,
+    };
+    use crate::rawdraw::codetoolbar::CodeLook;
+    use marklore_core::codeblock::CodeBlock;
+    use marklore_core::edit::TextPath;
     use marklore_core::details::Fold;
     use marklore_core::model::{Block, Inline, ListItem, Marks, RawKind};
 
@@ -1037,6 +1037,101 @@ mod tests {
             // The links to the anchor are counted beside the text it marks.
             assert!(crate::backlinks::block_can_have_backlink_badge(&doc, 2), "{anchors}");
         }
+    }
+
+    /// The card of a code block in a text of 16 px, 680 px wide. Around the code
+    /// Standard has 2 px of border, 8 of bar padding, 26 of buttons and a line
+    /// (37), and 30 of padding; Compact 2 and a bar of 27, and 26. A row of code
+    /// is 16 * 0.84 * 1.65 (or 1.5) px.
+    #[test]
+    fn a_code_block_is_as_high_as_what_is_drawn_of_it() {
+        use crate::settings::ReadingStyle::{Compact, Standard};
+        let lines = |n: usize| (0..n).map(|i| format!("x{i}\n")).collect::<String>();
+        let twenty = format!("```rust\n{}```", lines(20));
+        let long = format!("```\n{}\n```", "a".repeat(2000));
+        let table = [
+            ("three lines", Standard, "```rust\na\nb\nc\n```", 67.0 + 3.0 * 22.176),
+            ("a fence of tildes", Standard, "~~~\na\nb\nc\n~~~", 67.0 + 3.0 * 22.176),
+            ("indented code", Standard, "    a\n    b\n    c", 67.0 + 3.0 * 22.176),
+            ("a fence left open", Standard, "```rust\na\nb\nc", 67.0 + 3.0 * 22.176),
+            ("an empty block", Standard, "```\n```", 67.0 + 22.176),
+            ("twenty lines", Standard, twenty.as_str(), 67.0 + 20.0 * 22.176),
+            ("twenty lines", Compact, twenty.as_str(), 55.0 + 20.0 * 20.16),
+            // 1160 em of characters in rows of 646 / 13.44 = 48.07 em.
+            ("a long line", Standard, long.as_str(), 67.0 + 25.0 * 22.176),
+            // The figure is 120 px high at least, with 12 px of padding on each side.
+            ("a diagram", Standard, "```mermaid\ngraph TD\nA-->B\n```", 37.0 + 144.0),
+            ("a diagram after tildes", Standard, "~~~mermaid\ngraph TD\nA-->B\n~~~", 37.0 + 144.0),
+            ("a diagram in capitals", Standard, "```MERMAID\ngraph TD\nA-->B\n```", 37.0 + 144.0),
+            ("another language", Standard, "```mermaidjs\na\nb\nc\n```", 67.0 + 3.0 * 22.176),
+        ];
+        for (what, reading_style, source, expected) in table {
+            crate::settings::set(crate::settings::Settings { reading_style, ..crate::settings::Settings::default() });
+            let h = block_height_hint(&Block::raw(source.to_string(), RawKind::Code), 16.0, 1.7, 680.0);
+            assert!((h - expected).abs() < 0.1, "{what}: {h} for {expected}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_is_as_high_as_its_view_shows_it() {
+        let long = format!("```\n{}\n```", "a".repeat(2000));
+        let many = format!("```rust\n{}```", "a\n".repeat(40));
+        let diagram = "```mermaid\ngraph TD\nA-->B\n```";
+        let height = |source: &str, change: fn(&mut CodeLook)| {
+            let look = |_: &TextPath, block: &CodeBlock| {
+                let mut look = CodeLook::read_only(block, 16.0, 0.0, 1.0);
+                change(&mut look);
+                look
+            };
+            block_height_hint_for(&Block::raw(source.to_string(), RawKind::Code), TextPath::top(0), 16.0, 1.7, 680.0, &look)
+        };
+        for (what, h, expected) in [
+            ("a line that does not wrap", height(&long, |look| look.wrap = false), 67.0 + 22.176),
+            // 18 em of the code are seen.
+            ("folded code", height(&many, |_| {}), 37.0 + 16.0 * 0.84 * 18.0),
+            ("the same unfolded", height(&many, |look| look.cut_h = None), 67.0 + 40.0 * 22.176),
+            ("a fold on its way", height(&many, |look| look.cut_h = Some(300.0)), 337.0),
+            ("the text of a diagram", height(diagram, |look| look.viewport_h = None), 67.0 + 2.0 * 22.176),
+        ] {
+            assert!((h - expected).abs() < 0.1, "{what}: {h} for {expected}");
+        }
+    }
+
+    /// A long block in Read is estimated folded, and at its own place in a list.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_note_is_estimated_with_the_folds_it_has() {
+        let mut cx = gpui::TestAppContext::single();
+        let code = "a\n".repeat(40);
+        let nested = "  a\n".repeat(40);
+        let text = format!("```rust\n{code}```\n\n- item\n\n  ```rust\n{nested}  ```\n");
+        let ed = cx.update(|cx| crate::editor::state_tests::test_editor("Note.md".into(), &text, cx));
+        let in_list = TextPath { steps: vec![marklore_core::edit::Step::List(0, 1)], ..TextPath::top(1) };
+        cx.update(|cx| {
+            ed.update(cx, |e, _| {
+                let refs: Vec<Block> = e.doc.blocks.iter().map(|entry| entry.block.clone()).collect();
+                let heights = |e: &crate::editor::Editor| {
+                    [0, 1].map(|i| {
+                        block_height_hint_for(&refs[i], TextPath::top(i), 16.0, 1.7, 680.0, &|path, block| e.code_look(path, block))
+                    })
+                };
+                e.editable = true;
+                let whole = heights(e);
+                e.editable = false;
+                let folded = heights(e);
+                assert!(e.set_code_open(&in_list, true), "the code in the item");
+                let opened = heights(e);
+                let hidden = 30.0 + 40.0 * 22.176 - 16.0 * 0.84 * 18.0;
+                for (what, got, expected) in [
+                    ("the first block folds", whole[0] - folded[0], hidden),
+                    ("the one in the item folds", whole[1] - folded[1], hidden),
+                    ("only that one is opened", opened[0], folded[0]),
+                    ("as high as before", opened[1], whole[1]),
+                ] {
+                    assert!((got - expected).abs() < 0.1, "{what}: {got} for {expected}");
+                }
+            })
+        });
     }
 
     #[test]
@@ -1104,6 +1199,7 @@ mod tests {
             0.0,
             |_| 0.0,
             |_, anchor| super::undrawn_row_height(anchor, false, false, false),
+            &read_only_code(16.0),
         );
         assert_eq!(h.len(), blocks.len());
         assert!(h[0] < h[1], "short heading {:?} < long para {:?}", h[0], h[1]);
@@ -1141,6 +1237,7 @@ mod tests {
             0.0,
             |_| 0.0,
             |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
+            &read_only_code(16.0),
         );
         let h_padded = estimate_block_heights(
             &blocks,
@@ -1151,6 +1248,7 @@ mod tests {
             40.0,
             |ix| if ix == 3 { 80.0 } else { 0.0 },
             |ix, anchor| undrawn_row_height(anchor, ix == 1, ix >= 2, ix == 3),
+            &read_only_code(16.0),
         );
         let added = |ix: usize| f32::from(h_padded[ix] - h_no_pad[ix]);
         assert!((added(0) - 40.0).abs() < 0.001, "{}", added(0));

@@ -294,6 +294,7 @@ impl NotePeek {
             let pad_x = space::S6;
             let inner_w = px((card_w - pad_x * 2.0).max(160.0));
             let is_footnote_preview = loaded.is_footnote_preview;
+            let footnote_preview_num = loaded.footnote_preview_num;
             let show_footnotes = !is_footnote_preview && !footnotes.is_empty();
             let last_visible = loaded.last_visible;
             let preview_list = loaded.list.clone();
@@ -371,6 +372,7 @@ impl NotePeek {
                             ed_weak: &invalid_ed,
                             images: img_ctx.as_ref(),
                             footnotes: Some(&footnotes),
+                            in_footnote: footnote_preview_num,
                             details_folds: Some(&details_folds),
                             prop_unfolded,
                             prop_more_open,

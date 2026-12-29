@@ -432,7 +432,11 @@ pub(crate) fn render_footnote_def_text(
         .get(0)
         .map(|t| Rc::clone(&t.flat))
         .unwrap_or_else(|| Rc::new(Flat::from_code(source)));
-    let drawn = parts.editor.as_ref().map(|ed| DrawnAt {
+    let ed = parts
+        .editor
+        .as_ref()
+        .or_else(|| host.within_raw().and_then(|r| r.parts.editor.as_ref()));
+    let drawn = ed.map(|ed| DrawnAt {
         texts: ed.drawn.clone(),
         path: marklore_core::Document::raw_html_path(path, 0),
     });
@@ -912,11 +916,12 @@ fn build_inline_cached(
     formulas: &Formulas,
     footnotes: Option<(&FootnoteIndex, bool)>,
     fn_path: Option<&TextPath>,
+    fn_owner: Option<usize>,
     fn_occ_offsets: &[(String, usize)],
     window: &mut Window,
 ) -> Rc<BlockLayout> {
     let dark = crate::theme::current().is_dark();
-    let notes = ShownNotes::of(flat, footnotes, fn_path, fn_occ_offsets);
+    let notes = ShownNotes::of_in(flat, footnotes, fn_path, fn_owner, fn_occ_offsets);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     flat.text.hash(&mut h);
     flat.marks.hash(&mut h);
@@ -985,6 +990,7 @@ struct MathInlineElement {
     formulas: Formulas,
     footnotes: Option<(Arc<FootnoteIndex>, bool)>,
     fn_path: Option<TextPath>,
+    fn_owner: Option<usize>,
     fn_occ_offsets: Vec<(String, usize)>,
     images: Option<(crate::images::ImageContext, TextPath)>,
     align: TextAlign,
@@ -1005,6 +1011,7 @@ impl MathInlineElement {
             formulas,
             footnotes: active_footnotes_pair(),
             fn_path: None,
+            fn_owner: None,
             fn_occ_offsets: Vec::new(),
             images: None,
             align,
@@ -1044,6 +1051,11 @@ impl MathInlineElement {
         self
     }
 
+    fn with_fn_owner(mut self, owner: Option<usize>) -> Self {
+        self.fn_owner = owner;
+        self
+    }
+
     fn with_hits(mut self, hits: Vec<(Vec<HitSpan>, bool)>) -> Self {
         self.hits = hits;
         self
@@ -1059,9 +1071,10 @@ impl MathInlineElement {
         let footnotes = self.footnotes.as_ref().map(|(index, links)| (&**index, *links));
         // The image path names the images' controls and their cell; footnotes keep theirs.
         if let Some((ctx, img_path)) = &self.images {
-            return crate::textblock::layout_read_only_at(
+            return crate::textblock::layout_read_only_in(
                 &self.flat,
                 self.fn_path.as_ref(),
+                self.fn_owner,
                 &self.style,
                 width,
                 &self.formulas,
@@ -1076,7 +1089,7 @@ impl MathInlineElement {
             );
         }
         build_inline_cached(
-            &self.flat, &self.style, width, &self.formulas, footnotes, self.fn_path.as_ref(), &self.fn_occ_offsets, window,
+            &self.flat, &self.style, width, &self.formulas, footnotes, self.fn_path.as_ref(), self.fn_owner, &self.fn_occ_offsets, window,
         )
     }
 }

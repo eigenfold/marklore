@@ -2484,6 +2484,57 @@ mod suite {
     }
 
     #[test]
+    fn listing_many_files_and_status_checks_read_each_folder_once() {
+        let dir = std::env::temp_dir().join(format!("marklore-ix-once-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let mut index = String::new();
+        for i in 0..40 {
+            let name = format!("note-{i:02}.md");
+            fs::write(dir.join(&name), format!("# N{i}\n")).unwrap();
+            fs::write(sub.join(&name), format!("# S{i}\n")).unwrap();
+            index.push_str(&format!("- [n{i}]({name})\n- [s{i}](Sub/{name})\n"));
+        }
+        fs::write(dir.join("_目录.md"), &index).unwrap();
+
+        let _ = take_sync_dir_reads();
+        let _ = treeops::take_folder_reads();
+        let listed = list_folder_sync(Some(&dir), &dir, true, None, None, None).unwrap();
+        assert_eq!(listed.items.len(), 42); // 40 notes + _目录.md + Sub
+        assert_eq!(take_sync_dir_reads(), 1);
+        assert!(treeops::take_folder_reads() <= 1);
+
+        let scan = index_list::scan_index(&index);
+        let mut info = FolderInfo::new(dir.clone());
+        info.status = LoadStatus::Ready;
+        let _ = treeops::take_folder_reads();
+        seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
+        // Batch checks across 40 entries in `Sub/` read `dir` and `Sub` at most once each.
+        assert!(treeops::take_folder_reads() <= 2);
+
+        // `TargetProbe::Ambiguous` never marks an entry as missing.
+        let mut amb_info = FolderInfo::new(dir.clone());
+        amb_info.status = LoadStatus::Ready;
+        let amb_key = status_check_key(&dir, "Sub/d.md");
+        amb_info.statuses.insert(amb_key.clone(), false);
+        let (changed, _) = apply_status_check_outcomes(
+            &mut amb_info,
+            vec![StatusCheckOutcome {
+                key: amb_key.clone(),
+                probe: TargetProbe::Ambiguous,
+                via_link: false,
+                linked: None,
+            }],
+            Some(crate::watch::next_obs_gen()),
+        );
+        assert!(changed);
+        assert_eq!(amb_info.statuses.get(&amb_key), None);
+        assert_eq!(amb_info.resolved_targets.get(&amb_key), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn case_sensitive_sub_items_are_not_deduped_by_lowercase() {
         let sub_dir = Path::new("/kb/sub");
         let a_upper = sub_dir.join("A.md");

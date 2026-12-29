@@ -490,7 +490,7 @@ pub(super) fn open_diagram_viewer(ed: &mut Editor, path: &TextPath, window: &mut
     let Some(Block::Raw { source, .. }) = ed.doc.node(path) else { return Err("not a raw block".into()) };
     let col = crate::settings::current().column_width_px(f32::from(ed.style.size));
     let (font_px, inner_w) = diagram_metrics(
-        &ed.style,
+        ed.style.size,
         effective_card_width(
             px(col),
             ed.doc.node(path).and_then(Block::id).and_then(|id| measured_card_width(cx.entity_id(), id)).or_else(|| Some(ed.live_column_width(px(col)))),

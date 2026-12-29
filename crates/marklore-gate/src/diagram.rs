@@ -42,10 +42,12 @@ pub const FADE_PX: f32 = 32.0;
 /// `/^mermaid\b/i.test(tok.info.trim())`).
 pub fn mermaid_source(raw: &str) -> Option<String> {
     let block = marklore_core::codeblock::parse(raw)?;
-    if block.markup.is_empty() || !is_mermaid_info(&block.params) {
-        return None;
-    }
-    Some(block.text)
+    is_diagram(&block).then_some(block.text)
+}
+
+/// Whether the text of `block` is a diagram's.
+pub fn is_diagram(block: &marklore_core::codeblock::CodeBlock) -> bool {
+    !block.markup.is_empty() && is_mermaid_info(&block.params)
 }
 
 /// A cheap test before parsing: the first line holds `mermaid`.
@@ -54,7 +56,7 @@ pub fn may_be_mermaid(raw: &str) -> bool {
     first.len() < 200 && first.to_ascii_lowercase().contains("mermaid")
 }
 
-fn is_mermaid_info(info: &str) -> bool {
+pub fn is_mermaid_info(info: &str) -> bool {
     let info = info.trim();
     let head = info.get(..7).unwrap_or("");
     head.eq_ignore_ascii_case("mermaid")

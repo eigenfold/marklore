@@ -369,6 +369,7 @@ pub(super) fn preview_height_hints(
         space::S4,
         |ix| if Some(ix) == last_visible { space::S4 } else { 0.0 },
         is_undrawn,
+        &|_, block| crate::rawdraw::codetoolbar::CodeLook::read_only(block, preview_px, 0.0, 1.0),
     )
 }
 

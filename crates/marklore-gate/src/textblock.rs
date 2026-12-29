@@ -297,6 +297,18 @@ impl ShownNotes {
         path: Option<&TextPath>,
         occ_offsets: &[(String, usize)],
     ) -> Self {
+        Self::of_in(flat, footnotes, path, None, occ_offsets)
+    }
+
+    /// Looks up the footnotes of `flat` at `path`, using strict
+    /// `RefPlace::InFootnote` lookup when `in_footnote` is `Some(owner)`.
+    pub(crate) fn of_in(
+        flat: &Flat,
+        footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
+        path: Option<&TextPath>,
+        in_footnote: Option<usize>,
+        occ_offsets: &[(String, usize)],
+    ) -> Self {
         let Some((index, links)) = footnotes.filter(|(index, _)| !index.is_empty()) else {
             return Self::default();
         };
@@ -312,7 +324,13 @@ impl ShownNotes {
                 occ = *next;
                 *next += 1;
             }
-            if let Some(num) = index.number_for_raw(path, source, occ) {
+            let num = match (in_footnote, path) {
+                (Some(owner), Some(p)) => index
+                    .ref_at(&marklore_core::footnotes::RefPlace::InFootnote { owner, path: p.clone() }, source, occ)
+                    .map(|r| r.num),
+                _ => index.number_for_raw(path, source, occ),
+            };
+            if let Some(num) = num {
                 nums.push((at, num));
             }
         }
@@ -733,8 +751,31 @@ pub(crate) fn layout_read_only_at(
     window: &mut Window,
     cx: &App,
 ) -> Rc<BlockLayout> {
+    layout_read_only_in(
+        flat, path, None, style, width, formulas, images, code_highlights,
+        footnotes, fn_occ_offsets, align, image_align, window, cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_read_only_in(
+    flat: &Flat,
+    path: Option<&TextPath>,
+    in_footnote: Option<usize>,
+    style: &TextStyle,
+    width: Pixels,
+    formulas: &Formulas,
+    images: Option<&crate::images::ImageContext>,
+    code_highlights: Option<&Rc<Vec<CodeSpan>>>,
+    footnotes: Option<(&marklore_core::footnotes::FootnoteIndex, bool)>,
+    fn_occ_offsets: &[(String, usize)],
+    align: TextAlign,
+    image_align: Option<marklore_core::images::ImageAlign>,
+    window: &mut Window,
+    cx: &App,
+) -> Rc<BlockLayout> {
     cached_layout(
-        flat, path, style, width, true, formulas, None, images, code_highlights,
+        flat, path, in_footnote, style, width, true, formulas, None, images, code_highlights,
         BrokenMarks::default(), footnotes, fn_occ_offsets, align, image_align, window, cx,
     )
 }
@@ -2285,6 +2326,7 @@ fn build(
         cached_layout(
             &flat,
             noted,
+            None,
             style,
             width,
             is_read,
@@ -2314,6 +2356,7 @@ pub(crate) fn has_image_atom(flat: &Flat) -> bool {
 fn cached_layout(
     flat: &Flat,
     path: Option<&TextPath>,
+    in_footnote: Option<usize>,
     style: &TextStyle,
     width: Pixels,
     read: bool,
@@ -2341,7 +2384,7 @@ fn cached_layout(
     let vh_px = images.map_or(0, |ctx| ctx.viewport_h.round().max(0.0) as u32);
     // A picture that cannot be shown says so in the interface's size and language.
     let img_ui = has_img.then(|| (crate::settings::with_current(|s| s.ui_size), marklore_core::i18n::lang()));
-    let notes = ShownNotes::of(flat, footnotes, path, fn_occ_offsets);
+    let notes = ShownNotes::of_in(flat, footnotes, path, in_footnote, fn_occ_offsets);
     let align_tag = (align as u8) | (image_align.map_or(0, |a| a as u8 + 1) << 4);
     let dark = crate::theme::current().is_dark();
     // The layout contains editor-bound image actions and paths resolved from

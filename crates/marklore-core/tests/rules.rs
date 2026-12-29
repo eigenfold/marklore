@@ -5,9 +5,14 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use marklore_core::edit::{TextPath, frontmatter_field_texts};
 use marklore_core::linktarget::LinkTarget;
+use marklore_core::properties::{PropertyField, card_layout, read_properties};
 use marklore_core::treeops::CaseTwins;
-use marklore_core::{backlinks, breadcrumb, export, export_multi, images, index_list, library, treeops};
+use marklore_core::{
+    Block, Document, Entry, RawKind, backlinks, breadcrumb, codeblock, export, export_multi,
+    images, index_list, library, rawview, treeops,
+};
 
 fn no_twins() -> CaseTwins {
     CaseTwins::read::<&Path>([])
@@ -296,6 +301,58 @@ fn exported_link(main: &str, places: &[&str]) -> Option<usize> {
     (0..places.len()).find(|ix| html.contains(&format!("<a href=\"#n{}\" rel=\"noreferrer\">x</a>", ix + 2)))
 }
 
+/// What the properties card of a note shows, in the window, in a copy and on an exported page.
+#[test]
+fn prop_card_order() {
+    let keys = |fields: &[PropertyField]| fields.iter().map(|f| f.key.clone()).collect::<Vec<_>>().join(" ");
+    for row in rows(include_str!("fixtures/rules/prop-card-order.tsv")) {
+        let [yaml, heading, title, shown, technical, when, page_card] = row[..] else { panic!("{row:?}") };
+        let yaml = written(yaml);
+        let card = card_layout(&yaml, heading == "no");
+        assert_eq!(card.title.as_ref().map_or("", |f| &f.text), title, "{row:?}");
+        assert_eq!(keys(&card.shown), shown, "{row:?}");
+        assert_eq!(keys(&card.technical), technical, "{row:?}");
+        assert_eq!(card.when().map_or("", |f| &f.key), when, "{row:?}");
+
+        let body = if heading == "yes" { "# Head" } else { "Text." };
+        let note = format!("---\n{yaml}\n---\n\n{body}\n");
+        let fields = read_properties(&yaml);
+        let texts = |keys: &str| -> Vec<String> {
+            let field = |key: &str| fields.iter().find(|f| f.key == key).unwrap();
+            keys.split_whitespace().flat_map(|key| frontmatter_field_texts(field(key))).collect()
+        };
+        let doc = Document::open(&note);
+        for (open, more) in [(false, false), (true, false), (true, true)] {
+            let mut want: Vec<_> = (!title.is_empty()).then(|| title.to_string()).into_iter().collect();
+            want.extend(if open { texts(shown) } else { Vec::new() });
+            want.extend(if more { texts(technical) } else { Vec::new() });
+            let slots: Vec<_> = doc.frontmatter_card_slots(0, open, more).into_iter().map(|s| s.text).collect();
+            assert_eq!(slots, want, "{row:?}");
+        }
+
+        let page = export::export_html_document(
+            &note,
+            &Default::default(),
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+        )
+        .unwrap()
+        .html;
+        let above = format!(r#"<div class="fm-title" role="heading" aria-level="1">{title}</div>"#);
+        assert_eq!(page.contains(&above), !title.is_empty(), "{row:?}");
+        let card = page.split_once(r#"<details class="front-matter""#);
+        assert_eq!(card.is_some(), page_card == "yes", "{row:?}");
+        let Some((_, card)) = card else { continue };
+        let drawn = |part: &str| -> Vec<String> {
+            let key = |rest: &str| rest.split_once('"').unwrap().0.to_string();
+            part.split(r#"<span class="fm-key" title=""#).skip(1).map(key).collect()
+        };
+        let (first, folded) = card.split_once(r#"<details class="fm-more""#).unwrap_or((card, ""));
+        assert_eq!(drawn(first).join(" "), shown, "{row:?}");
+        assert_eq!(drawn(folded).join(" "), technical, "{row:?}");
+    }
+}
+
 include!("fixtures/rules/hold.rs");
 
 /// What an index page lists: each entry with how many stand above it, the name
@@ -358,6 +415,85 @@ fn index_entries() {
         }
         // Renaming and removing each unique local note entry works identically.
         let twins = treeops::CaseTwins::read::<&Path>([]);
+        for i in 0..want.len() {
+            let entry = &scan.entries[i];
+            let edit = index_list::remove_entry(text, i).unwrap_or_else(|| panic!("remove {what} [{i}] returned None"));
+            let after_scan = index_list::scan_index(&edit.text);
+            assert_eq!(edit.entry_map.forward[i], None, "remove map {what} [{i}]");
+            assert_eq!(edit.entry_map.after_len, after_scan.entries.len(), "remove map len {what} [{i}]");
+            let mut exp_removed = want.clone();
+            exp_removed.remove(i);
+            let promoted_count = index_list::last_under(&scan, i) - i;
+            for item in exp_removed.iter_mut().skip(i).take(promoted_count) {
+                item.0 = item.0.saturating_sub(1);
+            }
+            let got_removed: Vec<_> = after_scan
+                .entries
+                .iter()
+                .map(|e| (e.depth, e.name.as_deref().unwrap_or(""), e.title.as_str()))
+                .collect();
+            assert_eq!(got_removed, exp_removed, "remove entries {what} [{i}]: {}", edit.text);
+            // Every byte outside the removed item's line range stays identical.
+            let prefix_bytes: usize = scan.lines[entry.line].start;
+            assert_eq!(
+                &edit.text[..prefix_bytes],
+                &text[..prefix_bytes],
+                "remove prefix bytes {what} [{i}]"
+            );
+            if entry.children.is_empty() {
+                let mut exp = String::from(scan.bom);
+                let mut lines: Vec<(&str, &str)> = scan
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| *k < entry.line || *k > entry.end_line)
+                    .map(|(_, l)| (l.text.as_str(), l.eol.as_str()))
+                    .collect();
+                let len = lines.len();
+                for (_, eol) in lines.iter_mut().take(len.saturating_sub(1)) {
+                    if eol.is_empty() {
+                        *eol = scan.eol;
+                    }
+                }
+                if let Some((_, last_eol)) = lines.last_mut() {
+                    *last_eol = "";
+                }
+                for (t, eol) in lines {
+                    exp.push_str(t);
+                    exp.push_str(eol);
+                }
+                assert_eq!(edit.text, exp, "remove leaf bytes {what} [{i}]");
+            } else {
+                let tail_start_line = entry.end_line + 1;
+                if tail_start_line < scan.lines.len() {
+                    let tail = &text[scan.lines[tail_start_line].start..];
+                    assert!(
+                        edit.text.ends_with(tail),
+                        "remove parent tail bytes {what} [{i}]: expected end {tail:?}, got {:?}",
+                        edit.text
+                    );
+                }
+            }
+            // Inserting After and Into never splits an item's title from its continuation lines.
+            for place in [index_list::Place::After, index_list::Place::Into] {
+                let ins = index_list::insert_entry(text, "Ins", "ins.md", Some(i), place)
+                    .unwrap_or_else(|| panic!("insert {place:?} {what} [{i}] returned None"));
+                let ins_scan = index_list::scan_index(&ins.text);
+                assert_eq!(ins_scan.entries.len(), want.len() + 1, "insert {place:?} {what} [{i}]: {}", ins.text);
+                let ins_idx = ins_scan.entries.iter().position(|e| e.name.as_deref() == Some("ins.md")).unwrap();
+                let want_parent = if place == index_list::Place::Into {
+                    ins.entry_map.map(i)
+                } else {
+                    entry.parent.and_then(|p| ins.entry_map.map(p))
+                };
+                assert_eq!(ins_scan.entries[ins_idx].parent, want_parent, "insert {place:?} parent {what} [{i}]: {}", ins.text);
+                assert!(
+                    ins_scan.entries[ins_idx].line > entry.end_line,
+                    "insert {place:?} split item {what} [{i}]: {}",
+                    ins.text
+                );
+            }
+        }
         for i in (0..want.len()).filter(|&k| want[k].1.ends_with(".md")) {
             let target = want[i].1;
             let same_ci = want.iter().filter(|e| e.1.to_lowercase() == target.to_lowercase()).count();
@@ -372,15 +508,15 @@ fn index_entries() {
                 exp[i].1 = "renamed-target.md".to_string();
                 exp[i].2 = "Renamed".to_string();
                 assert_eq!(r_names, exp, "rename {what}: {renamed}");
-                if let Some(removed) = treeops::remove_entry(text, target) {
-                    let rem_names: Vec<_> = index_list::scan_index(&removed)
-                        .entries
-                        .into_iter()
-                        .map(|e| e.name.unwrap_or_default())
-                        .collect();
-                    assert!(!rem_names.iter().any(|n| n == target), "remove {what}: {removed}");
-                }
             }
+            let by_name = treeops::remove_entry(text, target)
+                .unwrap_or_else(|| panic!("treeops::remove_entry {what} ({target}) returned None"));
+            let exact_idx = index_list::entry_of(&scan.entries, target).unwrap();
+            assert_eq!(
+                by_name,
+                index_list::remove_entry(text, exact_idx).unwrap().text,
+                "treeops::remove_entry bytes {what} ({target})"
+            );
         }
         // The check for missing notes.
         let got = treeops::checkable_entries(text, "/lib/_目录.md");
@@ -462,7 +598,25 @@ fn index_moves() {
                 (index_list::move_entry(text, i, at(other), place), drop)
             }
         };
-        assert_eq!(page.map_or(text.clone(), |edit| edit.text), after, "{row:?}");
+        let page_text = match page {
+            Some(edit) => {
+                let before_scan = index_list::scan_index(text);
+                let after_scan = index_list::scan_index(&edit.text);
+                assert_eq!(after_scan.entries.len(), before_scan.entries.len(), "move count {row:?}: {}", edit.text);
+                assert_eq!(edit.entry_map.after_len, after_scan.entries.len(), "move map len {row:?}");
+                let inv = edit.entry_map.invert();
+                for (old_idx, e) in before_scan.entries.iter().enumerate() {
+                    let new_idx = edit.entry_map.map(old_idx).expect("move maps every entry");
+                    assert_eq!(inv.map(new_idx), Some(old_idx), "move invert {row:?}");
+                    let moved = &after_scan.entries[new_idx];
+                    assert_eq!(moved.title, e.title, "move title {row:?}: {}", edit.text);
+                    assert_eq!(moved.name, e.name, "move name {row:?}: {}", edit.text);
+                }
+                edit.text
+            }
+            None => text.clone(),
+        };
+        assert_eq!(page_text, after, "{row:?}");
         let index = root.join("_目录.md");
         fs::write(&index, text).unwrap();
         treeops::edit_tree_index(&root, &root, name, &tree, &HashMap::new(), &backups).unwrap();
@@ -1170,6 +1324,44 @@ fn heading_anchors() {
     }
 }
 
+fn assert_unique_footnote_targets(html: &str, label: &str) {
+    let mut backrefs = 0usize;
+    let mut rest = html;
+    while let Some(at) = rest.find("class=\"footnote-backref\"") {
+        let before = &rest[..at];
+        let href_at = before
+            .rfind("href=\"#")
+            .unwrap_or_else(|| panic!("{label}: backref missing href"));
+        let id = &before[href_at + "href=\"#".len()..];
+        let end = id.find('"').unwrap();
+        let target = &id[..end];
+        let needle = format!("id=\"{target}\"");
+        assert_eq!(
+            html.matches(&needle).count(),
+            1,
+            "{label}: backref target {needle} not unique"
+        );
+        backrefs += 1;
+        rest = &rest[at + "class=\"footnote-backref\"".len()..];
+    }
+    let mut refs = 0usize;
+    let mut rest = html;
+    while let Some(at) = rest.find("<sup class=\"footnote-ref\"><a href=\"#") {
+        let after = &rest[at + "<sup class=\"footnote-ref\"><a href=\"#".len()..];
+        let end = after.find('"').unwrap();
+        let target = &after[..end];
+        let needle = format!("<li id=\"{target}\"");
+        assert_eq!(
+            html.matches(&needle).count(),
+            1,
+            "{label}: ref target {needle} not unique"
+        );
+        refs += 1;
+        rest = &after[end..];
+    }
+    assert_eq!(refs, backrefs, "{label}: ref count != backref count");
+}
+
 #[test]
 fn rename_rewrites_all_unique_heading_names_and_ref_links() {
     let base = fresh("rule-rename-heading-names");
@@ -1334,23 +1526,32 @@ fn footnote_order() {
     use marklore_core::{doc::Document, footnotes::FootnoteIndex};
     let table = include_str!("fixtures/rules/footnote-order.tsv");
     for row in rows(table) {
-        let [what, md_raw, order_raw, body_raw, backrefs_raw] = row[..] else {
+        let [what, md_raw, order_raw, body_raw, backrefs_raw, backref_ids_raw] = row[..] else {
             panic!("{row:?}");
         };
         let md = written(md_raw);
         let order: Vec<&str> = order_raw.split(',').collect();
         let body_nums: Vec<usize> = body_raw.split(',').map(|s| s.parse().unwrap()).collect();
         let backrefs: Vec<usize> = backrefs_raw.split(',').map(|s| s.parse().unwrap()).collect();
+        let expected_ids: Vec<Vec<&str>> = backref_ids_raw
+            .split(';')
+            .map(|group| group.split(',').collect())
+            .collect();
 
         let doc = Document::open(&md);
         let idx = FootnoteIndex::build(&doc);
         assert_eq!(idx.entries.len(), order.len(), "{what}: entry count");
-        for (k, (&marker, &bcount)) in order.iter().zip(backrefs.iter()).enumerate() {
+        for (k, ((&marker, &bcount), want_ids)) in order
+            .iter()
+            .zip(backrefs.iter())
+            .zip(expected_ids.iter())
+            .enumerate()
+        {
             let n = k + 1;
             let src = idx.inline_body(n).or_else(|| idx.def_body(n)).unwrap_or("");
             assert!(src.contains(marker), "{what}: fn{n} ({src:?}) missing {marker:?}");
             assert_eq!(idx.entries[k].refs.len(), bcount, "{what}: fn{n} refs");
-            assert_eq!(idx.backref_ids(n).len(), bcount, "{what}: fn{n} backref_ids");
+            assert_eq!(idx.backref_ids(n), *want_ids, "{what}: fn{n} backref_ids");
         }
 
         // Single-note HTML export matches FootnoteIndex order, body numbers, and backrefs.
@@ -1370,6 +1571,10 @@ fn footnote_order() {
                     k + 1
                 );
             }
+        }
+        assert_unique_footnote_targets(&html, &format!("{what} single"));
+        if what == "depth_limit_16" {
+            assert!(html.contains("^[d17]"), "{what}: expected literal ^[d17]\n{html}");
         }
 
         // Multi-note HTML export matches FootnoteIndex order, body numbers, and backrefs.
@@ -1420,6 +1625,123 @@ fn footnote_order() {
                 );
             }
         }
+        assert_unique_footnote_targets(&mhtml, &format!("{what} multi"));
+    }
+}
+
+#[test]
+fn footnote_multi_and_folder_two_notes_same_label() {
+    let one = "First[^n] and ^[one-inline].\n\n[^n]: note-one\n";
+    let two = "Second[^n] and ^[two-inline].\n\n[^n]: note-two\n";
+
+    // Collected multi-note HTML export.
+    let plan = export_multi::MultiExportPlan {
+        note_count: 2,
+        items: vec![
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from("/lib/one.md")),
+                title: "one".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(one.into()),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(PathBuf::from("/lib/two.md")),
+                title: "two".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: Some(two.into()),
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+        ],
+        ..Default::default()
+    };
+    let mopts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: Vec::new(),
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    let mhtml = export_multi::export_multi_html_document_with_assets(
+        &plan,
+        &HashMap::new(),
+        &mopts,
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .html;
+    assert_unique_footnote_targets(&mhtml, "collected two notes");
+    assert!(mhtml.contains("id=\"n1-fn1\"") && mhtml.contains("id=\"n2-fn1\""), "{mhtml}");
+    assert!(mhtml.contains("id=\"n1-fnref1\"") && mhtml.contains("id=\"n2-fnref1\""), "{mhtml}");
+
+    // Folder HTML export.
+    let dir = fresh("rule-footnotes-folder");
+    let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("one.md"), one).unwrap();
+    fs::write(src_dir.join("two.md"), two).unwrap();
+    let folder_plan = export_multi::MultiExportPlan {
+        note_count: 2,
+        items: vec![
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(src_dir.join("one.md")),
+                title: "one".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+            export_multi::PlanItem::Note(export_multi::PlannedNote {
+                path: Some(src_dir.join("two.md")),
+                title: "two".into(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            }),
+        ],
+        ..Default::default()
+    };
+    let fopts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![src_dir.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+    export_multi::export_multi_html_folder_with_assets(
+        &folder_plan,
+        &HashMap::new(),
+        &out_dir,
+        &fopts,
+        Some(&src_dir),
+        &[],
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    for name in ["one.html", "two.html"] {
+        let html = fs::read_to_string(out_dir.join(name)).unwrap();
+        assert_unique_footnote_targets(&html, name);
     }
 }
 
@@ -1454,5 +1776,46 @@ fn utf16_offsets() {
             "rto16" => assert_eq!(utf16::range_to_utf16(text, a..b), wa..wb, "{case}"),
             other => panic!("unknown kind {other} in {case}"),
         }
+    }
+}
+
+/// Code block body and language without fences or indent, through both the
+/// editing path (`codeblock::parse` / `Document`) and the read-only view (`rawview`).
+#[test]
+fn code_blocks() {
+    let table = include_str!("fixtures/rules/code-blocks.tsv");
+    for row in rows(table) {
+        let [source, lang, text, what] = row[..] else { panic!("{row:?}") };
+        let source = written(source);
+        let want_lang = (!lang.is_empty()).then_some(lang);
+        let want_text = written(text);
+
+        // Editing way in.
+        let mut doc = Document::open("");
+        doc.blocks = vec![Entry::new(Block::raw(source.clone(), RawKind::Code), None)];
+        let p = TextPath::top(0);
+        if source.is_empty() {
+            assert!(codeblock::parse(&source).is_none(), "{what}");
+            assert!(doc.code_at(&p).is_none(), "{what}");
+        } else {
+            let cb = doc.code_at(&p).unwrap_or_else(|| panic!("{what}: expected code block"));
+            assert_eq!((cb.lang(), cb.text.as_str()), (want_lang, want_text.as_str()), "{what}");
+            assert_eq!(doc.flat(&p).unwrap().text, want_text, "{what}");
+            let shown = doc.code_shown_at(&p).unwrap_or_else(|| panic!("{what}: expected shown code"));
+            assert_eq!((shown.lang(), shown.text()), (want_lang, want_text.as_str()), "{what}");
+        }
+
+        // Read-only view way in.
+        assert_eq!(
+            rawview::parse(RawKind::Code, &source),
+            rawview::RawView::Code {
+                lang: want_lang.map(str::to_string),
+                code: want_text.clone(),
+            },
+            "{what}",
+        );
+        let texts = rawview::raw_texts_cached(RawKind::Code, &source);
+        let slot = texts.get(0).unwrap_or_else(|| panic!("{what}: expected raw text slot"));
+        assert_eq!((slot.lang.as_deref(), slot.flat.text.as_str()), (want_lang, want_text.as_str()), "{what}");
     }
 }

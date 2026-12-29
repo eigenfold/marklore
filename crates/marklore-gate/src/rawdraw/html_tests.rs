@@ -974,6 +974,124 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
 }
 
 #[test]
+fn nested_footnote_defs_jump_back_and_forth_and_hide_in_read() {
+    let lead: String = (1..=40).map(|i| format!("Spacer paragraph {i}.\n\n")).collect();
+    let note = format!(
+        "Intro [^q] and [^l1] and [^l2].\n\n{lead}> Quoted text.\n>\n> [^q]: quote_foot_body\n\n- List item.\n\n  [^l1]: list_one_body\n\n  [^l2]: list_two_body\n"
+    );
+
+    // Read mode: nested definitions are hidden where written and shown once in the list at the end.
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Read, &note);
+    let (q_path, l1_path, l2_path) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert_eq!(e.footnotes.entries.len(), 3);
+        let q = e.footnotes.entry_by_num(1).unwrap().def_path.clone();
+        let l1 = e.footnotes.entry_by_num(2).unwrap().def_path.clone();
+        let l2 = e.footnotes.entry_by_num(3).unwrap().def_path.clone();
+        assert!(!q.steps.is_empty());
+        assert_eq!(l1.block, l2.block);
+        assert_ne!(l1, l2);
+        assert!(e.footnotes.is_def_path(&q));
+        assert!(e.footnotes.is_def_path(&l1));
+        assert!(e.footnotes.is_def_path(&l2));
+        (q, l1, l2)
+    });
+    for n in [1, 2, 3] {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading(&format!("fn{n}"), w, cx)));
+        settle(vcx);
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let view = e.list.viewport_bounds();
+            let b = *e.footnote_bounds.borrow().get(&n).expect("footnote bounds recorded");
+            assert!(b.is_contained_within(&view), "fn{n} bounds {b:?} outside {view:?}");
+            for p in [&q_path, &l1_path, &l2_path] {
+                assert!(
+                    e.drawn_text(&Document::raw_html_path(p, 0)).is_none(),
+                    "nested def {p:?} must stay hidden in Read mode"
+                );
+            }
+        });
+    }
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading("fnref3", w, cx)));
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert_eq!(e.list.logical_scroll_top().item_ix, 0, "backref must scroll back to block 0");
+    });
+
+    // Edit mode: jumping to #fn1, #fn2, #fn3 lands on each distinct definition pill.
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, &note);
+    for (n, target_path) in [(1usize, q_path), (2, l1_path), (3, l2_path)] {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading(&format!("fn{n}"), w, cx)));
+        settle(vcx);
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let view = e.list.viewport_bounds();
+            let drawn = e
+                .drawn_text(&Document::raw_html_path(&target_path, 0))
+                .unwrap_or_else(|| panic!("fn{n} pill at {target_path:?} not drawn in Edit mode"));
+            assert!(drawn.bounds.is_contained_within(&view), "fn{n} pill {:?} outside {view:?}", drawn.bounds);
+        });
+    }
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading("fnref2", w, cx)));
+    settle(vcx);
+    vcx.update(|_, cx| {
+        assert_eq!(ed.read(cx).caret.path, TextPath::top(0));
+    });
+}
+
+#[test]
+fn compact_details_summary_footnotes_match_index_in_window() {
+    use marklore_core::edit::Step;
+    use marklore_core::footnotes::RefPlace;
+
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(
+        &mut cx,
+        Mode::Read,
+        "<details><summary>S^[one]</summary>Body</details>\n\nAfter^[two]\n",
+    );
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert_eq!(e.footnotes.entries.len(), 2);
+        let raw_path = TextPath::top(0);
+        let sum_path = TextPath { block: 0, steps: vec![Step::Quote(0), Step::Details(0)], cell: None };
+        let texts = e.doc.raw_texts(&raw_path).expect("raw html texts");
+        let slot = texts.slots.first().expect("summary slot");
+        let (path, _) = slot.notes_in(&raw_path);
+        assert_eq!(path.as_ref(), Some(&sum_path));
+        assert_eq!(e.footnotes.ref_at(&RefPlace::Body(sum_path), "^[one]", 0).map(|r| r.num), Some(1));
+        assert_eq!(e.footnotes.ref_at(&RefPlace::Body(TextPath::top(1)), "^[two]", 0).map(|r| r.num), Some(2));
+    });
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading("fn1", w, cx)));
+    settle(vcx);
+    vcx.update(|_, cx| {
+        assert!(ed.read(cx).footnote_bounds.borrow().contains_key(&1));
+    });
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.scroll_to_heading("fnref1", w, cx)));
+    settle(vcx);
+
+    // When a compact summary contains an HTML tag, it stays plain text and does not shift body numbering.
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(
+        &mut cx,
+        Mode::Read,
+        "<details><summary>S^[one]<sup>x</sup></summary>Body</details>\n\nAfter^[two]\n",
+    );
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert_eq!(e.footnotes.entries.len(), 1);
+        let raw_path = TextPath::top(0);
+        let texts = e.doc.raw_texts(&raw_path).expect("raw html texts");
+        let slot = texts.slots.first().expect("summary slot");
+        assert!(slot.flat.text.contains("^[one]"), "expected plain summary text: {:?}", slot.flat.text);
+        assert_eq!(e.footnotes.ref_at(&RefPlace::Body(TextPath::top(1)), "^[two]", 0).map(|r| r.num), Some(1));
+    });
+}
+
+#[test]
 fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
     let lead: String = (1..=40).map(|i| format!("Spacer paragraph {i}.\n\n")).collect();
     let note = format!("Intro.\n\nText[^1].\n\n{lead}[^1]: unique_foot_term\n");
@@ -990,8 +1108,8 @@ fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
                 let b = *e.footnote_bounds.borrow().get(&1).expect("footnote bounds recorded");
                 assert!(b.is_contained_within(&view), "footnote def {b:?} outside {view:?}");
             } else {
-                let def_block = e.footnotes.entry_by_num(1).expect("footnote 1").def_block;
-                let path = Document::raw_html_path(&TextPath::top(def_block), 0);
+                let def_path = e.footnotes.entry_by_num(1).expect("footnote 1").def_path.clone();
+                let path = Document::raw_html_path(&def_path, 0);
                 let text = e.drawn_text(&path).expect("footnote def drawn text in Edit mode");
                 assert!(text.bounds.is_contained_within(&view), "edit footnote def {:?} outside {view:?}", text.bounds);
             }

@@ -14,7 +14,7 @@ use marklore_core::images::ImageAlign;
 use marklore_core::rawview::{HtmlTextSlot, RawTexts, WrapAlign, block_wrapper_aligns};
 
 use super::*;
-use crate::blockdraw::{BlockHost, DETAILS_INSET, DetailsFrame, DrawCtx, RawParts, details_frame, draw_child, nested_width};
+use crate::blockdraw::{BlockHost, DETAILS_INSET, DetailsFrame, DrawCtx, RawParts, details_frame, draw_block, nested_width};
 use crate::tablecell::CellBox;
 use crate::textblock::TextBlock;
 
@@ -169,6 +169,12 @@ impl BlockHost for RawHost<'_> {
     fn is_read(&self) -> bool {
         self.around.is_read()
     }
+    fn hide_footnote_defs(&self) -> bool {
+        self.around.hide_footnote_defs()
+    }
+    fn footnote_owner(&self) -> Option<usize> {
+        self.around.footnote_owner()
+    }
 
     fn text(&self, path: &TextPath, style: TextStyle, align: TextAlign, image_align: Option<ImageAlign>) -> AnyElement {
         let Some((number, text)) = self.text_at(path) else { return div().into_any_element() };
@@ -182,6 +188,7 @@ impl BlockHost for RawHost<'_> {
             .with_images(images.as_ref().map(|images| (images, path.clone())))
             .with_image_align(image_align)
             .with_fn_occ(text.notes_in(self.raw_path))
+            .with_fn_owner(self.footnote_owner())
             .with_drawn(self.drawn(number))
             .with_hits(self.hits(number).unwrap_or(&[]).to_vec());
         if let Some((spans, click)) = self.marks(number) {
@@ -264,13 +271,17 @@ pub(super) fn render_html_blocks(
                 let wrap = WrapAlign { text: *align, block: *align };
                 col.child(render_html_blocks(inside, blocks, &here, bx, DrawCtx { wrap, ..ctx }, window))
             }
-            HtmlBlock::Details { open, summary, body } => {
+            HtmlBlock::Details { open, summary, summary_inlines, body } => {
                 let bx = HtmlBox { room: nested_width(bx.room, px(DETAILS_INSET)), margins: true };
                 let ctx = DrawCtx { max_width: bx.room, ..ctx };
                 let frame = inside.fold(&here, *open, ctx.style);
                 let mut at = here.clone();
                 at.steps.push(Step::Details(0));
-                let summary = inside.flow(summary, &at, bx, ctx);
+                let summary = if summary_inlines.is_some() {
+                    inside.text(&at, ctx.style.clone(), align_to_text_align(ctx.wrap.text), None)
+                } else {
+                    inside.flow(summary, &at, bx, ctx)
+                };
                 col.child(details_frame(frame, Some(summary), |_| {
                     if body.is_empty() {
                         return Vec::new();
@@ -281,9 +292,14 @@ pub(super) fn render_html_blocks(
             }
             HtmlBlock::Blocks(inner) => {
                 let wraps = block_wrapper_aligns(inner, ctx.wrap);
-                col.children(inner.iter().zip(wraps).enumerate().map(|(j, (block, wrap))| {
+                col.children(inner.iter().zip(wraps).enumerate().filter_map(|(j, (block, wrap))| {
+                    let mut child_path = here.clone();
+                    child_path.steps.push(Step::Quote(j));
+                    if crate::blockdraw::is_hidden_footnote_def(inside, block, &child_path) {
+                        return None;
+                    }
                     let ctx = DrawCtx { max_width: bx.room, wrap, ..ctx };
-                    draw_child(inside, block, &here, Step::Quote(j), ctx, window)
+                    Some(draw_block(inside, block, &child_path, ctx, window))
                 }))
             }
         };

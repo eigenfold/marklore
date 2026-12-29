@@ -73,6 +73,10 @@ pub enum HtmlBlock {
         open: bool,
         /// Empty when none is written: what is shown for it is `TextWalk::fold`'s.
         summary: Vec<HtmlInline>,
+        /// When `<summary>` held plain text alone (no HTML tags) and passes the
+        /// raw-HTML summary check, its Markdown inline content parsed once and
+        /// shared by index, window, and export.
+        summary_inlines: Option<Vec<Inline>>,
         body: Vec<HtmlBlock>,
     },
     CommentOnly,
@@ -112,7 +116,13 @@ fn parse_with_fold_tags(kind: RawKind, source: &str) -> (RawView, Vec<Range<usiz
             (RawView::Quote(blocks), tags)
         }
         RawKind::Code => {
-            let (lang, code) = parse_code(source);
+            let (lang, code) = match crate::codeblock::parse(source) {
+                Some(cb) => {
+                    let lang = cb.lang().map(ToString::to_string);
+                    (lang, cb.text)
+                }
+                None => (None, String::new()),
+            };
             (RawView::Code { lang, code }, Vec::new())
         }
         RawKind::Rule => (RawView::Rule, Vec::new()),
@@ -351,63 +361,6 @@ fn parse_quote_with_tags(source: &str) -> (Vec<Block>, Vec<Range<usize>>) {
     (blocks, mapped)
 }
 
-/// Extracts optional info language and normalized body lines for fenced or indented code.
-fn parse_code(source: &str) -> (Option<String>, String) {
-    let norm = source.replace("\r\n", "\n");
-    let lines: Vec<&str> = norm.split('\n').collect();
-    let first = lines.first().copied().unwrap_or("");
-    let indent = first.len() - first.trim_start_matches(' ').len();
-    let after_indent = &first[indent..];
-
-    if indent <= 3 {
-        let fence_ch = after_indent.as_bytes().first().copied();
-        if matches!(fence_ch, Some(b'`') | Some(b'~')) {
-            let ch = fence_ch.unwrap() as char;
-            let fence_len = after_indent.bytes().take_while(|&b| b as char == ch).count();
-            let info = &after_indent[fence_len..];
-            if fence_len >= 3 && (ch == '~' || !info.contains('`')) {
-                let lang = crate::codeblock::params_lang(info).map(ToString::to_string);
-
-                let mut end = lines.len();
-                if end > 1 {
-                    let last = lines[end - 1];
-                    let li = last.len() - last.trim_start_matches(' ').len();
-                    let lt = &last[li..];
-                    if li <= 3 {
-                        let close_len = lt.bytes().take_while(|&b| b as char == ch).count();
-                        if close_len >= fence_len && lt[close_len..].trim().is_empty() {
-                            end -= 1;
-                        }
-                    }
-                }
-
-                let body: Vec<&str> = lines[1..end]
-                    .iter()
-                    .map(|l| strip_up_to_spaces(l, indent))
-                    .collect();
-                return (lang, body.join("\n"));
-            }
-        }
-    }
-
-    let body: Vec<&str> = lines
-        .iter()
-        .map(|l| {
-            if let Some(rest) = l.strip_prefix('\t') {
-                rest
-            } else {
-                strip_up_to_spaces(l, 4)
-            }
-        })
-        .collect();
-    (None, body.join("\n"))
-}
-
-fn strip_up_to_spaces(s: &str, max_spaces: usize) -> &str {
-    let spaces = s.bytes().take(max_spaces).take_while(|&b| b == b' ').count();
-    &s[spaces..]
-}
-
 /// How rendered text shows an inline raw atom (`Inline::Raw`), as Electron's
 /// Read view shows the HTML markdown-it makes of it after its sanitizer
 /// (`src/markdown.js`: `finishHtml`).
@@ -513,7 +466,7 @@ fn parse_html_or_table_with_tags(source: &str) -> (RawView, Vec<Range<usize>>) {
     if let Some(table) = try_parse_html_table(source, &tokens, &spans, false) {
         return (RawView::Table(table), Vec::new());
     }
-    if let Some((blocks, tags)) = parse_html_tokens_with_tags(tokens.clone(), &spans) {
+    if let Some((blocks, tags)) = parse_html_tokens_with_tags(source, tokens.clone(), &spans) {
         return (RawView::Html(blocks), tags);
     }
     // Beyond the subset above: what the sanitized page shows, read into the
@@ -1021,7 +974,27 @@ fn flush_flow(blocks: &mut Vec<HtmlBlock>, flow: &mut Vec<HtmlInline>) {
     }
 }
 
+/// Parses a compact `<details><summary>…</summary>` label that holds only
+/// plain text (no HTML tags) as inline Markdown, matching export's raw-HTML
+/// summary check so index, window, and export agree.
+fn compact_summary_inlines(raw: &str) -> Option<Vec<Inline>> {
+    if raw.ends_with('\\') {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('<') || (trimmed.contains("^[") && !trimmed.contains(']')) {
+        return None;
+    }
+    if (trimmed.contains('\n') || trimmed.contains('`'))
+        && !crate::export::validate_compact_summary(trimmed)
+    {
+        return None;
+    }
+    Some(parse_cell_inlines(trimmed))
+}
+
 struct HtmlParser<'a> {
+    src: &'a str,
     tokens: Vec<Token>,
     spans: &'a [Range<usize>],
     pos: usize,
@@ -1167,8 +1140,8 @@ impl HtmlParser<'_> {
         if let Some(span) = self.spans.get(tag_pos) {
             self.details_tags.push(span.clone());
         }
-        let (summary, body) = if self_close { Default::default() } else { self.parse_details(style)? };
-        Some(HtmlBlock::Details { open, summary, body })
+        let (summary, summary_inlines, body) = if self_close { Default::default() } else { self.parse_details(style)? };
+        Some(HtmlBlock::Details { open, summary, summary_inlines, body })
     }
 
     fn parse_inline_tag(
@@ -1203,8 +1176,8 @@ impl HtmlParser<'_> {
         None
     }
 
-    fn parse_details(&mut self, style: HtmlStyle) -> Option<(Vec<HtmlInline>, Vec<HtmlBlock>)> {
-        let mut summary: Option<Vec<HtmlInline>> = None;
+    fn parse_details(&mut self, style: HtmlStyle) -> Option<(Vec<HtmlInline>, Option<Vec<Inline>>, Vec<HtmlBlock>)> {
+        let mut summary: Option<(Vec<HtmlInline>, Option<Vec<Inline>>)> = None;
         let mut body_blocks = Vec::new();
         let mut flow = Vec::new();
 
@@ -1213,7 +1186,8 @@ impl HtmlParser<'_> {
                 Token::Close { name } if name == "details" => {
                     self.pos += 1;
                     flush_flow(&mut body_blocks, &mut flow);
-                    return Some((summary.unwrap_or_default(), body_blocks));
+                    let (sflow, sinl) = summary.unwrap_or_default();
+                    return Some((sflow, sinl, body_blocks));
                 }
                 Token::Close { .. } => return None,
                 Token::Comment => {
@@ -1231,12 +1205,26 @@ impl HtmlParser<'_> {
                             if summary.is_some() {
                                 return None;
                             }
+                            let is_first_child = body_blocks.is_empty() && flow.is_empty();
+                            let open_end = self.spans.get(self.pos - 1).map_or(0, |s| s.end);
+                            let start_tok = self.pos;
                             let mut sflow = Vec::new();
+                            let mut inlines = None;
                             if !self_close {
                                 self.parse_inline_tag("summary", style, &mut sflow)?;
                                 trim_flow_trailing(&mut sflow);
+                                let close_tok = self.pos.saturating_sub(1);
+                                let close_start = self.spans.get(close_tok).map_or(open_end, |s| s.start);
+                                let plain_only = is_first_child
+                                    && self.pos > start_tok
+                                    && self.tokens[start_tok..close_tok]
+                                        .iter()
+                                        .all(|t| matches!(t, Token::Text(_)));
+                                if plain_only {
+                                    inlines = self.src.get(open_end..close_start).and_then(compact_summary_inlines);
+                                }
                             }
-                            summary = Some(sflow);
+                            summary = Some((sflow, inlines));
                         }
                         "div" | "p" | "center" => {
                             flush_flow(&mut body_blocks, &mut flow);
@@ -1266,8 +1254,9 @@ impl HtmlParser<'_> {
     }
 }
 
-fn parse_html_tokens_with_tags(tokens: Vec<Token>, spans: &[Range<usize>]) -> Option<(Vec<HtmlBlock>, Vec<Range<usize>>)> {
+fn parse_html_tokens_with_tags(source: &str, tokens: Vec<Token>, spans: &[Range<usize>]) -> Option<(Vec<HtmlBlock>, Vec<Range<usize>>)> {
     let mut parser = HtmlParser {
+        src: source,
         tokens,
         spans,
         pos: 0,
@@ -1765,17 +1754,47 @@ impl<'a> Conv<'a> {
                 let mut children = vec![Block::empty_paragraph()];
                 if !self_close {
                     let mut summary = Vec::new();
-                    while matches!(self.tokens.get(self.pos), Some(Token::Comment)) || matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty()) {
+                    let mut skipped_comment = false;
+                    while matches!(self.tokens.get(self.pos), Some(Token::Comment))
+                        || matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty())
+                    {
+                        if matches!(self.tokens.get(self.pos), Some(Token::Comment)) {
+                            skipped_comment = true;
+                        }
                         self.pos += 1;
                     }
+                    let mut plain_summary_raw: Option<&str> = None;
                     if matches!(self.tokens.get(self.pos), Some(Token::Open { name, self_close: false, .. }) if name == "summary") {
+                        let open_end = self.spans.get(self.pos).map_or(0, |s| s.end);
                         self.pos += 1;
+                        let start_tok = self.pos;
                         self.open.push("details".to_string());
                         self.inlines("summary", Marks::default(), &mut summary)?;
                         self.open.pop();
+                        if !self.clipboard && !skipped_comment {
+                            let close_pos = self.pos.saturating_sub(1);
+                            let closed_by_summary = self.pos > start_tok
+                                && matches!(self.tokens.get(close_pos), Some(Token::Close { name }) if name == "summary");
+                            if closed_by_summary
+                                && self.tokens[start_tok..close_pos].iter().all(|t| matches!(t, Token::Text(_)))
+                            {
+                                let close_start = self.spans.get(close_pos).map_or(open_end, |s| s.start);
+                                plain_summary_raw = self.src.get(open_end..close_start);
+                            }
+                        }
                     }
                     children = vec![Block::Paragraph(tidy(summary))];
                     children.extend(self.blocks(Some("details"))?);
+                    let closed_by_details = matches!(
+                        self.tokens.get(self.pos.saturating_sub(1)),
+                        Some(Token::Close { name }) if name == "details"
+                    );
+                    if closed_by_details
+                        && let Some(raw) = plain_summary_raw
+                        && let Some(parsed) = compact_summary_inlines(raw)
+                    {
+                        children[0] = Block::Paragraph(tidy(parsed));
+                    }
                 }
                 let open = attr(attrs, "open").is_some();
                 let mut fold = crate::details::Fold { folded: !open, ..crate::details::Fold::new_default() };
@@ -2289,8 +2308,11 @@ impl TextWalk {
                 self.text(flat, HtmlSlotKind::Flow { align }, None, !html_flow_is_pure_images(flow));
             }
             HtmlBlock::Aligned { align, blocks } => self.html_blocks(blocks, *align, depth),
-            HtmlBlock::Details { open, summary, body } => {
-                let flat = Flat::from_inlines(&html_flow_to_inlines_rich(summary));
+            HtmlBlock::Details { open, summary, summary_inlines, body } => {
+                let flat = match summary_inlines {
+                    Some(inlines) => Flat::from_inlines(inlines),
+                    None => Flat::from_inlines(&html_flow_to_inlines_rich(summary)),
+                };
                 self.fold(*open, Some(flat), |w| {
                     w.inside(Step::Details(1), true, |w| w.html_blocks(body, Align::None, depth));
                 });
@@ -2374,8 +2396,6 @@ impl TextWalk {
         } else {
             parse(kind, source)
         };
-        // Of HTML the footnote index reads columns alone.
-        let noted = if kind == RawKind::Html && !matches!(view, RawView::Columns(_)) { self.noted.take() } else { None };
         match view {
             RawView::Html(blocks) => self.html_blocks(&blocks, Align::None, depth),
             RawView::Table(tv) => self.table(&tv),
@@ -2384,17 +2404,107 @@ impl TextWalk {
             RawView::Columns(cols) => {
                 for (c, (_, blocks)) in cols.iter().enumerate() {
                     for (i, b) in blocks.iter().enumerate() {
-                        self.inside(Step::Column(c, i), false, |w| w.block(b, HtmlSlotKind::Flow { align: Align::None }, depth));
+                        self.inside(Step::Column(c, i), true, |w| w.block(b, HtmlSlotKind::Flow { align: Align::None }, depth));
                     }
                 }
             }
             RawView::Fallback => self.code(source, None),
             RawView::Rule | RawView::FrontMatter(_) => {}
         }
-        if noted.is_some() {
-            self.noted = noted;
+    }
+}
+
+/// Maps the byte offset of each `<details>` opener in raw HTML `source`
+/// (relative to `source`) to the `TextPath` of its `<summary>` slot under
+/// `base`, following the exact same `Step` sequence as `TextWalk`.
+pub(crate) fn html_summary_paths(source: &str, base: &TextPath) -> HashMap<usize, TextPath> {
+    fn walk_html(
+        blocks: &[HtmlBlock],
+        path: &mut TextPath,
+        tags: &mut std::vec::IntoIter<Range<usize>>,
+        out: &mut HashMap<usize, TextPath>,
+    ) {
+        for (i, hb) in blocks.iter().enumerate() {
+            path.steps.push(Step::Quote(i));
+            match hb {
+                HtmlBlock::Aligned { blocks, .. } => walk_html(blocks, path, tags, out),
+                HtmlBlock::Details { body, .. } => {
+                    if let Some(tag) = tags.next() {
+                        let mut sum = path.clone();
+                        sum.steps.push(Step::Details(0));
+                        out.insert(tag.start, sum);
+                    }
+                    path.steps.push(Step::Details(1));
+                    walk_html(body, path, tags, out);
+                    path.steps.pop();
+                }
+                HtmlBlock::Blocks(inner) => walk_blocks(inner, path, tags, out),
+                HtmlBlock::Flow(_) | HtmlBlock::CommentOnly => {}
+            }
+            path.steps.pop();
         }
     }
+    fn walk_blocks(
+        blocks: &[Block],
+        path: &mut TextPath,
+        tags: &mut std::vec::IntoIter<Range<usize>>,
+        out: &mut HashMap<usize, TextPath>,
+    ) {
+        for (i, block) in blocks.iter().enumerate() {
+            path.steps.push(Step::Quote(i));
+            walk_block(block, path, tags, out);
+            path.steps.pop();
+        }
+    }
+    fn walk_block(
+        block: &Block,
+        path: &mut TextPath,
+        tags: &mut std::vec::IntoIter<Range<usize>>,
+        out: &mut HashMap<usize, TextPath>,
+    ) {
+        match block {
+            Block::Details { children, .. } => {
+                if let Some(tag) = tags.next() {
+                    let mut sum = path.clone();
+                    sum.steps.push(Step::Details(0));
+                    out.insert(tag.start, sum);
+                }
+                for (i, b) in children.iter().enumerate().skip(1) {
+                    path.steps.push(Step::Details(i));
+                    walk_block(b, path, tags, out);
+                    path.steps.pop();
+                }
+            }
+            Block::Quote(children) => walk_blocks(children, path, tags, out),
+            Block::List { items, .. } => {
+                for (i, item) in items.iter().enumerate() {
+                    for (c, b) in item.blocks.iter().enumerate() {
+                        path.steps.push(Step::List(i, c));
+                        walk_block(b, path, tags, out);
+                        path.steps.pop();
+                    }
+                }
+            }
+            Block::Columns(cols) => {
+                for (c, col) in cols.iter().enumerate() {
+                    for (i, b) in col.blocks.iter().enumerate() {
+                        path.steps.push(Step::Column(c, i));
+                        walk_block(b, path, tags, out);
+                        path.steps.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (view, tags) = parse_with_fold_tags(RawKind::Html, source);
+    let mut out = HashMap::new();
+    if let RawView::Html(blocks) = view {
+        let mut path = base.clone();
+        let mut tags = tags.into_iter();
+        walk_html(&blocks, &mut path, &mut tags, &mut out);
+    }
+    out
 }
 
 /// Reads the texts of a raw block.
@@ -2580,7 +2690,7 @@ mod tests {
         };
         assert!(matches!(
             &dblocks[0],
-            HtmlBlock::Details { open: true, summary, body }
+            HtmlBlock::Details { open: true, summary, body, .. }
             if summary.len() == 2 && body.len() == 1
         ));
 

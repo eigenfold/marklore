@@ -672,6 +672,58 @@ pub(crate) fn excerpt_size(nav_size: f32) -> f32 {
     nav_size - 1.0
 }
 
+/// The text shown as a row's excerpt (cleaned of raw Markdown / inline math),
+/// or empty when the row shows none (missing entries and folders).
+pub(crate) fn row_excerpt_text<'a>(
+    missing: bool,
+    is_folder: bool,
+    rest: &'a str,
+    cached: Option<&'a str>,
+) -> Cow<'a, str> {
+    if missing || is_folder {
+        return Cow::Borrowed("");
+    }
+    let trimmed = rest.trim();
+    if !trimmed.is_empty() {
+        Cow::Owned(marklore_core::index_list::plain_excerpt_text(trimmed))
+    } else {
+        Cow::Borrowed(cached.unwrap_or(""))
+    }
+}
+
+/// Shared excerpt width, font size, and line height for drawing and estimation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ExcerptMetrics {
+    pub font_px: f32,
+    pub line_height: f32,
+    pub avail_w: f32,
+}
+
+pub(crate) fn excerpt_metrics(
+    col_w: f32,
+    depth: usize,
+    ui: crate::shell_style::UiScale,
+) -> ExcerptMetrics {
+    let indent = indent_px(depth);
+    let overhead = ix_css::TWISTY_W + sidebar::NOTE_RIGHT + ix_css::ROW_BORDER * 2.0;
+    ExcerptMetrics {
+        font_px: excerpt_size(ui.sm.size),
+        line_height: ui.md.line_height,
+        avail_w: col_w - indent - overhead,
+    }
+}
+
+/// Estimated wrapped line count for an excerpt drawn with `m`: 0 for empty
+/// text, at least 1 for non-empty text, with no upper cap (matching drawing).
+pub(crate) fn estimate_excerpt_lines(text: &str, m: ExcerptMetrics) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let cap_w = m.avail_w.max(m.font_px.max(1.0));
+    let text_w = crate::sections::text_width_hint(text, m.font_px);
+    (text_w / cap_w).ceil().max(1.0)
+}
+
 /// Only a visible excerpt below the title adds to the tree row.
 pub(crate) fn row_height(excerpt_lines: f32, ui: crate::shell_style::UiScale) -> f32 {
     if excerpt_lines > 0.0 {
@@ -1123,6 +1175,34 @@ mod tests {
         assert_eq!(row_height(2.0, ui), 69.0);
         assert_eq!(ui.index_inner_h + 2.0 * ix_css::ROW_BORDER, ui.row_h);
         assert_eq!(ix_css::TWISTY_W, 21.0);
+    }
+
+    #[test]
+    fn row_excerpt_text_and_line_estimate_clean_markdown_and_uncap_long_text() {
+        let ui = crate::shell_style::ui_scale_for(12);
+        let md_rest = "**重要** [说明](https://example.com/a/b/c/d/e/f/g/h/i/j.md)";
+        let cleaned = row_excerpt_text(false, false, md_rest, Some("fallback"));
+        assert_eq!(cleaned.as_ref(), "重要 说明");
+        let narrow = excerpt_metrics(180.0, 0, ui);
+        assert_eq!(estimate_excerpt_lines(&cleaned, narrow), 1.0);
+
+        // Missing entries and folders show no excerpt even if `rest` and `cached` are non-empty.
+        assert_eq!(row_excerpt_text(true, false, md_rest, Some("cached")).as_ref(), "");
+        assert_eq!(row_excerpt_text(false, true, md_rest, Some("cached")).as_ref(), "");
+        assert_eq!(estimate_excerpt_lines("", narrow), 0.0);
+
+        // Empty/whitespace `rest` falls back to cached excerpt.
+        assert_eq!(row_excerpt_text(false, false, "   ", Some("cached")).as_ref(), "cached");
+        assert_eq!(row_excerpt_text(false, false, "", None).as_ref(), "");
+        assert_eq!(estimate_excerpt_lines("x", narrow), 1.0);
+
+        // Twelve-line text is not capped at 8 lines, and narrowing `col_w` grows the estimate.
+        let twelve = "abcde文".repeat(190);
+        let wide_m = excerpt_metrics(680.0, 0, ui);
+        let wide_lines = estimate_excerpt_lines(&twelve, wide_m);
+        assert_eq!(wide_lines, 12.0);
+        assert!(wide_lines > 8.0);
+        assert!(estimate_excerpt_lines(&twelve, excerpt_metrics(340.0, 0, ui)) > wide_lines);
     }
 
     #[test]
