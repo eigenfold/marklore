@@ -2526,7 +2526,7 @@ impl Element for TextBlock {
                 crate::quoteedit::hides_text_caret(ed),
                 ed.dragging,
                 ed.has_pending_pin(),
-                !ed.editable || ed.doc.raw_html_slot(&self.path).is_some(),
+                !ed.editable || (ed.caret.path == self.path && ed.raw_html_slot_cached(&self.path).is_some()),
                 ed.modes.is_read(),
                 ed.upstream,
                 ed.reveal,
@@ -2556,7 +2556,7 @@ impl Element for TextBlock {
                     let diff = (caret_y - view.origin.y) - target_rel;
                     if f32::from(diff).abs() > 1.0 {
                         list.scroll_by(diff);
-                        window.request_animation_frame();
+                        smooth_scroll.request_reveal_frame(window);
                     }
                 }
                 self.editor.update(cx, |e, _| {
@@ -2586,7 +2586,7 @@ impl Element for TextBlock {
                             let jump = f32::from(shift);
                             if cx.reduce_motion() {
                                 list.scroll_by(shift);
-                                window.request_animation_frame();
+                                smooth_scroll.request_reveal_frame(window);
                             } else if jump.abs() > f32::from(view.size.height) * 0.75 {
                                 smooth_scroll.scroll_by_reveal(jump, window, cx);
                             } else {
@@ -2597,10 +2597,8 @@ impl Element for TextBlock {
                         }
                     }
                     let ed = self.editor.read(cx);
-                    if let Some(cell) = ed.doc.cell_path(&self.path)
-                        && crate::rawdraw::hscroll::reveal_table_caret(ed.table_hits.scope_id(), &cell, bounds.origin.x, &c, selected.as_ref(), &layout)
-                    {
-                        window.request_animation_frame();
+                    if crate::rawdraw::hscroll::reveal_caret(ed, &self.path, bounds.origin.x, &c, selected.as_ref(), &layout) {
+                        smooth_scroll.request_reveal_frame(window);
                     }
                     self.editor.update(cx, |e, _| e.reveal = 0);
                 }
@@ -2641,6 +2639,8 @@ impl Element for TextBlock {
                 }
             }
         }
+        #[cfg(all(windows, feature = "shot"))]
+        let mut selection_edge = None;
         if let Some(r) = selected.as_ref().filter(|r| r.start < r.end.min(layout.len())) {
             // This block's part of the selection (it may run on over others).
             let end = r.end.min(layout.len());
@@ -2652,7 +2652,17 @@ impl Element for TextBlock {
             };
             let accent = crate::theme::palette().accent;
             let fill_col = if is_picked_formula { Hsla { a: 0.12, ..accent } } else { self.style.selection };
-            for b in layout.rects(r.start..end) {
+            let rects = layout.rects(r.start..end);
+            #[cfg(all(windows, feature = "shot"))]
+            if active {
+                // The end of the fill at a wrap may be on the preceding line.
+                selection_edge = if caret_at == r.start {
+                    rects.first().copied()
+                } else {
+                    rects.last().copied().map(|mut b| { b.origin.x = b.right(); b })
+                }.map(|mut b| { b.size.width = px(0.0); b });
+            }
+            for b in rects {
                 crate::quoteedit::paint_atom_sel_quad(
                     Bounds { origin: bounds.origin + b.origin, size: b.size },
                     visual,
@@ -2661,6 +2671,14 @@ impl Element for TextBlock {
                     window,
                 );
             }
+        }
+        #[cfg(all(windows, feature = "shot"))]
+        if active && self.editor.read(cx).cells.sel.is_none() {
+            crate::script::latency::painted_head(self.editor.entity_id(), || {
+                let mut end = selection_edge.unwrap_or_else(|| layout.caret_rect(caret_at, upstream));
+                end.origin = bounds.origin + end.origin;
+                (crate::script::latency::Head::Text(Caret { path: self.path.clone(), at: caret_at }), end, selected.is_some())
+            });
         }
         for (spans, is_current) in &find_hits {
             let bg = if *is_current { crate::find::current_match_bg() } else { crate::find::match_bg() };
@@ -2747,7 +2765,7 @@ impl Element for TextBlock {
                 if let Some((_, id)) = hits.iter().find(|(hit, _)| hit.contains(&hit_pos)) {
                     let ed = editor.read(cx);
                     if !ed.preview_hit_is_stale(paint_rev)
-                        && !ed.table_hits.hides(&path, ev.position)
+                        && !ed.table_hides(&path, ev.position)
                         && ed.caret.path == path
                         && ed.sel().is_none()
                         && ed.cells.sel.is_none()
@@ -2777,7 +2795,7 @@ impl Element for TextBlock {
                     && !bubble_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !color_picker_bounds.is_some_and(|b| b.contains(&ev.position))
                     && !mark_popup.get().is_some_and(|b| b.contains(&ev.position))
-                    && !editor.read(cx).table_hits.hides(&path, ev.position)
+                    && !editor.read(cx).table_hides(&path, ev.position)
                     && !editor.read(cx).code_hides(&path, ev.position)
                 {
                     let local = ev.position - live_bounds.origin;

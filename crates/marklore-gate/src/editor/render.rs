@@ -51,6 +51,10 @@ impl BlockHost for EditorHost<'_> {
         Some(&self.ed.footnotes)
     }
 
+    fn raw_texts(&self, path: &TextPath, kind: RawKind, source: &str) -> Rc<marklore_core::rawview::RawTexts> {
+        self.ed.raw_texts_any(path, kind, source)
+    }
+
     fn is_read(&self) -> bool {
         self.ed.modes.is_read()
     }
@@ -172,7 +176,7 @@ impl BlockHost for EditorHost<'_> {
         self.ed.render_diagram(self.this, path, kind, source, ctx.max_width, window)
     }
 
-    fn raw_parts(&self, path: &TextPath, kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
+    fn raw_parts(&self, path: &TextPath, _kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
         let Self { ed, this } = *self;
         let mut images = ed.image_context(path.block);
         if self.arranges_images(path) {
@@ -185,6 +189,7 @@ impl BlockHost for EditorHost<'_> {
             images: Some(Cow::Owned(images)),
             hits: ed.find_raw_hits(path),
             marks: ed.ai_marks.raw.get(path).map(|spans| crate::rawdraw::RawMarksCtx {
+                raw_path: path.clone(),
                 spans,
                 editor: this.clone(),
                 popup: ed.ai_marks.popup.clone(),
@@ -194,12 +199,14 @@ impl BlockHost for EditorHost<'_> {
             }),
             table_hits: Some(&ed.table_hits),
             note: ed.note_table(path),
-            pins: (kind == RawKind::Table).then(|| ed.table_pins_for(path)),
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
-            html_select: ed.html_select_ctx(this, path),
-            folds: ed.raw_folds(this, path),
+            editor: ed.raw_editor(this, path),
         }
+    }
+
+    fn table_pins(&self, path: &TextPath) -> crate::rawdraw::TablePins {
+        self.ed.table_pins_for(path)
     }
 
     fn wrap_raw(&self, path: &TextPath, el: AnyElement) -> AnyElement {
@@ -533,18 +540,18 @@ impl Editor {
         use std::hash::{Hash, Hasher};
         let mut pins = crate::rawdraw::TablePins::default();
         let same_table = |p: &TextPath| p.block == table.block && p.steps == table.steps;
-        let row_of = |p: &TextPath| p.cell.map(|(r, _)| r);
-        let mut pin = |p: &TextPath, row: Option<usize>| {
+        // Its cell in this table, a text of a raw block's too.
+        let cell_of = |p: &TextPath| self.cell_path_cached(p).filter(same_table).and_then(|cell| cell.cell);
+        let mut pin = |row: Option<usize>| {
             if let Some(r) = row
-                && same_table(p)
                 && !pins.rows.contains(&r)
             {
                 pins.rows.push(r);
             }
         };
-        pin(&self.caret.path, row_of(&self.caret.path));
-        if same_table(&self.caret.path)
-            && let Some((r, c)) = self.caret.path.cell
+        let row_of = |p: &TextPath| cell_of(p).map(|(r, _)| r);
+        pin(row_of(&self.caret.path));
+        if let Some((r, c)) = cell_of(&self.caret.path)
             && self.marked.is_some()
         {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -555,30 +562,31 @@ impl Editor {
         if let Some(f) = &self.find
             && let Some(m) = f.current.and_then(|i| f.matches.get(i))
         {
-            pin(m.path(), row_of(m.path()));
+            pin(row_of(&m.text_path(&self.doc)));
         }
         if let Some(target) = &self.outline_target {
-            pin(&target.path, row_of(&target.path));
+            pin(row_of(&target.path));
         }
         if let Some((path, _)) = &self.heading_refine {
-            pin(path, row_of(path));
+            pin(row_of(path));
+        }
+        if let Some(req) = &self.drag.pending_reveal {
+            pin(row_of(&req.path));
         }
         if let Some(locate) = &self.locate {
             match &locate.loc {
-                crate::editsplit::PreviewLocation::Text { path, .. } => pin(path, row_of(path)),
+                crate::editsplit::PreviewLocation::Text { path, .. } => pin(row_of(path)),
                 crate::editsplit::PreviewLocation::Block {
                     path,
                     kind: marklore_core::srcmap::LocatedBlockKind::TableCell(r, _),
-                } => pin(path, Some(*r)),
+                } => pin(Some(*r).filter(|_| same_table(path))),
                 _ => {}
             }
         }
         if let Some(pop) = &self.math_pop {
             let p = pop.target.path();
-            pin(p, row_of(p));
-            if same_table(p)
-                && let Some((r, c)) = p.cell
-            {
+            pin(row_of(p));
+            if let Some((r, c)) = cell_of(p) {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 pins.preview_row.hash(&mut h);
                 c.hash(&mut h);
@@ -625,6 +633,53 @@ impl Editor {
         let dpr = window.scale_factor();
         (dpr > 0.0 && (dpr - self.drag.last_scale_factor).abs() > 0.001)
             || self.drag.row_ys_stale(&self.list, dpr)
+    }
+
+    pub(crate) fn image_context(&self, block_ix: usize) -> crate::images::ImageContext {
+        crate::images::ImageContext {
+            store: self.images.clone(),
+            note_path: self.file.clone(),
+            library_root: self.library_root.clone(),
+            block_ix,
+            viewport_h: self.viewport_h,
+            hits: self.image_editing().then(|| self.img_edit.hits.clone()),
+            layout: None,
+        }
+    }
+
+    pub(crate) fn bottom_pad_for_viewport(viewport_h: f32) -> Pixels {
+        px((viewport_h * 0.25).clamp(80.0, 200.0))
+    }
+
+    pub(crate) fn last_visible_bottom_pad(&self, ix: usize) -> Pixels {
+        if !self.is_index_view() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
+            Self::bottom_pad_for_viewport(self.viewport_h)
+        } else {
+            px(0.0)
+        }
+    }
+
+    /// Keeps the shell's focus origin current when focus moves between the
+    /// note's own panes (rich and source in split view). Focus changes no
+    /// longer render the shell, so the origin is captured from focus events.
+    fn sync_focus_origin_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handles = crate::breadcrumb::note_focus_handles(self, cx);
+        if self.focus_origin_subs.as_ref().is_some_and(|(old, _)| *old == handles) {
+            return;
+        }
+        let subs = handles
+            .iter()
+            .map(|h| {
+                cx.on_focus(h, window, |ed, window, cx| {
+                    if let Some(shell) = ed.ai_marks.shell.clone() {
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |s, cx| s.capture_focus_origin(window, cx));
+                        });
+                    }
+                })
+            })
+            .collect();
+        self.focus_origin_subs = Some((handles, subs));
     }
 }
 
@@ -1462,12 +1517,12 @@ impl Render for Editor {
                                 e.step_pending_heading(window, ecx);
                                 e.step_outline_target(window, ecx);
                                 e.step_outline_spy(ecx);
-                                e.step_find_reveal(window);
+                                e.step_pending_reveal(window);
                                 if e.zoom_pin.is_some() {
                                     e.scroll_block_to_reveal(e.caret.path.block);
                                     e.zoom_pin_tries += 1;
                                     if e.zoom_pin_tries < 6 {
-                                        window.request_animation_frame();
+                                        e.smooth_scroll.request_reveal_frame(window);
                                     } else {
                                         e.zoom_pin = None;
                                     }
@@ -1489,14 +1544,14 @@ impl Render for Editor {
                                             e.reveal = 1;
                                             e.scroll_block_to_reveal(e.caret.path.block);
                                             crate::trace::count_reveal_anim();
-                                            window.request_animation_frame();
+                                            e.smooth_scroll.request_reveal_frame(window);
                                         }
                                         1 => {
                                             e.scroll_block_to_reveal(e.caret.path.block);
                                             e.reveal_tries += 1;
                                             if e.reveal_tries < 6 {
                                                 crate::trace::count_reveal_anim();
-                                                window.request_animation_frame();
+                                                e.smooth_scroll.request_reveal_frame(window);
                                             } else {
                                                 e.reveal = 0;
                                             }
@@ -1508,7 +1563,7 @@ impl Render for Editor {
                                 // The rows are painted already, and a refresh asked for
                                 // while drawing is dropped: draw the new place next.
                                 if scroll_top(e) != top {
-                                    window.request_animation_frame();
+                                    e.smooth_scroll.request_reveal_frame(window);
                                 }
                             });
                         }

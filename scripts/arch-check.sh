@@ -362,17 +362,52 @@ function collect_aliases(s, pub,    t, m, a, b) {
     }
   }
 }
-# The names a file gives to `Block` itself (`block_ty`, a pattern) and to its
-# kinds that hold content (`block_kind`), from a `use` or a `type`.
-function collect_block_names(s,    t, m, n, i, part, name, as) {
+# What `use` and `type` say counts where it stands: from the brace that opens
+# its scope to the one that closes it, in lines above it too. The first pass
+# keeps the statements of each scope (0: the file), the second one reads them
+# when it comes into the scope.
+function keep_names(s) { said[open_scope[scope_top], ++said_n[open_scope[scope_top]]] = s }
+function walk_scopes(s,    changed) {
+  while (match(s, /[{}]/)) {
+    if (substr(s, RSTART, 1) == "{") open_scope[++scope_top] = ++scopes
+    if (open_scope[scope_top] in said_n) changed = 1
+    if (substr(s, RSTART, 1) == "}" && scope_top > 0) scope_top--
+    s = substr(s, RSTART + 1)
+  }
+  if (changed && pass == 2) read_block_names()
+}
+# The names that `Block` itself (`block_ty`, a pattern) and its kinds that hold
+# content (`block_kind`) have here. In each scope the types come first, until a
+# round over its statements finds no more: `use B::List` may stand above
+# `use Block as B`.
+# Does not track shadowed outer type names or Block::{self as B} group aliases.
+function read_block_names(    l, id, k, was) {
+  block_ty = "Block"
+  for (k in block_kind) delete block_kind[k]
+  for (l = 0; l <= scope_top; l++) {
+    id = open_scope[l]
+    if (!(id in said_n)) continue
+    do { was = block_ty; for (k = 1; k <= said_n[id]; k++) collect_block_types(said[id, k]) } while (block_ty != was)
+    for (k = 1; k <= said_n[id]; k++) hide_block_kinds(said[id, k])
+    for (k = 1; k <= said_n[id]; k++) collect_block_kinds(said[id, k])
+  }
+}
+# A name that an inner `use` brings hides what it meant outside.
+function hide_block_kinds(s,    n, i, part) {
+  n = split(s, part, /[{},;]/)
+  for (i = 1; i <= n; i++) if (part[i] !~ /::[[:space:]]*$/ && part[i] ~ /[A-Za-z_]/) delete block_kind[last_ident(part[i])]
+}
+function collect_block_types(s,    t, m, name) {
   t = s
   while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")([[:space:]]+as[[:space:]]+[A-Za-z_][A-Za-z0-9_]*|[[:space:]]*;)")) {
     m = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
     name = ""
     if (m ~ /[[:space:]]as[[:space:]]/) name = last_ident(m)
     else if (s ~ /(^|[[:space:]])type[[:space:]]/) { name = s; sub(/^.*type[[:space:]]+/, "", name); name = first_ident(name) }
-    if (name != "" && name != "_") block_ty = block_ty "|" name
+    if (name != "" && name != "_" && name !~ ("^(" block_ty ")$")) block_ty = block_ty "|" name
   }
+}
+function collect_block_kinds(s,    t, m, n, i, part, name, as) {
   t = s
   while (match(t, "(^|[^A-Za-z0-9_])(" block_ty ")::[[:space:]]*([{][^{}]*[}]|[*]|[A-Za-z_][A-Za-z0-9_]*([[:space:]]+as[[:space:]]+[A-Za-z_][A-Za-z0-9_]*)?)")) {
     m = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH)
@@ -383,8 +418,7 @@ function collect_block_names(s,    t, m, n, i, part, name, as) {
       if (name == "*") { for (as in BLOCK_KINDS) block_kind[as] = as; continue }
       if (name == "") continue
       as = last_ident(name); name = first_ident(name)
-      if (name == "self") { if (as != "self") block_ty = block_ty "|" as }
-      else if (name in BLOCK_KINDS) block_kind[as] = name
+      if (name in BLOCK_KINDS) block_kind[as] = name
     }
   }
 }
@@ -604,7 +638,6 @@ BEGIN {
   for (k = 1; k <= n; k++) generic_fn[gm[k]] = 1
   n = split("List Quote Details Columns MathDisplay", bn, " ")
   for (k = 1; k <= n; k++) BLOCK_KINDS[bn[k]] = 1
-  block_ty = "Block"
   n = split(galias, ga, " "); for (k = 1; k <= n; k++) if (ga[k] != "") alias[ga[k]] = 1
   n = split(gfnret, gf, " ")
   for (k = 1; k <= n; k++) {
@@ -616,6 +649,8 @@ BEGIN {
 FNR == 1 {
   pass++; s_blk = 0; s_str = 0; s_raw = 0; in_use = 0; use_buf = ""; in_fn = 0; fn_ret_buf = ""
   depth = 0; in_ed = 0; pend = 0; pend_let_var = ""; draw_on = 0; asks = 0
+  scope_top = 0; scopes = 0; open_scope[0] = 0
+  if (draws && pass == 2) read_block_names()
   for (x in bk) delete bk[x]
   for (x in cw_sh) delete cw_sh[x]
   if (mode == "scan") { for (x in alias) delete alias[x] }
@@ -637,14 +672,17 @@ FNR == 1 {
     use_buf = (use_buf == "" ? s : use_buf " " s)
     if (index(s, ";")) {
       if (mode == "scan" || pass == 1) collect_aliases(use_buf, use_pub)
-      if (mode != "scan" && pass == 1) collect_block_names(use_buf)
+      if (draws && pass == 1) keep_names(use_buf)
       use_buf = ""; in_use = 0
     }
+  }
+  if (draws && !u) {
+    if (pass == 1 && s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?type[[:space:]]/) keep_names(s)
+    walk_scopes(s)
   }
 }
 mode == "scan" || pass == 1 {
   if (!u) {
-    if (mode != "scan" && s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?type[[:space:]]/) collect_block_names(s)
     if (in_fn) {
       feed_fn(s)
     } else if (s ~ /^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(const[[:space:]]+|async[[:space:]]+|unsafe[[:space:]]+|extern[[:space:]]+"[^"]*"[[:space:]]+)*fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) {

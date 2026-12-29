@@ -19,7 +19,7 @@ use super::{
 pub(super) const FIND_DEBOUNCE_SHORT_MS: u64 = 60;
 pub(super) const FIND_DEBOUNCE_LONG_MS: u64 = 40;
 pub(super) const FIND_SHORT_QUERY_CHARS: usize = 3;
-pub(super) const MAX_FIND_REVEAL_TRIES: u8 = 3;
+pub(crate) const MAX_REVEAL_TRIES: u8 = 3;
 const SOURCE_VISIBLE_BEFORE: usize = 4096;
 const SOURCE_VISIBLE_AFTER: usize = 24576;
 

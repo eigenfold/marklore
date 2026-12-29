@@ -185,7 +185,7 @@ pub struct Editor {
     pub(crate) images: Entity<crate::images::ImageStore>,
     pub(crate) viewport_h: f32,
     pub(crate) list_layout_h: Rc<std::cell::Cell<f32>>,
-    last_list_w: f32,
+    pub(crate) last_list_w: f32,
     pub style: TextStyle,
     pub editable: bool,
     /// Unsaved edits. Written only here, through the save-baseline methods (`set_dirty`,
@@ -659,6 +659,7 @@ impl Editor {
         }
         let (new_doc, next_diff) = self.open_reader_doc(text);
         self.diff_offsets = next_diff;
+        let old_open = self.raw_block_open.clone();
         let mut old = self.replace_doc(new_doc);
         let new = &self.doc.blocks;
         let lo = old
@@ -676,13 +677,21 @@ impl Editor {
             .take_while(|(a, b)| a.block == b.block)
             .count()
             .min(room);
+        let old_hi = old.blocks.len() - tail;
+        let new_hi = new.len() - tail;
+        if !self.editable {
+            self.clear_raw_block_open();
+        } else if old_open.as_ref() == Some(&self.caret.path)
+            && let Some(new_open) = self.raw_block_open.clone()
+        {
+            self.caret.path = new_open;
+        }
         self.caret = sanitize_caret(&self.doc, self.caret.clone());
         self.dragging = false;
         self.anchor = None;
         self.marked = None;
         self.composition_before = None;
         self.stored_marks = None;
-        let hi = (old.blocks.len() - tail).max(lo + 1);
         let prev_rev = self.bump_rev();
         self.undo.materialize_raw_text(&mut old);
         if from_source {
@@ -696,7 +705,7 @@ impl Editor {
         }
         self.active = None;
         self.upstream = false;
-        self.sync_list_after_replace(lo, hi, tail);
+        self.sync_list_after_replace(lo, old_hi, new_hi);
         self.settle();
         self.modes_text_applied(text, cx);
         self.on_find_doc_edited(cx);
@@ -1073,6 +1082,11 @@ impl Editor {
     }
 
     pub(crate) fn edited_span(&mut self, lo: usize, old_hi: usize, cx: &mut Context<Self>) {
+        let (lo, old_hi, new_hi) = self.span_after_edit(lo, old_hi);
+        self.edited_range(lo, old_hi, new_hi, cx);
+    }
+
+    pub(crate) fn edited_range(&mut self, lo: usize, old_hi: usize, new_hi: usize, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(false, cx);
         self.bump_rev();
         if self.composition_before.is_none() {
@@ -1081,14 +1095,20 @@ impl Editor {
         self.undo.ended(&self.caret);
         self.active = None;
         self.upstream = false;
+        self.finish_edited_doc(lo, old_hi, new_hi, cx);
+    }
+
+    /// What an edit of blocks `lo..old_hi` replaced: `lo..old_hi` as they were
+    /// became `lo..new_hi` (either range may be empty).
+    pub(crate) fn span_after_edit(&self, lo: usize, old_hi: usize) -> (usize, usize, usize) {
         let (old, new) = (
             if self.is_index_view() { self.undo.shadow_len() } else { self.list.item_count() },
             self.doc.blocks.len(),
         );
-        let lo = lo.min(old.saturating_sub(1)).min(new.saturating_sub(1));
-        let old_hi = old_hi.clamp(lo + 1, old.max(lo + 1));
-        let new_hi = (old_hi + new).saturating_sub(old).max(lo + 1);
-        self.finish_edited_doc(lo, old_hi.min(old), new_hi.min(new), cx);
+        let lo = lo.min(old).min(new);
+        let old_hi = old_hi.max(lo + old.saturating_sub(new)).clamp(lo, old);
+        let new_hi = (old_hi + new - old).clamp(lo, new);
+        (lo, old_hi, new_hi)
     }
 
     /// Before an edit: the note as it is goes into the history, unless this
@@ -1161,9 +1181,15 @@ impl Editor {
     /// Puts the note back as it was; only the blocks that differ are
     /// measured again, so the view stays where it is.
     pub(crate) fn restore(&mut self, snap: Snapshot, cx: &mut Context<Self>) {
-        let (lo, old_hi) = self.undo.apply_restore(&mut self.doc, snap.blocks, self.doc_rev);
-        self.caret = sanitize_caret(&self.doc, snap.caret);
-        self.anchor = snap.anchor.map(|a| sanitize_caret(&self.doc, a));
+        let (lo, old_hi, new_hi) = self.undo.apply_restore(&mut self.doc, snap.blocks, self.doc_rev);
+        self.dismiss_link_tooltip(false, cx);
+        self.bump_rev();
+        if self.composition_before.is_none() {
+            self.mark_dirty();
+        }
+        // Move states (including `raw_block_open` and `html_details_open`) using the exact span
+        // before sanitizing the caret or settling the open raw block editor.
+        self.blocks_edited(lo, old_hi, new_hi);
         self.picked_inline = false;
         self.marked = None;
         self.composition_before = None;
@@ -1175,26 +1201,22 @@ impl Editor {
         self.prop_card.editing = None;
         self.prop_card.edit_bounds.set(None);
         self.prop_card.edit_saw_focus = false;
-        if self.prop_card.source_open.is_some_and(|b| !self.doc.is_frontmatter(&TextPath::top(b)) || self.caret.path != TextPath::top(b)) {
+        if self.prop_card.source_open.is_some_and(|b| !self.doc.is_frontmatter(&TextPath::top(b)) || snap.caret.path != TextPath::top(b)) {
             self.close_frontmatter_source_quiet();
         }
-        if self.editable && self.block_gap.is_none()
+        if self.raw_block_open.is_none()
+            && self.editable
+            && self.block_gap.is_none()
             && self.quote_gap.is_none()
             && snap.node_sel.is_none()
-            && self.doc.is_local_raw_block(&self.caret.path)
+            && self.doc.is_local_raw_block(&snap.caret.path)
         {
-            self.raw_block_open = Some(self.caret.path.clone());
-            self.doc.set_open_raw_block(self.raw_block_open.clone());
-        } else if self.raw_block_open.as_ref().is_some_and(|p| {
-            !matches!(
-                self.doc.node(p),
-                Some(Block::Raw { kind: marklore_core::RawKind::Other | marklore_core::RawKind::Html, .. })
-            ) || self.caret.path != *p
-        }) {
+            self.set_raw_block_open(Some(snap.caret.path.clone()));
+        } else if self.raw_block_open.as_ref().is_some_and(|p| *p != snap.caret.path) {
             self.clear_raw_block_open();
-        } else {
-            self.doc.set_open_raw_block(self.raw_block_open.clone());
         }
+        self.caret = sanitize_caret(&self.doc, snap.caret);
+        self.anchor = snap.anchor.map(|a| sanitize_caret(&self.doc, a));
         self.math_edit.closed_sole = snap
             .node_sel
             .as_ref()
@@ -1204,8 +1226,13 @@ impl Editor {
         self.sync_diagram_open_after_restore(snap.node_sel.is_some());
         self.math_pop = None;
         self.math_edit.pressed = None;
-        self.edited_span(lo, old_hi, cx);
-        // After `edited_span`, which moves the caret into the head cell.
+        self.undo.ended(&self.caret);
+        self.active = None;
+        self.upstream = false;
+        self.settle();
+        self.on_find_doc_edited(cx);
+        self.request_reveal();
+        // After `settle`, which moves the caret into the head cell.
         self.cells.sel = snap.cells;
         self.node_sel = snap
             .node_sel
@@ -1216,6 +1243,7 @@ impl Editor {
             .map(|p| (p, self.caret.clone(), self.doc_rev));
         self.undo.close();
         self.refresh_dirty(&self.doc.save());
+        cx.notify();
     }
 
     fn allows_undo_step(&self, raw_top: bool) -> bool {
@@ -1847,7 +1875,8 @@ impl Editor {
                 }
             }
         }
-        if was_dragging && self.sel().is_some() {
+        // Restore note hover even after returning to the press or selecting cells.
+        if was_dragging {
             cx.notify();
         }
     }
@@ -2259,6 +2288,7 @@ impl Editor {
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();
         let (next_doc, next_diff) = self.open_reader_doc(&text);
+        let old_open = self.raw_block_open.clone();
         let mut old_doc = self.replace_doc(next_doc);
         // The place beside a block holds as long as that very block is there.
         let gap = self.gap_at_caret().filter(|(p, _)| old_doc.node(p) == self.doc.node(p));
@@ -2286,11 +2316,18 @@ impl Editor {
         self.quote_gap = None;
         self.autoscroll_task = None;
         self.reset_pointer_and_hit_state();
-        self.clear_raw_block_open();
+        if !self.editable {
+            self.clear_raw_block_open();
+        }
         self.outline_target = None;
         self.outline_dirty = true;
         self.stop_scrolling();
         if gap.is_none() {
+            if old_open.as_ref() == Some(&self.caret.path)
+                && let Some(new_open) = self.raw_block_open.clone()
+            {
+                self.caret.path = new_open;
+            }
             self.caret = resolve_reloaded_caret(&self.doc, &self.caret);
         }
         self.block_gap = gap;
@@ -2654,18 +2691,6 @@ impl Editor {
 
     // --- Rendering ------------------------------------------------------------
 
-    pub(crate) fn image_context(&self, block_ix: usize) -> crate::images::ImageContext {
-        crate::images::ImageContext {
-            store: self.images.clone(),
-            note_path: self.file.clone(),
-            library_root: self.library_root.clone(),
-            block_ix,
-            viewport_h: self.viewport_h,
-            hits: self.image_editing().then(|| self.img_edit.hits.clone()),
-            layout: None,
-        }
-    }
-
     pub(crate) fn reset_spy_cache(&mut self) {
         self.last_spy_sent = None;
     }
@@ -2694,6 +2719,7 @@ impl Editor {
     pub(crate) fn note_manual_scroll(&mut self, cx: &mut Context<Self>) {
         self.pending_index_scroll = None;
         self.last_spy_sent = None;
+        self.clear_pending_reveal();
         if self.outline_target.take().is_some() {
             self.smooth_scroll.cancel();
         }
@@ -2705,15 +2731,24 @@ impl Editor {
         self.emit_event(EditorEvent::ManualScroll, cx);
     }
 
-    pub(crate) fn reveal_ai_mark(&mut self, path: TextPath, at: usize, cx: &mut Context<Self>) {
-        self.reveal_path_for_navigation(&path);
-        self.scroll_block_to_reveal(path.block);
-        self.move_to(Caret { path, at }, false, cx);
-    }
-
-    pub(crate) fn reveal_ai_raw_mark(&mut self, path: TextPath, cx: &mut Context<Self>) {
-        self.reveal_path_for_navigation(&path);
-        self.scroll_block_to_reveal(path.block);
+    pub(crate) fn reveal_ai_mark(
+        &mut self,
+        path: TextPath,
+        range: Range<usize>,
+        selectable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if selectable {
+            self.reveal_path_for_navigation(&path);
+            self.move_to(Caret { path: path.clone(), at: range.start }, false, cx);
+            self.reveal = 0;
+        }
+        let spans = vec![crate::find::HitSpan::Flat(range)];
+        self.reveal_text_range(
+            crate::quoteedit::PendingReveal { path, spans, index_slot: None, block_fallback: false, tries: 0 },
+            window,
+        );
         cx.notify();
     }
 
@@ -2764,7 +2799,7 @@ impl Editor {
         let view = self.list.viewport_bounds();
         if view.size.height <= px(0.0) {
             self.outline_target = Some(OutlineJump::new(path.clone(), self.smooth_scroll.generation()));
-            window.refresh();
+            self.smooth_scroll.request_reveal_frame(window);
             return;
         }
         let span = self
@@ -2799,7 +2834,7 @@ impl Editor {
         self.outline_target = Some(OutlineJump::new(path.clone(), self.smooth_scroll.generation()));
         if !self.smooth_scroll.is_animating() {
             cx.notify();
-            window.refresh();
+            self.smooth_scroll.request_reveal_frame(window);
         }
     }
 
@@ -2839,12 +2874,16 @@ impl Editor {
         if view.size.height <= px(0.0) {
             return;
         }
-        if self.painted.get(&target.path).is_none() && self.reveal_path_for_navigation(&target.path) {
+        let shown = self.drawn_text(&target.path);
+        if shown.is_none() && self.reveal_path_for_navigation(&target.path) {
             cx.notify();
-            window.request_animation_frame();
+            self.smooth_scroll.request_reveal_frame(window);
             return;
         }
-        let painted_y = self.painted.get(&target.path).map(|(b, _)| f32::from(b.origin.y));
+        if shown.as_ref().is_some_and(|shown| crate::rawdraw::hscroll::reveal_match(self, &target.path, shown, &[])) {
+            self.smooth_scroll.request_reveal_frame(window);
+        }
+        let painted_y = shown.map(|shown| f32::from(shown.bounds.origin.y));
         let block_overlaps_view = self
             .list
             .bounds_for_item(target.path.block)
@@ -2877,7 +2916,7 @@ impl Editor {
                     self.scroll_up_exact(current_top, px(-delta));
                 }
                 cx.notify();
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
             OutlineStep::Repaint => {
                 target.tries -= 1;
@@ -2885,7 +2924,7 @@ impl Editor {
                 target.last_adjust_top = None;
                 self.outline_target = Some(target);
                 cx.notify();
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
             OutlineStep::ScrollToBlock => {
                 target.tries -= 1;
@@ -2900,7 +2939,7 @@ impl Editor {
                     offset_in_item: offset,
                 });
                 cx.notify();
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
         }
     }
@@ -2917,41 +2956,6 @@ impl Editor {
         }
         self.last_spy_sent = Some(key);
         self.emit_event(EditorEvent::OutlineSpy(now), cx);
-    }
-
-    pub(crate) fn bottom_pad_for_viewport(viewport_h: f32) -> Pixels {
-        px((viewport_h * 0.25).clamp(80.0, 200.0))
-    }
-
-    pub(crate) fn last_visible_bottom_pad(&self, ix: usize) -> Pixels {
-        if !self.is_index_view() && (ix + 1..self.doc.blocks.len()).all(|j| self.folded_away(j)) {
-            Self::bottom_pad_for_viewport(self.viewport_h)
-        } else {
-            px(0.0)
-        }
-    }
-
-    /// Keeps the shell's focus origin current when focus moves between the
-    /// note's own panes (rich and source in split view). Focus changes no
-    /// longer render the shell, so the origin is captured from focus events.
-    fn sync_focus_origin_subs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let handles = crate::breadcrumb::note_focus_handles(self, cx);
-        if self.focus_origin_subs.as_ref().is_some_and(|(old, _)| *old == handles) {
-            return;
-        }
-        let subs = handles
-            .iter()
-            .map(|h| {
-                cx.on_focus(h, window, |ed, window, cx| {
-                    if let Some(shell) = ed.ai_marks.shell.clone() {
-                        window.defer(cx, move |window, cx| {
-                            let _ = shell.update(cx, |s, cx| s.capture_focus_origin(window, cx));
-                        });
-                    }
-                })
-            })
-            .collect();
-        self.focus_origin_subs = Some((handles, subs));
     }
 }
 

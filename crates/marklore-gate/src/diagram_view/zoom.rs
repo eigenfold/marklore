@@ -77,6 +77,7 @@ fn set_inline_zoom(ed: &Entity<Editor>, path: &TextPath, zoom: Option<f32>, cx: 
         st.inline_zoom_gen = st.inline_zoom_gen.wrapping_add(1);
     });
     ed.update(cx, |e, cx| {
+        e.modes.folds.set_owner_id(ed_id);
         e.remeasure_block_keeping_reading_line(path.block);
         cx.notify();
     });

@@ -28,7 +28,7 @@ use crate::find::{FindInput, SearchEvent, SearchField};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
 use crate::icons::{Icon, icon};
 use crate::quoteedit::CodeClip;
-use crate::rawdraw::hscroll::{BarSizes, HScrollbar, bar_sizes};
+use crate::rawdraw::hscroll::{BarSizes, HScrollbar, ScrollBox, bar_sizes};
 use crate::settings::ReadingStyle;
 use crate::shell_style::{elevation, mono_font, space, ui_font};
 use crate::textblock::{
@@ -58,6 +58,14 @@ pub(crate) fn code_fold_lines(source: &str) -> Option<usize> {
     (lines > FOLD_MAX_LINES || source.encode_utf16().count() > FOLD_MAX_CHARS).then_some(lines)
 }
 
+/// Shared predicate for whether a rendered code box is long enough to fold.
+pub(crate) fn foldable_code_lines(editable: bool, params: &str, text: &str) -> Option<usize> {
+    if editable || display_lang_label(params).eq_ignore_ascii_case("mermaid") {
+        return None;
+    }
+    code_fold_lines(text)
+}
+
 /// Drawn height cap for a code block at `path` when folded (or mid-fold).
 /// Returns `None` when the block is drawn at its full unfolded height.
 pub(crate) fn code_drawn_height_cap(
@@ -67,14 +75,8 @@ pub(crate) fn code_drawn_height_cap(
     source: &str,
     font_px: f32,
 ) -> Option<f32> {
-    if ed.editable {
-        return None;
-    }
     let cb = marklore_core::codeblock::parse(source)?;
-    if display_lang_label(&cb.params).eq_ignore_ascii_case("mermaid") {
-        return None;
-    }
-    code_fold_lines(&cb.text)?;
+    foldable_code_lines(ed.editable, &cb.params, &cb.text)?;
     let is_collapsed = !ed.is_code_open(path);
     let m = toolbar_metrics(&ed.style);
     let chrome_h = m.min_h.max(m.btn_min_h + m.pad_t + m.pad_b) + 2.0;
@@ -894,7 +896,7 @@ fn render_lang_menu(
     Some(mount_in_window(anchor_pos, elevation::z::FLOAT_CARD, panel))
 }
 
-/// The text of a code card outside the editor, wrapped or not.
+/// A code card's text that no selection takes, wrapped or not.
 pub(crate) type CodeText = Box<dyn FnOnce(bool) -> AnyElement>;
 
 #[derive(IntoElement)]
@@ -908,7 +910,7 @@ pub(crate) struct CodeCard {
     pub flat: Rc<Flat>,
     pub highlights: Rc<Vec<CodeSpan>>,
     pub style: TextStyle,
-    /// Without an editor, which draws the text itself.
+    /// Where no selection takes the text; otherwise the editor's text block shows it.
     pub read_text: Option<CodeText>,
 }
 
@@ -959,11 +961,7 @@ impl RenderOnce for CodeCard {
             && !flat.text.is_empty()
             && flat.text.len() <= 100_000;
         let effective_wrap = is_mermaid || wrap;
-        let fold_lines = if !editable && !is_mermaid {
-            code_fold_lines(&flat.text)
-        } else {
-            None
-        };
+        let fold_lines = foldable_code_lines(editable, &params, &flat.text);
         let is_collapsed = fold_lines.is_some() && collapsed_pref;
         let m = toolbar_metrics(&style);
         let p = crate::theme::palette();
@@ -1258,7 +1256,12 @@ impl RenderOnce for CodeCard {
                 }
             })
         });
-        let text = match &editor {
+        let scroll_box = editor.as_ref().filter(|_| !effective_wrap).map(|ed| {
+            (ed.read(cx).table_hits.clone(), path.clone(), hscroll.clone())
+        });
+        // The editor whose carets and selections go into this text.
+        let selects = editor.clone().filter(|_| read_text.is_none());
+        let text = match &selects {
             Some(ed) => Some(
                 TextBlock::new(ed.clone(), path.clone(), code_style.clone())
                     .with_flat(Rc::clone(&flat))
@@ -1282,7 +1285,7 @@ impl RenderOnce for CodeCard {
             ));
         }
         inner = inner.children(text);
-        if let Some(ed) = editor.clone() {
+        if let Some(ed) = selects.clone() {
             let path = path.clone();
             inner = inner.on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -1321,7 +1324,7 @@ impl RenderOnce for CodeCard {
                 m.hscroll,
             ),
         };
-        let body_el = if let Some(ed) = &editor {
+        let body_el = if let Some(ed) = &selects {
             // Where the body shows, for a right click in its padding, for drags
             // beside an unwrapped line and below the cut-off of a folded one.
             let folded = fold_anim.is_some() || is_collapsed;
@@ -1444,6 +1447,17 @@ impl RenderOnce for CodeCard {
             .flex_col()
             .child(toolbar)
             .child(body_el);
+
+        // The row clears its old geometry at the start of prepaint, after render.
+        if let Some((hits, path, handle)) = scroll_box {
+            card = card.on_children_prepainted(move |_, _, _| {
+                hits.register_scroll_box(path.clone(), ScrollBox {
+                    handle: handle.clone(),
+                    inner_w: None,
+                    view: None,
+                });
+            });
+        }
 
         #[cfg(feature = "shot")]
         {

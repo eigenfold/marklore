@@ -560,15 +560,16 @@ impl Editor {
         let new_len = made.blocks.len();
         self.modes.note_press_change(math_press_paths(first, old_len, new_len));
         let rev = self.doc_rev();
-        self.undo.apply_restore_live(&mut self.doc, made.blocks, rev);
+        let (lo, old_hi, new_hi) = self.undo.apply_restore_live(&mut self.doc, made.blocks, rev);
         self.caret = made.caret;
         self.anchor = made.anchor;
         self.active = None;
         if old_len != self.doc.blocks.len() {
-            self.edited_span(0, old_len, cx);
+            self.edited_range(lo, old_hi, new_hi, cx);
         } else {
             self.remeasure_block_keeping_reading_line(block);
-            self.bump_rev_follow_shadow();
+            self.bump_rev();
+            self.follow_blocks(lo, old_hi, new_hi);
             cx.notify();
         }
         self.refresh_dirty(&self.doc.save());
@@ -611,11 +612,12 @@ impl Editor {
             self.math_pop = Some(MathPop { target: PopTarget::Inline { path, at }, ..pop });
             return false;
         };
+        let new_len = self.doc.blocks.len();
+        self.follow_blocks(old_block, old_block + 1, old_block + 1 + new_len - old_len);
         let made = pop.made.unwrap_or_else(|| self.snapshot());
-        self.bump_rev();
+        self.bump_rev_follow_shadow();
         self.refresh_dirty(&self.doc.save());
         self.active = None;
-        let new_len = self.doc.blocks.len();
         if new_len != old_len {
             self.remeasure_block_keeping_reading_line(old_block);
             self.list.splice(old_block + 1..old_block + 1, new_len - old_len);

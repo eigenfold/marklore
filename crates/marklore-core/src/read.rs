@@ -623,13 +623,177 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
     parse_blocks_depth(text, 0)
 }
 
+/// Opening `<details …>` byte spans matching a parsed block tree, used to
+/// map live fold state back to exact source offsets without re-scanning.
+#[derive(Debug, Clone)]
+pub(crate) enum FoldNode {
+    None,
+    Details(Range<usize>, Vec<FoldNode>),
+    Quote(Vec<FoldNode>),
+    List(Vec<Vec<FoldNode>>),
+    Columns(Vec<Vec<FoldNode>>),
+    HtmlOpen {
+        open_tag: Range<usize>,
+        raw_tags: Vec<Range<usize>>,
+    },
+    Raw(Vec<Range<usize>>),
+}
+
+impl FoldNode {
+    pub(crate) fn map_ranges(&mut self, map: &impl Fn(Range<usize>) -> Range<usize>) {
+        match self {
+            Self::None => {}
+            Self::Details(open, children) => {
+                *open = map(open.clone());
+                for c in children {
+                    c.map_ranges(map);
+                }
+            }
+            Self::Quote(children) => {
+                for c in children {
+                    c.map_ranges(map);
+                }
+            }
+            Self::List(items) | Self::Columns(items) => {
+                for item in items {
+                    for c in item {
+                        c.map_ranges(map);
+                    }
+                }
+            }
+            Self::HtmlOpen { open_tag, raw_tags } => {
+                *open_tag = map(open_tag.clone());
+                for r in raw_tags {
+                    *r = map(r.clone());
+                }
+            }
+            Self::Raw(tags) => {
+                for r in tags {
+                    *r = map(r.clone());
+                }
+            }
+        }
+    }
+
+    fn collect_tags(&self, out: &mut Vec<Range<usize>>) {
+        match self {
+            Self::None => {}
+            Self::Details(open, children) => {
+                out.push(open.clone());
+                for c in children {
+                    c.collect_tags(out);
+                }
+            }
+            Self::Quote(children) => {
+                for c in children {
+                    c.collect_tags(out);
+                }
+            }
+            Self::List(items) | Self::Columns(items) => {
+                for item in items {
+                    for c in item {
+                        c.collect_tags(out);
+                    }
+                }
+            }
+            Self::HtmlOpen { raw_tags, .. } | Self::Raw(raw_tags) => {
+                out.extend(raw_tags.iter().cloned());
+            }
+        }
+    }
+
+    fn collect_by_path(
+        &self,
+        steps: &mut Vec<crate::edit::Step>,
+        out: &mut std::collections::HashMap<(Vec<crate::edit::Step>, Option<usize>), Range<usize>>,
+    ) {
+        use crate::edit::Step;
+        match self {
+            Self::None => {}
+            Self::Details(open, children) => {
+                out.insert((steps.clone(), None), open.clone());
+                for (i, c) in children.iter().enumerate() {
+                    steps.push(Step::Details(i));
+                    c.collect_by_path(steps, out);
+                    steps.pop();
+                }
+            }
+            Self::Quote(children) => {
+                for (i, c) in children.iter().enumerate() {
+                    steps.push(Step::Quote(i));
+                    c.collect_by_path(steps, out);
+                    steps.pop();
+                }
+            }
+            Self::List(items) => {
+                for (ii, item) in items.iter().enumerate() {
+                    for (bi, c) in item.iter().enumerate() {
+                        steps.push(Step::List(ii, bi));
+                        c.collect_by_path(steps, out);
+                        steps.pop();
+                    }
+                }
+            }
+            Self::Columns(cols) => {
+                for (ci, col) in cols.iter().enumerate() {
+                    for (bi, c) in col.iter().enumerate() {
+                        steps.push(Step::Column(ci, bi));
+                        c.collect_by_path(steps, out);
+                        steps.pop();
+                    }
+                }
+            }
+            Self::HtmlOpen { raw_tags, .. } | Self::Raw(raw_tags) => {
+                for (k, r) in raw_tags.iter().enumerate() {
+                    out.insert((steps.clone(), Some(k)), r.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Parses `text` as [`parse_blocks`] and records the source byte span in `text`
 /// of each parsed `Block::Heading` in `for_each_heading` order (`None` for
 /// headings inside reparsed containers such as quotes or columns).
 pub(crate) fn parse_blocks_with_heading_spans(text: &str) -> (Vec<Block>, Vec<Option<Range<usize>>>) {
     let mut spans = Vec::new();
-    let blocks = parse_blocks_depth_inner(text, 0, Some(&mut spans));
+    let blocks = parse_blocks_depth_inner(text, 0, Some(&mut spans), None);
     (blocks, spans)
+}
+
+pub(crate) fn parse_blocks_depth_with_folds(text: &str, quote_depth: usize) -> (Vec<Block>, Vec<FoldNode>) {
+    let mut folds = Vec::new();
+    let blocks = parse_blocks_depth_inner(text, quote_depth, None, Some(&mut folds));
+    (blocks, folds)
+}
+
+pub(crate) fn parse_blocks_with_fold_tags(text: &str, quote_depth: usize) -> (Vec<Block>, Vec<Range<usize>>) {
+    let (blocks, folds) = parse_blocks_depth_with_folds(text, quote_depth);
+    let mut tags = Vec::new();
+    for f in &folds {
+        f.collect_tags(&mut tags);
+    }
+    (blocks, tags)
+}
+
+/// Maps every `<details>` opening tag inside a single saved top-level block's
+/// `text` by `(steps, raw_fold_index)`: `None` for a structured `Block::Details`,
+/// `Some(k)` for fold `k` inside a raw block at `steps`.
+pub fn block_fold_tags(
+    text: &str,
+) -> std::collections::HashMap<(Vec<crate::edit::Step>, Option<usize>), Range<usize>> {
+    let (_, folds) = parse_blocks_depth_with_folds(text, 0);
+    let mut out = std::collections::HashMap::new();
+    if let [only] = folds.as_slice() {
+        let mut steps = Vec::new();
+        only.collect_by_path(&mut steps, &mut out);
+    } else {
+        for f in &folds {
+            let mut steps = Vec::new();
+            f.collect_by_path(&mut steps, &mut out);
+        }
+    }
+    out
 }
 
 /// Parses `text` with an explicit CJK-emphasis flag (independent of the global setting).
@@ -652,7 +816,7 @@ pub(crate) fn parse_events(src: &str) -> Vec<(Event<'_>, Range<usize>)> {
 }
 
 pub(crate) fn parse_blocks_depth(text: &str, quote_depth: usize) -> Vec<Block> {
-    parse_blocks_depth_inner(text, quote_depth, None)
+    parse_blocks_depth_inner(text, quote_depth, None, None)
 }
 
 fn count_headings_in_block(block: &Block) -> usize {
@@ -668,10 +832,25 @@ fn parse_blocks_depth_inner(
     text: &str,
     quote_depth: usize,
     mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    mut fold_nodes: Option<&mut Vec<FoldNode>>,
 ) -> Vec<Block> {
     if let Some(cols) = crate::columns::parse_block(text) {
         if let Some(spans) = heading_spans.as_deref_mut() {
             spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
+        }
+        if let Some(folds) = fold_nodes.as_deref_mut() {
+            let bodies = crate::columns::Containers::new(text).whole().unwrap_or_default();
+            let col_folds: Vec<Vec<FoldNode>> = bodies
+                .into_iter()
+                .map(|body| {
+                    let (_, mut cf) = parse_blocks_depth_with_folds(&text[body.clone()], 0);
+                    for f in &mut cf {
+                        f.map_ranges(&|r| body.start + r.start..body.start + r.end);
+                    }
+                    cf
+                })
+                .collect();
+            folds.push(FoldNode::Columns(col_folds));
         }
         return vec![cols];
     }
@@ -680,10 +859,22 @@ fn parse_blocks_depth_inner(
         let cx = BlockCx::new(&containers);
         let mut i = 0;
         let mut out = Vec::new();
+        let mut nodes = Vec::new();
         while i < events.len() {
-            i = read_block_into(text, events, i, quote_depth, 0, &cx, &mut out, heading_spans.as_deref_mut());
+            let node_out = fold_nodes.is_some().then_some(&mut nodes);
+            i = read_block_into(text, events, i, quote_depth, 0, &cx, &mut out, heading_spans.as_deref_mut(), node_out);
+            if fold_nodes.is_some() {
+                nodes.resize_with(out.len(), || FoldNode::None);
+            }
         }
-        crate::details::fold_blocks(out)
+        match fold_nodes {
+            Some(fn_out) => {
+                let (folded, folded_nodes) = crate::details::fold_blocks_with_folds(out, Some(nodes));
+                fn_out.extend(folded_nodes);
+                folded
+            }
+            None => crate::details::fold_blocks(out),
+        }
     })
 }
 
@@ -989,6 +1180,7 @@ fn has_blank_line_between(text: &str, from: usize, to: usize) -> bool {
 }
 
 /// Reads the block(s) starting at event `i`, pushing into `out` and returning the next index.
+#[allow(clippy::too_many_arguments)]
 fn read_block_into(
     text: &str,
     events: &[(Event, Range<usize>)],
@@ -998,6 +1190,7 @@ fn read_block_into(
     cx: &BlockCx<'_, '_>,
     out: &mut Vec<Block>,
     mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+    fold_nodes: Option<&mut Vec<FoldNode>>,
 ) -> usize {
     let (event, range) = &events[i];
     let next = skip(events, i);
@@ -1031,6 +1224,7 @@ fn read_block_into(
         }
         Event::Start(Tag::List(start)) => {
             let mut items = Vec::new();
+            let mut item_folds = Vec::new();
             let mut tight = true;
             let mut prev_empty: Option<usize> = None;
             let mut j = i + 1;
@@ -1053,22 +1247,29 @@ fn read_block_into(
                         _ => None,
                     };
                     let item_indent = list_item_indent(text, events[j].1.start, task_start);
-                    let (item, loose) = read_item(
+                    let (item, loose, ifolds) = read_item(
                         text,
                         &events[j + 1..end - 1],
                         quote_depth,
                         item_indent,
                         cx.containers,
                         heading_spans.as_deref_mut(),
+                        fold_nodes.is_some(),
                     );
                     tight &= !loose;
                     items.push(item);
+                    if fold_nodes.is_some() {
+                        item_folds.push(ifolds);
+                    }
                     j = end;
                 } else {
                     j += 1;
                 }
             }
             let marker = list_marker(&text[range.start.min(text.len())..], start.is_some());
+            if let Some(fn_out) = fold_nodes {
+                fn_out.push(FoldNode::List(item_folds));
+            }
             out.push(Block::List { start: *start, marker, tight, items });
             next
         }
@@ -1077,7 +1278,17 @@ fn read_block_into(
             let line_start = text[..start].rfind('\n').map_or(0, |k| k + 1);
             let col_indent = start.saturating_sub(line_start);
             let to = trim_breaks(text, start, range.end.min(text.len()));
-            let children = crate::quote::parse_quote_children(&text[start..to], col_indent, quote_depth + 1);
+            let children = if let Some(fn_out) = fold_nodes {
+                let (children, mut cf) =
+                    crate::quote::parse_quote_children_with_folds(&text[start..to], col_indent, quote_depth + 1);
+                for f in &mut cf {
+                    f.map_ranges(&|r| start + r.start..start + r.end);
+                }
+                fn_out.push(FoldNode::Quote(cf));
+                children
+            } else {
+                crate::quote::parse_quote_children(&text[start..to], col_indent, quote_depth + 1)
+            };
             if let Some(spans) = heading_spans {
                 let n: usize = children.iter().map(count_headings_in_block).sum();
                 spans.extend(std::iter::repeat_n(None, n));
@@ -1093,13 +1304,56 @@ fn read_block_into(
                 if let Some(spans) = heading_spans {
                     spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
                 }
+                if let Some(fn_out) = fold_nodes {
+                    let bodies = cx
+                        .containers
+                        .bodies_at(start)
+                        .map(|(b, _)| b)
+                        .unwrap_or_default();
+                    let col_folds: Vec<Vec<FoldNode>> = bodies
+                        .into_iter()
+                        .map(|body| {
+                            let (_, mut cf) = parse_blocks_depth_with_folds(&text[body.clone()], 0);
+                            for f in &mut cf {
+                                f.map_ranges(&|r| body.start + r.start..body.start + r.end);
+                            }
+                            cf
+                        })
+                        .collect();
+                    fn_out.push(FoldNode::Columns(col_folds));
+                }
                 out.push(cols);
                 return after;
             }
-            out.push(Block::Raw {
-                source: html_block_source(text, range, &events[i + 1..next - 1]),
-                kind: RawKind::Html,
-            });
+            let source = html_block_source(text, range, &events[i + 1..next - 1]);
+            if let Some(fn_out) = fold_nodes {
+                let to = trim_breaks(text, start, range.end.min(text.len()));
+                let outer = &text[start..to];
+                let places = crate::quote::quote_places(outer, &source, start);
+                let map_span = |r: Range<usize>| -> Range<usize> {
+                    let s = places.get(r.start).copied().unwrap_or(start);
+                    let e_ix = r.end.max(r.start + 1).saturating_sub(1);
+                    let e = places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
+                    s..e
+                };
+                let raw_tags: Vec<Range<usize>> = crate::rawview::raw_texts_cached(RawKind::Html, &source)
+                    .fold_tags()
+                    .iter()
+                    .map(|r| map_span(r.clone()))
+                    .collect();
+                if crate::details::match_open(&source).is_some()
+                    && let Some(len) = crate::details::open_tag_len(&source)
+                {
+                    fn_out.push(FoldNode::HtmlOpen { open_tag: map_span(0..len), raw_tags });
+                } else {
+                    fn_out.push(if raw_tags.is_empty() {
+                        FoldNode::None
+                    } else {
+                        FoldNode::Raw(raw_tags)
+                    });
+                }
+            }
+            out.push(Block::Raw { source, kind: RawKind::Html });
             next
         }
         Event::Start(Tag::CodeBlock(_)) => {
@@ -1117,7 +1371,21 @@ fn read_block_into(
             next
         }
         Event::Start(tag) => {
-            out.push(raw_block(text, range, raw_kind(tag)));
+            let kind = raw_kind(tag);
+            let blk = raw_block(text, range, kind);
+            if let Some(fn_out) = fold_nodes
+                && kind == RawKind::Quote
+                && let Block::Raw { source, .. } = &blk
+            {
+                let start = range.start.min(text.len());
+                let raw_tags: Vec<Range<usize>> = crate::rawview::raw_texts_cached(RawKind::Quote, source)
+                    .fold_tags()
+                    .iter()
+                    .map(|r| start + r.start..start + r.end)
+                    .collect();
+                fn_out.push(if raw_tags.is_empty() { FoldNode::None } else { FoldNode::Raw(raw_tags) });
+            }
+            out.push(blk);
             next
         }
         Event::Rule => {
@@ -1389,10 +1657,12 @@ fn read_item(
     list_indent: usize,
     containers: &crate::columns::Containers<'_>,
     mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
-) -> (ListItem, bool) {
+    want_folds: bool,
+) -> (ListItem, bool, Vec<FoldNode>) {
     let cx = BlockCx::new(containers);
     let mut task = None;
     let mut blocks = Vec::new();
+    let mut nodes = Vec::new();
     let mut loose = false;
     let mut inline_run: Vec<(Event, Range<usize>)> = Vec::new();
     let flush = |run: &mut Vec<(Event, Range<usize>)>, blocks: &mut Vec<Block>| {
@@ -1410,6 +1680,9 @@ fn read_item(
             }
             Event::Start(tag) if is_block_tag(tag) => {
                 flush(&mut inline_run, &mut blocks);
+                if want_folds {
+                    nodes.resize_with(blocks.len(), || FoldNode::None);
+                }
                 if matches!(tag, Tag::Paragraph) {
                     loose = true;
                     if j == 0 && task.is_none() && blocks.is_empty() {
@@ -1417,11 +1690,15 @@ fn read_item(
                             task = Some(*checked);
                             let end = skip(events, j);
                             push_paragraph(text, &events[j + 2..end - 1], false, &mut blocks);
+                            if want_folds {
+                                nodes.resize_with(blocks.len(), || FoldNode::None);
+                            }
                             j = end;
                             continue;
                         }
                     }
                 }
+                let node_out = want_folds.then_some(&mut nodes);
                 j = read_block_into(
                     text,
                     events,
@@ -1431,12 +1708,19 @@ fn read_item(
                     &cx,
                     &mut blocks,
                     heading_spans.as_deref_mut(),
+                    node_out,
                 );
+                if want_folds {
+                    nodes.resize_with(blocks.len(), || FoldNode::None);
+                }
             }
             // A block without a tag of its own.
             Event::Rule => {
                 flush(&mut inline_run, &mut blocks);
                 blocks.push(raw_block(text, &events[j].1, RawKind::Rule));
+                if want_folds {
+                    nodes.resize_with(blocks.len(), || FoldNode::None);
+                }
                 j += 1;
             }
             _ => {
@@ -1447,12 +1731,22 @@ fn read_item(
         }
     }
     flush(&mut inline_run, &mut blocks);
-    let mut blocks = crate::details::fold_blocks(blocks);
+    if want_folds {
+        nodes.resize_with(blocks.len(), || FoldNode::None);
+    }
+    let (mut blocks, mut out_nodes) = if want_folds {
+        crate::details::fold_blocks_with_folds(blocks, Some(nodes))
+    } else {
+        (crate::details::fold_blocks(blocks), Vec::new())
+    };
     if blocks.is_empty() {
         // As the editor leaves an item it emptied: a place to type in.
         blocks.push(Block::empty_paragraph());
+        if want_folds {
+            out_nodes.push(FoldNode::None);
+        }
     }
-    (ListItem::new(task, blocks), loose)
+    (ListItem::new(task, blocks), loose, out_nodes)
 }
 
 fn is_block_tag(tag: &Tag) -> bool {

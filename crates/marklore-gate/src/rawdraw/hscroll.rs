@@ -2,9 +2,10 @@
 //! matching Electron's `style.css` / `tables.css` for wide tables, wide
 //! display formulas and unwrapped code blocks.
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
-use std::rc::{Rc, Weak};
+use std::cell::Cell;
+use std::rc::Rc;
+#[cfg(feature = "shot")]
+use std::{cell::RefCell, collections::HashMap};
 
 use gpui::prelude::*;
 use gpui::{
@@ -14,19 +15,16 @@ use gpui::{
 };
 use marklore_core::edit::TextPath;
 
-use super::{TableBoxes, TableHits};
+use super::{DrawnText, TableHits};
+use crate::editor::Editor;
 
+/// A box that scrolls what it holds sideways; lives with the drawn block record in `TableHits`.
 #[derive(Clone)]
-struct TableHScrollEntry {
-    owner: Weak<RefCell<BTreeMap<TextPath, TableBoxes>>>,
-    handle: ScrollHandle,
-    inner_w: Pixels,
-    view: Option<Bounds<Pixels>>,
-}
-
-thread_local! {
-    static TABLE_HSCROLL: RefCell<HashMap<(usize, TextPath), TableHScrollEntry>> =
-        RefCell::new(HashMap::new());
+pub(super) struct ScrollBox {
+    pub(super) handle: ScrollHandle,
+    /// How wide a table is before the handle has measured it.
+    pub(super) inner_w: Option<Pixels>,
+    pub(super) view: Option<Bounds<Pixels>>,
 }
 
 /// Computes the new horizontal `ScrollHandle` x-offset (`<= 0`) needed to bring
@@ -58,64 +56,72 @@ pub(crate) fn reveal_x_offset(
     ((next_x - cur_offset_x).abs() >= 0.5).then_some(next_x)
 }
 
-fn reveal_table_x(
-    scope_id: usize,
-    table_path: &TextPath,
-    caret_l: Pixels,
-    caret_r: Pixels,
-    sel: Option<(Pixels, Pixels)>,
+/// Scrolls the boxes around the text at `path` sideways, the inner one first,
+/// until its caret or match from `caret_l` to `caret_r` shows, with the
+/// selection `sel` around it where there is room.
+fn reveal_x(
+    ed: &Editor,
+    path: &TextPath,
+    mut caret: (Pixels, Pixels),
+    mut sel: Option<(Pixels, Pixels)>,
     margin: Pixels,
 ) -> bool {
-    let entry = TABLE_HSCROLL.with(|m| m.borrow().get(&(scope_id, table_path.clone())).cloned());
-    let Some(entry) = entry else {
-        return false;
-    };
-    let view = entry.view.unwrap_or_else(|| entry.handle.bounds());
-    if view.size.width <= px(1.0) {
+    if !ed.drawn_layout_valid() {
         return false;
     }
-    let handle_max = entry.handle.max_offset().x;
-    let max_x = if handle_max > px(0.5) {
-        handle_max
-    } else {
-        (entry.inner_w - view.size.width).max(px(0.0))
-    };
-    let eff_margin = f32::from(margin).min((f32::from(view.size.width) * 0.25).max(0.0));
-    let (tl, tr) = match sel {
-        Some((sl, sr)) if f32::from(sr - sl) <= f32::from(view.size.width) - 2.0 * eff_margin => {
-            (sl.min(caret_l), sr.max(caret_r))
+    let code = ed.code_shown_at_cached(path).map(|_| path.clone());
+    let table = ed.cell_path_cached(path).map(|cell| TextPath { cell: None, ..cell });
+    let mut scrolled = false;
+    for around in code.into_iter().chain(table) {
+        let Some(entry) = ed.table_hits.scroll_box(&around) else {
+            continue;
+        };
+        let view = entry.view.unwrap_or_else(|| entry.handle.bounds());
+        if view.size.width <= px(1.0) {
+            continue;
         }
-        _ => (caret_l, caret_r),
-    };
-    let mut off = entry.handle.offset();
-    if let Some(next_x) = reveal_x_offset(
-        f32::from(tl),
-        f32::from(tr),
-        f32::from(view.left()),
-        f32::from(view.right()),
-        f32::from(off.x),
-        f32::from(max_x),
-        f32::from(margin),
-    ) {
+        let handle_max = entry.handle.max_offset().x;
+        let max_x = match entry.inner_w {
+            Some(inner_w) if handle_max <= px(0.5) => (inner_w - view.size.width).max(px(0.0)),
+            _ => handle_max,
+        };
+        let eff_margin = f32::from(margin).min((f32::from(view.size.width) * 0.25).max(0.0));
+        let (tl, tr) = match sel {
+            Some((sl, sr)) if f32::from(sr - sl) <= f32::from(view.size.width) - 2.0 * eff_margin => {
+                (sl.min(caret.0), sr.max(caret.1))
+            }
+            _ => caret,
+        };
+        let mut off = entry.handle.offset();
+        let Some(next_x) = reveal_x_offset(
+            f32::from(tl),
+            f32::from(tr),
+            f32::from(view.left()),
+            f32::from(view.right()),
+            f32::from(off.x),
+            f32::from(max_x),
+            f32::from(margin),
+        ) else {
+            continue;
+        };
+        let by = px(next_x) - off.x;
         off.x = px(next_x);
         entry.handle.set_offset(off);
-        return true;
+        caret = (caret.0 + by, caret.1 + by);
+        sel = sel.map(|(l, r)| (l + by, r + by));
+        scrolled = true;
     }
-    false
+    scrolled
 }
 
-pub(crate) fn reveal_table_caret(
-    scope_id: usize,
+pub(crate) fn reveal_caret(
+    ed: &Editor,
     path: &TextPath,
     origin_x: Pixels,
     caret: &Bounds<Pixels>,
     selected: Option<&std::ops::Range<usize>>,
     layout: &crate::textblock::BlockLayout,
 ) -> bool {
-    if path.cell.is_none() {
-        return false;
-    }
-    let table_path = TextPath { cell: None, ..path.clone() };
     let cl = origin_x + caret.origin.x;
     let cr = cl + caret.size.width.max(px(2.0));
     let sel_band = selected
@@ -130,31 +136,25 @@ pub(crate) fn reveal_table_caret(
                 },
             )
         });
-    reveal_table_x(scope_id, &table_path, cl, cr, sel_band, px(24.0))
+    reveal_x(ed, path, (cl, cr), sel_band, px(24.0))
 }
 
-pub(crate) fn reveal_table_match(
-    scope_id: usize,
-    path: &TextPath,
-    bounds: &Bounds<Pixels>,
-    spans: &[crate::find::HitSpan],
-    layout: &crate::textblock::BlockLayout,
-) -> bool {
-    if path.cell.is_none() {
+/// Scrolls sideways to the already-computed `rects` of a match at `path`.
+pub(crate) fn reveal_match_rects(ed: &Editor, path: &TextPath, rects: &[Bounds<Pixels>]) -> bool {
+    let Some(first) = rects.first() else {
         return false;
+    };
+    let all = rects.iter().copied().reduce(|acc, at| acc.union(&at)).unwrap_or(*first);
+    reveal_x(ed, path, (first.left(), first.right()), Some((all.left(), all.right())), px(24.0))
+}
+
+/// Scrolls sideways to the match `spans` of the text at `path`, drawn as `text`.
+pub(crate) fn reveal_match(ed: &Editor, path: &TextPath, text: &DrawnText, spans: &[crate::find::HitSpan]) -> bool {
+    if spans.is_empty() {
+        return reveal_match_rects(ed, path, &[text.bounds]);
     }
-    let table_path = TextPath { cell: None, ..path.clone() };
-    let (ml, mr) = spans.iter().flat_map(|s| layout.span_rects(s)).fold(
-        (None::<Pixels>, None::<Pixels>),
-        |(lo, hi), r| {
-            let l = bounds.origin.x + r.origin.x;
-            let r = l + r.size.width;
-            (Some(lo.map_or(l, |x| x.min(l))), Some(hi.map_or(r, |x| x.max(r))))
-        },
-    );
-    let l = ml.unwrap_or(bounds.left());
-    let r = mr.unwrap_or(bounds.right());
-    reveal_table_x(scope_id, &table_path, l, r, Some((l, r)), px(24.0))
+    let rects: Vec<Bounds<Pixels>> = spans.iter().flat_map(|span| text.rects(span)).collect();
+    reveal_match_rects(ed, path, &rects)
 }
 
 const LANE_H: f32 = 8.0;
@@ -476,22 +476,13 @@ impl RenderOnce for TableScrollFrame {
 
         let mut wrap = div().w_full().flex().flex_col();
         if let Some((sink, path)) = clip {
-            let scope_id = sink.scope_id();
-            let owner = Rc::downgrade(sink.inner());
-            let key = (scope_id, path.clone());
-            TABLE_HSCROLL.with(|m| {
-                let mut m = m.borrow_mut();
-                m.retain(|_, v| v.owner.strong_count() > 0);
-                let prev_view = m.get(&key).and_then(|v| v.view);
-                m.insert(key.clone(), TableHScrollEntry { owner, handle: handle.clone(), inner_w, view: prev_view });
-            });
             wrap = wrap.on_children_prepainted(move |view, _, _| {
                 let vb = view.first().copied();
                 sink.clip(&path, vb);
-                TABLE_HSCROLL.with(|m| {
-                    if let Some(entry) = m.borrow_mut().get_mut(&key) {
-                        entry.view = vb;
-                    }
+                sink.register_scroll_box(path.clone(), ScrollBox {
+                    handle: handle.clone(),
+                    inner_w: Some(inner_w),
+                    view: vb,
                 });
             });
         }

@@ -1,26 +1,38 @@
 //! The texts of raw blocks in a window: an HTML table, code in HTML and folds
 //! take a selection, a click and a found text as the note's own blocks do.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use gpui::{Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
+use gpui::{Bounds, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
 use marklore_core::RawKind;
 use marklore_core::doc::Document;
-use marklore_core::edit::TextPath;
+use marklore_core::edit::{Caret, TextPath};
 use marklore_core::rawview;
 
-use super::HtmlSelectCtx;
-use crate::editor::Editor;
+use crate::editor::{Editor, Redo, Undo};
 use crate::editor::state_tests::test_style;
 use crate::modes::Mode;
 use crate::rawdraw::codetoolbar::shot_toolbar;
+use crate::rawdraw::html::RawEditor;
 use crate::textblock::shared_cache;
 
 fn open<'a>(cx: &'a mut TestAppContext, mode: Mode, text: &str) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    open_file(cx, Path::new("Note.md"), mode, text, |_| {})
+}
+
+fn open_file<'a>(
+    cx: &'a mut TestAppContext,
+    file: &Path,
+    mode: Mode,
+    text: &str,
+    init: impl FnOnce(&mut Editor),
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
     cx.update(|cx| cx.set_reduce_motion(true));
-    let text = text.to_string();
+    let (file, text) = (file.to_path_buf(), text.to_string());
     let (ed, vcx) = cx.add_window_view(|_, cx| {
-        Editor::from_text(PathBuf::from("Note.md"), text, None, test_style(), "test", 18, PathBuf::new(), cx)
+        let mut e = Editor::from_text(file, text, None, test_style(), "test", 18, PathBuf::new(), cx);
+        init(&mut e);
+        e
     });
     vcx.simulate_resize(size(px(1000.0), px(700.0)));
     vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
@@ -60,30 +72,79 @@ fn drag_over(vcx: &mut VisualTestContext, ed: &Entity<Editor>, path: &TextPath, 
     })
 }
 
-/// Finds `query`, which the note has once, steps to it and draws until the view rests.
-fn step_to(vcx: &mut VisualTestContext, ed: &Entity<Editor>, query: &str) {
+/// Opens the search for `query`, which the note has `count` times; the first of them is the current one.
+fn search(vcx: &mut VisualTestContext, ed: &Entity<Editor>, query: &str, count: usize) {
     vcx.update(|w, cx| {
         ed.update(cx, |e, cx| {
             e.open_find(w, cx);
             e.find_input.update(cx, |input, cx| input.set_text(query, cx));
             e.refresh_find(true, cx);
-            assert_eq!(e.find.as_ref().expect("find is open").matches.len(), 1);
-            e.step_find(true, w, cx);
+            let find = e.find.as_ref().expect("find is open");
+            assert_eq!((find.matches.len(), find.current), (count, Some(0)));
         });
     });
-    for _ in 0..12 {
-        vcx.run_until_parked();
-        vcx.update(|w, _| w.refresh());
-    }
-    vcx.run_until_parked();
 }
 
-fn assert_in_view(vcx: &mut VisualTestContext, ed: &Entity<Editor>, path: &TextPath, words: &str) {
-    let at = point_at(vcx, ed, path, words, false);
-    vcx.update(|_, cx| {
-        let view = ed.read(cx).list.viewport_bounds();
-        assert!(view.contains(&at), "{words:?} is drawn at {at:?}, the view is {view:?}");
-    });
+/// Steps to the next match, or the one before, and draws the frames asked for
+/// until the view rests: all of the match is then inside the view, and nothing
+/// that folds, cuts or scrolls its text hides it. Returns the path of its text.
+fn step(vcx: &mut VisualTestContext, ed: &Entity<Editor>, forward: bool) -> TextPath {
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.step_find(forward, w, cx)));
+    settle(vcx);
+    let shown = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let find = e.find.as_ref().expect("find is open");
+            let found = &find.matches[find.current.expect("the search is at a match")];
+            let path = found.text_path(&e.doc);
+            assert!(!e.doc.is_folded_away(&path), "a closed fold hides {path:?}");
+            let text = e.drawn_text(&path).unwrap_or_else(|| panic!("{path:?} is not drawn"));
+            let rects: Vec<Bounds<Pixels>> = found.spans().iter().flat_map(|span| text.rects(span)).collect();
+            assert!(!rects.is_empty(), "the match in {path:?} is not drawn");
+            let view = e.list.viewport_bounds();
+            for at in &rects {
+                assert!(at.is_contained_within(&view), "the match is drawn at {at:?}, the view is {view:?}");
+                let hidden = e.table_hides(&path, at.center()) || e.code_hides(&path, at.center());
+                assert!(!hidden, "the box around {path:?} hides the match at {at:?}");
+            }
+            (path, rects, e.list.logical_scroll_top())
+        })
+    };
+    let first = shown(vcx);
+    for _ in 0..3 {
+        vcx.update(|w, _| w.refresh());
+        settle(vcx);
+    }
+    assert_eq!(shown(vcx), first, "the view goes on after the step");
+    first.0
+}
+
+/// Draws the frames the window asks for, which end.
+fn settle(vcx: &mut VisualTestContext) {
+    for _ in 0..40 {
+        vcx.run_until_parked();
+        if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+            return;
+        }
+    }
+    panic!("the view keeps asking for frames");
+}
+
+/// Lines of HTML, as many as fill the view more than twice.
+fn long_html(word: &str) -> String {
+    (1..=60).map(|i| format!("<p>{word} {i}</p>\n")).collect()
+}
+
+/// Code long enough to be cut at a fold.
+fn long_code() -> String {
+    (1..=40).map(|i| format!("let value_{i:02} = {i};\n")).collect()
+}
+
+/// `text` in a quote nested too deep to be edited: it is kept as its source,
+/// and no selection takes its texts.
+fn raw_quote(text: &str) -> String {
+    let quote = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
+    text.lines().map(|line| format!("{quote}{line}\n")).collect()
 }
 
 #[test]
@@ -104,40 +165,70 @@ fn a_table_written_as_html_takes_a_selection_and_shows_its_links() {
         (words, text_path(e, &raw, "a link"))
     });
     assert_eq!(drag_over(vcx, &ed, &words, "words"), "words");
+    let link = point_at(vcx, &ed, &link, "a link", false) + point(px(4.0), px(0.0));
+    vcx.simulate_click(link, Modifiers::default());
+    vcx.run_until_parked();
     vcx.update(|_, cx| {
-        let (_, layout) = ed.read(cx).painted.get(&link).expect("the link is painted");
-        assert_eq!(layout.links[0].1.dest, "https://example.com/");
+        let asked = ed.read(cx).modal_dialog.as_ref().expect("a click on the link asks before it opens");
+        assert_eq!(asked.message.as_ref(), "https://example.com/");
     });
+}
+
+/// A step goes to the row the words are in, whether or not the table has a header.
+#[test]
+fn a_step_to_a_far_row_of_a_table_written_as_html_shows_it_and_the_way_back_too() {
+    for header in ["<tr><th>Head</th><th>More</th></tr>\n", ""] {
+        let row = |i: usize| match i {
+            4 | 150 => format!("<tr><td>{i}</td><td>needle {i}</td></tr>\n"),
+            _ => format!("<tr><td>{i}</td><td>row</td></tr>\n"),
+        };
+        let rows: String = (1..=200).map(row).collect();
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, Mode::Read, &format!("Intro.\n\n<table>\n{header}{rows}</table>\n\nAfter.\n"));
+        let raw = TextPath::top(1);
+        search(vcx, &ed, "needle", 2);
+        for (forward, words) in [(true, "needle 150"), (false, "needle 4"), (true, "needle 150"), (true, "needle 4")] {
+            let path = step(vcx, &ed, forward);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(path, text_path(e, &raw, words));
+                let (row, _) = e.doc.cell_path(&path).and_then(|p| p.cell).expect("a cell");
+                let at = e.drawn_text(&path).expect("the words are drawn").bounds.center();
+                let drawn = e.table_hits.drawn_rows(&raw);
+                assert!(drawn.iter().any(|(shown, b)| *shown == row && b.contains(&at)), "row {row} is not at {at:?}");
+            });
+        }
+    }
 }
 
 #[test]
 fn a_step_to_a_text_in_a_closed_fold_of_long_html_brings_it_into_view() {
-    let lines = |word: &str| (1..=60).map(|i| format!("<p>{word} {i}</p>\n")).collect::<String>();
     let note = format!(
-        "Intro.\n\n<div>\n{}<details><summary>Fold</summary>\n{}<p>the needle</p>\n{}</details>\n</div>\n\nAfter.\n",
-        lines("Shown"), lines("Hidden"), lines("Below"),
+        "Intro.\n\n<div>\n<p>a needle above</p>\n{}<details><summary>Fold</summary>\n{}<p>the needle</p>\n{}</details>\n</div>\n\nAfter.\n",
+        long_html("Shown"), long_html("Hidden"), long_html("Below"),
     );
     let mut cx = TestAppContext::single();
     let (ed, vcx) = open(&mut cx, Mode::Read, &note);
-    let path = vcx.update(|_, cx| {
+    let (above, inside) = vcx.update(|_, cx| {
         let e = ed.read(cx);
-        let path = text_path(e, &TextPath::top(1), "the needle");
-        assert!(e.doc.is_folded_away(&path));
-        path
+        let raw = marklore_core::quote::raw_quote_path(&e.doc, 1);
+        let inside = text_path(e, &raw, "the needle");
+        assert!(e.doc.is_folded_away(&inside));
+        (text_path(e, &raw, "a needle above"), inside)
     });
-    step_to(vcx, &ed, "needle");
-    vcx.update(|_, cx| assert!(!ed.read(cx).doc.is_folded_away(&path)));
-    assert_in_view(vcx, &ed, &path, "needle");
+    search(vcx, &ed, "needle", 2);
+    assert_eq!(step(vcx, &ed, true), inside);
+    assert_eq!(step(vcx, &ed, false), above);
+    assert_eq!(step(vcx, &ed, true), inside);
 }
 
 #[test]
 fn long_code_in_html_takes_a_selection_and_opens_for_a_hit_behind_its_fold() {
-    let code: String = (1..=40).map(|i| format!("let value_{i:02} = {i};\n")).collect();
     let mut cx = TestAppContext::single();
     let (ed, vcx) = open(
         &mut cx,
         Mode::Edit,
-        &format!("Intro.\n\n<div>\n<p>Before</p>\n<pre><code>{code}let needle = 0;</code></pre>\n</div>\n\nAfter.\n"),
+        &format!("Intro.\n\n<div>\n<p>Before</p>\n<pre><code>{}let needle = 0;</code></pre>\n</div>\n", long_code()),
     );
     let path = vcx.update(|_, cx| {
         let e = ed.read(cx);
@@ -152,35 +243,231 @@ fn long_code_in_html_takes_a_selection_and_opens_for_a_hit_behind_its_fold() {
     vcx.update(|_, cx| assert_eq!(ed.read(cx).code_body_at(first), Some(path.clone())));
     assert_eq!(drag_over(vcx, &ed, &path, "value_01"), "value_01");
 
-    step_to(vcx, &ed, "needle");
+    // Dragged below the edge the code is cut at, it ends on the last line that shows.
+    let cut = vcx.update(|_, cx| ed.read(cx).code_clip(&path).expect("the box of the code").bounds().bottom());
+    let from = point_at(vcx, &ed, &path, "value_03", false);
+    let below = point(from.x + px(60.0), cut + px(20.0));
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(below, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let (a, b) = e.sel().expect("a selection");
+        assert_eq!((&a.path, &b.path), (&path, &path));
+        let (bounds, layout) = e.painted.get(&path).expect("the code is painted");
+        let (start, to) = (layout.caret_rect(a.at, false), layout.caret_rect(b.at, false));
+        assert!(to.top() > start.bottom(), "the selection goes down several lines");
+        let line = bounds.top() + to.top();
+        assert!(line < cut && line + to.size.height * 2.0 > cut, "it ends at {line:?}, the code is cut at {cut:?}");
+    });
+
+    search(vcx, &ed, "needle", 1);
+    assert_eq!(step(vcx, &ed, true), path);
     vcx.update(|_, cx| assert!(ed.read(cx).is_code_open(&path)));
-    assert_in_view(vcx, &ed, &path, "needle");
 }
 
-/// A quote nested too deep to be edited is kept as its source, and no selection takes its texts.
+/// The box of unwrapped code scrolls to a match far to the right and back,
+/// where a selection takes the code and where none does.
+#[test]
+fn a_step_along_a_long_line_of_unwrapped_code_scrolls_its_box_both_ways() {
+    let line = format!("needle_first = {} needle_last", "word ".repeat(200));
+    for note in [
+        format!("Intro.\n\n<div>\n<pre><code>{line}</code></pre>\n</div>\n\nAfter.\n"),
+        format!("Intro.\n\n{}\nAfter.\n", raw_quote(&format!("```\n{line}\n```"))),
+    ] {
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, Mode::Read, &note);
+        let path = vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let raw = if matches!(e.doc.node(&TextPath::top(1)), Some(marklore_core::Block::Quote(_))) {
+                    marklore_core::quote::raw_quote_path(&e.doc, 1)
+                } else {
+                    TextPath::top(1)
+                };
+                let path = text_path(e, &raw, "needle_last");
+                e.set_code_wrapped(&path, false);
+                cx.notify();
+                path
+            })
+        });
+        vcx.run_until_parked();
+        search(vcx, &ed, "needle", 2);
+        for (forward, at_end) in [(true, true), (false, false), (true, true), (true, false)] {
+            assert_eq!(step(vcx, &ed, forward), path);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let card = shot_toolbar(Some(ed.entity_id()), &path).expect("the card of the code");
+                assert!(!card.wrap);
+                let box_bounds = e.table_hits.scroll_box_bounds(&path).expect("the scroll box is drawn");
+                let find = e.find.as_ref().expect("find is open");
+                let text = e.drawn_text(&path).expect("the code is drawn");
+                let hits: Vec<_> = find.matches.iter().map(|m| text.rects(&m.spans()[0])[0]).collect();
+                let (first, last) = (hits[0], hits[1]);
+                if at_end {
+                    assert!(
+                        box_bounds.contains(&last.center())
+                            && last.right() <= box_bounds.right()
+                            && first.right() < box_bounds.left(),
+                        "{hits:?} in {box_bounds:?}"
+                    );
+                } else {
+                    assert!(
+                        box_bounds.contains(&first.center())
+                            && first.right() <= box_bounds.right()
+                            && last.left() > box_bounds.right(),
+                        "{hits:?} in {box_bounds:?}"
+                    );
+                }
+            });
+        }
+    }
+}
+
 #[test]
 fn a_fold_in_a_quote_kept_as_its_source_opens_for_a_hit_and_by_its_arrow() {
-    let quote = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
-    let note = format!("{quote}<details>\n{quote}<summary>Fold</summary>\n{quote}<p>the needle</p>\n{quote}</details>\n\nAfter.\n");
+    let fold = raw_quote("<details>\n<summary>Fold</summary>\n<p>the needle</p>\n</details>");
     let mut cx = TestAppContext::single();
-    let (ed, vcx) = open(&mut cx, Mode::Read, &note);
-    step_to(vcx, &ed, "needle");
-    let (path, arrow) = vcx.update(|_, cx| {
+    let (ed, vcx) = open(&mut cx, Mode::Read, &format!("{fold}\nAfter.\n"));
+    search(vcx, &ed, "needle", 1);
+    let path = step(vcx, &ed, true);
+    let arrow = vcx.update(|_, cx| {
         let e = ed.read(cx);
-        let path = e.find.as_ref().expect("find is open").matches[0].text_path(&e.doc);
         let (raw, _, _) = e.doc.raw_text_at(&path).expect("a text of the quote");
         assert!(matches!(e.doc.node(&raw), Some(marklore_core::Block::Raw { kind: RawKind::Quote, .. })));
-        assert!(!e.doc.is_folded_away(&path), "the step opened the fold");
         let fold = text_path(e, &raw, "Fold");
         let hits = e.fold_hits.borrow();
-        let arrow = hits.iter().find(|(at, _)| *at == fold).expect("the arrow is painted").1.center();
-        (path, arrow)
+        hits.iter().find(|(at, _)| *at == fold).expect("the arrow is painted").1.center()
     });
     for closed in [true, false] {
         vcx.simulate_click(arrow, Modifiers::default());
         vcx.run_until_parked();
         vcx.update(|_, cx| assert_eq!(ed.read(cx).doc.is_folded_away(&path), closed));
     }
+}
+
+#[test]
+fn a_step_into_a_fold_far_down_a_quote_kept_as_its_source_brings_it_into_view() {
+    let quote = raw_quote(&format!(
+        "<p>a needle above</p>\n{}<details><summary>Fold</summary>\n{}<p>the needle</p>\n{}</details>",
+        long_html("Shown"), long_html("Hidden"), long_html("Below"),
+    ));
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Read, &format!("Intro.\n\n{quote}\nAfter.\n"));
+    let (above, inside) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let raw = marklore_core::quote::raw_quote_path(&e.doc, 1);
+        let inside = text_path(e, &raw, "the needle");
+        assert!(e.doc.is_folded_away(&inside));
+        (text_path(e, &raw, "a needle above"), inside)
+    });
+    search(vcx, &ed, "needle", 2);
+    assert_eq!(step(vcx, &ed, true), inside);
+    assert_eq!(step(vcx, &ed, false), above);
+    assert_eq!(step(vcx, &ed, true), inside);
+}
+
+/// The rows of an index page are not its blocks: folds and cut code of its HTML open there too.
+#[test]
+fn a_step_on_an_index_page_opens_the_fold_and_the_code_a_match_is_in() {
+    let note = format!(
+        "Intro.\n\n- [One](one.md)\n- [Two](two.md)\n\n<div>\n{}<details><summary>Fold</summary>\n{}<p>the needle</p>\n</details>\n</div>\n\n<div>\n<pre><code>{}let needle = 0;</code></pre>\n</div>\n\nAfter.\n",
+        long_html("Shown"), long_html("Hidden"), long_code(),
+    );
+    let mut cx = TestAppContext::single();
+    let page = PathBuf::from("Folder").join("_目录.md");
+    let (ed, vcx) = open_file(&mut cx, &page, Mode::Read, &note, |e| {
+        e.index_view = Some(crate::indexview::IndexViewState::new());
+    });
+    let (folded, code) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert!(e.is_index_view());
+        let raws: Vec<TextPath> = (0..e.doc.blocks.len()).map(TextPath::top).filter(|p| e.doc.is_raw_html_block(p)).collect();
+        assert_eq!(raws.len(), 2);
+        let (folded, code) = (text_path(e, &raws[0], "the needle"), text_path(e, &raws[1], "needle"));
+        assert!(e.doc.is_folded_away(&folded) && !e.is_code_open(&code));
+        (folded, code)
+    });
+    search(vcx, &ed, "needle", 2);
+    assert_eq!(step(vcx, &ed, true), code);
+    vcx.update(|_, cx| assert!(ed.read(cx).is_code_open(&code)));
+    assert_eq!(step(vcx, &ed, false), folded);
+    assert_eq!(step(vcx, &ed, true), code);
+}
+
+/// What is open in a note stays open where its block goes: a paragraph put in
+/// above it, taken out again, both undone, and the whole text replaced.
+#[test]
+fn opened_code_and_an_opened_fold_of_html_keep_open_as_blocks_above_come_and_go() {
+    let note = format!(
+        "Intro.\n\nSecond.\n\n<div>\n<pre><code>{}</code></pre>\n</div>\n\n<div>\n<details><summary>Fold</summary>\n<p>inside</p>\n</details>\n</div>\n\nAfter.\n",
+        long_code(),
+    );
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, &note);
+    let (arrow, button) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let fold = text_path(e, &TextPath::top(3), "Fold");
+        let hits = e.fold_hits.borrow();
+        let arrow = hits.iter().find(|(at, _)| *at == fold).expect("the arrow is painted").1.center();
+        let card = shot_toolbar(Some(ed.entity_id()), &text_path(e, &TextPath::top(2), "value_01")).expect("the card");
+        (arrow, card.fold_bounds.expect("the button of the fold").center())
+    });
+    // The fold is below the code, which grows when it opens.
+    vcx.simulate_click(arrow, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.simulate_click(button, Modifiers::default());
+    vcx.run_until_parked();
+
+    let assert_open = |vcx: &mut VisualTestContext, code: usize, blocks: usize, when: &str| {
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.doc.blocks.len(), blocks, "block count {when}");
+            assert_eq!(e.list.item_count(), blocks, "list item count {when}");
+            assert!(e.is_code_open(&text_path(e, &TextPath::top(code), "value_01")), "the code is cut {when}");
+            assert!(!e.doc.is_folded_away(&text_path(e, &TextPath::top(code + 1), "inside")), "the fold is closed {when}");
+        });
+    };
+    assert_open(vcx, 2, 5, "at first");
+    let caret = |block: usize, at: usize| Caret { path: TextPath::top(block), at };
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.move_to(caret(0, "Intro.".len()), false, cx);
+            e.enter(&crate::editor::Enter, w, cx);
+        });
+    });
+    assert_open(vcx, 3, 6, "with a paragraph split in");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.undo(&Undo, w, cx)));
+    assert_open(vcx, 2, 5, "with it undone");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.redo(&Redo, w, cx)));
+    assert_open(vcx, 3, 6, "with it done again");
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.move_to(caret(1, 0), false, cx);
+            e.paste_text("New.", cx);
+            assert_eq!(e.doc.flat(&TextPath::top(1)).unwrap().text, "New.");
+        });
+    });
+    assert_open(vcx, 3, 6, "with text pasted into the new paragraph");
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.move_to(caret(0, "Intro.".len()), false, cx);
+            e.move_to(caret(1, "New.".len()), true, cx);
+            e.checkpoint_isolated();
+            assert!(e.delete_selection_and_land(cx));
+        });
+    });
+    assert_open(vcx, 2, 5, "with the paragraph taken out");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.undo(&Undo, w, cx)));
+    assert_open(vcx, 3, 6, "with that undone");
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            let text = format!("Top.\n\n{}", e.note_text());
+            e.replace_whole_document_text(&text, cx);
+        });
+    });
+    assert_open(vcx, 4, 7, "with another text of the note");
 }
 
 /// The same inline footnote in two columns of a raw block has two numbers; and what is laid out
@@ -192,7 +479,19 @@ fn the_texts_of_raw_html_share_what_was_read_and_number_their_own_footnotes() {
     let (ed, vcx) = open(&mut cx, Mode::Read, COLUMNS);
     vcx.update(|window, cx| {
         let texts = rawview::raw_texts_cached(RawKind::Html, COLUMNS);
-        let select = HtmlSelectCtx { editor: ed.clone(), raw_path: TextPath::top(0), paint_rev: 0 };
+        // A note reads this source as columns of its own, so the raw block is made here.
+        let select = {
+            let e = ed.read(cx);
+            RawEditor {
+                editor: ed.clone(),
+                raw_path: TextPath::top(0),
+                paint_rev: e.doc_rev(),
+                selectable: true,
+                active: Default::default(),
+                fold_hits: e.fold_hits.clone(),
+                drawn: e.drawn_texts_sink(),
+            }
+        };
         for (number, slot) in texts.slots.iter().enumerate() {
             let text = select.text(&texts, number, &test_style(), gpui::TextAlign::Left).expect("a text a selection takes");
             let (given, layout) = shared_cache::given(&text, window, cx);
@@ -203,5 +502,210 @@ fn the_texts_of_raw_html_share_what_was_read_and_number_their_own_footnotes() {
             assert_eq!(layout.links[0].1.dest, format!("#fn{}", number + 1));
         }
         assert_eq!(texts.slots.len(), 2);
+    });
+
+    // The card of a code box on the page holds the code that was read, too.
+    const CODE: &str = "<div>\n<pre><code>let x = 1;</code></pre>\n</div>";
+    let texts = rawview::raw_texts_cached(RawKind::Html, CODE);
+    let undrawn = std::rc::Rc::strong_count(&texts.slots[0].flat);
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Read, CODE);
+    vcx.update(|_, cx| {
+        let path = Document::raw_html_path(&TextPath::top(0), 0);
+        assert!(shot_toolbar(Some(ed.entity_id()), &path).is_some(), "the code is drawn as a card");
+        assert!(ed.read(cx).doc.raw_texts(&TextPath::top(0)).is_some_and(|read| std::rc::Rc::ptr_eq(&read, &texts)));
+    });
+    assert!(std::rc::Rc::strong_count(&texts.slots[0].flat) > undrawn, "the card holds a copy of the code");
+}
+
+#[test]
+fn undo_and_redo_of_frontmatter_and_paragraph_inserted_at_start_keep_open_states() {
+    let note = format!(
+        "Intro.\n\n<div>\n<pre><code>{}</code></pre>\n</div>\n\n<div>\n<details><summary>Fold</summary>\n<p>inside</p>\n</details>\n</div>\n",
+        long_code(),
+    );
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, &note);
+    let (arrow, button) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let fold = text_path(e, &TextPath::top(2), "Fold");
+        let hits = e.fold_hits.borrow();
+        let arrow = hits.iter().find(|(at, _)| *at == fold).expect("the arrow is painted").1.center();
+        let card = shot_toolbar(Some(ed.entity_id()), &text_path(e, &TextPath::top(1), "value_01")).expect("the card");
+        (arrow, card.fold_bounds.expect("the button of the fold").center())
+    });
+    vcx.simulate_click(arrow, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.simulate_click(button, Modifiers::default());
+    vcx.run_until_parked();
+
+    let assert_state = |vcx: &mut VisualTestContext, code: usize, blocks: usize, when: &str| {
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.doc.blocks.len(), blocks, "blocks {when}");
+            assert_eq!(e.list.item_count(), blocks, "list items {when}");
+            assert!(e.is_code_open(&text_path(e, &TextPath::top(code), "value_01")), "code open {when}");
+            assert!(!e.doc.is_folded_away(&text_path(e, &TextPath::top(code + 1), "inside")), "fold open {when}");
+        });
+    };
+    assert_state(vcx, 1, 3, "initially");
+
+    // Insert frontmatter at the start, undo, redo, then undo back.
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.checkpoint_isolated();
+            e.insert_frontmatter_and_open("title: Test", cx);
+        });
+    });
+    assert_state(vcx, 2, 4, "after frontmatter insert");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.undo(&Undo, w, cx)));
+    assert_state(vcx, 1, 3, "after frontmatter undo");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.redo(&Redo, w, cx)));
+    assert_state(vcx, 2, 4, "after frontmatter redo");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.undo(&Undo, w, cx)));
+    assert_state(vcx, 1, 3, "after reverting frontmatter");
+
+    // Insert a paragraph at the start, undo, redo.
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+            e.enter(&crate::editor::Enter, w, cx);
+        });
+    });
+    assert_state(vcx, 2, 4, "after paragraph insert at start");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.undo(&Undo, w, cx)));
+    assert_state(vcx, 1, 3, "after paragraph undo");
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.redo(&Redo, w, cx)));
+    assert_state(vcx, 2, 4, "after paragraph redo");
+}
+
+#[test]
+fn swapping_two_code_blocks_from_source_pane_keeps_open_and_wrap_states() {
+    let first = format!("```rust\n{}\n```", long_code().trim_end());
+    let second = format!("```python\n{}\n```", (1..=40).map(|i| format!("item_{i:02} = {i}\n")).collect::<String>().trim_end());
+    let note = format!("{first}\n\n{second}\n");
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, &note);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.set_code_open(&TextPath::top(0), true);
+            e.set_code_wrapped(&TextPath::top(1), false);
+            cx.notify();
+        });
+    });
+    vcx.run_until_parked();
+
+    let swapped = format!("{second}\n\n{first}\n");
+    vcx.update(|_, cx| ed.update(cx, |e, cx| e.replace_whole_document_text_from_source(&swapped, cx)));
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert!(!e.is_code_open(&TextPath::top(0)), "python moved to 0 and stays closed");
+        assert!(!e.is_code_wrapped(&TextPath::top(0)), "python moved to 0 and stays unwrapped");
+        assert!(e.is_code_open(&TextPath::top(1)), "rust moved to 1 and stays open");
+        assert!(e.is_code_wrapped(&TextPath::top(1)), "rust moved to 1 and stays wrapped");
+    });
+}
+
+#[test]
+fn replacing_a_match_with_long_text_reveals_the_next_match() {
+    let note = "first needle here\n\nsecond needle target\n".to_string();
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, &note);
+    let long_replacement = (1..=60).map(|i| format!("expanded line {i} filling viewport")).collect::<Vec<_>>().join(" ");
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.open_find_replace(w, cx);
+            e.find_input.update(cx, |input, cx| input.set_text("needle", cx));
+            e.refresh_find(true, cx);
+            let replace_input = e.find.as_ref().expect("find is open").replace_input.clone();
+            replace_input.update(cx, |input, cx| input.set_text(&long_replacement, cx));
+            e.replace_current_find(w, cx);
+        });
+    });
+    settle(vcx);
+    vcx.update(|w, _| w.refresh());
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let find = e.find.as_ref().expect("find is open");
+        let cur = find.current.expect("next match is selected");
+        let found = &find.matches[cur];
+        let path = found.text_path(&e.doc);
+        let text = e.drawn_text(&path).expect("next match is drawn");
+        let rects: Vec<Bounds<Pixels>> = found.spans().iter().flat_map(|span| text.rects(span)).collect();
+        let view = e.list.viewport_bounds();
+        assert!(!rects.is_empty(), "next match has drawn rects");
+        for at in &rects {
+            assert!(at.is_contained_within(&view), "next match at {at:?} outside {view:?}");
+        }
+    });
+}
+
+#[test]
+fn two_sideways_steps_without_settling_bring_the_third_match_into_view() {
+    let gap = "word ".repeat(180);
+    let line = format!("hit_one = {gap} hit_two = {gap} hit_three");
+    let note = format!("Intro.\n\n<div>\n<pre><code>{line}</code></pre>\n</div>\n\nAfter.\n");
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Read, &note);
+    let path = vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            let path = text_path(e, &TextPath::top(1), "hit_three");
+            e.set_code_wrapped(&path, false);
+            cx.notify();
+            path
+        })
+    });
+    vcx.run_until_parked();
+    search(vcx, &ed, "hit_", 3);
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.step_find(true, w, cx);
+            e.step_find(true, w, cx);
+        });
+    });
+    settle(vcx);
+    vcx.update(|w, _| w.refresh());
+    settle(vcx);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let find = e.find.as_ref().expect("find is open");
+        assert_eq!(find.current, Some(2));
+        let found = &find.matches[2];
+        let text = e.drawn_text(&path).expect("code is drawn");
+        let rects = text.rects(&found.spans()[0]);
+        let box_bounds = e.table_hits.scroll_box_bounds(&path).expect("scroll box is drawn");
+        assert!(!rects.is_empty());
+        assert!(
+            rects.iter().all(|r| box_bounds.contains(&r.center()) && r.right() <= box_bounds.right()),
+            "third match {rects:?} not inside {box_bounds:?}"
+        );
+    });
+}
+
+#[test]
+fn a_match_spanning_two_lines_at_the_lower_edge_is_brought_completely_into_view() {
+    let lead: String = (1..=40).map(|i| format!("Spacer paragraph {i}.\n\n")).collect();
+    let phrase = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon";
+    let note = format!("{lead}{phrase}\n");
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Read, &note);
+    vcx.simulate_resize(size(px(420.0), px(500.0)));
+    vcx.run_until_parked();
+    search(vcx, &ed, phrase, 1);
+    let path = step(vcx, &ed, true);
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let find = e.find.as_ref().expect("find is open");
+        let found = &find.matches[find.current.expect("current match")];
+        let text = e.drawn_text(&path).expect("match text is drawn");
+        let rects: Vec<Bounds<Pixels>> = found.spans().iter().flat_map(|span| text.rects(span)).collect();
+        let view = e.list.viewport_bounds();
+        assert!(rects.len() >= 2, "expected match to wrap across at least two lines, got {rects:?}");
+        for at in &rects {
+            assert!(at.is_contained_within(&view), "line rect {at:?} outside viewport {view:?}");
+        }
     });
 }

@@ -56,9 +56,10 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
     let lo = lo.min(before_len).min(new_len);
     let old_hi = old_hi.clamp(lo, before_len);
     if let Some(new_hi) = (old_hi + new_len).checked_sub(before_len).filter(|&nh| nh >= lo && nh <= new_len) {
-        this_ed.undo.sync_span(&this_ed.doc, lo, old_hi, new_hi, this_ed.doc_rev());
+        this_ed.follow_blocks(lo, old_hi, new_hi);
         this_ed.note_outline_touch(lo, old_hi, new_hi);
     } else {
+        this_ed.follow_blocks(0, before_len, new_len);
         this_ed.undo.init_shadow(&this_ed.doc, false, this_ed.doc_rev());
         this_ed.note_outline_touch(0, before_len, new_len);
     }
@@ -2198,7 +2199,7 @@ pub(super) fn scroll_to_index_outline(
             path.clone(),
             this_ed.smooth_scroll.generation(),
         ));
-        window.refresh();
+        this_ed.smooth_scroll.request_reveal_frame(window);
         return;
     }
     let span = this_ed
@@ -2237,7 +2238,7 @@ pub(super) fn scroll_to_index_outline(
     ));
     if !this_ed.smooth_scroll.is_animating() {
         cx.notify();
-        window.refresh();
+        this_ed.smooth_scroll.request_reveal_frame(window);
     }
 }
 
@@ -2307,7 +2308,7 @@ pub(super) fn step_index_outline_target(
                 this_ed.list.scroll_to(next);
             }
             cx.notify();
-            window.request_animation_frame();
+            this_ed.smooth_scroll.request_reveal_frame(window);
         }
         crate::editor::OutlineStep::Repaint => {
             target.tries -= 1;
@@ -2315,7 +2316,7 @@ pub(super) fn step_index_outline_target(
             target.last_adjust_top = None;
             this_ed.outline_target = Some(target);
             cx.notify();
-            window.request_animation_frame();
+            this_ed.smooth_scroll.request_reveal_frame(window);
         }
         crate::editor::OutlineStep::ScrollToBlock => {
             target.tries -= 1;
@@ -2328,7 +2329,7 @@ pub(super) fn step_index_outline_target(
                 offset_in_item: offset,
             });
             cx.notify();
-            window.request_animation_frame();
+            this_ed.smooth_scroll.request_reveal_frame(window);
         }
     }
 }

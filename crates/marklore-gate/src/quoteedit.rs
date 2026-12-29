@@ -10,6 +10,7 @@ use marklore_core::edit::{Caret, Landing, Step, TextPath};
 use marklore_core::select::{SelectionRange, TaskSel};
 
 use crate::editor::{Editor, NodeEdit};
+use crate::rawdraw::{DrawnText, DrawnTexts};
 
 /// Endpoint flags for `Editor`: when `caret` or `anchor` sits at the outer
 /// boundary of a block atom (`before`/`after`) or inside a task item's leading
@@ -51,6 +52,18 @@ pub(crate) enum PointerTarget {
     Atom(TextPath),
     BeforeAtom(TextPath),
     AfterAtom(TextPath),
+}
+
+pub(crate) enum DragTarget {
+    Place(PointerTarget),
+    Cells(TextPath),
+}
+
+impl PointerTarget {
+    fn text_at(path: &TextPath, bounds: &Bounds<Pixels>, lay: &crate::textblock::BlockLayout, pos: gpui::Point<Pixels>) -> Self {
+        let (at, upstream) = lay.hit_for(pos - bounds.origin);
+        Self::Text(Caret { path: path.clone(), at }, upstream)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,9 +145,22 @@ impl ReadingPin {
     }
 }
 
+/// A queued request to scroll a text range (a find match or an AI mark) into view
+/// once the list has painted the current document revision and layout.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingReveal {
+    pub(crate) path: TextPath,
+    pub(crate) spans: Vec<crate::find::HitSpan>,
+    pub(crate) index_slot: Option<usize>,
+    pub(crate) block_fallback: bool,
+    pub(crate) tries: u8,
+}
+
 #[derive(Default)]
 pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
+    drawn_texts: DrawnTexts,
+    pub(crate) pending_reveal: Option<PendingReveal>,
     pub(crate) head_writes: u64,
     pub(crate) last_pos: Option<gpui::Point<Pixels>>,
     /// The pointer moved, or the wheel turned, since the press: only then does a
@@ -1090,6 +1116,26 @@ impl Editor {
         self.drag_state().code_clips.clone()
     }
 
+    /// Where the texts no selection takes say they are drawn.
+    pub(crate) fn drawn_texts_sink(&self) -> DrawnTexts {
+        self.drag_state().drawn_texts.clone()
+    }
+
+    /// The text at `path` as last painted for the current revision and layout,
+    /// whether or not a selection takes it.
+    pub(crate) fn drawn_text(&self, path: &TextPath) -> Option<DrawnText> {
+        if !self.drawn_layout_valid() {
+            return None;
+        }
+        let taken = self.painted.get(path).map(|(bounds, lay)| DrawnText::laid(*bounds, lay.clone(), gpui::TextAlign::Left));
+        taken.or_else(|| self.drag_state().drawn_texts.borrow().get(path).cloned())
+    }
+
+    /// Whether drawn geometry matches the live document revision and layout epoch.
+    pub(crate) fn drawn_layout_valid(&self) -> bool {
+        self.paint_shows_doc() && self.drag_state().hit_epoch == Some(self.current_hit_epoch(self.last_list_w))
+    }
+
     pub(crate) fn code_hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
         self.code_clip(path).is_some_and(|clip| clip.hides(pos))
     }
@@ -1107,7 +1153,7 @@ impl Editor {
             .find_map(|(path, &(rev, clip))| {
                 (rev == self.doc_rev()
                     && clip.bounds().contains(&pos)
-                    && self.doc.code_shown_at(path).is_some())
+                    && self.code_shown_at_cached(path).is_some())
                 .then(|| path.clone())
             })
     }
@@ -1162,7 +1208,7 @@ impl Editor {
     pub fn selected_in(&self, path: &TextPath) -> Option<std::ops::Range<usize>> {
         if !self.editable
             && self.node_selection() == Some(None)
-            && (self.doc.frontmatter_card_slot(path).is_some() || self.doc.raw_html_slot(path).is_some())
+            && (self.doc.frontmatter_card_slot(path).is_some() || self.raw_html_slot_cached(path).is_some())
         {
             return Some(0..usize::MAX);
         }
@@ -1264,9 +1310,7 @@ impl Editor {
         if self.smooth_scroll.following_caret() {
             self.smooth_scroll.cancel();
         }
-        if let Some(f) = &mut self.find {
-            f.reveal = None;
-        }
+        self.clear_pending_reveal();
     }
 
     pub(crate) fn resolve_pointer_target(&self, pos: gpui::Point<Pixels>, for_drag: bool) -> Option<PointerTarget> {
@@ -1305,18 +1349,35 @@ impl Editor {
         self.hit_in_code_frame(resolve_target_from_items(&text_items, &atom_items, pos), pos)
     }
 
-    pub(crate) fn apply_drag_target(&mut self, target: PointerTarget, cx: &mut Context<Self>) {
+    pub(crate) fn resolve_drag_target(&self, pos: gpui::Point<Pixels>, crossed_cell: bool) -> Option<DragTarget> {
+        if let Some(press) = &self.cells.press {
+            let cell = self.drag_cell_at(press, pos);
+            if crossed_cell || cell.as_ref().is_some_and(|p| p != press) {
+                let table = TextPath { cell: None, ..press.clone() };
+                return cell.or_else(|| self.nearest_cell_in(&table, pos)).map(DragTarget::Cells);
+            }
+            // The press confines a text drag to this layout. hit_for already
+            // uses the first/last line in the space above/below the text.
+            let (bounds, lay) = self.painted.get(press)?;
+            return Some(DragTarget::Place(PointerTarget::text_at(press, bounds, lay, pos)));
+        }
+        self.resolve_pointer_target(pos, true).map(DragTarget::Place)
+    }
+
+    fn apply_drag_target(&mut self, target: DragTarget, cx: &mut Context<Self>) {
+        use DragTarget::{Cells, Place};
         match target {
-            PointerTarget::Text(caret, upstream) => {
+            Cells(path) => self.drag_over_cell(&path, cx),
+            Place(PointerTarget::Text(caret, upstream)) => {
                 self.drag_caret(caret, upstream, cx);
             }
-            PointerTarget::Atom(path) => {
+            Place(PointerTarget::Atom(path)) => {
                 self.drag_over_block(&path, cx);
             }
-            PointerTarget::BeforeAtom(path) => {
+            Place(PointerTarget::BeforeAtom(path)) => {
                 self.drag_atom_edge(&path, true, false, cx);
             }
-            PointerTarget::AfterAtom(path) => {
+            Place(PointerTarget::AfterAtom(path)) => {
                 self.drag_atom_edge(&path, false, true, cx);
             }
         }
@@ -1379,21 +1440,19 @@ impl Editor {
             self.apply_pointer_drag_at(pos, false, cx);
             return;
         }
-        // Once another cell has been entered, returning to the press selects
-        // that cell as a rectangle, even if both moves precede the same draw.
-        let mut crossed_cell = self.drag_state().before_draw.as_ref()
-            .is_some_and(|m| m.rev == self.doc_rev() && m.crossed_cell);
-        if !crossed_cell && self.cells.sel.is_none() && self.cells.press.is_some() {
-            self.sync_cached_hit_positions();
-            if let Some(p) = &self.cells.press
-                && let Some((table, r, c)) = self.table_hits.cell_at(pos)
-            {
-                crossed_cell = p.block == table.block && p.steps == table.steps && p.cell != Some((r, c));
-            }
-        }
-        let before_keys = self.drag_state_mut().before_draw.take().map(|m| m.before_keys)
+        let pending = self.drag_state_mut().before_draw.take();
+        let crossed_cell = pending.as_ref().is_some_and(|m| m.rev == self.doc_rev() && self.crossed_cell(m));
+        let before_keys = pending.map(|m| m.before_keys)
             .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag_move, window, cx));
         self.drag_state_mut().before_draw = Some(DragMove { rev: self.doc_rev(), pos, crossed_cell, before_keys });
+    }
+
+    /// Only a superseded move needs a separate boundary check. A crossing
+    /// followed by a return before paint still selects the pressed cell.
+    fn crossed_cell(&self, m: &DragMove) -> bool {
+        m.crossed_cell || (self.cells.sel.is_none() && self.cells.press.as_ref().is_some_and(|press| {
+            self.drag_cell_at(press, m.pos).is_some_and(|p| p != *press)
+        }))
     }
 
     pub(crate) fn flush_drag_move(&mut self, cx: &mut Context<Self>) {
@@ -1425,7 +1484,8 @@ impl Editor {
                 position: ev.position, pressed_button: Some(ev.button), modifiers: ev.modifiers,
             }, cx);
             if pending.as_ref().is_none_or(|m| m.rev == self.doc_rev()) {
-                self.apply_pointer_drag_at(ev.position, pending.is_some_and(|m| m.crossed_cell), cx);
+                let crossed = pending.is_some_and(|m| m.crossed_cell || (m.pos != ev.position && self.crossed_cell(&m)));
+                self.apply_pointer_drag_at(ev.position, crossed, cx);
             }
         }
         self.release(window, cx);
@@ -1443,34 +1503,12 @@ impl Editor {
         }
         self.sync_cached_hit_positions();
         self.promote_gap_drag_if_needed(pos, cx);
-        if let Some(press) = self.cells.press.clone() {
-            let press_table = TextPath { cell: None, ..press.clone() };
-            if let Some((table, r, c)) = self.table_hits.cell_at(pos)
-                && table == press_table
-            {
-                let cell_path = TextPath { cell: Some((r, c)), ..table };
-                if cell_path != press || crossed_cell || self.cells.sel.is_some() {
-                    self.drag_over_cell(&cell_path, cx);
-                    return;
-                }
-            } else if crossed_cell || self.cells.sel.is_some() {
-                if let Some(cell_path) = self.nearest_cell_in(&press_table, pos) {
-                    self.drag_over_cell(&cell_path, cx);
-                }
-                return;
-            }
-            if let Some((bounds, lay)) = self.painted.get(&press) {
-                let local = pos - bounds.origin;
-                let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
-                let (at, upstream) = lay.hit_for(point(local.x, y));
-                self.drag_caret(Caret { path: press, at }, upstream, cx);
-            }
+        if self.cells.sel.is_some() && self.cells.press.is_none() {
             return;
         }
-        if self.cells.sel.is_some() {
-            return;
-        }
-        if let Some(target) = self.resolve_pointer_target(pos, true) {
+        if let Some(target) = self.resolve_drag_target(pos, crossed_cell || self.cells.sel.is_some()) {
+            #[cfg(all(windows, feature = "shot"))]
+            crate::script::latency::drag_applied(cx.entity_id(), pos);
             self.apply_drag_target(target, cx);
         }
     }
@@ -1765,7 +1803,7 @@ impl Editor {
                             pin.wait_width_frames -= 1;
                             pin.attempts_left -= 1;
                             self.drag_state_mut().pending_pin = Some(pin);
-                            window.request_animation_frame();
+                            self.smooth_scroll.request_reveal_frame(window);
                         }
                     } else if !(pin
                         .last_y
@@ -1777,7 +1815,7 @@ impl Editor {
                         let moved = self.list.logical_scroll_top() != before_top;
                         if moved {
                             self.sync_cached_hit_positions();
-                            window.request_animation_frame();
+                            self.smooth_scroll.request_reveal_frame(window);
                         }
                         pin.last_y = Some(cur_y);
                         pin.attempts_left -= 1;
@@ -1787,7 +1825,7 @@ impl Editor {
                             } else if pin.wait_width_frames > 0 {
                                 pin.wait_width_frames -= 1;
                                 self.drag_state_mut().pending_pin = Some(pin);
-                                window.request_animation_frame();
+                                self.smooth_scroll.request_reveal_frame(window);
                             }
                         }
                     }
@@ -1806,7 +1844,7 @@ impl Editor {
                             offset_in_item: px(0.0),
                         });
                         self.sync_cached_hit_positions();
-                        window.request_animation_frame();
+                        self.smooth_scroll.request_reveal_frame(window);
                         pin.scrolled_to_block = true;
                         pin.last_y = None;
                         pin.attempts_left -= 1;
@@ -1815,7 +1853,7 @@ impl Editor {
                         pin.wait_width_frames -= 1;
                         pin.attempts_left -= 1;
                         self.drag_state_mut().pending_pin = Some(pin);
-                        window.request_animation_frame();
+                        self.smooth_scroll.request_reveal_frame(window);
                     }
                 }
             }
@@ -1828,7 +1866,7 @@ impl Editor {
             self.apply_pointer_drag_at(pos, false, cx);
             let after = (&self.caret, &self.anchor, self.sel_edge(), &self.cells.sel);
             if (&before.0, &before.1, &before.2, &before.3) != after {
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
         }
     }
@@ -2422,8 +2460,7 @@ pub(crate) fn resolve_target_from_items<P: std::borrow::Borrow<TextPath> + Ord>(
                 .then_with(|| a.0.cmp(&b.0))
         })
     {
-        let (at, upstream) = lay.hit_for(pos - b.origin);
-        return Some(PointerTarget::Text(Caret { path: p.borrow().clone(), at }, upstream));
+        return Some(PointerTarget::text_at(p.borrow(), b, lay, pos));
     }
 
     if let Some((p, _)) = atom_items
@@ -2634,13 +2671,14 @@ impl Editor {
         self.footnote_bounds.borrow_mut().clear();
         let d = self.drag_state_mut();
         d.code_clips.borrow_mut().clear();
+        d.drawn_texts.borrow_mut().clear();
         d.diagram_bodies.borrow_mut().clear();
         d.row_ys.clear();
         d.fresh_blocks.borrow_mut().clear();
     }
 
-    pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
-        let epoch = HitEpoch {
+    fn current_hit_epoch(&self, list_w: f32) -> HitEpoch {
+        HitEpoch {
             doc_rev: self.doc_rev(),
             mode: self.modes.mode,
             fold_rev: self.modes.folds.rev(),
@@ -2651,7 +2689,11 @@ impl Editor {
             settings_rev: crate::settings::revision(),
             editable: self.editable,
             index_rows: self.index_view.as_ref().filter(|_| self.is_index_view()).map(|ix| ix.list_rev),
-        };
+        }
+    }
+
+    pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
+        let epoch = self.current_hit_epoch(list_w);
         let d = self.drag_state_mut();
         d.fresh_blocks.borrow_mut().clear();
         if d.hit_epoch != Some(epoch) {
@@ -2678,6 +2720,7 @@ impl Editor {
         self.task_hits.borrow_mut().retain(|(p, _, _)| p.block != ix);
         self.fold_hits.borrow_mut().retain(|(p, _)| p.block != ix);
         self.drag_state().code_clips.borrow_mut().retain(|p, _| p.block != ix);
+        self.drag_state().drawn_texts.borrow_mut().retain(|p, _| p.block != ix);
         self.drag_state().diagram_bodies.borrow_mut().retain(|(p, _)| p.block != ix);
         self.backlinks.badge_hits.borrow_mut().remove(&ix);
         if ix == 0 {
@@ -2809,6 +2852,15 @@ impl Editor {
                 for (p, (_, clip)) in clips.iter_mut() {
                     if let Some(&dy) = deltas.get(&p.block) {
                         clip.shift_y(dy);
+                    }
+                }
+                let mut texts = self.drag_state().drawn_texts.borrow_mut();
+                if after_paint {
+                    texts.retain(|p, _| keep.contains(&p.block));
+                }
+                for (p, text) in texts.iter_mut() {
+                    if let Some(&dy) = deltas.get(&p.block) {
+                        text.bounds.origin.y += dy;
                     }
                 }
             }

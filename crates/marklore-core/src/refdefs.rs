@@ -467,13 +467,8 @@ pub(crate) fn defs_in_use<'a>(
 
 /// A list can hold definitions that have no node in the edited tree. Check
 /// the writing on its own: a document-wide resolver can mask their loss.
-pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
-    keep_missing_with(source, origin, written, None, false);
-}
-
-/// Same as [`keep_missing`], optionally accounting for definitions already
-/// present in sibling blocks split from the same slot (`extra_present`) and
-/// preferring to place recovered definitions before `written` (`prefer_before`).
+/// `extra_present` names definitions already present in sibling blocks split
+/// from the same slot; `prefer_before` puts recovered ones before `written`.
 pub(crate) fn keep_missing_with(
     source: &str,
     origin: &Block,
@@ -737,7 +732,7 @@ mod tests {
         ] {
             let origin = crate::read::parse_blocks(src).remove(0);
             let mut written = written.to_owned();
-            keep_missing(src, &origin, &mut written);
+            keep_missing_with(src, &origin, &mut written, None, false);
             assert_eq!(written, want);
         }
     }

@@ -647,7 +647,8 @@ fn is_fence(block: &Block) -> bool {
         if crate::codeblock::fence_markup(source).is_some())
 }
 
-fn sibling_matches<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<(usize, usize, usize)>> {
+/// The runs of `old` that are still there in `new`, as `alignment` gives them.
+pub(crate) fn sibling_matches<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<(usize, usize, usize)>> {
     let prefix = old.iter().zip(new).take_while(|(a, b)| items_eq(a, b)).count();
     let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
         .take_while(|(a, b)| items_eq(a, b)).count();
@@ -2731,7 +2732,7 @@ mod tests {
             let origin = crate::read::parse_blocks(&src).remove(0);
             let fm = "---\ntitle: x\n---\n\n```\ncode".replace('\n', eol);
             let mut written = fm.clone();
-            crate::refdefs::keep_missing(&src, &origin, &mut written);
+            crate::refdefs::keep_missing_with(&src, &origin, &mut written, None, false);
             assert_eq!(written, fm);
             assert!(crate::Document::open(&written).is_frontmatter(&crate::edit::TextPath::top(0)));
 

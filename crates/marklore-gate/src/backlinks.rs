@@ -2807,7 +2807,7 @@ fn snippet_flat(markdown: &str) -> Flat {
 /// What a snippet's line shows once rendered (Electron `renderMarkdown`): its
 /// inline content, or an HTML line's text without its tags.
 fn snippet_inlines(block: Block) -> Option<Vec<Inline>> {
-    use marklore_core::rawview::{HtmlBlock, HtmlInline, RawView};
+    use marklore_core::rawview::{HtmlBlock, HtmlInline, RawView, html_flow_to_inlines_rich, missing_summary};
     fn html(blocks: Vec<HtmlBlock>, out: &mut Vec<Inline>) {
         for b in blocks {
             match b {
@@ -2817,7 +2817,10 @@ fn snippet_inlines(block: Block) -> Option<Vec<Inline>> {
                     HtmlInline::Img { .. } => None,
                 })),
                 HtmlBlock::Aligned { blocks, .. } => html(blocks, out),
-                HtmlBlock::Details { summary, .. } => html(vec![HtmlBlock::Flow(summary)], out),
+                HtmlBlock::Details { summary, .. } => match missing_summary(&Flat::from_inlines(&html_flow_to_inlines_rich(&summary))) {
+                    Some(word) => out.push(Inline::Text { text: word.to_string(), marks: Default::default() }),
+                    None => html(vec![HtmlBlock::Flow(summary)], out),
+                },
                 HtmlBlock::Blocks(inner) => out.extend(inner.into_iter().filter_map(snippet_inlines).flatten()),
                 HtmlBlock::CommentOnly => {}
             }
@@ -2825,6 +2828,13 @@ fn snippet_inlines(block: Block) -> Option<Vec<Inline>> {
     }
     match block {
         Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => Some(inlines),
+        Block::Details { children, .. } => {
+            let (summary, _) = marklore_core::details::parts(&children);
+            match missing_summary(&Flat::from_inlines(summary)) {
+                Some(word) => Some(vec![Inline::Text { text: word.to_string(), marks: Default::default() }]),
+                None => Some(summary.to_vec()),
+            }
+        }
         Block::Raw { kind, source } => match marklore_core::rawview::parse(kind, &source) {
             RawView::Html(blocks) => {
                 let mut out = Vec::new();

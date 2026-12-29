@@ -505,7 +505,11 @@ impl Editor {
     /// known only from their source then, so the picked one stays picked only when nothing else
     /// in either text reads like it: a twin may have come to its place.
     pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
-        let old = std::mem::replace(&mut self.doc, doc);
+        let mut old = std::mem::replace(&mut self.doc, doc);
+        let moves = marklore_core::BlockMoves::between_docs(&old.blocks, &self.doc.blocks)
+            .with_ref_defs(old.ref_defs_arc().clone(), self.doc.ref_defs_arc().clone());
+        self.doc.adopt_html_details(&mut old, &moves);
+        self.move_block_states(&moves);
         self.drop_stray_gap();
         if let Some((_, source, _)) = &self.img_edit.selected_id
             && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)

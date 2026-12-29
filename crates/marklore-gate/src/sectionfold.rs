@@ -761,11 +761,9 @@ impl Editor {
         }
         // Code open for editing is never cut; that of raw HTML is in every mode.
         let code_path = TextPath { cell: None, ..path.clone() };
-        if !(self.editable && self.doc.is_code(&code_path))
-            && let Some(cb) = self.doc.code_shown_at(&code_path)
-            && !crate::rawdraw::codetoolbar::display_lang_label(&cb.params)
-                .eq_ignore_ascii_case("mermaid")
-            && crate::rawdraw::codetoolbar::code_fold_lines(&cb.text).is_some()
+        let editable_note_code = self.editable && self.doc.is_code(&code_path);
+        if let Some(cb) = self.code_shown_at_cached(&code_path)
+            && crate::rawdraw::codetoolbar::foldable_code_lines(editable_note_code, cb.params(), cb.text()).is_some()
         {
             if self.modes.folds.code_open.insert(code_path.clone()) {
                 remeasure_block = true;
@@ -779,6 +777,8 @@ impl Editor {
             }
         }
         if remeasure_block && !sections_changed {
+            self.modes.folds.changed();
+            self.forget_paint();
             self.remeasure_doc_block(path.block);
         }
         changed

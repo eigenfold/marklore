@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use marklore_core::cell::CellRect;
-use marklore_core::doc::Document;
+use marklore_core::doc::{BlockMoves, Document};
 use marklore_core::edit::{Caret, TextPath};
 
 /// One block in an undo snapshot, sharing untouched blocks from the opened
@@ -38,6 +38,13 @@ impl SavedBlock {
                 origin: Some(*ix),
             },
             Self::Owned(entry) => (**entry).clone(),
+        }
+    }
+
+    fn block<'a>(&'a self, doc: &'a Document) -> Option<&'a marklore_core::Block> {
+        match self {
+            Self::Origin(ix) => doc.slot_node(*ix),
+            Self::Owned(entry) => Some(&entry.block),
         }
     }
 
@@ -163,22 +170,29 @@ impl UndoLog {
         st.0 = Some(doc_rev);
     }
 
-    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) {
+    /// Blocks `lo..old_hi` of the note became `lo..new_hi`. Gives where each block stands now.
+    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) -> BlockMoves {
         let mut st = self.shadow.borrow_mut();
         let len_ok = lo <= old_hi
             && old_hi <= st.1.len()
             && new_hi >= lo
             && st.1.len() - (old_hi - lo) + (new_hi - lo) == doc.blocks.len()
             && new_hi <= doc.blocks.len();
+        let new = doc.blocks.get(lo..new_hi).unwrap_or_default();
         if st.0.is_some() && len_ok {
-            st.1.splice(
-                lo..old_hi,
-                (lo..new_hi).map(|i| SavedBlock::Owned(Arc::new(doc.blocks[i].clone()))),
-            );
+            let old: Vec<_> = st.1[lo..old_hi]
+                .iter()
+                .map(|b| b.block(doc).map(|blk| (blk, b.origin_of())))
+                .collect();
+            let refs = doc.ref_defs_arc().clone();
+            let moves = BlockMoves::between(lo, &old, new).with_ref_defs(refs.clone(), refs);
+            st.1.splice(lo..old_hi, new.iter().map(|entry| SavedBlock::Owned(Arc::new(entry.clone()))));
             st.0 = Some(doc_rev);
+            moves
         } else {
             st.0 = None;
             st.1.clear();
+            BlockMoves::between(lo, &vec![None; old_hi.saturating_sub(lo)], new)
         }
     }
 
@@ -293,13 +307,13 @@ impl UndoLog {
     }
 
     /// Restores `doc.blocks` to `target`, materializing only the differing middle
-    /// span and returning `(lo, old_len - tail)` for `edited_span`.
+    /// span and returning the exact half-open ranges `(lo, old_hi, new_hi)`.
     pub(crate) fn apply_restore(
         &self,
         doc: &mut Document,
         target: Vec<SavedBlock>,
         doc_rev: u64,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         self.apply_restore_inner(doc, target, doc_rev, true)
     }
 
@@ -310,7 +324,7 @@ impl UndoLog {
         doc: &mut Document,
         target: Vec<SavedBlock>,
         doc_rev: u64,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         self.apply_restore_inner(doc, target, doc_rev, false)
     }
 
@@ -320,9 +334,9 @@ impl UndoLog {
         target: Vec<SavedBlock>,
         doc_rev: u64,
         trust_shadow: bool,
-    ) -> (usize, usize) {
+    ) -> (usize, usize, usize) {
         let old_len = doc.blocks.len();
-        let mut st = self.shadow.borrow_mut();
+        let st = self.shadow.borrow();
         let cur_len_ok = trust_shadow && st.0 == Some(doc_rev) && st.1.len() == old_len;
         let lo = if cur_len_ok {
             st.1.iter()
@@ -362,9 +376,7 @@ impl UndoLog {
             .map(|sb| sb.to_entry(doc))
             .collect();
         doc.blocks.splice(lo..old_hi, replacement);
-        st.1 = target;
-        st.0 = Some(doc_rev);
-        (lo, old_hi.max(lo + 1))
+        (lo, old_hi, new_hi)
     }
 
     /// Before an edit of `kind` at `caret`: whether it joins the open step
@@ -642,9 +654,10 @@ mod tests {
         assert_eq!(log.snapshot_blocks(&doc, 3).len(), doc.blocks.len());
 
         // Restore back to snap0 and verify byte-for-byte save.
-        let (lo, old_hi) = log.apply_restore(&mut doc, snap0, 3);
+        let (lo, old_hi, new_hi) = log.apply_restore(&mut doc, snap0, 3);
         assert_eq!(lo, 1);
         assert_eq!(old_hi, 4);
+        assert_eq!(new_hi, 3);
         assert_eq!(doc.save(), src);
 
         // Out-of-sync fallback rebuilds safely when doc_rev doesn't match shadow.
@@ -655,7 +668,7 @@ mod tests {
         doc.insert_text(&at(3, 0), "Y");
         assert!(!log.same_blocks_live(&pre_mut, &doc));
         assert_eq!(log.first_diff_live(&pre_mut, &doc), 3);
-        let (rlo, _) = log.apply_restore_live(&mut doc, pre_mut, 99);
+        let (rlo, _, _) = log.apply_restore_live(&mut doc, pre_mut, 99);
         assert_eq!(rlo, 3);
         assert!(log.same_blocks_live(&log.snapshot_blocks(&doc, 99), &doc));
     }

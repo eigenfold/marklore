@@ -288,7 +288,7 @@ pub(crate) struct AiMarks {
     positions: Option<(EntityId, u64, Positions)>,
     passages: HashMap<String, Vec<(TextPath, Range<usize>)>>,
     /// The first text of a mark that begins in one no selection takes.
-    raw_starts: HashMap<String, TextPath>,
+    raw_starts: HashMap<String, (TextPath, Range<usize>)>,
     /// Marks of the active document whose passage is no longer in it.
     lost: HashSet<String>,
     context: Option<ContextTarget>,
@@ -626,10 +626,10 @@ impl Shell {
                                 taken,
                             });
                         }
-                        if let Some((raw_path, number, _)) = raw_hits.first() {
+                        if let Some((raw_path, number, range)) = raw_hits.first() {
                             let start = marklore_core::Document::raw_html_path(raw_path, *number);
                             if rich.first().is_none_or(|(path, _)| start < *path) {
-                                raw_starts.push((mark.id.clone(), start));
+                                raw_starts.push((mark.id.clone(), (start, range.clone())));
                             }
                         }
                         if !rich.is_empty() {
@@ -650,8 +650,8 @@ impl Shell {
                 for (id, rich) in passages {
                     self.ai_marks.passages.insert(id, rich);
                 }
-                for (id, path) in raw_starts {
-                    self.ai_marks.raw_starts.insert(id, path);
+                for (id, entry) in raw_starts {
+                    self.ai_marks.raw_starts.insert(id, entry);
                 }
                 if !spans.is_empty() || !ed.ai_marks.spans.is_empty()
                     || !raw.is_empty() || !ed.ai_marks.raw.is_empty()
@@ -810,10 +810,10 @@ impl Shell {
             editor.update(cx, |ed, cx| ed.set_mode(crate::modes::Mode::Read, window, cx));
         }
         self.sync_ai_marks(cx);
-        if let Some(path) = self.ai_marks.raw_starts.get(id).cloned() {
-            editor.update(cx, |ed, cx| ed.reveal_ai_raw_mark(path, cx));
+        if let Some((path, range)) = self.ai_marks.raw_starts.get(id).cloned() {
+            editor.update(cx, |ed, cx| ed.reveal_ai_mark(path, range, false, window, cx));
         } else if let Some((path, range)) = self.ai_marks.passages.get(id).and_then(|p| p.first()).cloned() {
-            editor.update(cx, |ed, cx| ed.reveal_ai_mark(path, range.start, cx));
+            editor.update(cx, |ed, cx| ed.reveal_ai_mark(path, range, true, window, cx));
         }
         let id = id.to_owned();
         let shell = cx.weak_entity();
@@ -3434,6 +3434,202 @@ mod tests {
             let two = Document::raw_html_path(&in_item(1), 0);
             assert_eq!(shell.read(cx).ai_marks.passages["m1"], [(two, 0..3), (in_item(2), 0..5)]);
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mark far down a raw block is brought into sight by going to it, in a
+    /// cell a selection takes and behind a fold where none does, and a click
+    /// on its words as drawn opens it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn going_to_a_mark_in_a_long_raw_block_shows_it_and_a_click_on_it_opens_it() {
+        use super::{CardKind, OpenDisposition, Shell, marks, store_file};
+        use crate::find_replace::HitSpan;
+        use gpui::{Modifiers, VisualTestContext, px, size};
+        use marklore_core::Document;
+        use marklore_core::edit::TextPath;
+
+        const WORDS: &str = "marked words";
+        let rows = |word: &str| (1..=120).map(|i| format!("<tr><td>{word} {i}</td></tr>\n")).collect::<String>();
+        let table = format!("<table>\n{}<tr><td>the {WORDS}</td></tr>\n{}</table>\n", rows("Above"), rows("Below"));
+        let lines = |word: &str| (1..=60).map(|i| format!("<p>{word} {i}</p>\n")).collect::<String>();
+        let fold = format!(
+            "{}<details><summary>Fold</summary>\n{}<p>the {WORDS}</p>\n{}</details>\n",
+            lines("Shown"), lines("Hidden"), lines("Below"),
+        );
+        let deep = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
+        let quote: String = fold.lines().map(|line| format!("{deep}{line}\n")).collect();
+        for (name, block, selectable) in [("table", table, true), ("quote", quote, false)] {
+            let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-far-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lib = dir.join("Notes");
+            std::fs::create_dir_all(&lib).unwrap();
+            let note = lib.join("a.md");
+            std::fs::write(&note, format!("Intro.\n\n{block}\nEnd.\n")).unwrap();
+            let store = Store::new(dir.join("ai"));
+            store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+            store
+                .change_marks(&store_file(&note), |list| {
+                    list.push(serde_json::json!({"id": "m1", "quote": WORDS, "text": "Explain"}));
+                    Ok(())
+                })
+                .unwrap();
+            let snap = marks::snapshot(&store).unwrap();
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let style = crate::editor::state_tests::test_style();
+            let cfg_path = dir.join("settings.cfg");
+            let (shell, vcx) = cx.add_window_view(|window, cx| {
+                Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
+            });
+            vcx.simulate_resize(size(px(1000.0), px(800.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.ai_marks.watcher = None;
+                    s.ai_marks.store = store.clone();
+                    s.take_ai_marks(snap, w, cx);
+                    s.open_note_link(note.clone(), None, w, cx);
+                })
+            });
+            vcx.run_until_parked();
+            let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("the note is open"));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+            vcx.run_until_parked();
+
+            let (path, words) = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let raw = if name == "quote" {
+                    marklore_core::quote::raw_quote_path(&e.doc, 1)
+                } else {
+                    TextPath::top(1)
+                };
+                let texts = e.doc.raw_texts(&raw).expect("a raw block");
+                let (number, text) = texts.in_order().find(|(_, text)| text.flat.text.contains(WORDS)).expect("the marked text");
+                let path = Document::raw_html_path(&raw, number);
+                assert_eq!(e.doc.raw_html_slot(&path).is_some(), selectable, "{name}");
+                assert!(e.drawn_text(&path).is_none(), "{name}: the mark is far down");
+                let at = text.flat.text.find(WORDS).expect("the marked words");
+                (path, HitSpan::Flat(at..at + WORDS.len()))
+            });
+            let opened = |vcx: &mut VisualTestContext| {
+                vcx.update(|_, cx| {
+                    let card = &shell.read(cx).ai_marks.card;
+                    card.as_ref().is_some_and(|card| matches!(&card.kind, CardKind::Existing { id, .. } if id == "m1"))
+                })
+            };
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.reveal_ai_mark("m1", OpenDisposition::Default, w, cx)));
+            // Until no frame is asked for any more.
+            let rests = (0..40).any(|_| {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0
+            });
+            assert!(rests, "{name}: the view keeps moving");
+            assert!(opened(&mut *vcx), "{name}: going to a mark opens it");
+
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_ai_marks(false, w, cx)));
+            vcx.run_until_parked();
+            assert!(!opened(&mut *vcx));
+            let at = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let rects = e.drawn_text(&path).expect("the mark is drawn").rects(&words);
+                let view = e.list.viewport_bounds();
+                assert!(!rects.is_empty() && rects.iter().all(|at| at.is_contained_within(&view)), "{name}: {rects:?} in {view:?}");
+                rects[0].center()
+            });
+            vcx.simulate_click(at, Modifiers::default());
+            vcx.run_until_parked();
+            assert!(opened(&mut *vcx), "{name}: a click on the marked words opens the mark");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn going_to_a_mark_at_the_end_of_a_long_paragraph_in_a_raw_quote_shows_it() {
+        use super::{CardKind, OpenDisposition, Shell, marks, store_file};
+        use crate::find_replace::HitSpan;
+        use gpui::{Modifiers, px, size};
+        use marklore_core::Document;
+
+        const WORDS: &str = "ending marked words";
+        let deep = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
+        let mut para = String::new();
+        for i in 1..=60 {
+            para.push_str(&format!("{deep}Line {i} of a very long paragraph inside a deep quote.\n"));
+        }
+        para.push_str(&format!("{deep}Here are the {WORDS}.\n"));
+
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-deep-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("a.md");
+        std::fs::write(&note, format!("Intro.\n\n{para}\nEnd.\n")).unwrap();
+        let store = Store::new(dir.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        store
+            .change_marks(&store_file(&note), |list| {
+                list.push(serde_json::json!({"id": "m1", "quote": WORDS, "text": "Explain"}));
+                Ok(())
+            })
+            .unwrap();
+        let snap = marks::snapshot(&store).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let style = crate::editor::state_tests::test_style();
+        let cfg_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(|window, cx| {
+            Shell::new(None, Default::default(), style, "test", 18, cfg_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.take_ai_marks(snap, w, cx);
+                s.open_note_link(note.clone(), None, w, cx);
+            })
+        });
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("the note is open"));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+        vcx.run_until_parked();
+
+        let (path, words) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let raw = marklore_core::quote::raw_quote_path(&e.doc, 1);
+            let texts = e.doc.raw_texts(&raw).expect("raw quote texts");
+            let (number, text) = texts.in_order().find(|(_, t)| t.flat.text.contains(WORDS)).expect("marked text");
+            let path = Document::raw_html_path(&raw, number);
+            let at = text.flat.text.find(WORDS).expect("marked words");
+            (path, HitSpan::Flat(at..at + WORDS.len()))
+        });
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.reveal_ai_mark("m1", OpenDisposition::Default, w, cx)));
+        let rests = (0..40).any(|_| {
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0
+        });
+        assert!(rests, "the view keeps moving");
+        let at = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let rects = e.drawn_text(&path).expect("the mark is drawn").rects(&words);
+            let view = e.list.viewport_bounds();
+            assert!(!rects.is_empty() && rects.iter().all(|r| r.is_contained_within(&view)), "{rects:?} in {view:?}");
+            rects[0].center()
+        });
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_ai_marks(false, w, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_click(at, Modifiers::default());
+        vcx.run_until_parked();
+        let opened = vcx.update(|_, cx| {
+            let card = &shell.read(cx).ai_marks.card;
+            card.as_ref().is_some_and(|card| matches!(&card.kind, CardKind::Existing { id, .. } if id == "m1"))
+        });
+        assert!(opened, "clicking the end mark opens it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

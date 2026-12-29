@@ -261,9 +261,17 @@ impl FindMatch {
         self.path().clone()
     }
 
+    /// The number of its text in the raw block it is in.
+    pub(crate) fn raw_slot(&self) -> Option<usize> {
+        match &self.loc {
+            MatchLocation::Raw { slot, .. } => Some(*slot),
+            MatchLocation::Text { .. } => None,
+        }
+    }
+
     /// Whether it is in a text of a raw block, known by its number there.
     pub(crate) fn is_raw(&self) -> bool {
-        matches!(self.loc, MatchLocation::Raw { .. })
+        self.raw_slot().is_some()
     }
 
     pub(crate) fn spans(&self) -> &[HitSpan] {

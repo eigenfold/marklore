@@ -314,7 +314,7 @@ impl Editor {
         self.delete_word(true, cx)
     }
 
-    pub(super) fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         if self.try_index_enter(OpenDisposition::Default, window, cx) { return; }
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {

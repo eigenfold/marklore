@@ -165,42 +165,45 @@ impl Positions {
         let Some(span) = self.blocks.get(block).and_then(Clone::clone) else { return &[] };
         let text = &self.text;
         self.raw_mapped.entry(block).or_insert_with(|| {
-            let raws = raw_paths_in(doc, block);
-            if raws.is_empty() {
+            let Some(entry) = doc.blocks.get(block) else {
                 return Vec::new();
-            }
+            };
+            let root_slice = &text[span.clone()];
+            let root_places: Vec<usize> = (span.start..=span.end).collect();
             let mut out = Vec::new();
-            let mut search_from = span.start;
-            for (path, kind, source) in raws {
-                let raw_start = if path.steps.is_empty() {
-                    span.start
-                } else if let Some(rel) = text[search_from..span.end].find(&source) {
-                    let at = search_from + rel;
-                    search_from = at + source.len();
-                    at
-                } else {
-                    continue;
-                };
-                let raw_slice = if path.steps.is_empty() {
-                    &text[span.clone()]
-                } else {
-                    &text[raw_start..raw_start + source.len()]
-                };
-                let glyphs = raw_block_glyphs(kind, raw_slice);
-                let texts = marklore_core::read::with_ref_defs_arc(doc.ref_defs_arc(), || rawview::raw_texts_cached(kind, &source));
-                let mut next = 0;
-                for (slot, text) in texts.in_order() {
-                    // A formula of its own is drawn as a picture, with no letters to mark.
-                    if !text.written || text.flat.text.is_empty() || text.kind == HtmlSlotKind::Math {
-                        continue;
+            walk_raw_with_places(
+                doc,
+                &entry.block,
+                &TextPath::top(block),
+                root_slice,
+                &root_places,
+                &mut |path, kind, source, raw_slice, raw_places| {
+                    let glyphs: Vec<Glyph> = raw_block_glyphs(kind, raw_slice)
+                        .into_iter()
+                        .filter_map(|(c, r)| {
+                            let s = raw_places.get(r.start).copied()?;
+                            let e_ix = r.end.max(r.start + 1).saturating_sub(1);
+                            let e = raw_places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
+                            Some((c, s..e))
+                        })
+                        .collect();
+                    let texts = marklore_core::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+                        rawview::raw_texts_cached(kind, source)
+                    });
+                    let mut next = 0;
+                    for (slot, text) in texts.in_order() {
+                        // A formula of its own is drawn as a picture, with no letters to mark.
+                        if !text.written || text.flat.text.is_empty() || text.kind == HtmlSlotKind::Math {
+                            continue;
+                        }
+                        let (map, advanced) = align_segment(&text.flat.text, &glyphs, 0, next);
+                        next = advanced;
+                        if !map.is_empty() {
+                            out.push(RawLeaf { path: path.clone(), slot, glyphs: map });
+                        }
                     }
-                    let (map, advanced) = align_segment(&text.flat.text, &glyphs, raw_start, next);
-                    next = advanced;
-                    if !map.is_empty() {
-                        out.push(RawLeaf { path: path.clone(), slot, glyphs: map });
-                    }
-                }
-            }
+                },
+            );
             out
         })
     }
@@ -391,19 +394,69 @@ fn collect_editable(doc: &Document, block: &Block, base: &TextPath, out: &mut Ve
     }
 }
 
-fn raw_paths_in(doc: &Document, block: usize) -> Vec<(TextPath, RawKind, String)> {
-    let mut out = Vec::new();
-    if let Some(entry) = doc.blocks.get(block) {
-        collect_raw(doc, &entry.block, &TextPath::top(block), &mut out);
-    }
-    out
+fn map_places(outer: &[usize], raw: &str, inner: &str, start: usize) -> Vec<usize> {
+    quote_places(raw, inner, start)
+        .into_iter()
+        .map(|p| outer.get(p).copied().unwrap_or_else(|| outer.last().copied().unwrap_or(0)))
+        .collect()
 }
 
-fn collect_raw(
+fn find_slice_places(slice: &str, places: &[usize], needle: &str, search_from: &mut usize) -> Option<(usize, usize, Vec<usize>)> {
+    if let Some(rel) = slice[*search_from..].find(needle) {
+        let at = *search_from + rel;
+        let end = at + needle.len();
+        *search_from = end;
+        return Some((at, end, places[at..=end].to_vec()));
+    }
+    // Line-by-line fallback for blocks whose container indentation was stripped (e.g. list items).
+    let first_line = needle.split('\n').next()?.trim_end_matches('\r');
+    if first_line.is_empty() {
+        return None;
+    }
+    let rel = slice[*search_from..].find(first_line)?;
+    let at = *search_from + rel;
+    let lines_wanted = needle.split('\n').count();
+    let mut end = at;
+    let mut seen = 1usize;
+    while seen < lines_wanted {
+        if let Some(nl) = slice[end..].find('\n') {
+            end += nl + 1;
+            seen += 1;
+        } else {
+            return None;
+        }
+    }
+    if let Some(nl) = slice[end..].find('\n') {
+        end += nl;
+    } else {
+        end = slice.len();
+    }
+    let outer = &slice[at..end];
+    let mapped = map_places(places, outer, needle, at);
+    *search_from = end;
+    Some((at, end, mapped))
+}
+
+fn walk_raw_with_places(
     doc: &Document,
     block: &Block,
     base: &TextPath,
-    out: &mut Vec<(TextPath, RawKind, String)>,
+    slice: &str,
+    places: &[usize],
+    visit: &mut impl FnMut(&TextPath, RawKind, &str, &str, &[usize]),
+) {
+    let mut search_from = 0usize;
+    walk_raw_inner(doc, block, base, slice, places, &mut search_from, visit);
+}
+
+fn walk_raw_inner(
+    doc: &Document,
+    block: &Block,
+    base: &TextPath,
+    slice: &str,
+    places: &[usize],
+    search_from: &mut usize,
+    visit: &mut impl FnMut(&TextPath, RawKind, &str, &str, &[usize]),
 ) {
     match block {
         Block::List { items, .. } => {
@@ -411,22 +464,46 @@ fn collect_raw(
                 for (c, child) in item.blocks.iter().enumerate() {
                     let mut p = base.clone();
                     p.steps.push(Step::List(i, c));
-                    collect_raw(doc, child, &p, out);
+                    walk_raw_inner(doc, child, &p, slice, places, search_from, visit);
                 }
             }
         }
         Block::Quote(children) => {
-            for (i, child) in children.iter().enumerate() {
-                let mut p = base.clone();
-                p.steps.push(Step::Quote(i));
-                collect_raw(doc, child, &p, out);
+            let masked = marklore_core::read::mask_formulas(slice);
+            let src = masked.as_deref().unwrap_or(slice);
+            let quote_range = Parser::new_ext(src, marklore_core::read::options())
+                .into_offset_iter()
+                .find_map(|(ev, r)| {
+                    (r.start >= *search_from && matches!(ev, Event::Start(Tag::BlockQuote(_))))
+                        .then_some(r)
+                });
+            if let Some(r) = quote_range {
+                let start = r.start.min(slice.len());
+                let end = r.end.min(slice.len());
+                let line_start = slice[..start].rfind('\n').map_or(0, |k| k + 1);
+                let raw = &slice[start..end];
+                let inner = quote_inner(raw, start - line_start);
+                let qplaces = map_places(places, raw, &inner, start);
+                let mut inner_from = 0usize;
+                for (i, child) in children.iter().enumerate() {
+                    let mut p = base.clone();
+                    p.steps.push(Step::Quote(i));
+                    walk_raw_inner(doc, child, &p, &inner, &qplaces, &mut inner_from, visit);
+                }
+                *search_from = end;
+            } else {
+                for (i, child) in children.iter().enumerate() {
+                    let mut p = base.clone();
+                    p.steps.push(Step::Quote(i));
+                    walk_raw_inner(doc, child, &p, slice, places, search_from, visit);
+                }
             }
         }
         Block::Details { children, .. } => {
             for (i, child) in children.iter().enumerate() {
                 let mut p = base.clone();
                 p.steps.push(Step::Details(i));
-                collect_raw(doc, child, &p, out);
+                walk_raw_inner(doc, child, &p, slice, places, search_from, visit);
             }
         }
         Block::Columns(cols) => {
@@ -434,7 +511,7 @@ fn collect_raw(
                 for (i, child) in col.blocks.iter().enumerate() {
                     let mut p = base.clone();
                     p.steps.push(Step::Column(c, i));
-                    collect_raw(doc, child, &p, out);
+                    walk_raw_inner(doc, child, &p, slice, places, search_from, visit);
                 }
             }
         }
@@ -444,8 +521,14 @@ fn collect_raw(
                 || (*kind == RawKind::Code && doc.is_code(base))
                 || (*kind == RawKind::Html && marklore_core::imglayout::is_html_image_line(source))
                 || (*kind == RawKind::Other && doc.is_footnote_def(base));
-            if !skip {
-                out.push((base.clone(), *kind, source.clone()));
+            if skip {
+                return;
+            }
+            if base.steps.is_empty() || slice == source.as_str() {
+                visit(base, *kind, source, slice, places);
+                *search_from = slice.len();
+            } else if let Some((_, _, mapped)) = find_slice_places(slice, places, source, search_from) {
+                visit(base, *kind, source, source, &mapped);
             }
         }
         _ => {}
@@ -667,12 +750,79 @@ fn table_cell_glyphs(text: &str) -> Vec<Vec<Vec<(char, Range<usize>)>>> {
     rows
 }
 
+fn quote_raw_glyphs(source: &str) -> Vec<Glyph> {
+    let source = source.split('\0').next().unwrap_or(source);
+    let inner = quote_inner(source, 0);
+    let places = quote_places(source, &inner, 0);
+    let mut out = Vec::new();
+    let mut atom_end = 0usize;
+    let mut in_code = false;
+    let mut html_run: Option<Range<usize>> = None;
+    let flush_html = |html_run: &mut Option<Range<usize>>, out: &mut Vec<Glyph>| {
+        if let Some(hr) = html_run.take()
+            && let Some(slice) = inner.get(hr.clone())
+        {
+            out.extend(html_source_glyphs(slice).into_iter().map(|(c, r)| (c, hr.start + r.start..hr.start + r.end)));
+        }
+    };
+    let masked = marklore_core::read::mask_formulas(&inner);
+    let src = masked.as_deref().unwrap_or(&inner);
+    for (event, range) in Parser::new_ext(src, marklore_core::read::options()).into_offset_iter() {
+        if range.start < atom_end {
+            continue;
+        }
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => {
+                flush_html(&mut html_run, &mut out);
+                atom_end = range.end;
+                let raw = &inner[range.clone()];
+                out.extend(
+                    quote_raw_glyphs(raw)
+                        .into_iter()
+                        .map(|(c, r)| (c, range.start + r.start..range.start + r.end)),
+                );
+            }
+            Event::Html(_) => {
+                match &mut html_run {
+                    Some(hr) => hr.end = hr.end.max(range.end),
+                    None => html_run = Some(range),
+                }
+            }
+            Event::Start(Tag::CodeBlock(_)) => {
+                flush_html(&mut html_run, &mut out);
+                in_code = true;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code = false;
+            }
+            other => {
+                flush_html(&mut html_run, &mut out);
+                if in_code {
+                    out.extend(written_glyphs(&inner, range));
+                } else {
+                    push_cmark_event_glyphs(src, &inner, other, range, &mut atom_end, &mut out);
+                }
+            }
+        }
+    }
+    flush_html(&mut html_run, &mut out);
+    out.into_iter()
+        .filter_map(|(c, r)| {
+            let s = places.get(r.start).copied()?;
+            let e_ix = r.end.max(r.start + 1).saturating_sub(1);
+            let e = places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
+            Some((c, s..e))
+        })
+        .collect()
+}
+
 fn raw_block_glyphs(kind: RawKind, source: &str) -> Vec<(char, Range<usize>)> {
     match rawview::parse(kind, source) {
         RawView::Html(_) => html_source_glyphs(source),
         RawView::Table(_) if kind == RawKind::Html => html_source_glyphs(source),
         RawView::Columns(_) => read_columns(source).in_place(),
-        RawView::Table(_) | RawView::Quote(_) => source_glyphs(source),
+        RawView::Quote(_) => quote_raw_glyphs(source),
+        RawView::Table(_) => source_glyphs(source),
         RawView::Code { .. } | RawView::Rule | RawView::FrontMatter(_) | RawView::Fallback => {
             source.char_indices().map(|(i, c)| (c, i..i + c.len_utf8())).collect()
         }
@@ -853,6 +1003,7 @@ mod tests {
             "<details>\n<p>Details of the plan</p>\n</details>\n",
             "<details><summary></summary><p>Details of the plan</p>\n</details>\n",
             "<details>\n<ul><li>Details of the plan</li></ul>\n</details>\n",
+            "<details/>\n<p>Details of the plan</p>\n",
         ] {
             let at = md.find("Details of").unwrap();
             let doc = Document::open(md);
@@ -1015,5 +1166,24 @@ mod tests {
         let hits = map.raw_rich(&doc, kept..kept + 8);
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].0.clone(), hits[0].2.clone()), (TextPath::top(6), 0..8));
+    }
+
+    #[test]
+    fn mark_spanning_two_lines_in_a_deep_raw_quote_maps_accurately() {
+        let deep = "> ".repeat(marklore_core::quote::MAX_QUOTE_DEPTH + 1);
+        let md = format!("{deep}first line alpha\n{deep}second line beta\n");
+        let doc = Document::open(&md);
+        let mut map = Positions::new(&doc);
+        let start = md.find("alpha").unwrap();
+        let end = md.find("beta").unwrap() + "beta".len();
+        let hits = map.raw_rich(&doc, start..end);
+        let raw = marklore_core::quote::raw_quote_path(&doc, 0);
+        let texts = doc.raw_texts(&raw).expect("raw quote texts");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, raw);
+        // Marks index Flat bytes. Only layout displays a soft break as a space.
+        let flat = &texts.get(hits[0].1).expect("slot exists").flat.text;
+        assert_eq!(hits[0].2.start, "first line ".len());
+        assert_eq!(&flat[hits[0].2.clone()], "alpha\nsecond line beta");
     }
 }

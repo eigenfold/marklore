@@ -57,6 +57,11 @@ on:
         type: choice
         options: [quick, full]
         default: quick
+      drag:
+        description: "Optional selection measurement with full scope (legacy for the old executable)"
+        type: choice
+        options: [none, wrapped, legacy]
+        default: none
 
 permissions:
   contents: read
@@ -356,6 +361,13 @@ jobs:
         run: |
           export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
           bash tests/e2e/ci.sh
+
+      - name: Measure drag selection
+        if: ${{ !cancelled() && (inputs.drag == 'wrapped' || inputs.drag == 'legacy') }}
+        shell: bash
+        env:
+          DRAG: ${{ inputs.drag }}
+        run: bash tests/e2e/dragcost.sh "$DRAG"
 
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

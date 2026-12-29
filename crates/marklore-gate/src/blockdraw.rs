@@ -28,7 +28,7 @@ use crate::codeedit::CodeBox;
 use crate::images::{IMG_GAP_Y, ImageContext};
 use crate::linkpreview::{PreviewHost, wrap_preview_target};
 use crate::motion::{FoldClip, FoldKey, fold_cancel, fold_record_open_height, fold_state};
-use crate::rawdraw::html::{HtmlSelectCtx, RawFolds, RawHost};
+use crate::rawdraw::html::{RawEditor, RawHost};
 use crate::rawdraw::{self, NoteTable, RawHitMap, RawMarksCtx, TableHits, TablePins};
 use crate::shell_style::{radius, space};
 use crate::tablecell::CellBox;
@@ -310,11 +310,9 @@ pub(crate) struct RawParts<'a> {
     pub(crate) marks: Option<RawMarksCtx<'a>>,
     pub(crate) table_hits: Option<&'a TableHits>,
     pub(crate) note: Option<Rc<NoteTable>>,
-    pub(crate) pins: Option<TablePins>,
     pub(crate) cells: Option<CellBox>,
     pub(crate) code: Option<CodeBox>,
-    pub(crate) html_select: Option<HtmlSelectCtx>,
-    pub(crate) folds: Option<RawFolds>,
+    pub(crate) editor: Option<RawEditor>,
 }
 
 /// A view that shows blocks of a note: its texts, and what a click does. A
@@ -324,6 +322,9 @@ pub(crate) trait BlockHost {
     fn doc(&self) -> &Document;
     fn formulas(&self) -> &Formulas;
     fn footnotes(&self) -> Option<&Arc<FootnoteIndex>>;
+    fn raw_texts(&self, _path: &TextPath, kind: RawKind, source: &str) -> Rc<marklore_core::rawview::RawTexts> {
+        marklore_core::rawview::raw_texts_cached(kind, source)
+    }
     /// Footnote numbers read as links.
     fn is_read(&self) -> bool;
 
@@ -376,6 +377,11 @@ pub(crate) trait BlockHost {
         window: &mut Window,
     ) -> Result<AnyElement, Option<String>>;
     fn raw_parts(&self, path: &TextPath, kind: RawKind, style: &TextStyle) -> RawParts<'_>;
+    /// The rows drawn wherever they are of the table at `path`, the note's own
+    /// or one inside a raw block.
+    fn table_pins(&self, _path: &TextPath) -> TablePins {
+        TablePins::default()
+    }
     /// The raw block these blocks are read from.
     fn within_raw(&self) -> Option<&RawHost<'_>> {
         None
@@ -599,7 +605,7 @@ fn draw_leaf(
         }
         Block::Raw { kind, source } => {
             if *kind == RawKind::Html
-                && let Some((_, image_align)) = marklore_core::imglayout::html_image_line_inlines(source)
+                && let Some(image_align) = host.raw_texts(path, *kind, source).image_line_align()
             {
                 return host.text(path, style.clone(), TextAlign::Left, image_align);
             }
@@ -910,6 +916,9 @@ mod tests {
         }
         fn raw_parts(&self, path: &TextPath, kind: RawKind, style: &TextStyle) -> RawParts<'_> {
             self.0.raw_parts(path, kind, style)
+        }
+        fn table_pins(&self, path: &TextPath) -> TablePins {
+            self.0.table_pins(path)
         }
         fn wrap_raw(&self, path: &TextPath, el: AnyElement) -> AnyElement {
             self.0.wrap_raw(path, el)

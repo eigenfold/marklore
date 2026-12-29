@@ -351,6 +351,11 @@ gpui-fast crates goes with them.
   the window update that caused it, so a window closed in that update (at quit)
   is gone by then, and the update logged "window not found" as an error.
 
+- `src/fast/retained.rs`, `src/fast/splice.rs` (upstream #304, merged after
+  79323c8): of two subtrees with one id the first keeps its entry until the
+  frame ends, and only then is it marked as not to be drawn again; a copy that
+  is undone no longer leaves that mark, or a wrong entry, behind. Drop it when
+  the crates move to an upstream main that has it.
 - `src/window.rs` `Window::painted_quads`, `Window::painted_underlines`
   (marklore, tests only): also give what is drawn inside rounded clips, which
   has a scene of its own; a test that counted only the root took a drawn table

@@ -101,20 +101,53 @@ pub enum RawView {
 /// Parses a `Block::Raw` into its visual drawing representation.
 /// Unsupported HTML constructs and `RawKind::Other` yield `RawView::Fallback`.
 pub fn parse(kind: RawKind, source: &str) -> RawView {
+    parse_with_fold_tags(kind, source).0
+}
+
+fn map_range_through(places: &[usize], r: Range<usize>) -> Range<usize> {
+    let s = places.get(r.start).copied().unwrap_or(0);
+    let e_ix = r.end.max(r.start + 1).saturating_sub(1);
+    let e = places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
+    s..e
+}
+
+fn parse_with_fold_tags(kind: RawKind, source: &str) -> (RawView, Vec<Range<usize>>) {
     match kind {
-        RawKind::Table => parse_table(source).map_or(RawView::Fallback, RawView::Table),
-        RawKind::Quote => RawView::Quote(parse_quote(source)),
+        RawKind::Table => (parse_table(source).map_or(RawView::Fallback, RawView::Table), Vec::new()),
+        RawKind::Quote => {
+            let (blocks, tags) = parse_quote_with_tags(source);
+            (RawView::Quote(blocks), tags)
+        }
         RawKind::Code => {
             let (lang, code) = parse_code(source);
-            RawView::Code { lang, code }
+            (RawView::Code { lang, code }, Vec::new())
         }
-        RawKind::Rule => RawView::Rule,
+        RawKind::Rule => (RawView::Rule, Vec::new()),
         RawKind::Html => match crate::columns::parse(source) {
-            Some(cols) => RawView::Columns(cols.iter().map(|c| (c.width, crate::columns::blocks(c))).collect()),
-            None => parse_html_or_table(source),
+            Some(cols) => {
+                let bodies = crate::columns::Containers::new(source).whole();
+                if let Some(bodies) = bodies
+                    && bodies.len() == cols.len()
+                {
+                    let mut out_cols = Vec::with_capacity(cols.len());
+                    let mut tags = Vec::new();
+                    for (c, body) in cols.into_iter().zip(bodies) {
+                        let (blocks, ct) = read::parse_blocks_with_fold_tags(&source[body.clone()], 0);
+                        tags.extend(ct.into_iter().map(|r| body.start + r.start..body.start + r.end));
+                        out_cols.push((c.width, blocks));
+                    }
+                    (RawView::Columns(out_cols), tags)
+                } else {
+                    (
+                        RawView::Columns(cols.iter().map(|c| (c.width, crate::columns::blocks(c))).collect()),
+                        Vec::new(),
+                    )
+                }
+            }
+            None => parse_html_or_table_with_tags(source),
         },
-        RawKind::FrontMatter => RawView::FrontMatter(count_frontmatter_keys(source)),
-        RawKind::IndexRun | RawKind::Other => RawView::Fallback,
+        RawKind::FrontMatter => (RawView::FrontMatter(count_frontmatter_keys(source)), Vec::new()),
+        RawKind::IndexRun | RawKind::Other => (RawView::Fallback, Vec::new()),
     }
 }
 
@@ -310,29 +343,19 @@ fn parse_table(source: &str) -> Option<TableView> {
     Some(TableView { align, header, rows })
 }
 
-/// Strips one blockquote prefix layer (`>` plus at most one optional space) per line
-/// and re-parses inner content with `marklore_core::read`.
-fn parse_quote(source: &str) -> Vec<Block> {
+/// Strips one blockquote prefix layer (`>` plus at most one optional space/tab) per line
+/// and re-parses inner content with `marklore_core::read`, returning opening `<details>` tag
+/// spans mapped back into `source`.
+fn parse_quote_with_tags(source: &str) -> (Vec<Block>, Vec<Range<usize>>) {
     let source = source.split('\0').next().unwrap_or(source);
-    let mut inner = String::new();
-    for (idx, line) in source.split('\n').enumerate() {
-        if idx > 0 {
-            inner.push('\n');
-        }
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line.trim_start_matches(' ');
-        if line.len() - trimmed.len() <= 3 {
-            if let Some(rest) = trimmed.strip_prefix('>') {
-                inner.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-                continue;
-            }
-        }
-        inner.push_str(line);
-    }
+    let inner = crate::quote::quote_inner(source, 0);
     if inner.trim().is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    read::parse_blocks(&inner)
+    let places = crate::quote::quote_places(source, &inner, 0);
+    let (blocks, tags) = read::parse_blocks_with_fold_tags(&inner, 0);
+    let mapped = tags.into_iter().map(|r| map_range_through(&places, r)).collect();
+    (blocks, mapped)
 }
 
 /// Extracts optional info language and normalized body lines for fenced or indented code.
@@ -350,12 +373,7 @@ fn parse_code(source: &str) -> (Option<String>, String) {
             let fence_len = after_indent.bytes().take_while(|&b| b as char == ch).count();
             let info = &after_indent[fence_len..];
             if fence_len >= 3 && (ch == '~' || !info.contains('`')) {
-                let lang = info
-                    .trim()
-                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
+                let lang = crate::codeblock::params_lang(info).map(ToString::to_string);
 
                 let mut end = lines.len();
                 if end > 1 {
@@ -495,22 +513,23 @@ enum Token {
     Text(String),
 }
 
-fn parse_html_or_table(source: &str) -> RawView {
+fn parse_html_or_table_with_tags(source: &str) -> (RawView, Vec<Range<usize>>) {
     let Some((tokens, spans)) = tokenize_html_with(source, false) else {
-        return RawView::Fallback;
+        return (RawView::Fallback, Vec::new());
     };
     if let Some(table) = try_parse_html_table(source, &tokens, &spans, false) {
-        return RawView::Table(table);
+        return (RawView::Table(table), Vec::new());
     }
-    if let Some(blocks) = parse_html_tokens(tokens.clone()) {
-        return RawView::Html(blocks);
+    if let Some((blocks, tags)) = parse_html_tokens_with_tags(tokens.clone(), &spans) {
+        return (RawView::Html(blocks), tags);
     }
     // Beyond the subset above: what the sanitized page shows, read into the
     // note's own blocks; a lone wrapper tag (`<div>`, `</div>`) shows nothing.
-    match Conv::new(source, &tokens, &spans).html_blocks(None) {
-        Some(blocks) if blocks.is_empty() => RawView::Html(vec![HtmlBlock::CommentOnly]),
-        Some(blocks) => RawView::Html(blocks),
-        None => RawView::Fallback,
+    let mut conv = Conv::new(source, &tokens, &spans);
+    match conv.html_blocks(None) {
+        Some(blocks) if blocks.is_empty() => (RawView::Html(vec![HtmlBlock::CommentOnly]), Vec::new()),
+        Some(blocks) => (RawView::Html(blocks), conv.details_tags),
+        None => (RawView::Fallback, Vec::new()),
     }
 }
 
@@ -980,13 +999,15 @@ fn flush_flow(blocks: &mut Vec<HtmlBlock>, flow: &mut Vec<HtmlInline>) {
     }
 }
 
-struct HtmlParser {
+struct HtmlParser<'a> {
     tokens: Vec<Token>,
+    spans: &'a [Range<usize>],
     pos: usize,
     saw_comment: bool,
+    details_tags: Vec<Range<usize>>,
 }
 
-impl HtmlParser {
+impl HtmlParser<'_> {
     fn parse_inline_element(
         &mut self,
         name: &str,
@@ -1096,8 +1117,9 @@ impl HtmlParser {
                             }
                         }
                         "details" => {
+                            let tag_pos = self.pos - 1;
                             flush_flow(&mut blocks, &mut flow);
-                            blocks.push(self.parse_details_elem(self_close, &attrs, style)?);
+                            blocks.push(self.parse_details_elem(tag_pos, self_close, &attrs, style)?);
                         }
                         _ => return None,
                     }
@@ -1114,19 +1136,16 @@ impl HtmlParser {
 
     fn parse_details_elem(
         &mut self,
+        tag_pos: usize,
         self_close: bool,
         attrs: &[(String, String)],
         style: HtmlStyle,
     ) -> Option<HtmlBlock> {
-        if self_close {
-            return Some(HtmlBlock::Details {
-                open: false,
-                summary: Vec::new(),
-                body: Vec::new(),
-            });
-        }
         let open = attrs.iter().any(|(k, _)| k == "open");
-        let (summary, body) = self.parse_details(style)?;
+        if let Some(span) = self.spans.get(tag_pos) {
+            self.details_tags.push(span.clone());
+        }
+        let (summary, body) = if self_close { Default::default() } else { self.parse_details(style)? };
         Some(HtmlBlock::Details { open, summary, body })
     }
 
@@ -1212,8 +1231,9 @@ impl HtmlParser {
                             }
                         }
                         "details" => {
+                            let tag_pos = self.pos - 1;
                             flush_flow(&mut body_blocks, &mut flow);
-                            body_blocks.push(self.parse_details_elem(self_close, &attrs, style)?);
+                            body_blocks.push(self.parse_details_elem(tag_pos, self_close, &attrs, style)?);
                         }
                         _ => self.parse_inline_element(&name, self_close, attrs, style, &mut flow)?,
                     }
@@ -1224,11 +1244,13 @@ impl HtmlParser {
     }
 }
 
-fn parse_html_tokens(tokens: Vec<Token>) -> Option<Vec<HtmlBlock>> {
+fn parse_html_tokens_with_tags(tokens: Vec<Token>, spans: &[Range<usize>]) -> Option<(Vec<HtmlBlock>, Vec<Range<usize>>)> {
     let mut parser = HtmlParser {
         tokens,
+        spans,
         pos: 0,
         saw_comment: false,
+        details_tags: Vec::new(),
     };
     let blocks = parser.parse_blocks(
         None,
@@ -1239,12 +1261,12 @@ fn parse_html_tokens(tokens: Vec<Token>) -> Option<Vec<HtmlBlock>> {
         },
     )?;
     if blocks.is_empty() && parser.saw_comment {
-        return Some(vec![HtmlBlock::CommentOnly]);
+        return Some((vec![HtmlBlock::CommentOnly], Vec::new()));
     }
     if blocks.is_empty() {
         return None;
     }
-    Some(blocks)
+    Some((blocks, parser.details_tags))
 }
 
 /// A standalone `<table>` (`<caption>` aside; `<thead>`/`<tbody>`/`<tfoot>`,
@@ -1578,15 +1600,16 @@ struct Conv<'a> {
     /// Elements open around `pos`.
     open: Vec<String>,
     clipboard: bool,
+    details_tags: Vec<Range<usize>>,
 }
 
 impl<'a> Conv<'a> {
     fn new(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
-        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: false }
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: false, details_tags: Vec::new() }
     }
 
     fn for_clipboard(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
-        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: true }
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: true, details_tags: Vec::new() }
     }
 
     /// At the end tag `name`: whether it ends the element being read (taken
@@ -1712,6 +1735,31 @@ impl<'a> Conv<'a> {
     fn block(&mut self, name: &str, self_close: bool, attrs: &[(String, String)], out: &mut Vec<Block>) -> Option<()> {
         match name {
             "hr" => out.push(Block::Raw { source: "---".into(), kind: RawKind::Rule }),
+            // A closed tag alone is a fold with nothing in it, as in `HtmlParser`.
+            "details" => {
+                if let Some(span) = self.spans.get(self.pos - 1) {
+                    self.details_tags.push(span.clone());
+                }
+                let mut children = vec![Block::empty_paragraph()];
+                if !self_close {
+                    let mut summary = Vec::new();
+                    while matches!(self.tokens.get(self.pos), Some(Token::Comment)) || matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty()) {
+                        self.pos += 1;
+                    }
+                    if matches!(self.tokens.get(self.pos), Some(Token::Open { name, self_close: false, .. }) if name == "summary") {
+                        self.pos += 1;
+                        self.open.push("details".to_string());
+                        self.inlines("summary", Marks::default(), &mut summary)?;
+                        self.open.pop();
+                    }
+                    children = vec![Block::Paragraph(tidy(summary))];
+                    children.extend(self.blocks(Some("details"))?);
+                }
+                let open = attr(attrs, "open").is_some();
+                let mut fold = crate::details::Fold { folded: !open, ..crate::details::Fold::new_default() };
+                fold.set_open_attr(open);
+                out.push(Block::Details { fold, children });
+            }
             _ if self_close => {}
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let mut content = Vec::new();
@@ -1722,21 +1770,6 @@ impl<'a> Conv<'a> {
             "blockquote" => out.push(Block::Quote(self.blocks(Some(name))?)),
             "pre" => out.push(self.pre()),
             "table" => out.push(self.table()?),
-            "details" => {
-                let mut summary = Vec::new();
-                while matches!(self.tokens.get(self.pos), Some(Token::Comment)) || matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty()) {
-                    self.pos += 1;
-                }
-                if matches!(self.tokens.get(self.pos), Some(Token::Open { name, self_close: false, .. }) if name == "summary") {
-                    self.pos += 1;
-                    self.inlines("summary", Marks::default(), &mut summary)?;
-                }
-                let mut children = vec![Block::Paragraph(tidy(summary))];
-                children.extend(self.blocks(Some("details"))?);
-                let open = attr(attrs, "open").is_some();
-                let fold = crate::details::Fold { head: String::new(), tail: String::new(), close: String::new(), open, folded: !open };
-                out.push(Block::Details { fold, children });
-            }
             _ => out.extend(self.blocks(Some(name))?),
         }
         Some(())
@@ -1988,6 +2021,8 @@ pub struct HtmlTextSlot {
     /// Whether the source holds this text; not so for the word shown for a
     /// fold without a summary.
     pub written: bool,
+    /// The language a code box names.
+    pub lang: Option<String>,
 }
 
 impl HtmlTextSlot {
@@ -2019,6 +2054,10 @@ pub struct RawTexts {
     places: HashMap<TextPath, usize>,
     /// The number of the fold at a place (`Document::html_details_is_open`).
     folds: HashMap<TextPath, usize>,
+    /// Source byte span of each fold's `<details ...>` opening tag, indexed by fold number.
+    fold_tags: Vec<Range<usize>>,
+    /// Image-line alignment when the block is a line of images written as HTML (`imglayout`).
+    image_line: Option<Option<crate::images::ImageAlign>>,
 }
 
 /// `place` in the raw block at `raw` as a path of the note.
@@ -2052,9 +2091,31 @@ impl RawTexts {
         self.folds.get(&place_in(raw, path)).copied()
     }
 
-    pub fn has_folds(&self) -> bool {
-        !self.folds.is_empty()
+    /// How many folds there are, numbered from 0 in reading order.
+    pub fn fold_count(&self) -> usize {
+        self.folds.len()
     }
+
+    pub fn fold_tag(&self, index: usize) -> Option<Range<usize>> {
+        self.fold_tags.get(index).cloned()
+    }
+
+    pub fn fold_tags(&self) -> &[Range<usize>] {
+        &self.fold_tags
+    }
+
+    pub fn is_image_line(&self) -> bool {
+        self.image_line.is_some()
+    }
+
+    pub fn image_line_align(&self) -> Option<Option<crate::images::ImageAlign>> {
+        self.image_line
+    }
+}
+
+/// The word a browser shows for a fold whose summary shows nothing.
+pub fn missing_summary(summary: &Flat) -> Option<&'static str> {
+    summary.text.is_empty().then_some("Details")
 }
 
 /// Whether an [`HtmlInline`] flow contains only images and whitespace (no selectable text).
@@ -2122,6 +2183,8 @@ struct TextWalk {
     /// The texts in reading order, and whether a selection takes them.
     texts: Vec<(HtmlTextSlot, bool)>,
     folds: HashMap<TextPath, usize>,
+    fold_tags: Vec<Range<usize>>,
+    tag_stream: Option<std::vec::IntoIter<Range<usize>>>,
     details_stack: Vec<(usize, bool)>,
     place: TextPath,
     /// `place` as the footnote index has it: without the columns of a raw
@@ -2156,25 +2219,34 @@ impl TextWalk {
             place: self.place.clone(),
             notes,
             written: true,
+            lang: None,
         };
         self.texts.push((slot, selectable));
+    }
+
+    fn code(&mut self, code: &str, lang: Option<String>) {
+        self.text(Flat::from_code(code), HtmlSlotKind::Code, None, true);
+        if let Some((slot, _)) = self.texts.last_mut() {
+            slot.lang = lang;
+        }
     }
 
     fn inlines(&mut self, inlines: &[Inline], kind: HtmlSlotKind) {
         self.text(Flat::from_inlines(inlines), kind, None, true);
     }
 
-    /// A fold: its summary's text at its first step, and its body. An empty
-    /// summary shows the word a browser shows for it.
+    /// A fold: its summary's text at its first step, and its body.
     fn fold(&mut self, open: bool, summary: Option<Flat>, body: impl FnOnce(&mut Self)) {
         let fold = (self.folds.len(), open);
         self.folds.insert(self.place.clone(), fold.0);
+        let tag = self.tag_stream.as_mut().and_then(Iterator::next).unwrap_or(0..0);
+        self.fold_tags.push(tag);
         if let Some(flat) = summary {
             let at = self.texts.len();
-            let written = !flat.text.is_empty();
-            let flat = if written { flat } else { Flat::from_code("Details") };
+            let missing = missing_summary(&flat);
+            let flat = missing.map_or(flat, Flat::from_code);
             self.inside(Step::Details(0), true, |w| w.text(flat, HtmlSlotKind::Summary, Some(fold), true));
-            self.texts[at].0.written = written;
+            self.texts[at].0.written = missing.is_none();
         }
         self.details_stack.push(fold);
         body(self);
@@ -2264,7 +2336,7 @@ impl TextWalk {
                 } else if depth >= crate::quote::MAX_QUOTE_DEPTH && matches!(kind, RawKind::Quote | RawKind::Html) {
                     // Nested too deep: shown as its source, which its text here
                     // tells the drawing.
-                    self.text(Flat::from_code(source), HtmlSlotKind::Code, None, true);
+                    self.code(source, None);
                 } else {
                     self.raw(*kind, source, depth + 1);
                 }
@@ -2273,14 +2345,20 @@ impl TextWalk {
     }
 
     fn raw(&mut self, kind: RawKind, source: &str, depth: usize) {
-        let view = parse(kind, source);
+        let view = if self.tag_stream.is_none() {
+            let (view, tags) = parse_with_fold_tags(kind, source);
+            self.tag_stream = Some(tags.into_iter());
+            view
+        } else {
+            parse(kind, source)
+        };
         // Of HTML the footnote index reads columns alone.
         let noted = if kind == RawKind::Html && !matches!(view, RawView::Columns(_)) { self.noted.take() } else { None };
         match view {
             RawView::Html(blocks) => self.html_blocks(&blocks, Align::None, depth),
             RawView::Table(tv) => self.table(&tv),
             RawView::Quote(blocks) => self.quoted(&blocks, HtmlSlotKind::Quote, depth),
-            RawView::Code { code, .. } => self.text(Flat::from_code(&code), HtmlSlotKind::Code, None, true),
+            RawView::Code { lang, code } => self.code(&code, lang),
             RawView::Columns(cols) => {
                 for (c, (_, blocks)) in cols.iter().enumerate() {
                     for (i, b) in blocks.iter().enumerate() {
@@ -2288,7 +2366,7 @@ impl TextWalk {
                     }
                 }
             }
-            RawView::Fallback => self.text(Flat::from_code(source), HtmlSlotKind::Code, None, true),
+            RawView::Fallback => self.code(source, None),
             RawView::Rule | RawView::FrontMatter(_) => {}
         }
         if noted.is_some() {
@@ -2302,6 +2380,8 @@ fn raw_texts(kind: RawKind, source: &str) -> RawTexts {
     let mut walk = TextWalk {
         texts: Vec::new(),
         folds: HashMap::new(),
+        fold_tags: Vec::new(),
+        tag_stream: None,
         details_stack: Vec::new(),
         place: TextPath::top(0),
         noted: Some(TextPath::top(0)),
@@ -2309,7 +2389,15 @@ fn raw_texts(kind: RawKind, source: &str) -> RawTexts {
     };
     walk.raw(kind, source, 1);
     let selectable = walk.texts.iter().filter(|(_, selectable)| *selectable).count();
-    let mut read = RawTexts { folds: walk.folds, ..RawTexts::default() };
+    let image_line = (kind == RawKind::Html)
+        .then(|| crate::imglayout::html_image_line_align(source))
+        .flatten();
+    let mut read = RawTexts {
+        folds: walk.folds,
+        fold_tags: walk.fold_tags,
+        image_line,
+        ..RawTexts::default()
+    };
     for (slot, selectable_text) in walk.texts {
         let number = if selectable_text { read.slots.len() } else { selectable + read.image_lines.len() };
         read.order.push(number);
@@ -2718,6 +2806,36 @@ mod tests {
     /// The texts of an HTML block a selection takes.
     fn html_text_slots(source: &str) -> Vec<HtmlTextSlot> {
         raw_texts(RawKind::Html, source).slots
+    }
+
+    #[test]
+    fn a_fold_written_as_one_closed_tag_is_a_fold_whatever_stands_after_it() {
+        // The list has the whole block read by the other of the two readers of HTML.
+        for after in ["<p>After</p>", "<ul><li>After</li></ul>"] {
+            for (tag, open) in [("<details open/>", true), ("<details/>", false)] {
+                let texts = raw_texts(RawKind::Html, &format!("{tag}\n{after}"));
+                assert_eq!(texts.fold_count(), 1, "{tag}{after}");
+                let [summary, body] = texts.slots.as_slice() else { panic!("two texts: {tag}{after}") };
+                assert_eq!(summary.flat.text, "Details");
+                assert_eq!((summary.details_summary, summary.written), (Some((0, open)), false), "{tag}{after}");
+                assert_eq!(body.flat.text, "After");
+                assert!(body.enclosing_details.is_empty(), "{tag}{after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fold_from_the_clipboard_is_written_with_its_tags_and_reads_back() {
+        for (tag, open) in [("<details open>", true), ("<details>", false)] {
+            let pasted = parse_clipboard_html(&format!("{tag}<summary>More</summary><p>Body</p></details>")).expect("blocks");
+            let [Block::Details { children, .. }] = pasted.as_slice() else { panic!("a fold: {pasted:?}") };
+            let written = crate::write::write_block(&pasted[0]);
+            assert!(written.starts_with(tag) && written.ends_with("</details>"), "{written}");
+            let doc = crate::Document::open(&written);
+            assert_eq!(doc.blocks.len(), 1);
+            let Block::Details { fold, children: read } = &doc.blocks[0].block else { panic!("a fold: {written}") };
+            assert_eq!((fold.open, read), (open, children), "{written}");
+        }
     }
 
     #[test]
