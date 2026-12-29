@@ -988,6 +988,11 @@ impl Shell {
         self.pending.is_some() || self.multi_export.is_some() || self.disk.quit_prompt.is_some()
     }
 
+    /// Whether a question about closing the window is open.
+    pub(crate) fn asks_to_close_window(&self) -> bool {
+        self.disk.quit_prompt.is_some() || self.pending.as_ref().is_some_and(|p| matches!(p.after, AfterClose::Window))
+    }
+
     pub(crate) fn has_pending_save_close(&self) -> bool {
         self.tree_queue.is_save_close()
     }
@@ -1250,8 +1255,19 @@ impl Shell {
             self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
             return false;
         }
+        let renames = self.editor().is_some_and(|ed| ed.read(cx).index_title_renames_note());
         if let Some(editor) = self.editor() {
             editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+        }
+        if renames {
+            // The rename starts after this call and needs the window.
+            self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+            return false;
+        }
+        if let Some((id, _)) = self.held_index_title(cx) {
+            // A recovery draft has no words of a field, so it is asked about as a closing tab is.
+            self.confirm(id, AfterClose::Window, window, cx);
+            return false;
         }
         let failure = self.flush_session_for_close(cx);
         let dirty = self.tabs.iter().any(|t| t.has_changes(cx));

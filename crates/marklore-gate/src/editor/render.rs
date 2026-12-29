@@ -827,6 +827,7 @@ impl Render for Editor {
         } else {
             None
         };
+        let unlisted_title = self.render_unlisted_title(cx);
         let items = this.clone();
         let key_ctx = if self.is_index_view() && self.index_row_focused() {
             "Editor IndexView"
@@ -1284,6 +1285,7 @@ impl Render for Editor {
                         .child(text),
                 )
             })
+            .children(unlisted_title)
             .child(
                 div()
                     .id("editor-drop-zone")

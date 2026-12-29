@@ -612,12 +612,17 @@ pub(super) fn start_index_new_entry(
         else {
             return;
         };
+        if actions::focus_open_title(this_ed, window, cx) {
+            return;
+        }
         p.fold_key = verified.fold_key;
         p.default_closed = verified.default_closed;
         p.child_path = verified.child_path;
     } else {
         this_ed.commit_pending_source(cx);
-        actions::commit_active_inline_edits(this_ed, window, cx);
+        if this_ed.index_title_keeps(window, cx) {
+            return;
+        }
         if this_ed
             .index_view
             .as_ref()
@@ -688,7 +693,7 @@ pub(super) fn start_index_new_entry(
 /// Adds the new page's or folder's entry to the index text as one undo step
 /// (with `page_op` to undo the create), at the run or under the parent row
 /// the input row was opened for.
-fn insert_new_entry(
+pub(super) fn insert_new_entry(
     this_ed: &mut Editor,
     title: &str,
     href: &str,
@@ -697,7 +702,7 @@ fn insert_new_entry(
     page_op: Option<CreatedPageEffect>,
     cx: &mut Context<Editor>,
 ) {
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let edit = if parent_entry_index.is_some() {
         index_list::insert_entry(&text, title, href, parent_entry_index, IndexPlace::Into)
     } else {

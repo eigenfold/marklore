@@ -403,6 +403,33 @@ fn name_box(id: &'static str, after_icon: bool, p: &Palette) -> gpui::Stateful<g
         .on_click(|_, _, cx| cx.stop_propagation())
 }
 
+/// The title being typed whose entry is not in the list: a line above the page with its field
+/// and what became of the entry.
+pub(super) fn render_unlisted_title(this_ed: &Editor, cx: &App) -> Option<AnyElement> {
+    let te = this_ed.index_view.as_ref()?.title_edit.as_ref().filter(|te| !te.listed)?;
+    let p = theme::palette();
+    let ui = crate::shell_style::ui_scale();
+    let insets = this_ed.chrome_insets.get();
+    Some(
+        div()
+            .id("ix-unlisted-title")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(space::S3))
+            .pl(px(insets.left_toggle_clear.max(space::S6)))
+            .pr(px(insets.right_toggle_clear.max(space::S6)))
+            .py(px(space::S2))
+            .font(ui_font(cx))
+            .text_size(px(ui.sm.size))
+            .line_height(px(ui.sm.line_height))
+            .text_color(p.muted)
+            .child(name_box("ix-unlisted-title-box", true, p).child(te.input.clone()))
+            .child(div().flex_1().min_w_0().child(actions::unlisted_title_text()))
+            .into_any_element(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_new_page_input_row(
     ix: &IndexViewState,
@@ -707,7 +734,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let is_editing_title = ix
         .title_edit
         .as_ref()
-        .is_some_and(|t| t.ix_id == row.ix_id);
+        .is_some_and(|t| t.is_in_row(&row.ix_id));
     let note = row.child_path.as_deref().filter(|_| !row.is_folder && !row.missing && !is_editing_title);
     let (peek, peek_open) = note.map_or((None, false), |path| peek_row(this_ed, this, &row.ix_id, path, cx));
     let tip_text = if row.written.is_empty() {
@@ -720,7 +747,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let title_slot: AnyElement = if let Some(te) = ix
         .title_edit
         .as_ref()
-        .filter(|t| t.ix_id == row.ix_id)
+        .filter(|t| t.is_in_row(&row.ix_id))
     {
         name_box("ix-title-edit-wrap", row.is_folder, p).child(te.input.clone()).into_any_element()
     } else {
@@ -1689,7 +1716,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let cp = child.path.clone();
     let href = index_list::href_for(&child.name, is_dir);
     let cname = child.name.clone();
-    let uid = format!("unlisted:{}", child.name.to_lowercase());
+    let uid = slots::unlisted_row_id(&child.name);
     let (peek, peek_open) =
         if is_dir { (None, false) } else { peek_row(this_ed, this, &uid, &child.path, cx) };
 

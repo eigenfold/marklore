@@ -47,7 +47,7 @@ pub(super) fn visible_scan_excerpt_targets(
         }
         let title = if is_folder {
             let fname = entry.name.as_deref().unwrap_or("");
-            folder_entry_row_title(&entry.label, fname, None, None)
+            folder_entry_row_title(&entry.title, fname, None)
         } else {
             title_of(entry.name.as_deref(), &entry.title)
         };
@@ -156,10 +156,9 @@ pub(super) fn scan_has_open_subfolders(
         let level = 1 + entry.depth;
         let fname = child.map(|c| c.name.as_str()).unwrap_or("");
         let title = folder_entry_row_title(
-            &entry.label,
+            &entry.title,
             fname,
             child.and_then(|c| c.title.as_deref()),
-            None,
         );
         let f_key = fold_key_for(entry.name.as_deref(), &entry.href, &title, "");
         let default_closed = entry_default_closed(root_count, level, false, true);
@@ -389,42 +388,16 @@ pub(super) fn list_folder_sync(
 /// shows the entry text; everywhere else the folder goes by
 /// [`folder_display_name`].
 pub(super) fn folder_entry_row_title(
-    entry_label: &str,
+    entry_title: &str,
     folder_name: &str,
     index_heading: Option<&str>,
-    index_text: Option<&str>,
 ) -> String {
-    let written = index_list::unescape_label(entry_label);
-    let written = written.trim();
+    let written = entry_title.trim();
     if !written.is_empty() {
         return written.to_string();
     }
-    folder_display_name(folder_name, index_heading, index_text)
+    folder_display_name(folder_name, None, index_heading)
 }
-
-/// A folder's display name: the `#` heading of its own index file
-/// (`index_heading`, else read from `index_text`), else its disk name.
-pub(super) fn folder_display_name(
-    folder_name: &str,
-    index_heading: Option<&str>,
-    index_text: Option<&str>,
-) -> String {
-    if let Some(h) = index_heading {
-        let t = h.trim();
-        if !t.is_empty() {
-            return t.to_string();
-        }
-    }
-    if let Some(txt) = index_text {
-        if let Some(h) = treeops::leading_heading(txt) {
-            if !h.title.is_empty() {
-                return h.title;
-            }
-        }
-    }
-    folder_name.to_string()
-}
-
 
 pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     let Some(folder_path) = this_ed.index_folder_path() else {
@@ -454,7 +427,6 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         let scan_changed = structure_changed || (rev_changed && is_generated);
         let mode_changed = ix.mode_is_edit != is_edit;
         if !is_edit && ix.mode_is_edit {
-            ix.title_edit = None;
             ix.new_page = None;
             ix.drag = None;
         }
@@ -473,27 +445,17 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     };
 
     if need_scan {
-        // `note_text` has a title still being typed in it; the rows show what is written.
-        let typed = this_ed.index_view.as_mut().and_then(|ix| ix.title_edit.take());
-        let text = this_ed.note_text();
-        let scan = Rc::new(index_list::scan_index(&text));
+        // The rows show what is written, a title being typed stands in the row of its entry.
+        let scan = Rc::new(index_list::scan_index(&this_ed.written_text()));
         let ix = this_ed.index_view.as_mut().unwrap();
-        let mut words_lost = false;
-        if let Some(mut te) = typed {
-            if let Some(at) = index_list::same_entry(&ix.scan, te.entry_index, &scan) {
-                te.entry_index = at;
-                te.ix_id = slots::own_row_id(scan.entries[at].line);
-                ix.title_edit = Some(te);
-            } else {
-                words_lost = te.draft.trim() != te.orig_title;
-            }
+        if let Some(te) = &mut ix.title_edit {
+            te.stand_at(te.place_in(&scan), &scan);
         }
+        // Without its entry a field is there only for the words typed into it.
+        ix.title_edit = ix.title_edit.take().filter(|te| te.listed || te.new_title(&te.draft).is_some());
         ix.doc_rev = doc_rev;
         ix.scan = scan;
         ix.mark_dirty();
-        if words_lost {
-            this_ed.show_toast(marklore_core::i18n::t("目录正在更新，请稍后再试。"), cx);
-        }
     }
     if let Some(ix) = &mut this_ed.index_view {
         let stale_relocate = ix.relocate.as_ref().is_some_and(|m| {
@@ -540,7 +502,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                     if !c.directory {
                         return false;
                     }
-                    let title = folder_display_name(&c.name, c.title.as_deref(), None);
+                    let title = folder_display_name(&c.name, None, c.title.as_deref());
                     let fk = fold_key_for(
                         Some(&c.name),
                         &index_list::href_for(&c.name, true),
@@ -1360,10 +1322,9 @@ impl PrepOpenTabScope {
             let fname = entry.name.as_deref().unwrap_or("");
             let title = if could_be_folder {
                 folder_entry_row_title(
-                    &entry.label,
+                    &entry.title,
                     fname,
                     cached_titles.get(&fname.to_lowercase()).copied().flatten(),
-                    None,
                 )
             } else {
                 entry.title.clone()
@@ -1813,10 +1774,9 @@ pub(super) fn prepare_open_subfolders_bg(
                 .or(entry.name.as_deref())
                 .unwrap_or("");
             folder_entry_row_title(
-                &entry.label,
+                &entry.title,
                 fname,
                 child.as_ref().and_then(|c| c.title.as_deref()),
-                None,
             )
         } else {
             child
@@ -1955,7 +1915,7 @@ pub(super) fn prepare_open_subfolders_bg(
                 continue;
             }
             let item_title =
-                folder_display_name(&item.name, item.title.as_deref(), None);
+                folder_display_name(&item.name, None, item.title.as_deref());
             let item_href = index_list::href_for(&item.name, true);
             let fk = fold_key_for(Some(&item.name), &item_href, &item_title, scope);
             let def_c = entry_default_closed(st.root_entry_count, level, nested, true);
@@ -2392,9 +2352,10 @@ pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Optio
     })
 }
 
-/// Names the check of the entry `[…](href)` of the index in `owner_folder`.
+/// Names the check of the entry `[…](href)` of the index in `owner_folder`,
+/// as both are written: `a.md` and `A.md` may be two files.
 pub(super) fn status_check_key(owner_folder: &Path, href: &str) -> String {
-    format!("{}|{}", path_lower(owner_folder), href.to_lowercase())
+    format!("{}|{href}", owner_folder.display())
 }
 
 

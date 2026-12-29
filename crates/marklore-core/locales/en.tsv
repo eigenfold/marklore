@@ -369,6 +369,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 原位置已变动，已定位到最近小节	Original spot moved; jumped to nearest section
 原始大小	Original size
 原文	Before
+原来的条目已不在目录里，或已被改名；这个标题还没有写入。按 Esc 放弃。	Its entry is no longer in the index, or was renamed; this title is not saved yet. Press Esc to discard it.
 原笔记已删除或移动	Original note was deleted or moved
 原连接的 Marklore 现在不可用（已移动、删除，或所在磁盘未接入）：{command}\n改连会替换这项连接，磁盘接回后也不恢复；新会话起改用当前 Marklore\n设置文件：{file}	The connected Marklore is unavailable (moved, deleted, or its drive is disconnected): {command}\nSwitching replaces this connection and won't restore it if the drive returns; new sessions will use this Marklore\nSettings file: {file}
 原连接的 Marklore 现在不可用；改连会替换它，新会话起生效	The connected Marklore is unavailable; switching replaces it for new sessions
