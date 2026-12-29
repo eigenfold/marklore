@@ -167,7 +167,7 @@ pub(super) fn try_step(
             let target = {
                 let ed = handle.read(cx)?;
                 if let Some(t) = ed.title_edit() {
-                    Some(t.input.clone())
+                    Some(t.input().clone())
                 } else {
                     ed.index_view
                         .as_ref()

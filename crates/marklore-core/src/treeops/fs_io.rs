@@ -630,6 +630,8 @@ pub fn compute_inverse_edits(applied_edits: &[TextPatchEdit]) -> Vec<TextPatchEd
 
 #[derive(Debug, Clone)]
 pub struct OpOutcome {
+    /// Only a rename requests a name or title, independently of its links.
+    pub rename: Option<RenameEffect>,
     pub target_path: PathBuf,
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub rewritten_paths: Vec<PathBuf>,

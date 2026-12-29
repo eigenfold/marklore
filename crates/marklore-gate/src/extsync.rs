@@ -466,7 +466,7 @@ pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
         e.marked.is_some(),
         e.prop_card.editing.is_some(),
         e.math_pop.is_some(),
-        e.has_index_inline_edit(),
+        e.has_pending_index_input(),
         e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
         e.modes.source_pending(),
     ) || e.image_box_typed(cx)
@@ -1555,7 +1555,7 @@ impl Shell {
         if !self.disk.conflicts.contains_key(&id) {
             return;
         }
-        if ed.read(cx).title_edit().is_some_and(|te| te.queued) {
+        if ed.read(cx).title_edit().is_some_and(|te| te.renaming()) {
             self.show_toast(t("正在改名，暂未加载磁盘版本"), false, cx);
             return;
         }
@@ -1622,7 +1622,7 @@ impl Shell {
                         revision(e, cx) != confirmed,
                         e.modes.source_pending(),
                         e.has_active_input_blocking_reload(cx),
-                        e.title_edit().is_some_and(|te| te.queued),
+                        e.title_edit().is_some_and(|te| te.renaming()),
                     )
                 };
                 if stale_rev || source_pending || blocked_input {

@@ -11,6 +11,8 @@
 
 mod reports;
 mod queue;
+mod queued_paths;
+pub(crate) use queued_paths::MovedSince;
 mod render;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -36,7 +38,7 @@ use crate::shell::Shell;
 
 pub(crate) use reports::{AppliedOutcome, SaveOutcome, SaveReport, save_report_outcome};
 pub(crate) use queue::{
-    AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince,
+    AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten,
     PendingDraftUndoUpdate, SaveAfter, ShellApply, TreeOpJob, TreeWriteQueue,
     enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor,
     reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves,
@@ -609,7 +611,7 @@ pub enum NamePromptKind {
 #[derive(Debug, Clone)]
 pub struct IndexRenameOrigin {
     pub editor_id: gpui::EntityId,
-    pub input_id: gpui::EntityId,
+    pub(crate) request: crate::indexview::RenameRequest,
     pub folder: PathBuf,
     pub focus_line: usize,
 }
@@ -1487,19 +1489,36 @@ impl Shell {
         }
     }
 
+    /// A link question owns the queue head and can leave only by an answer
+    /// or cancellation. Other dialog requests cannot replace it.
+    fn present_tree_dialog(&mut self, dialog: TreeDialog) {
+        if matches!(self.tree_dialog, Some(TreeDialog::AskLinks { .. })) {
+            return;
+        }
+        if let TreeDialog::AskLinks { pending, .. } = &dialog {
+            let owner = match pending {
+                PendingLinkOp::Rename(_, Some(orig)) => Some(orig.editor_id),
+                _ => None,
+            };
+            self.tree_queue.await_answer(owner);
+        }
+        self.tree_dialog = Some(dialog);
+    }
+
     pub(crate) fn close_tree_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.end_name_prompt(cx);
         if let Some(dlg) = self.tree_dialog.take() {
             self.tree_dialog_focus.sync(false, &self.focus, window, cx);
             self.sync_dialog_modal_flag(false, window, cx);
-            if let TreeDialog::AskLinks {
-                pending: PendingLinkOp::Rename(_, Some(orig)),
-                ..
-            } = dlg
-            {
+            let answering = matches!(dlg, TreeDialog::AskLinks { .. });
+            if let TreeDialog::AskLinks { pending: PendingLinkOp::Rename(_, Some(orig)), .. } = dlg {
                 self.fail_index_rename(orig, Some(t("已取消改名")), window, cx);
             } else {
                 self.restore_focus_origin(window, cx);
+            }
+            if answering {
+                self.tree_queue.answered();
+                queue::pump_tree_op_queue(self, window, cx);
             }
             cx.notify();
         }
@@ -1520,6 +1539,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.tree_dialog, Some(TreeDialog::AskLinks { .. })) { return; }
         self.show_tree_for_action(window, cx);
         // Electron's askName: a box in the tree, no placeholder; the text is
         // selected up to `selectTo` (a file name without its extension).
@@ -1552,7 +1572,7 @@ impl Shell {
                 s.submit_tree_dialog(w, cx);
             }
         });
-        self.tree_dialog = Some(TreeDialog::NamePrompt {
+        self.present_tree_dialog(TreeDialog::NamePrompt {
             kind,
             folder,
             initial: initial.to_string(),
@@ -1612,7 +1632,7 @@ impl Shell {
                 .unwrap_or(folder.as_os_str())
                 .to_string_lossy()
                 .into_owned();
-            self.tree_dialog = Some(TreeDialog::AskCreateIndex {
+            self.present_tree_dialog(TreeDialog::AskCreateIndex {
                 folder,
                 folder_name,
                 under_name,
@@ -1637,7 +1657,7 @@ impl Shell {
             return;
         }
         let folder_name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
-        self.tree_dialog = Some(TreeDialog::AskCreateIndex {
+        self.present_tree_dialog(TreeDialog::AskCreateIndex {
             folder,
             folder_name,
             under_name: String::new(),
@@ -1716,12 +1736,30 @@ impl Shell {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_save_as_to(
         &mut self,
         ix: usize,
         chosen: &Path,
         picker_overwrite: Option<treeops::FileIdentity>,
         after: Option<crate::shell::AfterClose>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.tabs.get(ix).and_then(|t| t.editor_id())
+            .map(|id| crate::appshell::SaveAsFocus::capture(self, id, window, cx))
+            .unwrap_or_default();
+        self.save_as_picked(ix, chosen, picker_overwrite, after, focus, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_as_picked(
+        &mut self,
+        ix: usize,
+        chosen: &Path,
+        picker_overwrite: Option<treeops::FileIdentity>,
+        after: Option<crate::shell::AfterClose>,
+        focus: crate::appshell::SaveAsFocus,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1753,7 +1791,7 @@ impl Shell {
                 ) {
                     (tab.path.clone(), overwrite_id)
                 } else {
-                    self.enqueue_save_editor(ed_id, false, SaveAfter::SaveAsClose(after), window, cx);
+                    self.enqueue_save_editor(ed_id, false, SaveAfter::SaveAsClose(after, focus), window, cx);
                     return;
                 }
             }
@@ -1764,14 +1802,14 @@ impl Shell {
             Err(e) => {
                 self.cancel_save_close(after.is_some());
                 self.show_toast(tf!("保存失败：{}", e), false, cx);
-                self.restore_focus(window, cx);
+                focus.restore(self, ed_id, window, cx);
                 return;
             }
         };
         let Some(folder) = t.parent().filter(|p| !p.as_os_str().is_empty()) else {
             self.cancel_save_close(after.is_some());
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
-            self.restore_focus(window, cx);
+            focus.restore(self, ed_id, window, cx);
             return;
         };
         let folder = match folder.canonicalize() {
@@ -1787,14 +1825,14 @@ impl Shell {
                     false,
                     cx,
                 );
-                self.restore_focus(window, cx);
+                focus.restore(self, ed_id, window, cx);
                 return;
             }
         };
         let Some(fname) = t.file_name() else {
             self.cancel_save_close(after.is_some());
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
-            self.restore_focus(window, cx);
+            focus.restore(self, ed_id, window, cx);
             return;
         };
         let target = folder.join(fname);
@@ -1804,6 +1842,7 @@ impl Shell {
         queue::enqueue_tree_op(self,
             TreeOpJob::SaveAsOther {
                 editor_id: ed_id,
+                focus,
                 target,
                 folder,
                 root,
@@ -1862,7 +1901,7 @@ impl Shell {
         if self.changes_keep_from_trash(|note| marklore_core::paths::strip_verbatim_path(note).starts_with(&target), cx) {
             return;
         }
-        self.tree_dialog = Some(TreeDialog::ConfirmTrash {
+        self.present_tree_dialog(TreeDialog::ConfirmTrash {
             target_path: target_path.to_path_buf(),
             name: name.to_string(),
             is_dir,
@@ -2201,6 +2240,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(self.tree_dialog, Some(TreeDialog::AskIndexRepair { .. })) { return; }
         let Some(TreeDialog::AskIndexRepair { index_file, entry, .. }) = self.tree_dialog.take() else {
             return;
         };
@@ -2284,14 +2324,7 @@ impl Shell {
                             .and_then(|t| t.heading.map(|h| treeops::plain_title(&h)))
                             .unwrap_or_else(|| old_name.clone());
                         queue::enqueue_tree_op(self, 
-                            TreeOpJob::PlanRename {
-                                root,
-                                folder,
-                                old_name,
-                                typed,
-                                shown,
-                                origin: None,
-                            },
+                            TreeOpJob::plan_rename(source_path, typed, shown, None, cx),
                             window,
                             cx,
                         );
@@ -2337,7 +2370,7 @@ impl Shell {
                 kb_focus,
             } => {
                 let Some(dest) = filtered.get(selected_ix).cloned() else {
-                    self.tree_dialog = Some(TreeDialog::PickFolder {
+                    self.present_tree_dialog(TreeDialog::PickFolder {
                         source_path,
                         source_name,
                         all_folders,
@@ -2379,7 +2412,7 @@ impl Shell {
                 kb_focus,
             } => {
                 if plan.notes.is_empty() {
-                    self.tree_dialog = Some(TreeDialog::AskUnify {
+                    self.present_tree_dialog(TreeDialog::AskUnify {
                         folder,
                         folder_name,
                         only,
@@ -2433,7 +2466,7 @@ impl Shell {
                 kb_focus,
             } => {
                 let Some(chosen) = candidates.get(selected_ix) else {
-                    self.tree_dialog = Some(TreeDialog::AskIndexRepair {
+                    self.present_tree_dialog(TreeDialog::AskIndexRepair {
                         index_file,
                         entry,
                         rel,
@@ -2463,6 +2496,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !matches!(self.tree_dialog, Some(TreeDialog::AskLinks { .. })) { return; }
         let Some(TreeDialog::AskLinks { children_checked, pending, .. }) = self.tree_dialog.take() else {
             return;
         };
@@ -2480,6 +2514,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.tree_queue.answered();
         match pending {
             PendingLinkOp::Rename(plan, origin) => {
                 self.finish_rename(plan, update_links, origin, window, cx)
@@ -2622,7 +2657,7 @@ impl Shell {
         for (tab, ed_ent, ed_id) in self.tabs.iter().filter_map(|t| t.editor().map(|e| (t, e, e.entity_id()))) {
             let key = treeops::path_key(&tab.path.to_string_lossy());
             let reload = reloads.get(&ed_id).filter(|(path, _)| path == &tab.path);
-            if rewritten_keys.contains(&key) && !ed_ent.read(cx).has_active_input(cx) {
+            if rewritten_keys.contains(&key) && !ed_ent.read(cx).blocks_tree_patch(cx) {
                 let rewrite = disk_rewrite_map.get(&key).copied();
                 let (has_changes, saved_matches) = {
                     let ed = ed_ent.read(cx);
@@ -2741,7 +2776,7 @@ impl Shell {
         } else {
             treeops::plain_title(&plan.title)
         };
-        self.tree_dialog = Some(TreeDialog::AskLinks {
+        self.present_tree_dialog(TreeDialog::AskLinks {
             kind: AskLinksKind::Rename,
             title: tf!("把“{shown}”改名为“{to}”", shown => shown, to => to),
             children: Vec::new(),
@@ -2771,23 +2806,15 @@ impl Shell {
             .tree_target_for_path(&plan.source, cx)
             .and_then(|t| t.heading.map(|h| treeops::plain_title(&h)))
             .unwrap_or_else(|| plan.old_name.clone());
-        queue::enqueue_tree_op(self, 
-            TreeOpJob::CommitRename {
-                plan,
-                update_links,
-                origin,
-                shown,
-            },
-            window,
-            cx,
-        );
+        self.tree_queue.push_front(TreeOpJob::CommitRename { plan, update_links, origin, shown });
+        queue::pump_tree_op_queue(self, window, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rename_from_index(
         &mut self,
         editor_id: gpui::EntityId,
-        input_id: gpui::EntityId,
+        request: crate::indexview::RenameRequest,
         folder: &Path,
         old_name: &str,
         new_title: &str,
@@ -2796,12 +2823,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else { return false };
-        let origin = IndexRenameOrigin { editor_id, input_id, folder: folder.to_path_buf(), focus_line };
-        let job = TreeOpJob::PlanRename {
-            root, folder: folder.to_path_buf(), old_name: old_name.to_string(),
-            typed: new_title.to_string(), shown: shown.to_string(), origin: Some(origin),
-        };
+        if self.tree_root_for(folder).is_none() { return false; }
+        let origin = IndexRenameOrigin { editor_id, request, folder: folder.to_path_buf(), focus_line };
+        let job = TreeOpJob::plan_rename(
+            folder.join(old_name), new_title.to_string(), shown.to_string(), Some(origin), cx,
+        );
         queue::enqueue_tree_op(self, job, window, cx);
         true
     }
@@ -2841,18 +2867,11 @@ impl Shell {
             .map(Path::to_owned)
         else {
             self.show_toast(t("不能移动到这个文件夹"), false, cx);
+            queue::pump_tree_op_queue(self, window, cx);
             return;
         };
-        queue::enqueue_tree_op(self, 
-            TreeOpJob::CommitMove {
-                root,
-                plan,
-                with_children,
-                update_links,
-            },
-            window,
-            cx,
-        );
+        self.tree_queue.push_front(TreeOpJob::CommitMove { root, plan, with_children, update_links });
+        queue::pump_tree_op_queue(self, window, cx);
     }
 
     pub(crate) fn perform_undo_move(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

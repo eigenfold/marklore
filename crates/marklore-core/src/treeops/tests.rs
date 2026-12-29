@@ -1074,6 +1074,34 @@ mod suite {
     }
 
     #[test]
+    fn rename_effect_is_independent_of_backlink_writes() {
+        let rows = include_str!("../../tests/fixtures/rules/title-renames.tsv");
+        for row in rows.lines().skip(1) {
+            let fields: Vec<_> = row.split('\t').collect();
+            let [case, source, heading, typed, blocked, file, title, applied] = fields[..] else { panic!("{row}") };
+            let dir = std::env::temp_dir().join(format!("marklore-rename-effect-{case}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let root = dir.join("kb");
+            let copies = dir.join("copies");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join(source), format!("# {heading}\n")).unwrap();
+            fs::write(root.join("_目录.md"), format!("- [{}]({source})\n", base_name(source))).unwrap();
+            fs::write(root.join("Linker.md"), format!("[link]({source})\n")).unwrap();
+            if blocked != "-" {
+                let path = root.join(blocked);
+                fs::create_dir_all(backups::backup_path(&copies, &path, &fs::read(&path).unwrap())).unwrap();
+            }
+            let drafts = HashMap::new();
+            let plan = test_plan_rename(&root, &root, source, typed, &drafts).unwrap();
+            let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
+            assert_eq!(out.rename.unwrap().achieved(None), applied == "yes", "{case}");
+            assert_eq!(out.failed, (blocked != "-").then_some(blocked).into_iter().collect::<Vec<_>>());
+            assert_eq!(fs::read_to_string(root.join(file)).unwrap(), format!("# {title}\n"));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn execute_library_rename_preserves_mixed_index_line_endings_on_disk() {
         let dir = std::env::temp_dir().join(format!("marklore-ixfix2-mixed-eol-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

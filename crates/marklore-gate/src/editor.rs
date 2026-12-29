@@ -590,7 +590,7 @@ impl Editor {
         patch: &marklore_core::treeops::DraftPatch,
         cx: &mut Context<Self>,
     ) -> marklore_core::treeops::AppliedDraftPatch {
-        if self.is_diff() || self.has_active_input(cx) {
+        if self.is_diff() || self.blocks_tree_patch(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
                 text: if self.is_diff() { self.saved_text().clone() } else { self.file_text() },
                 applied_edits: Vec::new(),
@@ -2132,8 +2132,50 @@ impl Editor {
     }
 
     pub(crate) fn title_edit(&self) -> Option<&crate::indexview::TitleEditState> { self.index_title.as_ref() }
-    pub(crate) fn title_edit_mut(&mut self) -> Option<&mut crate::indexview::TitleEditState> { self.index_title.as_mut() }
-    pub(crate) fn title_edit_slot(&mut self) -> &mut Option<crate::indexview::TitleEditState> { &mut self.index_title }
+    pub(crate) fn open_title_field(&mut self, field: crate::indexview::TitleEditState) {
+        self.index_title.get_or_insert(field);
+    }
+
+    pub(crate) fn give_up_title(&mut self) -> bool {
+        self.index_title.take_if(|field| !field.renaming()).is_some()
+    }
+
+    pub(crate) fn submit_title_rename(&mut self, cx: &mut Context<Self>) -> Option<crate::indexview::RenameRequest> {
+        self.index_title.as_mut()?.submit(cx)
+    }
+
+    pub(crate) fn finish_title_rename(
+        &mut self,
+        request: &crate::indexview::RenameRequest,
+        done: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(field) = self.index_title.as_mut().filter(|f| f.waiting_for(request)) else { return false };
+        if done {
+            self.index_title = None;
+        } else {
+            field.retry(cx);
+        }
+        true
+    }
+
+    pub(crate) fn relocate_title(
+        &mut self,
+        scan: Option<&std::rc::Rc<marklore_core::index_list::IndexScan>>,
+        edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
+    ) {
+        self.index_title.take_if(|field| !field.relocate(scan, edit));
+    }
+
+    /// A tree operation may take only changes to the page itself. A pending
+    /// title rename is a request on another file, even when it guards closing.
+    pub(crate) fn open_page_draft(&self) -> Option<String> {
+        if !self.dirty && self.composition_before.is_none() && !self.has_uncommitted_inline_edit() {
+            return None;
+        }
+        let text = self.text_before_index_title().unwrap_or_else(|| self.doc.save());
+        self.baseline.differs(&text).then_some(text)
+    }
 
     // --- Save baseline, `dirty` and `doc_rev`: their only writers (editor_savebase.rs) ---
     pub(crate) fn saved_text(&self) -> &String { self.baseline.text() }
@@ -2574,9 +2616,6 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        if !self.has_unfinished_index_title() && self.title_edit().is_some() {
-            self.commit_index_inline_edits(window, cx);
-        }
         self.commit_image_box(cx);
         self.commit_prop_edit_only(false, window, cx);
         self.flush_source_before_save(cx);

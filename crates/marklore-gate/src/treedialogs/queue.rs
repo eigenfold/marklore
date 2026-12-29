@@ -10,13 +10,18 @@ use crate::shell::Shell;
 use super::*;
 use super::reports::{show_rename_toast, with_ai_err, with_conflicts};
 
+enum Active {
+    Running { owner: Option<gpui::EntityId>, _task: gpui::Task<()> },
+    Asking { owner: Option<gpui::EntityId> },
+}
+
 /// The window's tree writes: the one running, those waiting for their turn,
 /// and the last move that can be undone.
 pub(crate) struct TreeWriteQueue {
     #[cfg(all(test, feature = "shot"))]
     pub(crate) note_writes: usize,
     queue: std::collections::VecDeque<TreeOpJob>,
-    active: Option<(Option<gpui::EntityId>, gpui::Task<()>)>,
+    active: Option<Active>,
     picking: HashSet<gpui::EntityId>,
     active_save_close: bool,
     last_move: Option<treeops::UndoBatch>,
@@ -51,7 +56,8 @@ impl TreeWriteQueue {
 
     pub(crate) fn needs_editor(&self, id: gpui::EntityId) -> bool {
         self.picking.contains(&id)
-            || self.active.as_ref().is_some_and(|(owner, _)| *owner == Some(id))
+            || matches!(&self.active,
+                Some(Active::Running { owner, .. } | Active::Asking { owner }) if *owner == Some(id))
             || self.queue.iter().any(|job| job.editor_id() == Some(id))
     }
 
@@ -96,8 +102,16 @@ impl TreeWriteQueue {
         self.queue.pop_front()
     }
 
+    pub(super) fn await_answer(&mut self, owner: Option<gpui::EntityId>) {
+        self.active = Some(Active::Asking { owner });
+    }
+
+    pub(super) fn answered(&mut self) {
+        self.active.take_if(|a| matches!(a, Active::Asking { .. }));
+    }
+
     pub(crate) fn clear_active(&mut self, clear_save_close: bool) {
-        self.active = None;
+        self.active.take_if(|a| matches!(a, Active::Running { .. }));
         if clear_save_close {
             self.active_save_close = false;
         }
@@ -167,7 +181,8 @@ impl TreeWriteQueue {
                 TreeOpJob::ImportAssets { note, .. } => {
                     *note = PathBuf::from(twins.moved_path(&note.to_string_lossy(), moves));
                 }
-                TreeOpJob::IndexPageEffect { moved, .. } => moved.push(moves, twins),
+                TreeOpJob::IndexPageEffect { moved, .. }
+                | TreeOpJob::PlanRename { moved, .. } => moved.push(moves, twins),
                 _ => {}
             }
         }
@@ -178,7 +193,9 @@ impl TreeWriteQueue {
     /// now has the same path.
     pub(crate) fn mark_trashed_in_queue(&mut self, path: &Path, twins: &treeops::CaseTwins) {
         for job in self.queue.iter_mut() {
-            if let TreeOpJob::IndexPageEffect { moved, .. } = job {
+            if let TreeOpJob::IndexPageEffect { moved, .. }
+                | TreeOpJob::PlanRename { moved, .. } = job
+            {
                 moved.push_trashed(path, twins);
             }
         }
@@ -230,80 +247,6 @@ pub(crate) fn remap_tabs_for_moves(
         (next != old).then(|| PathBuf::from(next))
     });
     if moved { cx.notify(); }
-}
-
-/// Where the tree stands for a queued index page write in its turn: the
-/// confirmed moves and recycle-bin trashes applied while it waited (oldest
-/// first) and the library roots when it starts. The write reads the paths
-/// it was asked for through `path`, refuses those `trashed` names, and
-/// checks its target against `root_for`.
-#[derive(Default, Clone, Debug)]
-pub(crate) struct MovedSince {
-    changes: Vec<TreeChange>,
-    roots: Option<Vec<PathBuf>>,
-}
-
-#[derive(Clone, Debug)]
-enum TreeChange {
-    Moved(Vec<(String, String)>, treeops::CaseTwins),
-    Trashed(PathBuf, treeops::CaseTwins),
-}
-
-impl MovedSince {
-    pub(crate) fn push(&mut self, moves: &[(String, String)], twins: &treeops::CaseTwins) {
-        if !moves.is_empty() {
-            self.changes.push(TreeChange::Moved(moves.to_vec(), twins.clone()));
-        }
-    }
-
-    pub(crate) fn push_trashed(&mut self, path: &Path, twins: &treeops::CaseTwins) {
-        self.changes.push(TreeChange::Trashed(path.to_path_buf(), twins.clone()));
-    }
-
-    /// The library roots when the job starts (the queue sets them).
-    pub(crate) fn set_roots(&mut self, roots: Vec<PathBuf>) {
-        self.roots = Some(roots);
-    }
-
-    pub(crate) fn path(&self, p: &Path) -> PathBuf {
-        if self.changes.is_empty() {
-            return p.to_path_buf();
-        }
-        let mut s = p.to_string_lossy().into_owned();
-        for change in &self.changes {
-            if let TreeChange::Moved(moves, twins) = change {
-                s = twins.moved_path(&s, moves);
-            }
-        }
-        PathBuf::from(s)
-    }
-
-    /// Whether `p` (as asked) was inside an entry trashed while the write
-    /// waited, following the moves made before that trash.
-    pub(crate) fn trashed(&self, p: &Path) -> bool {
-        let mut s = p.to_string_lossy().into_owned();
-        for change in &self.changes {
-            match change {
-                TreeChange::Moved(moves, twins) => s = twins.moved_path(&s, moves),
-                TreeChange::Trashed(t, twins) => {
-                    if twins.under(&s, &t.to_string_lossy()) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// The library root holding `p` (where it is now) when the write starts:
-    /// the innermost current root, none once no library holds it. Without
-    /// roots from the queue (an editor with no Shell) it is `asked`.
-    pub(crate) fn root_for(&self, asked: &Path, p: &Path) -> Option<PathBuf> {
-        match &self.roots {
-            None => Some(asked.to_path_buf()),
-            Some(roots) => crate::aimarks::root_for_dest(roots, p),
-        }
-    }
 }
 
 /// Whether a confirmed tree rewrite changed the file an open note saved
@@ -666,16 +609,15 @@ pub(super) enum RenameSuccessKind {
     },
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum SaveAfter {
     None,
     ConfirmClose(crate::shell::AfterClose),
-    SaveAsClose(Option<crate::shell::AfterClose>),
+    SaveAsClose(Option<crate::shell::AfterClose>, crate::appshell::SaveAsFocus),
 }
 
 impl SaveAfter {
-    pub(crate) fn is_closing(self) -> bool {
-        matches!(self, Self::ConfirmClose(_) | Self::SaveAsClose(Some(_)))
+    pub(crate) fn is_closing(&self) -> bool {
+        matches!(self, Self::ConfirmClose(_) | Self::SaveAsClose(Some(_), _))
     }
 }
 
@@ -697,6 +639,7 @@ pub(crate) enum TreeOpJob {
     },
     SaveAsOther {
         editor_id: gpui::EntityId,
+        focus: crate::appshell::SaveAsFocus,
         target: PathBuf,
         folder: PathBuf,
         root: Option<PathBuf>,
@@ -705,9 +648,9 @@ pub(crate) enum TreeOpJob {
         after: Option<crate::shell::AfterClose>,
     },
     PlanRename {
-        root: PathBuf,
-        folder: PathBuf,
-        old_name: String,
+        source: PathBuf,
+        identity: gpui::Task<Option<treeops::FileIdentity>>,
+        moved: MovedSince,
         typed: String,
         shown: String,
         origin: Option<IndexRenameOrigin>,
@@ -919,6 +862,20 @@ pub(crate) fn enqueue_tree_op_deferred(
 }
 
 impl TreeOpJob {
+    /// Start the identity read at submission, independently of the queue's
+    /// current writer. Never learn the identity from the eventual plan.
+    pub(super) fn plan_rename(
+        source: PathBuf,
+        typed: String,
+        shown: String,
+        origin: Option<IndexRenameOrigin>,
+        cx: &gpui::App,
+    ) -> Self {
+        let path = source.clone();
+        let identity = cx.background_executor().spawn(async move { treeops::path_identity(&path) });
+        Self::PlanRename { source, identity, moved: MovedSince::default(), typed, shown, origin }
+    }
+
     fn editor_id(&self) -> Option<gpui::EntityId> {
         match self {
             Self::SaveNote { editor_id, .. }
@@ -1164,10 +1121,21 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let written = writes.len();
     let title_written = writes.iter().any(|w| w.path == target_path);
     let moved = !outcome.moves.is_empty();
-    if let Some(orig) = &origin {
+    let effect = outcome.rename.clone().expect("rename outcome");
+    // A disk rename is final now. Release its field before classifying the
+    // rewritten page so a clean page reloads without creating a draft undo.
+    if let Some(orig) = &origin && matches!(effect, treeops::RenameEffect::InPlace) {
         this_shell.clear_queued_index_title(orig, cx);
     }
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
+    let live = if matches!(effect, treeops::RenameEffect::DraftTitle(_)) {
+        let target = treeops::path_key(&target_path.to_string_lossy());
+        this_shell.tabs.iter().find(|t| treeops::path_key(&t.path.to_string_lossy()) == target)
+            .and_then(|t| t.in_memory_text(cx))
+    } else {
+        None
+    };
+    let achieved = effect.achieved(live.as_deref());
     let recorded_move = applied.recorded_move;
     let move_id = this_shell.tree_queue.last_move_id();
     let (patched, conflicts) = (applied.patched_count, applied.skipped_conflicts);
@@ -1179,17 +1147,20 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             if let Some(tree) = &mut this_shell.tree {
                 tree.reveal(&target_path, cx);
             }
-            if let Some(orig) = origin {
-                let folder_canon = orig
-                    .folder
-                    .canonicalize()
-                    .unwrap_or_else(|_| orig.folder.clone());
+            if let Some(orig) = origin.as_ref().filter(|_| !achieved) {
+                this_shell.fail_index_rename(orig.clone(), None, window, cx);
+            }
+            if let Some(orig) = origin.filter(|_| achieved) {
+                if matches!(effect, treeops::RenameEffect::DraftTitle(_)) {
+                    this_shell.clear_queued_index_title(&orig, cx);
+                }
+                let folder = marklore_core::paths::strip_verbatim_path(&orig.folder);
                 let is_active = this_shell.editor().is_some_and(|a| a.entity_id() == orig.editor_id);
                 if let Some(ed) = this_shell.tabs.iter().find(|t| t.editor_id() == Some(orig.editor_id)).and_then(|t| t.editor().cloned()) {
                     ed.update(cx, |e, cx| {
                         let same_folder = e.is_index_view()
                             && e.file.parent().is_some_and(|p| {
-                                p.canonicalize().unwrap_or_else(|_| p.to_path_buf()) == folder_canon
+                                marklore_core::paths::strip_verbatim_path(p) == folder
                             });
                         if same_folder {
                             let now_text = e.written_text();
@@ -1221,7 +1192,9 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                 treeops::plain_title(&plan.title)
             };
             let total = count + applied.patched_links;
-            if update_links && total > 0 {
+            if !achieved {
+                Some(tf!("未改名为“{to_display}”", to_display => to_display))
+            } else if update_links && total > 0 {
                 Some(tf!("已改名，{total} 篇笔记中的链接已更新", total => total))
             } else if !update_links && affected_len > 0 && recorded_move {
                 Some(tf!("已重命名。{affected_len} 篇笔记中的链接仍指向旧名称", affected_len => affected_len))
@@ -1231,8 +1204,6 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                 Some(tf!("已将标题改为“{to_display}”", to_display => to_display))
             } else if written > 0 {
                 Some(t("已更新目录条目").to_string())
-            } else if !applied.failed.is_empty() {
-                Some(tf!("未改名为“{to_display}”", to_display => to_display))
             } else {
                 None
             }
@@ -1289,8 +1260,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 return;
             };
             let Some((root, path, baseline, text, anchor)) = ed.update(cx, |e, cx| {
-                e.commit_prop_edit(false, window, cx);
-                e.prepare_for_save(cx)
+                if matches!(after, SaveAfter::SaveAsClose(..)) {
+                    if !e.can_save() { return None; }
+                    let text = e.prepare_for_save_as(should_stamp_save_as_target(&e.file), window, cx);
+                    Some((e.library_root.clone(), e.file.clone(), e.saved_text().clone(), text, e.nav_anchor(None)))
+                } else {
+                    e.commit_prop_edit(false, window, cx);
+                    e.prepare_for_save(cx)
+                }
             }) else {
                 let err = "read-only".to_string();
                 ed.update(cx, |e, cx| e.apply_save_error(&err, cx));
@@ -1306,10 +1283,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         });
                         cx.notify();
                     }
-                    SaveAfter::SaveAsClose(_) => {
-                        this_shell.cancel_save_close(after.is_closing());
+                    SaveAfter::SaveAsClose(ac, focus) => {
+                        this_shell.cancel_save_close(ac.is_some());
                         this_shell.show_toast(tf!("保存失败：{}", err), false, cx);
-                        this_shell.restore_focus(window, cx);
+                        focus.restore(this_shell, editor_id, window, cx);
                     }
                 }
                 if let Some(report) = report {
@@ -1370,7 +1347,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             let saved_id = saved_opt.and_then(|(_, id)| id);
                             if let Some(ed) = shell.tabs.iter().find(|t| t.editor_id() == Some(editor_id)).and_then(|t| t.editor().cloned()) {
                                 ed.update(cx, |e, cx| {
-                                    if closing {
+                                    if matches!(after, SaveAfter::ConfirmClose(_)) {
                                         e.commit_pending_edits(window, cx);
                                     }
                                     e.apply_save_result(
@@ -1398,7 +1375,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 SaveAfter::ConfirmClose(crate::shell::AfterClose::Window)
                             ) && draft_unchanged
                                 && heading_change.is_some();
-                            if !matches!(after, SaveAfter::SaveAsClose(_))
+                            if !matches!(after, SaveAfter::SaveAsClose(..))
                                 && let Some((heading, previous)) = heading_change
                             {
                                 shell.tree_queue.push_front(TreeOpJob::SavedHeadingRename {
@@ -1420,10 +1397,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     }
                                     finish_after_close(shell, cur_ix, Some(ac), draft_unchanged, defer_window_close, window, cx);
                                 }
-                                SaveAfter::SaveAsClose(ac) if cur_ix.is_some() => {
-                                    finish_after_close(shell, cur_ix, ac, draft_unchanged, false, window, cx);
+                                SaveAfter::SaveAsClose(ac, focus) if cur_ix.is_some() => {
+                                    finish_save_as(shell, editor_id, focus, cur_ix, ac, draft_unchanged, window, cx);
                                 }
-                                SaveAfter::SaveAsClose(ac) => {
+                                SaveAfter::SaveAsClose(ac, _) => {
                                     shell.abort_save_close(false, ac.is_some(), window, cx);
                                 }
                             }
@@ -1451,14 +1428,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                         });
                                         cx.notify();
                                     }
-                                    SaveAfter::SaveAsClose(_) => {
+                                    SaveAfter::SaveAsClose(_, focus) => {
                                         shell.cancel_save_close(closing);
                                         shell.show_toast(
                                             tf!("保存失败：{}", err),
                                             false,
                                             cx,
                                         );
-                                        shell.restore_focus(window, cx);
+                                        focus.restore(shell, editor_id, window, cx);
                                     }
                                 }
                             } else {
@@ -1471,7 +1448,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 });
             })
         }
-        TreeOpJob::SaveAsOther { editor_id, target, folder, root, text, overwrite_id, after } => {
+        TreeOpJob::SaveAsOther { editor_id, focus, target, folder, root, text, overwrite_id, after } => {
             let (matching_undo, last_move_id_snap) =
                 this_shell.tree_queue.matching_draft_undo(&target);
             let closing = after.is_some();
@@ -1512,7 +1489,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 window,
                                 cx,
                             ) {
-                                finish_after_close(shell, Some(cur_ix), after, draft_unchanged, false, window, cx);
+                                finish_save_as(shell, editor_id, focus, Some(cur_ix), after, draft_unchanged, window, cx);
                             } else if closing {
                                 shell.abort_save_close(false, true, window, cx);
                             }
@@ -1521,14 +1498,29 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(err) => {
                             shell.cancel_save_close(closing);
                             shell.show_toast(tf!("保存失败：{}", err), false, cx);
-                            shell.restore_focus(window, cx);
+                            focus.restore(shell, editor_id, window, cx);
                         }
                     }
                     pump_tree_op_queue(shell, window, cx);
                 });
             })
         }
-        TreeOpJob::PlanRename { root, folder, old_name, typed, shown, origin } => {
+        TreeOpJob::PlanRename { source, identity, moved, typed, shown, mut origin } => {
+            let current = moved.path(&source);
+            let Some(root) = this_shell.tree_root_for(&current).map(Path::to_owned)
+                .filter(|_| !moved.trashed(&source)) else {
+                let why = t("未能确认文件所在笔记库，未改名");
+                if let Some(orig) = origin {
+                    this_shell.fail_index_rename(orig, Some(why), window, cx);
+                } else {
+                    this_shell.show_toast(why, false, cx);
+                }
+                pump_tree_op_queue(this_shell, window, cx);
+                return;
+            };
+            if let Some(orig) = &mut origin {
+                orig.folder = moved.path(&orig.folder);
+            }
             let roots = this_shell.link_roots(&root);
             let editors = open_editor_paths(this_shell);
             cx.spawn_in(window, async move |this, cx| {
@@ -1538,13 +1530,18 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     LinksChanged(RenamePlan),
                 }
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
+                let expected = identity.await;
                 let res: Result<PlanOrCommit, treeops::BatchError> = cx
                     .background_executor()
                     .spawn(async move {
                         let scope = LinkScope { roots: &roots, excluded: &excluded };
-                        let plan = treeops::plan_library_rename(
-                            &root, &folder, &old_name, &typed, &drafts, scope,
-                        )?;
+                        let expected = expected.ok_or_else(|| t("源文件已被修改或替换，请重试"))?;
+                        let folder = current.parent().ok_or_else(|| t("无效路径"))?;
+                        let name = current.file_name().and_then(|n| n.to_str()).ok_or_else(|| t("无效路径"))?;
+                        let plan = treeops::plan_library_rename(&root, folder, name, &typed, &drafts, scope)?;
+                        if plan.source_id.as_ref() != Some(&expected) {
+                            return Err(t("源文件已被修改或替换，请重试").into());
+                        }
                         if !plan.affected.is_empty() {
                             return Ok(PlanOrCommit::Ask(plan));
                         }
@@ -1933,7 +1930,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             f.set_placeholder(t("筛选文件夹"), cx);
                             f.set_text("", cx);
                         });
-                        shell.tree_dialog = Some(TreeDialog::PickFolder {
+                        shell.present_tree_dialog(TreeDialog::PickFolder {
                             source_path: target.path,
                             source_name: target.name,
                             filtered: choices.clone(),
@@ -1978,7 +1975,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     .file_name()
                                     .unwrap_or(plan.to_dir.as_os_str())
                                     .to_string_lossy();
-                                shell.tree_dialog = Some(TreeDialog::AskLinks {
+                                shell.present_tree_dialog(TreeDialog::AskLinks {
                                     kind: AskLinksKind::Move,
                                     title: tf!("把“{name}”移到“{to}”", name => plan.name, to => to),
                                     children: plan.children.clone(),
@@ -2204,7 +2201,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     .to_string_lossy()
                                     .into_owned();
                                 let kb_focus = AskUnifyFocus::initial(!plan.notes.is_empty());
-                                shell.tree_dialog = Some(TreeDialog::AskUnify {
+                                shell.present_tree_dialog(TreeDialog::AskUnify {
                                     folder,
                                     folder_name,
                                     only,
@@ -2350,7 +2347,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         }
                         Ok(StartRepairOut::Many(index_file, index_text, issues)) => {
                             let kb_focus = PickIndexIssueFocus::initial(!issues.is_empty());
-                            shell.tree_dialog = Some(TreeDialog::PickIndexIssue {
+                            shell.present_tree_dialog(TreeDialog::PickIndexIssue {
                                 index_file,
                                 index_text,
                                 issues,
@@ -2415,7 +2412,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             .parent()
                             .is_some_and(|p| shell.tree_root_for(p).is_some());
                     let kb_focus = AskIndexRepairFocus::initial(creatable, !candidates.is_empty());
-                    shell.tree_dialog = Some(TreeDialog::AskIndexRepair {
+                    shell.present_tree_dialog(TreeDialog::AskIndexRepair {
                         index_file,
                         entry,
                         rel,
@@ -2788,7 +2785,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             })
         }
     };
-    this_shell.tree_queue.active = Some((owner, task));
+    this_shell.tree_queue.active = Some(Active::Running { owner, _task: task });
 }
 
 pub(super) fn finish_tree_op(this_shell: &mut Shell,
@@ -2801,6 +2798,25 @@ pub(super) fn finish_tree_op(this_shell: &mut Shell,
         this_shell.finish_close_window(window, cx);
     }
     pump_tree_op_queue(this_shell, window, cx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_save_as(
+    shell: &mut Shell,
+    id: gpui::EntityId,
+    focus: crate::appshell::SaveAsFocus,
+    ix: Option<usize>,
+    after: Option<crate::shell::AfterClose>,
+    unchanged: bool,
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) {
+    if after.is_some() && unchanged {
+        finish_after_close(shell, ix, after, true, false, window, cx);
+    } else {
+        shell.cancel_save_close(after.is_some());
+        focus.restore(shell, id, window, cx);
+    }
 }
 
 pub(super) fn finish_after_close(this_shell: &mut Shell,
@@ -2851,7 +2867,7 @@ pub(crate) fn open_create_index_for_editor(
         .unwrap_or(folder.as_os_str())
         .to_string_lossy()
         .into_owned();
-    this_shell.tree_dialog = Some(TreeDialog::AskCreateIndex {
+    this_shell.present_tree_dialog(TreeDialog::AskCreateIndex {
         folder,
         folder_name,
         under_name: String::new(),

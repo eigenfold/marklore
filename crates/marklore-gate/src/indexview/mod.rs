@@ -13,6 +13,8 @@ mod hover;
 mod load;
 mod render;
 mod slots;
+mod title;
+pub(crate) use title::{RenameRequest, TitleEditState};
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "shot"))]
@@ -467,60 +469,6 @@ impl IndexSlot {
             Self::Entry(r) => r.block_ix,
             _ => None,
         }
-    }
-}
-
-pub(crate) struct TitleEditState {
-    /// The row the field is in while its entry is `listed`.
-    pub(crate) ix_id: String,
-    /// Whether the entry is in the page's list. Without it the field stands above the list.
-    pub(crate) listed: bool,
-    /// The list the entry was last seen in, its place there, and its title when the field opened.
-    pub(crate) seen: Rc<index_list::IndexScan>,
-    pub(crate) entry_index: usize,
-    pub(crate) entry_title: String,
-    /// What the field opened with, in writable form (`index_list::writable_title`).
-    pub(crate) orig_writable: Option<String>,
-    pub(crate) draft: String,
-    /// True while a note/folder rename for this title is queued or awaiting confirmation.
-    pub(crate) queued: bool,
-    /// The kind of row the title is in.
-    pub(crate) kind: crate::indexrow::RowKind,
-    pub(crate) input: Entity<FindInput>,
-    pub(crate) _left_subs: [Subscription; 2],
-}
-
-impl TitleEditState {
-    /// Where the entry stands in `now`. None when it is not there for certain, or has another
-    /// title than when the field opened.
-    pub(super) fn place_in(&self, now: &index_list::IndexScan) -> Option<usize> {
-        let at = index_list::same_entry(&self.seen, self.entry_index, now)?;
-        (now.entries[at].title == self.entry_title).then_some(at)
-    }
-
-    /// The entry is at `at` of `now`. The place it was last seen at stays when it is nowhere,
-    /// so that it is found when it comes back.
-    pub(super) fn stand_at(&mut self, at: Option<usize>, now: &Rc<index_list::IndexScan>) {
-        self.listed = at.is_some();
-        if let Some(at) = at {
-            self.ix_id = slots::own_row_id(now.entries[at].line);
-            self.entry_index = at;
-            self.seen = now.clone();
-        }
-    }
-
-    /// The new writable title in `typed`; None when it is empty or folds to what the field opened with.
-    pub(super) fn new_title(&self, typed: &str) -> Option<String> {
-        let next = index_list::writable_title(typed)?;
-        (Some(next.as_str()) != self.orig_writable.as_deref()).then_some(next)
-    }
-
-    pub(super) fn has_typed(&self) -> bool {
-        self.new_title(&self.draft).is_some()
-    }
-
-    pub(super) fn is_in_row(&self, ix_id: &str) -> bool {
-        self.listed && self.ix_id == ix_id
     }
 }
 
@@ -2778,7 +2726,12 @@ impl Editor {
     }
 
     pub(crate) fn has_unfinished_index_title(&self) -> bool {
-        self.unfinished_index_title().is_some()
+        self.title_edit().is_some_and(TitleEditState::has_change)
+    }
+
+    pub(crate) fn has_pending_index_input(&self) -> bool {
+        self.has_unfinished_index_title()
+            || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
     }
 
     pub(crate) fn reconcile_title_edit_after_replace(&mut self) {
@@ -2787,13 +2740,13 @@ impl Editor {
 
     pub(crate) fn settle_index_rename(
         &mut self,
-        input_id: gpui::EntityId,
+        request: &RenameRequest,
         committed: bool,
         focus_field: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        actions::settle_index_rename(self, input_id, committed, focus_field, window, cx)
+        actions::settle_index_rename(self, request, committed, focus_field, window, cx)
     }
 
     /// The title being typed whose entry is not in the list, for the place above the list.

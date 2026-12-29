@@ -449,7 +449,19 @@ fn resolve_input_size(
     }
 }
 
+/// A synchronous view of the input for owners queried without an App (e.g. before
+/// a deferred Changed callback). Only FindInput publishes text to it.
+#[derive(Clone, Default)]
+pub(crate) struct InputText(Rc<RefCell<String>>);
+
+impl InputText {
+    pub(crate) fn get(&self) -> String {
+        self.0.borrow().clone()
+    }
+}
+
 pub struct FindInput {
+    published: Option<InputText>,
     id: SharedString,
     key_ctx: &'static str,
     use_mono: bool,
@@ -496,6 +508,7 @@ impl FindInput {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            published: None,
             id,
             key_ctx,
             use_mono,
@@ -614,11 +627,24 @@ impl FindInput {
         cx.notify();
     }
 
+    pub(crate) fn text_handle(&mut self) -> InputText {
+        let handle = self.published.get_or_insert_with(InputText::default);
+        handle.0.borrow_mut().clone_from(&self.text);
+        handle.clone()
+    }
+
+    fn publish_text(&self) {
+        if let Some(text) = &self.published {
+            text.0.borrow_mut().clone_from(&self.text);
+        }
+    }
+
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
         self.end_composition(cx);
         self.drag.stop();
         self.last_layout.borrow_mut().take();
         self.text = s.replace(['\r', '\n'], " ");
+        self.publish_text();
         self.sel = self.text.len()..self.text.len();
         self.reversed = false;
         self.scroll_x.set(px(0.0));
@@ -709,6 +735,9 @@ impl FindInput {
     }
 
     fn emit_editor(&self, ev: FindInputEvent, window: &mut Window, cx: &mut App) {
+        if matches!(ev, FindInputEvent::Changed) {
+            self.publish_text();
+        }
         if let Some(cb) = self.on_event.clone() {
             window.defer(cx, move |window, cx| cb(ev, window, cx));
             return;
@@ -1263,6 +1292,9 @@ impl EntityInputHandler for FindInput {
             new_sel,
         ) {
             self.emit_editor(FindInputEvent::Changed, window, cx);
+        } else {
+            // Preedit is visible before the IME commits a Changed event.
+            self.publish_text();
         }
         cx.notify();
     }

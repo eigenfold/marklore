@@ -951,6 +951,29 @@ pub struct PreparedDiskWrite {
     pub counts_as_link_rewrite: bool,
 }
 
+/// A committed batch can have missed its primary change. A patch of an
+/// open draft only counts after the editor actually took the requested title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameEffect {
+    InPlace,
+    DraftTitle(String),
+    Failed,
+}
+
+fn has_requested_heading(text: &str, title: &str) -> bool {
+    leading_heading(text).is_some_and(|h| h.raw == heading_text(title))
+}
+
+impl RenameEffect {
+    pub fn achieved(&self, live: Option<&str>) -> bool {
+        match self {
+            Self::InPlace => true,
+            Self::Failed => false,
+            Self::DraftTitle(title) => live.is_some_and(|text| has_requested_heading(text, title)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CommitRenameOutcome {
     Committed(OpOutcome),
@@ -1189,11 +1212,19 @@ pub(super) fn execute_library_rename_with_hooks(
         }
     }
 
+    let mut rename = RenameEffect::InPlace;
     if let Some(h) = &plan.heading {
         let src_key = path_key(&plan.source.to_string_lossy());
         let dst_key = path_key(&plan.target.to_string_lossy());
         let et = plan.entry_title.as_deref();
         let h_opt = (!plan.keep_heading).then_some(h.as_str());
+        if !moved && let Some(heading) = h_opt {
+            rename = if drafts.contains_key(&src_key) {
+                RenameEffect::DraftTitle(heading.to_owned())
+            } else {
+                RenameEffect::Failed
+            };
+        }
         if let Some(dtext) = drafts.get(&src_key) {
             if let Some(next) = set_note_name(dtext, h_opt, et, false) {
                 draft_map.insert(dst_key, (plan.target.clone(), dtext.clone(), next));
@@ -1207,7 +1238,14 @@ pub(super) fn execute_library_rename_with_hooks(
                 plan.source_id.as_ref(),
                 false,
                 &mut unchecked,
-                |t| set_note_name(t, h_opt, et, false),
+                |t| {
+                    if let Some(heading) = h_opt
+                        && has_requested_heading(t, heading)
+                    {
+                        rename = RenameEffect::InPlace;
+                    }
+                    set_note_name(t, h_opt, et, false)
+                },
             )?;
         }
     }
@@ -1346,7 +1384,7 @@ pub(super) fn execute_library_rename_with_hooks(
         let mut fresh = plan.clone();
         fresh.affected = current_affected;
         fresh.planned_links = current_checks;
-        fresh.source_id = path_identity(&plan.source);
+        // A new link question never authorizes a replacement of the source.
         return Ok(CommitRenameOutcome::LinksChanged(fresh));
     }
 
@@ -1366,6 +1404,7 @@ pub(super) fn execute_library_rename_with_hooks(
         && draft_patches.is_empty()
     {
         return Ok(CommitRenameOutcome::Committed(OpOutcome {
+            rename: Some(rename),
             target_path: plan.source.clone(),
             case_twins: twins,
             moves: Vec::new(),
@@ -1505,6 +1544,12 @@ pub(super) fn execute_library_rename_with_hooks(
                 library::decode_note_bytes(w.before_bytes.clone()),
                 library::decode_note_bytes(w.after_bytes.clone()),
             ) {
+                if w.now_path == plan.target
+                    && let Some(heading) = plan.heading.as_deref()
+                    && has_requested_heading(&as_, heading)
+                {
+                    rename = RenameEffect::InPlace;
+                }
                 disk_rewrites.push((w.now_path.clone(), bs, as_));
             }
             written_entries.push((w, rec.clone()));
@@ -1531,6 +1576,7 @@ pub(super) fn execute_library_rename_with_hooks(
     let notices = keep_last_move(last_move_path, pre_undo.is_some(), undo.as_ref(), prev_last_move);
 
     Ok(CommitRenameOutcome::Committed(OpOutcome {
+        rename: Some(rename),
         target_path: plan.target.clone(),
         case_twins: twins,
         moves,

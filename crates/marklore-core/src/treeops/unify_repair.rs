@@ -299,6 +299,7 @@ pub(super) fn execute_unify_with_undo_hook(
     if changed_notes == 0 {
         return Ok((
             OpOutcome {
+                rename: None,
                 target_path: plan.folder,
                 case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
@@ -475,6 +476,7 @@ pub(super) fn execute_unify_with_undo_hook(
 
     Ok((
         OpOutcome {
+            rename: None,
             target_path: plan.folder,
             case_twins: twins,
             moves,
@@ -798,6 +800,7 @@ pub fn apply_index_repair(
         }
         return Ok((
             OpOutcome {
+                rename: None,
                 target_path,
                 case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
@@ -845,6 +848,7 @@ pub fn apply_index_repair(
             .unwrap_or_default();
         return Ok((
             OpOutcome {
+                rename: None,
                 target_path: index_file.to_path_buf(),
                 case_twins: CaseTwins::read::<&Path>([]),
                 moves: Vec::new(),
@@ -883,6 +887,7 @@ pub fn apply_index_repair(
     }
     Ok((
         OpOutcome {
+            rename: None,
             target_path: index_file.to_path_buf(),
             case_twins: CaseTwins::read::<&Path>([]),
             moves: Vec::new(),
