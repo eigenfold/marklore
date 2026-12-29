@@ -2224,11 +2224,11 @@ mod suite {
     fn outline_names_a_folder_by_its_own_heading_not_the_entry_text() {
         // `[Entry Text](sub/)` above, `# Own Heading` in sub's index: the row
         // keeps the written text, the outline takes the folder's display name.
-        let display = folder_display_name("sub", None, Some("# Own Heading\n\n- [A](a.md)\n"));
+        let display = folder_display_name("sub", Some("# Own Heading\n\n- [A](a.md)\n"), None);
         assert_eq!(display, "Own Heading");
-        assert_eq!(folder_entry_row_title("Entry Text", &display, Some(&display), None), "Entry Text");
-        assert_eq!(folder_entry_row_title("", &display, Some(&display), None), "Own Heading");
-        assert_eq!(folder_display_name("sub", None, Some("- [A](a.md)\n")), "sub");
+        assert_eq!(folder_entry_row_title("Entry Text", &display, Some(&display)), "Entry Text");
+        assert_eq!(folder_entry_row_title("", &display, Some(&display)), "Own Heading");
+        assert_eq!(folder_display_name("sub", Some("- [A](a.md)\n"), None), "sub");
 
         let mut folder = make_entry_slot("sub", 1, true, false, "", None);
         if let IndexSlot::Entry(row) = &mut folder {

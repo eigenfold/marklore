@@ -32,7 +32,7 @@ pub(super) fn apply_index_edit_with_change(this_ed: &mut Editor,
     explicit_change: Option<index_list::TextChange>,
     cx: &mut Context<Editor>,
 ) -> bool {
-    let before_text = this_ed.note_text();
+    let before_text = this_ed.written_text();
     if this_ed.is_diff() || this_ed.is_generated_index() || next_text == before_text {
         return false;
     }
@@ -44,6 +44,7 @@ pub(super) fn apply_index_edit_with_change(this_ed: &mut Editor,
     this_ed.push_undo(snap);
 
     actions::apply_index_text_direct(this_ed, next_text, focus_line, cx);
+    actions::lead_title_edit(this_ed, &before_text);
     let after_rev = this_ed.doc_rev();
     if let Some(ix) = &mut this_ed.index_view {
         ix.last_edit_delta = diff.map(|d| (before_rev, after_rev, d));
@@ -105,7 +106,7 @@ pub(super) fn try_undo_index_rename(this_ed: &mut Editor,
     let Some(shell) = shell_weak.upgrade() else {
         return false;
     };
-    let cur_text = this_ed.note_text();
+    let cur_text = this_ed.written_text();
     let eligible = {
         let s = shell.read(cx);
         is_pending_rename_eligible(
@@ -136,7 +137,7 @@ pub(super) fn try_redo_index_rename_guard(this_ed: &mut Editor, cx: &mut Context
     else {
         return false;
     };
-    if this_ed.doc_rev() == snap.doc_rev && this_ed.note_text() == snap.text {
+    if this_ed.doc_rev() == snap.doc_rev && this_ed.written_text() == snap.text {
         this_ed.show_toast(marklore_core::i18n::t("改名无法重做"), cx);
         return true;
     }
@@ -156,8 +157,10 @@ pub(super) fn restore_index_snapshot(this_ed: &mut Editor,
     page_op: Option<CreatedPageEffect>,
     cx: &mut Context<Editor>,
 ) -> Option<CreatedPageEffect> {
+    let before = this_ed.written_text();
     let reverse_op = page_op.and_then(|op| actions::apply_created_page_effect(this_ed, op, cx));
     actions::apply_index_text_direct(this_ed, raw_text, index_line, cx);
+    actions::lead_title_edit(this_ed, &before);
     reverse_op
 }
 
@@ -820,7 +823,7 @@ pub(super) fn open_relocate_menu(this_ed: &mut Editor,
         });
     }
     let self_file = this_ed.file.clone();
-    let note_text = this_ed.note_text();
+    let note_text = this_ed.written_text();
     let missing_target = resolve_relative_local_path(&folder_path, &orig_href)
         .unwrap_or_else(|| folder_path.join("missing.md"));
     let orig_href_bg = orig_href.clone();
@@ -899,7 +902,7 @@ pub(super) fn apply_relocate_choice(this_ed: &mut Editor, choice_ix: usize, cx: 
         cx.notify();
         return false;
     };
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let scan = index_list::scan_index(&text);
     let Some(idx) = scan
         .entries
@@ -923,10 +926,11 @@ pub(super) fn resolve_row_action_target(this_ed: &mut Editor,
 ) -> Option<EntryRowData> {
     this_ed.commit_pending_source(cx);
     let pre_text = (this_ed.doc_rev() == target.doc_rev).then(|| this_ed.doc.save());
-    let committed_now = match window {
-        Some(w) => actions::commit_active_inline_edits(this_ed, w, cx),
-        None => false,
-    };
+    let before_rev = this_ed.doc_rev();
+    if let Some(window) = window {
+        actions::commit_active_inline_edits(this_ed, window, cx);
+    }
+    let committed_now = this_ed.doc_rev() != before_rev;
     if this_ed.doc_rev() != target.doc_rev
         || this_ed
             .index_view
@@ -972,7 +976,7 @@ pub(super) fn remove_clicked_entry(this_ed: &mut Editor,
     {
         return false;
     }
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let scan = index_list::scan_index(&text);
     let Some(idx) = scan
         .entries
@@ -1062,15 +1066,26 @@ pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
     changed
 }
 
-pub(super) fn commit_active_inline_edits(this_ed: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) -> bool {
-    let before_rev = this_ed.doc_rev();
-    if this_ed.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()) {
-        actions::commit_index_title_edit(this_ed, false, window, cx);
-    }
+pub(super) fn commit_active_inline_edits(
+    this_ed: &mut Editor,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> TitleHandIn {
+    let answer = actions::hand_in_index_title(this_ed, false, Some(&mut *window), cx);
     if this_ed.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some()) {
         actions::cancel_index_new_page(this_ed, false, window, cx);
     }
-    this_ed.doc_rev() != before_rev
+    answer
+}
+
+/// Gives the title being typed the focus. False when none is.
+pub(super) fn focus_open_title(this_ed: &Editor, window: &mut Window, cx: &mut Context<Editor>) -> bool {
+    let Some(te) = this_ed.index_view.as_ref().and_then(|ix| ix.title_edit.as_ref()) else {
+        return false;
+    };
+    let field = te.input.read(cx).focus_handle(cx);
+    window.focus(&field, cx);
+    true
 }
 
 pub(super) fn index_edit_focused(this_ed: &mut Editor, op: IndexOp, cx: &mut Context<Editor>) {
@@ -1098,7 +1113,7 @@ pub(super) fn index_edit_focused(this_ed: &mut Editor, op: IndexOp, cx: &mut Con
     let Some(ei) = row.entry_index else {
         return;
     };
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     let edit = match op {
         IndexOp::Indent => index_list::indent_entry(&text, ei),
         IndexOp::Outdent => index_list::outdent_entry(&text, ei),
@@ -1177,6 +1192,9 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     let Some(verified) = actions::resolve_row_action_target(this_ed, &mut target, Some(window), cx) else {
         return;
     };
+    if actions::focus_open_title(this_ed, window, cx) {
+        return;
+    }
     let orig_title = verified.title;
     let ix_id = target.ix_id;
     let entry_index = target.entry_index;
@@ -1211,7 +1229,9 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
                             });
                         }
                         FindInputEvent::Submit | FindInputEvent::ShiftSubmit => {
-                            ed.update(cx, |e, cx| actions::commit_index_title_edit(e, true, window, cx));
+                            ed.update(cx, |e, cx| {
+                                actions::hand_in_index_title(e, true, Some(window), cx);
+                            });
                         }
                         FindInputEvent::Cancel => {
                             ed.update(cx, |e, cx| actions::cancel_index_title_edit(e, true, window, cx));
@@ -1231,12 +1251,14 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
     let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, |e, w, cx| {
-        actions::commit_index_title_edit(e, false, w, cx);
+        actions::hand_in_index_title(e, false, Some(w), cx);
     });
     if let Some(ix) = &mut this_ed.index_view {
         ix.focused_ix_id = Some(ix_id.clone());
         ix.title_edit = Some(TitleEditState {
             ix_id,
+            listed: true,
+            seen: ix.scan.clone(),
             entry_index,
             entry_title,
             orig_title: start_text.clone(),
@@ -1250,16 +1272,46 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     cx.notify();
 }
 
+/// Lets the title being typed follow its entry through a change the program made to the note,
+/// whose written text was `before`.
+pub(super) fn lead_title_edit(this_ed: &mut Editor, before: &str) {
+    let Some(te) = this_ed.index_view.as_ref().and_then(|ix| ix.title_edit.as_ref()) else {
+        return;
+    };
+    let was = index_list::scan_index(before);
+    let Some(entry) = te.place_in(&was).map(|at| &was.entries[at]) else {
+        return;
+    };
+    let now = Rc::new(index_list::scan_index(&this_ed.written_text()));
+    // The end of its line: text put in where the line starts goes before the entry.
+    let line = &was.lines[entry.line];
+    let end = line.start + line.text.len() - 1;
+    let end = match index_list::difference(before, &now.source) {
+        Some(change) => remap_byte_offset(end, &change),
+        None => Some(end),
+    };
+    let at = te.place_in(&now).or_else(|| {
+        now.entries.iter().position(|e| {
+            let line = &now.lines[e.line];
+            Some(line.start + line.text.len() - 1) == end && e.title == te.entry_title
+        })
+    });
+    if let Some(te) = this_ed.index_view.as_mut().and_then(|ix| ix.title_edit.as_mut()) {
+        te.stand_at(at, &now);
+    }
+}
+
+/// What a title being typed says while its entry is not in the list.
+pub(super) fn unlisted_title_text() -> &'static str {
+    marklore_core::i18n::t("原来的条目已不在目录里，或已被改名；这个标题还没有写入。按 Esc 放弃。")
+}
+
 /// What taking the typed title does and the entry of `text` it is for. None
 /// when that entry is gone or is no longer titled as it was when the field opened.
 fn title_edit_action(this_ed: &Editor, te: &TitleEditState, text: &str) -> Option<(RenameAction, IndexListEntry)> {
     let ix = this_ed.index_view.as_ref()?;
     let mut now = index_list::scan_index(text);
-    let at = index_list::same_entry(&ix.scan, te.entry_index, &now)?;
-    let entry = now.entries.swap_remove(at);
-    if entry.title != te.entry_title {
-        return None;
-    }
+    let entry = now.entries.swap_remove(te.place_in(&now)?);
     let folder = ix.folder.as_ref();
     let action = classify_index_title_edit(
         entry.name.as_deref(),
@@ -1273,106 +1325,98 @@ fn title_edit_action(this_ed: &Editor, te: &TitleEditState, text: &str) -> Optio
     Some((action, entry))
 }
 
-pub(super) fn commit_index_title_edit(this_ed: &mut Editor,
+/// Hands in the title being typed. Without a window a note cannot be renamed, and a field with
+/// nothing new in it stays open.
+pub(super) fn hand_in_index_title(this_ed: &mut Editor,
     refocus: bool,
-    window: &mut Window,
+    window: Option<&mut Window>,
     cx: &mut Context<Editor>,
-) {
-    let Some(te) = this_ed.index_view.as_mut().and_then(|ix| ix.title_edit.take()) else {
-        return;
-    };
-    let next = te.input.read(cx).text.trim().to_string();
-    let mut taken = None;
-    if !next.is_empty() && next != te.orig_title {
-        let text = this_ed.note_text();
-        match title_edit_action(this_ed, &te, &text) {
-            None | Some((RenameAction::WaitFolderLoading, _)) => {
-                if let Some(ix) = &mut this_ed.index_view {
-                    ix.title_edit = Some(te);
-                }
-                this_ed.show_toast(marklore_core::i18n::t("目录正在更新，请稍后再试。"), cx);
-                cx.notify();
-                return;
-            }
-            Some((action, entry)) => taken = Some((action, entry, text)),
-        }
-    }
-    if let Some(ix) = &mut this_ed.index_view {
-        ix.mark_dirty();
-    }
-    if refocus {
-        window.focus(&this_ed.focus, cx);
-    }
-    match taken {
-        Some((RenameAction::RenameNote { folder, old_name, shown }, entry, _)) => {
-            if let Some(shell) = this_ed.ai_marks.shell.clone() {
-                let ed_id = cx.entity_id();
-                window.defer(cx, move |window, cx| {
-                    let _ = shell.update(cx, |s, cx| {
-                        s.rename_from_index(
-                            ed_id,
-                            &folder,
-                            &old_name,
-                            &next,
-                            &shown,
-                            entry.line,
-                            window,
-                            cx,
-                        );
-                    });
-                });
-            }
-        }
-        Some((RenameAction::EditLabel, entry, text)) => {
-            if let Some(edit) = index_list::retitle_entry(&text, entry.index, &next) {
-                actions::apply_index_edit(this_ed, edit.text, edit.line.or(Some(entry.line)), None, cx);
-                return;
-            }
-        }
-        _ => {}
-    }
-    cx.notify();
-}
-
-pub(super) fn pending_index_title_note_text(this_ed: &Editor) -> Option<String> {
-    let te = this_ed.index_view.as_ref()?.title_edit.as_ref()?;
-    let next = te.draft.trim();
-    if next.is_empty() || next == te.orig_title {
-        return None;
-    }
-    let text = this_ed.doc.save();
-    let (RenameAction::EditLabel, entry) = title_edit_action(this_ed, te, &text)? else {
-        return None;
-    };
-    index_list::retitle_entry(&text, entry.index, next).map(|edit| edit.text)
-}
-
-pub(super) fn commit_index_title_edit_quiet(this_ed: &mut Editor, cx: &mut Context<Editor>) {
+) -> TitleHandIn {
     let Some(te) = this_ed.index_view.as_ref().and_then(|ix| ix.title_edit.as_ref()) else {
-        return;
+        return TitleHandIn::Nothing;
     };
-    let next = te.input.read(cx).text.trim().to_string();
-    let changed = !next.is_empty() && next != te.orig_title;
-    let text = this_ed.doc.save();
-    let entry = match title_edit_action(this_ed, te, &text) {
-        Some((RenameAction::EditLabel, entry)) => entry,
-        Some(_) => return,
-        None => {
-            if changed {
-                this_ed.show_toast(marklore_core::i18n::t("目录正在更新，请稍后再试。"), cx);
-            }
-            return;
+    let typed = te.input.read(cx).text.clone();
+    let next = te.new_title(&typed).map(str::to_string);
+    let text = this_ed.written_text();
+    let action = next.as_ref().and_then(|_| title_edit_action(this_ed, te, &text));
+    if next.is_some() {
+        if let Some(why) = why_held(action.as_ref()) {
+            this_ed.show_toast(why, cx);
+            cx.notify();
+            return TitleHandIn::Held;
         }
-    };
+        if window.is_none() && matches!(action, Some((RenameAction::RenameNote { .. }, _))) {
+            return TitleHandIn::Held;
+        }
+    } else if window.is_none() {
+        return TitleHandIn::Nothing;
+    }
     if let Some(ix) = &mut this_ed.index_view {
         ix.title_edit = None;
         ix.mark_dirty();
     }
-    if changed && let Some(edit) = index_list::retitle_entry(&text, entry.index, &next) {
-        actions::apply_index_edit(this_ed, edit.text, edit.line.or(Some(entry.line)), None, cx);
-        return;
-    }
     cx.notify();
+    let mut window = window;
+    if refocus && let Some(window) = window.as_deref_mut() {
+        window.focus(&this_ed.focus, cx);
+    }
+    let (Some(next), Some((action, entry))) = (next, action) else {
+        return TitleHandIn::Nothing;
+    };
+    if let RenameAction::RenameNote { folder, old_name, shown } = action {
+        if let Some(window) = window
+            && let Some(shell) = this_ed.ai_marks.shell.clone()
+        {
+            let ed_id = cx.entity_id();
+            window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |s, cx| {
+                    s.rename_from_index(ed_id, &folder, &old_name, &next, &shown, entry.line, window, cx);
+                });
+            });
+        }
+        return TitleHandIn::Written;
+    }
+    let Some(edit) = index_list::retitle_entry(&text, entry.index, &next) else {
+        return TitleHandIn::Nothing;
+    };
+    actions::apply_index_edit(this_ed, edit.text, edit.line.or(Some(entry.line)), None, cx);
+    TitleHandIn::Written
+}
+
+/// Why a title with this `title_edit_action` cannot be written now. None when it can.
+fn why_held(action: Option<&(RenameAction, IndexListEntry)>) -> Option<&'static str> {
+    match action {
+        None => Some(actions::unlisted_title_text()),
+        Some((RenameAction::WaitFolderLoading, _)) => {
+            Some(marklore_core::i18n::t("目录正在更新，请稍后再试。"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// The new title being typed, the written text and what handing it in would do now.
+fn pending_title(this_ed: &Editor) -> Option<(&str, String, Option<(RenameAction, IndexListEntry)>)> {
+    let te = this_ed.index_view.as_ref()?.title_edit.as_ref()?;
+    let next = te.new_title(&te.draft)?;
+    let text = this_ed.written_text();
+    let action = title_edit_action(this_ed, te, &text);
+    Some((next, text, action))
+}
+
+pub(super) fn held_index_title(this_ed: &Editor) -> Option<&'static str> {
+    let (_, _, action) = pending_title(this_ed)?;
+    why_held(action.as_ref())
+}
+
+pub(super) fn index_title_renames_note(this_ed: &Editor) -> bool {
+    matches!(pending_title(this_ed), Some((_, _, Some((RenameAction::RenameNote { .. }, _)))))
+}
+
+pub(super) fn pending_index_title_note_text(this_ed: &Editor) -> Option<String> {
+    let (next, text, Some((RenameAction::EditLabel, entry))) = pending_title(this_ed)? else {
+        return None;
+    };
+    index_list::retitle_entry(&text, entry.index, next).map(|edit| edit.text)
 }
 
 pub(super) fn cancel_index_title_edit(this_ed: &mut Editor,
@@ -1409,7 +1453,7 @@ pub(super) fn add_unlisted_to_index(this_ed: &mut Editor,
         return;
     }
     let href = index_list::href_for(child_name, is_dir);
-    let text = this_ed.note_text();
+    let text = this_ed.written_text();
     if let Some(edit) =
         index_list::insert_entry(&text, display, &href, None, IndexPlace::After)
     {
@@ -1515,7 +1559,7 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
         (drag.source, drop)
     };
     if let Some(drop) = drop {
-        let text = this_ed.note_text();
+        let text = this_ed.written_text();
         let edit = match source {
             IxDragSource::Entry { entry_index, .. } => {
                 index_list::move_entry(&text, entry_index, drop.entry_index, drop.place)

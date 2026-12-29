@@ -490,17 +490,38 @@ pub fn entry_of(entries: &[IndexListEntry], name: &str) -> Option<usize> {
     first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
 }
 
-/// Where the entry `i` of `before` stands in `now`: the one with its address,
-/// among several of them the one in the same place. None when there are more
-/// or fewer of them than before.
+/// Where the entry `i` of `before` stands in `now`: in the same place of an
+/// unchanged list, else the only one with its address, else the only one with
+/// its address and title under the same parent. None when neither says for certain.
 pub fn same_entry(before: &IndexScan, i: usize, now: &IndexScan) -> Option<usize> {
-    let href = &before.entries.get(i)?.href;
-    let alike = |scan: &IndexScan| -> Vec<usize> {
-        scan.entries.iter().filter(|e| &e.href == href).map(|e| e.index).collect()
+    let entry = before.entries.get(i)?;
+    let unchanged = before.entries.len() == now.entries.len()
+        && before
+            .entries
+            .iter()
+            .zip(&now.entries)
+            .all(|(a, b)| a.href == b.href && a.title == b.title && a.parent == b.parent);
+    if unchanged {
+        return Some(i);
+    }
+    let only = |scan: &IndexScan, fits: &dyn Fn(&IndexListEntry) -> bool| -> Option<usize> {
+        let mut fitting = scan.entries.iter().filter(|e| fits(e));
+        let found = fitting.next()?.index;
+        fitting.next().is_none().then_some(found)
     };
-    let (old, new) = (alike(before), alike(now));
-    let at = old.iter().position(|&o| o == i)?;
-    (old.len() == new.len()).then(|| new[at])
+    let address = |e: &IndexListEntry| e.href == entry.href;
+    if only(before, &address).is_some()
+        && let Some(at) = only(now, &address)
+    {
+        return Some(at);
+    }
+    let parent = match entry.parent {
+        Some(p) => Some(same_entry(before, p, now)?),
+        None => None,
+    };
+    let alike = |e: &IndexListEntry, under: Option<usize>| address(e) && e.title == entry.title && e.parent == under;
+    only(before, &|e| alike(e, entry.parent))?;
+    only(now, &|e| alike(e, parent))
 }
 
 pub fn last_under(scan: &IndexScan, i: usize) -> usize {

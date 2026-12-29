@@ -1252,7 +1252,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                                 p.canonicalize().unwrap_or_else(|_| p.to_path_buf()) == folder_canon
                             });
                         if same_folder {
-                            let now_text = e.note_text();
+                            let now_text = e.written_text();
                             let doc_rev = e.doc_rev();
                             if let Some(ix) = &mut e.index_view {
                                 ix.just_undid_rename = None;
@@ -1439,7 +1439,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             }
                             let cur_ix = shell.index_of(editor_id);
                             let draft_unchanged = cur_ix
-                                .is_none_or(|ix| shell.tabs[ix].editor().is_some_and(|e| e.read(cx).file_text() == text));
+                                .is_none_or(|ix| shell.tabs[ix].editor().is_some_and(|e| e.read(cx).is_all_in(&text)));
                             if let Some(updated_batch) = updated_undo {
                                 shell.tree_queue.update_last_move_if_matching(last_move_id_snap, updated_batch);
                             }
@@ -1607,7 +1607,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 }
                                 shell.follow_disk(cx);
                                 shell.recent_add(&target, cx);
-                                let draft_unchanged = ed.read(cx).file_text() == text;
+                                let draft_unchanged = ed.read(cx).is_all_in(&text);
                                 finish_after_close(shell, Some(cur_ix), after, draft_unchanged, false, window, cx);
                             } else if closing {
                                 shell.abort_save_close(false, true, window, cx);
@@ -2715,7 +2715,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     shell.editor().is_some_and(|a| a.entity_id() == ed_id);
                                 ed.update(cx, |e, cx| {
                                     let now_rev = e.doc_rev();
-                                    let now_text = e.note_text();
+                                    let now_text = e.written_text();
                                     if let Some(ix) = &mut e.index_view {
                                         ix.just_undid_rename =
                                             Some(crate::indexview::JustUndidIndexRename {

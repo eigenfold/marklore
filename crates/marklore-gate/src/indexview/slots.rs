@@ -21,6 +21,11 @@ pub(super) fn own_row_id(line: usize) -> String {
     format!("own:{line}")
 }
 
+/// The id of the row of a child of the page's folder that no entry stands for.
+pub(super) fn unlisted_row_id(name: &str) -> String {
+    format!("unlisted:{name}")
+}
+
 fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
     let mut unlisted_hdr = None;
     slots
@@ -78,8 +83,8 @@ fn project_index_rows(slots: &[IndexSlot]) -> Vec<HierarchyRow> {
                 )
             }
             IndexSlot::UnlistedItem { child, .. } => HierarchyRow::meta(
-                format!("unlisted:{}", child.name.to_lowercase()),
-                format!("unlisted:{}", child.name),
+                unlisted_row_id(&child.name),
+                unlisted_row_id(&child.name),
                 0,
                 RowRole::Item,
             )
@@ -465,14 +470,14 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     .unwrap_or("");
                 folder_display_name(
                     fname,
-                    child.and_then(|c| c.title.as_deref()),
                     raw_sub.filter(|s| !s.stale).and_then(|s| s.index_text.as_deref()),
+                    child.and_then(|c| c.title.as_deref()),
                 )
             })
             // A deeper folder not (yet) found keeps the entry text.
             .filter(|name| !name.is_empty());
             let title = if let Some(name) = &folder_name {
-                folder_entry_row_title(&entry.label, name, Some(name), None)
+                folder_entry_row_title(&entry.title, name, None)
             } else {
                 child
                     .and_then(|c| c.title.clone())
@@ -612,7 +617,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 }
                 if let (Some(c), Some(res)) = (child, &resolved_sub) {
                     // The same folder may also be listed by its parent, with rows of its own.
-                    let tail = if deeper.is_some() { &entry.href } else { &c.name }.to_lowercase();
+                    let tail = if deeper.is_some() { &entry.href } else { &c.name }.clone();
                     let next_scope = if scope.is_empty() { tail } else { format!("{scope}/{tail}") };
                     emit_sub_rows(
                         ctx,
@@ -653,7 +658,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         ) {
             let is_folder = child.directory;
             let title = if is_folder {
-                folder_display_name(&child.name, child.title.as_deref(), None)
+                folder_display_name(&child.name, None, child.title.as_deref())
             } else {
                 child
                     .title
@@ -662,14 +667,14 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             };
             let href = index_list::href_for(&child.name, is_folder);
             let ix_id = if scope.is_empty() {
-                format!("gen:{}", child.name.to_lowercase())
+                format!("gen:{}", child.name)
             } else {
-                format!("{scope}:N:{}", child.name.to_lowercase())
+                format!("{scope}:N:{}", child.name)
             };
             let next_scope = if scope.is_empty() {
-                child.name.to_lowercase()
+                child.name.clone()
             } else {
-                format!("{scope}/{}", child.name.to_lowercase())
+                format!("{scope}/{}", child.name)
             };
             let can_follow = is_folder && !ancestors_paths.contains(&path_lower(&child.path));
             let raw_sub = if can_follow {
@@ -890,8 +895,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     let display = if child.directory {
                         folder_display_name(
                             &child.name,
-                            child.title.as_deref(),
                             None,
+                            child.title.as_deref(),
                         )
                     } else {
                         child

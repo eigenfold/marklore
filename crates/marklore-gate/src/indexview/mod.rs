@@ -36,6 +36,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Entity, Pixels, Point, Subscription, Task, Window, actions,
     div, prelude::*, px,
 };
+use marklore_core::breadcrumb::folder_display_name;
 use marklore_core::index_list::{
     self, FolderNames, IndexScan, Place as IndexPlace, explicit_folder_index_name,
 };
@@ -55,7 +56,7 @@ pub(crate) use create::{NewPageError, created_dest, new_page_write};
 #[cfg(test)]
 pub(crate) use actions::{MissingCreated, MissingMake, missing_entry_write};
 use actions::parse_missing_create_target;
-use load::{folder_display_name, folder_entry_row_title, status_check_key};
+use load::{folder_entry_row_title, status_check_key};
 use slots::resolve_subfolder;
 pub(crate) const AUTO_COLLAPSE_THRESHOLD: usize = 12;
 pub(super) const READ_BYTES_LIMIT: u64 = 4 * 1024;
@@ -467,8 +468,12 @@ impl IndexSlot {
 }
 
 pub(crate) struct TitleEditState {
+    /// The row the field is in while its entry is `listed`.
     pub(crate) ix_id: String,
-    /// The entry in [`IndexViewState::scan`], and its title when the field opened.
+    /// Whether the entry is in the page's list. Without it the field stands above the list.
+    pub(crate) listed: bool,
+    /// The list the entry was last seen in, its place there, and its title when the field opened.
+    pub(crate) seen: Rc<index_list::IndexScan>,
     pub(crate) entry_index: usize,
     pub(crate) entry_title: String,
     /// What the field opened with.
@@ -478,6 +483,46 @@ pub(crate) struct TitleEditState {
     pub(crate) kind: crate::indexrow::RowKind,
     pub(crate) input: Entity<FindInput>,
     pub(crate) _left_subs: [Subscription; 2],
+}
+
+impl TitleEditState {
+    /// Where the entry stands in `now`. None when it is not there for certain, or has another
+    /// title than when the field opened.
+    pub(super) fn place_in(&self, now: &index_list::IndexScan) -> Option<usize> {
+        let at = index_list::same_entry(&self.seen, self.entry_index, now)?;
+        (now.entries[at].title == self.entry_title).then_some(at)
+    }
+
+    /// The entry is at `at` of `now`. The place it was last seen at stays when it is nowhere,
+    /// so that it is found when it comes back.
+    pub(super) fn stand_at(&mut self, at: Option<usize>, now: &Rc<index_list::IndexScan>) {
+        self.listed = at.is_some();
+        if let Some(at) = at {
+            self.ix_id = slots::own_row_id(now.entries[at].line);
+            self.entry_index = at;
+            self.seen = now.clone();
+        }
+    }
+
+    /// The new title in `typed`; None when it is empty or what the field opened with.
+    pub(super) fn new_title<'a>(&self, typed: &'a str) -> Option<&'a str> {
+        Some(typed.trim()).filter(|t| !t.is_empty() && *t != self.orig_title.as_str())
+    }
+
+    pub(super) fn is_in_row(&self, ix_id: &str) -> bool {
+        self.listed && self.ix_id == ix_id
+    }
+}
+
+/// What handing in the title being typed came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitleHandIn {
+    /// Written into the page, or its note's rename started.
+    Written,
+    /// Nothing new was typed.
+    Nothing,
+    /// It cannot be written now: the field stays open with the words.
+    Held,
 }
 
 pub(crate) struct NewPageState {
@@ -1169,7 +1214,7 @@ pub(super) fn fold_key_for(name: Option<&str>, href: &str, title: &str, scope: &
     if scope.is_empty() {
         format!("ix:{tail}")
     } else {
-        format!("ix:{scope}/{tail}")
+        format!("ix:{}/{tail}", scope.to_lowercase())
     }
 }
 
@@ -1682,8 +1727,12 @@ impl Editor {
     ) {
         let (index_page_op, index_line, cur_line) =
             (snap.index_page_op.clone(), snap.index_line, self.index_focused_entry_line());
+        let before = self.is_index_view().then(|| self.written_text());
         self.clear_image_on_history(cx);
         self.restore(snap, cx);
+        if let Some(before) = before {
+            actions::lead_title_edit(self, &before);
+        }
         if let Some(op) = index_page_op {
             here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);
         }
@@ -2204,10 +2253,9 @@ impl Editor {
                         .or(pe.name.as_deref())
                         .unwrap_or("");
                     folder_entry_row_title(
-                        &pe.label,
+                        &pe.title,
                         fname,
                         child_info.and_then(|c| c.title.as_deref()),
-                        None,
                     )
                 } else {
                     child_info
@@ -2722,16 +2770,39 @@ impl Editor {
         line_byte_range(source_text, line)
     }
 
+    /// Takes what is typed on the page: a title is handed in, a name of a new page is dropped.
     pub(crate) fn commit_index_inline_edits(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> TitleHandIn {
         actions::commit_active_inline_edits(self, window, cx)
     }
 
+    /// As `commit_index_inline_edits`; true when a title cannot be written now. Its field has
+    /// the focus then, and what was to take its place must not happen.
+    pub(crate) fn index_title_keeps(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        actions::commit_active_inline_edits(self, window, cx) == TitleHandIn::Held
+            && actions::focus_open_title(self, window, cx)
+    }
+
     pub(crate) fn commit_index_title_edit_quiet(&mut self, cx: &mut Context<Self>) {
-        actions::commit_index_title_edit_quiet(self, cx);
+        actions::hand_in_index_title(self, false, None, cx);
+    }
+
+    /// Why the title being typed cannot be written now. None when it can, or none is typed.
+    pub(crate) fn held_index_title(&self) -> Option<&'static str> {
+        actions::held_index_title(self)
+    }
+
+    /// Whether handing in the title being typed renames its note, which runs after the call.
+    pub(crate) fn index_title_renames_note(&self) -> bool {
+        actions::index_title_renames_note(self)
+    }
+
+    /// The title being typed whose entry is not in the list, for the place above the list.
+    pub(crate) fn render_unlisted_title(&self, cx: &App) -> Option<AnyElement> {
+        render::render_unlisted_title(self, cx)
     }
 
     pub(crate) fn pending_index_title_note_text(&self) -> Option<String> {

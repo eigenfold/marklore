@@ -1259,7 +1259,7 @@ impl Editor {
             let Some(s) = (if redo { self.undo.future.pop() } else { self.undo.past.pop() }) else { return };
             let mut here = self.snapshot();
             if let Some(raw) = s.raw_text.clone() {
-                let cur = self.note_text();
+                let cur = self.written_text();
                 if raw == cur {
                     continue;
                 }
@@ -2126,7 +2126,7 @@ impl Editor {
 
     pub(crate) fn has_changes(&self) -> bool {
         (self.dirty || self.composition_before.is_some() || self.has_uncommitted_inline_edit())
-            && self.baseline.differs(&self.note_text())
+            && (self.baseline.differs(&self.note_text()) || self.held_index_title().is_some())
     }
 
     // --- Save baseline, `dirty` and `doc_rev`: their only writers (editor_savebase.rs) ---
@@ -2327,6 +2327,7 @@ impl Editor {
     }
 
     fn reparse_for_cjk_emphasis(&mut self, cx: &mut Context<Self>) {
+        self.commit_index_title_edit_quiet(cx);
         let mut scroll_top = self.list.logical_scroll_top();
         let text = self.note_text();
         let dirty = self.dirty;

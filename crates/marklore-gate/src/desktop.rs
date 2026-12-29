@@ -1994,6 +1994,22 @@ impl crate::shell::Shell {
         self.apply_settings(next, window, cx);
     }
 
+    /// The first tab with a title typed on its index page that cannot be written now, and why.
+    pub(crate) fn held_index_title(&self, cx: &gpui::App) -> Option<(crate::tabs::TabId, &'static str)> {
+        self.tabs.iter().find_map(|tab| Some((tab.id, tab.editor()?.read(cx).held_index_title()?)))
+    }
+
+    /// Shows the tab of `held_index_title` and says why it is still open. False when there is none.
+    fn stay_for_index_title(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
+        let Some((id, why)) = self.held_index_title(cx) else { return false };
+        self.close_settings(window, cx);
+        if let Some(ix) = self.index_of_tab(id) {
+            self.activate(ix, window, cx);
+        }
+        self.show_toast(why, false, cx);
+        true
+    }
+
     pub(crate) fn quit_from_pipe(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         if self.disk.closing {
             return;
@@ -2006,6 +2022,10 @@ impl crate::shell::Shell {
             // Refused: says what is still going on.
             self.request_window_close(window, cx);
             return;
+        }
+        let renames = self.editor().is_some_and(|ed| ed.read(cx).index_title_renames_note());
+        if renames || self.held_index_title(cx).is_some() {
+            return self.quit_from_tray(window, cx);
         }
         if let Some(editor) = self.editor() {
             editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
@@ -2040,7 +2060,7 @@ impl crate::shell::Shell {
         self.disk.quit_after_close = true;
         if self.request_window_close(window, cx) {
             self.finish_window_close(window, cx);
-        } else if self.disk.quit_prompt.is_none() {
+        } else if !self.asks_to_close_window() {
             self.disk.quit_after_close = false;
         }
     }
@@ -2071,6 +2091,9 @@ impl crate::shell::Shell {
         let Some(paths) = portable::paths() else { return };
         if let Some(editor) = self.editor() {
             editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
+        }
+        if self.stay_for_index_title(window, cx) {
+            return;
         }
         if let Err(error) = self.flush_session_for_restart(cx) {
             self.close_settings(window, cx);
@@ -2318,6 +2341,9 @@ impl crate::shell::Shell {
                 return false;
             }
             RestartGate::Proceed => {}
+        }
+        if self.stay_for_index_title(window, cx) {
+            return false;
         }
         if crate::appshell::scripted() && std::env::var_os(RESTART_SCRIPT_ENV).is_none() {
             crate::log("update: no restart script for a scripted run");

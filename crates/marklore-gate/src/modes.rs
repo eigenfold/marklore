@@ -163,7 +163,8 @@ pub(crate) struct TextKey {
     /// What is typed so far and in which field.
     property: Option<(crate::propcard::PropEdit, String, String)>,
     formula: Option<(gpui::EntityId, String)>,
-    title: Option<(gpui::EntityId, String)>,
+    /// With what is known of the folder, which says how the title can be written.
+    title: Option<(gpui::EntityId, String, Option<crate::indexview::LoadStatus>)>,
     source: Option<(gpui::EntityId, u64)>,
 }
 
@@ -530,17 +531,19 @@ impl Editor {
             || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
     }
 
-    /// The note's text as saving writes it.
-    pub(crate) fn note_text(&self) -> String {
+    /// The note's text where it is kept as text: source mode, a difference and a note the
+    /// editor would not write back. None when the note is the document's tree.
+    fn text_kept_as_it_is(&self) -> Option<String> {
         if self.modes.is_source() || self.modes.source_pending {
-            return self.modes.source_text.borrow().clone();
+            return Some(self.modes.source_text.borrow().clone());
         }
         if self.is_diff() {
-            return self
-                .modes
-                .verbatim
-                .clone()
-                .unwrap_or_else(|| self.saved_text().clone());
+            return Some(
+                self.modes
+                    .verbatim
+                    .clone()
+                    .unwrap_or_else(|| self.saved_text().clone()),
+            );
         }
         if self.is_split_shown()
             && (!self.editable || self.modes.last_pane == crate::editsplit::ActivePane::Source)
@@ -548,23 +551,33 @@ impl Editor {
             let src_text = self.modes.source_text.borrow();
             if let Some(v) = &self.modes.verbatim {
                 if v == &*src_text {
-                    return v.clone();
+                    return Some(v.clone());
                 }
             }
-            return src_text.clone();
+            return Some(src_text.clone());
         }
-        if let Some(t) = &self.modes.verbatim {
-            return t.clone();
-        }
-        if let Some(t) = self
-            .pending_prop_note_text()
+        self.modes.verbatim.clone()
+    }
+
+    /// The note's text as written so far, without what is still being typed in a field:
+    /// what a change of the note starts from.
+    pub(crate) fn written_text(&self) -> String {
+        self.text_kept_as_it_is().unwrap_or_else(|| self.doc.save())
+    }
+
+    /// The note's text as saving writes it now: `written_text` with what is typed in an open field taken in.
+    pub(crate) fn note_text(&self) -> String {
+        self.text_kept_as_it_is()
+            .or_else(|| self.pending_prop_note_text())
             .or_else(|| self.pending_math_note_text())
             .or_else(|| self.pending_footnote_note_text())
             .or_else(|| self.pending_index_title_note_text())
-        {
-            return t;
-        }
-        self.doc.save()
+            .unwrap_or_else(|| self.doc.save())
+    }
+
+    /// Whether `saved` has everything typed so far, so that closing loses nothing.
+    pub(crate) fn is_all_in(&self, saved: &str) -> bool {
+        self.note_text() == saved && self.held_index_title().is_none()
     }
 
     /// Equal keys mean `note_text` and `has_changes` are what they were, a property, formula or
@@ -580,8 +593,10 @@ impl Editor {
             title: self
                 .index_view
                 .as_ref()
-                .and_then(|ix| ix.title_edit.as_ref())
-                .map(|te| (te.input.entity_id(), te.draft.clone())),
+                .and_then(|ix| {
+                    let te = ix.title_edit.as_ref()?;
+                    Some((te.input.entity_id(), te.draft.clone(), ix.folder.as_ref().map(|f| f.status)))
+                }),
             source: self.modes.source.as_ref().map(|s| (s.entity_id(), s.read(cx).edit_revision())),
         }
     }
@@ -1015,7 +1030,7 @@ impl Editor {
         }
         if d.source_pane_shown {
             if !had_source {
-                let text = self.note_text();
+                let text = self.written_text();
                 let top = self.list.logical_scroll_top().item_ix;
                 let at = self.source_offset_for_block(top, text.len());
                 self.ensure_split_source(text, at, cx);
@@ -1204,7 +1219,7 @@ impl Editor {
             return;
         }
         let from = self.modes.mode;
-        if from == want { return; }
+        if from == want || self.index_title_keeps(window, cx) { return; }
         let in_find_bar = self.find_bar_focused(window, cx);
         self.leave_image_box(cx);
         self.locate = None;

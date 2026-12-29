@@ -1164,7 +1164,7 @@ impl Shell {
     pub(crate) fn finish_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.request_window_close(window, cx) {
             self.finish_window_close(window, cx);
-        } else if self.disk.quit_prompt.is_none() {
+        } else if !self.asks_to_close_window() {
             self.cancel_save_close(true);
         }
     }
