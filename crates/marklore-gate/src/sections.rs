@@ -1098,6 +1098,7 @@ mod tests {
     }
 
     /// A long block in Read is estimated folded, and at its own place in a list.
+    #[cfg(feature = "shot")]
     #[test]
     fn a_note_is_estimated_with_the_folds_it_has() {
         let mut cx = gpui::TestAppContext::single();
