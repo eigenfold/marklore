@@ -46,6 +46,14 @@ actions!(
 struct OutlineKeysBound;
 impl gpui::Global for OutlineKeysBound {}
 
+#[cfg(feature = "shot")]
+static OUTLINE_RENDER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "shot")]
+pub(crate) fn outline_render_count() -> u64 {
+    OUTLINE_RENDER_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn bind_keys(cx: &mut App) {
     if cx.has_global::<OutlineKeysBound>() {
         return;
@@ -402,6 +410,8 @@ impl OutlineView {
 
 impl Render for OutlineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "shot")]
+        OUTLINE_RENDER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         bind_keys(cx);
         let p = crate::theme::palette();
         let nc = crate::theme::nav_chrome();
