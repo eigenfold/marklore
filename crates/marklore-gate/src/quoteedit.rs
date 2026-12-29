@@ -402,7 +402,7 @@ impl Editor {
             self.doc.flat(p).is_some()
                 && !(self.doc.is_math_display(p) && !self.is_math_open(p))
                 && !(self.doc.is_frontmatter(p) && self.prop_card.source_open != Some(p.block))
-                && !(self.doc.is_local_raw_block(p) && self.raw_block_open.as_ref() != Some(p))
+                && !(self.doc.is_local_raw_block(p) && !self.is_raw_block_open(p))
         };
         let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
         let inside = self
@@ -442,7 +442,7 @@ impl Editor {
         path.cell.is_none()
             && matches!(
                 self.doc.node(path),
-                Some(Block::Raw { kind: marklore_core::RawKind::Code, source })
+                Some(Block::Raw { kind: marklore_core::RawKind::Code, source, .. })
                     if crate::diagram::may_be_mermaid(source)
                         && crate::diagram::mermaid_source(source).is_some()
             )
@@ -539,7 +539,7 @@ impl Editor {
 
     pub(crate) fn atom_sel_visual(&self, path: &TextPath) -> AtomSelVisual {
         if self.is_math_open(path)
-            || self.raw_block_open.as_ref() == Some(path)
+            || self.is_raw_block_open(path)
             || self.prop_card.source_open == Some(path.block)
             || self.on_math_pop_display(path)
             || self.is_diagram_open(path)
@@ -576,7 +576,7 @@ impl Editor {
             || self.is_diagram_atom(path)
             || (self.doc.is_math_display(path) && !self.is_math_open(path))
             || ((self.doc.is_local_raw_block(path) || self.doc.is_raw_html_atom(path))
-                && self.raw_block_open.as_ref() != Some(path))
+                && !self.is_raw_block_open(path))
     }
 
     pub(crate) fn structural_neighbor(&self, from: &TextPath, forward: bool) -> Option<TextPath> {
@@ -3021,7 +3021,7 @@ mod tests {
     fn mermaid_raw_block_recognized_as_diagram_source() {
         let doc = Document::open("Before\n\n```mermaid\nflowchart LR\n  A-->B\n```\n\nAfter\n");
         let p = TextPath::top(1);
-        let marklore_core::Block::Raw { kind: marklore_core::RawKind::Code, source } = doc.node(&p).unwrap() else {
+        let marklore_core::Block::Raw { kind: marklore_core::RawKind::Code, source, .. } = doc.node(&p).unwrap() else {
             panic!("expected raw code block");
         };
         assert!(crate::diagram::may_be_mermaid(source));

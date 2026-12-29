@@ -293,13 +293,17 @@ pub fn is_html_image_line(source: &str) -> bool {
 /// If `source` is an HTML image-only block, returns `Some(line_align)` without copying `source`.
 pub fn html_image_line_align(source: &str) -> Option<Option<crate::images::ImageAlign>> {
     let line = read_html_line(source)?;
-    let align = line_align(&line).and_then(|a| match a {
-        "left" => Some(crate::images::ImageAlign::Left),
-        "center" => Some(crate::images::ImageAlign::Center),
-        "right" => Some(crate::images::ImageAlign::Right),
+    Some(image_align(&line))
+}
+
+fn image_align(line: &Line) -> Option<crate::images::ImageAlign> {
+    use crate::images::ImageAlign;
+    match line_align(line)? {
+        "left" => Some(ImageAlign::Left),
+        "center" => Some(ImageAlign::Center),
+        "right" => Some(ImageAlign::Right),
         _ => None,
-    });
-    Some(align)
+    }
 }
 
 fn push_sep_inlines(out: &mut Vec<Inline>, sep: &str) {
@@ -318,12 +322,7 @@ fn push_sep_inlines(out: &mut Vec<Inline>, sep: &str) {
 /// into editable inline atoms plus its line-level alignment, if any.
 pub fn html_image_line_inlines(source: &str) -> Option<(Vec<Inline>, Option<crate::images::ImageAlign>)> {
     let line = read_html_line(source)?;
-    let align = line_align(&line).and_then(|a| match a {
-        "left" => Some(crate::images::ImageAlign::Left),
-        "center" => Some(crate::images::ImageAlign::Center),
-        "right" => Some(crate::images::ImageAlign::Right),
-        _ => None,
-    });
+    let align = image_align(&line);
     let mut inlines = Vec::new();
     for (i, img) in line.images.iter().enumerate() {
         if i > 0 {
@@ -846,7 +845,7 @@ pub fn line_of(block: &Block) -> Option<Line> {
 fn line_of_inner(block: &Block, normalize: bool) -> Option<Line> {
     let maybe_norm = |s: String| if normalize { normalize_link(&s) } else { s };
     match block {
-        Block::Raw { kind: crate::model::RawKind::Html, source } => {
+        Block::Raw { kind: crate::model::RawKind::Html, source, .. } => {
             let mut line = read_html_line(source)?;
             for image in &mut line.images {
                 image.src = maybe_norm(std::mem::take(&mut image.src));

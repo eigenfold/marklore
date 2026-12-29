@@ -142,7 +142,7 @@ pub(crate) fn inline_ref_links_in_block(block: &mut Block, defs: &Arc<RefDefs>) 
             }
             changed
         }
-        Block::Raw { source, kind: RawKind::Table } => {
+        Block::Raw { source, kind: RawKind::Table, .. } => {
             if let Some(updated) = crate::cell::inline_table_ref_links(source, defs) {
                 *source = updated;
                 true
@@ -1201,7 +1201,7 @@ fn render_block_rendered(
             ),
             text: tex.clone(),
         },
-        Block::Raw { source, kind } => match kind {
+        Block::Raw { source, kind, .. } => match kind {
             RawKind::Code => render_code_block_rendered(source),
             RawKind::Table => render_table_rendered(source, sorted_tables(orig_path).as_deref()),
             RawKind::Rule => RenderedCopy {
@@ -1467,7 +1467,7 @@ fn copy_rendered_inner(
         if doc.is_code(&a.path) {
             let slice = &f.text[from..to];
             let lang_class = match doc.node(&a.path) {
-                Some(Block::Raw { source, kind: RawKind::Code }) => crate::codeblock::parse(source)
+                Some(Block::Raw { source, kind: RawKind::Code, .. }) => crate::codeblock::parse(source)
                     .and_then(|cb| cb.lang().map(|l| format!(r#" class="language-{}""#, escape_html(l))))
                     .unwrap_or_default(),
                 _ => String::new(),
@@ -1534,7 +1534,7 @@ pub(crate) fn copy_cells_rendered_impl(doc: &Document, rect: &crate::cell::CellR
 
 fn copy_cells_rendered_inner(doc: &Document, rect: &crate::cell::CellRect) -> Option<RenderedCopy> {
     let source = match doc.node(&rect.table) {
-        Some(Block::Raw { source, kind: RawKind::Table }) => source.as_str(),
+        Some(Block::Raw { source, kind: RawKind::Table, .. }) => source.as_str(),
         _ => return None,
     };
     let table = doc.table_at(&rect.table)?;
@@ -1611,6 +1611,7 @@ fn end_caret_in_block(block: &Block, path: &TextPath) -> Option<Caret> {
         Block::Raw {
             source,
             kind: crate::model::RawKind::Code,
+            ..
         } => crate::codeblock::parse(source).map(|cb| Caret {
             path: path.clone(),
             at: cb.text.len(),
@@ -1618,6 +1619,7 @@ fn end_caret_in_block(block: &Block, path: &TextPath) -> Option<Caret> {
         Block::Raw {
             source,
             kind: crate::model::RawKind::Table,
+            ..
         } => crate::cell::grid(source).filter(|g| g.editable).and_then(|g| {
             let r = g.table.height().checked_sub(1)?;
             let c = g.table.width().checked_sub(1)?;
@@ -1838,7 +1840,7 @@ impl Document {
     pub fn prepare_table_cell_paste(mut self, before: &Self, caret: &Caret, text: &str) -> Option<(Self, Caret)> {
         let (row, col) = caret.path.cell?;
         let upper = TextPath { cell: None, ..caret.path.clone() };
-        let Block::Raw { source, kind: RawKind::Table } = self.node(&upper)? else { return None };
+        let Block::Raw { source, kind: RawKind::Table, .. } = self.node(&upper)? else { return None };
         let original = source.clone();
         let width = crate::table::Table::parse(&original)?.width();
         let mut lines = original.lines();
@@ -1874,7 +1876,7 @@ impl Document {
     }
 
     fn split_cell_keeps_links(&self, upper: &TextPath, (row, col): (usize, usize), orig_links: &[String]) -> bool {
-        let Some(Block::Raw { source, kind: RawKind::Table }) = self.node(upper) else { return false };
+        let Some(Block::Raw { source, kind: RawKind::Table, .. }) = self.node(upper) else { return false };
         let mut lines = source.lines();
         let Some(header) = lines.next() else { return false };
         let _ = lines.next();
@@ -1921,7 +1923,7 @@ impl Document {
         };
 
         let top = {
-            let Block::Raw { source, kind: RawKind::Table } = self.node(upper)? else { return None };
+            let Block::Raw { source, kind: RawKind::Table, .. } = self.node(upper)? else { return None };
             let mut lines = source.split_inclusive('\n');
             let head = crate::match_crlf(eol, lines.next()?);
             let rule_raw = lines.next()?;
@@ -2005,7 +2007,7 @@ impl Document {
         let after = &rows[row + 1..];
         if col + 1 < width || !after.is_empty() {
             let bottom = {
-                let Block::Raw { source, kind: RawKind::Table } = self.node(lower)? else { return None };
+                let Block::Raw { source, kind: RawKind::Table, .. } = self.node(lower)? else { return None };
                 let mut lines = source.split_inclusive('\n');
                 let header = crate::match_crlf(eol, lines.next()?);
                 let rule = crate::match_crlf(eol, lines.next()?);
@@ -2041,7 +2043,7 @@ impl Document {
     }
 
     fn set_split_table_source(&mut self, path: &TextPath, written: String) -> Option<()> {
-        let Block::Raw { source, kind: RawKind::Table } = self.node(path)? else { return None };
+        let Block::Raw { source, kind: RawKind::Table, .. } = self.node(path)? else { return None };
         let original = source.clone();
         let (generated, carried) = crate::read::with_ref_defs_arc(self.ref_defs_arc(), || {
             Some((crate::cell::grid(&original)?, crate::cell::grid(&written)?))
@@ -3092,7 +3094,7 @@ mod tests {
             reopened.flat(&TextPath { block: 0, steps: vec![], cell: Some((1, 1)) }).unwrap().text,
             "keep"
         );
-        let Block::Raw { source, kind: RawKind::Table } = &reopened.blocks[0].block else {
+        let Block::Raw { source, kind: RawKind::Table, .. } = &reopened.blocks[0].block else {
             panic!("expected table");
         };
         let cell_inls = crate::cell::grid(source).unwrap().cells[1][0].clone();
@@ -3219,7 +3221,7 @@ mod tests {
             reopened.flat(&TextPath { block: 0, steps: vec![], cell: Some((1, 1)) }).unwrap().text,
             "keep"
         );
-        let Block::Raw { source, kind: RawKind::Table } = &reopened.blocks[0].block else {
+        let Block::Raw { source, kind: RawKind::Table, .. } = &reopened.blocks[0].block else {
             panic!("expected table");
         };
         let grid = crate::cell::grid(source).unwrap();

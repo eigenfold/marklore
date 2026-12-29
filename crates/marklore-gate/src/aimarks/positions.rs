@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use marklore_core::edit::{ATOM, Caret, Step, TextPath};
-use marklore_core::quote::{MAX_QUOTE_DEPTH, quote_inner, quote_places};
+use marklore_core::quote::{MAX_QUOTE_DEPTH, quote_inner, quote_places, quote_range};
 use marklore_core::rawview::{self, HtmlSlotKind, RawView};
 use marklore_core::{Block, Document, RawKind};
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
@@ -180,12 +180,7 @@ impl Positions {
                 &mut |path, kind, source, raw_slice, raw_places| {
                     let glyphs: Vec<Glyph> = raw_block_glyphs(kind, raw_slice)
                         .into_iter()
-                        .filter_map(|(c, r)| {
-                            let s = raw_places.get(r.start).copied()?;
-                            let e_ix = r.end.max(r.start + 1).saturating_sub(1);
-                            let e = raw_places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
-                            Some((c, s..e))
-                        })
+                        .filter_map(|(c, r)| Some((c, quote_range(raw_places, r)?)))
                         .collect();
                     let texts = marklore_core::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
                         rawview::raw_texts_cached(kind, source)
@@ -378,7 +373,7 @@ fn collect_editable(doc: &Document, block: &Block, base: &TextPath, out: &mut Ve
                 }
             }
         }
-        Block::Raw { kind: RawKind::Html, source } if marklore_core::imglayout::is_html_image_line(source) => {
+        Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source) => {
             out.push(base.clone());
         }
         Block::Raw { kind: RawKind::Table, .. } => {
@@ -515,7 +510,7 @@ fn walk_raw_inner(
                 }
             }
         }
-        Block::Raw { kind, source } => {
+        Block::Raw { kind, source, .. } => {
             let skip = *kind == RawKind::FrontMatter
                 || (*kind == RawKind::Table && doc.table_cells(base).is_some())
                 || (*kind == RawKind::Code && doc.is_code(base))
@@ -668,7 +663,7 @@ fn read_source(text: &str, quote_depth: usize) -> Source {
                     let inner = quote_inner(raw, range.start - line_start);
                     let places = quote_places(raw, &inner, range.start);
                     out.append(read_source(&inner, quote_depth + 1), |r| {
-                        places[r.start]..places[r.end.max(r.start + 1) - 1] + 1
+                        quote_range(&places, r).unwrap_or(range.start..range.start)
                     });
                 }
             }
@@ -807,12 +802,7 @@ fn quote_raw_glyphs(source: &str) -> Vec<Glyph> {
     }
     flush_html(&mut html_run, &mut out);
     out.into_iter()
-        .filter_map(|(c, r)| {
-            let s = places.get(r.start).copied()?;
-            let e_ix = r.end.max(r.start + 1).saturating_sub(1);
-            let e = places.get(e_ix).copied().map_or(s, |p| p + 1).max(s);
-            Some((c, s..e))
-        })
+        .filter_map(|(c, r)| Some((c, quote_range(&places, r)?)))
         .collect()
 }
 

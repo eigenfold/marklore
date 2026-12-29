@@ -1180,6 +1180,7 @@ impl Document {
             Some(Block::Raw {
                 source,
                 kind: RawKind::FrontMatter,
+                ..
             }) => Some(source.as_str()),
             _ => None,
         }
@@ -1192,6 +1193,7 @@ impl Document {
         let Some(Block::Raw {
             source,
             kind: RawKind::FrontMatter,
+            ..
         }) = self.node_mut(&p)
         else {
             return false;
@@ -1213,6 +1215,7 @@ impl Document {
         let Some(Block::Raw {
             source,
             kind: RawKind::FrontMatter,
+            ..
         }) = self.node_mut(p)
         else {
             return false;
@@ -1628,7 +1631,7 @@ mod tests {
         assert!(!again.has_frontmatter());
         for block in &again.blocks[..2] {
             assert!(
-                matches!(&block.block, Block::Raw { source, kind: RawKind::Rule } if source == "---"),
+                matches!(&block.block, Block::Raw { source, kind: RawKind::Rule, .. } if source == "---"),
                 "{:?}",
                 block.block
             );

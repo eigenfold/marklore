@@ -434,7 +434,7 @@ pub fn rule_marker<'a>(doc: &'a Document, caret: &Caret) -> Option<&'a str> {
 pub fn enter_rule(doc: &mut Document, caret: &Caret) -> Option<RuleResult> {
     let path = &caret.path;
     let mut replacement = vec![
-        Block::Raw { source: rule_marker(doc, caret)?.to_owned(), kind: RawKind::Rule },
+        Block::raw(rule_marker(doc, caret)?, RawKind::Rule),
         Block::empty_paragraph(),
     ];
     // Like ProseMirror's replace fitting, retain the required first paragraph
@@ -931,7 +931,7 @@ pub fn apply_input_rule(doc: &mut Document, caret: &Caret, typed_len: usize) -> 
             } else {
                 format!("{fence}{params}\n{body}\n{fence}")
             };
-            doc.replace_block_with(p, vec![Block::Raw { source, kind: RawKind::Code }]);
+            doc.replace_block_with(p, vec![Block::raw(source, RawKind::Code)]);
             Some(RuleResult { caret: Caret { path: p.clone(), at: 0 }, lo: top, old_hi: top + 1 })
         }
     }
@@ -947,13 +947,13 @@ mod tests {
         for marker in ["---", "***", "___", "-----", "*****", "_____"] {
             let mut doc = Document::open("before\n\nafter\n");
             let path = TextPath::top(1);
-            doc.blocks.insert(1, Entry { block: Block::empty_paragraph(), origin: None });
+            doc.blocks.insert(1, Entry::new(Block::empty_paragraph(), None));
             let caret = doc.insert_text(&Caret { path: path.clone(), at: 0 }, marker);
             assert!(matches!(doc.node(&path), Some(Block::Paragraph(_))));
             let result = enter_rule(&mut doc, &caret).unwrap();
             assert_eq!(result.caret, Caret { path: TextPath::top(2), at: 0 });
             assert_eq!(doc.node(&result.caret.path), Some(&Block::empty_paragraph()));
-            let rule = Block::Raw { source: marker.to_owned(), kind: RawKind::Rule };
+            let rule = Block::raw(marker, RawKind::Rule);
             assert_eq!(doc.node(&path), Some(&rule));
             let saved = doc.save();
             let reopened = Document::open(&saved);
@@ -1501,7 +1501,7 @@ mod tests {
 
         // Display formula opens with caret inside, keeping following paragraph
         let mut d = Document::open("after\n");
-        d.blocks.insert(0, Entry { block: Block::empty_paragraph(), origin: None });
+        d.blocks.insert(0, Entry::new(Block::empty_paragraph(), None));
         let (c, res) = type_seq(&mut d, Caret { path: TextPath::top(0), at: 0 }, "$$ ");
         assert!(res.is_some());
         assert_eq!(c, Caret { path: TextPath::top(0), at: 0 });
@@ -1517,7 +1517,7 @@ mod tests {
 
         // Code fence (```rs and ~~~) places caret inside the code block
         let mut d = Document::open("after\n");
-        d.blocks.insert(0, Entry { block: Block::empty_paragraph(), origin: None });
+        d.blocks.insert(0, Entry::new(Block::empty_paragraph(), None));
         let (c, res) = type_seq(&mut d, Caret { path: TextPath::top(0), at: 0 }, "```rs ");
         assert!(res.is_some());
         assert_eq!(c, Caret { path: TextPath::top(0), at: 0 });
@@ -1525,7 +1525,7 @@ mod tests {
         assert_eq!(d.save(), "```rs\nlet x = 1;\n```\n\nafter\n");
 
         let mut d = Document::open("after\n");
-        d.blocks.insert(0, Entry { block: Block::empty_paragraph(), origin: None });
+        d.blocks.insert(0, Entry::new(Block::empty_paragraph(), None));
         let (_, res) = type_seq(&mut d, Caret { path: TextPath::top(0), at: 0 }, "~~~ ");
         assert!(res.is_some());
         assert_eq!(d.save(), "~~~\n~~~\n\nafter\n");

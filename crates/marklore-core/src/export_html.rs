@@ -1312,7 +1312,7 @@ fn reader_parts<'a>(blocks: &'a [Block], out: &mut Vec<Part<'a>>) {
                 reader_parts(body, out);
                 out.push(Part::Close(&fold.close));
             }
-            Block::Raw { source, kind: RawKind::Html } => out.push(Part::Raw(source)),
+            Block::Raw { source, kind: RawKind::Html, .. } => out.push(Part::Raw(source)),
             Block::Quote(children) => {
                 out.push(Part::Quote);
                 reader_parts(children, out);

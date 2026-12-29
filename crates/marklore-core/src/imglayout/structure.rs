@@ -56,11 +56,11 @@ impl LayoutEdit {
 }
 
 fn entry(block: Block) -> Entry {
-    Entry { block, origin: None }
+    Entry::new(block, None)
 }
 
 fn html(source: String) -> Block {
-    Block::Raw { kind: RawKind::Html, source }
+    Block::raw(source, RawKind::Html)
 }
 
 fn columns_block(columns: &[Column]) -> Block {
@@ -71,7 +71,7 @@ fn columns_block(columns: &[Column]) -> Block {
 fn cols_in(doc: &Document, top: usize) -> Option<Vec<Column>> {
     match &doc.blocks.get(top)?.block {
         Block::Columns(_) => columns::parse(&block_text(doc, top)?),
-        Block::Raw { kind: RawKind::Html, source } => columns::parse(source),
+        Block::Raw { kind: RawKind::Html, source, .. } => columns::parse(source),
         _ => None,
     }
 }
@@ -126,7 +126,7 @@ fn with_line_block<T>(doc: &Document, at: &ImageLine, f: impl FnOnce(&Block) -> 
             return f(block);
         }
         let (col, index) = column(at)?;
-        let Block::Raw { kind: RawKind::Html, source } = &doc.blocks.get(at.block)?.block else { return None };
+        let Block::Raw { kind: RawKind::Html, source, .. } = &doc.blocks.get(at.block)?.block else { return None };
         let inner = columns::parse(source)?.get(col).and_then(|c| columns::blocks(c).into_iter().nth(index))?;
         f(&inner)
     })
@@ -655,13 +655,17 @@ pub fn set_column_shares(doc: &Document, block: usize, left: usize, shares: [f32
             next[left + 1].width = Some(s1);
             Some(LayoutEdit {
                 range: block..block + 1,
-                entries: vec![Entry { block: Block::Columns(next), origin: e.origin }],
+                entries: vec![Entry::with_id(e.id, Block::Columns(next), e.origin)],
                 selected: None,
             })
         }
-        Block::Raw { kind: RawKind::Html, source } => {
+        Block::Raw { id, kind: RawKind::Html, source } => {
             let block_source = columns::with_shares(source, left, shares)?;
-            Some(LayoutEdit { range: block..block + 1, entries: vec![entry(html(block_source))], selected: None })
+            Some(LayoutEdit {
+                range: block..block + 1,
+                entries: vec![Entry::with_id(e.id, Block::raw_with_id(id.get(), block_source, RawKind::Html), None)],
+                selected: None,
+            })
         }
         _ => None,
     }
@@ -692,7 +696,7 @@ fn patched_block(doc: &Document, patched: String) -> Option<Block> {
         return None;
     }
     let mut block = blocks.pop()?;
-    if let Block::Raw { kind: RawKind::Html, source } = &mut block {
+    if let Block::Raw { kind: RawKind::Html, source, .. } = &mut block {
         *source = patched;
     }
     Some(block)
@@ -730,7 +734,8 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
         return None;
     }
     let top = at.line.block;
-    let origin = doc.blocks.get(top)?.origin;
+    let entry_ref = doc.blocks.get(top)?;
+    let (id, origin) = (entry_ref.id, entry_ref.origin);
     let block = if let Some((col, index)) = column(&at.line) {
         let mut columns = cols_in(doc, top)?;
         let span = body_spans(columns.get(col)?)?.get(index)?.clone();
@@ -753,7 +758,7 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
     };
     Some(LayoutEdit {
         range: top..top + 1,
-        entries: vec![Entry { block, origin }],
+        entries: vec![Entry::with_id(id, block, origin)],
         selected: Some(at),
     })
 }
@@ -814,9 +819,10 @@ pub fn replace_document_line(doc: &Document, at: ImageLine, line: Line, index: O
         };
         replace_leaf(doc, &at, leaf)?
     };
+    let entry_ref = doc.blocks.get(top)?;
     Some(LayoutEdit {
         range: top..top + 1,
-        entries: vec![Entry { block, origin: doc.blocks.get(top)?.origin }],
+        entries: vec![Entry::with_id(entry_ref.id, block, entry_ref.origin)],
         selected: index.map(|index| ImagePlace { line: at, index }),
     })
 }

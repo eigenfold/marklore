@@ -2835,7 +2835,7 @@ fn snippet_inlines(block: Block) -> Option<Vec<Inline>> {
                 None => Some(summary.to_vec()),
             }
         }
-        Block::Raw { kind, source } => match marklore_core::rawview::parse(kind, &source) {
+        Block::Raw { kind, source, .. } => match marklore_core::rawview::parse(kind, &source) {
             RawView::Html(blocks) => {
                 let mut out = Vec::new();
                 html(blocks, &mut out);

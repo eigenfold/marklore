@@ -515,7 +515,7 @@ pub(crate) fn draw_columns(
         let mut below = 0.0f32;
         for (i, (child, wrap)) in blocks.iter().zip(wraps).enumerate() {
             let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
-                || matches!(child, Block::Raw { kind: RawKind::Html, source } if marklore_core::imglayout::is_html_image_line(source));
+                || matches!(child, Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source));
             let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
             let top = if i == 0 { 0.0 } else { above.max(below) };
             let ctx = DrawCtx { max_width: px(w), wrap, ..ctx };
@@ -585,9 +585,9 @@ fn draw_leaf(
             // `--pad-math-y`: 0.125 em above and below.
             host.wrap_math(path, div().w_full().py(px(n * 0.125)).child(formula))
         }
-        Block::Raw { kind: RawKind::FrontMatter, source } => host.frontmatter(path, source, style, window),
+        Block::Raw { kind: RawKind::FrontMatter, source, .. } => host.frontmatter(path, source, style, window),
         Block::Raw { kind: RawKind::IndexRun, .. } => div().into_any_element(),
-        Block::Raw { kind: RawKind::Other, source } if marklore_core::footnotes::is_footnote_def_source(source) => {
+        Block::Raw { kind: RawKind::Other, source, .. } if marklore_core::footnotes::is_footnote_def_source(source) => {
             let fn_style = TextStyle {
                 font: style.mono.clone(),
                 size: style.size * 0.85,
@@ -604,7 +604,7 @@ fn draw_leaf(
                 .child(rawdraw::render_footnote_def_text(host, path, source, fn_style));
             host.wrap_footnote_def(path, pill)
         }
-        Block::Raw { kind, source } => {
+        Block::Raw { kind, source, .. } => {
             if *kind == RawKind::Html
                 && let Some(image_align) = host.raw_texts(path, *kind, source).image_line_align()
             {
@@ -1234,7 +1234,7 @@ fn main() {}
             let outside = read_one(outside);
             assert!(!matches!(outside, Block::Raw { kind: RawKind::Html, .. }), "the {kind} outside is not HTML");
             let (texts, frame) = read_alone(&outside, &mut cx);
-            let raw = Block::Raw { kind: RawKind::Html, source: inside.into() };
+            let raw = Block::raw(inside, RawKind::Html);
             let (raw_texts, raw_frame) = read_alone(&raw, &mut cx);
             assert!(!texts.is_empty(), "the {kind} has texts");
             assert_eq!(texts.len(), raw_texts.len(), "{kind}: {texts:?} outside, {raw_texts:?} inside");
@@ -1250,7 +1250,7 @@ fn main() {}
         let quote = read_one(source);
         assert!(matches!(quote, Block::Quote(_)));
         let (_, frame) = read_alone(&quote, &mut cx);
-        let (_, raw_frame) = read_alone(&Block::Raw { kind: RawKind::Quote, source: source.into() }, &mut cx);
+        let (_, raw_frame) = read_alone(&Block::raw(source, RawKind::Quote), &mut cx);
         assert!(near(frame, raw_frame), "a quote of every kind: {frame:?} as blocks, {raw_frame:?} as raw text");
     }
 
@@ -1263,7 +1263,7 @@ fn main() {}
         let source = format!(
             "<div class=\"columns\">\n<div class=\"column\">\n\nBeside.\n\n</div>\n<div class=\"column\">\n\n{deepest}> > too deep\n\nBelow, not deep.\n\n</div>\n</div>"
         );
-        let raw = Block::Raw { kind: RawKind::Html, source };
+        let raw = Block::raw(source, RawKind::Html);
         let (texts, _) = read_alone(&raw, &mut gpui::TestAppContext::single());
         let texts: Vec<&str> = texts.iter().map(|(text, _)| text.trim_end()).collect();
         assert_eq!(texts, ["Beside.", "> > too deep", "Below, not deep."]);

@@ -175,13 +175,7 @@ impl Document {
             }
             let wrapped = wrap(self.blocks.drain(lo..hi).map(|e| e.block).collect(), kind);
             let origin = (lo + 1 == hi && origins.len() == 1).then(|| origins[0]);
-            self.blocks.insert(
-                lo,
-                Entry {
-                    block: wrapped,
-                    origin,
-                },
-            );
+            self.blocks.insert(lo, Entry::new(wrapped, origin));
             if origin.is_none() {
                 for orig in origins.into_iter().rev() {
                     self.rescue_hidden_defs(Some(orig), lo);
@@ -308,7 +302,7 @@ impl Document {
         }
         let first = blocks.start;
         let lost = blocks.clone().filter_map(|i| Some((self.blocks[i].origin?, first + 1))).collect();
-        self.blocks.splice(blocks, [Entry { block, origin: None }]);
+        self.blocks.splice(blocks, [Entry::new(block, None)]);
         self.restore_used_defs(lost, first);
         Some(TextPath::top(first))
     }
@@ -319,7 +313,7 @@ impl Document {
     /// round-trip or that would change a fenced code body.
     pub fn place_block_after(&mut self, path: &TextPath, mut block: Block) -> Option<TextPath> {
         let path = TextPath { cell: None, ..path.clone() };
-        if matches!(self.node(&path)?, Block::Raw { source, kind: RawKind::Code }
+        if matches!(self.node(&path)?, Block::Raw { source, kind: RawKind::Code, .. }
             if crate::codeblock::fence_markup(source).is_some())
         {
             return self.place_after_fence(&path, block);
@@ -334,7 +328,7 @@ impl Document {
     /// a new one going in beside `path` the same.
     fn match_container_crlf(&self, path: &TextPath, block: &mut Block) {
         if !path.steps.is_empty()
-            && let Block::Raw { source, kind: RawKind::Table } = block
+            && let Block::Raw { source, kind: RawKind::Table, .. } = block
             && let Some(slot) = self.blocks[path.block].origin.and_then(|origin| self.slots().get(origin))
         {
             *source = crate::match_crlf(slot.text.as_deref().unwrap_or_default(), source);
@@ -531,8 +525,10 @@ impl Document {
         if top_level {
             let mut code = before_closer.clone();
             code.push_str(fence.closer.map_or(fence.markup, |(line, _)| line));
-            self.blocks[path.block].block = Block::Raw { source: code, kind: RawKind::Code };
-        } else if let Block::Raw { source, kind: RawKind::Table } = &mut block {
+            if let Block::Raw { source, .. } = &mut self.blocks[path.block].block {
+                *source = code;
+            }
+        } else if let Block::Raw { source, kind: RawKind::Table, .. } = &mut block {
             // The closer's final line break can be outside the block's save range.
             match fence.closer.map(|(_, ending)| ending).filter(|ending| !ending.is_empty()) {
                 Some("\r\n") => *source = crate::match_crlf("\r\n", source),
@@ -552,7 +548,7 @@ impl Document {
         // The raw code node excludes the line ending after the closer and
         // cannot tell whether closing an open fence lost any EOF blank lines.
         let preserved = anchored && match reopened.node(&back_path) {
-            Some(Block::Raw { source, kind: RawKind::Code }) => {
+            Some(Block::Raw { source, kind: RawKind::Code, .. }) => {
                 fence_source(&saved, &fence_range(&saved, new_range), source, quote_depth).is_some_and(|back| {
                     before[original_range.start..fence.start] == saved[new_range.start..back.start]
                         && back.before_closer == before_closer.as_str()
@@ -792,10 +788,7 @@ mod tests {
         let mut doc = Document::open("## one two\n\nlast  \n");
         let path = TextPath::top(0);
         let caret = Caret { path, at: 4 };
-        let rule = Block::Raw {
-            source: "---".into(),
-            kind: RawKind::Rule,
-        };
+        let rule = Block::raw("---", RawKind::Rule);
         let inserted = doc.place_toolbar_block(&caret, rule, true).unwrap();
         assert_eq!(inserted, TextPath::top(1));
         assert_eq!(doc.save(), "## one \n\n---\n\n## two\n\nlast  \n");
@@ -854,7 +847,7 @@ mod tests {
                 let mut doc = Document::open(&"- A\n\n  B\n\n- see [](/u) here\n\n- C\n".replace('\n', eol));
                 let path = TextPath { steps: vec![Step::List(0, 0)], ..TextPath::top(0) };
                 let caret = doc.insert_text(&Caret { path, at: 1 }, "!");
-                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                let table = Block::raw("| H |\n| --- |", RawKind::Table);
                 let placed = doc.place_toolbar_block(&caret, table, split);
                 assert_eq!(placed, Some(TextPath { steps: vec![Step::List(0, 1)], ..TextPath::top(0) }));
                 let want = "- A!\n\n  | H |\n  | --- |\n\n  B\n\n- see [](/u) here\n\n- C\n";
@@ -959,7 +952,7 @@ mod tests {
 
     #[test]
     fn block_after_a_path_goes_after_it_in_its_own_container() {
-        let table = || Block::Raw { source: crate::table::NEW_TABLE.to_string(), kind: RawKind::Table };
+        let table = || Block::raw(crate::table::NEW_TABLE, RawKind::Table);
         let t = crate::table::NEW_TABLE;
         // After the whole paragraph, wherever the caret was in it.
         let mut doc = Document::open("first\n\nlast\n");
@@ -1031,14 +1024,14 @@ mod tests {
             ("```text\nsample\n```\n", TextPath::top(0)),
         ] {
             let mut doc = Document::open(src);
-            let Some(Block::Raw { source: was, kind: RawKind::Code }) = doc.node(&code).cloned() else { panic!("{src:?}: no code") };
+            let Some(Block::Raw { source: was, kind: RawKind::Code, .. }) = doc.node(&code).cloned() else { panic!("{src:?}: no code") };
             let placed = doc.place_block_after(&code, new_table()).unwrap();
             assert_eq!(placed, Document::sibling_after(&code, 1), "{src:?}");
             // The saved note reads back as the same code, then the table,
             // with one closing fence.
             let saved = doc.save();
             let back = Document::open(&saved);
-            let Some(Block::Raw { source: now, kind: RawKind::Code }) = back.node(&code) else { panic!("{src:?} -> {saved:?}: no code") };
+            let Some(Block::Raw { source: now, kind: RawKind::Code, .. }) = back.node(&code) else { panic!("{src:?} -> {saved:?}: no code") };
             assert!(now.strip_prefix(&was).is_some_and(|rest| rest.trim().chars().all(|c| c == '`' || c == '~')), "{src:?} -> {saved:?}");
             assert!(back.table_cells(&placed).is_some(), "{src:?} -> {saved:?}");
             let fences = saved.lines().filter(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~")).count();
@@ -1183,7 +1176,7 @@ mod tests {
             if reopen {
                 doc = Document::open(&doc.save());
             }
-            let earlier = Block::Raw { source: "| Earlier |\n| --- |".into(), kind: RawKind::Table };
+            let earlier = Block::raw("| Earlier |\n| --- |", RawKind::Table);
             assert_eq!(doc.place_block_after(&child(0), earlier), Some(child(1)));
 
             let saved = doc.save();
@@ -1332,7 +1325,7 @@ mod tests {
     }
 
     fn new_table() -> Block {
-        Block::Raw { source: crate::table::NEW_TABLE.to_string(), kind: RawKind::Table }
+        Block::raw(crate::table::NEW_TABLE, RawKind::Table)
     }
 
     fn assert_table_after_fence(src: &str, closed: &str) {

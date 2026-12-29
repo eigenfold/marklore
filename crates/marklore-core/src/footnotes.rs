@@ -161,7 +161,7 @@ pub(crate) fn indented_def(source: &str) -> Option<String> {
     split_def_header(source)?;
     let mut out = indent_def_lines(source, false);
     let ends_early = crate::read::parse_blocks(&out).iter().any(|b| {
-        !matches!(b, Block::Raw { kind: RawKind::Other, source } if split_def_header(source).is_some())
+        !matches!(b, Block::Raw { kind: RawKind::Other, source, .. } if split_def_header(source).is_some())
     });
     if ends_early {
         out = indent_def_lines(source, true);
@@ -258,10 +258,12 @@ fn block_affects_footnotes(block: &Block) -> bool {
         Block::Raw {
             kind: RawKind::Other,
             source,
+            ..
         } => is_footnote_def_source(source),
         Block::Raw {
             kind: RawKind::Table | RawKind::Quote | RawKind::Html,
             source,
+            ..
         } => source.contains("[^") || source.contains("^["),
         _ => false,
     }
@@ -282,6 +284,7 @@ fn has_inline_fn_in_block(block: &Block) -> bool {
         Block::Raw {
             kind: RawKind::Table | RawKind::Quote | RawKind::Html,
             source,
+            ..
         } => source.contains("^["),
         _ => false,
     }
@@ -293,7 +296,7 @@ impl FootnoteIndex {
         let mut has_any_inline = false;
         for e in &doc.blocks {
             if !has_any_def
-                && matches!(&e.block, Block::Raw { kind: RawKind::Other, source } if is_footnote_def_source(source))
+                && matches!(&e.block, Block::Raw { kind: RawKind::Other, source, .. } if is_footnote_def_source(source))
             {
                 has_any_def = true;
             }
@@ -318,6 +321,7 @@ impl FootnoteIndex {
                 if let Block::Raw {
                     kind: RawKind::Other,
                     source,
+                    ..
                 } = &entry.block
                 {
                     if let Some((label, blocks)) = parse_footnote_def(source) {
@@ -559,6 +563,7 @@ impl FootnoteIndex {
             Block::Raw {
                 kind: RawKind::Table,
                 source,
+                ..
             } => {
                 if source.contains("[^") || source.contains("^[") {
                     self.ref_blocks.insert(path.block);
@@ -583,6 +588,7 @@ impl FootnoteIndex {
             Block::Raw {
                 kind: RawKind::Quote,
                 source,
+                ..
             } => {
                 if source.contains("[^") || source.contains("^[") {
                     self.ref_blocks.insert(path.block);
@@ -600,6 +606,7 @@ impl FootnoteIndex {
             Block::Raw {
                 kind: RawKind::Html,
                 source,
+                ..
             } => {
                 if source.contains("[^") || source.contains("^[") {
                     self.ref_blocks.insert(path.block);
@@ -778,7 +785,7 @@ fn collect_used_numbers_in_block(block: &Block, used: &mut HashSet<usize>) {
                 }
             }
         }
-        Block::Raw { kind: RawKind::Other, source } => {
+        Block::Raw { kind: RawKind::Other, source, .. } => {
             if let Some((label, _)) = split_def_header(source)
                 && label.bytes().all(|b| b.is_ascii_digit())
                 && let Ok(n) = label.parse::<usize>()
@@ -787,7 +794,7 @@ fn collect_used_numbers_in_block(block: &Block, used: &mut HashSet<usize>) {
                 used.insert(n);
             }
         }
-        Block::Raw { kind: RawKind::Table | RawKind::Quote | RawKind::Html, source } => {
+        Block::Raw { kind: RawKind::Table | RawKind::Quote | RawKind::Html, source, .. } => {
             collect_numeric_footnote_labels(source, used);
         }
         _ => {}
@@ -854,10 +861,10 @@ pub fn insert_footnote(doc: &mut Document, caret: &crate::edit::Caret) -> Option
     );
     flat.splice(at, at, &piece);
     doc.set_flat(path, &flat);
-    doc.blocks.push(crate::doc::Entry {
-        block: Block::Raw { source: format!("[^{n}]: "), kind: RawKind::Other },
-        origin: None,
-    });
+    doc.blocks.push(crate::doc::Entry::new(
+        Block::raw(format!("[^{n}]: "), RawKind::Other),
+        None,
+    ));
     Some((n, doc.blocks.len() - 1))
 }
 
@@ -1150,7 +1157,7 @@ mod tests {
             assert!(
                 matches!(
                     idx.entries[4].blocks.first(),
-                    Some(Block::Raw { kind: RawKind::Code, source }) if source.contains("indented_code();")
+                    Some(Block::Raw { kind: RawKind::Code, source, .. }) if source.contains("indented_code();")
                 ),
                 "expected indented code block, got {:?}",
                 idx.entries[4].blocks

@@ -2167,7 +2167,7 @@ pub(crate) fn try_diagram_step(
             let path = nth_diagram_path(ed, arg)?;
             let snap = shot_diagram_copy(Some(ent.entity_id()), &path)
                 .ok_or_else(|| "diagram toolbar not painted".to_string())?;
-            let explicit = crate::diagram_view::inline_zoom(ent.entity_id(), &path);
+            let explicit = ed.doc.node(&path).and_then(marklore_core::Block::id).and_then(|id| crate::diagram_view::inline_zoom(ent.entity_id(), id));
             let hscroll_key = format!("diagram:{:?}:{path:?}", ent.entity_id());
             let hs_str = match crate::rawdraw::hscroll::snapshot(&hscroll_key) {
                 Some(h) if h.shown => format!("hscroll=shown({:.1}/{:.1})", h.offset_x, h.max_x),

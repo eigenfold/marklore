@@ -245,7 +245,7 @@ fn hidden_defs(source: &str, origin: &Block) -> Vec<Definition> {
     // A definition with its own block can be deleted or renamed in the editor.
     let mut editable = Vec::new();
     crate::slug::walk_block::<()>(origin, 0, |_, block, _| {
-        if let Block::Raw { source, kind: RawKind::Other | RawKind::Quote } = block {
+        if let Block::Raw { source, kind: RawKind::Other | RawKind::Quote, .. } = block {
             editable.extend(definitions(source));
         }
         None
@@ -425,7 +425,7 @@ fn collect_used_in_block(
                 }
             }
         }
-        Block::Raw { source, kind: RawKind::Table | RawKind::Quote | RawKind::Other | RawKind::IndexRun }
+        Block::Raw { source, kind: RawKind::Table | RawKind::Quote | RawKind::Other | RawKind::IndexRun, .. }
             if in_html_container && source.contains('[') =>
         {
             collect_used_from_md(defs, source, used);

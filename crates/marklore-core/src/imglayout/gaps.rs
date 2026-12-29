@@ -112,7 +112,7 @@ fn take(doc: &mut Document, gap: &Gap) -> Option<Entry> {
         Some(fold) => {
             let children = body(doc, fold)?;
             let block = (gap.index + 1 < children.len()).then(|| children.remove(gap.index + 1))?;
-            Some(Entry { block, origin: None })
+            Some(Entry::new(block, None))
         }
     }
 }
@@ -143,7 +143,17 @@ pub fn move_to_gap(
     // The image, and what stays of its line.
     let (moved, rest) = if alone {
         let origin = origin.filter(|_| gap.fold.is_none());
-        (Entry { block: doc.node(&from.line)?.clone(), origin }, None)
+        let id = if from.line.steps.is_empty() {
+            doc.blocks[from.line.block].id
+        } else {
+            crate::model::BlockId::new()
+        };
+        let block = if from.line.steps.is_empty() {
+            doc.node(&from.line)?.clone()
+        } else {
+            doc.node(&from.line)?.clone_fresh()
+        };
+        (Entry::with_id(id, block, origin), None)
     } else {
         let rest = if from.line.steps.is_empty() {
             line.images.remove(from.index);
