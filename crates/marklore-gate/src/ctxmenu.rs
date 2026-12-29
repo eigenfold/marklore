@@ -3940,6 +3940,7 @@ mod tests {
         s.rich_edit = true;
         s.edit_split = true;
         s.formula_edit = crate::settings::FormulaEditMode::Popover;
+        s.link_preview = crate::settings::LinkPreviewMode::Hover;
         crate::settings::set(s);
 
         let mut note = String::from(
@@ -4044,8 +4045,7 @@ mod tests {
             });
             vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, gpui::Modifiers::default());
             vcx.simulate_mouse_move(link_pos, None, gpui::Modifiers::default());
-            vcx.simulate_modifiers_change(gpui::Modifiers { control: true, ..Default::default() });
-            vcx.executor().advance_clock(crate::tooltip::CTRL_DELAY);
+            vcx.executor().advance_clock(crate::tooltip::DEFAULT_DELAY);
             vcx.run_until_parked();
             vcx.update(|w, cx| ed.update(cx, |e, cx| {
                 assert!(e.link_hover.is_visible(), "{entry:?}/link_tooltip: setup");
@@ -4053,7 +4053,6 @@ mod tests {
                 assert_cleared(e, cx, &format!("{entry:?}/link_tooltip"));
                 e.close_ctx_menu(false, w, cx);
             }));
-            vcx.simulate_modifiers_change(gpui::Modifiers::default());
 
             // 3. color_picker
             vcx.update(|w, cx| ed.update(cx, |e, cx| {
@@ -4317,8 +4316,9 @@ mod tests {
         let (inside, outside) = vcx.update(|_, cx| {
             let e = ed.read(cx);
             let b = e.link_box_bounds().expect("link box painted");
-            let (p1b, _) = &e.painted[&TextPath::top(1)];
-            let outside = point(p1b.left() + px(8.0), p1b.center().y);
+            let (p0b, _) = &e.painted[&p0];
+            let outside = point(p0b.left() + px(8.0), b.bottom() + px(80.0));
+            assert!(e.list.viewport_bounds().contains(&outside), "outside point lies on the page");
             assert!(!b.contains(&outside), "outside point misses link box");
             (b.center(), outside)
         });
