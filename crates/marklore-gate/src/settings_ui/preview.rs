@@ -178,6 +178,8 @@ struct PreviewSample {
     footnotes: Arc<FootnoteIndex>,
     formulas: Formulas,
     prose_blocks: Vec<usize>,
+    /// Every table of the note, then the code. The first table is a narrow one:
+    /// it lies in the corner whole, and its width shows.
     table_blocks: Vec<usize>,
     code_blocks: Vec<usize>,
     table_block_ix: Option<usize>,
@@ -411,10 +413,11 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
     let doc = Document::open(&note_src);
     let footnotes = Arc::new(FootnoteIndex::build(&doc));
 
-    let table_ix = doc
-        .blocks
-        .iter()
-        .position(|e| matches!(e.block, Block::Raw { kind: RawKind::Table, .. }));
+    let tables: Vec<usize> = (0..doc.blocks.len())
+        .filter(|&i| matches!(doc.blocks[i].block, Block::Raw { kind: RawKind::Table, .. }))
+        .collect();
+    // The picture of the note starts at the section of the last table, the one with pictures.
+    let table_ix = tables.last().copied();
     let heading_ix = table_ix.and_then(|ti| {
         (0..ti)
             .rev()
@@ -438,9 +441,9 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
         footnotes,
         formulas: Formulas::default(),
         prose_blocks: [heading_ix, para_ix, table_ix, code_ix].into_iter().flatten().collect(),
-        table_blocks: [table_ix, code_ix].into_iter().flatten().collect(),
+        table_blocks: tables.iter().copied().chain(code_ix).collect(),
         code_blocks: code_ix.into_iter().collect(),
-        table_block_ix: table_ix,
+        table_block_ix: tables.first().copied(),
         code_block_ix: code_ix,
         active_heading: heading_ix.map(TextPath::top),
         tree_rows,
@@ -1515,18 +1518,23 @@ mod tests {
                         assert!(near(col, expected), "{ui_lang:?} {wide}: {col} vs {expected}");
                         widths.push(col);
 
-                        // The button is pressed in as in the real window.
+                        // The button is pressed in as in the real window. A rounded ground is
+                        // painted in several pieces, none of them outside the button.
                         let button = bounds("settings-preview-width", vcx);
                         let ground = icons::topbar_look(Icon::Width, true).1;
                         assert!(ground.is_some());
                         let pressed = vcx.update(|w, _| {
                             let sf = w.scale_factor();
-                            w.painted_quads().into_iter().any(|q| {
-                                q.background.as_solid() == ground
-                                    && near(q.bounds.origin.x.as_f32() / sf, button.left().into())
-                                    && near(q.bounds.origin.y.as_f32() / sf, button.top().into())
-                                    && near(q.bounds.size.width.as_f32() / sf, button.size.width.into())
-                            })
+                            w.painted_quads()
+                                .into_iter()
+                                .filter(|q| q.background.as_solid() == ground)
+                                .map(|q| q.bounds.map(|v| px(v.as_f32() / sf)))
+                                .filter(|b| button.contains(&b.center()))
+                                .reduce(|a, b| a.union(&b))
+                                .is_some_and(|all| {
+                                    near(all.size.width.into(), button.size.width.into())
+                                        && near(all.size.height.into(), button.size.height.into())
+                                })
                         });
                         assert_eq!(pressed, wide, "{ui_lang:?}");
                     }
@@ -1664,6 +1672,23 @@ mod tests {
                 let cell = &texts[&head];
                 assert_eq!(cell.lay.flat.text, sample.doc.flat(&head).unwrap().text);
                 assert!(cell.bounds.intersects(&cell.mask), "the table is out of view");
+
+                // The table is narrower than the corner, so its width is a thing one sees.
+                for ui_lang in [Lang::Zh, Lang::En] {
+                    set_lang(ui_lang);
+                    let second = TextPath {
+                        cell: Some((0, 1)),
+                        ..TextPath::top(sample_for(ui_lang).table_block_ix.unwrap())
+                    };
+                    let at = [TableWidth::Auto, TableWidth::Full].map(|width| {
+                        change(&shell, vcx, |s| s.table_width = width);
+                        let texts = self::texts(vcx);
+                        let cell = &texts[&second];
+                        assert!(cell.bounds.right() <= cell.mask.right(), "{ui_lang:?} {width:?}: cut off");
+                        cell.bounds.left()
+                    });
+                    assert!(at[1] > at[0] + px(20.0), "{ui_lang:?}: {at:?}");
+                }
             });
         }
 

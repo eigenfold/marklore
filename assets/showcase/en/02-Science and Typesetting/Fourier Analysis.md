@@ -14,6 +14,12 @@ $$
 \hat{f}(\omega) = \int_{-\infty}^{\infty} f(t) e^{-i \omega t} \, dt \tag{1}
 $$
 
+| Symbol | Meaning |
+|---|---|
+| $t$ | Time |
+| $\omega$ | Angular frequency |
+| $\hat{f}(\omega)$ | Spectrum |
+
 The inverse transform takes the spectrum back to the signal in time, $f(t) = \frac{1}{2\pi} \int_{-\infty}^{\infty} \hat{f}(\omega) e^{i\omega t}\, d\omega$. For derivations over several steps, use `\begin{align}…\end{align}` to line up the equals signs, and `\tag` with `<a id>` to give key equations a place you can link to:
 
 <a id="eq-parseval"></a>
