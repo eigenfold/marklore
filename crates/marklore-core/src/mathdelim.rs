@@ -519,22 +519,6 @@ fn is_thematic_break(raw: &str) -> bool {
     count >= 3
 }
 
-fn is_setext_underline(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let lead = bytes.iter().take(4).take_while(|&&b| b == b' ').count();
-    if lead > 3 {
-        return false;
-    }
-    let Some(&marker) = bytes.get(lead).filter(|&&b| matches!(b, b'=' | b'-')) else {
-        return false;
-    };
-    let mut k = lead;
-    while k < bytes.len() && bytes[k] == marker {
-        k += 1;
-    }
-    k > lead && bytes[k..].iter().all(|&b| matches!(b, b' ' | b'\t'))
-}
-
 fn scan_link_title_lines(
     src: &str,
     lines: &[LineInfo],
@@ -1283,7 +1267,7 @@ fn scan_math_inner(src: &str, export_mode: bool) -> Vec<ScannedSpan> {
             continue;
         }
 
-        if is_thematic_break(q_raw) || (in_paragraph && q_depth == para_quote_depth && is_setext_underline(q_raw)) {
+        if is_thematic_break(q_raw) || (in_paragraph && q_depth == para_quote_depth && crate::preview_scan::is_setext_underline(q_raw)) {
             flush_inline(&mut inline_region_start, line.start, &mut out);
             in_paragraph = false;
             i += 1;

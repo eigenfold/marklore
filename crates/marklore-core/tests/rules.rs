@@ -1179,3 +1179,37 @@ fn footnote_order() {
         }
     }
 }
+
+#[test]
+fn utf16_offsets() {
+    use marklore_core::{preview_scan, utf16};
+    let table = include_str!("fixtures/rules/utf16-offsets.tsv");
+    for row in rows(table) {
+        let [case, kind, text, in_a, in_b, out_a, out_b] = row[..] else {
+            panic!("{row:?}");
+        };
+        let a: usize = in_a.parse().unwrap();
+        let b: usize = in_b.parse().unwrap();
+        let wa: usize = out_a.parse().unwrap();
+        let wb: usize = out_b.parse().unwrap();
+        match kind {
+            "to16" => assert_eq!(utf16::byte_to_utf16(text, a), wa, "{case}"),
+            "from16" => {
+                assert_eq!(utf16::utf16_to_byte(text, a), wa, "{case}");
+                assert_eq!(backlinks::line_col_byte(text, 1, a + 1), wa, "{case} backlinks");
+                assert_eq!(
+                    preview_scan::LineStarts::new(text).line_col_byte(text, 1, a + 1),
+                    Some(wa),
+                    "{case} preview_scan"
+                );
+            }
+            "rfrom16" => {
+                let got = utf16::range_from_utf16(text, a..b);
+                assert_eq!(got, wa..wb, "{case}");
+                let _ = &text[got];
+            }
+            "rto16" => assert_eq!(utf16::range_to_utf16(text, a..b), wa..wb, "{case}"),
+            other => panic!("unknown kind {other} in {case}"),
+        }
+    }
+}

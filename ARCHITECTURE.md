@@ -4,7 +4,7 @@ Rules for code in this repository, checked by `bash scripts/arch-check.sh` (base
 
 ## Map
 
-- `crates/marklore-core`: notes, Markdown model and writer, library tree, links and backlinks, tree operations (`treeops.rs`), properties, export. No UI.
+- `crates/marklore-core`: notes, Markdown model and writer, library tree, links and backlinks, tree operations (`treeops.rs`), UTF-16 offset conversion (`utf16.rs`), properties, export. No UI.
 - `crates/marklore-index`: search index. `crates/marklore-ai`: AI store, MCP server, proposals and marks. `crates/marklore-math`: formula helpers. No UI.
 - `crates/marklore-gate`: the GPUI app (shell, editor, panes, dialogs, settings, script runner for tests).
 - `vendor/`: patched third-party code (GPUI fork, diagram compiler); changes listed in `vendor/PATCHES.md`.
@@ -75,6 +75,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 - A confirmed tree rewrite that changes an open note's file (a move or rename of it or a folder above it, a rewrite of the note, including a folder index rewritten by a sidebar create or trash or an index edit, edited or not; an index create, recycle or restore at or above it, reported as `IndexWritten::changed` even when the index tab closed) makes that note forget its saved identity through `Editor::forget_saved_identity`, so a later save never compares against a stale one.
 - Shell owns the tabs, the layout and the tree write queue (`TreeWriteQueue`).
 - The lists, quotes, folds, columns, formulas and footnotes of a note are drawn in one place, `render_block` (`blockdraw.rs`), for the editor, previews and the review; what differs between them goes through `BlockHost`. (checked: arch-check `block-render` finds a function elsewhere that builds elements for several of these kinds)
+- UTF-16 byte/code-unit conversions live in `marklore_core::utf16`; multi-line `Buffer` IME state, ranges, candidate bounds, and commit/cancel live in `bufime.rs` (`BufIme`, owned by `SourceView`, `MathInput`, and `TemplateInput`).
 
 ### Write path
 

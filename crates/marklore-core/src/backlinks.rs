@@ -1072,18 +1072,8 @@ pub fn line_col_byte(text: &str, line: usize, col: usize) -> usize {
     let Some((range, _)) = crate::properties::line_ranges(text).nth(line.max(1) - 1) else {
         return text.len();
     };
-    let at = range.start;
-    let row = &text[range];
-    let mut units = 0usize;
-    let mut off = 0usize;
-    for ch in row.chars() {
-        if units + 1 >= col.max(1) {
-            break;
-        }
-        units += ch.len_utf16();
-        off += ch.len_utf8();
-    }
-    at + off
+    let start = range.start;
+    start + crate::utf16::utf16_to_byte(&text[range], col.saturating_sub(1))
 }
 
 /// Where a 1-based `(line, col)` source position is in the note as it is read.

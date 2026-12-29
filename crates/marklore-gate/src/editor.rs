@@ -1511,17 +1511,9 @@ pub(crate) fn is_one_formula(flat: &Flat, range: &Range<usize>) -> bool {
     range.end == flat.next(range.start) && matches!(flat.atom_at(range.start), Some(Inline::Math { .. }))
 }
 
-pub(crate) fn clamp_char_boundary(text: &str, mut at: usize) -> usize {
-    at = at.min(text.len());
-    while at > 0 && !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
-}
-
 pub(crate) fn sanitize_caret(doc: &Document, mut caret: Caret) -> Caret {
     if let Some(flat) = doc.flat(&caret.path) {
-        caret.at = clamp_char_boundary(&flat.text, caret.at);
+        caret.at = flat.text.floor_char_boundary(caret.at);
         return caret;
     }
     if doc.node(&caret.path).is_some() {
@@ -1534,7 +1526,7 @@ pub(crate) fn sanitize_caret(doc: &Document, mut caret: Caret) -> Caret {
 
 fn resolve_reloaded_caret(doc: &Document, prev: &Caret) -> Caret {
     if let Some(f) = doc.flat(&prev.path) {
-        Caret { path: prev.path.clone(), at: clamp_char_boundary(&f.text, prev.at) }
+        Caret { path: prev.path.clone(), at: f.text.floor_char_boundary(prev.at) }
     } else {
         Caret { path: doc.first_text_path().unwrap_or(TextPath::top(0)), at: 0 }
     }
@@ -1543,7 +1535,7 @@ fn resolve_reloaded_caret(doc: &Document, prev: &Caret) -> Caret {
 fn resolve_nav_caret(doc: &Document, anchor: &crate::history::NavAnchor) -> Option<Caret> {
     let p = anchor.caret_path.as_ref()?;
     let f = doc.flat(p)?;
-    Some(Caret { path: p.clone(), at: clamp_char_boundary(&f.text, anchor.caret_at) })
+    Some(Caret { path: p.clone(), at: f.text.floor_char_boundary(anchor.caret_at) })
 }
 
 fn clamp_scroll_offset(block: usize, offset_y: f32, item_count: usize) -> Option<gpui::ListOffset> {
@@ -3371,25 +3363,14 @@ mod outline_jump_tests {
     }
 
     #[test]
-    fn clamp_char_boundary_and_to_utf16_handle_cjk_and_emoji() {
+    fn byte_to_utf16_handles_cjk_and_emoji() {
+        use marklore_core::utf16::byte_to_utf16;
         let cjk = "中文"; // 3-byte chars: 0..3, 3..6
-        assert_eq!(clamp_char_boundary(cjk, 0), 0);
-        assert_eq!(clamp_char_boundary(cjk, 1), 0);
-        assert_eq!(clamp_char_boundary(cjk, 2), 0);
-        assert_eq!(clamp_char_boundary(cjk, 3), 3);
-        assert_eq!(clamp_char_boundary(cjk, 4), 3);
-        assert_eq!(clamp_char_boundary(cjk, 5), 3);
-        assert_eq!(clamp_char_boundary(cjk, 99), 6);
-        assert_eq!(Editor::to_utf16(cjk, 4), 1);
+        assert_eq!(byte_to_utf16(cjk, 4), 1);
 
         let emoji = "a🎉b"; // 'a' 0..1, '🎉' 1..5 (2 UTF-16 units), 'b' 5..6
-        assert_eq!(clamp_char_boundary(emoji, 1), 1);
-        assert_eq!(clamp_char_boundary(emoji, 2), 1);
-        assert_eq!(clamp_char_boundary(emoji, 3), 1);
-        assert_eq!(clamp_char_boundary(emoji, 4), 1);
-        assert_eq!(clamp_char_boundary(emoji, 5), 5);
-        assert_eq!(Editor::to_utf16(emoji, 4), 1);
-        assert_eq!(Editor::to_utf16(emoji, 5), 3);
+        assert_eq!(byte_to_utf16(emoji, 4), 1);
+        assert_eq!(byte_to_utf16(emoji, 5), 3);
     }
 
     #[test]

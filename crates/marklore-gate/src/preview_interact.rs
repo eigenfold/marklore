@@ -166,18 +166,6 @@ impl PreviewSelection {
     }
 }
 
-fn clamp_char_boundary(s: &str, mut ix: usize, ceil: bool) -> usize {
-    ix = ix.min(s.len());
-    while ix > 0 && ix < s.len() && !s.is_char_boundary(ix) {
-        if ceil {
-            ix += 1;
-        } else {
-            ix -= 1;
-        }
-    }
-    ix
-}
-
 /// The texts of block `b` in reading order: those of its property card as far as it is
 /// unfolded, each with whether it begins a line, and the places of the body.
 fn block_texts(doc: &Document, b: usize, unfolded: bool, more_open: bool) -> Vec<(TextPath, bool)> {
@@ -209,8 +197,8 @@ pub(super) fn extract_selected_text(
             }
             let Some(flat) = doc.flat(&path) else { continue };
             let Some(r) = sel.range_for(&path, flat.text.len()) else { continue };
-            let lo = clamp_char_boundary(&flat.text, r.start, false);
-            let hi = clamp_char_boundary(&flat.text, r.end, true);
+            let lo = flat.text.floor_char_boundary(r.start);
+            let hi = flat.text.ceil_char_boundary(r.end);
             if lo >= hi {
                 continue;
             }

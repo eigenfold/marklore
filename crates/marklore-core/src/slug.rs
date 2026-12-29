@@ -308,27 +308,8 @@ pub(crate) fn open_body_doc(body: &str) -> Document {
     }
 }
 
-fn strip_one_nested_marker(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
-    if let Some(r) = trimmed.strip_prefix('>') {
-        return Some(r.strip_prefix(' ').unwrap_or(r));
-    }
-    if let Some(r) = trimmed.strip_prefix(['-', '*', '+']).filter(|r| r.starts_with([' ', '\t'])) {
-        return Some(&r[1..]);
-    }
-    trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .filter(|&n| (1..=9).contains(&n))
-        .and_then(|n| trimmed[n..].strip_prefix(['.', ')']))
-        .filter(|r| r.starts_with([' ', '\t']))
-        .map(|r| &r[1..])
-}
-
 fn strip_nested_markers(mut line: &str) -> &str {
-    while let Some(next) = strip_one_nested_marker(line) {
+    while let Some((_, next)) = crate::preview_scan::strip_container_marker(line) {
         line = next;
     }
     line.trim_start_matches([' ', '\t'])
@@ -356,16 +337,15 @@ fn find_nested_heading_byte(block_text: &str, from: usize, level: u8) -> Option<
             fence = Some((ch, flen));
             continue;
         }
-        let hashes = inner.bytes().take_while(|&b| b == b'#').count();
-        if hashes == level as usize
-            && inner.get(hashes..).is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t']))
+        if crate::preview_scan::parse_atx_heading(inner).is_some()
+            && inner.bytes().take_while(|&b| b == b'#').count() == level as usize
         {
             return Some((at, end));
         }
         if !inner.is_empty() && (level == 1 || level == 2) && i + 1 < lines.len() {
-            let next_inner = strip_nested_markers(lines[i + 1].1).trim_end();
-            let ch = if level == 1 { b'=' } else { b'-' };
-            if !next_inner.is_empty() && next_inner.bytes().all(|b| b == ch) {
+            let next_inner = strip_nested_markers(lines[i + 1].1);
+            let ch = if level == 1 { '=' } else { '-' };
+            if next_inner.starts_with(ch) && crate::preview_scan::is_setext_underline(next_inner) {
                 return Some((at, lines[i + 1].2));
             }
         }

@@ -4,44 +4,9 @@
 
 use std::ops::Range;
 
+use marklore_core::utf16::{byte_to_utf16, clamp_range, range_from_utf16};
+
 use super::FindInputEvent;
-
-pub(super) fn clamp_char_boundary(text: &str, mut o: usize) -> usize {
-    o = o.min(text.len());
-    while o > 0 && !text.is_char_boundary(o) {
-        o -= 1;
-    }
-    o
-}
-
-pub(super) fn clamp_range(text: &str, r: Range<usize>) -> Range<usize> {
-    let a = clamp_char_boundary(text, r.start);
-    let b = clamp_char_boundary(text, r.end).max(a);
-    a..b
-}
-
-pub(super) fn to16(text: &str, o: usize) -> usize {
-    text[..clamp_char_boundary(text, o)].encode_utf16().count()
-}
-
-pub(super) fn from16(text: &str, o16: usize) -> usize {
-    let mut n = 0;
-    for (i, ch) in text.char_indices() {
-        if n >= o16 {
-            return i;
-        }
-        n += ch.len_utf16();
-    }
-    text.len()
-}
-
-pub(super) fn range16(text: &str, r: &Range<usize>) -> Range<usize> {
-    to16(text, r.start)..to16(text, r.end)
-}
-
-pub(super) fn range8(text: &str, r: &Range<usize>) -> Range<usize> {
-    from16(text, r.start)..from16(text, r.end)
-}
 
 pub(crate) fn committed_input_text<'a>(
     text: &'a str,
@@ -102,7 +67,7 @@ pub(crate) fn ime_replace_commit(
     let r = clamp_range(
         text,
         range16
-            .map(|r| range8(text, &r))
+            .map(|r| range_from_utf16(text, r))
             .or_else(|| marked.clone())
             .unwrap_or_else(|| sel.clone()),
     );
@@ -128,7 +93,7 @@ pub(crate) fn ime_replace_and_mark(
     let r = clamp_range(
         text,
         range16
-            .map(|r| range8(text, &r))
+            .map(|r| range_from_utf16(text, r))
             .or_else(|| marked.clone())
             .unwrap_or_else(|| sel.clone()),
     );
@@ -137,8 +102,8 @@ pub(crate) fn ime_replace_and_mark(
     *marked = (!clean.is_empty()).then(|| r.start..r.start + clean.len());
     *sel = new_sel16
         .map(|ns| {
-            let base16 = to16(text, r.start);
-            from16(text, base16 + ns.start)..from16(text, base16 + ns.end)
+            let base16 = byte_to_utf16(text, r.start);
+            range_from_utf16(text, base16.saturating_add(ns.start)..base16.saturating_add(ns.end))
         })
         .unwrap_or(r.start + clean.len()..r.start + clean.len());
     *reversed = false;

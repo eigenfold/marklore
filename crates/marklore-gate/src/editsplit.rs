@@ -18,7 +18,7 @@ use gpui::{
 use marklore_core::edit::{ATOM, Caret, Flat, Step, TextPath};
 pub use marklore_core::srcmap::block_source_ranges;
 use marklore_core::srcmap::{
-    LocatedBlockKind, MappedNonText, ceil_char_boundary, floor_char_boundary, map_block, table_cell_source_ranges,
+    LocatedBlockKind, MappedNonText, map_block, table_cell_source_ranges,
 };
 use marklore_core::{Block, Document, Inline};
 
@@ -229,8 +229,8 @@ pub fn source_range_to_preview_location_with_ranges(
     if ranges.is_empty() || doc.blocks.is_empty() {
         return None;
     }
-    let start = floor_char_boundary(source_text, src_range.start);
-    let end = ceil_char_boundary(source_text, src_range.end.max(start));
+    let start = source_text.floor_char_boundary(src_range.start);
+    let end = source_text.ceil_char_boundary(src_range.end.max(start));
     let block_ix = ranges
         .partition_point(|r| r.start <= start)
         .saturating_sub(1)
@@ -392,13 +392,13 @@ fn map_to_source(
     if let Some(nt) = non_text.iter().find(|n| &n.path == path) {
         return Some((nt.source_range.clone(), false));
     }
-    let start = floor_char_boundary(source_text, ranges[path.block].start);
+    let start = source_text.floor_char_boundary(ranges[path.block].start);
     Some((start..start, false))
 }
 
 fn trimmed_source_span(source_text: &str, r: Range<usize>) -> Range<usize> {
-    let r0 = floor_char_boundary(source_text, r.start);
-    let r1 = ceil_char_boundary(source_text, r.end.max(r0));
+    let r0 = source_text.floor_char_boundary(r.start);
+    let r1 = source_text.ceil_char_boundary(r.end.max(r0));
     let slice = &source_text[r0..r1];
     let lead = slice.len() - slice.trim_start().len();
     let trail = slice.len() - slice.trim_end().len();
@@ -591,8 +591,8 @@ pub fn preview_point_to_source_range_with_ranges(
         && let Some(r) = ranges.get(table_path.block)
         && let Some((rows, cols)) = ed.doc.table_cells(&table_path)
     {
-        let r0 = floor_char_boundary(source_text, r.start);
-        let r1 = ceil_char_boundary(source_text, r.end.max(r0));
+        let r0 = source_text.floor_char_boundary(r.start);
+        let r1 = source_text.ceil_char_boundary(r.end.max(r0));
         let block_src = &source_text[r0..r1];
         if let Some((_, _, sr)) = table_cell_source_ranges(block_src, r0, rows, cols)
             .into_iter()
