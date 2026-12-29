@@ -105,6 +105,21 @@ pub(crate) fn anchor_mark(size: f32) -> gpui::Div {
     div().flex_none().text_size(px(size)).opacity(0.75).child("◇")
 }
 
+/// The backlink count pill on an outline row, scaled by `scale`.
+pub(crate) fn count_badge(count: usize, ui: crate::shell_style::UiScale, scale: f32) -> gpui::Div {
+    let p = crate::theme::palette();
+    div()
+        .flex_none()
+        .px(px(crate::shell_style::space::S1 * scale))
+        .rounded(px(crate::shell_style::radius::PILL * scale))
+        .bg(p.backlink_badge_bg)
+        .text_color(p.backlink_badge_fg)
+        .text_size(px(ui.xs.size * scale))
+        .line_height(px(ui.xs.line_height * scale))
+        .font_features(crate::shell_style::tabular_nums())
+        .child(count.to_string())
+}
+
 /// The colour of a row's text; `nested` is [`is_nested`] of the whole list.
 pub(crate) fn row_ink(item: &OutlineItem, current: bool, nested: bool) -> gpui::Hsla {
     let p = crate::theme::palette();
@@ -611,20 +626,7 @@ impl Render for OutlineView {
                                                 .child(item.label.clone()),
                                         }),
                                 )
-                                .when(item.count > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .px(px(crate::shell_style::space::S1))
-                                            .rounded(px(crate::shell_style::radius::PILL))
-                                            .bg(p.backlink_badge_bg)
-                                            .text_color(p.backlink_badge_fg)
-                                            .text_size(px(ui.xs.size))
-                                            .line_height(px(ui.xs.line_height))
-                                            .font_features(crate::shell_style::tabular_nums())
-                                            .child(item.count.to_string()),
-                                    )
-                                });
+                                .when(item.count > 0, |d| d.child(count_badge(item.count, ui, 1.0)));
                             let idle = if is_current || is_focused_row {
                                 p.hover
                             } else {

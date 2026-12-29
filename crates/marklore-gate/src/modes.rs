@@ -1933,6 +1933,16 @@ pub(crate) fn visible_modes_for(is_diff: bool, is_gen: bool, show_source: bool) 
 
 pub(crate) const SEGMENT_MIN: f32 = 48.0;
 
+/// Idle colours of a mode-switch segment: text colour, and ground when `on`
+/// (unless an animated indicator pill paints the ground).
+pub(crate) fn segment_look(on: bool, animated_pill: bool) -> (gpui::Hsla, Option<gpui::Hsla>) {
+    let p = crate::theme::palette();
+    (
+        if on { p.accent } else { p.muted },
+        (on && !animated_pill).then_some(p.hover),
+    )
+}
+
 /// The segments of the mode switch for `(is_diff, is_gen, show_source)` at `ui`,
 /// each with its width: the label between its paddings, and never less than `SEGMENT_MIN`.
 pub(crate) fn mode_switch_segments(
@@ -1990,6 +2000,7 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: 
         let label = m.label();
         #[cfg(feature = "shot")]
         crate::script::i18n::record_chrome(&format!("mode:{}", m.name()), label);
+        let (ink, ground) = segment_look(on, animate);
         div()
             .id(("mode-switch", m as usize))
             .h_full()
@@ -2001,8 +2012,8 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: 
             .text_size(px(sm.size))
             .line_height(px(sm.line_height))
             .font_weight(sm.weight)
-            .text_color(if on { p.accent } else { p.muted })
-            .when(on && !animate, |d| d.bg(p.hover))
+            .text_color(ink)
+            .when_some(ground, |d, ground| d.bg(ground))
             .when(!on, |d| d.cursor_pointer().hover(move |s| s.text_color(p.ink)).active(move |s| s.bg(p.pressed)))
             .tooltip(crate::tooltip::Tooltip::text(m.tip()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -816,7 +816,7 @@ fn index_target(href: &str) -> Option<String> {
     }
 }
 
-fn order(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
+pub fn order_entries(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
     entries.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| name_order(&a.name, &b.name)));
     let Some((name, text)) = index else { return };
     let positions: HashMap<_, _> = entries.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
@@ -1307,7 +1307,7 @@ fn list_with_diffs_and_extras_with_meta(
             entries.push(entry);
         }
     }
-    order(&mut entries, index.as_ref().map(|(n,s)| (n.as_str(), s.as_str())));
+    order_entries(&mut entries, index.as_ref().map(|(n,s)| (n.as_str(), s.as_str())));
     extra_notes.sort_by(|a, b| name_order(&a.name, &b.name));
     Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
 }
@@ -1331,7 +1331,7 @@ mod tests {
     #[test]
     fn plain_folder_order_is_folders_first_and_numeric() {
         let mut rows = vec![entry("a10.md", false), entry("b", true), entry("a2.md", false)];
-        order(&mut rows, None);
+        order_entries(&mut rows, None);
         assert_eq!(rows.iter().map(|e| &*e.name).collect::<Vec<_>>(), ["b", "a2.md", "a10.md"]);
         assert!(hidden(".private") && hidden("node_modules") && note(Path::new("A.MD")));
         assert!(resolve(Path::new("."), Path::new("../outside")).is_err());
@@ -1340,7 +1340,7 @@ mod tests {
     #[test]
     fn index_orders_each_child_once_and_preserves_nesting() {
         let mut rows = vec![entry("other", true), entry("SUMMARY.md", false), entry("A 1.md", false), entry("B.md", false)];
-        order(&mut rows, Some(("SUMMARY.md", "- [B](b.md)\n  - [A](A%201.md)\n- [duplicate](B.md)\n- [external](../other)\n")));
+        order_entries(&mut rows, Some(("SUMMARY.md", "- [B](b.md)\n  - [A](A%201.md)\n- [duplicate](B.md)\n- [external](../other)\n")));
         assert_eq!(rows.iter().map(|e| (&*e.name,e.depth)).collect::<Vec<_>>(),
             [("SUMMARY.md",0),("B.md",0),("A 1.md",1),("other",0)]);
     }

@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, CursorStyle, Entity, MouseButton, Window, canvas, container_query, div, px};
-use marklore_core::breadcrumb::{BreadcrumbData, ChildInput, FolderInput, IndexEntry, RootInput, SegmentKind};
+use marklore_core::breadcrumb::{BreadcrumbData, ChildInput, FolderInput, RootInput, SegmentKind};
 use marklore_core::doc::Document;
 use marklore_core::edit::TextPath;
 use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::i18n::{Lang, lang, t};
 use marklore_core::model::{Block, RawKind};
+use marklore_core::outline::OutlineItem;
 use marklore_core::showcase::{SHOWCASE_ROOT_INDEX, ShowcaseLang};
 
 use crate::blockdraw::{DrawCtx, render_block};
@@ -20,7 +21,7 @@ use crate::icons::{self, Icon};
 use crate::images::{ImageContext, ImageStore};
 use crate::linkpreview::PreviewHost;
 use crate::modes::Mode;
-use crate::settings::{ColumnWidth, LayoutChange, Settings, wide_column_in};
+use crate::settings::{ColumnWidth, LayoutChange, OutlineAnchorsMode, Settings, wide_column_in};
 use crate::shell_style::{
     UiScale, breadcrumb, layout, outline, radius, sidebar, space, tabs, ui_font, ui_scale_for,
 };
@@ -64,6 +65,8 @@ pub(super) struct SettingsPicture {
     page: PageId,
     target: ReadingPreviewTarget,
     #[cfg(all(test, feature = "shot"))]
+    show_image_table: bool,
+    #[cfg(all(test, feature = "shot"))]
     draws: usize,
 }
 
@@ -75,6 +78,8 @@ impl SettingsPicture {
             style,
             page,
             target: ReadingPreviewTarget::default(),
+            #[cfg(all(test, feature = "shot"))]
+            show_image_table: false,
             #[cfg(all(test, feature = "shot"))]
             draws: 0,
         }
@@ -88,12 +93,27 @@ impl SettingsPicture {
 
     pub(super) fn show_text(&mut self, cx: &mut Context<Self>) {
         self.target = ReadingPreviewTarget::default();
+        #[cfg(all(test, feature = "shot"))]
+        {
+            self.show_image_table = false;
+        }
         cx.notify();
     }
 
     /// The settings changed, in a note's layout by `change`: shows what that acts on.
     pub(super) fn show_change(&mut self, change: LayoutChange, cx: &mut Context<Self>) {
         self.target = ReadingPreviewTarget::for_change(change).unwrap_or(self.target);
+        #[cfg(all(test, feature = "shot"))]
+        {
+            self.show_image_table = false;
+        }
+        cx.notify();
+    }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(super) fn show_image_table_for_test(&mut self, cx: &mut Context<Self>) {
+        self.target = ReadingPreviewTarget::Table;
+        self.show_image_table = true;
         cx.notify();
     }
 
@@ -114,6 +134,10 @@ impl Render for SettingsPicture {
         let painted = self.images.clone();
         let style = self.style.clone();
         let (page, target) = (self.page, self.target);
+        #[cfg(all(test, feature = "shot"))]
+        let show_image_table = self.show_image_table;
+        #[cfg(not(all(test, feature = "shot")))]
+        let show_image_table = false;
         div()
             .relative()
             .w_full()
@@ -135,7 +159,7 @@ impl Render for SettingsPicture {
                     let virtual_w = column_width_virtual_w(&narrow);
                     render_scaled_window(&sample, &narrow, &style, &images, pic_w, virtual_w, window, cx)
                 } else {
-                    render_corner(&sample, target, &style, &images, pic_w, window)
+                    render_corner(&sample, target, show_image_table, &style, &images, pic_w, window)
                 }
             }))
             .child(
@@ -167,6 +191,7 @@ impl Render for SettingsPicture {
 struct TreeRowSample {
     depth: usize,
     label: String,
+    directory: bool,
     /// Whether the entries under it are shown; `None` for a row without an arrow.
     open: Option<bool>,
     active: bool,
@@ -176,20 +201,32 @@ struct PreviewSample {
     note_rel: String,
     doc: Document,
     footnotes: Arc<FootnoteIndex>,
+    width_table_doc: Document,
+    width_table_footnotes: Arc<FootnoteIndex>,
     formulas: Formulas,
     prose_blocks: Vec<usize>,
-    /// Every table of the note, then the code. The first table is a narrow one:
-    /// it lies in the corner whole, and its width shows.
-    table_blocks: Vec<usize>,
     code_blocks: Vec<usize>,
-    table_block_ix: Option<usize>,
+    image_table_ix: Option<usize>,
     code_block_ix: Option<usize>,
     /// The heading the picture starts at.
     active_heading: Option<TextPath>,
+    /// Outlines precomputed per [`OutlineAnchorsMode::ALL`] with showcase backlink counts and math labels.
+    outlines: [Rc<Vec<OutlineItem>>; 3],
     tree_rows: Vec<TreeRowSample>,
     breadcrumb: Option<BreadcrumbData>,
     /// The tabs of the sample note and of a second note in its folder.
     tab_names: [String; 2],
+}
+
+impl PreviewSample {
+    fn outline(&self, mode: OutlineAnchorsMode) -> &[OutlineItem] {
+        let ix = match mode {
+            OutlineAnchorsMode::Off => 0,
+            OutlineAnchorsMode::Referenced => 1,
+            OutlineAnchorsMode::All => 2,
+        };
+        &self.outlines[ix]
+    }
 }
 
 thread_local! {
@@ -203,16 +240,25 @@ pub(super) fn has_preview(page: PageId) -> bool {
     )
 }
 
+/// Height of the settings page header above the scrolling rows.
+pub(super) fn pane_header_height(searching: bool, show_picture: bool, ui: UiScale) -> f32 {
+    if searching {
+        return 0.0;
+    }
+    let title = space::S5 + ui.md.line_height + space::S2;
+    if show_picture {
+        title + layout::SETTINGS_PREVIEW_H + space::S3
+    } else {
+        title
+    }
+}
+
 /// Whether a dialog `inner_h` high inside its border has as much room for the
 /// rows as the picture above them takes.
 pub(super) fn preview_fits(inner_h: f32, ui: UiScale) -> bool {
     let pic_h = layout::SETTINGS_PREVIEW_H;
-    let header_chrome = ui.settings_header_h
-        + space::S5
-        + ui.md.line_height
-        + space::S2
-        + space::S3;
-    inner_h - header_chrome - pic_h >= pic_h
+    let header_chrome = ui.settings_header_h + pane_header_height(false, true, ui);
+    inner_h - header_chrome >= pic_h
 }
 
 pub(super) fn column_width_virtual_w(s: &Settings) -> f32 {
@@ -243,20 +289,123 @@ fn heading_title(text: &str) -> Option<String> {
     marklore_core::treeops::leading_heading(text).map(|h| h.title)
 }
 
-fn entry_depth(entries: &[IndexEntry], mut ix: usize) -> usize {
-    let mut depth = 0usize;
-    while let Some(entry) = entries.get(ix) {
-        if entry.parent < 0 {
-            break;
-        }
-        let parent_ix = entry.parent as usize;
-        if parent_ix >= ix {
-            break;
-        }
-        depth += 1;
-        ix = parent_ix;
+/// Short two-column table narrower than the corner at every supported body size (up to `BODY_SIZE_MAX`).
+fn width_table_source(sl: ShowcaseLang) -> &'static str {
+    match sl {
+        ShowcaseLang::Zh => "| 符号 | 含义 |\n|---|---|\n| $t$ | 时间 |\n| $\\omega$ | 频率 |\n", // i18n-ignore
+        ShowcaseLang::En => "| Sym | Val |\n|---|---|\n| $t$ | s |\n| $f$ | Hz |\n",
     }
-    depth
+}
+
+fn ordered_folder_entries(folder: &FolderInput) -> Vec<marklore_core::library::Entry> {
+    let mut entries: Vec<marklore_core::library::Entry> = folder
+        .children
+        .iter()
+        .map(|c| marklore_core::library::Entry {
+            path: c.path.clone(),
+            name: c.name.clone(),
+            label: c.title.clone().unwrap_or_else(|| c.name.clone()),
+            directory: c.directory,
+            depth: 0,
+            excerpt: None,
+            page_count: None,
+        })
+        .collect();
+    let index = folder
+        .index_name
+        .as_deref()
+        .zip(folder.index_text.as_deref())
+        .filter(|(name, _)| entries.iter().any(|e| e.name.eq_ignore_ascii_case(name)));
+    marklore_core::library::order_entries(&mut entries, index);
+    entries
+}
+
+fn build_tree_rows(chain: &[FolderInput; 2], active_note: &Path) -> Vec<TreeRowSample> {
+    let title_of = |folder: &FolderInput| folder.title.clone().unwrap_or_else(|| folder.name.clone());
+    let root_entries = ordered_folder_entries(&chain[0]);
+    let folder_entries = ordered_folder_entries(&chain[1]);
+    let mut tree_rows = vec![TreeRowSample {
+        depth: 0,
+        label: title_of(&chain[0]),
+        directory: true,
+        open: Some(true),
+        active: false,
+    }];
+    let push_entries = |out: &mut Vec<TreeRowSample>,
+                        entries: &[marklore_core::library::Entry],
+                        base_depth: usize,
+                        expanded_folder: Option<&Path>| {
+        for (ix, entry) in entries.iter().enumerate() {
+            if !entry.directory && marklore_core::treeops::is_index_name(&entry.name) {
+                continue;
+            }
+            let next_depth = entries.get(ix + 1).map(|next| next.depth);
+            let has_pages = !entry.directory && crate::indexrow::has_pages(entry.depth, next_depth);
+            let is_active_folder = entry.directory
+                && expanded_folder.is_some_and(|p| marklore_core::backlinks::same_path(&entry.path, p));
+            let open = crate::indexrow::entry_expandable(entry.directory, has_pages)
+                .then_some(!entry.directory || is_active_folder);
+            out.push(TreeRowSample {
+                depth: base_depth + entry.depth,
+                label: entry.label.clone(),
+                directory: entry.directory,
+                open,
+                active: marklore_core::backlinks::same_path(&entry.path, active_note),
+            });
+            if is_active_folder {
+                for (cix, child) in folder_entries.iter().enumerate() {
+                    if !child.directory && marklore_core::treeops::is_index_name(&child.name) {
+                        continue;
+                    }
+                    let cnext = folder_entries.get(cix + 1).map(|next| next.depth);
+                    let chas_pages = !child.directory && crate::indexrow::has_pages(child.depth, cnext);
+                    out.push(TreeRowSample {
+                        depth: base_depth + entry.depth + 1 + child.depth,
+                        label: child.label.clone(),
+                        directory: child.directory,
+                        open: crate::indexrow::entry_expandable(child.directory, chas_pages)
+                            .then_some(!child.directory),
+                        active: marklore_core::backlinks::same_path(&child.path, active_note),
+                    });
+                }
+            }
+        }
+    };
+    push_entries(&mut tree_rows, &root_entries, 1, Some(&chain[1].path));
+    tree_rows
+}
+
+fn build_outlines(
+    sl: ShowcaseLang,
+    assets: &[(&str, &[u8])],
+    note_rel: &str,
+    doc: &Document,
+) -> [Rc<Vec<OutlineItem>>; 3] {
+    let mut store = marklore_index::store::Store::default();
+    let loaded: Vec<marklore_index::store::Loaded> = assets
+        .iter()
+        .filter(|(rel, _)| marklore_core::library::is_note_path(Path::new(rel)))
+        .filter_map(|(rel, bytes)| {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let path = marklore_index::paths::resolve(&[sl.folder_name(), rel]);
+            let note = marklore_index::store::Note::from_disk_text(&path, 0.0, text);
+            Some(marklore_index::store::Loaded::Put(note.key.clone(), Arc::new(note)))
+        })
+        .collect();
+    store.apply(loaded);
+    let note_resolved = marklore_index::paths::resolve(&[sl.folder_name(), note_rel]);
+    let incoming = crate::backlinks::store_backlinks(&store, Path::new(&note_resolved));
+    let targets =
+        crate::backlinks::resolve_backlink_targets(&crate::links::AnchorLookup::new(doc), &incoming);
+    let block_counts: HashMap<usize, usize> = targets.iter().map(|t| (t.block_ix, t.own_count)).collect();
+    OutlineAnchorsMode::ALL.map(|mode| {
+        let raw = Rc::new(marklore_core::outline::extract_outline_with_anchors(
+            doc,
+            mode.to_core(),
+            &block_counts,
+        ));
+        crate::outline::resolve_outline_math_labels(&raw)
+    })
 }
 
 /// The folder and the name of the sample note.
@@ -344,48 +493,14 @@ fn sample_folder(base: &Path, assets: &[(&str, &[u8])], folder: &str) -> FolderI
 fn build_sample(sl: ShowcaseLang) -> PreviewSample {
     let assets = sl.assets();
     let (folder, note_name) = sample_note(sl);
+    let note_rel = format!("{folder}/{note_name}");
     let note_src = note_with_pictures(assets, folder, note_name);
 
     let base = Path::new(sl.folder_name());
     let chain = [sample_folder(base, assets, ""), sample_folder(base, assets, folder)];
-    let title_of = |folder: &FolderInput| folder.title.clone().unwrap_or_else(|| folder.name.clone());
-    let entries_of = |folder: &FolderInput| {
-        marklore_core::breadcrumb::parse_folder_index(folder.index_text.as_deref().unwrap_or(""))
-    };
-    let folder_title = title_of(&chain[1]);
+    let note_path = chain[1].path.join(note_name);
     let note_title = heading_title(&note_src).unwrap_or_default();
-    let folder_entries = entries_of(&chain[1]);
-
-    let mut tree_rows = vec![TreeRowSample {
-        depth: 0,
-        label: title_of(&chain[0]),
-        open: Some(true),
-        active: false,
-    }];
-    let arrow = |directory: bool, has_pages: bool, open: bool| {
-        crate::indexrow::entry_expandable(directory, has_pages).then_some(open)
-    };
-    for entry in entries_of(&chain[0]) {
-        let is_active_folder = entry.text == folder_title;
-        tree_rows.push(TreeRowSample {
-            depth: 1,
-            open: arrow(entry.href.ends_with(SHOWCASE_ROOT_INDEX), false, is_active_folder),
-            label: entry.text,
-            active: false,
-        });
-        if is_active_folder {
-            for (ix, child) in folder_entries.iter().enumerate() {
-                let depth = entry_depth(&folder_entries, ix);
-                let next = (ix + 1 < folder_entries.len()).then(|| entry_depth(&folder_entries, ix + 1));
-                tree_rows.push(TreeRowSample {
-                    depth: 2 + depth,
-                    label: child.text.clone(),
-                    open: arrow(false, crate::indexrow::has_pages(depth, next), true),
-                    active: child.text == note_title,
-                });
-            }
-        }
-    }
+    let tree_rows = build_tree_rows(&chain, &note_path);
 
     let second_note = chain[1]
         .children
@@ -403,7 +518,7 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
     };
     let breadcrumb = marklore_core::breadcrumb::build_breadcrumb(
         SegmentKind::Note,
-        &chain[1].path.join(note_name),
+        &note_path,
         Some(&note_title),
         None,
         &[root],
@@ -412,22 +527,25 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
 
     let doc = Document::open(&note_src);
     let footnotes = Arc::new(FootnoteIndex::build(&doc));
+    let width_table_doc = Document::open(width_table_source(sl));
+    let width_table_footnotes = Arc::new(FootnoteIndex::build(&width_table_doc));
+    let outlines = build_outlines(sl, assets, &note_rel, &doc);
 
     let tables: Vec<usize> = (0..doc.blocks.len())
         .filter(|&i| matches!(doc.blocks[i].block, Block::Raw { kind: RawKind::Table, .. }))
         .collect();
     // The picture of the note starts at the section of the last table, the one with pictures.
-    let table_ix = tables.last().copied();
-    let heading_ix = table_ix.and_then(|ti| {
+    let image_table_ix = tables.last().copied();
+    let heading_ix = image_table_ix.and_then(|ti| {
         (0..ti)
             .rev()
             .find(|&i| matches!(doc.blocks[i].block, Block::Heading { .. }))
     });
-    let para_ix = match (heading_ix, table_ix) {
+    let para_ix = match (heading_ix, image_table_ix) {
         (Some(hi), Some(ti)) => (hi + 1..ti).find(|&i| matches!(doc.blocks[i].block, Block::Paragraph(_))),
         _ => None,
     };
-    let code_start = table_ix.map_or(0, |ti| ti + 1);
+    let code_start = image_table_ix.map_or(0, |ti| ti + 1);
     let code_ix = (code_start..doc.blocks.len()).find(|&i| {
         matches!(doc.blocks[i].block, Block::Raw { kind: RawKind::Code, .. })
             && doc
@@ -436,16 +554,18 @@ fn build_sample(sl: ShowcaseLang) -> PreviewSample {
     });
 
     PreviewSample {
-        note_rel: format!("{folder}/{note_name}"),
+        note_rel,
         doc,
         footnotes,
+        width_table_doc,
+        width_table_footnotes,
         formulas: Formulas::default(),
-        prose_blocks: [heading_ix, para_ix, table_ix, code_ix].into_iter().flatten().collect(),
-        table_blocks: tables.iter().copied().chain(code_ix).collect(),
+        prose_blocks: [heading_ix, para_ix, image_table_ix, code_ix].into_iter().flatten().collect(),
         code_blocks: code_ix.into_iter().collect(),
-        table_block_ix: tables.first().copied(),
+        image_table_ix,
         code_block_ix: code_ix,
         active_heading: heading_ix.map(TextPath::top),
+        outlines,
         tree_rows,
         breadcrumb,
         tab_names,
@@ -469,36 +589,40 @@ fn sample_for(ui_lang: Lang) -> Rc<PreviewSample> {
     })
 }
 
-fn render_note_blocks(
-    sample: &PreviewSample,
+fn render_blocks(
+    doc: &Document,
+    footnotes: &Arc<FootnoteIndex>,
+    formulas: &Formulas,
+    note_rel: &str,
     indices: &[usize],
     style: &TextStyle,
     images: &Entity<ImageStore>,
     col_w: f32,
+    selector_for: impl Fn(usize) -> Option<&'static str>,
     window: &mut Window,
 ) -> AnyElement {
     let ed_weak = gpui::WeakEntity::<Editor>::new_invalid();
-    let note_path = Path::new(&sample.note_rel);
+    let note_path = Path::new(note_rel);
     let blocks: Vec<&Block> = indices
         .iter()
-        .filter_map(|&ix| sample.doc.blocks.get(ix).map(|e| &e.block))
+        .filter_map(|&ix| doc.blocks.get(ix).map(|e| &e.block))
         .collect();
     let places = crate::sections::places(&blocks, f32::from(style.size));
 
     let mut col = div().w_full().flex().flex_col();
     for (slot, &block_ix) in indices.iter().enumerate() {
-        let Some(entry) = sample.doc.blocks.get(block_ix) else {
+        let Some(entry) = doc.blocks.get(block_ix) else {
             continue;
         };
         let images =
             ImageContext::for_note(images.clone(), note_path.into(), None, block_ix, layout::SETTINGS_PREVIEW_H);
         let host = PreviewHost::new(
-            &sample.doc,
-            &sample.formulas,
+            doc,
+            formulas,
             note_path,
             &ed_weak,
             Some(&images),
-            Some(&sample.footnotes),
+            Some(footnotes),
         );
         let ctx = DrawCtx {
             style,
@@ -507,17 +631,45 @@ fn render_note_blocks(
             room: None,
         };
         let el = render_block(&host, &entry.block, &TextPath::top(block_ix), ctx, window);
-        let is_table = Some(block_ix) == sample.table_block_ix;
-        let is_code = Some(block_ix) == sample.code_block_ix;
+        let sel = selector_for(block_ix);
         let row = div()
             .w_full()
             .pt(px(places[slot].space_above))
-            .when(is_table, |d| d.debug_selector(|| "settings-preview-table".into()))
-            .when(is_code, |d| d.debug_selector(|| "settings-preview-code".into()))
+            .when_some(sel, |d, sel| d.debug_selector(move || sel.into()))
             .child(el);
         col = col.child(row);
     }
     col.into_any_element()
+}
+
+fn render_note_blocks(
+    sample: &PreviewSample,
+    indices: &[usize],
+    style: &TextStyle,
+    images: &Entity<ImageStore>,
+    col_w: f32,
+    window: &mut Window,
+) -> AnyElement {
+    render_blocks(
+        &sample.doc,
+        &sample.footnotes,
+        &sample.formulas,
+        &sample.note_rel,
+        indices,
+        style,
+        images,
+        col_w,
+        |block_ix| {
+            if Some(block_ix) == sample.image_table_ix {
+                Some("settings-preview-image-table")
+            } else if Some(block_ix) == sample.code_block_ix {
+                Some("settings-preview-code")
+            } else {
+                None
+            }
+        },
+        window,
+    )
 }
 
 fn render_scaled_window(
@@ -558,6 +710,7 @@ fn render_scaled_window(
 
     let tab_item = |name: &str, active: bool| {
         let name = name.to_string();
+        let look = crate::tabs::tab_look(active, active, false);
         div()
             .w(sc(tabs::BASIS))
             .min_w(sc(tabs::min_width(active, virtual_w)))
@@ -566,12 +719,12 @@ fn render_scaled_window(
             .rounded(sc(tabs::RADIUS))
             .overflow_hidden()
             .border_1()
-            .border_color(if active { p.line } else { p.ink.opacity(0.) })
-            .bg(if active { p.tab_active } else { p.tab_inactive })
-            .text_color(if active { p.ink } else { p.muted })
+            .border_color(look.border)
+            .bg(look.bg)
+            .text_color(look.ink)
             .text_size(sc(ui.sm.size))
             .line_height(sc(ui.sm.line_height))
-            .font_weight(if active { tabs::ACTIVE_WEIGHT } else { tabs::LABEL_WEIGHT })
+            .font_weight(look.weight)
             .child(container_query(move |size, _, _| {
                 let width = f32::from(size.width) / k;
                 let narrow = width <= tabs::NARROW;
@@ -619,6 +772,7 @@ fn render_scaled_window(
         .children(modes.into_iter().zip(widths).map(|(m, seg_w)| {
             let on = m == Mode::Read;
             let is_source = m == Mode::Source;
+            let (ink, ground) = crate::modes::segment_look(on, false);
             div()
                 .h_full()
                 .w(sc(seg_w))
@@ -629,8 +783,8 @@ fn render_scaled_window(
                 .text_size(sc(ui.sm.size))
                 .line_height(sc(ui.sm.line_height))
                 .font_weight(ui.sm.weight)
-                .text_color(if on { p.accent } else { p.muted })
-                .when(on, |d| d.bg(p.hover))
+                .text_color(ink)
+                .when_some(ground, |d, ground| d.bg(ground))
                 .when(is_source, |d| d.debug_selector(|| "settings-preview-mode-source".into()))
                 .child(m.label())
         }));
@@ -731,7 +885,7 @@ fn render_scaled_window(
                     .children(crate::shell_style::header_pieces(title)),
             )
     };
-    let row_label = |label: String, ink: gpui::Hsla| {
+    let row_label = |label: String, ink: gpui::Hsla, line_h: f32| {
         div()
             .flex_1()
             .min_w_0()
@@ -739,7 +893,7 @@ fn render_scaled_window(
             .whitespace_nowrap()
             .text_ellipsis()
             .text_size(sc(ui.sm.size))
-            .line_height(sc(ui.sm.line_height))
+            .line_height(sc(line_h))
             .font_weight(sidebar::ROW_WEIGHT)
             .text_color(ink)
             .child(label)
@@ -773,13 +927,14 @@ fn render_scaled_window(
             let mut list = div().flex_1().min_h_0().w_full().overflow_hidden().flex().flex_col();
             for row in &sample.tree_rows {
                 let chevron = row.open.map(|open| if open { Icon::ChevronDown } else { Icon::ChevronRight });
+                let (row_h, row_lh, right_pad) = crate::tree::row_dimensions(ui, row.directory, false);
                 list = list.child(
                     div()
                         .w_full()
-                        .h(sc(ui.row_h))
+                        .h(sc(row_h))
                         .flex_none()
                         .pl(sc(crate::indexrow::indent_px(row.depth) + sidebar::ROW_LEFT))
-                        .pr(sc(sidebar::NOTE_RIGHT))
+                        .pr(sc(right_pad))
                         .rounded(sc(sidebar::RADIUS))
                         .flex()
                         .items_center()
@@ -796,7 +951,11 @@ fn render_scaled_window(
                                     d.child(icons::icon(ic, sidebar::ARROW_SIZE * k, p.muted))
                                 }),
                         )
-                        .child(row_label(row.label.clone(), if row.active { p.accent } else { p.ink })),
+                        .child(row_label(
+                            row.label.clone(),
+                            if row.active { p.accent } else { p.ink },
+                            row_lh,
+                        )),
                 );
             }
             dock = dock.child(
@@ -807,16 +966,12 @@ fn render_scaled_window(
         }
 
         if side.outline {
-            let items = marklore_core::outline::extract_outline_with_anchors(
-                &sample.doc,
-                s.outline_anchors.to_core(),
-                &HashMap::new(),
-            );
-            let nested = crate::outline::is_nested(&items);
+            let items = sample.outline(s.outline_anchors);
+            let nested = crate::outline::is_nested(items);
             let mut list = div().flex_1().min_h_0().w_full().overflow_hidden().flex().flex_col();
             for item in items {
                 let active = !item.is_anchor && Some(&item.path) == sample.active_heading.as_ref();
-                let ink = crate::outline::row_ink(&item, active, nested);
+                let ink = crate::outline::row_ink(item, active, nested);
                 let indent = crate::indexrow::indent_steps_px(
                     item.depth,
                     outline::INDENT_BASE,
@@ -833,12 +988,23 @@ fn render_scaled_window(
                         .rounded(sc(sidebar::RADIUS))
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(sc(space::S1))
                         .when(active, |d| d.bg(p.hover))
-                        .when(item.is_anchor, |d| {
-                            d.child(crate::outline::anchor_mark(ui.xs.size * k).text_color(ink))
-                        })
-                        .child(row_label(item.label, ink)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(sc(space::S1))
+                                .overflow_hidden()
+                                .when(item.is_anchor, |d| {
+                                    d.child(crate::outline::anchor_mark(ui.xs.size * k).text_color(ink))
+                                })
+                                .child(row_label(item.label.clone(), ink, ui.sm.line_height)),
+                        )
+                        .when(item.count > 0, |d| d.child(crate::outline::count_badge(item.count, ui, k))),
                 );
             }
             dock = dock.child(
@@ -968,18 +1134,39 @@ fn render_scaled_window(
 fn render_corner(
     sample: &PreviewSample,
     target: ReadingPreviewTarget,
+    show_image_table: bool,
     style: &TextStyle,
     images: &Entity<ImageStore>,
     pic_w: f32,
     window: &mut Window,
 ) -> AnyElement {
     let p = crate::theme::palette();
-    let indices = match target {
-        ReadingPreviewTarget::Code => &sample.code_blocks,
-        ReadingPreviewTarget::Table => &sample.table_blocks,
-        ReadingPreviewTarget::Prose | ReadingPreviewTarget::ColumnWidth => &sample.prose_blocks,
-    };
     let col_w = (pic_w - 2.0 * space::S4).max(layout::NOTE_MIN_COL_W);
+    let body = if show_image_table {
+        let indices: Vec<usize> = sample.image_table_ix.into_iter().collect();
+        render_note_blocks(sample, &indices, style, images, col_w, window)
+    } else if target == ReadingPreviewTarget::Table {
+        render_blocks(
+            &sample.width_table_doc,
+            &sample.width_table_footnotes,
+            &sample.formulas,
+            &sample.note_rel,
+            &[0],
+            style,
+            images,
+            col_w,
+            |_| Some("settings-preview-width-table"),
+            window,
+        )
+    } else {
+        let indices = match target {
+            ReadingPreviewTarget::Code => &sample.code_blocks,
+            ReadingPreviewTarget::Prose | ReadingPreviewTarget::Table | ReadingPreviewTarget::ColumnWidth => {
+                &sample.prose_blocks
+            }
+        };
+        render_note_blocks(sample, indices, style, images, col_w, window)
+    };
     div()
         .debug_selector(|| "settings-preview-corner".into())
         .size_full()
@@ -989,7 +1176,7 @@ fn render_corner(
         .pt(px(space::S3))
         .flex()
         .flex_col()
-        .child(render_note_blocks(sample, indices, style, images, col_w, window))
+        .child(body)
         .into_any_element()
 }
 
@@ -1152,10 +1339,34 @@ mod tests {
             assert!(!source.is_empty(), "{} is not shipped", sample.note_rel);
             assert_eq!(outline_labels(&sample.doc), outline_labels(&Document::open(source)));
             let block = |ix: Option<usize>| &sample.doc.blocks[ix.expect("a block")].block;
-            assert!(matches!(block(sample.table_block_ix), Block::Raw { kind: RawKind::Table, .. }));
+            assert!(matches!(sample.width_table_doc.blocks[0].block, Block::Raw { kind: RawKind::Table, .. }));
+            assert!(matches!(block(sample.image_table_ix), Block::Raw { kind: RawKind::Table, .. }));
             assert!(matches!(block(sample.code_block_ix), Block::Raw { kind: RawKind::Code, .. }));
             assert_eq!(sample.active_heading, sample.prose_blocks.first().map(|&ix| TextPath::top(ix)));
             assert!(matches!(block(sample.prose_blocks.first().copied()), Block::Heading { .. }));
+
+            // Precomputed outlines carry showcase formula backlink counts and resolved math labels.
+            let off = sample.outline(OutlineAnchorsMode::Off);
+            let referenced = sample.outline(OutlineAnchorsMode::Referenced);
+            let all = sample.outline(OutlineAnchorsMode::All);
+            assert!(off.iter().all(|item| !item.is_anchor));
+            assert_ne!(referenced.len(), off.len(), "{ui_lang:?}: referenced must list formula anchors");
+            assert!(all.len() >= referenced.len(), "{ui_lang:?}");
+            for id in ["eq-ft", "eq-parseval"] {
+                let item = referenced
+                    .iter()
+                    .find(|it| it.is_anchor && it.id == id)
+                    .unwrap_or_else(|| panic!("{ui_lang:?}: missing referenced anchor {id}"));
+                assert!(item.count >= 1, "{ui_lang:?} {id}: {item:?}");
+                assert_ne!(item.label, item.id, "{ui_lang:?} {id}: unresolved math label");
+                assert!(item.anchor_math.is_none(), "{ui_lang:?} {id}: raw math left unresolved");
+            }
+            for item in all {
+                assert!(item.anchor_math.is_none(), "{ui_lang:?}: unresolved anchor_math in {item:?}");
+                if item.id == "eq-ft" || item.id == "eq-parseval" {
+                    assert!(item.count >= 1 && item.label != item.id, "{ui_lang:?}: {item:?}");
+                }
+            }
 
             // The tree: every entry has an arrow just when something lies under it.
             let root_title = title_at(SHOWCASE_ROOT_INDEX);
@@ -1199,6 +1410,100 @@ mod tests {
             titles.push((root_title, folder_title, note_title));
         }
         assert!(titles[0].0 != titles[1].0 && titles[0].1 != titles[1].1 && titles[0].2 != titles[1].2, "{titles:?}");
+    }
+
+    #[test]
+    fn tree_rows_follow_index_order_and_paths_even_with_alias_links() {
+        let root_path = Path::new("lib");
+        let dir1 = root_path.join("01-other");
+        let dir2 = root_path.join("02-target");
+        let active_note = dir2.join("target.md");
+        let sub_note = dir2.join("sub.md");
+        let sub_index = "- [Alias Target](target.md)\n  - [Alias Sub](sub.md)\n".to_string();
+        let root_index = "- [Alias Second](02-target/_目录.md)\n- [Alias First](01-other/_目录.md)\n".to_string();
+        let chain = [
+            FolderInput {
+                name: "lib".into(),
+                path: root_path.to_path_buf(),
+                title: Some("Root".into()),
+                index_name: Some(SHOWCASE_ROOT_INDEX.into()),
+                index_text: Some(root_index),
+                children: vec![
+                    ChildInput {
+                        name: SHOWCASE_ROOT_INDEX.into(),
+                        path: root_path.join(SHOWCASE_ROOT_INDEX),
+                        directory: false,
+                        title: Some("Root".into()),
+                        index_name: None,
+                        index_text: None,
+                    },
+                    ChildInput {
+                        name: "01-other".into(),
+                        path: dir1.clone(),
+                        directory: true,
+                        title: Some("Other Folder".into()),
+                        index_name: Some(SHOWCASE_ROOT_INDEX.into()),
+                        index_text: Some("# Other Folder\n".into()),
+                    },
+                    ChildInput {
+                        name: "02-target".into(),
+                        path: dir2.clone(),
+                        directory: true,
+                        title: Some("Real Folder".into()),
+                        index_name: Some(SHOWCASE_ROOT_INDEX.into()),
+                        index_text: Some(sub_index.clone()),
+                    },
+                ],
+            },
+            FolderInput {
+                name: "02-target".into(),
+                path: dir2.clone(),
+                title: Some("Real Folder".into()),
+                index_name: Some(SHOWCASE_ROOT_INDEX.into()),
+                index_text: Some(sub_index),
+                children: vec![
+                    ChildInput {
+                        name: SHOWCASE_ROOT_INDEX.into(),
+                        path: dir2.join(SHOWCASE_ROOT_INDEX),
+                        directory: false,
+                        title: Some("Real Folder".into()),
+                        index_name: None,
+                        index_text: None,
+                    },
+                    ChildInput {
+                        name: "target.md".into(),
+                        path: active_note.clone(),
+                        directory: false,
+                        title: Some("Real Target".into()),
+                        index_name: None,
+                        index_text: None,
+                    },
+                    ChildInput {
+                        name: "sub.md".into(),
+                        path: sub_note,
+                        directory: false,
+                        title: Some("Real Sub".into()),
+                        index_name: None,
+                        index_text: None,
+                    },
+                ],
+            },
+        ];
+        let rows = build_tree_rows(&chain, &active_note);
+        let summary: Vec<_> = rows
+            .iter()
+            .map(|r| (r.depth, r.label.as_str(), r.directory, r.open, r.active))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (0, "Root", true, Some(true), false),
+                (1, "Real Folder", true, Some(true), false),
+                (2, "Real Target", false, Some(true), true),
+                (3, "Real Sub", false, None, false),
+                (1, "Other Folder", true, Some(false), false),
+            ]
+        );
     }
 
     #[test]
@@ -1252,6 +1557,8 @@ mod tests {
     mod drawn {
         use super::*;
         use crate::blockdraw::painted::{self, PaintedText};
+        use crate::settings::{BODY_SIZE_DEFAULT, BODY_SIZE_MAX, BODY_SIZE_MIN};
+        use crate::settings_ui::PendingFocus;
         use crate::settings_ui::focus::{FocusTarget, apply_focus_target};
         use crate::shell::Shell;
         use crate::shell_style::elevation;
@@ -1346,6 +1653,9 @@ mod tests {
             if vcx.debug_bounds("settings-preview-window").is_some() {
                 return ReadingPreviewTarget::ColumnWidth;
             }
+            if vcx.debug_bounds("settings-preview-width-table").is_some() {
+                return ReadingPreviewTarget::Table;
+            }
             let corner = bounds("settings-preview-corner", vcx);
             let (first, _) = texts
                 .iter()
@@ -1354,9 +1664,7 @@ mod tests {
                 .expect("a text in the corner");
             let sample = sample_for(lang());
             let first = Some(first.block);
-            if first == sample.table_block_ix {
-                ReadingPreviewTarget::Table
-            } else if first == sample.code_block_ix {
+            if first == sample.code_block_ix {
                 ReadingPreviewTarget::Code
             } else {
                 assert_eq!(first, sample.prose_blocks.first().copied());
@@ -1521,12 +1829,14 @@ mod tests {
                         // The button is pressed in as in the real window. A rounded ground is
                         // painted in several pieces, none of them outside the button.
                         let button = bounds("settings-preview-width", vcx);
+                        let topbar = bounds("settings-preview-topbar", vcx);
                         let ground = icons::topbar_look(Icon::Width, true).1;
                         assert!(ground.is_some());
-                        let pressed = vcx.update(|w, _| {
+                        let (pressed, diag) = vcx.update(|w, _| {
                             let sf = w.scale_factor();
-                            w.painted_quads()
-                                .into_iter()
+                            let quads = w.painted_quads();
+                            let pressed = quads
+                                .iter()
                                 .filter(|q| q.background.as_solid() == ground)
                                 .map(|q| q.bounds.map(|v| px(v.as_f32() / sf)))
                                 .filter(|b| button.contains(&b.center()))
@@ -1534,9 +1844,39 @@ mod tests {
                                 .is_some_and(|all| {
                                     near(all.size.width.into(), button.size.width.into())
                                         && near(all.size.height.into(), button.size.height.into())
-                                })
+                                });
+                            let diag = (pressed != wide).then(|| {
+                                let around = button.dilate(px(8.0));
+                                let near_quads: Vec<String> = quads
+                                    .iter()
+                                    .filter_map(|q| {
+                                        let b = q.bounds.map(|v| px(v.as_f32() / sf));
+                                        let m = q.content_mask.bounds.map(|v| px(v.as_f32() / sf));
+                                        b.intersects(&around).then(|| {
+                                            format!(
+                                                "bounds={b:?} mask={m:?} bg={:?} border={:?} radii={:?}",
+                                                q.background.as_solid(),
+                                                q.border_color,
+                                                q.corner_radii
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                let topbar_ground: Vec<String> = quads
+                                    .iter()
+                                    .filter(|q| q.background.as_solid() == ground)
+                                    .filter_map(|q| {
+                                        let b = q.bounds.map(|v| px(v.as_f32() / sf));
+                                        b.intersects(&topbar).then(|| format!("{b:?}"))
+                                    })
+                                    .collect();
+                                format!(
+                                    "lang={ui_lang:?} wide={wide} sf={sf} button={button:?} ground={ground:?} near_quads={near_quads:?} topbar_ground={topbar_ground:?}"
+                                )
+                            });
+                            (pressed, diag)
                         });
-                        assert_eq!(pressed, wide, "{ui_lang:?}");
+                        assert_eq!(pressed, wide, "{}", diag.unwrap_or_default());
                     }
                     assert!(widths[1] > widths[0], "{ui_lang:?}: {widths:?}");
                 }
@@ -1583,11 +1923,10 @@ mod tests {
                 assert_eq!(shown(vcx), T::Code);
                 change(&shell, vcx, |s| s.table_style = TableStyle::Grid);
                 assert_eq!(shown(vcx), T::Table);
-                change(&shell, vcx, |s| {
-                    s.code_font = CodeFont::JetBrains;
-                    s.table_style = TableStyle::Plain;
-                });
+                change(&shell, vcx, |s| s.code_font = CodeFont::JetBrains);
                 assert_eq!(shown(vcx), T::Code);
+                change(&shell, vcx, |s| s.table_style = TableStyle::Plain);
+                assert_eq!(shown(vcx), T::Table);
                 change(&shell, vcx, |s| s.body_size = 20);
                 assert_eq!(shown(vcx), T::Prose);
 
@@ -1633,6 +1972,29 @@ mod tests {
         }
 
         #[test]
+        fn a_change_of_several_settings_at_once_follows_the_fixed_order() {
+            use ReadingPreviewTarget as T;
+            with_test_shell("batch-order", |shell, vcx| {
+                open(&shell, PageId::Reading, vcx);
+                change(&shell, vcx, |s| {
+                    s.code_font = CodeFont::Maple;
+                    s.table_style = TableStyle::Grid;
+                });
+                assert_eq!(shown(vcx), T::Code);
+                change(&shell, vcx, |s| {
+                    s.table_style = TableStyle::Plain;
+                    s.body_size = 20;
+                });
+                assert_eq!(shown(vcx), T::Table);
+                change(&shell, vcx, |s| {
+                    s.body_size = 22;
+                    s.column_width = ColumnWidth::Measure;
+                });
+                assert_eq!(shown(vcx), T::Prose);
+            });
+        }
+
+        #[test]
         fn reading_corner_draws_the_text_code_and_table_in_their_own_type() {
             with_test_shell("corner", |shell, vcx| {
                 open(&shell, PageId::Reading, vcx);
@@ -1666,28 +2028,88 @@ mod tests {
                     assert!(code.bounds.intersects(&code.mask), "the code is out of view");
                 }
 
-                change(&shell, vcx, |s| s.table_style = TableStyle::Grid);
+                change(&shell, vcx, |s| {
+                    s.body_size = BODY_SIZE_DEFAULT;
+                    s.table_style = TableStyle::Grid;
+                    s.table_width = TableWidth::Auto;
+                });
+                assert!(vcx.debug_bounds("settings-preview-width-table").is_some());
                 let texts = texts(vcx);
-                let head = TextPath { cell: Some((0, 0)), ..TextPath::top(sample.table_block_ix.unwrap()) };
-                let cell = &texts[&head];
-                assert_eq!(cell.lay.flat.text, sample.doc.flat(&head).unwrap().text);
-                assert!(cell.bounds.intersects(&cell.mask), "the table is out of view");
+                let cfg = crate::settings::current();
+                let mut expected_cell = vcx.update(|_, cx| shell.read(cx).style.clone());
+                expected_cell.line_height = cfg.table_line_height();
+                let expected_header = expected_cell.table_header_for_cfg(&cfg);
+                for (coord, expected_style) in [((0, 0), &expected_header), ((1, 1), &expected_cell)] {
+                    let path = TextPath { cell: Some(coord), ..TextPath::top(0) };
+                    let cell = &texts[&path];
+                    assert_eq!(cell.lay.flat.text, sample.width_table_doc.flat(&path).unwrap().text);
+                    assert_eq!(cell.style.font, expected_style.font, "{coord:?}");
+                    let line = f32::from(expected_style.size) * expected_style.line_height;
+                    assert!(
+                        (f32::from(cell.lay.line_height_px) - line).abs() < 0.01,
+                        "{coord:?}: {} vs {line}",
+                        f32::from(cell.lay.line_height_px)
+                    );
+                    assert!(cell.bounds.intersects(&cell.mask), "table cell {coord:?} is out of view");
+                }
 
-                // The table is narrower than the corner, so its width is a thing one sees.
+                // The width-demo table stays narrower than the corner at every offered body size,
+                // so both the whole table width and the second column visibly widen.
+                let table_border = crate::theme::palette().table_border;
                 for ui_lang in [Lang::Zh, Lang::En] {
                     set_lang(ui_lang);
-                    let second = TextPath {
-                        cell: Some((0, 1)),
-                        ..TextPath::top(sample_for(ui_lang).table_block_ix.unwrap())
-                    };
-                    let at = [TableWidth::Auto, TableWidth::Full].map(|width| {
-                        change(&shell, vcx, |s| s.table_width = width);
-                        let texts = self::texts(vcx);
-                        let cell = &texts[&second];
-                        assert!(cell.bounds.right() <= cell.mask.right(), "{ui_lang:?} {width:?}: cut off");
-                        cell.bounds.left()
-                    });
-                    assert!(at[1] > at[0] + px(20.0), "{ui_lang:?}: {at:?}");
+                    let second = TextPath { cell: Some((0, 1)), ..TextPath::top(0) };
+                    for sz in [BODY_SIZE_MIN, BODY_SIZE_DEFAULT, 24, BODY_SIZE_MAX] {
+                        let measure = |width: TableWidth, vcx: &mut VisualTestContext| {
+                            let texts = self::texts(vcx);
+                            let table_b = bounds("settings-preview-width-table", vcx);
+                            let corner_b = bounds("settings-preview-corner", vcx);
+                            let table_clip = table_b.intersect(&corner_b);
+                            let cell = &texts[&second];
+                            assert!(
+                                cell.bounds.right() <= cell.mask.right(),
+                                "{ui_lang:?} sz={sz} {width:?}: cut off"
+                            );
+                            let frame_w = vcx.update(|w, _| {
+                                let sf = w.scale_factor();
+                                w.painted_quads()
+                                    .into_iter()
+                                    .filter(|q| q.background.as_solid() == Some(table_border))
+                                    .filter_map(|q| {
+                                        let full = q.bounds.map(|v| px(v.as_f32() / sf));
+                                        let clipped =
+                                            full.intersect(&q.content_mask.bounds.map(|v| px(v.as_f32() / sf)));
+                                        (!clipped.is_empty() && clipped.intersects(&table_clip))
+                                            .then_some(f32::from(full.size.width))
+                                    })
+                                    .fold(0.0_f32, f32::max)
+                            });
+                            assert!(frame_w > 0.0, "{ui_lang:?} sz={sz} {width:?}: no table border quad");
+                            if width == TableWidth::Auto {
+                                assert!(
+                                    frame_w < f32::from(corner_b.size.width),
+                                    "{ui_lang:?} sz={sz}: auto {frame_w} >= corner {:?}",
+                                    corner_b.size.width
+                                );
+                            } else {
+                                assert!(
+                                    near(frame_w, table_b.size.width.into()),
+                                    "{ui_lang:?} sz={sz}: full {frame_w} vs row {:?}",
+                                    table_b.size.width
+                                );
+                            }
+                            (frame_w, cell.bounds.left())
+                        };
+                        change(&shell, vcx, |s| {
+                            s.body_size = sz;
+                            s.table_width = TableWidth::Full;
+                        });
+                        let (full_w, full_col) = measure(TableWidth::Full, vcx);
+                        change(&shell, vcx, |s| s.table_width = TableWidth::Auto);
+                        let (auto_w, auto_col) = measure(TableWidth::Auto, vcx);
+                        assert!(full_w > auto_w + 20.0, "{ui_lang:?} sz={sz}: [{auto_w}, {full_w}]");
+                        assert!(full_col > auto_col + px(20.0), "{ui_lang:?} sz={sz}: [{auto_col:?}, {full_col:?}]");
+                    }
                 }
             });
         }
@@ -1703,7 +2125,8 @@ mod tests {
                     let (_, bytes) = sl.assets().iter().find(|(path, _)| *path == rel).expect("a shipped picture");
                     (name, marklore_core::export::base64_encode(bytes))
                 });
-                let check = |k: f32, vcx: &mut VisualTestContext| {
+                let check = |k: f32, container: Bounds<Pixels>, vcx: &mut VisualTestContext| {
+                    assert!(vcx.debug_bounds("settings-preview-image-table").is_some(), "image table not drawn at {k}");
                     let texts = texts(vcx);
                     for (name, data) in &icons {
                         let boxes: Vec<_> = texts
@@ -1713,13 +2136,23 @@ mod tests {
                                     |atom| matches!(atom, Inline::Raw { source } if source.contains(data.as_str())),
                                 )
                             })
-                            .flat_map(|text| text.lay.image_boxes(Point::default()))
-                            .map(|(_, b)| b.size)
+                            .flat_map(|text| {
+                                text.lay
+                                    .image_boxes(text.bounds.origin)
+                                    .into_iter()
+                                    .map(|(_, b)| (b, text.mask))
+                            })
                             .collect();
                         assert_eq!(boxes.len(), 1, "{name}");
+                        let (box_b, mask) = boxes[0];
                         assert!(
-                            near(boxes[0].width.into(), 72.0 * k) && near(boxes[0].height.into(), 28.0 * k),
-                            "{name}: {boxes:?} at {k}"
+                            near(box_b.size.width.into(), 72.0 * k) && near(box_b.size.height.into(), 28.0 * k),
+                            "{name}: {box_b:?} at {k}"
+                        );
+                        let shown = box_b.intersect(&mask).intersect(&container);
+                        assert!(
+                            !shown.is_empty(),
+                            "{name}: {box_b:?} clipped out of mask={mask:?} container={container:?}"
                         );
                     }
                     // Both are painted, at that size.
@@ -1734,11 +2167,18 @@ mod tests {
                     });
                 };
                 open(&shell, PageId::Reading, vcx);
-                change(&shell, vcx, |s| s.table_style = TableStyle::Grid);
-                check(1.0, vcx);
+                change(&shell, vcx, |s| {
+                    s.body_size = 12;
+                    s.table_style = TableStyle::Grid;
+                });
+                vcx.update(|_, cx| {
+                    picture(&shell, cx).update(cx, |pic, cx| pic.show_image_table_for_test(cx));
+                });
+                settle(vcx);
+                check(1.0, bounds("settings-preview-corner", vcx), vcx);
                 select(&shell, PageId::Appearance, vcx);
-                let pic_w = f32::from(bounds("settings-preview", vcx).size.width);
-                check(pic_w / layout::SIDEBAR_BREAK_WIDE, vcx);
+                let preview_b = bounds("settings-preview", vcx);
+                check(f32::from(preview_b.size.width) / layout::SIDEBAR_BREAK_WIDE, preview_b, vcx);
             });
         }
 
@@ -1866,7 +2306,7 @@ mod tests {
         }
 
         #[test]
-        fn only_what_the_picture_shows_draws_it_anew() {
+        fn scrolling_the_rows_keeps_the_cached_picture_and_shown_changes_redraw_it() {
             with_test_shell("draws", |shell, vcx| {
                 open(&shell, PageId::Reading, vcx);
                 let draws = |vcx: &mut VisualTestContext| {
@@ -1882,6 +2322,18 @@ mod tests {
                 assert_eq!(rows_offset(&shell, vcx), px(-40.0));
                 assert_eq!(draws(vcx), before, "scrolling the rows draws the picture");
 
+                let zh_heading = sample_for(Lang::Zh)
+                    .doc
+                    .flat(&TextPath::top(sample_for(Lang::Zh).prose_blocks[0]))
+                    .unwrap()
+                    .text;
+                let en_heading = sample_for(Lang::En)
+                    .doc
+                    .flat(&TextPath::top(sample_for(Lang::En).prose_blocks[0]))
+                    .unwrap()
+                    .text;
+                assert_ne!(zh_heading, en_heading);
+
                 let mut last = before;
                 let edits: [fn(&mut Settings); 4] = [
                     |s| s.body_size = 20,
@@ -1896,6 +2348,32 @@ mod tests {
                     let now = draws(vcx);
                     assert!(now > last, "edit {ix} does not draw the picture");
                     last = now;
+                    if ix == 2 {
+                        let dark = crate::theme::palette_for(Theme::Dark);
+                        let preview_b = bounds("settings-preview", vcx);
+                        let has_dark_paper = vcx.update(|w, _| {
+                            let sf = w.scale_factor();
+                            w.painted_quads().into_iter().any(|q| {
+                                q.background.as_solid() == Some(dark.reading_paper)
+                                    && q.bounds.map(|v| px(v.as_f32() / sf)).intersects(&preview_b)
+                            })
+                        });
+                        assert!(has_dark_paper, "dark theme paper not painted in preview");
+                        // Switch back to prose so the next edit checks text color and language directly.
+                        let mut next = crate::settings::current();
+                        next.body_size = 22;
+                        vcx.update(|w, cx| shell.update(cx, |s, cx| s.apply_settings(next, w, cx)));
+                        let texts = texts(vcx);
+                        let heading = top_text(&texts, sample_for(Lang::Zh).prose_blocks.first().copied());
+                        assert_eq!(heading.style.color, dark.reading_ink);
+                        assert_eq!(heading.lay.flat.text, zh_heading);
+                        last = draws(vcx);
+                    } else if ix == 3 {
+                        let texts = texts(vcx);
+                        let heading = top_text(&texts, sample_for(Lang::En).prose_blocks.first().copied());
+                        assert_eq!(heading.lay.flat.text, en_heading);
+                        last = draws(vcx);
+                    }
                 }
 
                 // A change of the docks alone, on a page that shows them.
@@ -1906,6 +2384,114 @@ mod tests {
                 vcx.update(|w, cx| shell.update(cx, |s, cx| s.apply_settings(next, w, cx)));
                 assert!(draws(vcx) > last);
                 assert!(vcx.debug_bounds("settings-preview-outline").is_none());
+            });
+        }
+
+        #[test]
+        fn a_loaded_picture_shows_without_asking_for_a_redraw() {
+            with_test_shell("auto-wake", |shell, vcx| {
+                vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_settings(Some(PageId::Appearance), w, cx)));
+                vcx.run_until_parked();
+                vcx.update(|_, cx| {
+                    let pic = picture(&shell, cx).read(cx);
+                    let images = pic.images.read(cx);
+                    assert!(!images.has_pending_loads(), "image loads still pending");
+                    assert_eq!(images.resolution_records().len(), 2);
+                    assert!(pic.draws >= 2, "picture did not redraw after load: {}", pic.draws);
+                });
+            });
+        }
+
+        #[test]
+        fn zooming_an_editor_updates_the_settings_picture() {
+            with_test_shell("editor-zoom", |shell, vcx| {
+                let ed = vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| {
+                        s.new_note(w, cx);
+                        s.editor().cloned().unwrap()
+                    })
+                });
+                open(&shell, PageId::Reading, vcx);
+                let sample = sample_for(lang());
+                let paragraph = sample.prose_blocks.get(1).copied();
+                let before = top_text(&texts(vcx), paragraph).lay.line_height_px;
+                let expected_before = BODY_SIZE_DEFAULT as f32 * crate::settings::current().prose_line_height();
+                assert!((f32::from(before) - expected_before).abs() < 0.01, "{before:?} vs {expected_before}");
+
+                vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(24, cx)));
+                settle(vcx);
+                let after = top_text(&texts(vcx), paragraph).lay.line_height_px;
+                let expected_after = 24.0 * crate::settings::current().prose_line_height();
+                assert!((f32::from(after) - expected_after).abs() < 0.01, "{after:?} vs {expected_after}");
+            });
+        }
+
+        #[test]
+        fn changing_header_height_reveals_focused_row_and_closes_open_select() {
+            with_test_shell("header-change", |shell, vcx| {
+                vcx.simulate_resize(size(px(800.0), px(420.0)));
+                open(&shell, PageId::Reading, vcx);
+                assert!(vcx.debug_bounds("settings-preview").is_none());
+
+                let key = vcx.update(|_, cx| {
+                    let panel = shell.read(cx).settings_panel.as_ref().unwrap();
+                    let pane = panel.pane_bounds.borrow().unwrap();
+                    panel
+                        .row_bounds
+                        .borrow()
+                        .iter()
+                        .filter(|(_, rb)| rb.top() >= pane.top() && rb.bottom() <= pane.bottom())
+                        .max_by(|(_, a), (_, b)| f32::from(a.bottom()).total_cmp(&f32::from(b.bottom())))
+                        .map(|(&k, _)| k)
+                        .expect("a visible row in the low dialog")
+                });
+                vcx.update(|w, cx| {
+                    shell
+                        .read(cx)
+                        .settings_panel
+                        .as_ref()
+                        .unwrap()
+                        .set_pending_focus(PendingFocus::RowControl(key));
+                    w.refresh();
+                });
+                settle(vcx);
+
+                // Growing the dialog brings the preview back and shrinks the pane; the focused row stays in view.
+                vcx.simulate_resize(size(px(1280.0), px(800.0)));
+                settle(vcx);
+                let pic = bounds("settings-preview", vcx);
+                vcx.update(|_, cx| {
+                    let panel = shell.read(cx).settings_panel.as_ref().unwrap();
+                    let pane = panel.pane_bounds.borrow().unwrap();
+                    let row = panel.row_bounds.borrow()[key];
+                    assert!(row.top() >= pic.bottom() - px(0.5), "{key}: {row:?} vs {pic:?}");
+                    assert!(
+                        row.top() >= pane.top() - px(0.5) && row.bottom() <= pane.bottom() + px(0.5),
+                        "{key}: {row:?} in {pane:?}"
+                    );
+                });
+
+                // Opening a select and shrinking the dialog below the preview threshold dismisses the stale popup.
+                vcx.update(|w, cx| {
+                    shell
+                        .read(cx)
+                        .settings_panel
+                        .as_ref()
+                        .unwrap()
+                        .set_pending_focus(PendingFocus::RowControl("table-style"));
+                    w.refresh();
+                });
+                settle(vcx);
+                vcx.update(|_, cx| shell.update(cx, |s, cx| s.toggle_settings_select("table-style", cx)));
+                settle(vcx);
+                assert!(vcx.update(|_, cx| shell.read(cx).settings_panel.as_ref().unwrap().open_select.is_some()));
+                assert!(vcx.debug_bounds("settings-select-popup").is_some());
+
+                vcx.simulate_resize(size(px(800.0), px(420.0)));
+                settle(vcx);
+                assert!(vcx.debug_bounds("settings-preview").is_none());
+                assert!(vcx.update(|_, cx| shell.read(cx).settings_panel.as_ref().unwrap().open_select.is_none()));
+                assert!(vcx.debug_bounds("settings-select-popup").is_none());
             });
         }
     }

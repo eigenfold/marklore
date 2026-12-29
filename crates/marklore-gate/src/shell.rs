@@ -1496,6 +1496,18 @@ impl Shell {
         if self.outline_visible { self.last_outline_side = next.outline_placement; }
     }
 
+    /// Updates the window's note style and keeps any open settings picture in step.
+    pub(crate) fn update_note_style(
+        &mut self,
+        cx: &mut App,
+        edit: impl FnOnce(&mut TextStyle, &mut App),
+    ) {
+        edit(&mut self.style, cx);
+        if let Some(panel) = &self.settings_panel {
+            panel.set_note_style(&self.style, cx);
+        }
+    }
+
     pub(crate) fn apply_settings(&mut self, next: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let prev = crate::settings::current();
         let layout_change = crate::settings::LayoutChange::between(&prev, &next);
@@ -1585,8 +1597,10 @@ impl Shell {
         crate::fonts::ensure_registered_for_settings(&next, cx);
         let dpr = window.scale_factor();
         self.last_vp_w = f32::from(window.viewport_size().width);
-        crate::theme::apply_to_text_style(&mut self.style, crate::theme::palette());
-        crate::settings::apply_to_text_style(&mut self.style, &next, dpr, cx);
+        self.update_note_style(cx, |style, cx| {
+            crate::theme::apply_to_text_style(style, crate::theme::palette());
+            crate::settings::apply_to_text_style(style, &next, dpr, cx);
+        });
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
             ed.update(cx, |ed, cx| {
                 if outline_anchors_changed {
@@ -1600,9 +1614,6 @@ impl Shell {
         }
         if layout_changed {
             self.remeasure_open_review(cx);
-        }
-        if let Some(panel) = &self.settings_panel {
-            panel.set_note_style(&self.style, cx);
         }
         self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_size, cx));
         cx.notify();
@@ -1627,17 +1638,16 @@ impl Shell {
         let dpr = window.scale_factor();
         self.last_vp_w = f32::from(window.viewport_size().width);
         let p = crate::theme::palette();
-        crate::theme::apply_to_text_style(&mut self.style, p);
-        crate::settings::apply_to_text_style(&mut self.style, &s, dpr, cx);
+        self.update_note_style(cx, |style, cx| {
+            crate::theme::apply_to_text_style(style, p);
+            crate::settings::apply_to_text_style(style, &s, dpr, cx);
+        });
         for tab in &self.tabs {
             if let Some(ed) = tab.editor() {
                 ed.update(cx, |ed, cx| {
                     ed.apply_settings(&s, true, dpr, cx);
                 });
             }
-        }
-        if let Some(panel) = &self.settings_panel {
-            panel.set_note_style(&self.style, cx);
         }
         self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), s.preview_size, cx));
         self.outline_view.update(cx, |_, cx| cx.notify());
@@ -2394,11 +2404,11 @@ impl Render for Shell {
         let viewport = f32::from(vp_size.width);
         self.last_vp_w = viewport;
         let cfg = crate::settings::current();
-        if self.style.dpr != window.scale_factor() {
-            crate::settings::apply_to_text_style(&mut self.style, &cfg, window.scale_factor(), cx);
-            if let Some(panel) = &self.settings_panel {
-                panel.set_note_style(&self.style, cx);
-            }
+        let dpr = window.scale_factor();
+        if self.style.dpr != dpr {
+            self.update_note_style(cx, |style, cx| {
+                crate::settings::apply_to_text_style(style, &cfg, dpr, cx);
+            });
             self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), cfg.preview_size, cx));
         }
         let lib_btn_right = match cfg.library_placement {
@@ -2875,14 +2885,24 @@ impl Render for Shell {
         } else if let Some(tree_dlg) = self.render_tree_dialog(cx) {
             shell = shell.child(tree_dlg);
         } else if let Some(panel) = &self.settings_panel {
-            shell = shell.child(crate::settings_ui::render_modal(
+            let (modal, close_popups) = crate::settings_ui::render_modal(
                 panel,
                 &self.settings_focus,
                 &self.settings_search,
                 &self.desktop.status,
                 window,
                 cx,
-            ));
+            );
+            if close_popups {
+                let shell_weak = cx.weak_entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = shell_weak.update(cx, |s, cx| {
+                        s.close_settings_select(cx);
+                        s.hide_all_settings_info(cx);
+                    });
+                });
+            }
+            shell = shell.child(modal);
         } else if let Some(grp_dlg) = self.render_group_dialog(cx) {
             shell = shell.child(grp_dlg);
         } else if let Some(multi_dlg) = &self.multi_export {

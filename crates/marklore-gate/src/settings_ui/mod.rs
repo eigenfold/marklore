@@ -16,7 +16,7 @@ use crate::textblock::TextStyle;
 use crate::find::{FindInput, SearchField};
 use crate::icons::{self, Icon};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -463,6 +463,7 @@ pub struct SettingsPanelState {
     pane_wheel: Option<crate::smooth_scroll::SharedWheel>,
     pub expanded_groups: HashSet<&'static str>,
     focus: RefCell<focus::FocusState>,
+    last_header_h: Cell<Option<f32>>,
 }
 
 impl SettingsPanelState {
@@ -487,12 +488,14 @@ impl SettingsPanelState {
             pane_wheel: None,
             expanded_groups: HashSet::new(),
             focus: RefCell::new(focus::FocusState::default()),
+            last_header_h: Cell::new(None),
         }
     }
 
     /// Opens `page` with its picture at the start.
     pub(crate) fn show_page(&mut self, page: PageId, cx: &mut App) {
         self.active_page = page;
+        self.last_header_h.set(None);
         if let Some(picture) = &self.picture {
             picture.update(cx, |picture, cx| picture.show_page(page, cx));
         }
@@ -1025,7 +1028,7 @@ pub fn render_modal(
     assoc: &crate::desktop::AssociationStatus,
     window: &mut Window,
     cx: &Context<Shell>,
-) -> AnyElement {
+) -> (AnyElement, bool) {
     let p = crate::theme::palette();
     let s = crate::settings::current();
     let viewport = window.viewport_size();
@@ -1196,6 +1199,21 @@ pub fn render_modal(
             && preview::has_preview(panel.active_page)
             && preview::preview_fits(modal_h - 2.0 * border, ui)
     });
+    let header_h = preview::pane_header_height(searching, picture.is_some(), ui);
+    let header_changed = panel
+        .last_header_h
+        .replace(Some(header_h))
+        .is_some_and(|prev| (prev - header_h).abs() > 0.5);
+    let mut close_popups = false;
+    if header_changed {
+        let need_scroll = panel.pending_scroll_row.borrow().is_none();
+        if need_scroll
+            && let Some(key) = panel.focus.borrow().focused_row_key()
+        {
+            *panel.pending_scroll_row.borrow_mut() = Some(key);
+        }
+        close_popups = panel.open_select.is_some() || panel.info_open.is_some();
+    }
     let pane_header = (!searching).then(|| {
         div()
             .relative()
@@ -1329,7 +1347,9 @@ pub fn render_modal(
             d
         });
 
-    let popup = if let Some(sel) = &panel.open_select {
+    let popup = if header_changed {
+        None
+    } else if let Some(sel) = &panel.open_select {
         Some(render_select_popup(sel, viewport, cx))
     } else {
         panel
@@ -1337,10 +1357,13 @@ pub fn render_modal(
             .and_then(|key| render_info_tooltip(key, panel, &s, assoc, viewport, window, cx))
     };
 
-    ModalFrame::new("settings-dialog", ModalPlacement::Centered, card)
-        .on_click(cx.listener(|shell, _, window, cx| shell.close_settings(window, cx)))
-        .children(popup)
-        .into_any_element()
+    (
+        ModalFrame::new("settings-dialog", ModalPlacement::Centered, card)
+            .on_click(cx.listener(|shell, _, window, cx| shell.close_settings(window, cx)))
+            .children(popup)
+            .into_any_element(),
+        close_popups,
+    )
 }
 
 #[cfg(test)]

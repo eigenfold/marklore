@@ -2255,6 +2255,22 @@ pub(super) fn resize_handle(tree: &Tree, edge: f32, window: &Window, cx: &Contex
     handle.into_any_element()
 }
 
+/// Height, label line height, and right padding of a library tree row.
+pub(crate) fn row_dimensions(
+    ui: crate::shell_style::UiScale,
+    directory: bool,
+    reserve_index_btn: bool,
+) -> (f32, f32, f32) {
+    let right_pad = if !directory {
+        css::NOTE_RIGHT
+    } else if reserve_index_btn {
+        icons::COMPACT_BOX + space::S1
+    } else {
+        css::FOLDER_RIGHT
+    };
+    (ui.row_h, ui.md.line_height, right_pad)
+}
+
 fn render_tree_row(
     shell: &Entity<Shell>,
     state: &Shell,
@@ -2322,11 +2338,7 @@ fn render_tree_row(
     let has_status = outside || (directory && excluded);
     let show_closed = row.closed_count.filter(|_| !has_status);
     let hover_pad = icons::COMPACT_BOX + space::S1;
-    let folder_right_pad = if has_idx_btn && (focused || show_closed.is_some()) {
-        hover_pad
-    } else {
-        css::FOLDER_RIGHT
-    };
+    let (_, row_lh, right_pad) = row_dimensions(ui, directory, has_idx_btn && (focused || show_closed.is_some()));
     let hover_expands_pad = has_idx_btn && !focused && show_closed.is_none();
     let drop = tree.drag.as_ref().and_then(|drag| drag.drop.as_ref())
         .filter(|drop| drop.target == entry.path).map(|drop| drop.place);
@@ -2382,8 +2394,8 @@ fn render_tree_row(
         .text_size(px(ctx.nav_size))
         .font_weight(css::ROW_WEIGHT)
         .text_color(if current { p.accent } else if excluded { p.muted } else { p.ink })
-        .when(directory, |d| d.pr(px(folder_right_pad)).line_height(px(ui.md.line_height)))
-        .when(!directory, |d| d.pr(px(css::NOTE_RIGHT)).line_height(px(ui.md.line_height)))
+        .pr(px(right_pad))
+        .line_height(px(row_lh))
         .when(current || drop_into || row_hovered, |d| d.bg(p.hover))
         .when(hover_expands_pad && row_hovered, |d| d.pr(px(hover_pad)))
         .when_some(leading, |d, el| d.child(el))

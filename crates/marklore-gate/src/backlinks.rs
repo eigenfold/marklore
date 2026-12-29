@@ -1297,7 +1297,7 @@ fn block_display_label(doc: &Document, block_ix: usize, fallback_name: &str) -> 
     }
 }
 
-fn resolve_backlink_targets(anchors: &AnchorLookup, incoming: &[BacklinkEntry]) -> Vec<BacklinkTarget> {
+pub(crate) fn resolve_backlink_targets(anchors: &AnchorLookup, incoming: &[BacklinkEntry]) -> Vec<BacklinkTarget> {
     if incoming.is_empty() {
         return Vec::new();
     }

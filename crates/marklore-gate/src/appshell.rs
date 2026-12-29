@@ -1054,7 +1054,7 @@ impl Shell {
             let ed = from.read(cx);
             (ed.body_size, ed.style.size)
         };
-        self.style.size = size;
+        self.update_note_style(cx, |style, _| style.size = size);
         for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
             ed.update(cx, |ed, cx| ed.take_body_size(body_size, cx));
         }
