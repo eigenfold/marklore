@@ -43,7 +43,7 @@ icu_segmenter = "2.4.0"
 gpui_fast_windows = { package = "gpui-fast-windows", version = "=0.1.24" }
 
 [dev-dependencies]
-marklore-core = { path = "../marklore-core", features = ["lang-per-thread"] }
+marklore-core = { path = "../marklore-core", features = ["lang-per-thread", "test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_fast_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.24" }

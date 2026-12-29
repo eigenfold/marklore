@@ -422,10 +422,24 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                     }
                 }
             }
-            let child = if nested {
-                sub_info.and_then(|s| s.child(entry.name.as_deref()))
+            let (child, child_ambiguous) = if nested {
+                match sub_info.filter(|s| s.status == LoadStatus::Ready).zip(entry.name.as_deref()) {
+                    Some((s, n)) => match s.by_name.resolve(n) {
+                        index_list::FolderMatch::One(ix) => (s.items.get(ix), false),
+                        index_list::FolderMatch::Ambiguous => (None, true),
+                        index_list::FolderMatch::None => (None, false),
+                    },
+                    None => (None, false),
+                }
             } else {
-                ctx.info.and_then(|inf| inf.child(entry.name.as_deref()))
+                match ctx.info.filter(|inf| inf.status == LoadStatus::Ready).zip(entry.name.as_deref()) {
+                    Some((inf, n)) => match inf.by_name.resolve(n) {
+                        index_list::FolderMatch::One(ix) => (inf.children.get(ix), false),
+                        index_list::FolderMatch::Ambiguous => (None, true),
+                        index_list::FolderMatch::None => (None, false),
+                    },
+                    None => (None, false),
+                }
             };
             let parent_ready = if nested {
                 sub_info.is_some_and(|s| s.status == LoadStatus::Ready)
@@ -436,7 +450,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 .info
                 .and_then(|inf| inf.statuses.get(&s_key).copied())
                 == Some(false);
-            let missing = if !is_local {
+            let missing = if !is_local || child_ambiguous {
                 false
             } else if explicit_idx.is_some() {
                 if entry.name.is_some() {

@@ -29,19 +29,25 @@ pub fn is_under(p: &str, folder: &str) -> bool {
 /// about: its names by their lowercase. An operation makes one before it
 /// moves anything and hands it on, so that it asks about one state of the disk.
 #[derive(Default)]
-pub(crate) struct Listings(HashMap<PathBuf, HashMap<String, Vec<OsString>>>);
+pub struct Listings(HashMap<PathBuf, HashMap<String, Vec<OsString>>>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many folders `Listings` read on this thread.
     pub(super) static FOLDER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many folders `Listings` read on this thread since the last call.
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_folder_reads() -> usize {
+    FOLDER_READS.with(|reads| reads.replace(0))
 }
 
 impl Listings {
     /// What `folder` holds.
     fn list(&mut self, folder: &Path) -> &HashMap<String, Vec<OsString>> {
         if !self.0.contains_key(folder) {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             FOLDER_READS.with(|reads| reads.set(reads.get() + 1));
             let mut by_lower: HashMap<String, Vec<OsString>> = HashMap::new();
             for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -65,7 +71,7 @@ impl Listings {
 
     /// Which entry in `path`'s folder `path` means ([`FolderNames::resolve`]),
     /// spelled as listed on disk.
-    pub(crate) fn resolve(&mut self, path: &Path) -> FolderMatch<PathBuf> {
+    pub fn resolve(&mut self, path: &Path) -> FolderMatch<PathBuf> {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return FolderMatch::None;
         };

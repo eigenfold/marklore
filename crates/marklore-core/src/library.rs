@@ -68,9 +68,14 @@ pub fn index_link_present(target: &Path) -> bool {
 pub fn index_links(folder: &Path, index_path: &Path, text: &str) -> Vec<IndexLink> {
     crate::treeops::checked_targets(folder, index_path, text)
         .into_iter()
-        .map(|(_, target)| {
+        .filter_map(|(_, outcome, target)| {
+            let present = match outcome {
+                FolderMatch::One(real) => index_link_present(&real),
+                FolderMatch::Ambiguous => return None,
+                FolderMatch::None => false,
+            };
             let key = crate::backlinks::path_key(&target);
-            IndexLink { present: index_link_present(&target), target, key }
+            Some(IndexLink { present, target, key })
         })
         .collect()
 }
@@ -120,7 +125,7 @@ pub fn resolve_path_on_disk(library_root: Option<&Path>, spelled: &Path) -> Fold
     resolve_path_on_disk_in(&mut crate::treeops::Listings::default(), library_root, spelled)
 }
 
-pub(crate) fn resolve_path_on_disk_in(
+pub fn resolve_path_on_disk_in(
     folders: &mut crate::treeops::Listings,
     library_root: Option<&Path>,
     spelled: &Path,
@@ -1062,26 +1067,38 @@ pub fn index_page_label(path: &Path) -> Option<String> {
 }
 
 /// The folder on disk behind [`linked_folder`], with the link's own name for it.
-fn linked_folder_dir(base: &Path, href: &str) -> Option<(PathBuf, String)> {
-    let target = crate::index_list::link_folder(href)?;
-    let dir = resolve_path_on_disk(Some(base), &base.join(target.rel_path())).one()?;
-    let meta = fs::symlink_metadata(&dir).ok()?;
+fn linked_folder_dir_in(
+    folders: &mut crate::treeops::Listings,
+    base: &Path,
+    href: &str,
+) -> FolderMatch<(PathBuf, String)> {
+    let Some(target) = crate::index_list::link_folder(href) else {
+        return FolderMatch::None;
+    };
+    let dir = match resolve_path_on_disk_in(folders, Some(base), &base.join(target.rel_path())) {
+        FolderMatch::One(dir) => dir,
+        FolderMatch::None => return FolderMatch::None,
+        FolderMatch::Ambiguous => return FolderMatch::Ambiguous,
+    };
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return FolderMatch::None;
+    };
     if link(&meta) || !meta.is_dir() {
-        return None;
+        return FolderMatch::None;
     }
     let fallback = dir
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string)
         .unwrap_or_else(|| target.name().to_string());
-    Some((dir, fallback))
+    FolderMatch::One((dir, fallback))
 }
 
 /// The folder a local link on an index page in `base` points to, at any
 /// depth ([`crate::index_list::link_folder`]), when it is a folder on disk
 /// inside `base`: its path and display name ([`folder_label`]).
 pub fn linked_folder(base: &Path, href: &str) -> Option<(PathBuf, String)> {
-    let (dir, fallback) = linked_folder_dir(base, href)?;
+    let (dir, fallback) = linked_folder_dir_in(&mut crate::treeops::Listings::default(), base, href).one()?;
     let name = folder_heading(&dir).unwrap_or(fallback);
     Some((dir, name))
 }
@@ -1089,9 +1106,20 @@ pub fn linked_folder(base: &Path, href: &str) -> Option<(PathBuf, String)> {
 /// Like [`linked_folder`], also returning the folder's page count from the
 /// same read of its index file.
 pub fn linked_folder_with_count(base: &Path, href: &str) -> Option<(PathBuf, String, Option<usize>)> {
-    let (dir, fallback) = linked_folder_dir(base, href)?;
-    let (page_count, heading) = folder_meta(&dir, true);
-    Some((dir, heading.unwrap_or(fallback), page_count))
+    linked_folder_with_count_in(&mut crate::treeops::Listings::default(), base, href).one()
+}
+
+/// Like [`linked_folder_with_count`], reusing `folders` and preserving
+/// `FolderMatch::Ambiguous`.
+pub fn linked_folder_with_count_in(
+    folders: &mut crate::treeops::Listings,
+    base: &Path,
+    href: &str,
+) -> FolderMatch<(PathBuf, String, Option<usize>)> {
+    linked_folder_dir_in(folders, base, href).map(|(dir, fallback)| {
+        let (page_count, heading) = folder_meta_in(folders, &dir, true);
+        (dir, heading.unwrap_or(fallback), page_count)
+    })
 }
 
 /// A child folder's index file larger than this is not read whole while its
@@ -1204,14 +1232,23 @@ fn child_folder_row(
 /// A folder's page count (with `count`, as [`folder_page_count`]) and its
 /// display heading (as [`folder_heading`]), from one read of its index file.
 pub fn folder_meta(folder: &Path, count: bool) -> (Option<usize>, Option<String>) {
+    folder_meta_in(&mut crate::treeops::Listings::default(), folder, count)
+}
+
+/// Like [`folder_meta`], reusing `folders` for locating the folder's index file.
+pub fn folder_meta_in(
+    folders: &mut crate::treeops::Listings,
+    folder: &Path,
+    count: bool,
+) -> (Option<usize>, Option<String>) {
     let Ok(folder_meta) = fs::symlink_metadata(folder) else {
         return (None, None);
     };
     if link(&folder_meta) || !folder_meta.is_dir() {
         return (None, None);
     }
-    // `find_index_file` gives only a real file, never a link.
-    if let Some(index_path) = crate::treeops::find_index_file(folder) {
+    // `find_index_in` gives only a real file, never a link.
+    if let Some(index_path) = crate::treeops::find_index_in(folders, folder) {
         if count {
             if let Ok(text) = read_text_capped(&index_path) {
                 let pages = scan_index(&text).entries.len();

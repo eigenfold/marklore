@@ -358,6 +358,84 @@ fn index_entries() {
         }
         // Renaming and removing each unique local note entry works identically.
         let twins = treeops::CaseTwins::read::<&Path>([]);
+        for i in 0..want.len() {
+            let entry = &scan.entries[i];
+            let edit = index_list::remove_entry(text, i).unwrap_or_else(|| panic!("remove {what} [{i}] returned None"));
+            let after_scan = index_list::scan_index(&edit.text);
+            assert_eq!(edit.entry_map.forward[i], None, "remove map {what} [{i}]");
+            assert_eq!(edit.entry_map.after_len, after_scan.entries.len(), "remove map len {what} [{i}]");
+            let mut exp_removed = want.clone();
+            exp_removed.remove(i);
+            let promoted_count = index_list::last_under(&scan, i) - i;
+            for item in exp_removed.iter_mut().skip(i).take(promoted_count) {
+                item.0 = item.0.saturating_sub(1);
+            }
+            let got_removed: Vec<_> = after_scan
+                .entries
+                .iter()
+                .map(|e| (e.depth, e.name.as_deref().unwrap_or(""), e.title.as_str()))
+                .collect();
+            assert_eq!(got_removed, exp_removed, "remove entries {what} [{i}]: {}", edit.text);
+            // Every byte outside the removed item's line range stays identical.
+            let prefix_bytes: usize = scan.lines[entry.line].start;
+            assert_eq!(
+                &edit.text[..prefix_bytes],
+                &text[..prefix_bytes],
+                "remove prefix bytes {what} [{i}]"
+            );
+            if entry.children.is_empty() {
+                let mut exp = String::from(scan.bom);
+                let mut lines: Vec<(&str, &str)> = scan
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| *k < entry.line || *k > entry.end_line)
+                    .map(|(_, l)| (l.text.as_str(), l.eol.as_str()))
+                    .collect();
+                let len = lines.len();
+                for (_, eol) in lines.iter_mut().take(len.saturating_sub(1)) {
+                    if eol.is_empty() {
+                        *eol = scan.eol;
+                    }
+                }
+                if let Some((_, last_eol)) = lines.last_mut() {
+                    *last_eol = "";
+                }
+                for (t, eol) in lines {
+                    exp.push_str(t);
+                    exp.push_str(eol);
+                }
+                assert_eq!(edit.text, exp, "remove leaf bytes {what} [{i}]");
+            } else {
+                let tail_start_line = entry.end_line + 1;
+                if tail_start_line < scan.lines.len() {
+                    let tail = &text[scan.lines[tail_start_line].start..];
+                    assert!(
+                        edit.text.ends_with(tail),
+                        "remove parent tail bytes {what} [{i}]: expected end {tail:?}, got {:?}",
+                        edit.text
+                    );
+                }
+            }
+            // Inserting After and Into never splits an item's title from its continuation lines.
+            for place in [index_list::Place::After, index_list::Place::Into] {
+                let ins = index_list::insert_entry(text, "Ins", "ins.md", Some(i), place)
+                    .unwrap_or_else(|| panic!("insert {place:?} {what} [{i}] returned None"));
+                let ins_scan = index_list::scan_index(&ins.text);
+                assert_eq!(ins_scan.entries.len(), want.len() + 1, "insert {place:?} {what} [{i}]: {}", ins.text);
+                let ins_idx = ins_scan.entries.iter().position(|e| e.name.as_deref() == Some("ins.md")).unwrap();
+                let want_parent = match place {
+                    index_list::Place::After => entry.parent.and_then(|p| ins.entry_map.map(p)),
+                    index_list::Place::Into => ins.entry_map.map(i),
+                };
+                assert_eq!(ins_scan.entries[ins_idx].parent, want_parent, "insert {place:?} parent {what} [{i}]: {}", ins.text);
+                assert!(
+                    ins_scan.entries[ins_idx].line > entry.end_line,
+                    "insert {place:?} split item {what} [{i}]: {}",
+                    ins.text
+                );
+            }
+        }
         for i in (0..want.len()).filter(|&k| want[k].1.ends_with(".md")) {
             let target = want[i].1;
             let same_ci = want.iter().filter(|e| e.1.to_lowercase() == target.to_lowercase()).count();
@@ -372,15 +450,15 @@ fn index_entries() {
                 exp[i].1 = "renamed-target.md".to_string();
                 exp[i].2 = "Renamed".to_string();
                 assert_eq!(r_names, exp, "rename {what}: {renamed}");
-                if let Some(removed) = treeops::remove_entry(text, target) {
-                    let rem_names: Vec<_> = index_list::scan_index(&removed)
-                        .entries
-                        .into_iter()
-                        .map(|e| e.name.unwrap_or_default())
-                        .collect();
-                    assert!(!rem_names.iter().any(|n| n == target), "remove {what}: {removed}");
-                }
             }
+            let by_name = treeops::remove_entry(text, target)
+                .unwrap_or_else(|| panic!("treeops::remove_entry {what} ({target}) returned None"));
+            let exact_idx = index_list::entry_of(&scan.entries, target).unwrap();
+            assert_eq!(
+                by_name,
+                index_list::remove_entry(text, exact_idx).unwrap().text,
+                "treeops::remove_entry bytes {what} ({target})"
+            );
         }
         // The check for missing notes.
         let got = treeops::checkable_entries(text, "/lib/_目录.md");
@@ -462,7 +540,25 @@ fn index_moves() {
                 (index_list::move_entry(text, i, at(other), place), drop)
             }
         };
-        assert_eq!(page.map_or(text.clone(), |edit| edit.text), after, "{row:?}");
+        let page_text = match page {
+            Some(edit) => {
+                let before_scan = index_list::scan_index(text);
+                let after_scan = index_list::scan_index(&edit.text);
+                assert_eq!(after_scan.entries.len(), before_scan.entries.len(), "move count {row:?}: {}", edit.text);
+                assert_eq!(edit.entry_map.after_len, after_scan.entries.len(), "move map len {row:?}");
+                let inv = edit.entry_map.invert();
+                for (old_idx, e) in before_scan.entries.iter().enumerate() {
+                    let new_idx = edit.entry_map.map(old_idx).expect("move maps every entry");
+                    assert_eq!(inv.map(new_idx), Some(old_idx), "move invert {row:?}");
+                    let moved = &after_scan.entries[new_idx];
+                    assert_eq!(moved.title, e.title, "move title {row:?}: {}", edit.text);
+                    assert_eq!(moved.name, e.name, "move name {row:?}: {}", edit.text);
+                }
+                edit.text
+            }
+            None => text.clone(),
+        };
+        assert_eq!(page_text, after, "{row:?}");
         let index = root.join("_目录.md");
         fs::write(&index, text).unwrap();
         treeops::edit_tree_index(&root, &root, name, &tree, &HashMap::new(), &backups).unwrap();

@@ -133,4 +133,125 @@ mod suite {
         assert!(!next.checking.contains(&n_key) && !next.checking.contains(&m_key));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn applying_resolved_disk_spelling_marks_changed() {
+        let dir = temp("resolved-spelling");
+        let sub = dir.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let disk_note = sub.join("D.md");
+        fs::write(&disk_note, "# D\n").unwrap();
+        let key = status_check_key(&dir, "Sub/d.md");
+        let mut info = FolderInfo::new(dir.clone());
+        info.status = LoadStatus::Ready;
+        info.status_targets.insert(
+            key.clone(),
+            (
+                super::super::path_lower(&dir.join("Sub/d.md")),
+                dir.join("Sub/d.md"),
+                false,
+                0,
+                false,
+            ),
+        );
+        let (changed, retarget) = super::super::load::apply_status_check_outcomes(
+            &mut info,
+            vec![super::super::load::StatusCheckOutcome {
+                key: key.clone(),
+                probe: TargetProbe::Found { path: disk_note.clone(), is_dir: false },
+                via_link: false,
+                linked: None,
+            }],
+            Some(crate::watch::next_obs_gen()),
+        );
+        assert!(changed);
+        assert!(retarget);
+        assert_eq!(info.statuses.get(&key), Some(&true));
+        assert_eq!(info.resolved_targets.get(&key), Some(&disk_note));
+
+        // Repeating the identical outcome does not trigger another redraw.
+        let (again, _) = super::super::load::apply_status_check_outcomes(
+            &mut info,
+            vec![super::super::load::StatusCheckOutcome {
+                key: key.clone(),
+                probe: TargetProbe::Found { path: disk_note.clone(), is_dir: false },
+                via_link: false,
+                linked: None,
+            }],
+            None,
+        );
+        assert!(!again);
+
+        // Changing only the resolved spelling still marks changed.
+        let renamed = sub.join("D2.md");
+        let (renamed_changed, _) = super::super::load::apply_status_check_outcomes(
+            &mut info,
+            vec![super::super::load::StatusCheckOutcome {
+                key: key.clone(),
+                probe: TargetProbe::Found { path: renamed.clone(), is_dir: false },
+                via_link: false,
+                linked: None,
+            }],
+            None,
+        );
+        assert!(renamed_changed);
+        assert_eq!(info.resolved_targets.get(&key), Some(&renamed));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn background_status_check_updates_row_with_disk_spelling_without_other_changes() {
+        let dir = temp("bg-spelling");
+        let sub = dir.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let disk_note = sub.join("D.md");
+        fs::write(&disk_note, "# D\n").unwrap();
+        let index_text = "- [d](Sub/d.md)\n";
+        fs::write(dir.join("_目录.md"), index_text).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window(
+            dir.join("_目录.md"),
+            index_text,
+            &mut cx,
+            |ed, _| {
+                let mut info = FolderInfo::new(dir.clone());
+                info.status = LoadStatus::Ready;
+                info.has_presented = true;
+                info.unlisted_meta_loaded = true;
+                let mut ix = IndexViewState::new();
+                ix.folder = Some(info);
+                ed.library_root = Some(dir.clone());
+                ed.index_view = Some(ix);
+            },
+        );
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                // Initial build sees no status check yet and enqueues `Sub/d.md`.
+                super::super::load::sync_index_view(ed, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            ed.update(cx, |ed, _| {
+                let ix = ed.index_view.as_ref().unwrap();
+                let key = status_check_key(&dir, "Sub/d.md");
+                let info = ix.folder.as_ref().unwrap();
+                assert_eq!(info.statuses.get(&key), Some(&true));
+                assert_eq!(info.resolved_targets.get(&key), Some(&disk_note));
+                let row = ix
+                    .slots
+                    .iter()
+                    .find_map(|s| match s {
+                        IndexSlot::Entry(r) if r.href == "Sub/d.md" => Some(r.as_ref()),
+                        _ => None,
+                    })
+                    .expect("row for Sub/d.md");
+                assert!(!row.missing);
+                assert_eq!(row.child_path.as_ref(), Some(&disk_note));
+            });
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

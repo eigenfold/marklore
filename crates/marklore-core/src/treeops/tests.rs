@@ -5982,19 +5982,81 @@ mod suite {
         );
         // On a case-sensitive disk, two distinct parent dirs (`Sub` and `sub`)
         // keep their missing `gone.md` entries separate.
-        if fs::create_dir(dir.join("sub")).is_ok() {
-            let distinct = checked_targets(&sub, &index, &text);
-            assert_eq!(distinct.len(), 3, "{distinct:?}");
-            assert_eq!(
-                remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
-                Some(
-                    format!(
-                        "- [second]({})\n- [upper](Gone.md)\n",
-                        alt_missing.to_string_lossy().replace('\\', "/")
+        match fs::create_dir(dir.join("sub")) {
+            Ok(()) => {
+                let distinct = checked_targets(&sub, &index, &text);
+                assert_eq!(distinct.len(), 3, "{distinct:?}");
+                assert_eq!(
+                    remove_entries_to(&text, &index.to_string_lossy(), &sub.join("gone.md").to_string_lossy()).as_deref(),
+                    Some(
+                        format!(
+                            "- [second]({})\n- [upper](Gone.md)\n",
+                            alt_missing.to_string_lossy().replace('\\', "/")
+                        )
+                        .as_str()
                     )
-                    .as_str()
-                )
-            );
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("create sub dir failed: {e}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rare_cases_cr_front_title_same_line_nested_html_attrs_and_ambiguous_missing() {
+        // Rare 1: CR-only front matter title and leading heading.
+        let cr_front = "---\rtitle: A\r---\r正文";
+        assert_eq!(front_title(cr_front).map(|t| t.value), Some("A".to_string()));
+        let cr_head = "---\rtitle: A\r---\r# 首标题\r正文";
+        assert_eq!(front_title(cr_head).map(|t| t.value), Some("A".to_string()));
+        assert_eq!(leading_heading(cr_head).map(|h| h.title), Some("首标题".to_string()));
+
+        // Point 5: same-line nested list is not an entry; rename changes address only.
+        let nested = "- - [说明](a.md)\n- [主](a.md)\n";
+        assert_eq!(
+            rename_in_index(nested, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("新")).as_deref(),
+            Some("- - [说明](b.md)\n- [新](b.md)\n")
+        );
+        assert_eq!(index_references(nested), vec!["a.md"]);
+
+        // Rare 4: quoted non-link attribute text is never rewritten as an address.
+        let html = "文字 <a title='示例 href=\"a.md\"' href=\"keep.md\">链接</a>";
+        let rw = rewrite_links(
+            html,
+            "/lib/_目录.md",
+            "/lib/_目录.md",
+            &[("/lib/a.md".into(), "/lib/b.md".into())],
+            &no_twins(),
+            &[],
+        );
+        assert_eq!(rw.count, 0);
+        assert_eq!(rw.text, html);
+        assert_eq!(rename_in_index(html, Path::new("/lib"), "a.md", "b.md", &no_twins(), Some("B")), None);
+
+        // Rare 6: ambiguous case matches are never reported as missing.
+        let dir = temp_dir("ambiguous-not-missing").canonicalize().unwrap();
+        let upper = dir.join("A.md");
+        let lower = dir.join("a.md");
+        fs::write(&upper, "# Upper\n").unwrap();
+        match fs::write(&lower, "# Lower\n") {
+            Ok(()) => {
+                let names: Vec<String> = fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                if names.iter().any(|n| n == "A.md") && names.iter().any(|n| n == "a.md") {
+                    let index = dir.join("_目录.md");
+                    let text = "- [Amb](a.MD)\n- [Gone](missing.md)\n";
+                    let missing = missing_index_entries(&dir, &index, text);
+                    assert_eq!(missing.len(), 1, "{missing:?}");
+                    assert_eq!(missing[0].name, "missing.md");
+                    let links = library::index_links(&dir, &index, text);
+                    assert_eq!(links.iter().filter(|l| !l.present).count(), 1, "{links:?}");
+                }
+            }
+            Err(e) => panic!("write lower failed: {e}"),
         }
         let _ = fs::remove_dir_all(&dir);
     }
