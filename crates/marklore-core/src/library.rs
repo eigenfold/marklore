@@ -135,32 +135,42 @@ pub const MAX_NOTE_BYTES: u64 = 128 * 1024 * 1024;
 pub const ERR_FILE_TOO_LARGE: &str = "文件过大（上限 128 MB）"; // i18n-key
 pub const ERR_NOT_UTF8: &str = "文件不是 UTF-8 文本"; // i18n-key
 
+fn checked_note<T: AsRef<str>, E>(decoded: Result<T, E>) -> io::Result<T> {
+    decoded.ok().filter(|s| !s.as_ref().as_bytes().contains(&0))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, t(ERR_NOT_UTF8)))
+}
+
 /// Checks that `bytes` is valid UTF-8 with no NUL byte (leading BOM kept).
 pub fn decode_note_str(bytes: &[u8]) -> io::Result<&str> {
-    if bytes.contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, t(ERR_NOT_UTF8)));
-    }
-    std::str::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, t(ERR_NOT_UTF8)))
+    checked_note(std::str::from_utf8(bytes))
 }
 
 /// Owned counterpart of [`decode_note_str`].
 pub fn decode_note_bytes(bytes: Vec<u8>) -> io::Result<String> {
-    if bytes.contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, t(ERR_NOT_UTF8)));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, t(ERR_NOT_UTF8)))
+    checked_note(String::from_utf8(bytes))
 }
 
-pub(crate) fn decode_note_head(mut bytes: Vec<u8>, hit_limit: bool) -> io::Result<String> {
-    if hit_limit
-        && let Err(err) = std::str::from_utf8(&bytes)
-        && err.error_len().is_none()
-    {
-        bytes.truncate(err.valid_up_to());
+/// Keep lookahead in the buffer for the next, larger prefix. A partial
+/// character may be omitted only after seeing its complete valid encoding.
+fn read_prefix(file: &mut File, buf: &mut Vec<u8>, limit: u64) -> io::Result<(String, bool)> {
+    Read::by_ref(file).take(limit.saturating_add(1) - buf.len() as u64).read_to_end(buf)?;
+    if buf.len() as u64 <= limit {
+        return decode_note_bytes(std::mem::take(buf)).map(|s| (s, false));
     }
-    decode_note_bytes(bytes)
+    let end = limit as usize;
+    let mut visible = end;
+    if let Err(e) = std::str::from_utf8(&buf[..end])
+        && e.error_len().is_none()
+    {
+        visible = e.valid_up_to();
+        while std::str::from_utf8(&buf[visible..]).is_err_and(|e| e.error_len().is_none()) {
+            if Read::by_ref(file).take(1).read_to_end(buf)? == 0 {
+                break;
+            }
+        }
+        decode_note_str(&buf[visible..])?;
+    }
+    Ok((decode_note_str(&buf[..visible])?.to_owned(), true))
 }
 
 pub fn read_open_text_capped(file: File, meta: &fs::Metadata, max_bytes: u64) -> io::Result<String> {
@@ -188,15 +198,8 @@ pub fn read_text_capped_limit(path: &Path, max_bytes: u64) -> io::Result<String>
 /// Reads up to `max_bytes` from the start of `path` as valid UTF-8 with no NUL
 /// byte, trimming a partial trailing multi-byte sequence only when truncated.
 pub fn read_text_head(path: &Path, max_bytes: u64) -> io::Result<String> {
-    let file = File::open(path)?;
-    let limit = max_bytes.min(usize::MAX as u64);
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    let hit_limit = bytes.len() as u64 > limit;
-    if hit_limit {
-        bytes.truncate(limit as usize);
-    }
-    decode_note_head(bytes, hit_limit)
+    let mut file = File::open(path)?;
+    read_prefix(&mut file, &mut Vec::new(), max_bytes).map(|(text, _)| text)
 }
 
 pub fn read_note(root: &Path, path: &Path) -> io::Result<String> {
@@ -854,40 +857,27 @@ pub fn folder_page_count(folder: &Path) -> Option<usize> {
     folder_meta(folder, true).0
 }
 
-fn needs_more_for_heading(buf: &[u8]) -> bool {
-    let Ok(text) = decode_note_head(buf.to_vec(), true) else {
-        return false;
-    };
-    if crate::properties::has_unclosed_front(&text) {
+fn needs_more_for_heading(text: &str) -> bool {
+    if crate::properties::has_unclosed_front(text) {
         return true;
     }
     // The last line may be cut off, and a heading may need the line below it.
-    let lines: Vec<&str> = crate::properties::behind_front(&text).split('\n').collect();
+    let lines = crate::properties::split_lines(crate::properties::behind_front(text));
     let complete = lines.len() - 1;
     let first = lines[..complete].iter().position(|line| !line.trim().is_empty()).unwrap_or(complete);
     first + 1 >= complete
 }
 
-fn read_meta_prefix(file: &mut File) -> io::Result<(Vec<u8>, bool)> {
+fn read_meta_prefix(file: &mut File) -> io::Result<(String, bool)> {
     let mut buf = Vec::new();
-    let max = META_READ_MAX_BYTES as usize;
-    let mut limit = META_READ_BYTES as usize;
-    let mut truncated = false;
+    let mut limit = META_READ_BYTES;
     loop {
-        let want = limit.saturating_sub(buf.len());
-        if want == 0 {
-            break;
+        let (text, truncated) = read_prefix(file, &mut buf, limit)?;
+        if !truncated || limit == META_READ_MAX_BYTES || !needs_more_for_heading(&text) {
+            return Ok((text, truncated));
         }
-        let before = buf.len();
-        Read::by_ref(file).take(want as u64).read_to_end(&mut buf)?;
-        let got = buf.len() - before;
-        truncated = got == want;
-        if got < want || buf.len() >= max || !needs_more_for_heading(&buf) {
-            break;
-        }
-        limit = (limit * 2).min(max);
+        limit = (limit * 2).min(META_READ_MAX_BYTES);
     }
-    Ok((buf, truncated))
 }
 
 /// Leading `#` heading of a file, reading in bounded steps from `META_READ_BYTES`
@@ -899,8 +889,7 @@ pub fn file_leading_heading(path: &Path) -> Option<String> {
         return None;
     }
     let mut file = File::open(path).ok()?;
-    let (buf, truncated) = read_meta_prefix(&mut file).ok()?;
-    heading(&decode_note_head(buf, truncated).ok()?)
+    heading(&read_meta_prefix(&mut file).ok()?.0)
 }
 
 /// [`file_leading_heading`] of a file in the library `root` (`None`: of no
@@ -1063,21 +1052,12 @@ fn child_folder_row(
         return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
     };
     let small = file.metadata().is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
-    let mut buf = Vec::new();
-    let mut truncated = false;
     let read = if small {
-        file.read_to_end(&mut buf)
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).and_then(|_| decode_note_bytes(buf))
     } else {
-        read_meta_prefix(&mut file).map(|(b, t)| {
-            let n = b.len();
-            buf = b;
-            truncated = t;
-            n
-        })
+        read_meta_prefix(&mut file).map(|(text, _)| text)
     };
-    if read.is_err() {
-        return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
-    }
     // An unlisted folder's heading comes from the start of its index at any
     // size, as [`folder_heading`] reads it, so growing past the large size
     // keeps it (#T331); a listed one's from the whole small index.
@@ -1085,11 +1065,9 @@ fn child_folder_row(
         if text.len() <= META_READ_MAX_BYTES as usize {
             return heading(text);
         }
-        decode_note_head(text.as_bytes()[..META_READ_MAX_BYTES as usize].to_vec(), true)
-            .ok()
-            .and_then(|s| heading(&s))
+        heading(&text[..text.floor_char_boundary(META_READ_MAX_BYTES as usize)])
     };
-    match decode_note_head(buf, !small && truncated) {
+    match read {
         Ok(text) if small => {
             let pages = count.then(|| scan_index(&text).entries.len());
             *links = index_links(folder, &index_path, &text);
@@ -1256,8 +1234,7 @@ fn list_with_diffs_and_extras_with_meta(
                 listed_folders.insert(item.path.clone());
             }
         } else if !item.diff {
-            if let Ok((buf, truncated)) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f))
-                && let Ok(text) = decode_note_head(buf, truncated)
+            if let Ok((text, _)) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f))
             {
                 label = heading(&text);
                 if !is_index_name(&item.name) && with_excerpt {
@@ -2634,6 +2611,30 @@ mod tests {
     }
 
     #[test]
+    fn heading_and_fixed_head_validate_the_character_across_the_boundary() {
+        let path = std::env::temp_dir().join(format!("marklore-head-{}.md", std::process::id()));
+        let mut prefix = b"# Title\n\n".to_vec();
+        prefix.resize(META_READ_BYTES as usize - 1, b' ');
+        for (tail, valid) in [
+            (&b"\xf0"[..], false),
+            (b"\xf0\x9f", false),
+            (b"\xf0\x9f\x98X", false),
+            (b"\xf0\x9f\x98\x80", true),
+        ] {
+            fs::write(&path, [prefix.as_slice(), tail].concat()).unwrap();
+            let head = read_text_head(&path, META_READ_BYTES);
+            if valid {
+                assert_eq!(head.unwrap().as_bytes(), prefix.as_slice());
+                assert_eq!(file_leading_heading(&path).as_deref(), Some("Title"));
+            } else {
+                assert_eq!(head.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                assert_eq!(file_leading_heading(&path), None);
+            }
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn file_leading_heading_reads_past_4kib_frontmatter_in_bounded_steps() {
         let dir = std::env::temp_dir().join(format!("marklore-file-heading-long-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2670,7 +2671,7 @@ mod tests {
         let (buf, truncated) = read_meta_prefix(&mut file).unwrap();
         assert_eq!(buf.len() as u64, META_READ_BYTES);
         assert!(truncated);
-        assert_eq!(heading(&decode_note_head(buf, truncated).unwrap()).as_deref(), Some("Early Heading"));
+        assert_eq!(heading(&buf).as_deref(), Some("Early Heading"));
         assert_eq!(file_leading_heading(&large).as_deref(), Some("Early Heading"));
 
         let _ = fs::remove_dir_all(&dir);

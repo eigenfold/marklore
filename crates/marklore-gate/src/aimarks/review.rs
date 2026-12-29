@@ -929,7 +929,7 @@ impl Proposals {
 
     pub(crate) fn take_reason_submit(&mut self, cx: &mut Context<Self>) -> Option<(RejectScope, String)> {
         let popup = self.reason_popup.take()?;
-        let text = popup.input.read(cx).buf.text.trim().to_owned();
+        let text = popup.input.read(cx).buf.text.clone();
         cx.notify();
         Some((popup.scope, text))
     }
@@ -2532,6 +2532,37 @@ mod tests {
         });
         vcx.run_until_parked();
         (shell, vcx, note)
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn accepting_a_review_writes_the_reviewed_note_once() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-review-write-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, note) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "\u{feff}a\r\nb\nc\n",
+            &[&[("a\nb\nc", "a\nb\nX\nc")]],
+        );
+        enter_review(&shell, vcx, 0);
+        let id = vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            let id = s.ai_marks.proposals.read(cx).list()[0].id.clone();
+            s.decide_proposal_all(Verdict::Accept, None, w, cx);
+            id
+        }));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let queue = &shell.read(cx).tree_queue;
+            assert!(!queue.is_busy());
+            assert_eq!(queue.note_writes, 1);
+        });
+        assert_eq!(std::fs::read(note).unwrap(), b"\xef\xbb\xbfa\r\nb\nX\r\nc\n");
+        let proposal = Store::new(dir.join("ai")).get_proposal(&id).unwrap().unwrap();
+        assert_eq!(proposal["status"], "accepted");
+        assert_eq!(proposal["saved"], true);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "shot")]

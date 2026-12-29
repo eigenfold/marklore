@@ -3,8 +3,6 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -474,8 +472,9 @@ impl RawHeadings {
             .filter(|a| a.heading_kind)
             .map(|a| (a.line, a.id))
             .collect();
-        let starts =
-            std::iter::once(bom).chain(body.match_indices('\n').map(|(at, _)| bom + at + 1)).collect();
+        let starts = marklore_core::properties::line_ranges(body)
+            .map(|(line, _)| bom + line.start)
+            .collect();
         Self { text, ranges, heads, starts, reparsed: RefCell::default() }
     }
 }
@@ -532,7 +531,7 @@ fn raw_line_heading(doc: &Document, raw: &RawHeadings, anchor: &str) -> Option<(
             // indexed line without reparsing the container or snapping nearby.
             let start = line_start(heads[hit].0)?;
             let end = text[start..block_range.end]
-                .find('\n')
+                .find(['\r', '\n'])
                 .map_or(block_range.end, |nl| start + nl);
             let rel_start = start.saturating_sub(block_range.start);
             let rel_end = end.saturating_sub(block_range.start);
@@ -690,11 +689,7 @@ pub fn find_heading_block(doc: &Document, anchor: &str) -> Option<(usize, String
 }
 
 fn read_note_title(path: &Path) -> Option<String> {
-    let mut buf = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(16 * 1024).read_to_end(&mut buf))
-        .ok()?;
-    let text = String::from_utf8_lossy(&buf);
+    let text = marklore_core::library::read_text_head(path, 16 * 1024).ok()?;
     let doc = Document::open(&text);
     for entry in &doc.blocks {
         match &entry.block {

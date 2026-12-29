@@ -159,29 +159,10 @@ pub struct AppliedDraftPatch {
 }
 
 pub(super) fn split_line_byte_ranges(s: &str) -> Vec<(usize, usize)> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            let end = if bytes.get(i + 1) == Some(&b'\n') { i + 2 } else { i + 1 };
-            out.push((start, end));
-            start = end;
-            i = end;
-        } else if bytes[i] == b'\n' {
-            let end = i + 1;
-            out.push((start, end));
-            start = end;
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    if start < bytes.len() {
-        out.push((start, bytes.len()));
-    }
-    out
+    crate::properties::line_ranges(s)
+        .filter(|(line, _)| line.start < s.len())
+        .map(|(line, next)| (line.start, next))
+        .collect()
 }
 
 pub(super) fn trim_hunk_edit(
@@ -435,53 +416,54 @@ pub(super) fn diff_text_edits_with_dests(
 
     let a_mid = &a_lines[lo..a_hi];
     let b_mid = &b_lines[lo..b_hi];
-    let a_byte_lo = if lo < a_lines.len() { a_lines[lo].0 } else { old.len() };
     let a_byte_hi = if a_hi < a_lines.len() { a_lines[a_hi].0 } else { old.len() };
-    let b_byte_lo = if lo < b_lines.len() { b_lines[lo].0 } else { new.len() };
     let b_byte_hi = if b_hi < b_lines.len() { b_lines[b_hi].0 } else { new.len() };
-
-    if a_mid.is_empty() || b_mid.is_empty() || a_mid.len().saturating_mul(b_mid.len()) > 250_000 {
-        let mut edits = Vec::new();
-        push_refined_hunk_edits(
-            old,
-            new,
-            a_byte_lo,
-            a_byte_hi,
-            b_byte_lo,
-            b_byte_hi,
-            old_dests,
-            new_dests,
-            &mut edits,
-        );
-        return edits;
-    }
 
     let m = a_mid.len();
     let n = b_mid.len();
-    let stride = n + 1;
-    let mut dp = vec![0u32; (m + 1) * stride];
-    for i in (0..m).rev() {
-        let a_s = &old[a_mid[i].0..a_mid[i].1];
-        for j in (0..n).rev() {
-            dp[i * stride + j] = if a_s == &new[b_mid[j].0..b_mid[j].1] {
-                dp[(i + 1) * stride + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-            };
+    let mut matches = Vec::new();
+    if m.saturating_mul(n) > 250_000 {
+        // Still separate unchanged lines when a full LCS table is too large.
+        // Take the next equal line in order, so adding a line between distant
+        // changes does not take the intervening lines' original endings away.
+        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (j, &(start, end)) in b_mid.iter().enumerate() {
+            positions.entry(&new[start..end]).or_default().push(j);
         }
-    }
+        let mut next = 0;
+        for (i, &(start, end)) in a_mid.iter().enumerate() {
+            if let Some(js) = positions.get(&old[start..end])
+                && let Some(&j) = js.get(js.partition_point(|&j| j < next))
+            {
+                matches.push((i, j));
+                next = j + 1;
+            }
+        }
+    } else if m > 0 && n > 0 {
+        let stride = n + 1;
+        let mut dp = vec![0u32; (m + 1) * stride];
+        for i in (0..m).rev() {
+            let a_s = &old[a_mid[i].0..a_mid[i].1];
+            for j in (0..n).rev() {
+                dp[i * stride + j] = if a_s == &new[b_mid[j].0..b_mid[j].1] {
+                    dp[(i + 1) * stride + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
 
-    let mut matches: Vec<(usize, usize)> = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < m && j < n {
-        if old[a_mid[i].0..a_mid[i].1] == new[b_mid[j].0..b_mid[j].1] {
-            matches.push((i, j));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            i += 1;
-        } else {
-            j += 1;
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old[a_mid[i].0..a_mid[i].1] == new[b_mid[j].0..b_mid[j].1] {
+                matches.push((i, j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                i += 1;
+            } else {
+                j += 1;
+            }
         }
     }
     matches.push((m, n));
@@ -2603,11 +2585,19 @@ pub(super) fn write_rewritten_text_bytes(
     )))
 }
 
-pub(super) fn push_unchecked(unchecked: &mut Vec<String>, file: &Path) {
-    let label = file_label(file);
-    if !unchecked.iter().any(|name| name == &label) {
-        unchecked.push(label);
+pub(super) fn push_unchecked(unchecked: &mut Vec<PathBuf>, file: &Path) {
+    if !unchecked.iter().any(|path| path == file) {
+        unchecked.push(file.to_path_buf());
     }
+}
+
+/// Library-relative labels for files we could not inspect.
+pub fn unchecked_names(root: &Path, files: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<_> = files.iter().map(|path| {
+        crate::paths::display_path(path.strip_prefix(root).unwrap_or(path))
+    }).collect();
+    names.sort_by(|a, b| library::name_order(a, b));
+    names
 }
 
 /// After a rename or move every file is rewritten on its own: one that fails
@@ -2678,7 +2668,7 @@ pub fn edit_tree_index(
         edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase()))
     })
     .map(|write| write.map(|(record, before, after)| {
-        let text = String::from_utf8(before).ok().zip(String::from_utf8(after).ok());
+        let text = library::decode_note_bytes(before).ok().zip(library::decode_note_bytes(after).ok());
         (record.path, text)
     }))
 }

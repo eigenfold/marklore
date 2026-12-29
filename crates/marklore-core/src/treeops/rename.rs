@@ -327,7 +327,7 @@ pub(super) fn prepare_held_note_link_update(
     moves: &[(String, String)],
     twins: &CaseTwins,
     anchors: &[AnchorMove],
-    unchecked: &mut Vec<String>,
+    unchecked: &mut Vec<PathBuf>,
 ) -> Result<Option<PreparedNoteLink>, String> {
     let now_path = PathBuf::from(twins.moved_path(&file.to_string_lossy(), moves));
     match read_file_held(file) {
@@ -353,7 +353,7 @@ fn disk_link_update(
     moves: &[(String, String)],
     twins: &CaseTwins,
     anchors: &[AnchorMove],
-    unchecked: Option<&mut Vec<String>>,
+    unchecked: Option<&mut Vec<PathBuf>>,
 ) -> Option<PreparedNoteLink> {
     let orig_str = file.to_string_lossy().into_owned();
     let now_str = now_path.to_string_lossy().into_owned();
@@ -1110,7 +1110,7 @@ pub(super) fn execute_library_rename_with_hooks(
 
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
-    let mut unchecked: Vec<String> = Vec::new();
+    let mut unchecked = Vec::new();
 
     let transform_own_index = |idx_str: &str, t: &str| -> Option<(String, bool)> {
         let step1 = rename_in_index_for_kind(
@@ -1358,7 +1358,7 @@ pub(super) fn execute_library_rename_with_hooks(
         }
     }
 
-    unchecked.sort_by(|a, b| library::name_order(a, b));
+    let unchecked = unchecked_names(root.unwrap_or(folder), &unchecked);
     if !moved
         && plan.entry_title.is_none()
         && disk_writes.is_empty()
@@ -1379,6 +1379,7 @@ pub(super) fn execute_library_rename_with_hooks(
         }));
     }
 
+    validate_rewrites(&disk_writes, &draft_patches)?;
     prepare_backups(backups)?;
 
     let moves = if moved {
@@ -1499,8 +1500,8 @@ pub(super) fn execute_library_rename_with_hooks(
                 rewritten_count += 1;
             }
             if let (Ok(bs), Ok(as_)) = (
-                String::from_utf8(w.before_bytes.clone()),
-                String::from_utf8(w.after_bytes.clone()),
+                library::decode_note_bytes(w.before_bytes.clone()),
+                library::decode_note_bytes(w.after_bytes.clone()),
             ) {
                 disk_rewrites.push((w.now_path.clone(), bs, as_));
             }

@@ -428,7 +428,7 @@ impl Access {
 }
 
 pub(crate) struct Content {
-    pub text: String,
+    pub prepared: PreparedNote,
     pub modified: String,
     version: String,
 }
@@ -450,7 +450,7 @@ impl Content {
         })?;
         let version = format!("{:x}", Sha256::digest(raw.as_bytes()))[..16].into();
         Ok(Self {
-            text: PreparedNote::new(&raw).into_text(),
+            prepared: PreparedNote::new(&raw),
             modified: timestamp(
                 chrono::DateTime::<chrono::Utc>::from(stat.modified()?).timestamp_millis(),
             ),

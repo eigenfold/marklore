@@ -669,20 +669,7 @@ fn note_encoding() {
     let dir = fresh("rule-note-encoding");
     let (root, backups) = (dir.join("lib"), dir.join("backups"));
     fs::create_dir(&root).unwrap();
-    let samples: &[(&str, &[u8], Option<&str>)] = &[
-        ("plain.md", b"# Plan\nbody", Some("# Plan\nbody")),
-        ("bom.md", b"\xef\xbb\xbf# Plan\n", Some("\u{feff}# Plan\n")),
-        ("crlf.md", b"# Plan\r\nbody\r\n", Some("# Plan\r\nbody\r\n")),
-        ("mixed.md", b"a\r\nb\nc\rd", Some("a\r\nb\nc\rd")),
-        ("nul-mid.md", b"hello\0world", None),
-        ("nul-end.md", b"hello\0", None),
-        ("utf16le-bom.md", b"\xff\xfea\0b\0", None),
-        ("utf16be-bom.md", b"\xfe\xff\0a\0b", None),
-        ("utf16le-nobom.md", b"a\0b\0", None),
-        ("broken.md", b"ok\xffbad", None),
-        ("empty.md", b"", Some("")),
-        ("bom-only.md", b"\xef\xbb\xbf", Some("\u{feff}")),
-    ];
+    let samples = include!("fixtures/rules/note-bytes.rs");
     let opts = export_multi::MultiExportOptions {
         title: "x".to_string(),
         page_breaks: false,
@@ -724,7 +711,7 @@ fn note_encoding() {
         );
         let rewritten = treeops::rewrite_note(&p, &backups, |t| Some(format!("{t}x")));
         match expected {
-            Some(want) => {
+            Some((want, _, _)) => {
                 assert_eq!(capped.as_deref(), Some(*want), "{name} capped");
                 assert_eq!(note.as_deref(), Some(*want), "{name} read_note");
                 assert_eq!(head.as_deref(), Some(*want), "{name} head");

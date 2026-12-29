@@ -527,26 +527,13 @@ mod tests {
         std::fs::write(&ok_path, b"\xD6\xD0\xCE\xC4").unwrap();
         assert!(note.load_text_and_lower().is_none());
 
-        let samples: &[(&str, &[u8], Option<&str>)] = &[
-            ("plain.md", b"# Plan\nbody", Some("# Plan\nbody")),
-            ("bom.md", b"\xef\xbb\xbf# Plan\n", Some("# Plan\n")),
-            ("crlf.md", b"# Plan\r\nbody\r\n", Some("# Plan\r\nbody\r\n")),
-            ("mixed.md", b"a\r\nb\nc\rd", Some("a\r\nb\nc\rd")),
-            ("nul-mid.md", b"hello\0world", None),
-            ("nul-end.md", b"hello\0", None),
-            ("utf16le-bom.md", b"\xff\xfea\0b\0", None),
-            ("utf16be-bom.md", b"\xfe\xff\0a\0b", None),
-            ("utf16le-nobom.md", b"a\0b\0", None),
-            ("broken.md", b"ok\xffbad", None),
-            ("empty.md", b"", Some("")),
-            ("bom-only.md", b"\xef\xbb\xbf", Some("")),
-        ];
+        let samples = include!("../../marklore-core/tests/fixtures/rules/note-bytes.rs");
         for (name, bytes, expected) in samples {
             let p = dir.join(name);
             std::fs::write(&p, bytes).unwrap();
             let loaded = read_note_with(&p.to_string_lossy(), true, None, true);
             match expected {
-                Some(want) => {
+                Some((_, want, _)) => {
                     let Loaded::Put(_, n) = loaded else { panic!("{name} should load") };
                     assert_eq!(n.load_text_and_lower().unwrap().0.as_ref(), *want, "{name}");
                 }

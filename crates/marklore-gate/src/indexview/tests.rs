@@ -1995,6 +1995,7 @@ mod suite {
         for (text, rows) in [
             ("# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n", 2),
             ("# Title\r\n\r\n- [Alpha](alpha.md)\r\n- [Beta](beta.md)", 2),
+            ("# Title\r\r- [Alpha](alpha.md)\r- [Beta](beta.md)", 2),
             ("- [Alpha](alpha.md)\n", 1),
         ] {
             let entries = marklore_core::index_list::scan_index(text).entries;

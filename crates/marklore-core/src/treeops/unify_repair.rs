@@ -41,6 +41,7 @@ pub struct UnifyPlan {
     pub folder: PathBuf,
     pub notes: Vec<UnifyChange>,
     pub skipped: Vec<SkippedNote>,
+    pub unchecked: Vec<PathBuf>,
 }
 
 pub(super) fn is_skipped_dir_name(name: &str) -> bool {
@@ -127,6 +128,12 @@ pub fn plan_unify(
 
     let mut notes = Vec::new();
     let mut skipped = Vec::new();
+    let mut unchecked = Vec::new();
+    let mut read = |path: &Path| {
+        library::read_text_capped(path)
+            .inspect_err(|_| push_unchecked(&mut unchecked, path))
+            .ok()
+    };
     for dir in folders {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         let mut items: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
@@ -145,7 +152,7 @@ pub fn plan_unify(
             .map(|(name, _, _)| name.as_str())
             .collect();
         let entries = find_index_name(&regular_names)
-            .and_then(|idx_name| library::read_text_capped(&dir.join(idx_name)).ok())
+            .and_then(|idx_name| read(&dir.join(idx_name)))
             .map_or(Vec::new(), |text| scan_index(&text).entries);
         let in_folder = FolderNames::new(names.iter().copied());
 
@@ -168,7 +175,7 @@ pub fn plan_unify(
                 skipped.push(SkippedNote { path: file.clone(), name: name.clone() });
                 continue;
             }
-            let Ok(text) = library::read_text_capped(file) else { continue };
+            let Some(text) = read(file) else { continue };
             let head = leading_heading(&text);
             let entry = in_folder.entry_of(&entries, name);
             let entry_text = entry.map(|e| entries[e].title.trim().to_string());
@@ -240,7 +247,7 @@ pub fn plan_unify(
         }
     }
 
-    Ok(UnifyPlan { folder: root_folder, notes, skipped })
+    Ok(UnifyPlan { folder: root_folder, notes, skipped, unchecked })
 }
 
 /// Applies `plan_unify` in one undoable batch (`desktop/files.mjs::unifyNames` + `note-moves.mjs`).
@@ -302,13 +309,12 @@ pub(super) fn execute_unify_with_undo_hook(
                 undo: None,
                 notices: Vec::new(),
                 failed: Vec::new(),
-                unchecked: Vec::new(),
+                unchecked: unchecked_names(root, &plan.unchecked),
             },
             0,
         ));
     }
 
-    prepare_backups(backups)?;
     let all_notes = collect_all_notes(root);
 
     let planned_moves: Vec<(PathBuf, PathBuf)> = plan
@@ -337,7 +343,7 @@ pub(super) fn execute_unify_with_undo_hook(
 
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
-    let mut unchecked: Vec<String> = Vec::new();
+    let mut unchecked = plan.unchecked;
     for change in &plan.notes {
         if change.heading.is_none() && change.front.is_none() {
             continue;
@@ -407,9 +413,11 @@ pub(super) fn execute_unify_with_undo_hook(
     if !moves_str.is_empty() {
         prepare_move_link_rewrites(all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes, &mut unchecked)?;
     }
-    unchecked.sort_by(|a, b| library::name_order(a, b));
+    let unchecked = unchecked_names(root, &unchecked);
 
     let draft_patches = finalize_draft_patches(draft_map);
+    validate_rewrites(&disk_writes, &draft_patches)?;
+    prepare_backups(backups)?;
 
     let mut draft_undos = build_draft_undos(&draft_patches, &planned_moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
@@ -815,7 +823,7 @@ pub fn apply_index_repair(
     let (rewritten_paths, rewritten_count, disk_rewrites, undo) = match write {
         Some((rec, before_b, after_b)) => {
             let mut rewrites = Vec::new();
-            if let (Ok(bs), Ok(as_)) = (String::from_utf8(before_b), String::from_utf8(after_b)) {
+            if let (Ok(bs), Ok(as_)) = (library::decode_note_bytes(before_b), library::decode_note_bytes(after_b)) {
                 rewrites.push((index_file.to_path_buf(), bs, as_));
             }
             (

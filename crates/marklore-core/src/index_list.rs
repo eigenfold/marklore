@@ -475,45 +475,13 @@ pub fn link_folder(href: &str) -> Option<LinkFolder> {
 pub fn scan_index(text: &str) -> IndexScan {
     let bom = if text.starts_with('\u{feff}') { "\u{feff}" } else { "" };
     let body = &text[bom.len()..];
-    let mut lines = Vec::new();
-    let mut offset = bom.len();
-    let bytes = body.as_bytes();
-    let mut line_start = 0usize;
-    let mut i = 0usize;
-    while i <= bytes.len() {
-        if i == bytes.len() {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: String::new(),
-                start: offset,
-            });
-            break;
-        }
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: "\r\n".to_string(),
-                start: offset,
-            });
-            offset += own.len() + 2;
-            i += 2;
-            line_start = i;
-        } else if bytes[i] == b'\n' {
-            let own = &body[line_start..i];
-            lines.push(IndexLine {
-                text: own.to_string(),
-                eol: "\n".to_string(),
-                start: offset,
-            });
-            offset += own.len() + 1;
-            i += 1;
-            line_start = i;
-        } else {
-            i += 1;
-        }
-    }
+    let lines: Vec<_> = crate::properties::line_ranges(body)
+        .map(|(range, next)| IndexLine {
+            start: bom.len() + range.start,
+            eol: body[range.end..next].to_string(),
+            text: body[range].to_string(),
+        })
+        .collect();
 
     let line_refs: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
     let skip = index_skips(text, &line_refs);
@@ -853,8 +821,8 @@ fn finish(scan: &IndexScan, mut lines: Vec<LineBuf>, line: Option<usize>) -> Opt
     }
     let mut text = String::from(scan.bom);
     for l in &lines {
-        text.push_str(&l.text);
-        text.push_str(&l.eol);
+        treeops::append_fragment(&mut text, &l.text);
+        treeops::append_fragment(&mut text, &l.eol);
     }
     let change = difference(&scan.source, &text)?;
     Some(IndexEdit { text, change, line })
@@ -1198,8 +1166,8 @@ pub fn note_excerpt(text: &str, title: &str) -> String {
     let mut comment = false;
     let mut heading: Option<String> = None;
 
-    for raw in body.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw).trim();
+    for (range, _) in crate::properties::line_ranges(body) {
+        let line = body[range].trim();
         if line.starts_with("```") || line.starts_with("~~~") {
             fence = !fence;
             continue;

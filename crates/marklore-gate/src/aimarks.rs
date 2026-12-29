@@ -2696,8 +2696,9 @@ mod tests {
             marklore_ai::edits::Edit { old_text: "hello ".into(), new_text: "hello".into() },
             marklore_ai::edits::Edit { old_text: "world".into(), new_text: " world".into() },
         ];
-        let changes = marklore_ai::edits::locate(original, &edits).unwrap();
-        assert_eq!(marklore_ai::edits::apply(original, &changes), original);
+        let prepared = marklore_ai::edits::PreparedNote::new(original);
+        let changes = prepared.locate(&edits).unwrap();
+        assert_eq!(prepared.apply_unix(&changes), original);
 
         let prop = review::propose_edit(&store, author, "Notes/Note.md", "cancel", &edits, &[], None).unwrap();
         let pid = prop["id"].as_str().unwrap();

@@ -1294,13 +1294,21 @@ mod tests {
                 let odd = format!("{}😀tail", "a".repeat(max - 1));
                 let trailing = "keep space ".to_string();
                 let (input, vcx) = app.add_window_view(|_, cx| {
-                    TemplateInput::for_proposal_reason(WeakEntity::new_invalid(), odd, "", max, font("sans"), cx)
+                    TemplateInput::for_proposal_reason(WeakEntity::new_invalid(), odd.clone(), "", max, font("sans"), cx)
                 });
                 vcx.update(|_, cx| input.update(cx, |v, _| {
-                    let stored = store_feedback(&v.buf.text, max).unwrap();
+                    let stored = store_feedback(&odd, max).unwrap();
                     assert_eq!(v.buf.text, "a".repeat(max - 1));
                     assert_eq!(v.buf.text.trim(), stored);
                     assert!(!v.buf.text.contains('\u{fffd}'));
+                }));
+                let raw = format!(" {}😀", "a".repeat(max - 2));
+                let (leading, vcx) = app.add_window_view(|_, cx| {
+                    TemplateInput::for_proposal_reason(WeakEntity::new_invalid(), raw.clone(), "", max, font("sans"), cx)
+                });
+                vcx.update(|_, cx| leading.update(cx, |v, _| {
+                    assert_eq!(v.buf.text, format!(" {}", "a".repeat(max - 2)));
+                    assert_eq!(store_feedback(&raw, max), Some("a".repeat(max - 2)));
                 }));
                 let (space_in, vcx) = app.add_window_view(|_, cx| {
                     TemplateInput::for_proposal_reason(WeakEntity::new_invalid(), trailing, "", max, font("sans"), cx)

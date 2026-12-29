@@ -33,7 +33,7 @@ pub fn propose_edit(
     let (found, version, touched) = Access::by_choice_in_force(store, |access| {
         let found = access.locate(note, true)?;
         let content = access.content(&found)?;
-        let changes = edits::locate(&content.text, edits)?;
+        let changes = content.prepared.locate(edits)?;
         let mut touched = vec![Vec::new(); edits.len()];
         if !marks.is_empty() {
             let here = store.marks_of(&found.file)?;
@@ -66,7 +66,7 @@ pub fn propose_edit(
                     continue;
                 }
                 let [quote, prefix, suffix] = ["quote", "prefix", "suffix"].map(|key| string(&mark[key]));
-                let Some(span) = locate_anchor(&content.text, quote, prefix, suffix) else {
+                let Some(span) = locate_anchor(content.prepared.text(), quote, prefix, suffix) else {
                     continue;
                 };
                 for change in &changes {
@@ -391,24 +391,11 @@ mod tests {
         let (_dir, store, file) = fixture()?;
         let access = Access::load(&store)?;
         let found = access.locate("Notes/Plan.md", true)?;
-        let samples: &[(&str, &[u8], Option<&str>)] = &[
-            ("plain", b"# Plan\nbody", Some("# Plan\nbody")),
-            ("bom", b"\xef\xbb\xbf# Plan\n", Some("# Plan\n")),
-            ("crlf", b"# Plan\r\nbody\r\n", Some("# Plan\nbody\n")),
-            ("mixed", b"a\r\nb\nc\rd", Some("a\nb\nc\nd")),
-            ("nul-mid", b"hello\0world", None),
-            ("nul-end", b"hello\0", None),
-            ("utf16le-bom", b"\xff\xfea\0b\0", None),
-            ("utf16be-bom", b"\xfe\xff\0a\0b", None),
-            ("utf16le-nobom", b"a\0b\0", None),
-            ("broken", b"ok\xffbad", None),
-            ("empty", b"", Some("")),
-            ("bom-only", b"\xef\xbb\xbf", Some("")),
-        ];
+        let samples = include!("../../marklore-core/tests/fixtures/rules/note-bytes.rs");
         for (name, bytes, expected) in samples {
             fs::write(&file, bytes)?;
             match expected {
-                Some(want) => assert_eq!(access.content(&found)?.text, *want, "{name}"),
+                Some((_, _, want)) => assert_eq!(access.content(&found)?.prepared.text(), *want, "{name}"),
                 None => assert_eq!(
                     access.content(&found).err().unwrap().to_string(),
                     "The encoded data was not valid for encoding utf-8",
@@ -435,7 +422,8 @@ mod tests {
         let prop = propose(&store)?;
         let odd_reason = format!("{}😀", "a".repeat(MAX_REASON_UTF16 - 1));
         let odd_note = format!("{}😀", "b".repeat(MAX_OWNER_NOTE_UTF16 - 1));
-        let reasons = [Some(odd_reason.as_str()), None];
+        let leading = format!(" {}😀", "a".repeat(MAX_REASON_UTF16 - 2));
+        let reasons = [Some(odd_reason.as_str()), Some(leading.as_str())];
         let res = decide(
             &store,
             string(&prop["id"]),
@@ -443,6 +431,7 @@ mod tests {
             Feedback { reasons: Some(&reasons), owner_note: Some(&odd_note), ..Feedback::default() },
         )?;
         assert_eq!(res["reasons"][0], "a".repeat(MAX_REASON_UTF16 - 1));
+        assert_eq!(res["reasons"][1], "a".repeat(MAX_REASON_UTF16 - 2));
         assert_eq!(res["ownerNote"], "b".repeat(MAX_OWNER_NOTE_UTF16 - 1));
         Ok(())
     }
@@ -534,12 +523,11 @@ pub fn clean_feedback_input(text: &str, max: usize) -> String {
     utf16_prefix(&flat, max).to_owned()
 }
 
-/// Normalizes owner feedback for storage: line breaks become spaces, outer
-/// whitespace is trimmed, and text is cut at `max` UTF-16 units.
+/// Store the same text as the field, without its outer whitespace.
 pub fn store_feedback(text: &str, max: usize) -> Option<String> {
-    let flat = flatten_lines(text);
-    let trimmed = flat.trim();
-    (!trimmed.is_empty()).then(|| utf16_prefix(trimmed, max).to_owned())
+    let cleaned = clean_feedback_input(text, max);
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn failure(p: &mut Value, error: &str) {
@@ -590,27 +578,9 @@ pub fn decide(
     feedback: Feedback<'_>,
 ) -> Result<Value> {
     const INVALID: &str = "Invalid operation";
-    enum Action<'a> {
-        Reject,
-        AcceptAll,
-        RejectOne(usize),
-        AcceptOne(usize),
-        Finished(&'a [Verdict]),
-        Failed(&'a str),
-        Created,
-    }
-    let (action, draft) = match decision {
-        Decision::Reject => (Action::Reject, None),
-        Decision::AcceptAll(draft) => (Action::AcceptAll, Some(draft)),
-        Decision::RejectOne(index) => (Action::RejectOne(index), None),
-        Decision::AcceptOne(index, draft) => (Action::AcceptOne(index), Some(draft)),
-        Decision::Finished(verdicts, draft) => (Action::Finished(verdicts), draft),
-        Decision::Failed(error) => (Action::Failed(error), None),
-        Decision::Created => (Action::Created, None),
-    };
     let mut revised = None;
     let p = store.change_proposal(id, now(), |p| {
-        if let Action::Failed(error) = action {
+        if let Decision::Failed(error) = decision {
             failure(p, error);
             return Ok(());
         }
@@ -642,14 +612,14 @@ pub fn decide(
         let waiting: Vec<_> = (0..count).filter(|&i| results[i] == "pending").collect();
         let (mut apply, mut keep_results) = (Vec::new(), prior.is_some());
         for &i in &waiting {
-            let verdict = match action {
-                Action::Reject => Verdict::Reject,
-                Action::AcceptAll if is_edit => Verdict::Accept,
-                Action::Created if !is_edit => Verdict::Accept,
-                Action::RejectOne(index) if is_edit && index == i => Verdict::Reject,
-                Action::AcceptOne(index) if is_edit && index == i => Verdict::Accept,
-                Action::RejectOne(_) | Action::AcceptOne(_) if is_edit => continue,
-                Action::Finished(v) if is_edit && v.len() == count => v[i],
+            let verdict = match decision {
+                Decision::Reject => Verdict::Reject,
+                Decision::AcceptAll(_) if is_edit => Verdict::Accept,
+                Decision::Created if !is_edit => Verdict::Accept,
+                Decision::RejectOne(index) if is_edit && index == i => Verdict::Reject,
+                Decision::AcceptOne(index, _) if is_edit && index == i => Verdict::Accept,
+                Decision::RejectOne(_) | Decision::AcceptOne(..) if is_edit => continue,
+                Decision::Finished(v, _) if is_edit && v.len() == count => v[i],
                 _ => return Err(INVALID.into()),
             };
             results[i] = verdict.status();
@@ -657,14 +627,14 @@ pub fn decide(
                 apply.push(i);
             }
         }
-        match action {
-            Action::RejectOne(index) | Action::AcceptOne(index) => {
+        match decision {
+            Decision::RejectOne(index) | Decision::AcceptOne(index, _) => {
                 if !is_edit || !waiting.contains(&index) {
                     return Err(INVALID.into());
                 }
                 keep_results = true;
             }
-            Action::Finished(_) => keep_results = true,
+            Decision::Finished(..) => keep_results = true,
             _ => {}
         }
         let reasons = if let Some(reasons) = feedback.reasons {
@@ -686,14 +656,16 @@ pub fn decide(
             "rejected"
         };
         let results = keep_results.then(|| json!(results));
-        if !apply.is_empty() && matches!(action, Action::Created) {
+        if !apply.is_empty() && matches!(decision, Decision::Created) {
             p["saved"] = json!(true);
         } else if !apply.is_empty() {
             if !is_edit {
                 return Err(INVALID.into());
             }
-            let Some(current) = draft.as_deref() else {
-                return Err(INVALID.into());
+            let current = match decision {
+                Decision::AcceptAll(draft) | Decision::AcceptOne(_, draft)
+                | Decision::Finished(_, Some(draft)) => draft,
+                _ => return Err(INVALID.into()),
             };
             let access = Access::load(store)?;
             if let Err(error) = access.locate(string(&p["file"]), true) {
@@ -714,7 +686,7 @@ pub fn decide(
                 .filter(|(_, i)| apply.contains(i))
                 .map(|(change, _)| change)
                 .collect();
-            revised = Some(prepared.apply_raw(&accepted));
+            revised = Some((current, prepared.apply_raw(&accepted)));
             p["saved"] = json!(feedback.saved && p["saved"] != false);
         }
         p["status"] = json!(status);
@@ -732,7 +704,7 @@ pub fn decide(
         }
         Ok(())
     })?;
-    if let (Some(draft), Some(revised)) = (draft, revised) {
+    if let Some((draft, revised)) = revised {
         *draft = revised;
     }
     if p["status"] == "accepted" && p["marks"].as_array().is_some_and(|marks| !marks.is_empty()) {

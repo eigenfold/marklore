@@ -2742,14 +2742,7 @@ impl Editor {
 /// The bytes of line `line` of `text`, without its line ending. Lines count
 /// from 0, as `IndexListEntry::line` does.
 fn line_byte_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
-    let mut start = 0;
-    for (ix, own) in text.split_inclusive('\n').enumerate() {
-        if ix == line {
-            return Some(start..start + own.trim_end_matches(['\r', '\n']).len());
-        }
-        start += own.len();
-    }
-    None
+    marklore_core::properties::line_ranges(text).nth(line).map(|(range, _)| range)
 }
 
 #[cfg(feature = "shot")]

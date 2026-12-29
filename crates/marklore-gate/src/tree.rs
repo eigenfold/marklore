@@ -159,7 +159,7 @@ impl FolderRows {
         let (listed, heading) = match index_name.as_deref() {
             Some(index) => {
                 let index_path = folder.join(index);
-                match std::fs::read_to_string(&index_path) {
+                match library::read_text_capped(&index_path) {
                     Ok(text) => {
                         let heading = treeops::leading_heading(&text).map(|h| h.title);
                         let rows: Vec<&str> = entries.iter().chain(&extra_notes).map(|e| e.name.as_str()).collect();

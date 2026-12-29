@@ -115,18 +115,22 @@ fn with_line_end_of(lead: &str, yaml: &str) -> String {
     split_lines(yaml).join(line_end(lead))
 }
 
-/// The lines of `yaml`, by the same line ends as the fences around it
-/// (`line_at`).
-pub(crate) fn split_lines(yaml: &str) -> Vec<&str> {
-    let (mut lines, mut at) = (Vec::new(), 0);
-    loop {
-        let (line, next) = line_at(yaml, at);
-        lines.push(line);
-        if next == at + line.len() {
-            return lines;
-        }
-        at = next;
-    }
+/// Each line's byte range, excluding its break, and the offset after the
+/// break. Includes the empty line at EOF when the note ends with a break.
+pub fn line_ranges(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> + '_ {
+    let mut at = Some(0);
+    std::iter::from_fn(move || {
+        let start = at?;
+        let (line, next) = line_at(text, start);
+        let end = start + line.len();
+        at = (next != end).then_some(next);
+        Some((start..end, next))
+    })
+}
+
+/// The lines of a note or its YAML, with CRLF, CR and LF treated alike.
+pub fn split_lines(text: &str) -> Vec<&str> {
+    line_ranges(text).map(|(range, _)| &text[range]).collect()
 }
 
 fn is_ws(c: char) -> bool {
@@ -1016,7 +1020,9 @@ pub fn front_blanked(text: &str) -> Cow<'_, str> {
 
 /// How many lines of a note its front matter takes.
 pub(crate) fn front_lines(text: &str) -> usize {
-    split_front(text).map_or(0, |front| text[..front.body].lines().count())
+    split_front(text).map_or(0, |front| {
+        line_ranges(text).take_while(|(line, _)| line.start < front.body).count()
+    })
 }
 
 /// Whether `text` opens front matter that it does not close.

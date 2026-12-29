@@ -1,70 +1,26 @@
 //! Exact-text edits and the ranges used to review them. Offsets are UTF-8
 //! byte offsets into the source or result, as in the gate's document core.
 
-use std::{borrow::Cow, ops::Range, sync::LazyLock};
+use std::{ops::Range, sync::LazyLock};
 
 use regex::Regex;
 
 pub const MAX_EDITS: usize = 50;
 
-pub fn unix(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        Cow::Borrowed(text)
-    }
-}
+pub use marklore_core::treeops::unix;
 
 /// A note's text prepared once for locating and applying exact-text AI edits,
 /// keeping its leading UTF-8 BOM and each untouched line's original line ending.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedNote {
-    bom: bool,
-    body: String,
+    raw: String,
     text: String,
-    /// Maps each byte offset `0..=text.len()` in `text` to its byte offset in
-    /// `body`. Empty when `body` has no `\r` (identity mapping).
-    raw_offsets: Vec<usize>,
-    crlf: bool,
 }
 
 impl PreparedNote {
     pub fn new(raw: &str) -> Self {
-        let (bom, body) = match raw.strip_prefix('\u{feff}') {
-            Some(rest) => (true, rest),
-            None => (false, raw),
-        };
-        let crlf = body.contains("\r\n");
-        if !body.contains('\r') {
-            return Self {
-                bom,
-                body: body.to_owned(),
-                text: body.to_owned(),
-                raw_offsets: Vec::new(),
-                crlf,
-            };
-        }
-        let bytes = body.as_bytes();
-        let mut text = String::with_capacity(body.len());
-        let mut raw_offsets = Vec::with_capacity(body.len() + 1);
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\r' {
-                raw_offsets.push(i);
-                text.push('\n');
-                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
-            } else {
-                let ch = body[i..].chars().next().unwrap();
-                let len = ch.len_utf8();
-                for k in 0..len {
-                    raw_offsets.push(i + k);
-                }
-                text.push(ch);
-                i += len;
-            }
-        }
-        raw_offsets.push(body.len());
-        Self { bom, body: body.to_owned(), text, raw_offsets, crlf }
+        let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        Self { raw: raw.to_owned(), text: unix(body).into_owned() }
     }
 
     pub fn text(&self) -> &str {
@@ -87,7 +43,7 @@ impl PreparedNote {
         waiting: &[usize],
     ) -> Result<(Vec<Change>, Vec<usize>), (EditError, usize)> {
         let pending: Vec<Edit> = waiting.iter().map(|&ix| edits[ix].clone()).collect();
-        match locate(&self.text, &pending) {
+        match self.locate(&pending) {
             Ok(changes) => {
                 let indexes = changes.iter().map(|c| waiting[c.edit]).collect();
                 Ok((changes, indexes))
@@ -106,62 +62,15 @@ impl PreparedNote {
     /// Applies sorted, non-overlapping `changes` back onto the original raw text,
     /// keeping the leading BOM and every untouched line's original line ending.
     pub fn apply_raw(&self, changes: &[Change]) -> String {
-        let mut out = String::with_capacity(self.body.len() + usize::from(self.bom) * 3);
-        if self.bom {
-            out.push('\u{feff}');
+        let body = self.raw.strip_prefix('\u{feff}').unwrap_or(&self.raw);
+        let mut out = marklore_core::treeops::edit_lines(body, |_| {
+            changes.iter().map(|c| (c.range.start, c.range.end, c.insert.clone())).collect()
+        }).expect("located edits do not overlap");
+        if body.len() != self.raw.len() {
+            out.insert(0, '\u{feff}');
         }
-        if changes.is_empty() {
-            out.push_str(&self.body);
-            return out;
-        }
-        let fallback = if self.crlf { "\r\n" } else { "\n" };
-        let mut at = 0;
-        for change in changes {
-            let start = self.raw_offset(change.range.start);
-            let end = self.raw_offset(change.range.end);
-            out.push_str(&self.body[at..start]);
-            out.push_str(&restore_eol(&self.body[start..end], &change.insert, fallback));
-            at = end;
-        }
-        out.push_str(&self.body[at..]);
         out
     }
-
-    fn raw_offset(&self, at: usize) -> usize {
-        if self.raw_offsets.is_empty() {
-            at
-        } else {
-            self.raw_offsets[at]
-        }
-    }
-}
-
-fn restore_eol(raw_span: &str, updated: &str, fallback: &str) -> String {
-    if !updated.contains('\n') {
-        return updated.to_owned();
-    }
-    let bytes = raw_span.as_bytes();
-    let eols: Vec<&str> = raw_span
-        .match_indices(['\r', '\n'])
-        .filter(|&(i, s)| s == "\r" || i == 0 || bytes[i - 1] != b'\r')
-        .map(|(i, s)| if s == "\r" && bytes.get(i + 1) == Some(&b'\n') { "\r\n" } else { s })
-        .collect();
-    if updated.matches('\n').count() != eols.len() {
-        let eol = if eols.is_empty() {
-            fallback
-        } else if raw_span.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        return updated.replace('\n', eol);
-    }
-    let mut out = String::with_capacity(updated.len() + eols.len());
-    for (line, eol) in updated.split('\n').zip(eols.into_iter().chain([""])) {
-        out.push_str(line);
-        out.push_str(eol);
-    }
-    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,7 +116,7 @@ impl std::fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
-pub fn locate(text: &str, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
+fn locate(text: &str, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
     let mut changes = Vec::with_capacity(edits.len());
     for (edit, item) in edits.iter().enumerate() {
         let old = unix(&item.old_text);
@@ -251,7 +160,7 @@ pub fn locate(text: &str, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
     Ok(changes)
 }
 
-pub fn apply(text: &str, changes: &[Change]) -> String {
+fn apply(text: &str, changes: &[Change]) -> String {
     let mut out = String::new();
     let mut at = 0;
     for change in changes {
@@ -916,6 +825,30 @@ mod tests {
                 ('+', "Then rest a while.", None, Some(5))
             ]
         );
+    }
+
+    #[test]
+    fn reviewed_line_breaks_survive_insertion_deletion_and_adjoining_fragments() {
+        for (raw, old, new, disk, reviewed) in [
+            ("a\r\nb\nc", "a\nb\nc", "a\nb\nX\nc", "a\r\nb\nX\r\nc", "a\nb\nX\nc"),
+            ("a\r\nb\nX\r\nc", "a\nb\nX\nc", "a\nb\nc", "a\r\nb\nc", "a\nb\nc"),
+            ("a\rX\nb", "X", "", "a\r\r\nb", "a\n\nb"),
+        ] {
+            let prepared = PreparedNote::new(raw);
+            let changes = prepared.locate(&[edit(old, new)]).unwrap();
+            assert_eq!(prepared.apply_unix(&changes), reviewed);
+            let written = prepared.apply_raw(&changes);
+            assert_eq!(written, disk);
+            assert_eq!(PreparedNote::new(&written).text(), reviewed);
+        }
+        // Both ends change, so neither the common prefix nor the suffix
+        // alone can preserve the LF in the middle of this large edit.
+        let raw = format!("first\r\n{}last", "keep\n".repeat(510));
+        let old = format!("first\n{}last", "keep\n".repeat(510));
+        let new = format!("new\nadded\n{}end", "keep\n".repeat(510));
+        let prepared = PreparedNote::new(&raw);
+        let changes = prepared.locate(&[edit(&old, &new)]).unwrap();
+        assert_eq!(prepared.apply_raw(&changes), format!("new\r\nadded\r\n{}end", "keep\n".repeat(510)));
     }
 
     #[test]

@@ -543,8 +543,8 @@ impl UndoBatch {
             }
             if let Some(ab_raw) = &rec.after_backup
                 && !rec.inverse_edits.is_empty()
-                && let Ok(after_base) = fs::read_to_string(resolve_backup_path(ab_raw, backups))
-                && let Ok(saved_str) = std::str::from_utf8(saved_bytes)
+                && let Ok(after_base) = crate::library::read_text_capped(&resolve_backup_path(ab_raw, backups))
+                && let Ok(saved_str) = crate::library::decode_note_str(saved_bytes)
             {
                 let inv_patch = DraftPatch::from_edits(
                     rec.path.clone(),

@@ -245,14 +245,14 @@ fn search_notes(access: &Access, args: &Value) -> Result<Value> {
             return true;
         };
         let name = name.to_string_lossy().into_owned();
-        let lower = content.text.to_lowercase();
+        let lower = content.prepared.text().to_lowercase();
         if let Some(score) = search::rank(&search::bare_name(&name), &lower, &terms) {
             total += 1;
             ranked.push(Ranked {
                 score,
                 note,
                 name,
-                text: content.text,
+                text: content.prepared.into_text(),
                 lower,
             });
             ranked.sort_by(|a, b| {
@@ -326,7 +326,7 @@ fn mark_view(
     if let Some(found) = found {
         let text = cache
             .entry(found.file.clone())
-            .or_insert_with(|| access.content(found).ok().map(|c| c.text));
+            .or_insert_with(|| access.content(found).ok().map(|c| c.prepared.into_text()));
         value["note"] = json!(found.name);
         value["quote"] = json!(cap(&unix(string(&mark["quote"])), 500));
         if let Some((text, at)) = text
@@ -416,7 +416,7 @@ fn context(access: &Access, store: &Store, run: Option<&str>) -> Result<Value> {
             json!({"open_note": null, "note": "The note open in Marklore is not in a library open to AI."}),
         );
     };
-    let content = access.content(&found).ok().map(|c| c.text);
+    let content = access.content(&found).ok().map(|c| c.prepared.into_text());
     let mut selection = Value::Null;
     let chosen = unix(string(&context["selection"]["text"]));
     let chosen = &*chosen;
@@ -577,8 +577,8 @@ fn read(name: &str, access: &Access, store: &Store, args: &Value, run: Option<&s
         "search_notes" => search_notes(access, args),
         "read_note" => {
             let (note, content) = open_note(access, args)?;
-            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.text});
-            pictures::describe(&mut result, access, &note.file, &content.text);
+            let mut result = json!({"note": note.name, "version": content.version(), "modified": content.modified, "text": content.prepared.text()});
+            pictures::describe(&mut result, access, &note.file, content.prepared.text());
             Ok(result)
         }
         "get_marks" => {

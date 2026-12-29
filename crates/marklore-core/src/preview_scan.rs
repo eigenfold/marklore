@@ -33,12 +33,7 @@ impl LineStarts {
         };
         let body = &source[bom_len..];
         let mut offsets = Vec::with_capacity((body.len() / 40).max(16));
-        offsets.push(0);
-        for (i, &b) in body.as_bytes().iter().enumerate() {
-            if b == b'\n' {
-                offsets.push(i + 1);
-            }
-        }
+        offsets.extend(crate::properties::line_ranges(body).map(|(line, _)| line.start));
         Self {
             offsets,
             bom_len,
@@ -54,7 +49,7 @@ impl LineStarts {
         self.bom_len
     }
 
-    /// Returns the raw byte range `[start..end)` (without trailing `\r?\n`) inside `body`.
+    /// The raw byte range of a line inside the body, excluding its line break.
     fn line_body_range(&self, body: &str, line_1: usize) -> Option<(usize, usize)> {
         if line_1 == 0 || line_1 > self.offsets.len() {
             return None;
@@ -780,6 +775,10 @@ mod tests {
         assert_eq!(ls.line_slice(src, 1), Some("第一行"));
         assert_eq!(ls.line_slice(src, 2), Some("second 😀 line"));
         assert_eq!(ls.line_slice(src, 3), Some("third"));
+        let mixed = "first\rsecond\r\nthird";
+        let starts = LineStarts::new(mixed);
+        assert_eq!(starts.line_slice(mixed, 2), Some("second"));
+        assert_eq!(starts.line_col_byte(mixed, 3, 1), Some(14));
         assert!(ls.line_col_in_range(src, 1, 4));
         assert!(!ls.line_col_in_range(src, 1, 5));
         assert!(!ls.line_col_in_range(src, 4, 1));
