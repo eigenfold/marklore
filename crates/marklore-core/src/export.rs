@@ -1776,7 +1776,7 @@ fn html_block_state(
         {
             i = next;
         } else {
-            let (raw, end) = joined_html_block(events, i, buf.marker);
+            let (raw, end, _) = joined_html_block(events, i, buf.marker);
             if crate::columns::parse(raw.trim()).is_none() {
                 let block = events[i].1.start;
                 state.track(&raw, block, buf.markdown_labels.contains(&block), ref_defs);
