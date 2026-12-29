@@ -81,6 +81,16 @@ pub(crate) fn shot_topbar_bounds() -> TopbarShotBounds {
 }
 
 #[cfg(feature = "shot")]
+thread_local! {
+    static TAB_STRIP_RENDER_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn tab_strip_render_count() -> u64 {
+    TAB_STRIP_RENDER_COUNT.get()
+}
+
+#[cfg(feature = "shot")]
 fn wrap_topbar_shot_btn(el: AnyElement, btn: TopbarBtn) -> AnyElement {
     div()
         .relative()
@@ -1799,6 +1809,8 @@ impl TabStripView {
 
 impl Render for TabStripView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "shot")]
+        TAB_STRIP_RENDER_COUNT.set(TAB_STRIP_RENDER_COUNT.get() + 1);
         let Some(shell_ent) = self.shell.upgrade() else {
             return div().into_any_element();
         };
