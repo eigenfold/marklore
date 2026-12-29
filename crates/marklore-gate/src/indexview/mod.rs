@@ -1632,19 +1632,14 @@ impl Editor {
         }
     }
 
-    pub(crate) fn sync_list_after_replace(&mut self, lo: usize, hi: usize, tail: usize) {
+    pub(crate) fn sync_list_after_replace(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
         if self.is_index_view() {
             if let Some(ix) = &mut self.index_view {
                 ix.mark_dirty();
             }
             return;
         }
-        let old_count = self.list.item_count();
-        let new_count = self.doc.blocks.len();
-        let lo_c = lo.min(old_count.saturating_sub(1)).min(new_count.saturating_sub(1));
-        let span_old = hi.min(old_count).saturating_sub(lo_c);
-        let span_new = new_count.saturating_sub(tail).saturating_sub(lo_c);
-        self.list.splice(lo_c..lo_c + span_old, span_new);
+        self.sync_list_after_doc_edit(lo, old_hi, new_hi);
     }
 
     pub(crate) fn finish_travel_restore(

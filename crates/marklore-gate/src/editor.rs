@@ -687,6 +687,8 @@ impl Editor {
             .take_while(|(a, b)| a.block == b.block)
             .count()
             .min(room);
+        let old_hi = old.blocks.len() - tail;
+        let new_hi = new.len() - tail;
         if !self.editable {
             self.clear_raw_block_open();
         } else if old_open.as_ref() == Some(&self.caret.path)
@@ -700,7 +702,6 @@ impl Editor {
         self.marked = None;
         self.composition_before = None;
         self.stored_marks = None;
-        let hi = (old.blocks.len() - tail).max(lo + 1);
         let prev_rev = self.bump_rev();
         self.undo.materialize_raw_text(&mut old);
         if from_source {
@@ -714,7 +715,7 @@ impl Editor {
         }
         self.active = None;
         self.upstream = false;
-        self.sync_list_after_replace(lo, hi, tail);
+        self.sync_list_after_replace(lo, old_hi, new_hi);
         self.settle();
         self.modes_text_applied(text, cx);
         self.on_find_doc_edited(cx);
@@ -2790,7 +2791,7 @@ impl Editor {
         let view = self.list.viewport_bounds();
         if view.size.height <= px(0.0) {
             self.outline_target = Some(OutlineJump::new(path.clone(), self.smooth_scroll.generation()));
-            window.refresh();
+            self.smooth_scroll.request_reveal_frame(window);
             return;
         }
         let span = self
@@ -2825,7 +2826,7 @@ impl Editor {
         self.outline_target = Some(OutlineJump::new(path.clone(), self.smooth_scroll.generation()));
         if !self.smooth_scroll.is_animating() {
             cx.notify();
-            window.refresh();
+            self.smooth_scroll.request_reveal_frame(window);
         }
     }
 
@@ -2868,11 +2869,11 @@ impl Editor {
         let shown = self.drawn_text(&target.path);
         if shown.is_none() && self.reveal_path_for_navigation(&target.path) {
             cx.notify();
-            window.request_animation_frame();
+            self.smooth_scroll.request_reveal_frame(window);
             return;
         }
         if shown.as_ref().is_some_and(|shown| crate::rawdraw::hscroll::reveal_match(self, &target.path, shown, &[])) {
-            window.refresh();
+            self.smooth_scroll.request_reveal_frame(window);
         }
         let painted_y = shown.map(|shown| f32::from(shown.bounds.origin.y));
         let block_overlaps_view = self
@@ -2907,7 +2908,7 @@ impl Editor {
                     self.scroll_up_exact(current_top, px(-delta));
                 }
                 cx.notify();
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
             OutlineStep::Repaint => {
                 target.tries -= 1;
@@ -2915,7 +2916,7 @@ impl Editor {
                 target.last_adjust_top = None;
                 self.outline_target = Some(target);
                 cx.notify();
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
             OutlineStep::ScrollToBlock => {
                 target.tries -= 1;
@@ -2930,7 +2931,7 @@ impl Editor {
                     offset_in_item: offset,
                 });
                 cx.notify();
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
         }
     }

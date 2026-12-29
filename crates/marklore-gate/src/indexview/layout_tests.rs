@@ -743,6 +743,38 @@ mod suite {
         (dir, ed, vcx)
     }
 
+    /// The band's own button turns with the only open folder; the rows between them stay.
+    #[test]
+    fn folding_the_only_open_folder_keeps_the_scroll_place() {
+        let pages = |from: usize| -> String { (from..from + 40).map(|n| format!("- [P{n:02}](P{n:02}.md)\n")).collect() };
+        let children: String = (0..8).map(|n| format!("  - [C{n}](C{n}.md)\n")).collect();
+        let text = format!("{}- [Group](Group.md)\n{children}{}", pages(0), pages(40));
+        let dir = library("fold-scroll-place", &[("_目录.md", text.as_str())]);
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "Group", true);
+        let any_open = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let slots = &ed.read(cx).index_view.as_ref().unwrap().slots;
+                slots.iter().any(|s| matches!(s, IndexSlot::RunHeader { any_open: true, .. }))
+            })
+        };
+        let place = ListOffset { item_ix: 35, offset_in_item: px(5.0) };
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(place);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        for closed in [false, true] {
+            fold(&ed, vcx, "Group", closed);
+            assert_eq!(any_open(vcx), !closed);
+            let top = vcx.update(|_, cx| ed.read(cx).list.logical_scroll_top());
+            assert_eq!((top.item_ix, top.offset_in_item), (place.item_ix, place.offset_in_item), "closed: {closed}");
+        }
+    }
+
     /// The middle of the line of the folder `title`, and the middle of the row `row`.
     fn on_line(ed: &Entity<Editor>, vcx: &mut VisualTestContext, title: &str, row: &str) -> Point<Pixels> {
         vcx.update(|_, cx| {

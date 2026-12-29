@@ -1181,7 +1181,9 @@ mod tests {
         let texts = doc.raw_texts(&raw).expect("raw quote texts");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0, raw);
-        let shown = &texts.get(hits[0].1).expect("slot exists").flat.text[hits[0].2.clone()];
-        assert_eq!(shown, "alpha second line beta");
+        // Marks index Flat bytes. Only layout displays a soft break as a space.
+        let flat = &texts.get(hits[0].1).expect("slot exists").flat.text;
+        assert_eq!(hits[0].2.start, "first line ".len());
+        assert_eq!(&flat[hits[0].2.clone()], "alpha\nsecond line beta");
     }
 }

@@ -416,6 +416,7 @@ pub(super) fn cell_images(table: &PreparedTable, images: Option<&ImageContext>) 
 
 #[derive(Clone)]
 struct OwnedTableMarks {
+    raw_path: TextPath,
     spans: crate::aimarks::RawMarkMap,
     editor: gpui::Entity<crate::editor::Editor>,
     popup: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -427,6 +428,7 @@ struct OwnedTableMarks {
 impl OwnedTableMarks {
     fn from_ctx(m: &RawMarksCtx<'_>) -> Self {
         Self {
+            raw_path: m.raw_path.clone(),
             spans: m.spans.clone(),
             editor: m.editor.clone(),
             popup: m.popup.clone(),
@@ -441,6 +443,7 @@ impl OwnedTableMarks {
         Some((
             spans.as_slice(),
             RawMarkClick {
+                path: marklore_core::Document::raw_html_path(&self.raw_path, slot),
                 editor: self.editor.clone(),
                 popup: self.popup.clone(),
                 rects: self.rects.clone(),
@@ -1502,22 +1505,8 @@ impl TableHits {
         }
     }
 
-    pub(super) fn register_scroll_box(&self, path: TextPath, mut box_info: hscroll::ScrollBox) {
-        let mut scrolls = self.scroll_boxes.borrow_mut();
-        if box_info.view.is_none() {
-            box_info.view = scrolls.get(&path).and_then(|old| old.view);
-        }
-        scrolls.insert(path, box_info);
-    }
-
-    pub(super) fn remove_scroll_box(&self, path: &TextPath) {
-        self.scroll_boxes.borrow_mut().remove(path);
-    }
-
-    pub(super) fn set_scroll_box_view(&self, path: &TextPath, view: Option<Bounds<Pixels>>) {
-        if let Some(entry) = self.scroll_boxes.borrow_mut().get_mut(path) {
-            entry.view = view;
-        }
+    pub(super) fn register_scroll_box(&self, path: TextPath, box_info: hscroll::ScrollBox) {
+        self.scroll_boxes.borrow_mut().insert(path, box_info);
     }
 
     pub(super) fn scroll_box(&self, path: &TextPath) -> Option<hscroll::ScrollBox> {

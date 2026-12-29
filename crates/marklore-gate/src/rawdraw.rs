@@ -270,6 +270,7 @@ fn html_flow_is_special(flow: &[HtmlInline]) -> bool {
 
 /// Context for painting and hit-testing AI marks inside a `Block::Raw`.
 pub struct RawMarksCtx<'a> {
+    pub raw_path: TextPath,
     pub spans: &'a crate::aimarks::RawMarkMap,
     pub editor: gpui::Entity<crate::editor::Editor>,
     pub popup: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -280,6 +281,7 @@ pub struct RawMarksCtx<'a> {
 
 #[derive(Clone)]
 pub(super) struct RawMarkClick {
+    path: TextPath,
     editor: gpui::Entity<crate::editor::Editor>,
     popup: Rc<Cell<Option<Bounds<Pixels>>>>,
     rects: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -293,6 +295,7 @@ impl<'a> RawMarksCtx<'a> {
         Some((
             spans.as_slice(),
             RawMarkClick {
+                path: marklore_core::Document::raw_html_path(&self.raw_path, slot),
                 editor: self.editor.clone(),
                 popup: self.popup.clone(),
                 rects: self.rects.clone(),
@@ -327,15 +330,36 @@ fn register_raw_mark_clicks(
     click: RawMarkClick,
     on_link: impl Fn(Point<Pixels>) -> bool + 'static,
     window: &mut Window,
+    cx: &App,
 ) {
     if hits.is_empty() || click.has_dialog {
         return;
     }
-    let on_link = Rc::new(on_link);
+    // A retained row moves with the list, but its mouse listeners keep the
+    // coordinates from paint. Test both events in that same coordinate space.
+    let drawn = click.editor.read(cx).drawn_texts_sink();
+    let Some(origin) = drawn.borrow().get(&click.path).map(|text| text.bounds.origin) else {
+        return;
+    };
+    let hit_at = Rc::new(move |click: &RawMarkClick, pos: Point<Pixels>, window: &Window, cx: &mut App| {
+        let ed = click.editor.read(cx);
+        if !ed.takes_press_at(pos, window)
+            || click.popup.get().is_some_and(|b| b.contains(&pos))
+            || ed.preview_paint_is_stale()
+        {
+            return None;
+        }
+        click.editor.update(cx, |e, _| e.sync_cached_hit_positions());
+        let ed = click.editor.read(cx);
+        let live = ed.drawn_text(&click.path)?;
+        let at = pos - (live.bounds.origin - origin);
+        let (_, id) = hits.iter().find(|(hit, _)| hit.contains(&at))?;
+        (!on_link(at) && !ed.table_hides(&click.path, pos) && !ed.code_hides(&click.path, pos))
+            .then(|| id.clone())
+    });
     {
-        let hits = hits.clone();
         let click = click.clone();
-        let on_link = Rc::clone(&on_link);
+        let hit_at = Rc::clone(&hit_at);
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
                 || ev.button != MouseButton::Left
@@ -343,15 +367,14 @@ fn register_raw_mark_clicks(
                 || ev.modifiers.control
                 || ev.modifiers.alt
                 || ev.modifiers.platform
-                || !click.editor.read(cx).takes_press_at(ev.position, window)
-                || click.popup.get().is_some_and(|b| b.contains(&ev.position))
-                || on_link(ev.position)
-                || click.editor.read(cx).preview_paint_is_stale()
             {
                 return;
             }
-            if let Some((_, id)) = hits.iter().find(|(hit, _)| hit.contains(&ev.position)) {
-                *click.pressed.borrow_mut() = Some(id.clone());
+            if let Some(id) = hit_at(&click, ev.position, window, cx) {
+                // A raw text has no caret hit. Do not let the page treat this
+                // press as blank space and clear it before mouse-up.
+                cx.stop_propagation();
+                *click.pressed.borrow_mut() = Some(id);
                 click.editor.update(cx, |ed, cx| {
                     if !ed.shell_modal_open && (ed.anchor.is_some() || ed.cells.sel.is_some()) {
                         ed.anchor = None;
@@ -369,20 +392,16 @@ fn register_raw_mark_clicks(
             || ev.modifiers.control
             || ev.modifiers.alt
             || ev.modifiers.platform
-            || !click.editor.read(cx).takes_press_at(ev.position, window)
-            || click.popup.get().is_some_and(|b| b.contains(&ev.position))
-            || on_link(ev.position)
-            || click.editor.read(cx).preview_paint_is_stale()
         {
             return;
         }
-        if let Some((_, id)) = hits.iter().find(|(hit, _)| hit.contains(&ev.position)) {
+        if let Some(id) = hit_at(&click, ev.position, window, cx) {
             if click.pressed.borrow().as_deref() == Some(id.as_str()) {
                 *click.pressed.borrow_mut() = None;
                 let ed = click.editor.read(cx);
                 if ed.sel().is_none() && ed.cells.sel.is_none() && !ed.shell_modal_open {
                     let shell = ed.ai_marks.shell.clone();
-                    crate::aimarks::EditorMarks::open(shell, id.clone(), window, cx);
+                    crate::aimarks::EditorMarks::open(shell, id, window, cx);
                 }
             }
         }
@@ -1079,6 +1098,7 @@ impl Element for MathInlineElement {
                         click.clone(),
                         move |pos| lay.link_at_aligned(pos - bounds.origin, width, paint_align),
                         window,
+                        cx,
                     );
                 }
             }

@@ -1803,7 +1803,7 @@ impl Editor {
                             pin.wait_width_frames -= 1;
                             pin.attempts_left -= 1;
                             self.drag_state_mut().pending_pin = Some(pin);
-                            window.request_animation_frame();
+                            self.smooth_scroll.request_reveal_frame(window);
                         }
                     } else if !(pin
                         .last_y
@@ -1815,7 +1815,7 @@ impl Editor {
                         let moved = self.list.logical_scroll_top() != before_top;
                         if moved {
                             self.sync_cached_hit_positions();
-                            window.request_animation_frame();
+                            self.smooth_scroll.request_reveal_frame(window);
                         }
                         pin.last_y = Some(cur_y);
                         pin.attempts_left -= 1;
@@ -1825,7 +1825,7 @@ impl Editor {
                             } else if pin.wait_width_frames > 0 {
                                 pin.wait_width_frames -= 1;
                                 self.drag_state_mut().pending_pin = Some(pin);
-                                window.request_animation_frame();
+                                self.smooth_scroll.request_reveal_frame(window);
                             }
                         }
                     }
@@ -1844,7 +1844,7 @@ impl Editor {
                             offset_in_item: px(0.0),
                         });
                         self.sync_cached_hit_positions();
-                        window.request_animation_frame();
+                        self.smooth_scroll.request_reveal_frame(window);
                         pin.scrolled_to_block = true;
                         pin.last_y = None;
                         pin.attempts_left -= 1;
@@ -1853,7 +1853,7 @@ impl Editor {
                         pin.wait_width_frames -= 1;
                         pin.attempts_left -= 1;
                         self.drag_state_mut().pending_pin = Some(pin);
-                        window.request_animation_frame();
+                        self.smooth_scroll.request_reveal_frame(window);
                     }
                 }
             }
@@ -1866,7 +1866,7 @@ impl Editor {
             self.apply_pointer_drag_at(pos, false, cx);
             let after = (&self.caret, &self.anchor, self.sel_edge(), &self.cells.sel);
             if (&before.0, &before.1, &before.2, &before.3) != after {
-                window.request_animation_frame();
+                self.smooth_scroll.request_reveal_frame(window);
             }
         }
     }

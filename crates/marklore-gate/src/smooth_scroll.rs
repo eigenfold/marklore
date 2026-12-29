@@ -1050,6 +1050,19 @@ impl SmoothScroller {
         self.defer_prefetch(clamped > 0.0, epoch, window, cx);
     }
 
+    /// A reveal can start in an action or continue after the list has painted.
+    /// Refresh now for actions. During paint GPUI ignores refresh, so notify
+    /// the scrolled view on the next frame without looking up a drawing view.
+    pub(crate) fn request_reveal_frame(self: &Rc<Self>, window: &mut Window) {
+        window.refresh();
+        let me = Rc::downgrade(self);
+        window.on_next_frame(move |window, cx| {
+            if let Some(me) = me.upgrade() {
+                me.redraw(window, cx);
+            }
+        });
+    }
+
     /// Draws the page again after it moved without a glide.
     fn redraw(&self, window: &mut Window, cx: &mut App) {
         if let Some(view) = self.scrolled_view_id() {
