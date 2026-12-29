@@ -698,7 +698,7 @@ impl Document {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let pasted_defs = Arc::new(crate::refdefs::extract(&text));
         let blocks = crate::read::with_ref_defs_arc(&pasted_defs, || parse_blocks(&text));
-        let [Block::Raw { source, kind: RawKind::Table }] = &blocks[..] else { return None };
+        let [Block::Raw { source, kind: RawKind::Table, .. }] = &blocks[..] else { return None };
         let g = crate::read::with_ref_defs_arc(&pasted_defs, || grid(source)).filter(|g| g.editable)?;
         Some(
             g.table

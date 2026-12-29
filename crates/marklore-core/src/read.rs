@@ -1103,7 +1103,7 @@ fn raw_kind(tag: &Tag) -> RawKind {
 
 fn raw_block(text: &str, range: &Range<usize>, kind: RawKind) -> Block {
     let to = trim_breaks(text, range.start, range.end.min(text.len()));
-    Block::Raw { source: text[range.start..to].to_string(), kind }
+    Block::raw(&text[range.start..to], kind)
 }
 
 fn math_token_at(start: usize) -> Option<MathToken> {
