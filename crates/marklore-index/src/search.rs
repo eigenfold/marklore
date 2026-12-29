@@ -189,17 +189,9 @@ fn snippet(text: &str, ranges: &[(i64, i64)]) -> Vec<Part> {
     parts
 }
 
-/// The name without ".md" or ".markdown", lower-cased.
+/// A note's name without its extension, lower-cased.
 pub fn bare_name(name: &str) -> String {
-    let l = name.to_ascii_lowercase();
-    let cut = if l.ends_with(".md") {
-        name.len() - 3
-    } else if l.ends_with(".markdown") {
-        name.len() - 9
-    } else {
-        name.len()
-    };
-    name[..cut].to_lowercase()
+    marklore_core::treeops::base_name(name).to_lowercase()
 }
 
 /// note-search.mjs `rank`: None when a term is missing.

@@ -6,7 +6,7 @@
 #   --only build: only the checks that compile (test, shot, windows);
 #   --only quick: like build, but the gate is compiled for tests once (with shot) and only type-checked
 #     without it; for fix rounds on a temporary branch, never instead of a full run before a merge;
-#   --only scripts: only the script checks (arch, arch-selftest, test-nonzero-selftest, design, baselines), which need no Rust;
+#   --only scripts: only the script checks (arch, arch-selftest, dup-hint-selftest, test-nonzero-selftest, design, baselines), which need no Rust;
 #   --only unix: the crates without a window ($unix_crates) tested on this Linux and type-checked for macOS, since
 #     the checks on Windows never compile what is written for other systems.
 #   BASE (default origin/main): the baselines may not grow relative to the merge base with BASE.
@@ -115,6 +115,7 @@ fi
 if [ "$only" != build ] && [ "$only" != quick ]; then
     step arch bash scripts/arch-check.sh
     step arch-selftest bash scripts/arch-check-selftest.sh
+    step dup-hint-selftest bash scripts/dup-hint-selftest.sh
     step test-nonzero-selftest bash scripts/cargo-test-nonzero-selftest.sh
     step design bash scripts/design-lint.sh
     step baselines baselines_shrink_only

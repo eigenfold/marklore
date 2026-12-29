@@ -29,6 +29,7 @@ use gpui::{
 use marklore_core::collate::locale_compare;
 use marklore_core::edit::{ATOM, Flat};
 use marklore_core::model::MathDelim;
+use marklore_core::treeops::base_name;
 use marklore_core::{Document, Inline};
 use marklore_index::js;
 use marklore_index::query::{self, MAX_HITS, MAX_NOTES, MAX_QUERY, NoteResult, Results};
@@ -110,17 +111,6 @@ pub(crate) struct NoteView {
     pub open: Option<usize>,
 }
 
-/// The name without ".md" or ".markdown".
-fn bare(name: &str) -> &str {
-    let lower = name.to_ascii_lowercase();
-    for ext in [".md", ".markdown"] {
-        if lower.ends_with(ext) {
-            return &name[..name.len() - ext.len()];
-        }
-    }
-    name
-}
-
 /// Filename hits outside the library (`library.js` `outsideLibrary` + `name-walk.mjs`).
 pub(crate) fn match_outside_files(
     files: &[PathBuf],
@@ -136,7 +126,7 @@ pub(crate) fn match_outside_files(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let bare_lower = marklore_core::treeops::base_name(name).to_lowercase();
+        let bare_lower = base_name(name).to_lowercase();
         if !terms.iter().all(|t| bare_lower.contains(t.as_str())) {
             continue;
         }
@@ -268,7 +258,7 @@ pub(crate) fn duplicate_folders(
     let shown: Vec<String> = results
         .iter()
         .zip(titles)
-        .map(|(r, t)| t.clone().unwrap_or_else(|| bare(&r.name).to_string()))
+        .map(|(r, t)| t.clone().unwrap_or_else(|| base_name(&r.name).to_string()))
         .collect();
     for s in &shown {
         *counts.entry(s.to_lowercase()).or_insert(0) += 1;
@@ -296,7 +286,7 @@ pub(crate) fn note_view(
     terms: &[String],
     expanded: bool,
 ) -> NoteView {
-    let shown = title.map_or_else(|| bare(&r.name).to_string(), str::to_string);
+    let shown = title.map_or_else(|| base_name(&r.name).to_string(), str::to_string);
     let drop_h1 = r.hits.len() > 1 && r.hits[0].heading && r.hits[0].plain() == shown;
     let hits: Vec<usize> = (if drop_h1 { 1 } else { 0 }..r.hits.len()).collect();
     let visible = if expanded { hits.len() } else { hits.len().min(SHOWN_HITS) };
@@ -2046,13 +2036,6 @@ mod tests {
         assert_eq!(note_view(&other, Some("x"), None, &terms, false).hits[1].section, Some("Elsewhere".into()));
         assert_eq!(v.more, 1);
         assert_eq!(rows(&[v.clone(), v]).len(), 10);
-    }
-
-    #[test]
-    fn names_lose_their_extension() {
-        assert_eq!(bare("a.MD"), "a");
-        assert_eq!(bare("b.markdown"), "b");
-        assert_eq!(bare("c.txt"), "c.txt");
     }
 
     #[test]

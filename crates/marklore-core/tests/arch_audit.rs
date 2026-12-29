@@ -7,7 +7,7 @@ mod common;
 use common::rust_lex::{K_CHAR, K_IDENT, K_NUM, K_STR, K_STR_ESC, Tok, lex};
 
 const BASELINE_REL: &str = "scripts/arch-audit-baseline.txt";
-const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter", "local-time", "index-names"];
+const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter", "local-time", "index-names", "note-names", "wheel"];
 
 fn parse_int(raw: &str) -> Option<u64> {
     let mut s = raw.replace('_', "");
@@ -179,6 +179,37 @@ struct FileScan {
     frontmatter: usize,
     local_time: usize,
     index_names: usize,
+    note_names: usize,
+    wheel_delta: usize,
+}
+
+/// Files where these words are something else than the names of notes: the
+/// languages of code, and the kinds of file registered with Windows.
+const NOT_NOTE_NAMES: &[&str] = &[
+    "crates/marklore-gate/src/desktop.rs",
+    "crates/marklore-gate/src/highlight.rs",
+    "crates/marklore-gate/src/rawdraw/codetoolbar.rs",
+    "crates/marklore-gate/src/toolbar_form.rs",
+];
+
+/// A string that is a note extension, with or without its dot. `md` alone is
+/// left out: a new note's name is made with it in many places.
+fn is_note_extension(s: &str) -> bool {
+    let ext = s.strip_prefix('.').unwrap_or(s);
+    ["markdown", "mdown", "mkd"].iter().any(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Whether the wheel's step is taken apart at the identifier `toks[i]`: by a
+/// call of `pixel_delta*`, or by a `ScrollDelta::…(…)` that is a pattern.
+fn reads_wheel_delta(src: &str, toks: &[Tok], i: usize, id: &str) -> bool {
+    if matches!(id, "pixel_delta" | "pixel_delta_for_viewport") {
+        return i > 0 && (toks[i - 1].kind == b'.' || toks[i - 1].kind == b':');
+    }
+    if id != "ScrollDelta" || !adj2(toks, i + 1, b':', b':') || toks.get(i + 4).is_none_or(|t| t.kind != b'(') {
+        return false;
+    }
+    let after = match_delim(toks, i + 4, b'(', b')') + 1;
+    toks.get(after).is_some_and(|t| t.kind == b'|' || t.kind == b'=' || t.is_ident(src, "if")) && !adj2(toks, after, b'=', b'=')
 }
 
 /// A string that names an index page, alone or at the end of a path. A
@@ -736,6 +767,7 @@ fn scan_file(
     for (i, &t) in toks.iter().enumerate() {
         if matches!(t.kind, K_STR | K_STR_ESC) && let Some(s) = t.str_val(src) {
             if is_index_page_name(&s) { sc.index_names += 1; }
+            if is_note_extension(&s) { sc.note_names += 1; }
             if s.starts_with(r"\\?\") || s.starts_with("//?/") { sc.win_prefix += 1; }
             else if s == "---" && is_comparison_or_match_span(src, toks, i, i) { sc.frontmatter += 1; }
         } else if t.kind == K_CHAR && t.char_val(src).as_deref() == Some("?") && is_indexed_win_prefix_at(src, toks, i) {
@@ -779,6 +811,8 @@ fn scan_file(
                 sc.frontmatter += 1;
             } else if win_consts.contains(id) && let Some(ps) = path_start(toks, i) && is_comparison_or_match_span(src, toks, ps, i) {
                 sc.win_prefix += 1;
+            } else if reads_wheel_delta(src, toks, i, id) {
+                sc.wheel_delta += 1;
             }
         }
     }
@@ -1451,6 +1485,8 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
         if sc.frontmatter > 0 && !owners["frontmatter"].contains(rel) { m.insert(format!("pat:frontmatter:{rel}"), sc.frontmatter); }
         if sc.local_time > 0 && !owners["local-time"].contains(rel) { m.insert(format!("pat:local-time:{rel}"), sc.local_time); }
         if sc.index_names > 0 && !owners["index-names"].contains(rel) { m.insert(format!("pat:index-names:{rel}"), sc.index_names); }
+        if sc.note_names > 0 && !owners["note-names"].contains(rel) && !NOT_NOTE_NAMES.contains(&rel.as_str()) { m.insert(format!("pat:note-names:{rel}"), sc.note_names); }
+        if sc.wheel_delta > 0 && !owners["wheel"].contains(rel) { m.insert(format!("pat:wheel-delta:{rel}"), sc.wheel_delta); }
     }
     let mut test_toks = Vec::with_capacity(4096);
     for rel in &test_files {
@@ -1509,6 +1545,8 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
                 else if k.starts_with("pat:lock-retry:") { "Route sharing/lock-violation (32/33) retries through AGENTS.md OWNERS 'lock-retry'." }
                 else if k.starts_with("pat:local-time:") { "Route local-time reads through AGENTS.md OWNERS 'local-time' (crates/marklore-core/src/localtime.rs)." }
                 else if k.starts_with("pat:index-names:") { "Ask AGENTS.md OWNERS 'index-names' (treeops::is_index_name, find_index_name, starter_index_name_for) for the name of an index page." }
+                else if k.starts_with("pat:note-names:") { "Ask AGENTS.md OWNERS 'note-names' (treeops::is_markdown_path, is_note_file, base_name, NOTE_EXTENSIONS) which names are notes." }
+                else if k.starts_with("pat:wheel-delta:") { "Route wheel delta conversion through AGENTS.md OWNERS 'wheel' (crates/marklore-gate/src/smooth_scroll.rs)." }
                 else { "Route YAML frontmatter '---' parsing through AGENTS.md OWNERS 'frontmatter'." };
             errs.push(format!("ARCH AUDIT FAIL: {k} = {cv} (baseline {bv}). {hint}"));
         }
@@ -1580,7 +1618,7 @@ mod fixture_tests {
     }
     impl Drop for ScratchRepo { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
-    const VALID_AGENTS: &str = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n| index-names | `crates/demo/src/owners.rs` | index names |\n<!-- /OWNERS -->\n";
+    const VALID_AGENTS: &str = "<!-- OWNERS -->\n| id | owner | answers |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n| index-names | `crates/demo/src/owners.rs` | index names |\n| note-names | `crates/demo/src/owners.rs` | note names |\n| wheel | `crates/demo/src/owners.rs` | wheel delta |\n<!-- /OWNERS -->\n";
 
     #[test]
     fn fixture_owners_existence_case_and_required_ids() {
@@ -1598,6 +1636,8 @@ mod fixture_tests {
         assert!(no_req_errs.contains("missing required id 'lock-retry'"), "{no_req_errs}");
         assert!(no_req_errs.contains("missing required id 'local-time'"), "{no_req_errs}");
         assert!(no_req_errs.contains("missing required id 'index-names'"), "{no_req_errs}");
+        assert!(no_req_errs.contains("missing required id 'note-names'"), "{no_req_errs}");
+        assert!(no_req_errs.contains("missing required id 'wheel'"), "{no_req_errs}");
     }
 
     #[test]
@@ -1694,7 +1734,7 @@ mod fixture_tests {
 
     #[test]
     fn fixture_counter_owners_must_be_single_file() {
-        let padded_agents = "<!-- OWNERS -->\n| id | owner | owns |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs`, `crates/demo/src/extra.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n| index-names | `crates/demo/src/owners.rs` | index names |\n<!-- /OWNERS -->\n";
+        let padded_agents = "<!-- OWNERS -->\n| id | owner | answers |\n|---|---|---|\n| win-prefix | `crates/demo/src/owners.rs`, `crates/demo/src/extra.rs` | verbatim prefix |\n| lock-retry | `crates/demo/src/owners.rs` | lock retry |\n| frontmatter | `crates/demo/src/owners.rs` | frontmatter |\n| local-time | `crates/demo/src/owners.rs` | local time |\n| index-names | `crates/demo/src/owners.rs` | index names |\n| note-names | `crates/demo/src/owners.rs` | note names |\n| wheel | `crates/demo/src/owners.rs` | wheel delta |\n<!-- /OWNERS -->\n";
         let padded = ScratchRepo::new("owners-padded", &[
             ("AGENTS.md", padded_agents),
             (BASELINE_REL, "# e\n"),
@@ -2501,5 +2541,111 @@ mod tests { const T: &str = \"SUMMARY.md\"; }
         let real = fs::read_to_string(workspace_root().join(owner)).unwrap();
         let sc = scan_file(owner, &real, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
         assert_eq!(sc.index_names, 2, "the owner spells each name once");
+    }
+
+    #[test]
+    fn fixture_note_names_pattern() {
+        let owners_code = "pub const NOTE_EXTENSIONS: [&str; 5] = [\"md\", \"markdown\", \"mdown\", \"mkd\", \"txt\"];\n";
+        let safe_other = "\
+pub fn ok(name: &str, a: &str, b: &str) -> i32 {
+    // [\"md\", \"markdown\"]
+    let _title = \"a note.markdown\";
+    i32::from(name == \"md\" || a.ends_with(\".md\") || b.ends_with(\".md\"))
+}
+#[cfg(test)]
+mod tests { const T: [&str; 2] = [\"md\", \"markdown\"]; }
+";
+        let ok = ScratchRepo::new("note-names-ok", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", owners_code),
+            ("crates/demo/src/other.rs", safe_other),
+        ]);
+        assert_eq!(run_arch_audit(&ok.0, false), Ok(()));
+
+        let bad_other = "\
+pub fn bad(ext: &str) -> bool {
+    let a = [\".md\", \".markdown\"];
+    let b = matches!(ext, \"md\" | \"markdown\" | \"mkd\");
+    let c = match ext { \"md\" | \"mdown\" => true, _ => false };
+    let d = ext.eq_ignore_ascii_case(\"md\") || ext.eq_ignore_ascii_case(\"markdown\");
+    let e = if ext.ends_with(\".md\") { 3 } else if ext.ends_with(\".MARKDOWN\") { 9 } else { 0 };
+    !a.is_empty() && b && c && d && e > 0
+}
+";
+        let bad = ScratchRepo::new("note-names-bad", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", owners_code),
+            ("crates/demo/src/other.rs", bad_other),
+        ]);
+        let errs = run_arch_audit(&bad.0, false).unwrap_err().join("\n");
+        assert!(errs.contains("pat:note-names:crates/demo/src/other.rs = 6"), "{errs}");
+        assert!(errs.contains("AGENTS.md OWNERS 'note-names'"), "{errs}");
+
+        let owner = "crates/marklore-core/src/treeops/naming.rs";
+        let real = fs::read_to_string(workspace_root().join(owner)).unwrap();
+        let sc = scan_file(owner, &real, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(sc.note_names, 3, "the owner spells each extension once");
+    }
+
+    #[test]
+    fn fixture_wheel_delta_pattern() {
+        let owners_code = "\
+pub fn wheel_px(delta: ScrollDelta, line: i32, page: i32) -> i32 {
+    delta.pixel_delta_for_viewport(line, page)
+}
+pub fn ctrl_wheel_zoom(delta: ScrollDelta) -> i32 {
+    delta.pixel_delta(1)
+}
+pub fn kind(delta: ScrollDelta) -> i32 {
+    match delta { ScrollDelta::Lines(_) => 1, ScrollDelta::Pixels(_) => 2, _ => 0 }
+}
+";
+        let safe_other = "\
+pub fn build(p: i32) -> [ScrollDelta; 4] {
+    // delta.pixel_delta(1) ScrollDelta::Lines(p)
+    let _d = ScrollDelta::Pixels(p);
+    let _f = |x: i32| ScrollDelta::Lines(x);
+    [ScrollDelta::Lines(p), ScrollDelta::Pixels(p), ScrollDelta::Pages(p), send(ScrollDelta::Lines(p))]
+}
+#[cfg(test)]
+mod tests { fn t(d: ScrollDelta) -> bool { matches!(d, ScrollDelta::Lines(_)) } }
+";
+        let ok = ScratchRepo::new("wheel-ok", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", owners_code),
+            ("crates/demo/src/other.rs", safe_other),
+        ]);
+        assert_eq!(run_arch_audit(&ok.0, false), Ok(()));
+
+        let bad_other = "\
+pub fn sneaky(d: ScrollDelta, line: i32, page: i32) -> i32 {
+    let a = d.pixel_delta(line);
+    let b = d.pixel_delta_for_viewport(line, page);
+    let c = match d {
+        ScrollDelta::Lines(x) => x,
+        ScrollDelta::Pixels(x) => x,
+        _ => 0,
+    };
+    let e = if let ScrollDelta::Lines(x) = d { x } else { 0 };
+    a + b + c + e
+}
+";
+        let bad = ScratchRepo::new("wheel-bad", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", owners_code),
+            ("crates/demo/src/other.rs", bad_other),
+        ]);
+        let errs = run_arch_audit(&bad.0, false).unwrap_err().join("\n");
+        assert!(errs.contains("pat:wheel-delta:crates/demo/src/other.rs = 5"), "{errs}");
+        assert!(errs.contains("AGENTS.md OWNERS 'wheel'"), "{errs}");
+
+        let owner = "crates/marklore-gate/src/smooth_scroll.rs";
+        let real = fs::read_to_string(workspace_root().join(owner)).unwrap();
+        let sc = scan_file(owner, &real, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(sc.wheel_delta, 2, "smooth_scroll.rs must register its 2 pixel_delta* calls");
     }
 }
