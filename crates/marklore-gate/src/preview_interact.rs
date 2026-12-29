@@ -255,37 +255,6 @@ pub(super) fn full_doc_selection(doc: &Document, unfolded: bool, more_open: bool
     Some(PreviewSelection { anchor, head, dragging: false })
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-pub(super) fn word_range_in(text: &str, at: usize) -> Range<usize> {
-    if text.is_empty() {
-        return 0..0;
-    }
-    let mut ix = clamp_char_boundary(text, at, false);
-    if ix == text.len() {
-        ix = text[..ix].char_indices().next_back().map_or(0, |(i, _)| i);
-    }
-    let ch = text[ix..].chars().next().unwrap_or(' ');
-    let word = is_word_char(ch);
-    let mut start = ix;
-    for (i, c) in text[..ix].char_indices().rev() {
-        if is_word_char(c) != word || c.is_whitespace() != ch.is_whitespace() {
-            break;
-        }
-        start = i;
-    }
-    let mut end = ix + ch.len_utf8();
-    for (rel, c) in text[end..].char_indices() {
-        if is_word_char(c) != word || c.is_whitespace() != ch.is_whitespace() {
-            break;
-        }
-        end = ix + ch.len_utf8() + rel + c.len_utf8();
-    }
-    start..end
-}
-
 /// A text of the card, where it is, its layout, and what it shows within (a
 /// table or code box scrolled sideways, a folded code box).
 pub(crate) type PaintedFlat = (TextPath, Bounds<Pixels>, Rc<BlockLayout>, Bounds<Pixels>);
@@ -458,13 +427,5 @@ mod tests {
         let slot = |slot, at| PreviewPoint { path: Document::frontmatter_card_path(0, slot), at };
         let sel = PreviewSelection { anchor: slot(1, 1), head: slot(2, 1), dragging: false };
         assert_eq!(extract_selected_text(&doc, &sel, true, false), "nn\nx");
-    }
-
-    #[test]
-    fn word_range_finds_word_boundaries() {
-        let s = "hello world_two!";
-        assert_eq!(&s[word_range_in(s, 1)], "hello");
-        assert_eq!(&s[word_range_in(s, 8)], "world_two");
-        assert_eq!(&s[word_range_in(s, 15)], "!");
     }
 }

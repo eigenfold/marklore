@@ -801,6 +801,16 @@ impl LinkHoverState {
         self.hovered.is_some() || self.visible || self.pending.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(crate) fn new(cx: &mut Context<Editor>) -> Self {
         let sub = cx.observe_keystrokes(|e, _, _, cx| {
             e.dismiss_link_tooltip(true, cx);

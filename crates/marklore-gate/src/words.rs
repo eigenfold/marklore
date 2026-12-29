@@ -28,8 +28,10 @@ fn is_word(s: &str) -> bool {
 }
 
 /// The word at `at` (a double-click): the segment holding it, or the word
-/// ending there when `at` is just after one.
+/// ending there when `at` is just after one. An offset past the end or inside
+/// a character is clamped down to a character boundary.
 pub fn word_at(text: &str, at: usize) -> Range<usize> {
+    let at = text.floor_char_boundary(at.min(text.len()));
     let b = breaks(text);
     let segs: Vec<Range<usize>> = b.windows(2).map(|w| w[0]..w[1]).collect();
     let Some(k) = segs.iter().position(|r| r.contains(&at)).or_else(|| segs.len().checked_sub(1)) else { return at..at };
@@ -155,5 +157,37 @@ mod tests {
         let t = "中文和公式混排";
         let w = word_at(t, 0);
         assert!(w.end < t.len(), "{w:?}: a word, not the whole run");
+    }
+
+    #[test]
+    fn word_at_table_covers_cjk_spaces_contractions_underscores_atoms_and_clamping() {
+        const CASES: &[(&str, usize, usize, usize, &str)] = &[
+            ("hello world", 5, 0, 5, "space between words picks preceding word"),
+            ("don't", 1, 0, 5, "apostrophe contraction stays one word"),
+            ("hello world_two!", 8, 6, 15, "underscore joins identifier"),
+            ("hello world_two!", 15, 6, 15, "punctuation right after word picks word"),
+            ("hello !", 6, 6, 7, "standalone punctuation after space"),
+            ("a\u{FFFC}!", 1, 1, 4, "placeholder ATOM is its own word"),
+            ("a\u{FFFC} ", 4, 1, 4, "space right after placeholder picks ATOM"),
+            ("a\u{FFFC}b", 2, 1, 4, "mid-character offset inside ATOM clamps to ATOM"),
+            ("a中b", 2, 1, 4, "mid-character offset inside CJK char clamps to char"),
+            ("hello", 99, 0, 5, "offset past end clamps to last word"),
+            ("hello world", 999, 6, 11, "offset past end on multi-word clamps to last word"),
+            ("", 5, 0, 0, "offset past end of empty text returns 0..0"),
+        ];
+        for &(text, at, lo, hi, label) in CASES {
+            let got = word_at(text, at);
+            assert_eq!(got, lo..hi, "{label}: text={text:?} at={at}");
+            assert!(text.is_char_boundary(got.start) && text.is_char_boundary(got.end), "{label}");
+        }
+        // CJK dictionary segmentation: verify split and mid-char clamping without
+        // pinning a single ICU dictionary word length.
+        let t = "中文和公式混排";
+        let w = word_at(t, 0);
+        assert!(w.start == 0 && w.end > 0 && w.end < t.len() && t.is_char_boundary(w.end), "{w:?}");
+        assert_eq!(word_at(t, 1), w, "mid-character byte 1 clamps to first CJK word");
+        assert_eq!(word_at(t, 2), w, "mid-character byte 2 clamps to first CJK word");
+        let tail = word_at(t, 999);
+        assert!(tail.start < tail.end && tail.end == t.len() && t.is_char_boundary(tail.start), "{tail:?}");
     }
 }

@@ -56,6 +56,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | i18n | `crates/marklore-core/src/i18n.rs`, `crates/marklore-core/locales/en.tsv` | What localized text a UI key resolves to |
 | input-drag | `crates/marklore-gate/src/input_drag.rs` | How text field drag selection, edge scrolling, and single-line caret reveal behave |
 | wheel | `crates/marklore-gate/src/smooth_scroll.rs` | How far one turn of the wheel moves, and which steps a turn with Ctrl makes (`wheel_px`, `wheel_dy`, `ctrl_wheel_zoom`, `on_ctrl_wheel_zoom`) |
+| words | `crates/marklore-gate/src/words.rs` | Which word a double click selects, where Ctrl+arrows stop, and what one visible character step takes (`word_at`, `word_left`, `word_right`, `grapheme_prev`, `grapheme_next`) |
 <!-- /OWNERS -->
 
 ## Changing a Shared Rule

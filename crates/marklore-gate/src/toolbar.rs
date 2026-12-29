@@ -738,7 +738,7 @@ impl Editor {
         self.open_style_menu(origin, window, cx);
     }
 
-    fn open_style_menu_from_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_style_menu_from_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !Action::Style.enabled(self, cx) {
             return;
         }
@@ -764,8 +764,21 @@ impl Editor {
         }
     }
 
+    pub(crate) fn close_toolbar_popups(&mut self, cx: &mut Context<Self>) {
+        let closed = self.toolbar.style_menu.take().is_some()
+            | self.toolbar.table_picker.take().is_some();
+        if closed {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_toolbar_popup(&self) -> bool {
+        self.toolbar.style_menu.is_some() || self.toolbar.table_picker.is_some()
+    }
+
     /// The table button's picker; a second press closes it.
-    pub(super) fn toggle_table_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_table_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.toolbar.table_picker.take().is_some() {
             cx.notify();
             return;

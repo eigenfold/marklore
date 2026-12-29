@@ -912,7 +912,7 @@ impl NotePeek {
                                         });
                                         *loaded.pending_link_click.borrow_mut() = None;
                                     } else if ev.click_count == 2 {
-                                        let r = loaded.doc.flat(&path).map_or(at..at, |f| interact::word_range_in(&f.text, at));
+                                        let r = loaded.doc.flat(&path).map_or(at..at, |f| crate::words::word_at(&f.text, at));
                                         *loaded.selection.borrow_mut() = Some(interact::PreviewSelection {
                                             anchor: interact::PreviewPoint { path: path.clone(), at: r.start },
                                             head: interact::PreviewPoint { path, at: r.end },
@@ -1869,5 +1869,126 @@ mod tests {
         });
         vcx.run_until_parked();
         assert!(vcx.update(|_, cx| peek.read(cx).outer_bounds.get().is_some()));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn double_click_in_hover_card_uses_word_at() {
+        use super::super::{NotePeekHost, PeekPlacement, PeekTrigger};
+        use gpui::{MouseDownEvent, PlatformInput};
+        use std::{path::Path, sync::Arc};
+
+        let cjk = "中文和公式混排";
+        let text = format!("See[^a].\n\n[^a]: don't {cjk}\n");
+        let mut cx = gpui::TestAppContext::single();
+        let peek_cell = Rc::new(RefCell::new(None::<Entity<NotePeek>>));
+        let peek_cell_init = peek_cell.clone();
+        let (_host, vcx) = cx.add_window_view(move |_, cx| {
+            let font = gpui::font("sans");
+            let style = crate::textblock::TextStyle {
+                font: font.clone(),
+                mono: font,
+                size: px(16.0),
+                color: gpui::Hsla::default(),
+                muted: gpui::Hsla::default(),
+                link: gpui::Hsla::default(),
+                code_bg: gpui::Hsla::default(),
+                caret: gpui::Hsla::default(),
+                selection: gpui::Hsla::default(),
+                line_height: 1.7,
+                cjk: "".into(),
+                dpr: 1.0,
+                page_scale: 1.0,
+            };
+            let host = NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(|_, _, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (None, true, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+                settings_path: std::path::PathBuf::new(),
+            };
+            let peek = cx.new(|cx| {
+                let mut pk = NotePeek::new(style, host, cx);
+                let doc = marklore_core::Document::open(&text);
+                let notes = marklore_core::footnotes::FootnoteIndex::build(&doc);
+                let link = crate::links::HoveredLink {
+                    path: TextPath::top(0),
+                    range: 0..1,
+                    dest: "#fn1".into(),
+                    title: String::new(),
+                    anchor_bounds: Bounds::default(),
+                };
+                let at = PeekPlacement::InlineRect(Bounds::new(point(px(300.0), px(20.0)), size(px(80.0), px(20.0))));
+                let owner = cx.entity_id();
+                pk.show_prose_link(
+                    Path::new("Active.md"), None, &link, at, PeekTrigger::Explicit, owner, None, None,
+                    Some((&notes, &Arc::new(Default::default()))), cx,
+                );
+                pk
+            });
+            let card_view = peek.read(cx).card_view.clone();
+            *peek_cell_init.borrow_mut() = Some(peek);
+            Host(card_view, None)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.run_until_parked();
+        let peek = peek_cell.borrow().clone().expect("peek entity");
+
+        let (pos_dont, pos_cjk) = vcx.update(|_, cx| {
+            let loaded = peek.read(cx).loaded.as_ref().expect("the footnote");
+            loaded.sync_flats();
+            let flats = loaded.painted_flats.borrow();
+            let (path, bounds, lay, _) = flats
+                .rows
+                .iter()
+                .find(|(p, ..)| loaded.doc.flat(p).is_some_and(|f| f.text.contains("don't")))
+                .expect("footnote row painted");
+            let flat = loaded.doc.flat(path).expect("flat text");
+            let don_start = flat.text.find("don't").expect("don't present");
+            let r_o = lay.rects(don_start + 1..don_start + 2)[0];
+            let pos_dont = bounds.origin + point(r_o.left() + px(1.0), r_o.center().y);
+            let cjk_start = flat.text.find(cjk).expect("cjk present");
+            let r_cjk = lay.rects(cjk_start..cjk_start + "中".len())[0];
+            let pos_cjk = bounds.origin + point(r_cjk.left() + px(1.0), r_cjk.center().y);
+            (pos_dont, pos_cjk)
+        });
+
+        let dblclick = |position: Point<Pixels>, vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| {
+                w.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 2,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+        };
+        let selected = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let loaded = peek.read(cx).loaded.as_ref().expect("the footnote");
+                let sel = loaded.selection.borrow();
+                let sel = sel.as_ref().expect("selection after double-click");
+                interact::extract_selected_text(&loaded.doc, sel, loaded.prop_unfolded, loaded.prop_more_open)
+            })
+        };
+
+        dblclick(pos_dont, vcx);
+        assert_eq!(selected(vcx), "don't", "contraction stays one word via words::word_at");
+
+        dblclick(pos_cjk, vcx);
+        let got_cjk = selected(vcx);
+        assert!(
+            !got_cjk.is_empty() && cjk.starts_with(&got_cjk) && got_cjk.len() < cjk.len(),
+            "expected ICU word segment at start of {cjk:?}, got {got_cjk:?}"
+        );
     }
 }
