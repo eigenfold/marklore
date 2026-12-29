@@ -1483,16 +1483,18 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_link_edits_refuse_the_repair() {
+    fn a_tag_written_in_angle_brackets_is_an_address_to_repair() {
         let tmp = std::env::temp_dir().join(format!("marklore-backlinks-overlap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("sub")).unwrap();
         fs::write(tmp.join("sub").join("lost.md"), "# Lost\n").unwrap();
         let hub = tmp.join("hub.md");
-        // The angle destination of `[x]` holds an `<a href>` that resolves to the same note.
+        // CommonMark reads all of `<…>` after `](` as the address: no tag stands in it.
         let src = "[repair](lost.md) and [x](<a href=\"prefix/../lost.md#frag\">)\n";
         let relocate = RepairAction::Relocate { to: tmp.join("sub").join("lost.md") };
-        assert_eq!(repair_apply_text(src, &hub, "lost.md", &relocate), Err("链接相互重叠，未修复".to_string()));
+        let repaired = repair_apply_text(src, &hub, "lost.md", &relocate).unwrap();
+        assert_eq!(repaired.text, "[repair](sub/lost.md) and [x](<sub/lost.md#frag\">)\n");
+        assert_eq!(repaired.count, 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 
