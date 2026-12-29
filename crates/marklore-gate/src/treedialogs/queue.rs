@@ -313,7 +313,7 @@ pub(crate) fn reload_clean_editor(
     text: &str,
     cx: &mut Context<crate::editor::Editor>,
 ) -> bool {
-    if ed.file.as_path() != expected_path || ed.has_changes() || crate::extsync::editor_dirty_for_sync(ed, cx)
+    if ed.file.as_path() != expected_path || ed.open_page_draft().is_some() || crate::extsync::editor_dirty_for_sync(ed, cx)
         || expected_text.is_some_and(|expected| ed.file_text() != expected)
     {
         return false;
@@ -431,7 +431,7 @@ pub(super) fn apply_tree_index_rewrite(
         // The watcher may be behind or ahead of this edit. Only a fresh
         // read can tell which text a still-clean tab should take.
         let e = ed.read(cx);
-        if !crate::extsync::editor_dirty_for_sync(e, cx) && !e.has_changes() {
+        if !crate::extsync::editor_dirty_for_sync(e, cx) && e.open_page_draft().is_none() {
             reread_rewritten_editor(&mut shell.disk, id, tab.path.clone(), e.file_text(), cx);
         }
     }
@@ -1122,11 +1122,6 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let title_written = writes.iter().any(|w| w.path == target_path);
     let moved = !outcome.moves.is_empty();
     let effect = outcome.rename.clone().expect("rename outcome");
-    // A disk rename is final now. Release its field before classifying the
-    // rewritten page so a clean page reloads without creating a draft undo.
-    if let Some(orig) = &origin && matches!(effect, treeops::RenameEffect::InPlace) {
-        this_shell.clear_queued_index_title(orig, cx);
-    }
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
     let live = if matches!(effect, treeops::RenameEffect::DraftTitle(_)) {
         let target = treeops::path_key(&target_path.to_string_lossy());
@@ -1151,9 +1146,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                 this_shell.fail_index_rename(orig.clone(), None, window, cx);
             }
             if let Some(orig) = origin.filter(|_| achieved) {
-                if matches!(effect, treeops::RenameEffect::DraftTitle(_)) {
-                    this_shell.clear_queued_index_title(&orig, cx);
-                }
+                this_shell.clear_queued_index_title(&orig, cx);
                 let folder = marklore_core::paths::strip_verbatim_path(&orig.folder);
                 let is_active = this_shell.editor().is_some_and(|a| a.entity_id() == orig.editor_id);
                 if let Some(ed) = this_shell.tabs.iter().find(|t| t.editor_id() == Some(orig.editor_id)).and_then(|t| t.editor().cloned()) {
@@ -1192,7 +1185,9 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                 treeops::plain_title(&plan.title)
             };
             let total = count + applied.patched_links;
-            if !achieved {
+            if !achieved && moved {
+                Some(tf!("文件已改名，标题未改为“{to_display}”", to_display => to_display))
+            } else if !achieved {
                 Some(tf!("未改名为“{to_display}”", to_display => to_display))
             } else if update_links && total > 0 {
                 Some(tf!("已改名，{total} 篇笔记中的链接已更新", total => total))

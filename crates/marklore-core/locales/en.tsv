@@ -978,6 +978,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 未授权访问图片：{}	Image not authorized: {}
 未改动任何文件，但之前的撤销记录无法恢复：{e}	No files were changed, but the previous undo record could not be restored: {e}
 未改名为“{to_display}”	Not renamed to “{to_display}”
+文件已改名，标题未改为“{to_display}”	File renamed, but the title was not changed to “{to_display}”
 未注册	Not registered
 未知字体	Unknown font
 未知错误	Unknown error

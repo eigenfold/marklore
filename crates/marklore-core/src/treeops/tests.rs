@@ -1089,8 +1089,10 @@ mod suite {
             fs::write(root.join("_目录.md"), format!("- [{}]({source})\n", base_name(source))).unwrap();
             fs::write(root.join("Linker.md"), format!("[link]({source})\n")).unwrap();
             if blocked != "-" {
+                // Backups stand under the name after the move.
                 let path = root.join(blocked);
-                fs::create_dir_all(backups::backup_path(&copies, &path, &fs::read(&path).unwrap())).unwrap();
+                let before = fs::read(&path).unwrap_or_else(|_| fs::read(root.join(source)).unwrap());
+                fs::create_dir_all(backups::backup_path(&copies, &path, &before)).unwrap();
             }
             let drafts = HashMap::new();
             let plan = test_plan_rename(&root, &root, source, typed, &drafts).unwrap();
@@ -1098,6 +1100,35 @@ mod suite {
             assert_eq!(out.rename.unwrap().achieved(None), applied == "yes", "{case}");
             assert_eq!(out.failed, (blocked != "-").then_some(blocked).into_iter().collect::<Vec<_>>());
             assert_eq!(fs::read_to_string(root.join(file)).unwrap(), format!("# {title}\n"));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_page_without_a_heading_is_renamed_when_its_entry_is_written() {
+        for blocked in [false, true] {
+            let dir = std::env::temp_dir().join(format!("marklore-rename-entry-{blocked}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let root = dir.join("kb");
+            let copies = dir.join("copies");
+            fs::create_dir_all(root.join("Folder")).unwrap();
+            fs::write(root.join("New.md"), "text\n").unwrap();
+            fs::write(root.join("Folder/_目录.md"), "").unwrap();
+            let index = root.join("_目录.md");
+            let drafts = HashMap::new();
+            for (source, typed) in [("New.md", "New"), ("Folder", "Folder")] {
+                let page = format!("- [Old]({}/)\n", source).replace(".md/", ".md");
+                fs::write(&index, &page).unwrap();
+                if blocked {
+                    fs::create_dir_all(backups::backup_path(&copies, &index, page.as_bytes())).unwrap();
+                }
+                let plan = test_plan_rename(&root, &root, source, typed, &drafts).unwrap();
+                assert_eq!(plan.source, plan.target);
+                let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
+                assert_eq!(out.rename.unwrap().achieved(None), !blocked, "{source}");
+                let now = if blocked { page.clone() } else { page.replace("Old", typed) };
+                assert_eq!(fs::read_to_string(&index).unwrap(), now);
+            }
             let _ = fs::remove_dir_all(dir);
         }
     }

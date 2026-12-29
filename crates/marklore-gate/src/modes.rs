@@ -532,8 +532,7 @@ impl Editor {
     /// The frozen field belongs to the rename, not the page being rewritten.
     /// Its place follows the page and its request survives a missing row.
     pub(crate) fn blocks_tree_patch(&self, cx: &App) -> bool {
-        self.title_edit().is_some_and(|f| !f.renaming() && f.has_change())
-            || self.has_non_title_input(cx)
+        self.has_pending_index_input() || self.has_non_title_input(cx)
     }
 
     fn has_non_title_input(&self, cx: &App) -> bool {
@@ -592,6 +591,11 @@ impl Editor {
             .or_else(|| self.pending_prop_note_text())
             .or_else(|| self.pending_math_note_text())
             .or_else(|| self.pending_footnote_note_text())
+    }
+
+    /// The page as saving writes it now, without the title still in its field.
+    pub(crate) fn page_text(&self) -> String {
+        self.text_before_index_title().unwrap_or_else(|| self.doc.save())
     }
 
     /// The note's text as saving writes it now, including a pending label.

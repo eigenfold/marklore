@@ -1682,7 +1682,7 @@ impl Editor {
         self.restore(snap, cx);
         if let Some(before) = before {
             let change = index_list::difference(&before, &self.written_text());
-            actions::lead_title_edit(self, &before, change.as_ref());
+            actions::lead_title_edit(self, &before, change.as_ref(), cx);
         }
         if let Some(op) = index_page_op {
             here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);
@@ -2769,13 +2769,14 @@ impl Editor {
         self.title_edit().is_some_and(TitleEditState::has_change)
     }
 
+    /// Typed on the page and not handed in yet. A frozen title belongs to its rename.
     pub(crate) fn has_pending_index_input(&self) -> bool {
-        self.has_unfinished_index_title()
+        self.title_edit().is_some_and(|f| !f.renaming() && f.has_change())
             || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
     }
 
-    pub(crate) fn reconcile_title_edit_after_replace(&mut self) {
-        actions::reconcile_title_edit_after_replace(self);
+    pub(crate) fn reconcile_title_edit_after_replace(&mut self, cx: &mut Context<Self>) {
+        actions::reconcile_title_edit_after_replace(self, cx);
     }
 
     pub(crate) fn settle_index_rename(

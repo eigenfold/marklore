@@ -34,7 +34,7 @@ pub(super) fn apply_index_edit(this_ed: &mut Editor,
     this_ed.push_undo(snap);
 
     actions::apply_index_text_direct(this_ed, edit.text, focus_line, cx);
-    actions::lead_title_edit(this_ed, &before_text, Some(&edit.change));
+    actions::lead_title_edit(this_ed, &before_text, Some(&edit.change), cx);
     let after_rev = this_ed.doc_rev();
     if let Some(ix) = &mut this_ed.index_view {
         ix.last_edit_delta = Some((before_rev, after_rev, edit.change));
@@ -152,7 +152,7 @@ pub(super) fn restore_index_snapshot(this_ed: &mut Editor,
     let reverse_op = page_op.and_then(|op| actions::apply_created_page_effect(this_ed, op, cx));
     actions::apply_index_text_direct(this_ed, raw_text, index_line, cx);
     let change = index_list::difference(&before, &this_ed.written_text());
-    actions::lead_title_edit(this_ed, &before, change.as_ref());
+    actions::lead_title_edit(this_ed, &before, change.as_ref(), cx);
     reverse_op
 }
 
@@ -1053,7 +1053,7 @@ pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) -> bool {
-    let mut changed = this_ed.give_up_title();
+    let mut changed = this_ed.give_up_title(cx);
     if let Some(ix) = &mut this_ed.index_view {
         if ix.new_page.take().is_some() {
             changed = true;
@@ -1273,17 +1273,18 @@ pub(super) fn lead_title_edit(
     this_ed: &mut Editor,
     before: &str,
     change: Option<&index_list::TextChange>,
+    cx: &mut Context<Editor>,
 ) {
     if this_ed.title_edit().is_some() {
         let now = Rc::new(index_list::scan_index(&this_ed.written_text()));
-        this_ed.relocate_title(Some(&now), Some((before, change)));
+        this_ed.relocate_title(Some(&now), Some((before, change)), cx);
     }
 }
 
-pub(super) fn reconcile_title_edit_after_replace(this_ed: &mut Editor) {
+pub(super) fn reconcile_title_edit_after_replace(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     if this_ed.title_edit().is_some() {
         let scan = this_ed.is_index_view().then(|| Rc::new(index_list::scan_index(&this_ed.written_text())));
-        this_ed.relocate_title(scan.as_ref(), None);
+        this_ed.relocate_title(scan.as_ref(), None, cx);
     }
 }
 
@@ -1371,7 +1372,7 @@ pub(super) fn hand_in_index_title(
             return TitleHandIn::Queued;
         }
     };
-    ed.give_up_title();
+    ed.give_up_title(cx);
     if let Some(ix) = &mut ed.index_view {
         ix.mark_dirty();
     }
@@ -1407,7 +1408,7 @@ pub(super) fn cancel_index_title_edit(this_ed: &mut Editor,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
-    if this_ed.give_up_title() {
+    if this_ed.give_up_title(cx) {
         if let Some(ix) = &mut this_ed.index_view {
             ix.mark_dirty();
         }

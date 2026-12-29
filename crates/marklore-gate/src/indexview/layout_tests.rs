@@ -941,7 +941,8 @@ mod suite {
             ], true);
             let obstruction = (blocked != "-").then(|| {
                 let path = root.join(blocked);
-                let at = marklore_core::backups::backup_path(&crate::backups_dir(), &path, &std::fs::read(&path).unwrap());
+                let before = std::fs::read(&path).unwrap_or_else(|_| note.clone().into_bytes());
+                let at = marklore_core::backups::backup_path(&crate::backups_dir(), &path, &before);
                 std::fs::create_dir_all(&at).unwrap();
                 at
             });
@@ -977,7 +978,10 @@ mod suite {
                 assert_eq!(e.title_edit().is_none(), applied == "yes");
                 assert_eq!(e.has_changes(), applied != "yes");
                 if blocked != "-" {
-                    assert!(shell.read(cx).toast.as_ref().unwrap().message.contains(blocked));
+                    let told = &shell.read(cx).toast.as_ref().unwrap().message;
+                    assert!(told.contains(blocked));
+                    let half = marklore_core::i18n::tf!("文件已改名，标题未改为“{to_display}”", to_display => typed);
+                    assert_eq!(told.contains(&half), applied == "no" && source != file, "{told}");
                 }
                 if applied == "no" {
                     let field = e.title_edit().unwrap();
@@ -992,6 +996,57 @@ mod suite {
             if let Some(at) = obstruction { std::fs::remove_dir(at).unwrap(); }
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn a_title_given_up_ends_its_composition() {
+        use gpui::EntityInputHandler as _;
+        let mut cx = TestAppContext::single();
+        let (root, _shell, ed, vcx) = open_index_shell(&mut cx, "title-composition", &[
+            ("_目录.md", "- [Alpha](Alpha.md)\n"), ("Alpha.md", "# Alpha\n"),
+        ], true);
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        vcx.update(|w, cx| {
+            let input = ed.read(cx).title_edit().unwrap().input().clone();
+            input.update(cx, |field, cx| {
+                field.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+                assert!(field.marked_text_range(w, cx).is_some());
+            });
+            assert!(ed.update(cx, |e, cx| e.give_up_title(cx)));
+            assert!(input.update(cx, |field, cx| field.marked_text_range(w, cx)).is_none());
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_as_gives_the_title_only_a_keyboard_nobody_has() {
+        let mut cx = TestAppContext::single();
+        let (root, shell, ed, vcx) = open_index_shell(&mut cx, "title-focus-taken", &[
+            ("_目录.md", "- [Alpha](Alpha.md)\n"), ("Alpha.md", "# Alpha\n"),
+        ], true);
+        vcx.update(|w, _| w.set_script_active(true));
+        type_title_text(vcx, &ed, "Alpha", "Beta");
+        draw_title_frame(vcx);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            let id = ed.entity_id();
+            let field = ed.read(cx).title_edit().unwrap().input().clone();
+            let kept = crate::appshell::SaveAsFocus::capture(s, id, w, cx);
+            w.blur(cx);
+            kept.restore(s, id, w, cx);
+            assert!(field.read(cx).is_focused(w));
+
+            let page = ed.read(cx).focus.clone();
+            assert!(page.is_rendered(w));
+            w.focus(&page, cx);
+            kept.restore(s, id, w, cx);
+            assert!(page.is_focused(w));
+
+            w.blur(cx);
+            assert!(ed.update(cx, |e, cx| e.submit_title_rename(cx)).is_some());
+            kept.restore(s, id, w, cx);
+            assert!(!field.read(cx).is_focused(w));
+        }));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1043,6 +1098,12 @@ mod suite {
             ("Move.md", "# Move\n"), ("Dest/Page.md", "# Page\n"),
             ("Link.md", "[one](Alpha.md)\n[two](Move.md)\n"),
         ], true);
+        // The library in the spelling the app gives every folder it opens.
+        let library = root.canonicalize().unwrap();
+        vcx.update(|_, cx| shell.update(cx, |s, _| {
+            let tree = s.tree.as_mut().unwrap();
+            tree.roots = tree.roots.clone().canonicalized();
+        }));
         type_title_text(vcx, &ed, "Alpha", "Beta");
         vcx.update(|w, cx| {
             let id = ed.entity_id();
@@ -1055,8 +1116,8 @@ mod suite {
             });
             ed.update(cx, |e, cx| assert_eq!(take_title(e, false, w, cx), TitleHandIn::Queued));
             let shell = shell.clone();
-            let from = root.join("Move.md");
-            let to = root.join("Dest");
+            let from = library.join("Move.md");
+            let to = library.join("Dest");
             w.defer(cx, move |w, cx| shell.update(cx, |s, cx| s.confirm_move(&from, &to, w, cx)));
         });
         for expected in [AskLinksKind::Rename, AskLinksKind::Move] {

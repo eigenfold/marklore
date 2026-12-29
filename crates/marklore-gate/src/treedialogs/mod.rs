@@ -2661,7 +2661,7 @@ impl Shell {
                 let rewrite = disk_rewrite_map.get(&key).copied();
                 let (has_changes, saved_matches) = {
                     let ed = ed_ent.read(cx);
-                    (ed.has_changes(), rewrite.is_some_and(|(_, before_t, _)| ed.saved_text() == before_t))
+                    (ed.open_page_draft().is_some(), rewrite.is_some_and(|(_, before_t, _)| ed.saved_text() == before_t))
                 };
                 match queue::classify_rewritten_open_note(has_changes, patched_keys.contains(&key), saved_matches) {
                     queue::RewrittenOpenNoteAction::ReloadAndClearId => {
