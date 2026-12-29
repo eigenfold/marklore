@@ -3,6 +3,9 @@
 //! display formulas and unwrapped code blocks.
 
 use std::cell::Cell;
+use std::rc::Rc;
+#[cfg(feature = "shot")]
+use std::{cell::RefCell, collections::HashMap};
 
 use gpui::prelude::*;
 use gpui::{

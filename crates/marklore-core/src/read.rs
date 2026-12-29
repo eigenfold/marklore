@@ -1186,7 +1186,7 @@ fn read_block_into(
     cx: &BlockCx<'_, '_>,
     out: &mut Vec<Block>,
     mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
-    mut fold_nodes: Option<&mut Vec<FoldNode>>,
+    fold_nodes: Option<&mut Vec<FoldNode>>,
 ) -> usize {
     let (event, range) = &events[i];
     let next = skip(events, i);

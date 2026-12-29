@@ -1698,19 +1698,15 @@ impl Editor {
     /// request until the list paints the current revision and layout.
     pub(crate) fn reveal_text_range(
         &mut self,
-        path: TextPath,
-        spans: Vec<crate::find::HitSpan>,
-        index_slot: Option<usize>,
-        block_fallback: bool,
+        req: crate::quoteedit::PendingReveal,
         window: &mut Window,
     ) {
-        let unfolded = self.reveal_path_for_navigation(&path)
-            | index_slot.is_some_and(|slot| self.unfold_index_entry_for_find(path.block, slot));
+        let unfolded = self.reveal_path_for_navigation(&req.path)
+            | req.index_slot.is_some_and(|slot| self.unfold_index_entry_for_find(req.path.block, slot));
         if unfolded {
             self.forget_paint();
         }
-        let item_ix = self.find_match_list_item(path.block, index_slot).unwrap_or(path.block);
-        let req = crate::quoteedit::PendingReveal { path, spans, index_slot, block_fallback, tries: 0 };
+        let item_ix = self.find_match_list_item(req.path.block, req.index_slot).unwrap_or(req.path.block);
         self.smooth_scroll.cancel();
         if !unfolded && self.drawn_layout_valid() {
             if self.try_reveal_drawn(&req, window) {
@@ -1739,44 +1735,36 @@ impl Editor {
         window.refresh();
     }
 
-    fn try_reveal_drawn(&mut self, req: &crate::quoteedit::PendingReveal, window: &mut Window) -> bool {
+    /// Where what `req` asks for stands in the drawn view; `None` when it is not drawn.
+    pub(crate) fn drawn_rects(&self, req: &crate::quoteedit::PendingReveal) -> Option<Vec<Bounds<Pixels>>> {
         if !self.drawn_layout_valid() {
-            return false;
+            return None;
         }
+        if req.block_fallback {
+            let item_ix = self.find_match_list_item(req.path.block, req.index_slot)?;
+            let b = self.list.bounds_for_item(item_ix)?;
+            let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
+            return Some(vec![Bounds::from_corners(gpui::point(b.left(), b.top() + inset), b.bottom_right())]);
+        }
+        let shown = self.drawn_text(&req.path)?;
+        let rects: Vec<Bounds<Pixels>> = if req.spans.is_empty() {
+            vec![shown.bounds]
+        } else {
+            req.spans.iter().flat_map(|span| shown.rects(span)).collect()
+        };
+        (!rects.is_empty()).then_some(rects)
+    }
+
+    fn try_reveal_drawn(&mut self, req: &crate::quoteedit::PendingReveal, window: &mut Window) -> bool {
+        let Some(rects) = self.drawn_rects(req) else {
+            return false;
+        };
         let view = self.list.viewport_bounds();
         if view.size.height <= px(0.0) {
             return false;
         }
         let (min_y, target_y) = self.match_reveal_y(window);
         let max_y = (view.bottom() - px(40.0)).max(min_y);
-        if req.block_fallback {
-            let Some(item_ix) = self.find_match_list_item(req.path.block, req.index_slot) else {
-                return false;
-            };
-            let Some(b) = self.list.bounds_for_item(item_ix) else {
-                return false;
-            };
-            let inset = if item_ix == 0 { self.note_top_inset } else { px(0.0) };
-            let (top, bottom) = (b.top() + inset, b.bottom());
-            if top < min_y || bottom > max_y {
-                self.list.scroll_by(top - target_y);
-                self.forget_paint();
-                window.refresh();
-                window.request_animation_frame();
-            }
-            return true;
-        }
-        let Some(shown) = self.drawn_text(&req.path) else {
-            return false;
-        };
-        let rects: Vec<Bounds<Pixels>> = if req.spans.is_empty() {
-            vec![shown.bounds]
-        } else {
-            req.spans.iter().flat_map(|span| shown.rects(span)).collect()
-        };
-        if rects.is_empty() {
-            return false;
-        }
         let first = rects[0];
         let all = rects.iter().copied().reduce(|acc, at| acc.union(&at)).unwrap_or(first);
         let (top, bottom, want_top) = if all.size.height <= max_y - min_y {
@@ -1790,7 +1778,7 @@ impl Editor {
             self.list.scroll_by(top - want_top);
             moved = true;
         }
-        if crate::rawdraw::hscroll::reveal_match_rects(self, &req.path, &rects) {
+        if !req.block_fallback && crate::rawdraw::hscroll::reveal_match_rects(self, &req.path, &rects) {
             moved = true;
         }
         if moved {

@@ -673,8 +673,6 @@ pub(crate) fn render_pdf_html(markdown: &str, opts: &ExportOptions) -> Result<Ex
     render_document(markdown, &opts)
 }
 
-/// Returns the saved Markdown with each `<details>` start tag's `open`
-/// attribute set to its fold's live state in `doc`. Only those tags change;
 /// Returns `doc`'s saved Markdown with each `<details>` opening tag's `open`
 /// attribute rewritten to match the live fold state; every other byte is kept
 /// as saved. Uses the opening tag spans produced by the parser directly.

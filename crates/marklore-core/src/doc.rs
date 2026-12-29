@@ -73,9 +73,7 @@ pub struct Document {
     html_details_open: std::collections::HashMap<(crate::edit::TextPath, usize), bool>,
 }
 
-/// Where the blocks of a note stand after an edit, for all that is kept by a block's place: a
-/// block that is still there takes it along, one changed where it stands keeps it, and it ends
-/// with a block that went.
+/// Where one block of a note stands after an edit.
 #[derive(Debug)]
 enum BlockPlace {
     Gone,
@@ -86,6 +84,9 @@ enum BlockPlace {
     },
 }
 
+/// Where the blocks of a note stand after an edit, for all that is kept by a block's place: a
+/// block that is still there takes it along, one changed where it stands keeps it, and it ends
+/// with a block that went.
 #[derive(Debug)]
 pub struct BlockMoves {
     /// The first block of the edit.
@@ -1793,7 +1794,8 @@ mod tests {
         // 2. Copy put in before its original within the same document: origins distinguish them.
         let mut same = Document::open("Alpha\n\nBeta\n");
         let copy = same.blocks[1].block.clone();
-        let old_w: Vec<Option<(&Block, Option<usize>)>> = same.blocks.iter().map(|e| Some((&e.block, e.origin))).collect();
+        let old: Vec<(Block, Option<usize>)> = same.blocks.iter().map(|e| (e.block.clone(), e.origin)).collect();
+        let old_w: Vec<Option<(&Block, Option<usize>)>> = old.iter().map(|(block, origin)| Some((block, *origin))).collect();
         same.blocks.insert(0, Entry { block: copy, origin: None });
         let m = BlockMoves::between(0, &old_w, &same.blocks);
         assert_eq!((m.block(0), m.block(1)), (Some(1), Some(2)));

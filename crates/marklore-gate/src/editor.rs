@@ -185,7 +185,7 @@ pub struct Editor {
     pub(crate) images: Entity<crate::images::ImageStore>,
     pub(crate) viewport_h: f32,
     pub(crate) list_layout_h: Rc<std::cell::Cell<f32>>,
-    last_list_w: f32,
+    pub(crate) last_list_w: f32,
     pub style: TextStyle,
     pub editable: bool,
     /// Unsaved edits. Written only here, through the save-baseline methods (`set_dirty`,
@@ -2734,11 +2734,9 @@ impl Editor {
             self.move_to(Caret { path: path.clone(), at: range.start }, false, cx);
             self.reveal = 0;
         }
+        let spans = vec![crate::find::HitSpan::Flat(range)];
         self.reveal_text_range(
-            path,
-            vec![crate::find::HitSpan::Flat(range)],
-            None,
-            false,
+            crate::quoteedit::PendingReveal { path, spans, index_slot: None, block_fallback: false, tries: 0 },
             window,
         );
         cx.notify();

@@ -62,7 +62,7 @@ pub(crate) use input_text::committed_input_text;
 
 #[path = "find_incremental.rs"]
 mod incremental;
-pub(crate) use incremental::MAX_FIND_REVEAL_TRIES as MAX_REVEAL_TRIES;
+pub(crate) use incremental::MAX_REVEAL_TRIES;
 
 #[path = "search_field.rs"]
 pub(crate) mod search_field;
@@ -2037,7 +2037,7 @@ impl Editor {
                     let vis_now = incremental::visible_find_blocks(ed);
                     let (changed, cur_after) = ed.refresh_find_inner(true, &vis_now, cx);
                     let cur_changed = cur_after != prev_cur;
-                    let needs_scroll = cur_changed || ed.current_match_band().is_none();
+                    let needs_scroll = cur_changed || !ed.current_match_is_drawn();
                     if needs_scroll {
                         ed.scroll_to_current_match(window);
                     }
@@ -2689,19 +2689,22 @@ impl Editor {
             window.refresh();
             return;
         }
-        let Some((path, spans, slot, block_fallback)) = self
-            .find
-            .as_ref()
-            .and_then(|f| f.matches.get(f.current?))
-            .map(|m| {
-                let path = m.text_path(&self.doc);
-                let block_fallback = m.raw_slot().is_some() && m.is_raw() && path == *m.path();
-                (path, m.spans().to_vec(), m.raw_slot(), block_fallback)
-            })
-        else {
-            return;
-        };
-        self.reveal_text_range(path, spans, slot, block_fallback, window);
+        if let Some(req) = self.current_match_reveal() {
+            self.reveal_text_range(req, window);
+        }
+    }
+
+    /// What has to be brought into view for the current match.
+    fn current_match_reveal(&self) -> Option<crate::quoteedit::PendingReveal> {
+        let f = self.find.as_ref()?;
+        let m = f.matches.get(f.current?)?;
+        let path = m.text_path(&self.doc);
+        let block_fallback = m.raw_slot().is_some() && m.is_raw() && path == *m.path();
+        Some(crate::quoteedit::PendingReveal { path, spans: m.spans().to_vec(), index_slot: m.raw_slot(), block_fallback, tries: 0 })
+    }
+
+    fn current_match_is_drawn(&self) -> bool {
+        self.current_match_reveal().is_some_and(|req| self.drawn_rects(&req).is_some())
     }
 
     /// app.js `openSearchResult`: the caret to the hit's line and the find

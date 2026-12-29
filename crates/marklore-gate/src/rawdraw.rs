@@ -1128,7 +1128,7 @@ fn render_code(
 ) -> AnyElement {
     // The editor's card finds a text as the note's own code does.
     let shown = inside.parts.editor.as_ref();
-    let read_text = inside.parts.html_select.is_none().then(|| {
+    let read_text = (!shown.is_some_and(|shown| shown.selectable)).then(|| {
         let body = code_text(inside, number, Rc::clone(&text.flat), crate::codeedit::readonly_code_style(style));
         Box::new(move |wrap: bool| body.no_wrap(!wrap).into_any_element()) as codetoolbar::CodeText
     });
