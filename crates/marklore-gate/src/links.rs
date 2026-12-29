@@ -1497,8 +1497,9 @@ impl Editor {
             let delta = if let Some(tp) = target_path.as_ref()
                 && let Some((pb, _)) = self.painted.get(tp)
             {
+                let delta = f32::from(pb.top() - view.top() - inset);
                 self.clear_pending_reveal();
-                f32::from(pb.top() - view.top() - inset)
+                delta
             } else if let Some(b) = self.list.bounds_for_item(item_ix) {
                 self.clear_pending_reveal();
                 f32::from(b.top() + item_inset - view.top() - inset)

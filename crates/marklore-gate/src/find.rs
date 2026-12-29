@@ -102,7 +102,7 @@ pub struct FindState {
     hits: incremental::BlockHitMaps,
     pending_scan: Option<gpui::Task<()>>,
     pending_full: bool,
-    scan_gen: u64,
+    pub(crate) scan_gen: u64,
     bar_view: gpui::Entity<incremental::FindBarView>,
     last_bar_sig: Cell<u64>,
     /// In Source mode: the matches in the note's text (`source.rs`).
