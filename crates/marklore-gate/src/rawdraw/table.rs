@@ -827,6 +827,8 @@ impl RenderOnce for TableElement {
                     self.table.first_col_row_header,
                     self.doc_ctx.is_read,
                     table_style,
+                    // Inside the frame's line of 1 px.
+                    px(radius - 1.0),
                 ),
                 row_divider: if is_grid { p.line } else { table_row_line_color() },
                 line_color: p.line,
@@ -880,6 +882,7 @@ impl RenderOnce for TableElement {
                     inner_w,
                     inner: inner.into_any_element(),
                     ink: p.reading_ink,
+                    page_scale: k,
                     clip,
                 })
             } else {

@@ -125,7 +125,7 @@ mod list_width {
             assert_eq!(e.list.viewport_bounds().size.width, px(width));
             for ix in 0..2 {
                 let row = e.list.bounds_for_item(ix).expect("visible row measured");
-                assert_eq!(row.size.width, px(width - 2.0 * crate::shell_style::space::S6));
+                assert_eq!(row.size.width, px(width - 2.0 * crate::shell_style::layout::NOTE_PAD_X));
                 assert!(row.size.height > px(0.0));
             }
         });

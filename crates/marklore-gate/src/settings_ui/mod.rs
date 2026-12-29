@@ -7,11 +7,12 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, KeyDownEvent, MouseButton, Pixels, ScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{is_en, lookup_en, t, tf};
-use crate::settings::Settings;
+use crate::settings::{LayoutChange, Settings};
 use crate::desktop::AssociationStatus;
 use crate::dialog::{DialogFocus, ModalFrame, ModalPlacement};
 use crate::shell::Shell;
 use crate::shell_style::ui_font;
+use crate::textblock::TextStyle;
 use crate::find::{FindInput, SearchField};
 use crate::icons::{self, Icon};
 use std::borrow::Cow;
@@ -456,10 +457,11 @@ pub struct SettingsPanelState {
     pub info_anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     pub info_timer: Option<gpui::Task<()>>,
     pub template_input: Option<Entity<TemplateInput>>,
-    /// The pictures of the sample note in the preview.
-    preview_images: Option<Entity<crate::images::ImageStore>>,
+    /// The picture above the rows.
+    picture: Option<Entity<preview::SettingsPicture>>,
+    /// Scrolls the rows, whether the wheel turns over them or over the head.
+    pane_wheel: Option<crate::smooth_scroll::SharedWheel>,
     pub expanded_groups: HashSet<&'static str>,
-    reading_preview: preview::ReadingPreviewTarget,
     focus: RefCell<focus::FocusState>,
 }
 
@@ -481,21 +483,40 @@ impl SettingsPanelState {
             info_anchors: Rc::new(RefCell::new(HashMap::new())),
             info_timer: None,
             template_input: None,
-            preview_images: None,
+            picture: None,
+            pane_wheel: None,
             expanded_groups: HashSet::new(),
-            reading_preview: preview::ReadingPreviewTarget::default(),
             focus: RefCell::new(focus::FocusState::default()),
         }
     }
 
-    pub(crate) fn note_settings_diff(&mut self, prev: &Settings, next: &Settings) {
-        if let Some(target) = preview::target_for_diff(prev, next) {
-            self.reading_preview = target;
+    /// Opens `page` with its picture at the start.
+    pub(crate) fn show_page(&mut self, page: PageId, cx: &mut App) {
+        self.active_page = page;
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.show_page(page, cx));
         }
     }
 
-    pub(crate) fn reset_preview_target(&mut self) {
-        self.reading_preview = preview::ReadingPreviewTarget::default();
+    /// Draws the picture for the settings just set, at what `change` acts on.
+    pub(crate) fn show_change(&self, change: LayoutChange, cx: &mut App) {
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.show_change(change, cx));
+        }
+    }
+
+    /// Shows the text of the sample note in the picture.
+    fn show_text(&self, cx: &mut App) {
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.show_text(cx));
+        }
+    }
+
+    /// The text style of the shell changed.
+    pub(crate) fn set_note_style(&self, style: &TextStyle, cx: &mut App) {
+        if let Some(picture) = &self.picture {
+            picture.update(cx, |picture, cx| picture.set_style(style.clone(), cx));
+        }
     }
 
     /// Fills an open list anew, with the same line highlighted.
@@ -538,15 +559,20 @@ impl SettingsPanelState {
         }
     }
 
-    pub fn init_controls(&mut self, cx: &mut Context<Shell>) {
+    pub(crate) fn init_controls(&mut self, note_style: &TextStyle, cx: &mut Context<Shell>) {
         if self.template_input.is_none() {
             let shell_weak = cx.weak_entity();
             let font = template_input_font(cx);
             let text = crate::settings::current().property_template;
             self.template_input = Some(cx.new(|cx| TemplateInput::new(shell_weak, text, font, cx)));
         }
-        if self.preview_images.is_none() {
-            self.preview_images = Some(crate::images::ImageStore::new_for_preview_view(cx.entity_id(), cx));
+        if self.picture.is_none() {
+            let page = self.active_page;
+            let style = note_style.clone();
+            self.picture = Some(cx.new(|cx| preview::SettingsPicture::new(page, style, cx)));
+        }
+        if self.pane_wheel.is_none() {
+            self.pane_wheel = Some(crate::smooth_scroll::SharedWheel::new(self.pane_scroll.clone(), cx));
         }
     }
 
@@ -997,7 +1023,6 @@ pub fn render_modal(
     focus: &DialogFocus,
     search: &Entity<FindInput>,
     assoc: &crate::desktop::AssociationStatus,
-    note_style: &crate::textblock::TextStyle,
     window: &mut Window,
     cx: &Context<Shell>,
 ) -> AnyElement {
@@ -1161,10 +1186,16 @@ pub fn render_modal(
     focus_col.finish(panel, window);
 
     let ui = crate::shell_style::ui_scale();
-    let show_preview = !searching
-        && preview::has_preview(panel.active_page)
-        && preview::preview_fits(modal_h, ui);
-    let pic_w = (modal_w - sidebar_w - 2.0 * crate::shell_style::space::S5).max(1.0);
+    let border = crate::shell_style::elevation::depth(
+        crate::shell_style::elevation::Elevation::L3,
+        crate::theme::current(),
+    )
+    .border_px;
+    let picture = panel.picture.as_ref().filter(|_| {
+        !searching
+            && preview::has_preview(panel.active_page)
+            && preview::preview_fits(modal_h - 2.0 * border, ui)
+    });
     let pane_header = (!searching).then(|| {
         div()
             .relative()
@@ -1175,30 +1206,20 @@ pub fn render_modal(
             .flex()
             .flex_col()
             .child(render_page_title(panel.active_page))
-            .when(show_preview, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .pb(px(crate::shell_style::space::S3))
-                        .child(preview::render_preview(
-                            panel.active_page,
-                            panel.reading_preview,
-                            &s,
-                            note_style,
-                            panel.preview_images.as_ref(),
-                            pic_w,
-                            window,
-                            cx,
-                        )),
-                )
-            })
-            .child(
-                crate::smooth_scroll::wheel_for_handle(
-                    "settings-header-wheel",
-                    panel.pane_scroll.clone(),
-                    Some(hide_info_hook.clone()),
-                )
-                .over_element(),
+            .children(picture.map(|picture| {
+                let size = gpui::StyleRefinement::default()
+                    .w_full()
+                    .h(px(crate::shell_style::layout::SETTINGS_PREVIEW_H));
+                div()
+                    .w_full()
+                    .pb(px(crate::shell_style::space::S3))
+                    .child(picture.clone().cached(size))
+            }))
+            .children(
+                panel
+                    .pane_wheel
+                    .as_ref()
+                    .map(|w| w.wheel("settings-header-wheel", Some(hide_info_hook.clone())).over_element()),
             )
             .into_any_element()
     });
@@ -1216,11 +1237,7 @@ pub fn render_modal(
         .px(px(crate::shell_style::space::S5))
         .pb(px(crate::shell_style::space::S5))
         .when(searching, |d| d.pt(px(crate::shell_style::space::S5)))
-        .child(crate::smooth_scroll::wheel_for_handle(
-            "settings-pane-smooth",
-            panel.pane_scroll.clone(),
-            Some(hide_info_hook),
-        ))
+        .children(panel.pane_wheel.as_ref().map(|w| w.wheel("settings-pane-smooth", Some(hide_info_hook))))
         .child(pane_content)
         .child(
             canvas(

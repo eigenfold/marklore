@@ -1498,21 +1498,8 @@ impl Shell {
 
     pub(crate) fn apply_settings(&mut self, next: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let prev = crate::settings::current();
-        let layout_changed = prev.body_size != next.body_size
-            || prev.ui_size != next.ui_size
-            || prev.typeface != next.typeface
-            || prev.reading_cjk != next.reading_cjk
-            || prev.reading_latin != next.reading_latin
-            || prev.ui_font != next.ui_font
-            || prev.ui_family != next.ui_family
-            || prev.code_font != next.code_font
-            || prev.code_family != next.code_family
-            || prev.weight != next.weight
-            || prev.reading_style != next.reading_style
-            || prev.column_width != next.column_width
-            || prev.wide != next.wide
-            || prev.table_style != next.table_style
-            || prev.table_width != next.table_width;
+        let layout_change = crate::settings::LayoutChange::between(&prev, &next);
+        let layout_changed = layout_change.any();
         let theme_changed = prev.theme != next.theme;
         let excluded_changed = prev.search_exclude != next.search_exclude;
         let outline_anchors_changed = prev.outline_anchors != next.outline_anchors;
@@ -1532,8 +1519,8 @@ impl Shell {
             } == prev;
 
         crate::settings::set(next.clone());
-        if let Some(panel) = &mut self.settings_panel {
-            panel.note_settings_diff(&prev, &next);
+        if let Some(panel) = &self.settings_panel {
+            panel.show_change(layout_change, cx);
         }
         if let Err(e) = next.save(&self.settings) {
             crate::log(&format!("save settings failed: {e}"));
@@ -1614,6 +1601,9 @@ impl Shell {
         if layout_changed {
             self.remeasure_open_review(cx);
         }
+        if let Some(panel) = &self.settings_panel {
+            panel.set_note_style(&self.style, cx);
+        }
         self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), next.preview_size, cx));
         cx.notify();
         // Every cached view (the outline, the inputs) is built anew.
@@ -1645,6 +1635,9 @@ impl Shell {
                     ed.apply_settings(&s, true, dpr, cx);
                 });
             }
+        }
+        if let Some(panel) = &self.settings_panel {
+            panel.set_note_style(&self.style, cx);
         }
         self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), s.preview_size, cx));
         self.outline_view.update(cx, |_, cx| cx.notify());
@@ -1714,14 +1707,13 @@ impl Shell {
                 editor.update(cx, |e, cx| e.begin_shell_modal(window, cx));
             }
             let mut panel = SettingsPanelState::new(target_page);
-            panel.init_controls(cx);
+            panel.init_controls(&self.style, cx);
             self.settings_panel = Some(panel);
             self.settings_search.update(cx, |f, cx| f.set_text("", cx));
             self.settings_focus.sync(true, &self.focus, window, cx);
         } else if let Some(panel) = &mut self.settings_panel {
-            panel.active_page = target_page;
+            panel.show_page(target_page, cx);
             panel.open_select = None;
-            panel.reset_preview_target();
             panel.clear_kb_focus();
             panel.clear_info();
             panel.clear_anchors();
@@ -1758,10 +1750,9 @@ impl Shell {
             self.desktop.refresh_status();
         }
         if let Some(panel) = &mut self.settings_panel {
-            panel.active_page = page;
+            panel.show_page(page, cx);
             panel.highlighted_row = None;
             panel.open_select = None;
-            panel.reset_preview_target();
             panel.clear_kb_focus();
             panel.clear_info();
             panel.clear_anchors();
@@ -1849,7 +1840,7 @@ impl Shell {
         self.clear_settings_search(false, window, cx);
         self.settings_last_page = page;
         if let Some(panel) = &mut self.settings_panel {
-            panel.active_page = page;
+            panel.show_page(page, cx);
             panel.open_select = None;
             panel.clear_info();
             panel.clear_anchors();
@@ -2167,7 +2158,7 @@ impl Shell {
 
     pub(super) fn open_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("topbar-open", crate::icons::Icon::Open, p.muted)
+        crate::icons::topbar_icon_box("topbar-open", crate::icons::Icon::Open, false)
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .active(move |s| s.bg(p.pressed))
@@ -2179,7 +2170,7 @@ impl Shell {
 
     pub(super) fn save_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("topbar-save", crate::icons::Icon::Save, p.accent)
+        crate::icons::topbar_icon_box("topbar-save", crate::icons::Icon::Save, false)
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
             .active(move |s| s.bg(p.pressed))
@@ -2191,11 +2182,9 @@ impl Shell {
 
     pub(super) fn width_toggle_button(wide: bool, cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        let fg = if wide { p.accent } else { p.muted };
         let tip = if wide { t("切换为窄版") } else { t("切换为宽版") };
-        crate::icons::standard_icon_box("width-toggle", crate::icons::Icon::Width, fg)
+        crate::icons::topbar_icon_box("width-toggle", crate::icons::Icon::Width, wide)
             .cursor_pointer()
-            .when(wide, |d| d.bg(p.hover))
             .hover(move |s| s.bg(p.hover))
             .active(move |s| s.bg(p.pressed))
             .tooltip(crate::tooltip::Tooltip::text(tip))
@@ -2206,7 +2195,7 @@ impl Shell {
 
     pub(super) fn settings_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("settings-open", crate::icons::Icon::Settings, p.muted)
+        crate::icons::topbar_icon_box("settings-open", crate::icons::Icon::Settings, false)
             .group("settings-open-btn")
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
@@ -2219,7 +2208,7 @@ impl Shell {
 
     pub(super) fn theme_button(cx: &Context<Self>) -> AnyElement {
         let p = crate::theme::palette();
-        crate::icons::standard_icon_box("theme-toggle", crate::icons::Icon::Theme, p.muted)
+        crate::icons::topbar_icon_box("theme-toggle", crate::icons::Icon::Theme, false)
             .group("theme-toggle-btn")
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
@@ -2407,6 +2396,9 @@ impl Render for Shell {
         let cfg = crate::settings::current();
         if self.style.dpr != window.scale_factor() {
             crate::settings::apply_to_text_style(&mut self.style, &cfg, window.scale_factor(), cx);
+            if let Some(panel) = &self.settings_panel {
+                panel.set_note_style(&self.style, cx);
+            }
             self.note_peek.update(cx, |pk, cx| pk.apply_settings(self.style.clone(), cfg.preview_size, cx));
         }
         let lib_btn_right = match cfg.library_placement {
@@ -2584,8 +2576,7 @@ impl Render for Shell {
             preview_w,
             ..editor_insets
         };
-        let wide_inner = (preview_w - 2.0 * crate::shell_style::space::S6).max(200.0);
-        crate::settings::set_wide_column_px(wide_inner);
+        crate::settings::set_wide_column_px(crate::settings::wide_column_in(preview_w));
         let active_ed = self.editor().cloned();
         let split_resizing = self.split_drag.resizing;
         self.window_resize.sync(vp_size, active_ed.as_ref(), split_resizing, cx, |s, cx| {
@@ -2889,7 +2880,6 @@ impl Render for Shell {
                 &self.settings_focus,
                 &self.settings_search,
                 &self.desktop.status,
-                &self.style,
                 window,
                 cx,
             ));

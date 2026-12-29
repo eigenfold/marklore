@@ -56,7 +56,8 @@ pub struct TextStyle {
     /// Display scale factor used when resolving `auto` optical weights.
     pub dpr: f32,
     /// How much smaller than itself the page is drawn: 1, except in the picture on a
-    /// settings page (`settings_ui/preview.rs`). `size` is scaled already; sizes in pixels take it from here.
+    /// settings page (`settings_ui/preview.rs`). `size` is scaled already; sizes in pixels take it from here,
+    /// where they are defined, for measuring and drawing alike. Only a line of 1 px stays 1 px: a thinner one is not drawn evenly.
     pub page_scale: f32,
 }
 

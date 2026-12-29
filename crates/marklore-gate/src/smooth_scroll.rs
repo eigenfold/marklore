@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, DispatchPhase, Div, ElementId, EntityId, ListOffset, ListState, Pixels,
+    App, Bounds, DispatchPhase, Div, ElementId, Entity, EntityId, ListOffset, ListState, Pixels,
     ScrollHandle, Size, Stateful, WeakEntity, Window, point, px,
 };
 
@@ -1593,8 +1593,32 @@ fn schedule_panel_tick(weak: WeakEntity<PanelScroller>, window: &mut Window) {
 pub(crate) struct SmoothWheel {
     id: ElementId,
     target: ScrollTarget,
+    /// The motion shared with the other wheels of the surface; without it the
+    /// wheel keeps one of its own.
+    shared: Option<Entity<PanelScroller>>,
     on_scroll: Option<OnScrollHook>,
     use_own_bounds: bool,
+}
+
+/// One scroll motion for a surface whose rows are scrolled from several places.
+#[derive(Clone)]
+pub(crate) struct SharedWheel {
+    handle: ScrollHandle,
+    motion: Entity<PanelScroller>,
+}
+
+impl SharedWheel {
+    pub(crate) fn new(handle: ScrollHandle, cx: &mut App) -> Self {
+        let target = ScrollTarget::Handle(handle.clone());
+        Self { handle, motion: cx.new(|_| PanelScroller::new(target)) }
+    }
+
+    pub(crate) fn wheel(&self, id: impl Into<ElementId>, on_scroll: Option<OnScrollHook>) -> SmoothWheel {
+        SmoothWheel {
+            shared: Some(self.motion.clone()),
+            ..wheel_for_handle(id, self.handle.clone(), on_scroll)
+        }
+    }
 }
 
 impl SmoothWheel {
@@ -1606,10 +1630,15 @@ impl SmoothWheel {
 
 impl RenderOnce for SmoothWheel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let target_init = self.target.clone();
-        let state = window.use_keyed_state((self.id, "panel-smooth"), cx, |_, _| {
-            PanelScroller::new(target_init)
-        });
+        let state = match self.shared {
+            Some(motion) => motion,
+            None => {
+                let target_init = self.target.clone();
+                window.use_keyed_state((self.id, "panel-smooth"), cx, |_, _| {
+                    PanelScroller::new(target_init)
+                })
+            }
+        };
         let target_bounds = self.target.clone();
         let target_paint = self.target;
         let on_scroll = self.on_scroll;
@@ -1685,6 +1714,7 @@ pub(crate) fn wheel_for_handle(
     SmoothWheel {
         id: id.into(),
         target: ScrollTarget::Handle(handle),
+        shared: None,
         on_scroll,
         use_own_bounds: false,
     }
@@ -1698,6 +1728,7 @@ pub(crate) fn wheel_for_list(
     SmoothWheel {
         id: id.into(),
         target: ScrollTarget::List(list),
+        shared: None,
         on_scroll,
         use_own_bounds: false,
     }
@@ -1712,6 +1743,7 @@ pub(crate) fn wheel_for_scroller(
     SmoothWheel {
         id: id.into(),
         target: ScrollTarget::Scroller(list, scroller),
+        shared: None,
         on_scroll,
         use_own_bounds: false,
     }

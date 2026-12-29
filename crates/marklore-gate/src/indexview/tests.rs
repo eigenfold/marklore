@@ -3195,7 +3195,7 @@ mod suite {
             let x1 = f32::from(b.rows.get(&group_a_id).expect("L1 row painted").origin.x);
             let x2 = f32::from(b.rows.get(&child1_id).expect("L2 row painted").origin.x);
             let x3 = f32::from(b.rows.get(&leaf1_id).expect("L3 row painted").origin.x);
-            let step = crate::shell_style::sidebar::STEP + crate::shell_style::sidebar::GUIDE;
+            let step = crate::indexrow::indent_px(1);
             assert!(((x2 - x1) - step).abs() < 0.5);
             assert!(((x3 - x2) - step).abs() < 0.5);
 

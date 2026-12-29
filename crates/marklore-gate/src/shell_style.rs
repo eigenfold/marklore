@@ -461,6 +461,16 @@ pub(crate) fn right_toggle_clearance(count: usize, ui: UiScale) -> f32 {
     toggle_clearance(true, count, ui)
 }
 
+/// The pieces a panel's title is drawn in, `UiScale::header_tracking` apart: the
+/// letters of a Chinese title, an English one whole.
+pub(crate) fn header_pieces(title: &str) -> Vec<String> {
+    if marklore_core::i18n::is_en() {
+        vec![title.to_string()]
+    } else {
+        title.chars().map(|c| c.to_string()).collect()
+    }
+}
+
 pub(crate) fn sidebar_header_insets(right_side: bool, toggle_count: usize, ui: UiScale) -> (f32, f32) {
     let rest = sidebar::HEADER_RIGHT;
     if toggle_count == 0 {

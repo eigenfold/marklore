@@ -43,6 +43,36 @@ pub(crate) fn nested_width(outer: Pixels, taken: Pixels) -> Pixels {
     (outer - taken).max(px(NESTED_MIN_W))
 }
 
+/// What was painted of each text of a read-only note, for the tests.
+#[cfg(all(test, feature = "shot"))]
+pub(crate) mod painted {
+    use super::*;
+    use crate::textblock::BlockLayout;
+
+    pub(crate) struct PaintedText {
+        pub bounds: Bounds<Pixels>,
+        /// The part of the window it was painted in.
+        pub mask: Bounds<Pixels>,
+        pub style: TextStyle,
+        pub lay: Rc<BlockLayout>,
+    }
+
+    thread_local! {
+        static TEXTS: RefCell<HashMap<TextPath, PaintedText>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn record(path: &TextPath, bounds: Bounds<Pixels>, style: &TextStyle, lay: &Rc<BlockLayout>, window: &Window) {
+        let mask = window.content_mask().bounds;
+        let painted = PaintedText { bounds, mask, style: style.clone(), lay: Rc::clone(lay) };
+        TEXTS.with(|texts| texts.borrow_mut().insert(path.clone(), painted));
+    }
+
+    /// The texts painted since the last call.
+    pub(crate) fn take() -> HashMap<TextPath, PaintedText> {
+        TEXTS.with(RefCell::take)
+    }
+}
+
 const DETAILS_HIT: f32 = 24.0;
 const DETAILS_HALF_HIT: f32 = DETAILS_HIT / 2.0;
 /// Left indent of the summary and of the open body: the arrow's hit box.

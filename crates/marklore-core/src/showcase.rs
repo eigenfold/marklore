@@ -754,7 +754,7 @@ mod tests {
     }
 
     const SAMPLE_ASSETS: &[(&str, &[u8])] = &[
-        ("_目录.md", b"# Root\n"),
+        (SHOWCASE_ROOT_INDEX, b"# Root\n"),
         ("01-group/note.md", b"# Note\nhello\n"),
         ("01-group/assets/img.png", b"\x89PNG\r\n\x1a\n"),
     ];
@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn embedded_zh_assets_include_all_twenty_two_files_and_root_index() {
         assert_eq!(SHOWCASE_ZH_FILES.len(), 22);
-        assert!(SHOWCASE_ZH_FILES.iter().any(|(rel, bytes)| *rel == "_目录.md" && !bytes.is_empty()));
+        assert!(SHOWCASE_ZH_FILES.iter().any(|(rel, bytes)| *rel == SHOWCASE_ROOT_INDEX && !bytes.is_empty()));
         assert!(SHOWCASE_ZH_FILES.iter().any(|(rel, _)| *rel == "02-理工与排版/assets/filter-response.png"));
         for gif in [
             "03-AI与设置/assets/ai-mark-run.gif",
@@ -1351,7 +1351,7 @@ mod tests {
 
     /// Each Chinese file and its English counterpart.
     const ZH_EN_PAIRS: &[(&str, &str)] = &[
-        ("_目录.md", "_目录.md"),
+        (SHOWCASE_ROOT_INDEX, SHOWCASE_ROOT_INDEX),
         ("01-快速上手/_目录.md", "01-Getting Started/_目录.md"),
         ("01-快速上手/欢迎使用 Marklore.md", "01-Getting Started/Welcome to Marklore.md"),
         ("01-快速上手/目录与子页.md", "01-Getting Started/Index and Subpages.md"),

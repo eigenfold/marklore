@@ -3546,7 +3546,7 @@ mod tests {
             let x3 = f32::from(b.rows.get("Child1").expect("L3 painted").origin.x);
             let x4 = f32::from(b.rows.get("Deep1").expect("L4 painted").origin.x);
             use crate::shell_style::sidebar;
-            let step = sidebar::STEP + sidebar::GUIDE;
+            let step = crate::indexrow::indent_px(1);
             assert!(((x2 - x1) - step).abs() < 0.5);
             assert!(((x3 - x2) - step).abs() < 0.5);
             assert!(((x4 - x3) - step).abs() < 0.5);

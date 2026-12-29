@@ -331,8 +331,10 @@ pub(crate) fn columns(
         auto_layout(&to_f64(&native_min), &to_f64(&natural_box), f64::from(width), full).into_iter().map(|w| w as f32).collect();
     // Electron's reading widths (`optimizeTable`).
     let reading = |window: &mut Window| -> Option<Vec<f32>> {
-        let available = (f32::from(outer) - 4.0).floor();
-        if ncols == 0 || ncols > 12 || available < 100.0 || has_images {
+        // Reckoned in the pixels of an unscaled page, so that a scaled one gets the same columns.
+        let k = cell_style.page_scale;
+        let available = (f32::from(outer) / k - 4.0).floor() * k;
+        if ncols == 0 || ncols > 12 || available < 100.0 * k || has_images {
             return None;
         }
         let samples: Vec<Vec<usize>> = (0..ncols)
@@ -345,7 +347,7 @@ pub(crate) fn columns(
             .map(|c| {
                 samples[c]
                     .iter()
-                    .map(|&r| f64::from(min_content(r, c) + pads(r, c)) + 2.0)
+                    .map(|&r| f64::from(min_content(r, c) + pads(r, c) + 2.0 * k))
                     .fold(f64::from(native_min[c]), f64::max)
             })
             .collect();
@@ -353,7 +355,7 @@ pub(crate) fn columns(
             .map(|c| {
                 samples[c]
                     .iter()
-                    .map(|&r| f64::from(measures[r][c].natural + pads(r, c)) + 2.0)
+                    .map(|&r| f64::from(measures[r][c].natural + pads(r, c) + 2.0 * k))
                     .fold(0.0, f64::max)
                     .max(minimum[c])
             })
@@ -370,19 +372,19 @@ pub(crate) fn columns(
             // Electron gives the narrowest widths and lets the table scroll sideways.
             return Some(overflow_widths(&minimum, &native_min));
         }
-        let step = reading_step(available);
+        let step = reading_step(available / f64::from(k)) * f64::from(k);
         let choices = width_choices(&minimum, &natural, &to_f64(&native), available, step);
         let mut options: Vec<Vec<WidthOption>> = Vec::with_capacity(ncols);
         for c in 0..ncols {
             let mut list: Vec<WidthOption> = choices[c].iter().map(|&width| WidthOption { width, cost: 0 }).collect();
             for &r in &samples[c] {
-                let unwrapped = |w: f64| w as f32 - pads(r, c) > measures[r][c].natural + 1.0;
+                let unwrapped = |w: f64| w as f32 - pads(r, c) > measures[r][c].natural + k;
                 if choices[c].iter().all(|&w| unwrapped(w)) {
                     continue;
                 }
                 let base = height_at(r, c, 0.0, window);
                 let own_lines = measures[r][c].wraps.as_ref().map_or_else(|| own_lines(content_of(r, c)), TextWraps::own_lines);
-                let tall = base > own_lines as f32 * line(r) + 1.0;
+                let tall = base > own_lines as f32 * line(r) + k;
                 let cost = |w: f64| {
                     if unwrapped(w) {
                         return 0;
@@ -406,7 +408,7 @@ pub(crate) fn columns(
                 .map(|r| (0..ncols).map(|c| height_at(r, c, boxes[c] - pads(r, c), window)).fold(0.0, f32::max))
                 .sum()
         };
-        (table_height(&reading, window) <= table_height(&native, window) + 2.0).then_some(reading)
+        (table_height(&reading, window) <= table_height(&native, window) + 2.0 * k).then_some(reading)
     };
     let boxes = reading(window).unwrap_or(native);
     Columns {

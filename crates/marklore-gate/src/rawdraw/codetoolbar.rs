@@ -28,7 +28,7 @@ use crate::find::{FindInput, SearchEvent, SearchField};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
 use crate::icons::{Icon, icon};
 use crate::quoteedit::CodeClip;
-use crate::rawdraw::hscroll::{HScrollbar, LANE_H};
+use crate::rawdraw::hscroll::{BarSizes, HScrollbar, bar_sizes};
 use crate::settings::ReadingStyle;
 use crate::shell_style::{elevation, mono_font, space, ui_font};
 use crate::textblock::{
@@ -434,6 +434,7 @@ struct ToolbarMetrics {
     icon: f32,
     icon_gap: f32,
     card_radius: f32,
+    hscroll: BarSizes,
 }
 
 /// The sizes in the reading style that is set, on a page drawn as `style` says.
@@ -461,6 +462,7 @@ fn toolbar_metrics(style: &TextStyle) -> ToolbarMetrics {
         icon: 14.0 * k,
         icon_gap: 5.0 * k,
         card_radius: 7.0 * k,
+        hscroll: bar_sizes(k),
     }
 }
 
@@ -1304,6 +1306,7 @@ impl RenderOnce for CodeCard {
                 hscroll,
                 hscroll_key.clone(),
                 p.code_ink,
+                m.hscroll,
             ),
             (false, None) => fold_unwrapped_body(
                 state_id.clone(),
@@ -1315,6 +1318,7 @@ impl RenderOnce for CodeCard {
                 fold_fade_h,
                 p.code_paper,
                 p.code_ink,
+                m.hscroll,
             ),
         };
         let body_el = if let Some(ed) = &editor {
@@ -1482,6 +1486,7 @@ fn fold_unwrapped_body_anim(
     hscroll: ScrollHandle,
     hscroll_key: String,
     code_ink: Hsla,
+    bar: BarSizes,
 ) -> AnyElement {
     let scroll_el = div()
         .id((state_id.clone(), "scroll"))
@@ -1505,11 +1510,12 @@ fn fold_unwrapped_body_anim(
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .h(px(LANE_H))
+                .h(px(bar.lane))
                 .child(HScrollbar {
                     id: (state_id, "hscroll").into(),
                     handle: hscroll,
                     ink: code_ink,
+                    sizes: bar,
                     content_w_hint: None,
                     shot_key: Some(hscroll_key),
                 }),
@@ -1548,6 +1554,7 @@ fn fold_unwrapped_body(
     fold_fade_h: f32,
     code_paper: Hsla,
     code_ink: Hsla,
+    bar: BarSizes,
 ) -> AnyElement {
     div()
         .relative()
@@ -1572,11 +1579,12 @@ fn fold_unwrapped_body(
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .h(px(LANE_H))
+                .h(px(bar.lane))
                 .child(HScrollbar {
                     id: (state_id, "hscroll").into(),
                     handle: hscroll,
                     ink: code_ink,
+                    sizes: bar,
                     content_w_hint: None,
                     shot_key: Some(hscroll_key),
                 }),
@@ -2046,8 +2054,10 @@ pub(crate) fn diagram_hscroll_frame(
     hscroll_key: String,
     drawn_w: f32,
     ink: Hsla,
+    page_scale: f32,
     child: AnyElement,
 ) -> AnyElement {
+    let bar = bar_sizes(page_scale);
     div()
         .relative()
         .w_full()
@@ -2061,7 +2071,7 @@ pub(crate) fn diagram_hscroll_frame(
                 .overflow_hidden()
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis()
-                .pb(px(LANE_H))
+                .pb(px(bar.lane))
                 .track_scroll(&hscroll)
                 .child(child),
         )
@@ -2071,11 +2081,12 @@ pub(crate) fn diagram_hscroll_frame(
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .h(px(LANE_H))
+                .h(px(bar.lane))
                 .child(HScrollbar {
                     id: (scroll_id, "hscroll").into(),
                     handle: hscroll,
                     ink,
+                    sizes: bar,
                     content_w_hint: Some(px(drawn_w)),
                     shot_key: Some(hscroll_key),
                 }),

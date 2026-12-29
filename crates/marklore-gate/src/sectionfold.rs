@@ -1773,7 +1773,7 @@ impl gpui::Render for SectionRailView {
                     *prepaint_state.last_view_hitbox.borrow_mut() = Some(view_hitbox.clone());
                 }
                 let (col_left, col_right) =
-                    compute_column_x(viewport, col_w, crate::shell_style::space::S6);
+                    compute_column_x(viewport, col_w, crate::shell_style::layout::NOTE_PAD_X);
                 let sf = window.scale_factor();
                 if let Some((r, sr, ib, bc, inner_top)) = prepaint_state.head0_inner_top.take()
                     && r == doc_rev
@@ -2377,7 +2377,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             let size = f32::from(ed.style.size);
             let layout = ed.index_layout();
             let col_w = px(layout.col_w);
-            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::space::S6 * 2.0);
+            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::layout::NOTE_PAD_X * 2.0);
             let eff_col_w = if win_w > px(120.0) { col_w.min(win_w) } else { col_w };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
             let budget_h = if self.frame.need_measure {
@@ -2694,7 +2694,7 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
     let vis = ed.list.laid_out_item_range();
     let body_px = f32::from(ed.style.size);
     let col_w = px(crate::settings::current().column_width_px(body_px));
-    let (col_left, col_right) = compute_column_x(viewport, col_w, crate::shell_style::space::S6);
+    let (col_left, col_right) = compute_column_x(viewport, col_w, crate::shell_style::layout::NOTE_PAD_X);
     if viewport.size.height <= px(0.0) || vis.is_empty() || !ed.modes.is_read() {
         return (viewport, col_left, col_right, vis, Vec::new());
     }

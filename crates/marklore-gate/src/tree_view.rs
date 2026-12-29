@@ -10,7 +10,7 @@ use gpui::{
 
 use super::{
     LibraryRoots, Tree, TreeDrop, TreeEditing, css, folder_index_button_label, icons,
-    render_tree_row, space, tree_row_path,
+    indexrow, render_tree_row, space, tree_row_path,
 };
 use crate::editor::OpenDisposition;
 use crate::motion;
@@ -345,7 +345,7 @@ pub(super) fn classify_tree_click(
 }
 
 fn row_indent(tree: &Tree, ix: usize) -> Pixels {
-    px(tree.hierarchy.row_indent_px(ix, 0.0, css::STEP + css::GUIDE, None))
+    px(indexrow::indent_px(tree.hierarchy.row(ix).map_or(0, |r| r.depth)))
 }
 
 fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>, row_h: f32) {

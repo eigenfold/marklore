@@ -2324,24 +2324,30 @@ fn render_local_problem_card(
 
 struct ImagePaint {
     image: PaintImage,
-    store: Entity<ImageStore>,
+    /// Weak: prepared text stays in the shared layout cache long after the view
+    /// that showed it is gone, and must not keep the pictures of that view.
+    store: WeakEntity<ImageStore>,
     key: ImageKey,
     block: usize,
 }
 
 impl ImagePaint {
     fn new(image: PaintImage, key: ImageKey, ctx: &ImageContext) -> Self {
-        Self { image, store: ctx.store.clone(), key, block: ctx.block_ix }
+        Self { image, store: ctx.store.downgrade(), key, block: ctx.block_ix }
     }
 
+    /// Draws nothing once the store is gone.
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
         let scale = window.scale_factor();
         let mut bounds = snap_image_bounds(bounds, scale);
         let pixels = device_size(bounds.size, scale);
         if pixels.width.0 <= 0 || pixels.height.0 <= 0 {
             return;
         }
-        let Some((image, anim)) = self.bitmap(pixels, cx) else {
+        let Some((image, anim)) = self.bitmap(&store, pixels, cx) else {
             let p = crate::theme::palette();
             window.paint_quad(quad(
                 bounds,
@@ -2377,21 +2383,26 @@ impl ImagePaint {
         }
     }
 
-    fn bitmap(&self, pixels: Size<DevicePixels>, cx: &mut App) -> Option<PaintedBitmap> {
-        let result = if let Some(hit) = self.store.read(cx).cached_bitmap(&self.image, &self.key, pixels, self.block) {
+    fn bitmap(
+        &self,
+        store: &Entity<ImageStore>,
+        pixels: Size<DevicePixels>,
+        cx: &mut App,
+    ) -> Option<PaintedBitmap> {
+        let result = if let Some(hit) = store.read(cx).cached_bitmap(&self.image, &self.key, pixels, self.block) {
             Some(hit)
         } else {
             match &self.image {
                 PaintImage::Svg { natural, source } => {
                     let (width, height) = svg_variant_size(*natural, pixels);
-                    self.store
+                    store
                         .update(cx, |store, cx| {
                             store.svg_bitmap(&self.key, (width, height), self.block, source, cx)
                         })
                         .map(|bmp| (bmp, None))
                 }
                 PaintImage::Raster { source, target } => {
-                    self.store.update(cx, |store, cx| {
+                    store.update(cx, |store, cx| {
                         store.raster_bitmap(&self.key, source, self.block, *target, pixels, cx)
                     })
                 }
@@ -2399,7 +2410,7 @@ impl ImagePaint {
         };
         #[cfg(feature = "shot")]
         if let Some((ref bmp, _)) = result {
-            let store = self.store.read(cx);
+            let store = store.read(cx);
             let mut upgrading = store.upgrading.contains_key(&self.key)
                 || store.raster_queue.contains(&VariantPicture::Svg(self.key.clone()));
             let (kind, natural_px) = match &self.image {

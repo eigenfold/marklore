@@ -816,18 +816,22 @@ pub(crate) fn tab_display_name(tab: &Tab) -> String {
     {
         name
     } else {
-        tab.path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if !tab.path.as_os_str().is_empty() {
-                    crate::ai_settings::plain(&tab.path)
-                } else {
-                    marklore_core::i18n::t(UNTITLED).to_string()
-                }
-            })
+        note_tab_name(&tab.path)
     }
+}
+
+/// The name the tab of the note at `path` goes by.
+pub(crate) fn note_tab_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if !path.as_os_str().is_empty() {
+                crate::ai_settings::plain(path)
+            } else {
+                marklore_core::i18n::t(UNTITLED).to_string()
+            }
+        })
 }
 
 pub(crate) fn tab_menu_size(entries: &[TabMenuEntry]) -> Size<Pixels> {

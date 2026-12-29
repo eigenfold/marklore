@@ -1349,7 +1349,7 @@ impl Render for Editor {
                                 .size_full()
                                 // Keep text inset inside the list clip in both Read and Edit so
                                 // margin fold/section controls can paint and receive input.
-                                .px(px(crate::shell_style::space::S6)),
+                                .px(px(crate::shell_style::layout::NOTE_PAD_X)),
                             )
                             .children(self.render_location_highlight(&this))
                             .child(crate::textblock::linkhover::overlay(self, &this))

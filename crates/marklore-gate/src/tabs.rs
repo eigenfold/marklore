@@ -637,6 +637,17 @@ pub(super) struct TabFaceSpec {
     pub(super) text: Option<String>,
 }
 
+/// The room left and right of the name in a tab `width` wide inside.
+pub(super) fn label_pads(width: f32) -> (f32, f32) {
+    if width <= css::INITIAL_ONLY {
+        (0.0, 0.0)
+    } else if width <= css::NARROW {
+        (css::NARROW_LEFT, css::NARROW_RIGHT)
+    } else {
+        (css::LABEL_LEFT, css::LABEL_RIGHT)
+    }
+}
+
 pub(super) fn tab_face_spec(
     tab_icon: Option<Icon>,
     name: &str,
@@ -1178,9 +1189,8 @@ fn tab_element(
         if initial {
             label = label.justify_center().text_size(px(initial_font)).line_height(px(initial_line));
         } else {
-            label = label.py(px(css::LABEL_Y))
-                .pl(px(if narrow { css::NARROW_LEFT } else { css::LABEL_LEFT }))
-                .pr(px(if narrow { css::NARROW_RIGHT } else { css::LABEL_RIGHT }));
+            let (left, right) = label_pads(width);
+            label = label.py(px(css::LABEL_Y)).pl(px(left)).pr(px(right));
         }
         let face = tab_face_spec(tab_icon, &name, dirty, draft_over_cap, width);
         let indicator_el = match face.indicator {

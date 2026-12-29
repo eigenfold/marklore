@@ -51,6 +51,48 @@ pub(crate) fn wide_column_px() -> f32 {
     px
 }
 
+/// What a wide column fills of a note's pane `pane_w` wide.
+pub(crate) fn wide_column_in(pane_w: f32) -> f32 {
+    (pane_w - 2.0 * crate::shell_style::layout::NOTE_PAD_X).max(200.0)
+}
+
+/// Which parts of a note's layout a change of the settings touches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayoutChange {
+    /// The fonts, size, weight and spacing of the body text.
+    pub text: bool,
+    pub code: bool,
+    pub table: bool,
+    pub column: bool,
+    pub wide: bool,
+    /// The font and size of the interface.
+    pub interface: bool,
+}
+
+impl LayoutChange {
+    pub(crate) fn between(prev: &Settings, next: &Settings) -> Self {
+        Self {
+            text: prev.typeface != next.typeface
+                || prev.reading_cjk != next.reading_cjk
+                || prev.reading_latin != next.reading_latin
+                || prev.body_size != next.body_size
+                || prev.weight != next.weight
+                || prev.reading_style != next.reading_style,
+            code: prev.code_font != next.code_font || prev.code_family != next.code_family,
+            table: prev.table_style != next.table_style || prev.table_width != next.table_width,
+            column: prev.column_width != next.column_width,
+            wide: prev.wide != next.wide,
+            interface: prev.ui_size != next.ui_size
+                || prev.ui_font != next.ui_font
+                || prev.ui_family != next.ui_family,
+        }
+    }
+
+    pub(crate) fn any(self) -> bool {
+        self != Self::default()
+    }
+}
+
 const LEGACY_ZOOM_MIN: u16 = 50;
 const LEGACY_ZOOM_MAX: u16 = 200;
 
@@ -1496,14 +1538,13 @@ impl Settings {
     }
 
     pub fn column_width_px(&self, note_size: f32) -> f32 {
+        self.column_width_in(note_size, wide_column_px())
+    }
+
+    /// The text column where a wide one has `wide_px` (`wide_column_in`; 0 while unknown).
+    pub(crate) fn column_width_in(&self, note_size: f32, wide_px: f32) -> f32 {
         let narrow = self.narrow_column_width_px(note_size);
-        if self.wide {
-            let wide = wide_column_px();
-            if wide > 0.0 {
-                return wide.max(narrow);
-            }
-        }
-        narrow
+        if self.wide { wide_px.max(narrow) } else { narrow }
     }
 
     pub fn body_font_weight_px(&self, dpr: f32) -> FontWeight {
