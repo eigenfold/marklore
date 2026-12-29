@@ -26,8 +26,8 @@ pub use fs_io::{
     create_entry_with_template, create_file_atomic_no_replace,
     create_file_atomic_no_replace_with_id, create_folder, create_index, diff_text_edits,
     edit_tree_index, file_identity, free_name, list_library_folders, path_identity,
-    read_tree_text, rename_no_replace, rewrite_note, rewrite_note_links,
-    create_folder_with_index, validated_child_path,
+    create_folder_with_index, rename_no_replace, rewrite_note, rewrite_note_links,
+    validated_child_path,
 };
 pub(crate) use fs_io::{
     FileCheck, IdentityPolicy, check_file_unchanged_with,
@@ -73,8 +73,8 @@ pub use unify_repair::{
 pub(crate) use unify_repair::index_target_path;
 
 use fs_io::{
-    ReplaceCheckedError, collect_all_notes, decode_tree_text, disk_writes_have_drift,
-    encode_tree_text, ensure_inside_root, file_label, kept, prepare_backups,
+    ReplaceCheckedError, collect_all_notes, disk_writes_have_drift,
+    ensure_inside_root, file_label, kept, prepare_backups, push_unchecked,
     HELD_FILES_MAX, HeldFile, RestoreWrittenError, SelectedIndex, held_for_batch, held_for_write,
     restore_written,
     may_hold_through_batch, read_file_held, rewrite_selected_index,

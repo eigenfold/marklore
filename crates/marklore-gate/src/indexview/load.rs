@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -192,14 +191,9 @@ pub(super) fn visible_own_excerpt_targets_cold(
 }
 
 pub(super) fn read_note_meta(path: &Path, need_excerpt: bool) -> (Option<String>, Option<String>, Option<String>) {
-    let mut buf = Vec::new();
-    let Ok(f) = File::open(path) else {
+    let Ok(text) = marklore_core::library::read_text_head(path, READ_BYTES_LIMIT) else {
         return (None, None, None);
     };
-    if f.take(READ_BYTES_LIMIT).read_to_end(&mut buf).is_err() {
-        return (None, None, None);
-    }
-    let text = String::from_utf8_lossy(&buf);
     // The leading heading only (`files.mjs` `headingOf`); a YAML `title:` is no row title.
     let heading = treeops::leading_heading(&text).map(|h| h.title);
     let excerpt = need_excerpt.then(|| index_list::note_excerpt(&text, heading.as_deref().unwrap_or("")));
@@ -288,7 +282,7 @@ pub(super) fn list_folder_sync(
     let index_text = index_path.as_ref().and_then(|p| {
         open_index_texts
             .and_then(|m| m.get(&path_lower(p)).cloned())
-            .or_else(|| fs::read_to_string(p).ok())
+            .or_else(|| marklore_core::library::read_text_capped(p).ok())
     });
     let sub_excerpt_names = if include_index && excerpt_names.is_none() {
         index_text.as_deref().map(|txt| {
@@ -1666,7 +1660,7 @@ pub(super) fn prepare_open_subfolders_bg(
             st.open_index_texts
                 .get(&path_lower(p))
                 .cloned()
-                .or_else(|| fs::read_to_string(p).ok())
+                .or_else(|| marklore_core::library::read_text_capped(p).ok())
         });
         let (wanted_excerpts, wanted_meta) = if let Some(txt) = index_text.as_deref() {
             let sub_scan = index_list::scan_index(txt);
@@ -2242,13 +2236,9 @@ pub(super) fn pump_excerpt_queue(this_ed: &mut Editor, cx: &mut Context<Editor>)
                     let mut text = String::new();
                     if let Some(valid) =
                         resolve_library_path(library_root.as_deref(), &req.path)
+                        && let Ok(t) = marklore_core::library::read_text_head(&valid, EXCERPT_READ_BYTES_LIMIT)
                     {
-                        if let Ok(f) = File::open(&valid) {
-                            let mut buf = Vec::new();
-                            if f.take(EXCERPT_READ_BYTES_LIMIT).read_to_end(&mut buf).is_ok() {
-                                text = String::from_utf8_lossy(&buf).into_owned();
-                            }
-                        }
+                        text = t;
                     }
                     let ex = index_list::note_excerpt(&text, &req.title);
                     out.push((req.excerpt_key, ex));

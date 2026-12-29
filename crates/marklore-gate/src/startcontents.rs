@@ -121,7 +121,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     let names = FolderNames::new(items.iter().map(|e| e.name.as_str()));
     let mut listed = vec![false; items.len()];
     let mut rows = Vec::new();
-    let text = treeops::find_index_file(folder).and_then(|p| std::fs::read_to_string(p).ok());
+    let text = treeops::find_index_file(folder).and_then(|p| library::read_text_capped(&p).ok());
     let heading = text
         .as_deref()
         .and_then(treeops::leading_heading)

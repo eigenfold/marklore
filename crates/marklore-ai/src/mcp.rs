@@ -106,12 +106,7 @@ impl Server {
                 self.client = if name.is_null() || name == "" || name == false || name == 0 {
                     "unknown".into()
                 } else {
-                    String::from_utf16_lossy(
-                        &js_string(Some(name))
-                            .encode_utf16()
-                            .take(100)
-                            .collect::<Vec<_>>(),
-                    )
+                    crate::anchors::utf16_prefix(&js_string(Some(name)), 100).to_owned()
                 };
                 self.check_root();
                 if self.run.is_none() && self.session.is_none()

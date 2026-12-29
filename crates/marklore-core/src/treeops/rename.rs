@@ -143,7 +143,7 @@ pub(super) fn plan_rename_with(
     let source_id = path_identity(&source);
     let directory = source.is_dir();
     let heading_present = !directory
-        && fs::read_to_string(&source)
+        && library::read_text_capped(&source)
             .ok()
             .and_then(|t| leading_heading(&t))
             .is_some();
@@ -202,7 +202,7 @@ pub(super) fn plan_rename_with(
         let text = drafts
             .get(&path_key(&source.to_string_lossy()))
             .cloned()
-            .or_else(|| fs::read_to_string(&source).ok());
+            .or_else(|| library::read_text_capped(&source).ok());
         if let Some(found) = text.as_deref().and_then(leading_heading) {
             let h = title.split_whitespace().collect::<Vec<_>>().join(" ");
             let et = plain_title(&h);
@@ -314,7 +314,7 @@ pub(super) fn prepare_note_link_update(
     }
 
     let before_bytes = fs::read(file).ok()?;
-    disk_link_update(file, now_path, before_bytes, None, moves, twins, anchors)
+    disk_link_update(file, now_path, before_bytes, None, moves, twins, anchors, None)
 }
 
 /// `prepare_note_link_update` of a saved note a rename will rewrite. The
@@ -327,17 +327,24 @@ pub(super) fn prepare_held_note_link_update(
     moves: &[(String, String)],
     twins: &CaseTwins,
     anchors: &[AnchorMove],
+    unchecked: &mut Vec<String>,
 ) -> Result<Option<PreparedNoteLink>, String> {
     let now_path = PathBuf::from(twins.moved_path(&file.to_string_lossy(), moves));
     match read_file_held(file) {
-        Ok((bytes, id, held)) => Ok(disk_link_update(file, now_path, bytes, Some((id, held)), moves, twins, anchors)),
+        Ok((bytes, id, held)) => Ok(disk_link_update(file, now_path, bytes, Some((id, held)), moves, twins, anchors, Some(unchecked))),
         Err(_) => match prepare_note_link_update(file, moves, twins, anchors, &HashMap::new()) {
             Some(_) => Err(t("关联文件刚被修改，请重试").to_string()),
-            None => Ok(None),
+            None => {
+                if !matches!(fs::symlink_metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    push_unchecked(unchecked, file);
+                }
+                Ok(None)
+            }
         },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn disk_link_update(
     file: &Path,
     now_path: PathBuf,
@@ -346,15 +353,21 @@ fn disk_link_update(
     moves: &[(String, String)],
     twins: &CaseTwins,
     anchors: &[AnchorMove],
+    unchecked: Option<&mut Vec<String>>,
 ) -> Option<PreparedNoteLink> {
     let orig_str = file.to_string_lossy().into_owned();
     let now_str = now_path.to_string_lossy().into_owned();
-    let (raw_text, bom) = decode_tree_text(&before_bytes).ok()?;
-    let res = rewrite_links(&raw_text, &now_str, &orig_str, moves, twins, anchors);
+    let Ok(raw_text) = library::decode_note_str(&before_bytes) else {
+        if let Some(unchecked) = unchecked {
+            push_unchecked(unchecked, file);
+        }
+        return None;
+    };
+    let res = rewrite_links(raw_text, &now_str, &orig_str, moves, twins, anchors);
     if res.count == 0 {
         return None;
     }
-    let after_bytes = encode_tree_text(bom, &res.text);
+    let after_bytes = res.text.into_bytes();
     if after_bytes == before_bytes {
         return None;
     }
@@ -1097,6 +1110,7 @@ pub(super) fn execute_library_rename_with_hooks(
 
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
+    let mut unchecked: Vec<String> = Vec::new();
 
     let transform_own_index = |idx_str: &str, t: &str| -> Option<(String, bool)> {
         let step1 = rename_in_index_for_kind(
@@ -1148,23 +1162,27 @@ pub(super) fn execute_library_rename_with_hooks(
                 Err(_) if fs::symlink_metadata(&idx_path).is_err() => None,
                 Err(_) => return Err(t("关联文件刚被修改，请重试").into()),
             };
-            if let Some((before_bytes, read_id, held)) = read
-                && let Ok((raw_text, bom)) = decode_tree_text(&before_bytes)
-                && let Some((final_text, rewritten)) = transform_own_index(&idx_str, &raw_text)
-            {
-                after_read_hook(&idx_path);
-                let after_bytes = encode_tree_text(bom, &final_text);
-                if after_bytes != before_bytes {
-                    let held = held_for_batch(&disk_writes, &idx_path, &idx_path, held);
-                    disk_writes.push(PreparedDiskWrite {
-                        orig_path: idx_path.clone(),
-                        now_path: idx_path.clone(),
-                        expected_id: Some(read_id),
-                        held,
-                        before_bytes,
-                        after_bytes,
-                        counts_as_link_rewrite: rewritten,
-                    });
+            if let Some((before_bytes, read_id, held)) = read {
+                match library::decode_note_str(&before_bytes) {
+                    Ok(raw_text) => {
+                        if let Some((final_text, rewritten)) = transform_own_index(&idx_str, raw_text) {
+                            after_read_hook(&idx_path);
+                            let after_bytes = final_text.into_bytes();
+                            if after_bytes != before_bytes {
+                                let held = held_for_batch(&disk_writes, &idx_path, &idx_path, held);
+                                disk_writes.push(PreparedDiskWrite {
+                                    orig_path: idx_path.clone(),
+                                    now_path: idx_path.clone(),
+                                    expected_id: Some(read_id),
+                                    held,
+                                    before_bytes,
+                                    after_bytes,
+                                    counts_as_link_rewrite: rewritten,
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => push_unchecked(&mut unchecked, &idx_path),
                 }
             }
         }
@@ -1187,6 +1205,7 @@ pub(super) fn execute_library_rename_with_hooks(
                 plan.target.clone(),
                 plan.source_id.as_ref(),
                 false,
+                &mut unchecked,
                 |t| set_note_name(t, h_opt, et, false),
             )?;
         }
@@ -1209,7 +1228,7 @@ pub(super) fn execute_library_rename_with_hooks(
             {
                 prepare_note_link_update(&note, &moves_str, &twins, &plan.anchors, drafts)
             } else {
-                prepare_held_note_link_update(&note, &moves_str, &twins, &plan.anchors)?
+                prepare_held_note_link_update(&note, &moves_str, &twins, &plan.anchors, &mut unchecked)?
             };
             let Some(prep) = prep else {
                 continue;
@@ -1267,20 +1286,23 @@ pub(super) fn execute_library_rename_with_hooks(
                         {
                             return Err(t("源文件已被修改或替换，请重试").into());
                         }
-                        if let Ok((raw_text, bom)) = decode_tree_text(&existing.after_bytes) {
-                            let orig_str = orig_path.to_string_lossy();
-                            let now_str = now_path.to_string_lossy();
-                            let res = rewrite_links(
-                                &raw_text,
-                                &now_str,
-                                &orig_str,
-                                &moves_str,
-                                &twins,
-                                &plan.anchors,
-                            );
-                            if res.count > 0 {
-                                existing.after_bytes = encode_tree_text(bom, &res.text);
+                        match library::decode_note_str(&existing.after_bytes) {
+                            Ok(raw_text) => {
+                                let orig_str = orig_path.to_string_lossy();
+                                let now_str = now_path.to_string_lossy();
+                                let res = rewrite_links(
+                                    raw_text,
+                                    &now_str,
+                                    &orig_str,
+                                    &moves_str,
+                                    &twins,
+                                    &plan.anchors,
+                                );
+                                if res.count > 0 {
+                                    existing.after_bytes = res.text.into_bytes();
+                                }
                             }
+                            Err(_) => push_unchecked(&mut unchecked, &orig_path),
                         }
                         existing.counts_as_link_rewrite = true;
                     } else {
@@ -1336,6 +1358,7 @@ pub(super) fn execute_library_rename_with_hooks(
         }
     }
 
+    unchecked.sort_by(|a, b| library::name_order(a, b));
     if !moved
         && plan.entry_title.is_none()
         && disk_writes.is_empty()
@@ -1352,6 +1375,7 @@ pub(super) fn execute_library_rename_with_hooks(
             undo: None,
             notices: Vec::new(),
             failed: Vec::new(),
+            unchecked,
         }));
     }
 
@@ -1395,9 +1419,9 @@ pub(super) fn execute_library_rename_with_hooks(
                 !drafts.contains_key(&idx_key)
                     && !disk_writes.iter().any(|w| same_path_ci(&w.orig_path, &idx_path))
                     && fs::read(&idx_path).ok().is_some_and(|b| {
-                        decode_tree_text(&b)
+                        library::decode_note_str(&b)
                             .ok()
-                            .is_some_and(|(raw, _)| transform_own_index(&idx_str, &raw).is_some())
+                            .is_some_and(|raw| transform_own_index(&idx_str, raw).is_some())
                     })
             })
     };
@@ -1514,5 +1538,6 @@ pub(super) fn execute_library_rename_with_hooks(
         undo,
         notices,
         failed,
+        unchecked,
     }))
 }

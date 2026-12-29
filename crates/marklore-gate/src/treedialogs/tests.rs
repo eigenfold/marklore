@@ -1874,6 +1874,7 @@ pub(crate) mod suite {
             recorded_move: false,
             deferred_undo: None,
             failed: vec!["SUMMARY.md".into()],
+            unchecked: Vec::new(),
             notices: Vec::new(),
         };
         let failed = Shell::with_failed(t("未能统一名字").to_string(), &applied.failed);
@@ -1885,7 +1886,10 @@ pub(crate) mod suite {
         assert_eq!(applied.unify_report(3, 1, 1), summary);
         let warning = tf!("撤销记录未能保存：{e}", e => "busy");
         applied.notices.push(warning.clone());
-        assert_eq!(applied.unify_report(3, 1, 1), summary + t("；") + &warning);
+        assert_eq!(applied.unify_report(3, 1, 1), summary.clone() + t("；") + &warning);
+        applied.unchecked.push("Legacy.md".into());
+        let with_unck = Shell::with_unchecked(summary, &applied.unchecked) + t("；") + &warning;
+        assert_eq!(applied.unify_report(3, 1, 1), with_unck);
     }
 
     #[cfg(feature = "shot")]

@@ -19,17 +19,11 @@ pub(super) fn template_input_font(cx: &App) -> Font {
     f
 }
 
-const REASON_MAX_CHARS: usize = 1000;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind {
     Template,
     Mark(&'static str),
-    ProposalReason(&'static str),
-}
-
-fn single_line(text: &str, max_chars: usize) -> String {
-    text.replace(['\r', '\n'], " ").chars().take(max_chars).collect()
+    ProposalReason(&'static str, usize),
 }
 
 fn clamp_char_boundary(s: &str, at: usize) -> usize {
@@ -96,7 +90,7 @@ impl TemplateInput {
     fn current_step(&self, ui: crate::shell_style::UiScale) -> crate::shell_style::typography::TypeStep {
         match self.kind {
             InputKind::Template => ui.sm,
-            InputKind::Mark(_) | InputKind::ProposalReason(_) => ui.md,
+            InputKind::Mark(_) | InputKind::ProposalReason(..) => ui.md,
         }
     }
 
@@ -138,13 +132,14 @@ impl TemplateInput {
         shell: WeakEntity<Shell>,
         text: String,
         hint: &'static str,
+        max_utf16: usize,
         font: Font,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut input = Self::new(shell, String::new(), font, cx);
-        input.buf = Buffer::new(single_line(&text, REASON_MAX_CHARS));
+        input.buf = Buffer::new(marklore_ai::review::clean_feedback_input(&text, max_utf16));
         input.buf.move_to(input.buf.text.len(), false);
-        input.kind = InputKind::ProposalReason(hint);
+        input.kind = InputKind::ProposalReason(hint, max_utf16);
         let md = crate::shell_style::ui_scale().md;
         input.size = px(md.size);
         input.line_h = px(md.line_height);
@@ -345,10 +340,10 @@ impl TemplateInput {
                 cx.notify();
                 return;
             }
-            InputKind::ProposalReason(_) => {
-                let clean = single_line(&self.buf.text, REASON_MAX_CHARS);
+            InputKind::ProposalReason(_, max_utf16) => {
+                let clean = marklore_ai::review::clean_feedback_input(&self.buf.text, max_utf16);
                 if clean != self.buf.text {
-                    let head = self.buf.head.min(clean.len());
+                    let head = clamp_char_boundary(&clean, self.buf.head);
                     let mut buf = Buffer::new(clean);
                     buf.move_to(head, false);
                     self.buf = buf;
@@ -516,7 +511,7 @@ impl TemplateInput {
             cx.stop_propagation();
             return;
         }
-        if matches!(self.kind, InputKind::ProposalReason(_))
+        if matches!(self.kind, InputKind::ProposalReason(..))
             && (key == "escape" || (key == "enter" && !ctrl && !mods.alt && !mods.shift))
         {
             if self.marked.is_none() {
@@ -638,7 +633,7 @@ impl TemplateInput {
                 true
             }
             "enter" => {
-                if !matches!(self.kind, InputKind::ProposalReason(_)) {
+                if !matches!(self.kind, InputKind::ProposalReason(..)) {
                     self.edit(|b, now| Some(b.insert("\n", now)), window, cx);
                 }
                 true
@@ -708,7 +703,7 @@ impl TemplateInput {
                 .collect(),
             None => vec![run(line.len(), false)],
         };
-        let wrap = (!matches!(self.kind, InputKind::ProposalReason(_))).then_some(width);
+        let wrap = (!matches!(self.kind, InputKind::ProposalReason(..))).then_some(width);
         let shaped = window
             .text_system()
             .shape_text(shown, self.size, &runs, wrap, None)
@@ -878,7 +873,7 @@ impl DragInput for TemplateInput {
 
     fn extend(&mut self, pos: Point<Pixels>, seconds: f32, cx: &mut Context<Self>) -> bool {
         let Some(painted) = self.painted.get(self.rev) else { return false };
-        let field = if matches!(self.kind, InputKind::ProposalReason(_)) {
+        let field = if matches!(self.kind, InputKind::ProposalReason(..)) {
             Field::Single(self.scroll_x.get())
         } else {
             Field::Wrapped(Some(&self.scroll))
@@ -894,19 +889,19 @@ impl Render for TemplateInput {
         let focused = self.focus.is_focused(window);
         let this = cx.entity();
         let lines = self.buf.lines();
-        let single = matches!(self.kind, InputKind::ProposalReason(_));
+        let single = matches!(self.kind, InputKind::ProposalReason(..));
         let hint: Option<SharedString> = match self.kind {
             InputKind::Template => None,
             InputKind::Mark(h) if self.buf.text.is_empty() => Some(SharedString::from(
                 crate::keys::adapt_shortcuts_in_text(h).into_owned(),
             )),
-            InputKind::ProposalReason(h) if self.buf.text.is_empty() => Some(SharedString::from(h)),
+            InputKind::ProposalReason(h, _) if self.buf.text.is_empty() => Some(SharedString::from(h)),
             _ => None,
         };
         let el_id = match self.kind {
             InputKind::Template => "property-template-editor",
             InputKind::Mark(_) => "ai-mark-request",
-            InputKind::ProposalReason(_) => "proposal-reason-input",
+            InputKind::ProposalReason(..) => "proposal-reason-input",
         };
         self.painted.begin(self.rev).resize(lines, None);
         let ui = crate::shell_style::ui_scale();
@@ -1032,7 +1027,7 @@ impl Element for TemplateLine {
                 return;
             }
             let head = v.buf.head;
-            let bounds = if matches!(v.kind, InputKind::ProposalReason(_)) {
+            let bounds = if matches!(v.kind, InputKind::ProposalReason(..)) {
                 input_drag::reveal(bounds, &w.unwrapped_layout, head, &v.scroll_x)
             } else {
                 bounds
@@ -1289,6 +1284,32 @@ mod tests {
                     assert_eq!(v.goal_x, Some(x));
                 }
             }));
+        }
+
+        #[test]
+        fn proposal_reason_limits_keep_trailing_space_and_match_store_on_emoji() {
+            use marklore_ai::review::{MAX_OWNER_NOTE_UTF16, MAX_REASON_UTF16, store_feedback};
+            let mut app = TestAppContext::single();
+            for max in [MAX_REASON_UTF16, MAX_OWNER_NOTE_UTF16] {
+                let odd = format!("{}😀tail", "a".repeat(max - 1));
+                let trailing = "keep space ".to_string();
+                let (input, vcx) = app.add_window_view(|_, cx| {
+                    TemplateInput::for_proposal_reason(WeakEntity::new_invalid(), odd, "", max, font("sans"), cx)
+                });
+                vcx.update(|_, cx| input.update(cx, |v, _| {
+                    let stored = store_feedback(&v.buf.text, max).unwrap();
+                    assert_eq!(v.buf.text, "a".repeat(max - 1));
+                    assert_eq!(v.buf.text.trim(), stored);
+                    assert!(!v.buf.text.contains('\u{fffd}'));
+                }));
+                let (space_in, vcx) = app.add_window_view(|_, cx| {
+                    TemplateInput::for_proposal_reason(WeakEntity::new_invalid(), trailing, "", max, font("sans"), cx)
+                });
+                vcx.update(|_, cx| space_in.update(cx, |v, _| {
+                    assert_eq!(v.buf.text, "keep space ");
+                    assert_eq!(store_feedback(&v.buf.text, max).as_deref(), Some("keep space"));
+                }));
+            }
         }
     }
 }

@@ -1,17 +1,14 @@
 //! Owner-side decisions. MCP exposes proposal creation and withdrawal.
 
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::{
-    anchors::locate_anchor,
-    edits::{self, Edit, EditError, Reason},
-    library::{Access, Content, Note},
-    store::{Result, Store, now, persist, string},
+    anchors::{locate_anchor, utf16_prefix},
+    edits::{self, Edit, EditError, PreparedNote, Reason},
+    library::Access,
+    store::{Result, Store, now, string},
 };
 
 pub struct Author<'a> {
@@ -177,39 +174,22 @@ mod tests {
         let (_dir, store, file) = fixture()?;
         let proposal = propose(&store)?;
         let id = string(&proposal["id"]);
-        let result = decide(
-            &store,
-            id,
-            Decision::One(1, Verdict::Reject),
-            Feedback::default(),
-            None,
-        )?;
+        let mut draft = PLAN.to_owned();
+        let result = decide(&store, id, Decision::RejectOne(1), Feedback::default())?;
         assert_eq!(result["results"], json!(["pending", "rejected"]));
         assert_eq!(result["status"], "pending");
-        assert!(
-            decide(
-                &store,
-                id,
-                Decision::One(1, Verdict::Accept),
-                Feedback::default(),
-                None
-            )
-            .is_err()
-        );
+        assert!(decide(&store, id, Decision::AcceptOne(1, &mut draft), Feedback::default()).is_err());
         let result = decide(
             &store,
             id,
-            Decision::One(0, Verdict::Accept),
-            Feedback::default(),
-            None,
+            Decision::AcceptOne(0, &mut draft),
+            Feedback { saved: true, ..Feedback::default() },
         )?;
         assert_eq!(result["status"], "accepted");
         assert_eq!(result["saved"], true);
         assert_eq!(result["results"], json!(["accepted", "rejected"]));
-        assert_eq!(
-            fs::read_to_string(file)?,
-            PLAN.replace("the draft", "the first draft")
-        );
+        assert_eq!(draft, PLAN.replace("the draft", "the first draft"));
+        assert_eq!(fs::read_to_string(file)?, PLAN);
         Ok(())
     }
 
@@ -231,8 +211,9 @@ mod tests {
         let first = suggest(&marks)?;
         let id = string(&first["id"]);
         assert_eq!(store.marks_of(&file)?["marks"][3]["proposal"], first["id"]);
-        decide(&store, id, Decision::One(1, Verdict::Reject), Feedback::default(), None)?;
-        decide(&store, id, Decision::One(0, Verdict::Accept), Feedback::default(), None)?;
+        let mut draft = PLAN.to_owned();
+        decide(&store, id, Decision::RejectOne(1), Feedback::default())?;
+        decide(&store, id, Decision::AcceptOne(0, &mut draft), Feedback::default())?;
         assert_eq!(
             store.marks_of(&file)?["marks"],
             json!([
@@ -241,14 +222,13 @@ mod tests {
                 {"id": "both", "quote": "draft.\n\nSend it on", "text": "About both"},
             ])
         );
-        fs::write(&file, PLAN)?;
         let second = suggest(&marks[1..])?;
+        let mut draft2 = PLAN.to_owned();
         decide(
             &store,
             string(&second["id"]),
-            Decision::Finished(&[Verdict::Accept, Verdict::Accept]),
+            Decision::Finished(&[Verdict::Accept, Verdict::Accept], Some(&mut draft2)),
             Feedback::default(),
-            None,
         )?;
         assert_eq!(store.marks_of(&file)?["marks"], json!([]));
         Ok(())
@@ -260,33 +240,15 @@ mod tests {
         let proposal = propose(&store)?;
         let id = string(&proposal["id"]);
         let mut draft = format!("{PLAN}\nOwner's own paragraph.\n");
-        decide(
-            &store,
-            id,
-            Decision::One(0, Verdict::Accept),
-            Feedback::default(),
-            Some(&mut draft),
-        )?;
-        let result = decide(
-            &store,
-            id,
-            Decision::Whole(Verdict::Reject),
-            Feedback::default(),
-            None,
-        )?;
+        decide(&store, id, Decision::AcceptOne(0, &mut draft), Feedback::default())?;
+        let result = decide(&store, id, Decision::Reject, Feedback::default())?;
         assert_eq!(result["status"], "accepted");
         assert_eq!(result["saved"], false);
         assert_eq!(result["results"], json!(["accepted", "rejected"]));
         assert!(draft.contains("the first draft") && draft.contains("Owner's own paragraph."));
         assert_eq!(fs::read_to_string(file)?, PLAN);
         let other = propose(&store)?;
-        let rejected = decide(
-            &store,
-            string(&other["id"]),
-            Decision::Whole(Verdict::Reject),
-            Feedback::default(),
-            None,
-        )?;
+        let rejected = decide(&store, string(&other["id"]), Decision::Reject, Feedback::default())?;
         assert_eq!(rejected["status"], "rejected");
         assert!(rejected.get("results").is_none());
         Ok(())
@@ -297,53 +259,37 @@ mod tests {
         let (_dir, store, file) = fixture()?;
         let first = propose(&store)?;
         let id = string(&first["id"]);
+        let mut draft = PLAN.to_owned();
         assert!(
-            decide(
-                &store,
-                id,
-                Decision::Finished(&[Verdict::Accept]),
-                Feedback::default(),
-                None
-            )
-            .is_err()
+            decide(&store, id, Decision::Finished(&[Verdict::Accept], Some(&mut draft)), Feedback::default())
+                .is_err()
         );
         let reasons = [Some("Keep that sentence."), None];
         let result = decide(
             &store,
             id,
-            Decision::Finished(&[Verdict::Reject, Verdict::Accept]),
+            Decision::Finished(&[Verdict::Reject, Verdict::Accept], Some(&mut draft)),
             Feedback {
                 reasons: Some(&reasons),
                 owner_note: Some("Thanks."),
-                ..Feedback::default()
+                saved: true,
             },
-            None,
         )?;
         assert_eq!(result["results"], json!(["rejected", "accepted"]));
         assert_eq!(result["saved"], true);
         assert_eq!(result["reasons"][0], "Keep that sentence.");
         assert_eq!(result["ownerNote"], "Thanks.");
-        assert_eq!(
-            fs::read_to_string(&file)?,
-            PLAN.replace("Friday", "Thursday")
-        );
-        fs::write(&file, PLAN)?;
+        assert_eq!(draft, PLAN.replace("Friday", "Thursday"));
+        assert_eq!(fs::read_to_string(&file)?, PLAN);
         let second = propose(&store)?;
         let id = string(&second["id"]);
-        let mut draft = PLAN.to_owned();
-        decide(
-            &store,
-            id,
-            Decision::One(1, Verdict::Accept),
-            Feedback::default(),
-            Some(&mut draft),
-        )?;
+        let mut draft2 = PLAN.to_owned();
+        decide(&store, id, Decision::AcceptOne(1, &mut draft2), Feedback::default())?;
         let result = decide(
             &store,
             id,
-            Decision::Finished(&[Verdict::Reject, Verdict::Reject]),
+            Decision::Finished(&[Verdict::Reject, Verdict::Reject], None),
             Feedback::default(),
-            None,
         )?;
         assert_eq!(result["status"], "accepted");
         assert_eq!(result["results"], json!(["rejected", "accepted"]));
@@ -352,48 +298,32 @@ mod tests {
     }
 
     #[test]
-    fn accepts_new_notes_without_clobbering_and_revalidates_edits() -> Result<()> {
+    fn refuses_direct_writes_and_revalidates_edits() -> Result<()> {
         let (_dir, store, file) = fixture()?;
         let new = propose_note(&store, author(), "Notes/New.md", "New", "# New\r\n")?;
         let target = file.with_file_name("New.md");
+        let mut unused = String::new();
+        assert!(decide(&store, string(&new["id"]), Decision::AcceptAll(&mut unused), Feedback::default()).is_err());
         assert!(!target.exists());
-        let result = decide(
-            &store,
-            string(&new["id"]),
-            Decision::Whole(Verdict::Accept),
-            Feedback::default(),
-            None,
-        )?;
-        assert_eq!(result["status"], "accepted");
-        assert_eq!(fs::read_to_string(target)?, "# New\n");
-        let copied = propose_note(&store, author(), "Notes/Copy.md", "Copy", "# Copy\n")?;
-        let target = file.with_file_name("Copy.md");
-        fs::write(&target, "Owner's new note.")?;
-        let result = decide(
-            &store,
-            string(&copied["id"]),
-            Decision::Whole(Verdict::Accept),
-            Feedback::default(),
-            None,
-        )?;
-        assert_eq!(result["status"], "failed");
-        assert_eq!(fs::read_to_string(target)?, "Owner's new note.");
         let edit = propose(&store)?;
-        let changed = PLAN.replace("the draft", "the outline");
-        fs::write(&file, &changed)?;
-        let result = decide(
-            &store,
-            string(&edit["id"]),
-            Decision::Whole(Verdict::Accept),
-            Feedback::default(),
-            None,
-        )?;
+        assert!(
+            decide(
+                &store,
+                string(&edit["id"]),
+                Decision::Finished(&[Verdict::Accept, Verdict::Accept], None),
+                Feedback::default(),
+            )
+            .is_err()
+        );
+        let mut changed = PLAN.replace("the draft", "the outline");
+        let result = decide(&store, string(&edit["id"]), Decision::AcceptAll(&mut changed), Feedback::default())?;
         assert_eq!(result["status"], "failed");
         assert_eq!(
             result["error"],
             "Not applied: the old text is no longer in the note (edit 1). Read the note again and propose anew."
         );
-        assert_eq!(fs::read_to_string(file)?, changed);
+        assert_eq!(changed, PLAN.replace("the draft", "the outline"));
+        assert_eq!(fs::read_to_string(file)?, PLAN);
         Ok(())
     }
 
@@ -405,24 +335,14 @@ mod tests {
         let result = decide(
             &store,
             string(&edit["id"]),
-            Decision::Finished(&[Verdict::Accept, Verdict::Reject]),
-            Feedback {
-                saved: true,
-                ..Feedback::default()
-            },
-            Some(&mut draft),
+            Decision::Finished(&[Verdict::Accept, Verdict::Reject], Some(&mut draft)),
+            Feedback { saved: true, ..Feedback::default() },
         )?;
         assert_eq!(result["saved"], true);
         assert_eq!(fs::read_to_string(&file)?, PLAN);
         assert_eq!(draft, PLAN.replace("the draft", "the first draft"));
         let new = propose_note(&store, author(), "Notes/New.md", "New", "# New\n")?;
-        let result = decide(
-            &store,
-            string(&new["id"]),
-            Decision::Created,
-            Feedback::default(),
-            None,
-        )?;
+        let result = decide(&store, string(&new["id"]), Decision::Created, Feedback::default())?;
         assert_eq!((&result["status"], &result["saved"]), (&json!("accepted"), &json!(true)));
         assert!(!file.with_file_name("New.md").exists());
         Ok(())
@@ -431,33 +351,99 @@ mod tests {
     #[test]
     fn accepted_edit_preserves_bom_and_line_endings() -> Result<()> {
         let (_dir, store, file) = fixture()?;
-        let encode = |text: &str| {
-            [0xff, 0xfe]
-                .into_iter()
-                .chain(
-                    text.replace('\n', "\r\n")
-                        .encode_utf16()
-                        .flat_map(u16::to_le_bytes),
-                )
-                .collect::<Vec<_>>()
-        };
-        fs::write(&file, encode(PLAN))?;
-        let edit = propose(&store)?;
-        decide(
+        let mut raw = format!("\u{feff}{}", PLAN.replace('\n', "\r\n"));
+        fs::write(&file, raw.as_bytes())?;
+        let edit = propose_edit(
             &store,
-            string(&edit["id"]),
-            Decision::Whole(Verdict::Accept),
-            Feedback::default(),
+            author(),
+            "Notes/Plan.md",
+            "First line and body",
+            &[
+                Edit { old_text: "# Plan".into(), new_text: "# Updated Plan".into() },
+                Edit { old_text: "Write the draft.".into(), new_text: "Write the first draft.".into() },
+            ],
+            &[],
             None,
         )?;
+        decide(&store, string(&edit["id"]), Decision::AcceptAll(&mut raw), Feedback { saved: true, ..Feedback::default() })?;
         assert_eq!(
-            fs::read(file)?,
-            encode(
-                &PLAN
+            raw,
+            format!(
+                "\u{feff}{}",
+                PLAN.replace("# Plan", "# Updated Plan")
                     .replace("the draft", "the first draft")
-                    .replace("Friday", "Thursday")
+                    .replace('\n', "\r\n")
             )
         );
+        // UTF-16LE is refused everywhere.
+        let utf16: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain(PLAN.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        fs::write(&file, utf16)?;
+        let err = propose(&store).unwrap_err().to_string();
+        assert_eq!(err, "The encoded data was not valid for encoding utf-8");
+        Ok(())
+    }
+
+    #[test]
+    fn encoding_samples_match_the_note_rule() -> Result<()> {
+        let (_dir, store, file) = fixture()?;
+        let access = Access::load(&store)?;
+        let found = access.locate("Notes/Plan.md", true)?;
+        let samples: &[(&str, &[u8], Option<&str>)] = &[
+            ("plain", b"# Plan\nbody", Some("# Plan\nbody")),
+            ("bom", b"\xef\xbb\xbf# Plan\n", Some("# Plan\n")),
+            ("crlf", b"# Plan\r\nbody\r\n", Some("# Plan\nbody\n")),
+            ("mixed", b"a\r\nb\nc\rd", Some("a\nb\nc\nd")),
+            ("nul-mid", b"hello\0world", None),
+            ("nul-end", b"hello\0", None),
+            ("utf16le-bom", b"\xff\xfea\0b\0", None),
+            ("utf16be-bom", b"\xfe\xff\0a\0b", None),
+            ("utf16le-nobom", b"a\0b\0", None),
+            ("broken", b"ok\xffbad", None),
+            ("empty", b"", Some("")),
+            ("bom-only", b"\xef\xbb\xbf", Some("")),
+        ];
+        for (name, bytes, expected) in samples {
+            fs::write(&file, bytes)?;
+            match expected {
+                Some(want) => assert_eq!(access.content(&found)?.text, *want, "{name}"),
+                None => assert_eq!(
+                    access.content(&found).err().unwrap().to_string(),
+                    "The encoded data was not valid for encoding utf-8",
+                    "{name}"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn feedback_limits_match_field_and_store_without_splitting_emoji() -> Result<()> {
+        let (_dir, store, _file) = fixture()?;
+        for max in [MAX_REASON_UTF16, MAX_OWNER_NOTE_UTF16] {
+            let odd = format!("{}😀tail", "a".repeat(max - 1));
+            let even = format!("{}😀tail", "a".repeat(max - 2));
+            assert_eq!(clean_feedback_input(&odd, max), "a".repeat(max - 1));
+            assert_eq!(clean_feedback_input(&even, max), format!("{}😀", "a".repeat(max - 2)));
+            let typed = "line1\r\nline2\nline3\rend ";
+            assert_eq!(clean_feedback_input(typed, max), "line1 line2 line3 end ");
+            assert_eq!(store_feedback(typed, max).as_deref(), Some("line1 line2 line3 end"));
+            assert!(!clean_feedback_input(&odd, max).contains('\u{fffd}'));
+        }
+        let prop = propose(&store)?;
+        let odd_reason = format!("{}😀", "a".repeat(MAX_REASON_UTF16 - 1));
+        let odd_note = format!("{}😀", "b".repeat(MAX_OWNER_NOTE_UTF16 - 1));
+        let reasons = [Some(odd_reason.as_str()), None];
+        let res = decide(
+            &store,
+            string(&prop["id"]),
+            Decision::Finished(&[Verdict::Reject, Verdict::Reject], None),
+            Feedback { reasons: Some(&reasons), owner_note: Some(&odd_note), ..Feedback::default() },
+        )?;
+        assert_eq!(res["reasons"][0], "a".repeat(MAX_REASON_UTF16 - 1));
+        assert_eq!(res["ownerNote"], "b".repeat(MAX_OWNER_NOTE_UTF16 - 1));
         Ok(())
     }
 
@@ -476,44 +462,6 @@ mod tests {
         store.write_access(&json!({"libraries": []}))?;
         let err_no_lib = check_proposal_access(&store, &pid).unwrap_err().to_string();
         assert!(err_no_lib.contains("has not opened any library"), "unexpected err: {err_no_lib}");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_edit_is_not_written_where_a_swapped_folder_leads() -> Result<()> {
-        let (_dir, store, file) = fixture()?;
-        let notes = file.parent().unwrap();
-        let (folder, outside) = (notes.join("Sub"), notes.with_file_name("Outside"));
-        for folder in [&folder, &outside] {
-            fs::create_dir(folder)?;
-            fs::write(folder.join("Plan.md"), PLAN)?;
-        }
-        let access = Access::load(&store)?;
-        let found = access.locate("Notes/Sub/Plan.md", true)?;
-        let content = access.content(&found)?;
-        // The note there now reads the same, but it is not the one checked.
-        fs::rename(&folder, notes.join("Moved"))?;
-        std::os::unix::fs::symlink(&outside, &folder)?;
-        assert!(write_note(&found, b"changed\n", Some((&access, &content))).is_err());
-        for note in [outside.join("Plan.md"), notes.join("Moved/Plan.md")] {
-            assert_eq!(fs::read_to_string(note)?, PLAN);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn an_edit_is_not_written_over_a_note_that_changed() -> Result<()> {
-        let (_dir, store, file) = fixture()?;
-        let access = Access::load(&store)?;
-        let found = access.locate("Notes/Plan.md", true)?;
-        let content = access.content(&found)?;
-        fs::write(&file, "changed meanwhile\n")?;
-        assert!(write_note(&found, b"changed\n", Some((&access, &content))).is_err());
-        assert_eq!(fs::read_to_string(&file)?, "changed meanwhile\n");
-        let content = access.content(&found)?;
-        write_note(&found, b"changed\n", Some((&access, &content)))?;
-        assert_eq!(fs::read_to_string(&file)?, "changed\n");
         Ok(())
     }
 }
@@ -552,9 +500,11 @@ impl Verdict {
 }
 
 pub enum Decision<'a> {
-    Whole(Verdict),
-    One(usize, Verdict),
-    Finished(&'a [Verdict]),
+    Reject,
+    AcceptAll(&'a mut String),
+    RejectOne(usize),
+    AcceptOne(usize, &'a mut String),
+    Finished(&'a [Verdict], Option<&'a mut String>),
     Failed(&'a str),
     /// A new note the owner's app created itself (through its own save):
     /// accepted, nothing written here.
@@ -569,13 +519,32 @@ pub struct Feedback<'a> {
     pub saved: bool,
 }
 
-fn limited(text: &str, max: usize) -> String {
-    String::from_utf16_lossy(&text.encode_utf16().take(max).collect::<Vec<_>>())
+pub const MAX_REASON_UTF16: usize = 1000;
+pub const MAX_OWNER_NOTE_UTF16: usize = 2000;
+
+fn flatten_lines(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+/// Cleans an owner feedback field while typing: line breaks become spaces and
+/// text is cut at `max` UTF-16 units without splitting a character or trimming
+/// a trailing space.
+pub fn clean_feedback_input(text: &str, max: usize) -> String {
+    let flat = flatten_lines(text);
+    utf16_prefix(&flat, max).to_owned()
+}
+
+/// Normalizes owner feedback for storage: line breaks become spaces, outer
+/// whitespace is trimmed, and text is cut at `max` UTF-16 units.
+pub fn store_feedback(text: &str, max: usize) -> Option<String> {
+    let flat = flatten_lines(text);
+    let trimmed = flat.trim();
+    (!trimmed.is_empty()).then(|| utf16_prefix(trimmed, max).to_owned())
 }
 
 fn failure(p: &mut Value, error: &str) {
     p["status"] = json!("failed");
-    p["error"] = json!(limited(error, 500));
+    p["error"] = json!(utf16_prefix(error, 500));
 }
 
 /// Why a proposal's edits no longer apply, as the AI reads it.
@@ -591,31 +560,6 @@ pub fn stale(error: EditError, index: usize) -> String {
         "Not applied: {reason} (edit {}). Read the note again and propose anew.",
         index + 1
     )
-}
-
-/// Writes `bytes` as `note`: a new one, or one read before as `base`, which
-/// is read again the same checked way just before it is replaced.
-fn write_note(note: &Note, bytes: &[u8], base: Option<(&Access, &Content)>) -> Result<()> {
-    let folder = note.file.parent().ok_or("The note has no parent folder.")?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".marklore-ai-")
-        .suffix(".tmp")
-        .tempfile_in(folder)?;
-    temp.write_all(bytes)?;
-    if let Some((access, base)) = base {
-        let now = access.content(note)?;
-        if now.permissions.readonly() {
-            return Err("The note is read-only.".into());
-        }
-        if now.bytes != base.bytes {
-            return Err("The note changed on disk during review.".into());
-        }
-        temp.as_file().set_permissions(now.permissions)?;
-        persist(temp, &note.file)?;
-    } else {
-        temp.persist_noclobber(&note.file).map_err(|e| e.error)?;
-    }
-    Ok(())
 }
 
 /// Verifies that a pending proposal's target note is still permitted by AI
@@ -637,19 +581,36 @@ pub fn check_proposal_access(store: &Store, id: &str) -> Result<PathBuf> {
     Ok(Access::load(store)?.locate(string(&p["file"]), is_edit)?.file)
 }
 
-/// Decide against current text. A supplied draft receives the edit after
-/// the decision is stored, and the proposal reports it as unsaved.
+/// Decide against the caller-supplied draft text. Accepted edits are placed in
+/// the draft and returned to the caller; the owner's app performs all note writes.
 pub fn decide(
     store: &Store,
     id: &str,
     decision: Decision<'_>,
     feedback: Feedback<'_>,
-    draft: Option<&mut String>,
 ) -> Result<Value> {
     const INVALID: &str = "Invalid operation";
+    enum Action<'a> {
+        Reject,
+        AcceptAll,
+        RejectOne(usize),
+        AcceptOne(usize),
+        Finished(&'a [Verdict]),
+        Failed(&'a str),
+        Created,
+    }
+    let (action, draft) = match decision {
+        Decision::Reject => (Action::Reject, None),
+        Decision::AcceptAll(draft) => (Action::AcceptAll, Some(draft)),
+        Decision::RejectOne(index) => (Action::RejectOne(index), None),
+        Decision::AcceptOne(index, draft) => (Action::AcceptOne(index), Some(draft)),
+        Decision::Finished(verdicts, draft) => (Action::Finished(verdicts), draft),
+        Decision::Failed(error) => (Action::Failed(error), None),
+        Decision::Created => (Action::Created, None),
+    };
     let mut revised = None;
     let p = store.change_proposal(id, now(), |p| {
-        if let Decision::Failed(error) = decision {
+        if let Action::Failed(error) = action {
             failure(p, error);
             return Ok(());
         }
@@ -681,12 +642,14 @@ pub fn decide(
         let waiting: Vec<_> = (0..count).filter(|&i| results[i] == "pending").collect();
         let (mut apply, mut keep_results) = (Vec::new(), prior.is_some());
         for &i in &waiting {
-            let verdict = match decision {
-                Decision::Whole(v) => v,
-                Decision::Created if !is_edit => Verdict::Accept,
-                Decision::One(index, v) if index == i => v,
-                Decision::One(..) => continue,
-                Decision::Finished(v) if is_edit && v.len() == count => v[i],
+            let verdict = match action {
+                Action::Reject => Verdict::Reject,
+                Action::AcceptAll if is_edit => Verdict::Accept,
+                Action::Created if !is_edit => Verdict::Accept,
+                Action::RejectOne(index) if is_edit && index == i => Verdict::Reject,
+                Action::AcceptOne(index) if is_edit && index == i => Verdict::Accept,
+                Action::RejectOne(_) | Action::AcceptOne(_) if is_edit => continue,
+                Action::Finished(v) if is_edit && v.len() == count => v[i],
                 _ => return Err(INVALID.into()),
             };
             results[i] = verdict.status();
@@ -694,20 +657,23 @@ pub fn decide(
                 apply.push(i);
             }
         }
-        if let Decision::One(index, _) = decision {
-            if !is_edit || !waiting.contains(&index) {
-                return Err(INVALID.into());
+        match action {
+            Action::RejectOne(index) | Action::AcceptOne(index) => {
+                if !is_edit || !waiting.contains(&index) {
+                    return Err(INVALID.into());
+                }
+                keep_results = true;
             }
-            keep_results = true;
+            Action::Finished(_) => keep_results = true,
+            _ => {}
         }
-        keep_results |= matches!(decision, Decision::Finished(_));
         let reasons = if let Some(reasons) = feedback.reasons {
             if !is_edit || reasons.len() != count {
                 return Err(INVALID.into());
             }
             reasons
                 .iter()
-                .map(|r| r.map(|r| limited(r.trim(), 1000)).filter(|r| !r.is_empty()))
+                .map(|r| r.and_then(|r| store_feedback(r, MAX_REASON_UTF16)))
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
@@ -720,52 +686,36 @@ pub fn decide(
             "rejected"
         };
         let results = keep_results.then(|| json!(results));
-        if !apply.is_empty() && matches!(decision, Decision::Created) {
+        if !apply.is_empty() && matches!(action, Action::Created) {
             p["saved"] = json!(true);
         } else if !apply.is_empty() {
+            if !is_edit {
+                return Err(INVALID.into());
+            }
+            let Some(current) = draft.as_deref() else {
+                return Err(INVALID.into());
+            };
             let access = Access::load(store)?;
-            let found = match access.locate(string(&p["file"]), is_edit) {
+            if let Err(error) = access.locate(string(&p["file"]), true) {
+                failure(p, &error.to_string());
+                return Ok(());
+            }
+            let prepared = PreparedNote::new(current);
+            let (changes, indexes) = match prepared.locate_waiting(&edits, &waiting) {
                 Ok(found) => found,
-                Err(error) => {
-                    failure(p, &error.to_string());
+                Err((error, i)) => {
+                    failure(p, &stale(error, i));
                     return Ok(());
                 }
             };
-            if is_edit {
-                let content = if draft.is_none() {
-                    Some(access.content(&found)?)
-                } else {
-                    None
-                };
-                let current = draft
-                    .as_deref()
-                    .or_else(|| content.as_ref().map(|c| &c.text))
-                    .unwrap();
-                let current = edits::unix(current);
-                let pending: Vec<_> = waiting.iter().map(|&i| edits[i].clone()).collect();
-                let changes = match edits::locate(&current, &pending) {
-                    Ok(changes) => changes,
-                    Err(error) => {
-                        let i = waiting[error.edit];
-                        failure(p, &stale(error, i));
-                        return Ok(());
-                    }
-                };
-                let accepted: Vec<_> = changes
-                    .into_iter()
-                    .filter(|c| apply.contains(&waiting[c.edit]))
-                    .collect();
-                let after = edits::apply(&current, &accepted);
-                if let Some(content) = &content {
-                    write_note(&found, &content.encode(&after), Some((&access, content)))?;
-                } else {
-                    revised = Some(after);
-                }
-            } else {
-                write_note(&found, string(&p["text"]).as_bytes(), None)?;
-            }
-            p["saved"] =
-                json!((!is_edit || draft.is_none() || feedback.saved) && p["saved"] != false);
+            let accepted: Vec<_> = changes
+                .into_iter()
+                .zip(indexes)
+                .filter(|(_, i)| apply.contains(i))
+                .map(|(change, _)| change)
+                .collect();
+            revised = Some(prepared.apply_raw(&accepted));
+            p["saved"] = json!(feedback.saved && p["saved"] != false);
         }
         p["status"] = json!(status);
         if let Some(results) = results {
@@ -774,8 +724,11 @@ pub fn decide(
         if reasons.iter().any(Option::is_some) {
             p["reasons"] = json!(reasons);
         }
-        if let Some(note) = feedback.owner_note.map(str::trim).filter(|s| !s.is_empty()) {
-            p["ownerNote"] = json!(limited(note, 2000));
+        if let Some(note) = feedback
+            .owner_note
+            .and_then(|s| store_feedback(s, MAX_OWNER_NOTE_UTF16))
+        {
+            p["ownerNote"] = json!(note);
         }
         Ok(())
     })?;

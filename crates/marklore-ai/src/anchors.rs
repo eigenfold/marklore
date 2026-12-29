@@ -16,24 +16,14 @@ pub struct Anchor {
 }
 
 pub fn anchor_of(text: &str, span: Range<usize>) -> Anchor {
-    let mut units = 0;
-    let prefix = text[..span.start]
-        .char_indices()
-        .rev()
-        .take_while(|&(_, c)| {
-            units += c.len_utf16();
-            units <= CONTEXT
-        })
-        .last()
-        .map_or(span.start, |(at, _)| at);
     Anchor {
         quote: text[span.clone()].into(),
-        prefix: text[prefix..span.start].into(),
+        prefix: utf16_suffix(&text[..span.start], CONTEXT).into(),
         suffix: utf16_prefix(&text[span.end..], CONTEXT).into(),
     }
 }
 
-pub(crate) fn utf16_prefix(text: &str, max: usize) -> &str {
+pub fn utf16_prefix(text: &str, max: usize) -> &str {
     let mut units = 0;
     for (at, c) in text.char_indices() {
         units += c.len_utf16();
@@ -42,6 +32,19 @@ pub(crate) fn utf16_prefix(text: &str, max: usize) -> &str {
         }
     }
     text
+}
+
+pub fn utf16_suffix(text: &str, max: usize) -> &str {
+    let mut units = 0;
+    let mut start = text.len();
+    for (at, c) in text.char_indices().rev() {
+        units += c.len_utf16();
+        if units > max {
+            break;
+        }
+        start = at;
+    }
+    &text[start..]
 }
 
 /// Locate the occurrence with the closest surrounding text, including
@@ -147,5 +150,9 @@ mod tests {
         assert_eq!(anchor.prefix, "😀".repeat(16));
         assert_eq!(anchor.suffix, "汉".repeat(32));
         assert_eq!(locate(&text, &anchor), Some(at..at + 5));
+        assert_eq!(utf16_prefix(&format!("a{}b", "😀"), 2), "a");
+        assert_eq!(utf16_prefix(&format!("a{}b", "😀"), 3), "a😀");
+        assert_eq!(utf16_suffix(&format!("a{}b", "😀"), 2), "b");
+        assert_eq!(utf16_suffix(&format!("a{}b", "😀"), 3), "😀b");
     }
 }

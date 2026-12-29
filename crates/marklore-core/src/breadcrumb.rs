@@ -2,8 +2,7 @@
 //! `desktop/breadcrumb.mjs` and `desktop/folder-index.mjs`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
 
@@ -658,7 +657,7 @@ fn build_breadcrumb_linked(
 
 fn read_folder_index(folder: &Path) -> Option<(String, String, Option<String>)> {
     let index = find_index_file(folder)?;
-    let text = fs::read_to_string(&index).ok()?;
+    let text = library::read_text_capped(&index).ok()?;
     let title = heading(&text);
     Some((index.file_name()?.to_string_lossy().into_owned(), text, title))
 }
@@ -670,11 +669,9 @@ fn read_child_summary(path: &Path, is_dir: bool) -> (Option<String>, Option<Stri
         }
         return (None, None, None);
     }
-    let mut buf = Vec::new();
-    let title = File::open(path)
-        .and_then(|f| f.take(16 * 1024).read_to_end(&mut buf))
+    let title = library::read_text_head(path, 16 * 1024)
         .ok()
-        .and_then(|_| heading(&String::from_utf8_lossy(&buf)));
+        .and_then(|text| heading(&text));
     (title, None, None)
 }
 

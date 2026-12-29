@@ -115,7 +115,7 @@ fn atomic_write(store: &Store, path: &Path, bytes: &[u8]) -> io::Result<()> {
     persist(temp, path)
 }
 
-pub(crate) fn persist(mut temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+fn persist(mut temp: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     let mut attempt = 0;
     loop {
         match temp.persist(path) {
@@ -722,9 +722,7 @@ impl Store {
                             .map(|m| string(&m["text"]))
                             .collect::<Vec<_>>()
                             .join("\n\n");
-                        let text = String::from_utf16_lossy(
-                            &body.encode_utf16().take(5000).collect::<Vec<_>>(),
-                        );
+                        let text = crate::anchors::utf16_prefix(&body, 5000);
                         let mut mark = json!({
                             "id": t["id"], "quote": t["quote"], "prefix": string(&t["prefix"]),
                             "suffix": string(&t["suffix"]), "text": text

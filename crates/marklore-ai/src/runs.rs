@@ -445,18 +445,13 @@ fn outcome(code: Option<i32>, stdout: &str, stderr: &str) -> End {
         .unwrap_or_default();
     let summary = string(&result["result"]);
     if code == Some(0) && truthy(&result) && !truthy(&result["is_error"]) {
-        return End::Done(String::from_utf16_lossy(
-            &summary.encode_utf16().take(2000).collect::<Vec<_>>(),
-        ));
+        return End::Done(crate::anchors::utf16_prefix(summary, 2000).to_owned());
     }
     let error = [summary.trim(), stderr.trim()]
         .into_iter()
         .find(|text| !text.is_empty());
     let error = match error {
-        Some(text) => {
-            let utf16: Vec<_> = text.encode_utf16().collect();
-            String::from_utf16_lossy(&utf16[utf16.len().saturating_sub(500)..])
-        }
+        Some(text) => crate::anchors::utf16_suffix(text, 500).to_owned(),
         None => tf!(
             "退出代码 {}",
             code.map_or_else(|| "null".into(), |code| code.to_string())
@@ -502,5 +497,14 @@ mod tests {
         assert_eq!(m, expected);
         assert_eq!(f, expected);
         assert_eq!(env["MARKLORE_RUN"], "run-1");
+    }
+
+    #[test]
+    fn outcome_truncates_utf16_without_splitting_emoji() {
+        let summary = format!("{}😀tail", "a".repeat(1999));
+        let stdout = serde_json::json!({"result": summary}).to_string();
+        assert_eq!(outcome(Some(0), &stdout, ""), End::Done("a".repeat(1999)));
+        let stderr = format!("head😀{}", "b".repeat(499));
+        assert_eq!(outcome(Some(1), "", &stderr), End::Failed("b".repeat(499)));
     }
 }

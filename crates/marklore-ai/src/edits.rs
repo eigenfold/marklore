@@ -15,6 +15,155 @@ pub fn unix(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// A note's text prepared once for locating and applying exact-text AI edits,
+/// keeping its leading UTF-8 BOM and each untouched line's original line ending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedNote {
+    bom: bool,
+    body: String,
+    text: String,
+    /// Maps each byte offset `0..=text.len()` in `text` to its byte offset in
+    /// `body`. Empty when `body` has no `\r` (identity mapping).
+    raw_offsets: Vec<usize>,
+    crlf: bool,
+}
+
+impl PreparedNote {
+    pub fn new(raw: &str) -> Self {
+        let (bom, body) = match raw.strip_prefix('\u{feff}') {
+            Some(rest) => (true, rest),
+            None => (false, raw),
+        };
+        let crlf = body.contains("\r\n");
+        if !body.contains('\r') {
+            return Self {
+                bom,
+                body: body.to_owned(),
+                text: body.to_owned(),
+                raw_offsets: Vec::new(),
+                crlf,
+            };
+        }
+        let bytes = body.as_bytes();
+        let mut text = String::with_capacity(body.len());
+        let mut raw_offsets = Vec::with_capacity(body.len() + 1);
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                raw_offsets.push(i);
+                text.push('\n');
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+            } else {
+                let ch = body[i..].chars().next().unwrap();
+                let len = ch.len_utf8();
+                for k in 0..len {
+                    raw_offsets.push(i + k);
+                }
+                text.push(ch);
+                i += len;
+            }
+        }
+        raw_offsets.push(body.len());
+        Self { bom, body: body.to_owned(), text, raw_offsets, crlf }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    pub fn locate(&self, edits: &[Edit]) -> Result<Vec<Change>, EditError> {
+        locate(&self.text, edits)
+    }
+
+    /// Locates the edits listed in `waiting` (indices into `edits`), returning
+    /// `(changes, proposal_indexes)` in note order or `(err, proposal_index)`.
+    pub fn locate_waiting(
+        &self,
+        edits: &[Edit],
+        waiting: &[usize],
+    ) -> Result<(Vec<Change>, Vec<usize>), (EditError, usize)> {
+        let pending: Vec<Edit> = waiting.iter().map(|&ix| edits[ix].clone()).collect();
+        match locate(&self.text, &pending) {
+            Ok(changes) => {
+                let indexes = changes.iter().map(|c| waiting[c.edit]).collect();
+                Ok((changes, indexes))
+            }
+            Err(err) => {
+                let proposal_ix = waiting.get(err.edit).copied().unwrap_or(err.edit);
+                Err((err, proposal_ix))
+            }
+        }
+    }
+
+    pub fn apply_unix(&self, changes: &[Change]) -> String {
+        apply(&self.text, changes)
+    }
+
+    /// Applies sorted, non-overlapping `changes` back onto the original raw text,
+    /// keeping the leading BOM and every untouched line's original line ending.
+    pub fn apply_raw(&self, changes: &[Change]) -> String {
+        let mut out = String::with_capacity(self.body.len() + usize::from(self.bom) * 3);
+        if self.bom {
+            out.push('\u{feff}');
+        }
+        if changes.is_empty() {
+            out.push_str(&self.body);
+            return out;
+        }
+        let fallback = if self.crlf { "\r\n" } else { "\n" };
+        let mut at = 0;
+        for change in changes {
+            let start = self.raw_offset(change.range.start);
+            let end = self.raw_offset(change.range.end);
+            out.push_str(&self.body[at..start]);
+            out.push_str(&restore_eol(&self.body[start..end], &change.insert, fallback));
+            at = end;
+        }
+        out.push_str(&self.body[at..]);
+        out
+    }
+
+    fn raw_offset(&self, at: usize) -> usize {
+        if self.raw_offsets.is_empty() {
+            at
+        } else {
+            self.raw_offsets[at]
+        }
+    }
+}
+
+fn restore_eol(raw_span: &str, updated: &str, fallback: &str) -> String {
+    if !updated.contains('\n') {
+        return updated.to_owned();
+    }
+    let bytes = raw_span.as_bytes();
+    let eols: Vec<&str> = raw_span
+        .match_indices(['\r', '\n'])
+        .filter(|&(i, s)| s == "\r" || i == 0 || bytes[i - 1] != b'\r')
+        .map(|(i, s)| if s == "\r" && bytes.get(i + 1) == Some(&b'\n') { "\r\n" } else { s })
+        .collect();
+    if updated.matches('\n').count() != eols.len() {
+        let eol = if eols.is_empty() {
+            fallback
+        } else if raw_span.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        return updated.replace('\n', eol);
+    }
+    let mut out = String::with_capacity(updated.len() + eols.len());
+    for (line, eol) in updated.split('\n').zip(eols.into_iter().chain([""])) {
+        out.push_str(line);
+        out.push_str(eol);
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
     pub old_text: String,
@@ -767,5 +916,28 @@ mod tests {
                 ('+', "Then rest a while.", None, Some(5))
             ]
         );
+    }
+
+    #[test]
+    fn prepared_note_preserves_bom_first_line_and_mixed_line_endings() {
+        let raw = "\u{feff}# Title\r\n\nSecond line.\nThird line.\rFourth line.\r\n";
+        let prepared = PreparedNote::new(raw);
+        assert_eq!(prepared.text(), "# Title\n\nSecond line.\nThird line.\nFourth line.\n");
+        let edits = [
+            Edit { old_text: "# Title".into(), new_text: "# Heading".into() },
+            Edit { old_text: "Third line.".into(), new_text: "3rd line.".into() },
+        ];
+        let (changes, indexes) = prepared.locate_waiting(&edits, &[0, 1]).unwrap();
+        assert_eq!(indexes, [0, 1]);
+        assert_eq!(
+            prepared.apply_raw(&changes),
+            "\u{feff}# Heading\r\n\nSecond line.\n3rd line.\rFourth line.\r\n"
+        );
+        assert_eq!(PreparedNote::new("\u{feff}").apply_raw(&[]), "\u{feff}");
+        let multi = PreparedNote::new("a\r\nb\nc\r\nd\n");
+        let changes = multi
+            .locate(&[Edit { old_text: "b\nc".into(), new_text: "B\nC".into() }])
+            .unwrap();
+        assert_eq!(multi.apply_raw(&changes), "a\r\nB\nC\r\nd\n");
     }
 }

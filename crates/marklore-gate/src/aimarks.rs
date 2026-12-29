@@ -1935,7 +1935,6 @@ impl Shell {
                             saved: true,
                             ..Default::default()
                         },
-                        None,
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(dest)
@@ -1980,14 +1979,11 @@ impl Shell {
                         marklore_ai::review::decide(
                             &store,
                             &pid_bg,
-                            marklore_ai::review::Decision::Whole(
-                                marklore_ai::review::Verdict::Reject,
-                            ),
+                            marklore_ai::review::Decision::Reject,
                             marklore_ai::review::Feedback {
                                 owner_note: owner_note.as_deref(),
                                 ..Default::default()
                             },
-                            None,
                         )
                     })
                     .await;
@@ -2470,9 +2466,8 @@ async fn commit_proposal_edit_decision(
             marklore_ai::review::decide(
                 &store,
                 &pid_bg,
-                marklore_ai::review::Decision::Finished(&verdicts),
+                marklore_ai::review::Decision::Finished(&verdicts, Some(&mut before_copy)),
                 feedback,
-                Some(&mut before_copy),
             )
         })
         .await;
@@ -2641,7 +2636,6 @@ fn fail_proposal_access(store: &marklore_ai::store::Store, pid: &str, err: &str)
         pid,
         marklore_ai::review::Decision::Failed(err),
         marklore_ai::review::Feedback::default(),
-        None,
     );
 }
 
@@ -2711,9 +2705,8 @@ mod tests {
         let res = review::decide(
             &store,
             pid,
-            review::Decision::Finished(&[review::Verdict::Accept, review::Verdict::Accept]),
+            review::Decision::Finished(&[review::Verdict::Accept, review::Verdict::Accept], Some(&mut draft)),
             review::Feedback { saved: false, ..review::Feedback::default() },
-            Some(&mut draft),
         )
         .unwrap();
         assert_eq!(res["status"], "accepted");

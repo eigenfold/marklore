@@ -145,7 +145,7 @@ pub fn plan_unify(
             .map(|(name, _, _)| name.as_str())
             .collect();
         let entries = find_index_name(&regular_names)
-            .and_then(|idx_name| read_tree_text(&dir.join(idx_name)).ok())
+            .and_then(|idx_name| library::read_text_capped(&dir.join(idx_name)).ok())
             .map_or(Vec::new(), |text| scan_index(&text).entries);
         let in_folder = FolderNames::new(names.iter().copied());
 
@@ -168,7 +168,7 @@ pub fn plan_unify(
                 skipped.push(SkippedNote { path: file.clone(), name: name.clone() });
                 continue;
             }
-            let Ok(text) = read_tree_text(file) else { continue };
+            let Ok(text) = library::read_text_capped(file) else { continue };
             let head = leading_heading(&text);
             let entry = in_folder.entry_of(&entries, name);
             let entry_text = entry.map(|e| entries[e].title.trim().to_string());
@@ -302,6 +302,7 @@ pub(super) fn execute_unify_with_undo_hook(
                 undo: None,
                 notices: Vec::new(),
                 failed: Vec::new(),
+                unchecked: Vec::new(),
             },
             0,
         ));
@@ -336,6 +337,7 @@ pub(super) fn execute_unify_with_undo_hook(
 
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
+    let mut unchecked: Vec<String> = Vec::new();
     for change in &plan.notes {
         if change.heading.is_none() && change.front.is_none() {
             continue;
@@ -353,6 +355,7 @@ pub(super) fn execute_unify_with_undo_hook(
             now_path,
             None,
             false,
+            &mut unchecked,
             |t| set_note_name(t, heading.as_deref(), Some(&title), has_heading),
         )?;
     }
@@ -395,14 +398,16 @@ pub(super) fn execute_unify_with_undo_hook(
                 idx_path.clone(),
                 None,
                 false,
+                &mut unchecked,
                 apply_ops,
             )?;
         }
     }
 
     if !moves_str.is_empty() {
-        prepare_move_link_rewrites(all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes)?;
+        prepare_move_link_rewrites(all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes, &mut unchecked)?;
     }
+    unchecked.sort_by(|a, b| library::name_order(a, b));
 
     let draft_patches = finalize_draft_patches(draft_map);
 
@@ -472,6 +477,7 @@ pub(super) fn execute_unify_with_undo_hook(
             undo,
             notices,
             failed: applied.failed,
+            unchecked,
         },
         changed_notes,
     ))
@@ -751,6 +757,7 @@ pub fn apply_index_repair(
                 undo: Some(undo),
                 notices: Vec::new(),
                 failed: Vec::new(),
+                unchecked: Vec::new(),
             },
             msg,
         ));
@@ -797,6 +804,7 @@ pub fn apply_index_repair(
                 undo: None,
                 notices: Vec::new(),
                 failed: Vec::new(),
+                unchecked: Vec::new(),
             },
             message,
         ));
@@ -834,6 +842,7 @@ pub fn apply_index_repair(
             undo,
             notices: Vec::new(),
             failed: Vec::new(),
+            unchecked: Vec::new(),
         },
         message,
     ))

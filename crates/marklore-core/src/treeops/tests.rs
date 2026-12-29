@@ -641,29 +641,45 @@ mod suite {
     }
 
     #[test]
-    fn unify_retitles_only_the_first_entry_and_preserves_utf16le() {
-        let dir = temp_dir("unify-retitle-utf16");
+    fn unify_retitles_only_the_first_entry_and_preserves_utf8_bom_crlf() {
+        let dir = temp_dir("unify-retitle-utf8-bom");
         let kb = dir.join("kb");
         let backups = dir.join("backups");
         fs::create_dir(&kb).unwrap();
+        let with_bom = |text: &str| {
+            [0xef, 0xbb, 0xbf].into_iter().chain(text.bytes()).collect::<Vec<_>>()
+        };
         let utf16 = |text: &str| {
             [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>()
         };
         let note = kb.join("Élan.md");
         let index = kb.join("_目录.md");
-        let note_before = utf16("---\r\ntitle: Old\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n");
-        let index_before = utf16("- [Old](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n");
+        let legacy = kb.join("Legacy.md");
+        let note_before = with_bom("---\r\ntitle: Old\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n");
+        let index_before = with_bom("- [Old](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n");
+        let legacy_before = utf16("# Legacy\r\n\r\nSee [Élan](Élan.md)\r\n");
         fs::write(&note, &note_before).unwrap();
         fs::write(&index, &index_before).unwrap();
+        fs::write(&legacy, &legacy_before).unwrap();
 
         let (outcome, changed) =
             execute_unify_with_undo(&kb, &kb, true, Some("élan.md"), None, &HashMap::new(), &backups, None).unwrap();
         assert_eq!(changed, 1);
-        assert_eq!(fs::read(&note).unwrap(), utf16("---\r\ntitle: Élan\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n"));
-        assert_eq!(fs::read(&index).unwrap(), utf16("- [Élan](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n"));
+        assert_eq!(fs::read(&note).unwrap(), with_bom("---\r\ntitle: Élan\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n"));
+        assert_eq!(fs::read(&index).unwrap(), with_bom("- [Élan](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n"));
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
+        assert!(outcome.unchecked.is_empty());
         test_undo(&outcome.undo.unwrap(), &HashMap::new(), &backups).unwrap();
         assert_eq!(fs::read(&note).unwrap(), note_before);
         assert_eq!(fs::read(&index).unwrap(), index_before);
+
+        // Renaming reports an unreadable UTF-16LE note in `unchecked`, never a non-note or preview.
+        fs::write(kb.join("pic.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+        let plan = test_plan_rename(&kb, &kb, "Élan.md", "NewName", &HashMap::new()).unwrap();
+        assert!(!plan.affected.iter().any(|a| a.name == "Legacy.md"));
+        let renamed = test_exec_rename(&kb, &plan, true, &HashMap::new(), &backups).unwrap();
+        assert_eq!(renamed.unchecked, vec!["Legacy.md"]);
+        assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5596,11 +5612,11 @@ mod suite {
         std::os::unix::fs::symlink(&elsewhere, &idx).unwrap();
         let insert = |t: &str| Some(format!("{t}- [B](B.md)\n"));
         let mut writes = Vec::new();
-        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, insert).unwrap_err();
+        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, &mut Vec::new(), insert).unwrap_err();
         assert!(err.contains("刚被修改"), "unexpected: {err}");
         assert!(writes.is_empty());
         fs::remove_file(&idx).unwrap();
-        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, insert).unwrap();
+        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, &mut Vec::new(), insert).unwrap();
         assert!(writes.is_empty());
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "- [A](A.md)\n");
         let _ = fs::remove_dir_all(&dir);
@@ -5625,7 +5641,7 @@ mod suite {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
         let lookup = fs::symlink_metadata(&idx);
         let result = prepare_move_link_rewrites(
-            selected, &[(from, to)], &no_twins(), &HashMap::new(), &mut HashMap::new(), &mut writes,
+            selected, &[(from, to)], &no_twins(), &HashMap::new(), &mut HashMap::new(), &mut writes, &mut Vec::new(),
         );
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
         if lookup.is_ok() {

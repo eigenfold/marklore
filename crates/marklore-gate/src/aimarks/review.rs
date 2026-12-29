@@ -898,11 +898,16 @@ impl Proposals {
         });
         let font = ui_font(cx);
         let shell = self.shell.clone();
+        let max_utf16 = match scope {
+            RejectScope::One => marklore_ai::review::MAX_REASON_UTF16,
+            RejectScope::All => marklore_ai::review::MAX_OWNER_NOTE_UTF16,
+        };
         let input = cx.new(|cx| {
             crate::settings_ui::TemplateInput::for_proposal_reason(
                 shell,
                 initial,
                 t("说明原因（选填）"),
+                max_utf16,
                 font,
                 cx,
             )
@@ -1064,8 +1069,8 @@ impl Proposals {
                 }
                 return None;
             };
-            let revs = edits::revisions(&located.unix_text, &located.changes);
-            (located.unix_text, located.after_unix, revs, located.indexes)
+            let revs = edits::revisions(located.prepared.text(), &located.changes);
+            (located.prepared.into_text(), located.after_unix, revs, located.indexes)
         };
         let max_at = if prop.kind == ProposalKind::Note {
             0
@@ -1223,7 +1228,7 @@ impl Proposals {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    review::decide(&store, &id_bg, Decision::Failed(&msg), Feedback::default(), None)
+                    review::decide(&store, &id_bg, Decision::Failed(&msg), Feedback::default())
                 })
                 .await;
             let _ = this.update(cx, |p, cx| {

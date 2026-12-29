@@ -672,6 +672,8 @@ pub struct OpOutcome {
     /// Files left as they were (their backup or rewrite failed), by name
     /// (Electron's `failed`).
     pub failed: Vec<String>,
+    /// Files whose links could not be checked (unopenable or invalid UTF-8).
+    pub unchecked: Vec<String>,
     /// Read right after the moves committed: how their sources match paths
     /// spelled with other letter case (`CaseTwins`).
     pub case_twins: CaseTwins,
@@ -1298,6 +1300,7 @@ pub(crate) fn create_file_atomic_no_replace_with_id_locked(
     dest: &Path,
     bytes: &[u8],
 ) -> std::io::Result<FileIdentity> {
+    library::decode_note_str(bytes)?;
     dest.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| std::io::Error::other("invalid destination parent"))?;
@@ -2567,21 +2570,11 @@ fn rewrite_file_from_read(
     (before, expected_id, held): (Vec<u8>, FileIdentity, HeldFile),
     mut change: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<(FileRewriteRecord, Vec<u8>, Vec<u8>)>, String> {
-    let (text, bom) = decode_tree_text(&before)?;
-    let Some(updated) = change(&text).filter(|updated| *updated != text) else {
+    let text = library::decode_note_str(&before).map_err(|e| e.to_string())?;
+    let Some(updated) = change(text).filter(|updated| updated != text) else {
         return Ok(None);
     };
-    write_rewritten_text_bytes(file, backups, &before, &expected_id, &held, bom, &updated)
-}
-
-pub(super) fn encode_tree_text(bom: &[u8], final_text: &str) -> Vec<u8> {
-    let mut after = bom.to_vec();
-    if bom == [0xff, 0xfe] {
-        after.extend(final_text.encode_utf16().flat_map(u16::to_le_bytes));
-    } else {
-        after.extend_from_slice(final_text.as_bytes());
-    }
-    after
+    write_rewritten_text_bytes(file, backups, &before, &expected_id, &held, &updated)
 }
 
 pub(super) fn write_rewritten_text_bytes(
@@ -2590,10 +2583,10 @@ pub(super) fn write_rewritten_text_bytes(
     before: &[u8],
     expected_id: &FileIdentity,
     held: &HeldFile,
-    bom: &[u8],
     final_text: &str,
 ) -> Result<Option<(FileRewriteRecord, Vec<u8>, Vec<u8>)>, String> {
-    let after = encode_tree_text(bom, final_text);
+    library::decode_note_str(final_text.as_bytes()).map_err(|e| e.to_string())?;
+    let after = final_text.as_bytes().to_vec();
     let (backup, after_id) = replace_file(file, before, expected_id, held, &after, backups)?;
     Ok(Some((
         FileRewriteRecord {
@@ -2610,28 +2603,11 @@ pub(super) fn write_rewritten_text_bytes(
     )))
 }
 
-pub(super) fn decode_tree_text(bytes: &[u8]) -> Result<(String, &[u8]), String> {
-    let unsupported = || t("不支持二进制文件或 UTF-16BE，请转换为 UTF-8").to_string();
-    if let Some(body) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        let units = body.chunks_exact(2);
-        if !units.remainder().is_empty() {
-            return Err(unsupported());
-        }
-        let units: Vec<_> = units.map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        return String::from_utf16(&units).map(|text| (text, &bytes[..2])).map_err(|_| unsupported());
+pub(super) fn push_unchecked(unchecked: &mut Vec<String>, file: &Path) {
+    let label = file_label(file);
+    if !unchecked.iter().any(|name| name == &label) {
+        unchecked.push(label);
     }
-    if bytes.contains(&0) {
-        return Err(unsupported());
-    }
-    let bom_len = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
-    let text = std::str::from_utf8(&bytes[bom_len..]).map_err(|_| unsupported())?;
-    Ok((text.to_string(), &bytes[..bom_len]))
-}
-
-pub fn read_tree_text(file: &Path) -> Result<String, String> {
-    let bytes = fs::read(file).map_err(|e| e.to_string())?;
-    let (text, _) = decode_tree_text(&bytes)?;
-    Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 /// After a rename or move every file is rewritten on its own: one that fails
@@ -3622,7 +3598,7 @@ mod tests {
         let file = dir.join("Note.md");
         fs::write(&file, "See [A](A.md).\n").unwrap();
         let mut writes = Vec::new();
-        upsert_prepared_disk_write(&mut writes, &file, file.clone(), None, true, |t| {
+        upsert_prepared_disk_write(&mut writes, &file, file.clone(), None, true, &mut Vec::new(), |t| {
             Some(t.replace("A.md", "B.md"))
         })
         .unwrap();

@@ -274,7 +274,8 @@ fn search_notes(access: &Access, args: &Value) -> Result<Value> {
                 .into_iter()
                 .map(|h| {
                     let units: Vec<_> = h.snippet.into_iter().flat_map(|(text, _)| text).collect();
-                    json!({"line": h.line, "text": String::from_utf16_lossy(&units)})
+                    let text: String = char::decode_utf16(units).filter_map(std::result::Result::ok).collect();
+                    json!({"line": h.line, "text": text})
                 })
                 .collect();
             Some(json!({"note": r.note.name, "lines": lines}))
@@ -284,13 +285,12 @@ fn search_notes(access: &Access, args: &Value) -> Result<Value> {
 }
 
 pub(crate) fn cap(s: &str, max: usize) -> String {
-    let mut units = s.encode_utf16();
-    let start: Vec<_> = units.by_ref().take(max).collect();
-    let mut out = String::from_utf16_lossy(&start);
-    if units.next().is_some() {
-        out.push('…');
+    let prefix = crate::anchors::utf16_prefix(s, max);
+    if prefix.len() < s.len() {
+        format!("{prefix}…")
+    } else {
+        prefix.to_owned()
     }
-    out
 }
 
 fn workable(store: &Store, run: Option<&str>) -> Result<Vec<(PathBuf, Value)>> {
@@ -698,5 +698,18 @@ fn answer(
             Ok(json!({"mark_id": id, "status": "replied"}))
         }
         _ => unreachable!("server checks advertised tool name"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cap;
+
+    #[test]
+    fn cap_does_not_split_emoji_on_utf16_limit() {
+        let text = format!("{}😀tail", "a".repeat(5));
+        assert_eq!(cap(&text, 6), "aaaaa…");
+        assert_eq!(cap(&text, 7), "aaaaa😀…");
+        assert_eq!(cap("short", 10), "short");
     }
 }

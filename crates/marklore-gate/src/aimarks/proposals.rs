@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use marklore_ai::edits::{self, Change, Edit, EditError};
-use marklore_ai::review::Verdict;
+use marklore_ai::edits::{Change, Edit, EditError, PreparedNote};
+use marklore_ai::review::{self, MAX_OWNER_NOTE_UTF16, MAX_REASON_UTF16, Verdict};
 use marklore_ai::store::is_lapsed;
 use marklore_core::i18n::tf;
 use serde_json::Value;
@@ -169,66 +169,28 @@ pub(crate) fn waiting(records: &[Value], now: i64) -> Vec<Proposal> {
         .collect()
 }
 
-/// Strips a leading UTF-8 BOM and normalizes CRLF/CR to LF for edit locating/diffing.
-pub(crate) fn strip_bom_and_eol(raw: &str) -> (bool, bool, String) {
-    let (bom, body) = match raw.strip_prefix('\u{feff}') {
-        Some(rest) => (true, rest),
-        None => (false, raw),
-    };
-    let crlf = body.contains("\r\n");
-    let unix = edits::unix(body).into_owned();
-    (bom, crlf, unix)
-}
-
-/// Restores UTF-8 BOM and CRLF line endings when the original file had them.
-pub(crate) fn restore_bom_and_eol(unix: &str, bom: bool, crlf: bool) -> String {
-    let body = if crlf {
-        unix.replace('\n', "\r\n")
-    } else {
-        unix.to_owned()
-    };
-    if bom {
-        format!("\u{feff}{body}")
-    } else {
-        body
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocatedProposal {
+    pub prepared: PreparedNote,
     pub changes: Vec<Change>,
     /// Each change's index in `Proposal::edits` (in note order).
     pub indexes: Vec<usize>,
-    pub bom: bool,
-    pub crlf: bool,
-    pub unix_text: String,
     pub after_unix: String,
 }
 
 /// Locates a proposal's pending edits against `raw_text`, returning either all
 /// changes in note order or `(EditError, proposal_edit_index)` if stale.
 pub(crate) fn locate_proposal(raw_text: &str, p: &Proposal) -> Result<LocatedProposal, (EditError, usize)> {
-    let (bom, crlf, unix_text) = strip_bom_and_eol(raw_text);
-    let waiting = p.pending_edits();
-    let pending: Vec<Edit> = waiting.iter().map(|(_, e)| (*e).clone()).collect();
-    match edits::locate(&unix_text, &pending) {
-        Ok(changes) => {
-            let indexes: Vec<usize> = changes.iter().map(|c| waiting[c.edit].0).collect();
-            let after_unix = edits::apply(&unix_text, &changes);
-            Ok(LocatedProposal {
-                changes,
-                indexes,
-                bom,
-                crlf,
-                unix_text,
-                after_unix,
-            })
-        }
-        Err(err) => {
-            let proposal_ix = waiting.get(err.edit).map_or(err.edit, |(ix, _)| *ix);
-            Err((err, proposal_ix))
-        }
-    }
+    let prepared = PreparedNote::new(raw_text);
+    let waiting: Vec<usize> = p.pending_edits().into_iter().map(|(ix, _)| ix).collect();
+    let (changes, indexes) = prepared.locate_waiting(&p.edits, &waiting)?;
+    let after_unix = prepared.apply_unix(&changes);
+    Ok(LocatedProposal {
+        prepared,
+        changes,
+        indexes,
+        after_unix,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,7 +283,7 @@ impl ReviewState {
         }
 
         if verdict == Verdict::Reject {
-            if let Some(text) = reason.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            if let Some(text) = reason.and_then(|s| review::store_feedback(&s, MAX_REASON_UTF16)) {
                 self.reasons.entry(id.to_owned()).or_default().insert(ix, text);
             } else if !keep || has_reason_arg {
                 if let Some(rmap) = self.reasons.get_mut(id) {
@@ -365,7 +327,7 @@ impl ReviewState {
             map.insert(ix, verdict);
         }
         if verdict == Verdict::Reject {
-            if let Some(note) = note.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            if let Some(note) = note.and_then(|s| review::store_feedback(&s, MAX_OWNER_NOTE_UTF16)) {
                 self.notes.insert(id.to_owned(), note);
             } else {
                 self.notes.remove(id);
@@ -404,12 +366,7 @@ impl ReviewState {
             })
             .map(|(c, _)| c.clone())
             .collect();
-        let after_unix = if taken.is_empty() {
-            located.unix_text.clone()
-        } else {
-            edits::apply(&located.unix_text, &taken)
-        };
-        let after_raw = restore_bom_and_eol(&after_unix, located.bom, located.crlf);
+        let after_raw = located.prepared.apply_raw(&taken);
         let verdicts: Vec<Verdict> = (0..p.edits.len())
             .map(|i| {
                 let prior = p.results.as_ref().and_then(|r| r.get(i)).map(String::as_str);
@@ -510,7 +467,6 @@ mod tests {
         let raw = "\u{feff}# Title\r\n\r\nFirst line.\r\n\r\nSecond line.\r\n";
         let located = locate_proposal(raw, &p).unwrap();
         assert_eq!(located.indexes, vec![1, 0]);
-        assert!(located.bom && located.crlf);
 
         let mut state = ReviewState::default();
         // Stage edit 1 (at index 0 in note order) as Accept, then toggle off, then Accept again.
@@ -616,13 +572,12 @@ mod tests {
         let res = review::decide(
             &store,
             &p.id,
-            Decision::Finished(&plan.verdicts),
+            Decision::Finished(&plan.verdicts, Some(&mut draft_copy)),
             Feedback {
                 reasons: Some(&reason_refs),
                 owner_note: plan.owner_note.as_deref(),
                 saved: false,
             },
-            Some(&mut draft_copy),
         )
         .unwrap();
         assert_eq!(res["status"], "accepted");
@@ -659,5 +614,48 @@ mod tests {
         assert_eq!(state.decision_for("p2", 1), Some(Verdict::Accept));
         assert_eq!(state.reason_for("p2", 0), None);
         assert_eq!(state.note_for("p2"), None);
+    }
+
+    #[test]
+    fn bom_first_line_edit_passes_plan_finish_and_decide() {
+        let dir = TestDir::new("bom-first-line");
+        let lib = dir.0.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("Plan.md");
+        let raw = "\u{feff}# Title\r\n\r\nBody line.\r\n";
+        std::fs::write(&note, raw.as_bytes()).unwrap();
+
+        let store = Store::new(dir.0.join("ai"));
+        store.ensure_folder().unwrap();
+        store
+            .write_access(&json!({"libraries": [{"name": "lib", "path": lib}]}))
+            .unwrap();
+        let created = review::propose_edit(
+            &store,
+            review::Author { client: "codex", session: Some("s1") },
+            note.to_str().unwrap(),
+            "Rename title",
+            &[Edit { old_text: "# Title".into(), new_text: "# New Title".into() }],
+            &[],
+            None,
+        )
+        .unwrap();
+        let p = Proposal::from_value(&created).unwrap();
+        let mut state = ReviewState::default();
+        let located = locate_proposal(raw, &p).unwrap();
+        state.stage_one(&p.id, &located.indexes, 0, Verdict::Accept, None, false);
+        let plan = state.plan_finish(raw, &p).unwrap();
+        let mut decide_raw = raw.to_owned();
+        let res = review::decide(
+            &store,
+            &p.id,
+            Decision::Finished(&plan.verdicts, Some(&mut decide_raw)),
+            Feedback { saved: false, ..Feedback::default() },
+        )
+        .unwrap();
+        let want = "\u{feff}# New Title\r\n\r\nBody line.\r\n";
+        assert_eq!(res["status"], "accepted");
+        assert_eq!(plan.after_raw, want);
+        assert_eq!(decide_raw, want);
     }
 }

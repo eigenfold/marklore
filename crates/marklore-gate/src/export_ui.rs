@@ -717,10 +717,11 @@ impl Shell {
             .find(|t| t.path == note_path)
             .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
             .or_else(|| {
-                marklore_core::export_multi::read_note_head_utf8(
+                marklore_core::library::read_text_head(
                     &note_path,
                     marklore_core::export_multi::PLAN_TITLE_READ_BYTES,
                 )
+                .ok()
             })
             .and_then(|text| {
                 marklore_core::treeops::leading_heading(&text)

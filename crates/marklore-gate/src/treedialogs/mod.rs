@@ -2756,8 +2756,7 @@ impl Shell {
         });
         AppliedOutcome {
             patched_count, patched_links, skipped_conflicts, recorded_move, deferred_undo,
-            failed: outcome.failed,
-            notices: outcome.notices,
+            failed: outcome.failed, unchecked: outcome.unchecked, notices: outcome.notices,
         }
     }
 
@@ -2777,15 +2776,12 @@ impl Shell {
     /// Electron's `reportMove`: files left as they were, named after the
     /// message.
     pub(crate) fn with_failed(msg: String, failed: &[String]) -> String {
-        if failed.is_empty() {
-            msg
-        } else {
-            format!(
-                "{msg}{}{}",
-                t("；"),
-                tf!("{count} 个文件未能更新：{names}", count => failed.len(), names => failed.join(", "))
-            )
-        }
+        if failed.is_empty() { return msg; }
+        format!("{msg}{}{}", t("；"), tf!("{count} 个文件未能更新：{names}", count => failed.len(), names => failed.join(", ")))
+    }
+    pub(crate) fn with_unchecked(msg: String, unchecked: &[String]) -> String {
+        if unchecked.is_empty() { return msg; }
+        format!("{msg}{}{}", t("；"), tf!("{count} 个文件无法读取，未检查链接：{names}", count => unchecked.len(), names => unchecked.join(", ")))
     }
 
     pub(in crate::treedialogs) fn open_rename_ask_links(

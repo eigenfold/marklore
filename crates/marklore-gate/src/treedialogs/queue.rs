@@ -353,7 +353,7 @@ fn read_outcome_reloads(
             return None;
         }
         let path = if next == old.as_ref() { original } else { PathBuf::from(next) };
-        let text = std::fs::read_to_string(&path).ok()?;
+        let text = marklore_core::library::read_text_capped(&path).ok()?;
         Some((id, (path, text)))
     }).collect()
 }
@@ -652,8 +652,7 @@ pub(crate) struct AppliedOutcome {
     pub skipped_conflicts: usize,
     pub recorded_move: bool,
     pub deferred_undo: Option<DeferredUndo>,
-    pub(super) failed: Vec<String>,
-    pub(super) notices: Vec<String>,
+    pub(super) failed: Vec<String>, pub(super) unchecked: Vec<String>, pub(super) notices: Vec<String>,
 }
 
 impl AppliedOutcome {
@@ -672,7 +671,7 @@ impl AppliedOutcome {
     }
 
     fn report(&self, message: String) -> String {
-        let mut msg = Shell::with_failed(message, &self.failed);
+        let mut msg = Shell::with_unchecked(Shell::with_failed(message, &self.failed), &self.unchecked);
         for notice in &self.notices {
             msg.push_str(t("；"));
             msg.push_str(notice);
@@ -1096,7 +1095,7 @@ pub(crate) fn note_has_subpages_capped(
     let key = treeops::path_key(&idx_path.to_string_lossy());
     let text = if let Some(draft) = open_drafts.get(&key) {
         draft.clone()
-    } else if let Some(head) = marklore_core::export_multi::read_note_head_utf8(&idx_path, TREE_MENU_READ_CAP) {
+    } else if let Some(head) = marklore_core::library::read_text_head(&idx_path, TREE_MENU_READ_CAP).ok() {
         head
     } else {
         return false;
@@ -1117,7 +1116,7 @@ pub(crate) fn probe_tree_menu_target_capped(
     open_drafts: &std::collections::HashMap<String, String>,
 ) -> TreeMenuProbeResult {
     let heading = if !target.is_dir && !target.is_index && need_heading {
-        marklore_core::export_multi::read_note_head_utf8(&target.path, TREE_MENU_READ_CAP)
+        marklore_core::library::read_text_head(&target.path, TREE_MENU_READ_CAP).ok()
             .as_deref()
             .and_then(treeops::leading_heading)
             .map(|lh| lh.raw)
@@ -1139,7 +1138,7 @@ pub(crate) fn probe_tree_menu_target_capped(
             let idx_text = if let Some(draft) = open_drafts.get(&key) {
                 Some(draft.clone())
             } else {
-                marklore_core::export_multi::read_note_head_utf8(idx_p, TREE_MENU_READ_CAP)
+                marklore_core::library::read_text_head(idx_p, TREE_MENU_READ_CAP).ok()
             };
             idx_text.map_or(0, |t| treeops::missing_index_entries(&target.path, idx_p, &t).len())
         } else {
@@ -1309,7 +1308,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             (moved || total > 0).then(|| updated(total))
         }
     }
-    .or_else(|| (conflicts > 0 || !applied.failed.is_empty() || !applied.notices.is_empty()).then(|| updated(0)));
+    .or_else(|| (conflicts > 0 || !applied.failed.is_empty() || !applied.unchecked.is_empty() || !applied.notices.is_empty()).then(|| updated(0)));
     let full = msg.map(|m| applied.report(m));
     show_rename_toast(this_shell, full, recovery_msg, ai_err, recorded_move, cx);
     applied.deferred_undo
@@ -2392,7 +2391,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         let idx_key = treeops::path_key(&index_file.to_string_lossy());
                         let index_text = match drafts.get(&idx_key).cloned() {
                             Some(t) => t,
-                            None => treeops::read_tree_text(&index_file)?,
+                            None => marklore_core::library::read_text_capped(&index_file).map_err(|e| e.to_string())?,
                         };
                         let issues =
                             treeops::missing_index_entries(&folder, &index_file, &index_text);
@@ -2616,9 +2615,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         let Some(write) = written else {
                             return refused.map_or(Ok(BacklinkRepairOutcome::Unchanged), Err);
                         };
-                        let disk_text = std::fs::read_to_string(&note_path).ok();
+                        let disk_text = marklore_core::library::read_text_capped(&note_path).ok();
                         let before_text = repair_base(
-                            std::fs::read_to_string(&write.backup).ok(),
+                            marklore_core::library::read_text_capped(&write.backup).ok(),
                             &write.after,
                             disk_text.as_deref(),
                         );

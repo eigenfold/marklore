@@ -33,12 +33,14 @@ pub(super) fn prepare_move_link_rewrites(
     drafts: &HashMap<String, String>,
     draft_map: &mut HashMap<String, (PathBuf, String, String)>,
     disk_writes: &mut Vec<PreparedDiskWrite>,
+    unchecked: &mut Vec<String>,
 ) -> Result<HashSet<String>, String> {
-    prepare_link_rewrites(&mut Listings::default(), all_notes, moves_str, twins, drafts, draft_map, disk_writes)
+    prepare_link_rewrites(&mut Listings::default(), all_notes, moves_str, twins, drafts, draft_map, disk_writes, unchecked)
 }
 
 /// Plans the new links of `all_notes` after `moves_str`: of a draft in
 /// `draft_map`, of a saved note in `disk_writes`. Gives the drafts changed.
+#[allow(clippy::too_many_arguments)]
 fn prepare_link_rewrites(
     folders: &mut Listings,
     all_notes: Vec<PathBuf>,
@@ -47,6 +49,7 @@ fn prepare_link_rewrites(
     drafts: &HashMap<String, String>,
     draft_map: &mut HashMap<String, (PathBuf, String, String)>,
     disk_writes: &mut Vec<PreparedDiskWrite>,
+    unchecked: &mut Vec<String>,
 ) -> Result<HashSet<String>, String> {
     let mut rewritten_drafts = HashSet::new();
     for note in all_notes {
@@ -70,7 +73,7 @@ fn prepare_link_rewrites(
                 }
             }
         } else {
-            upsert_disk_write(folders, disk_writes, &note, now_path, None, true, |t| {
+            upsert_disk_write(folders, disk_writes, &note, now_path, None, true, unchecked, |t| {
                 let res = rewrite_links(t, &now_str, &orig_str, moves_str, twins, &[]);
                 (res.count > 0).then_some(res.text)
             })?;
@@ -545,7 +548,7 @@ fn plan_move_inner(
 
     let index_text = find_index_file(&from_dir).and_then(|p| {
         let key = path_key(&p.to_string_lossy());
-        drafts.get(&key).cloned().or_else(|| fs::read_to_string(p).ok())
+        drafts.get(&key).cloned().or_else(|| library::read_text_capped(&p).ok())
     });
     let tree = index_text
         .as_deref()
@@ -662,16 +665,18 @@ pub(super) fn upsert_prepared_disk_write(
     now_path: PathBuf,
     required_id: Option<&FileIdentity>,
     counts_as_link_rewrite: bool,
+    unchecked: &mut Vec<String>,
     transform: impl FnOnce(&str) -> Option<String>,
 ) -> Result<(), String> {
     let folders = &mut Listings::default();
-    upsert_disk_write(folders, disk_writes, orig_path, now_path, required_id, counts_as_link_rewrite, transform)
+    upsert_disk_write(folders, disk_writes, orig_path, now_path, required_id, counts_as_link_rewrite, unchecked, transform)
 }
 
 /// Plans the write of `orig_path` that `transform` makes, on top of the one
 /// already planned for it. `transform` gets the text with its own line ends:
 /// one that does not keep them itself goes through `change_lines`. `folders`
 /// is the operation's listing, made before it moves anything.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn upsert_disk_write(
     folders: &mut Listings,
     disk_writes: &mut Vec<PreparedDiskWrite>,
@@ -679,6 +684,7 @@ pub(super) fn upsert_disk_write(
     now_path: PathBuf,
     required_id: Option<&FileIdentity>,
     counts_as_link_rewrite: bool,
+    unchecked: &mut Vec<String>,
     transform: impl FnOnce(&str) -> Option<String>,
 ) -> Result<(), String> {
     if let Some(existing) = disk_writes
@@ -690,11 +696,14 @@ pub(super) fn upsert_disk_write(
         {
             return Err(t("源文件已被修改或替换，请重试").to_string());
         }
-        if let Ok((raw_text, bom)) = decode_tree_text(&existing.after_bytes)
-            && let Some(final_text) = transform(&raw_text).filter(|updated| *updated != raw_text)
-        {
-            existing.after_bytes = encode_tree_text(bom, &final_text);
-            existing.counts_as_link_rewrite |= counts_as_link_rewrite;
+        match library::decode_note_str(&existing.after_bytes) {
+            Ok(raw_text) => {
+                if let Some(final_text) = transform(raw_text).filter(|updated| updated != raw_text) {
+                    existing.after_bytes = final_text.into_bytes();
+                    existing.counts_as_link_rewrite |= counts_as_link_rewrite;
+                }
+            }
+            Err(_) => push_unchecked(unchecked, orig_path),
         }
         existing.now_path = now_path;
         if !may_hold_through_batch(&existing.orig_path, &existing.now_path)
@@ -719,6 +728,8 @@ pub(super) fn upsert_disk_write(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.to_string()),
                 }
+            } else if !matches!(fs::symlink_metadata(orig_path), Err(me) if me.kind() == std::io::ErrorKind::NotFound) {
+                push_unchecked(unchecked, orig_path);
             }
             return Ok(());
         }
@@ -728,10 +739,12 @@ pub(super) fn upsert_disk_write(
     {
         return Err(t("源文件已被修改或替换，请重试").to_string());
     }
-    if let Ok((raw_text, bom)) = decode_tree_text(&before_bytes)
-        && let Some(final_text) = transform(&raw_text)
-    {
-        let after_bytes = encode_tree_text(bom, &final_text);
+    let Ok(raw_text) = library::decode_note_str(&before_bytes) else {
+        push_unchecked(unchecked, orig_path);
+        return Ok(());
+    };
+    if let Some(final_text) = transform(raw_text) {
+        let after_bytes = final_text.into_bytes();
         if after_bytes != before_bytes {
             let held = held_for_batch(disk_writes, orig_path, &now_path, held);
             disk_writes.push(PreparedDiskWrite {
@@ -846,6 +859,7 @@ pub(super) fn execute_library_move_inner(
     };
 
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
+    let mut unchecked: Vec<String> = Vec::new();
     if let Some(from_idx) = &from_idx_opt {
         let from_key = path_key(&from_idx.to_string_lossy());
         if let Some(dtext) = drafts.get(&from_key) {
@@ -860,6 +874,7 @@ pub(super) fn execute_library_move_inner(
                 from_idx.clone(),
                 None,
                 false,
+                &mut unchecked,
                 &apply_remove,
             )?;
         }
@@ -878,14 +893,16 @@ pub(super) fn execute_library_move_inner(
                 to_idx.clone(),
                 None,
                 false,
+                &mut unchecked,
                 &apply_insert,
             )?;
         }
     }
 
     let rewritten_drafts = prepare_link_rewrites(
-        &mut folders, all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes,
+        &mut folders, all_notes, &moves_str, &twins, drafts, &mut draft_map, &mut disk_writes, &mut unchecked,
     )?;
+    unchecked.sort_by(|a, b| library::name_order(a, b));
     let mut draft_patches = finalize_draft_patches(draft_map);
     for patch in &mut draft_patches {
         // Adding or removing an index entry also changes destinations, but rewrites no reference.
@@ -956,6 +973,7 @@ pub(super) fn execute_library_move_inner(
         undo,
         notices,
         failed: applied.failed,
+        unchecked,
     })
 }
 
@@ -1594,6 +1612,7 @@ pub(super) fn undo_last_move_with_replacer(
             undo: None,
             notices,
             failed: Vec::new(),
+            unchecked: Vec::new(),
         },
         skipped_names,
     ))
