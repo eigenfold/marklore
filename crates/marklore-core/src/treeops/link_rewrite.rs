@@ -29,7 +29,7 @@ pub fn is_under(p: &str, folder: &str) -> bool {
 /// about: its names by their lowercase. An operation makes one before it
 /// moves anything and hands it on, so that it asks about one state of the disk.
 #[derive(Default)]
-pub(super) struct Listings(HashMap<PathBuf, HashMap<String, Vec<OsString>>>);
+pub(crate) struct Listings(HashMap<PathBuf, HashMap<String, Vec<OsString>>>);
 
 #[cfg(test)]
 thread_local! {

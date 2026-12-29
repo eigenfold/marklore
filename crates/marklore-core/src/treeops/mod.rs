@@ -88,9 +88,8 @@ use fs_io::{
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
     edit_index_text, find_index_for_rewrite, find_index_in, rename_in_index_for_kind,
-    splice_byte_edits,
 };
-use link_rewrite::{Listings, change_lines, dir_of, is_index_path, same_entry};
+use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{
     apply_prepared_disk_writes, build_draft_undos, draft_undos_in, drift_error,
     finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,

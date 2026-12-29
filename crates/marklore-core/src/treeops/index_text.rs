@@ -261,7 +261,7 @@ pub fn remove_entries_to(text: &str, index_file: &str, target: &str) -> Option<S
 
 /// `text` with the `(from, to, insert)` edits, sorted by `from`, applied;
 /// None when two of them overlap.
-pub(super) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
+pub(crate) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut at = 0usize;
     for (from, to, insert) in edits {

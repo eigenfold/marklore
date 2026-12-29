@@ -167,12 +167,13 @@ mod suite {
     }
 
     #[test]
-    fn overlapping_link_edits_leave_the_note() {
-        // The angle destination of `[x]` holds an `<a href>` that resolves to the same note.
+    fn a_tag_in_an_angle_destination_is_one_address_and_overlapping_edits_are_refused() {
+        // CommonMark reads all of `<…>` after `](` as the address: no tag stands in it.
         let note = "[repair](lost.md) and [x](<a href=\"prefix/../lost.md#frag\">)\n";
         let moves = vec![("C:\\lib\\lost.md".to_string(), "C:\\lib\\sub\\lost.md".to_string())];
         let res = rewrite_links(note, "C:\\lib\\hub.md", "C:\\lib\\hub.md", &moves, &no_twins(), &[]);
-        assert_eq!(res, RewriteResult { text: note.to_string(), count: 0 });
+        let text = "[repair](sub/lost.md) and [x](<sub/lost.md#frag\">)\n".to_string();
+        assert_eq!(res, RewriteResult { text, count: 2 });
         assert_eq!(splice_byte_edits("abcdef", vec![(1, 4, "X".into()), (3, 5, "Y".into())]), None);
         assert_eq!(splice_byte_edits("abcdef", vec![(1, 3, "X".into()), (3, 5, "Y".into())]).as_deref(), Some("aXYf"));
     }
