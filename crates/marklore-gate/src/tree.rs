@@ -160,10 +160,7 @@ impl FolderRows {
                 match std::fs::read_to_string(&index_path) {
                     Ok(text) => {
                         let heading = treeops::leading_heading(&text).map(|h| h.title);
-                        let listed = treeops::parse_index(&text).entries.iter()
-                            .filter_map(|entry| treeops::child_name(&entry.href))
-                            .map(|name| name.to_lowercase())
-                            .collect();
+                        let listed = library::listed_names(&text);
                         own_links = library::index_links(folder, &index_path, &text);
                         (Some(listed), heading)
                     }
@@ -201,9 +198,7 @@ impl FolderRows {
     }
 
     fn is_unlisted(&self, entry: &Entry) -> bool {
-        self.listed.as_ref().is_some_and(|names| {
-            !treeops::is_index_name(&entry.name) && !names.contains(&entry.name.to_lowercase())
-        })
+        self.listed.as_ref().is_some_and(|names| library::left_out(names, entry))
     }
 }
 

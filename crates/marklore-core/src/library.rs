@@ -846,6 +846,19 @@ pub fn order_entries(entries: &mut Vec<Entry>, index: Option<(&str, &str)>) {
     entries.extend(slots.into_iter().flatten());
 }
 
+/// The names in a folder that its index `text` lists.
+pub fn listed_names(text: &str) -> HashSet<String> {
+    crate::treeops::parse_index(text).entries.iter()
+        .filter_map(|entry| crate::treeops::child_name(&entry.href))
+        .map(|name| name.to_lowercase())
+        .collect()
+}
+
+/// Whether the index that lists `names` leaves out `entry`, whose row then waits under "not in the contents".
+pub fn left_out(names: &HashSet<String>, entry: &Entry) -> bool {
+    !crate::treeops::is_index_name(&entry.name) && !names.contains(&entry.name.to_lowercase())
+}
+
 /// Lightweight page count for a closed subfolder without reading child notes:
 /// reads the subfolder's index file if present, otherwise counts note/folder items.
 pub fn folder_page_count(folder: &Path) -> Option<usize> {

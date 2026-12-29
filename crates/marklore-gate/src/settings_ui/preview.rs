@@ -65,8 +65,6 @@ pub(super) struct SettingsPicture {
     page: PageId,
     target: ReadingPreviewTarget,
     #[cfg(all(test, feature = "shot"))]
-    show_image_table: bool,
-    #[cfg(all(test, feature = "shot"))]
     draws: usize,
 }
 
@@ -78,8 +76,6 @@ impl SettingsPicture {
             style,
             page,
             target: ReadingPreviewTarget::default(),
-            #[cfg(all(test, feature = "shot"))]
-            show_image_table: false,
             #[cfg(all(test, feature = "shot"))]
             draws: 0,
         }
@@ -93,27 +89,12 @@ impl SettingsPicture {
 
     pub(super) fn show_text(&mut self, cx: &mut Context<Self>) {
         self.target = ReadingPreviewTarget::default();
-        #[cfg(all(test, feature = "shot"))]
-        {
-            self.show_image_table = false;
-        }
         cx.notify();
     }
 
     /// The settings changed, in a note's layout by `change`: shows what that acts on.
     pub(super) fn show_change(&mut self, change: LayoutChange, cx: &mut Context<Self>) {
         self.target = ReadingPreviewTarget::for_change(change).unwrap_or(self.target);
-        #[cfg(all(test, feature = "shot"))]
-        {
-            self.show_image_table = false;
-        }
-        cx.notify();
-    }
-
-    #[cfg(all(test, feature = "shot"))]
-    pub(super) fn show_image_table_for_test(&mut self, cx: &mut Context<Self>) {
-        self.target = ReadingPreviewTarget::Table;
-        self.show_image_table = true;
         cx.notify();
     }
 
@@ -134,10 +115,6 @@ impl Render for SettingsPicture {
         let painted = self.images.clone();
         let style = self.style.clone();
         let (page, target) = (self.page, self.target);
-        #[cfg(all(test, feature = "shot"))]
-        let show_image_table = self.show_image_table;
-        #[cfg(not(all(test, feature = "shot")))]
-        let show_image_table = false;
         div()
             .relative()
             .w_full()
@@ -159,7 +136,7 @@ impl Render for SettingsPicture {
                     let virtual_w = column_width_virtual_w(&narrow);
                     render_scaled_window(&sample, &narrow, &style, &images, pic_w, virtual_w, window, cx)
                 } else {
-                    render_corner(&sample, target, show_image_table, &style, &images, pic_w, window)
+                    render_corner(&sample, target, &style, &images, pic_w, window)
                 }
             }))
             .child(
@@ -317,62 +294,51 @@ fn ordered_folder_entries(folder: &FolderInput) -> Vec<marklore_core::library::E
         .zip(folder.index_text.as_deref())
         .filter(|(name, _)| entries.iter().any(|e| e.name.eq_ignore_ascii_case(name)));
     marklore_core::library::order_entries(&mut entries, index);
+    if let Some((_, text)) = index {
+        let listed = marklore_core::library::listed_names(text);
+        entries.retain(|entry| !marklore_core::library::left_out(&listed, entry));
+    }
     entries
 }
 
+/// The rows of `folders[0]` from `depth` on; the next of `folders` stands open among them.
+fn push_folder_rows(rows: &mut Vec<TreeRowSample>, folders: &[FolderInput], depth: usize, active_note: &Path) {
+    let Some((folder, inner)) = folders.split_first() else {
+        return;
+    };
+    let entries = ordered_folder_entries(folder);
+    for (ix, entry) in entries.iter().enumerate() {
+        if !entry.directory && marklore_core::treeops::is_index_name(&entry.name) {
+            continue;
+        }
+        let next_depth = entries.get(ix + 1).map(|next| next.depth);
+        let has_pages = !entry.directory && crate::indexrow::has_pages(entry.depth, next_depth);
+        let shown_open = entry.directory
+            && inner.first().is_some_and(|next| marklore_core::backlinks::same_path(&entry.path, &next.path));
+        rows.push(TreeRowSample {
+            depth: depth + entry.depth,
+            label: entry.label.clone(),
+            directory: entry.directory,
+            open: crate::indexrow::entry_expandable(entry.directory, has_pages)
+                .then_some(!entry.directory || shown_open),
+            active: marklore_core::backlinks::same_path(&entry.path, active_note),
+        });
+        if shown_open {
+            push_folder_rows(rows, inner, depth + entry.depth + 1, active_note);
+        }
+    }
+}
+
 fn build_tree_rows(chain: &[FolderInput; 2], active_note: &Path) -> Vec<TreeRowSample> {
-    let title_of = |folder: &FolderInput| folder.title.clone().unwrap_or_else(|| folder.name.clone());
-    let root_entries = ordered_folder_entries(&chain[0]);
-    let folder_entries = ordered_folder_entries(&chain[1]);
-    let mut tree_rows = vec![TreeRowSample {
+    let mut rows = vec![TreeRowSample {
         depth: 0,
-        label: title_of(&chain[0]),
+        label: chain[0].title.clone().unwrap_or_else(|| chain[0].name.clone()),
         directory: true,
         open: Some(true),
         active: false,
     }];
-    let push_entries = |out: &mut Vec<TreeRowSample>,
-                        entries: &[marklore_core::library::Entry],
-                        base_depth: usize,
-                        expanded_folder: Option<&Path>| {
-        for (ix, entry) in entries.iter().enumerate() {
-            if !entry.directory && marklore_core::treeops::is_index_name(&entry.name) {
-                continue;
-            }
-            let next_depth = entries.get(ix + 1).map(|next| next.depth);
-            let has_pages = !entry.directory && crate::indexrow::has_pages(entry.depth, next_depth);
-            let is_active_folder = entry.directory
-                && expanded_folder.is_some_and(|p| marklore_core::backlinks::same_path(&entry.path, p));
-            let open = crate::indexrow::entry_expandable(entry.directory, has_pages)
-                .then_some(!entry.directory || is_active_folder);
-            out.push(TreeRowSample {
-                depth: base_depth + entry.depth,
-                label: entry.label.clone(),
-                directory: entry.directory,
-                open,
-                active: marklore_core::backlinks::same_path(&entry.path, active_note),
-            });
-            if is_active_folder {
-                for (cix, child) in folder_entries.iter().enumerate() {
-                    if !child.directory && marklore_core::treeops::is_index_name(&child.name) {
-                        continue;
-                    }
-                    let cnext = folder_entries.get(cix + 1).map(|next| next.depth);
-                    let chas_pages = !child.directory && crate::indexrow::has_pages(child.depth, cnext);
-                    out.push(TreeRowSample {
-                        depth: base_depth + entry.depth + 1 + child.depth,
-                        label: child.label.clone(),
-                        directory: child.directory,
-                        open: crate::indexrow::entry_expandable(child.directory, chas_pages)
-                            .then_some(!child.directory),
-                        active: marklore_core::backlinks::same_path(&child.path, active_note),
-                    });
-                }
-            }
-        }
-    };
-    push_entries(&mut tree_rows, &root_entries, 1, Some(&chain[1].path));
-    tree_rows
+    push_folder_rows(&mut rows, chain, 1, active_note);
+    rows
 }
 
 fn build_outlines(
@@ -1134,7 +1100,6 @@ fn render_scaled_window(
 fn render_corner(
     sample: &PreviewSample,
     target: ReadingPreviewTarget,
-    show_image_table: bool,
     style: &TextStyle,
     images: &Entity<ImageStore>,
     pic_w: f32,
@@ -1142,10 +1107,7 @@ fn render_corner(
 ) -> AnyElement {
     let p = crate::theme::palette();
     let col_w = (pic_w - 2.0 * space::S4).max(layout::NOTE_MIN_COL_W);
-    let body = if show_image_table {
-        let indices: Vec<usize> = sample.image_table_ix.into_iter().collect();
-        render_note_blocks(sample, &indices, style, images, col_w, window)
-    } else if target == ReadingPreviewTarget::Table {
+    let body = if target == ReadingPreviewTarget::Table {
         render_blocks(
             &sample.width_table_doc,
             &sample.width_table_footnotes,
@@ -1395,6 +1357,7 @@ mod tests {
             assert_eq!(parent.label, folder_title);
             assert_eq!(rows[at + 1].depth, rows[at].depth + 1);
             assert!(rows.iter().any(|r| r.depth == 2 && r.open.is_none()), "a note without pages has no arrow");
+            assert!(rows.iter().all(|r| r.label != "assets"), "the index does not list the folder of the pictures");
 
             // The path line: one library, other folders beside this one, other notes beside this one.
             let data = sample.breadcrumb.as_ref().expect("a path line");
@@ -1475,6 +1438,14 @@ mod tests {
                         path: active_note.clone(),
                         directory: false,
                         title: Some("Real Target".into()),
+                        index_name: None,
+                        index_text: None,
+                    },
+                    ChildInput {
+                        name: "loose.md".into(),
+                        path: dir2.join("loose.md"),
+                        directory: false,
+                        title: Some("Not Listed".into()),
                         index_name: None,
                         index_text: None,
                     },
@@ -2134,16 +2105,11 @@ mod tests {
                         }
                     });
                 };
+                // The smallest text leaves room for the pictures below the heading.
                 open(&shell, PageId::Reading, vcx);
-                change(&shell, vcx, |s| {
-                    s.body_size = 12;
-                    s.table_style = TableStyle::Grid;
-                });
-                vcx.update(|_, cx| {
-                    picture(&shell, cx).update(cx, |pic, cx| pic.show_image_table_for_test(cx));
-                });
-                settle(vcx);
+                change(&shell, vcx, |s| s.body_size = BODY_SIZE_MIN);
                 check(1.0, bounds("settings-preview-corner", vcx), vcx);
+                change(&shell, vcx, |s| s.body_size = 12);
                 select(&shell, PageId::Appearance, vcx);
                 let preview_b = bounds("settings-preview", vcx);
                 check(f32::from(preview_b.size.width) / layout::SIDEBAR_BREAK_WIDE, preview_b, vcx);
