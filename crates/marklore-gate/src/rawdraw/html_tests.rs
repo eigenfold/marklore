@@ -956,6 +956,8 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
     // refresh_find must not cancel a queued AI mark reveal.
     vcx.update(|w, cx| {
         ed.update(cx, |e, cx| {
+            // Opening the search goes to its current hit, so the mark is asked for after that.
+            e.open_find(w, cx);
             let far = TextPath::top(51);
             e.ai_marks.spans.insert(far.clone(), vec![crate::aimarks::Span {
                 id: "m-keep".into(),
@@ -964,7 +966,6 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
             }]);
             e.reveal_ai_mark_by_id("m-keep".into(), far, 0..10, false, w, cx);
             assert!(e.has_pending_reveal());
-            e.open_find(w, cx);
             e.find_input.update(cx, |inp, cx| inp.set_text("Spacer", cx));
             e.refresh_find(true, cx);
             assert!(e.has_pending_reveal(), "refresh_find must keep pending AI mark reveal");
