@@ -460,7 +460,7 @@ impl UndoBatch {
         if move_ids.len() < moves.len() {
             move_ids.resize(moves.len(), None);
         }
-        for (idx, (from, to)) in next.moves.into_iter().enumerate() {
+        for (idx, (from, to)) in next.moves.iter().cloned().enumerate() {
             let next_id = next.move_ids.get(idx).cloned().flatten();
             if let Some(pos) = moves.iter().position(|(_, prev_to)| same_path_ci(prev_to, &from)) {
                 if moves[pos].0 == to {
