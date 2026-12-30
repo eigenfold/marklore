@@ -38,7 +38,6 @@ pub(crate) struct AnchorPrompt {
     pub label: String,
     pub placement: AnchorPlacement,
     pub taken: HashSet<String>,
-    pub note_text: String,
 }
 
 #[cfg(feature = "shot")]
@@ -250,10 +249,9 @@ impl Editor {
             return;
         }
         let taken = collect_taken_anchor_ids(&self.doc);
-        let note_text = self.note_text();
-        let suggested = suggest_anchor_id(&spot.label, &taken, &note_text);
+        let suggested = suggest_anchor_id(&spot.label, &taken);
         self.open_anchor_dialog(
-            AnchorPrompt { label: spot.label, placement, taken, note_text },
+            AnchorPrompt { label: spot.label, placement, taken },
             &suggested,
             window,
             cx,

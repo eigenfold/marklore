@@ -166,6 +166,9 @@ impl BlockHost for RawHost<'_> {
     fn footnotes(&self) -> Option<&Arc<FootnoteIndex>> {
         self.around.footnotes()
     }
+    fn raw_texts(&self, path: &TextPath, kind: RawKind, source: &str) -> Rc<marklore_core::rawview::RawTexts> {
+        self.around.raw_texts(path, kind, source)
+    }
     fn is_read(&self) -> bool {
         self.around.is_read()
     }
@@ -201,12 +204,42 @@ impl BlockHost for RawHost<'_> {
         self.fold(path, fold.open, style)
     }
 
+    fn code_look(
+        &self,
+        path: &TextPath,
+        block: &marklore_core::codeblock::CodeBlock,
+        _id: Option<marklore_core::BlockId>,
+        style: &TextStyle,
+    ) -> crate::rawdraw::codetoolbar::CodeLook {
+        let raw_path = self
+            .text_at(path)
+            .map_or_else(|| path.clone(), |(number, _)| Document::raw_html_path(self.raw_path, number));
+        self.around.raw_code_look(&raw_path, block, style)
+    }
+
+    fn details_folded(&self, path: &TextPath, default_folded: bool) -> bool {
+        self.texts
+            .fold_at(self.raw_path, path)
+            .map_or(default_folded, |number| !self.doc().html_details_is_open(self.raw_path, number, !default_folded))
+    }
+
+    fn preview_peek(&self) -> Option<gpui::WeakEntity<crate::linkpreview::NotePeek>> {
+        self.around.preview_peek()
+    }
+
     fn math_id(&self, path: &TextPath) -> String {
         self.around.math_id(path)
     }
 
-    fn frontmatter(&self, _path: &TextPath, source: &str, style: &TextStyle, _window: &Window) -> AnyElement {
-        match &*cached_view(RawKind::FrontMatter, source) {
+    fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle, _window: &Window) -> AnyElement {
+        let view = if let Some((hits, doc_rev)) = self.parts.table_hits.zip(self.parts.doc_rev) {
+            let tag = kind_tag(RawKind::FrontMatter) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
+            let ref_hash = active_ref_defs_hash();
+            table::note_raw_view(hits, path, (doc_rev, tag, ref_hash), || cached_view(RawKind::FrontMatter, source))
+        } else {
+            cached_view(RawKind::FrontMatter, source)
+        };
+        match &*view {
             PreparedView::FrontMatter(keys) => render_frontmatter(*keys, style),
             _ => div().into_any_element(),
         }
@@ -226,7 +259,7 @@ impl BlockHost for RawHost<'_> {
     /// Of the parts of the block around it a block inside has a place of its
     /// own for one: where a table's rows are.
     fn raw_parts(&self, _path: &TextPath, _kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
-        RawParts { table_hits: self.parts.table_hits, ..RawParts::default() }
+        RawParts { table_hits: self.parts.table_hits, doc_rev: self.parts.doc_rev, ..RawParts::default() }
     }
 
     fn table_pins(&self, path: &TextPath) -> TablePins {

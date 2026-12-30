@@ -249,7 +249,10 @@ fn moved_copy(
         for operation in &source.paint_operations[range.clone()] {
             match operation {
                 PaintOperation::Primitive(primitive) => target.insert_primitive(
-                    crate::fast::layers::scene::translate_primitive(primitive, delta),
+                    crate::fast::layers::scene::translate_primitive(
+                        &Scene::resolved_primitive(source, primitive),
+                        delta,
+                    ),
                 ),
                 PaintOperation::StartLayer(bounds) => {
                     layers.push(*bounds);

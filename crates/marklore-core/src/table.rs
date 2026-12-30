@@ -412,7 +412,20 @@ fn split_row(line: &str) -> Vec<String> {
 /// `$..$` formulas; code spans are passed over as they are.
 pub(crate) fn math_pipes(s: &[char]) -> Vec<bool> {
     let mut guard = vec![false; s.len()];
-    let find = |from: usize, pat: &[char]| (from..s.len()).find(|&j| s[j..].starts_with(pat));
+    // Once no `closer` stands after a place, none does after a later one.
+    const TICK: usize = 0;
+    const PAREN: usize = 1;
+    const DOLLAR: usize = 2;
+    const CLOSERS: [&[char]; 3] = [&['`'], &['\\', ')'], &['$']];
+    let mut gone = [false; 3];
+    let mut find = |closer: usize, from: usize| {
+        if gone[closer] {
+            return None;
+        }
+        let at = (from..s.len()).find(|&j| s[j..].starts_with(CLOSERS[closer]));
+        gone[closer] = at.is_none();
+        at
+    };
     let mark = |from: usize, to: usize, guard: &mut Vec<bool>| {
         for k in from..to {
             if s[k] == '|' && !(k > from && s[k - 1] == '\\') {
@@ -424,13 +437,13 @@ pub(crate) fn math_pipes(s: &[char]) -> Vec<bool> {
     while i < s.len() {
         // `[^`]*` between two backticks: kept as it is.
         if s[i] == '`' {
-            if let Some(j) = find(i + 1, &['`']) {
+            if let Some(j) = find(TICK, i + 1) {
                 i = j + 1;
                 continue;
             }
         }
         if s[i..].starts_with(&['\\', '(']) {
-            if let Some(j) = find(i + 2, &['\\', ')']) {
+            if let Some(j) = find(PAREN, i + 2) {
                 mark(i, j + 2, &mut guard);
                 i = j + 2;
                 continue;
@@ -438,7 +451,7 @@ pub(crate) fn math_pipes(s: &[char]) -> Vec<bool> {
         }
         if s[i..].starts_with(&['$', '$']) {
             // `\$\$[^$]+\$\$`
-            if let Some(j) = find(i + 2, &['$']).filter(|&j| j > i + 2 && s.get(j + 1) == Some(&'$')) {
+            if let Some(j) = find(DOLLAR, i + 2).filter(|&j| j > i + 2 && s.get(j + 1) == Some(&'$')) {
                 mark(i, j + 2, &mut guard);
                 i = j + 2;
                 continue;
@@ -446,7 +459,7 @@ pub(crate) fn math_pipes(s: &[char]) -> Vec<bool> {
         }
         if s[i] == '$' && !(i > 0 && s[i - 1].is_ascii_digit()) && s.get(i + 1).is_some_and(|c| !c.is_whitespace()) {
             // `(?<!\d)\$(?!\s)[^$\n]*?(?<!\s)\$`: the next dollar closes it.
-            if let Some(j) = find(i + 1, &['$']).filter(|&j| !s[j - 1].is_whitespace()) {
+            if let Some(j) = find(DOLLAR, i + 1).filter(|&j| !s[j - 1].is_whitespace()) {
                 mark(i, j + 1, &mut guard);
                 i = j + 1;
                 continue;
@@ -455,6 +468,29 @@ pub(crate) fn math_pipes(s: &[char]) -> Vec<bool> {
         i += 1;
     }
     guard
+}
+
+/// `src` with the pipes inside formulas hidden from the table rule (Electron's
+/// `folio_math_tables`), so `| $a|b$ | c |` reads as a row of two cells, and
+/// the character that stands for them. It is of the same length and not in
+/// `src`, so offsets stay; whoever reads the parsed text puts the pipes back,
+/// in code as in prose, so no line needs to be known as code here.
+pub(crate) fn mask_math_pipes(src: &str) -> Option<(String, char)> {
+    if !src.contains('|') || !(src.contains('$') || src.contains("\\(")) {
+        return None;
+    }
+    let marker = ('\u{1}'..='\u{8}').chain('\u{e}'..='\u{1f}').find(|&c| !src.contains(c))?;
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive('\n') {
+        if line.contains('|') {
+            let chars: Vec<char> = line.chars().collect();
+            let guard = math_pipes(&chars);
+            out.extend(chars.iter().zip(guard).map(|(&c, g)| if g { marker } else { c }));
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out != src).then_some((out, marker))
 }
 
 /// Column width as Electron's `textWidth` counts it.

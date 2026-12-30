@@ -19,6 +19,7 @@ path = "src/main.rs"
 shot = ["gpui_fast/test-support", "gpui_fast_platform/test-support", "marklore-core/test-support"]
 
 [dependencies]
+async-channel = "2"
 marklore-ai = { path = "../marklore-ai" }
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -30,6 +31,7 @@ marklore-math = { path = "../marklore-math" }
 ondine-compiler = { path = "../../vendor/ondine-compiler" }
 ratex-katex-fonts.workspace = true
 image = { version = "0.25.1", default-features = false }
+fast_image_resize = { version = "6", features = ["only_u8x4"] }
 flate2 = "1"
 log = "0.4"
 # L9: built on vendored gpui-fast.
@@ -43,6 +45,7 @@ icu_segmenter = "2.4.0"
 gpui_fast_windows = { package = "gpui-fast-windows", version = "=0.1.24" }
 
 [dev-dependencies]
+futures-lite = "2"
 marklore-core = { path = "../marklore-core", features = ["lang-per-thread", "test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

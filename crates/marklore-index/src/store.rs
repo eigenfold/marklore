@@ -139,8 +139,7 @@ impl Note {
     /// Whether `anchor` resolves to an explicit anchor or heading (canonical
     /// or unambiguous legacy) in this note.
     pub fn has_anchor(&self, anchor: &str) -> bool {
-        self.anchors.iter().any(|a| !a.heading_kind && a.id == anchor)
-            || self.heading_table.resolve(anchor).is_some()
+        crate::parse::has_anchor(&self.anchors, &self.heading_table, anchor)
     }
 
     /// Builds an in-memory indexed note holding its text (used by synthetic unit tests).

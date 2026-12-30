@@ -531,6 +531,7 @@ pub struct SourceView {
     /// A drag held at or past the top or bottom edge: where, and whether its next frame is asked for.
     edge_drag: Option<Point<Pixels>>,
     edge_frame: bool,
+    edge_track: crate::find::input_drag::ListEdgeTrack,
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
@@ -596,6 +597,7 @@ impl SourceView {
             press_no: 0,
             edge_drag: None,
             edge_frame: false,
+            edge_track: Default::default(),
             reveal: false,
             reveal_center: false,
             reveal_tries: 0,
@@ -646,6 +648,7 @@ impl SourceView {
     /// The note's text replaced from outside (read again from disk) without
     /// calling back into the editor.
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.end_drag();
         self.sync = None;
         self.reveal = false;
         self.reveal_center = false;
@@ -1414,7 +1417,7 @@ impl SourceView {
     fn mouse_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
             self.flush_drag(cx);
-            self.dragging = false;
+            self.end_drag();
             return;
         }
         if ev.position == self.drag_pos {
@@ -1437,7 +1440,7 @@ impl SourceView {
         }
     }
 
-    fn drag_viewport(&self) -> Bounds<Pixels> {
+    pub(crate) fn drag_viewport(&self) -> Bounds<Pixels> {
         let view = self.list.viewport_bounds();
         let top = (view.top() + self.toolbar_cover).min(view.bottom());
         Bounds::new(point(view.left(), top), size(view.size.width, (view.bottom() - top).max(px(0.0))))
@@ -1455,6 +1458,9 @@ impl SourceView {
         let held = self.dragging
             && crate::find::input_drag::edge_overshoot(ev.position.y, view.top(), view.bottom()).is_some();
         self.edge_drag = held.then_some(ev.position);
+        if !held {
+            self.edge_track.reset();
+        }
         self.edge_scroll(0.0, window, cx);
     }
 
@@ -1464,9 +1470,12 @@ impl SourceView {
     fn edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.edge_drag.filter(|_| self.dragging) else { return };
         let view = self.drag_viewport();
-        match crate::find::input_drag::step_list_edge(&self.list, view, pos.y, seconds, || {
+        let mut track = self.edge_track;
+        let res = crate::find::input_drag::step_list_edge(&self.list, view, pos.y, seconds, &mut track, || {
             self.stop_scrolling();
-        }) {
+        });
+        self.edge_track = track;
+        match res {
             crate::find::input_drag::EdgeStep::Inside | crate::find::input_drag::EdgeStep::AtEnd => {
                 self.edge_drag = None;
                 return;
@@ -1508,17 +1517,29 @@ impl SourceView {
     }
 
     /// Lets go of a held selection and its edge scroll; what is selected stays.
-    pub(crate) fn end_drag(&mut self) {
+    pub(crate) fn end_drag(&mut self) -> bool {
+        let was = self.dragging || self.pending_drag.is_some() || self.edge_drag.is_some();
         self.dragging = false;
         self.pending_drag = None;
         self.edge_drag = None;
+        self.edge_track.reset();
+        was
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_edge_drag(&self) -> bool {
+        self.edge_drag.is_some()
     }
 
     /// Keeps the selection's end at the pointer while the page glides under a
     /// drag: runs after each step of the glide (deferred, so whichever was asked
     /// for first), before that frame is drawn, and once more after the last one,
-    /// for lines drawn only then. The wheel says where the page is, so the
-    /// selection's end is not scrolled into view.
+    /// for lines drawn only then.
     fn follow_scroll(&mut self, seen: Option<ListOffset>, window: &Window, cx: &mut Context<Self>) {
         self.following_scroll = true;
         let (view, press_no) = (cx.weak_entity(), self.press_no);
@@ -1528,10 +1549,8 @@ impl SourceView {
                 let top = v.list.logical_scroll_top();
                 v.following_scroll = false;
                 if v.dragging {
-                    let reveal = v.reveal;
                     v.sync_painted(window.scale_factor());
                     v.drag_to(window.mouse_position(), cx);
-                    v.reveal = reveal;
                     if seen != Some(top) || v.smooth.is_animating() {
                         v.follow_scroll(Some(top), window, cx);
                     }
@@ -1576,12 +1595,12 @@ impl SourceView {
             #[cfg(all(windows, feature = "shot"))]
             crate::script::latency::drag_applied(cx.entity_id(), pos);
             if at != self.buf.head {
+                // The pointer says where the selection ends, so its end is not
+                // scrolled into view: a drag moves the page only from the edge.
                 let reveal = self.reveal;
                 self.buf.move_to(at, true);
                 self.moved(cx);
-                if self.edge_drag.is_some() {
-                    self.reveal = reveal;
-                }
+                self.reveal = reveal;
             }
         }
     }
@@ -2118,6 +2137,10 @@ impl Render for SourceView {
                 v.markdown_key(|b| Some(crate::editor::toolbar::markdown::footnote(b)), cx);
             }))
             .on_action(cx.listener(|v, _: &crate::editor::CloseFind, _, cx| {
+                if v.end_drag() {
+                    cx.notify();
+                    return;
+                }
                 if v.cancel_composition(cx) {
                     return;
                 }
@@ -2203,14 +2226,6 @@ impl Render for SourceView {
             .on_action(cx.listener(|v, _: &crate::ctxmenu::OpenContextMenu, w, cx| {
                 v.open_ctx_menu_at_caret(w, cx);
             }))
-            .on_scroll(cx.listener(|v, _, window, cx| {
-                let _ = v.editor.update(cx, |e, cx| {
-                    e.close_ctx_menu(false, window, cx);
-                    if e.source_pane_used() {
-                        cx.notify();
-                    }
-                });
-            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.mouse_down(ev, w, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.right_mouse_down(ev, w, cx)))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, w, cx| v.mouse_move(ev, w, cx)))
@@ -2239,6 +2254,7 @@ impl Render for SourceView {
                             }
                         });
                         let _ = ed.update(cx, |e, cx| {
+                            e.close_ctx_menu(false, window, cx);
                             if e.source_pane_used() {
                                 cx.notify();
                             }
@@ -2258,12 +2274,34 @@ impl Render for SourceView {
                                 let before = e.body_size;
                                 e.step_body_size(step, cx);
                                 if e.body_size != before {
-                                    e.dismiss_link_preview(false, cx);
-                                    e.close_ctx_menu(true, window, cx);
+                                    e.dismiss_floating_on_viewport_change(window, cx);
                                 }
                             });
                         });
                         let focus = post.read(cx).focus.clone();
+                        let esc_focus = focus.clone();
+                        let esc_src = post.downgrade();
+                        window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
+                            if phase != gpui::DispatchPhase::Capture
+                                || ev.keystroke.key != "escape"
+                                || ev.keystroke.modifiers.modified()
+                                || !esc_focus.is_focused(window)
+                            {
+                                return;
+                            }
+                            if esc_src
+                                .update(cx, |v, cx| {
+                                    let stopped = v.end_drag();
+                                    if stopped {
+                                        cx.notify();
+                                    }
+                                    stopped
+                                })
+                                .unwrap_or(false)
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
                         if focus.is_focused(window) {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
                         }

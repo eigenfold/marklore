@@ -11,11 +11,12 @@ use super::{
 };
 use crate::export_css::EXPORT_CSS;
 use crate::htmlmark::{HIGHLIGHT_COLORS, TEXT_COLORS, parse_css_color};
+use crate::htmltarget::{HtmlTarget, HtmlTargets, Spot};
 use crate::i18n::{t, t_plural, tf};
 use crate::images::{ImageSpec, parse_img_tag, parse_width};
 use crate::model::{Block, Inline, RawKind};
 use crate::properties::{PropIcon, PropKind, card_layout, format_date, kind_icon, known_property};
-use crate::rawview::decode_entities;
+use crate::rawview::{decode_entities, visit_attrs};
 
 #[path = "export_html_tokens.rs"]
 mod html_tokens;
@@ -66,62 +67,23 @@ pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bo
     if tag.is_empty() {
         return None;
     }
-    let self_close = !closing && trimmed.ends_with("/>");
-    let rest = after_slash[tag_end..].trim_end_matches('/').trim();
+    let rest = after_slash[tag_end..].trim();
+    // A slash at the end of an unquoted value belongs to the value.
+    let self_close = !closing && rest.ends_with('/') && visit_attrs(rest, |_, _| false) == Some(true);
     Some((closing, tag, rest, self_close))
 }
 
 fn sanitize_checkbox_input(rest: &str) -> Option<String> {
     let mut is_checkbox = false;
     let mut is_checked = false;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = rest[n_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut val: Option<String> = None;
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let vs = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                val = Some(decode_entities(&rest[vs..i]));
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let vs = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                val = Some(decode_entities(&rest[vs..i]));
-            }
-        }
-        if name == "type" && val.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("checkbox")) {
-            is_checkbox = true;
-        } else if name == "checked" {
+    let _ = visit_attrs(rest, |name, value| {
+        if name.eq_ignore_ascii_case("type") {
+            is_checkbox |= value.is_some_and(|v| decode_entities(v).eq_ignore_ascii_case("checkbox"));
+        } else if name.eq_ignore_ascii_case("checked") {
             is_checked = true;
         }
-    }
+        false
+    });
     if !is_checkbox {
         return None;
     }
@@ -166,7 +128,9 @@ fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -
     );
     if tag == "a" && has_link_resolver && unwrap_link {
         ctx.out_of_set_links += 1;
-        return String::new();
+        if attrs.is_empty() {
+            return String::new();
+        }
     }
     let is_void = is_void_html_tag(&tag);
     if is_void {
@@ -187,57 +151,30 @@ fn sanitize_tag_attrs_with<'r>(
 ) -> (String, bool) {
     let mut out = String::new();
     let mut details_seen_open = false;
-    let mut i = 0;
-    let bytes = attr_str.as_bytes();
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = attr_str[n_start..i].to_ascii_lowercase();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut val: Option<String> = None;
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
+    let mut target = HtmlTarget::of_tag(tag, attr_str);
+    // The address leads out of the exported set: only it is left out of an
+    // element that is jumped to; any other link is no element at all.
+    let mut unwrapped = false;
+    let is_target = target.is_some();
+    let _ = visit_attrs(attr_str, |name, value| {
+        let name = name.to_ascii_lowercase();
+        let mut val = value.map(decode_entities);
+        if name == "id" || name == "name" {
+            if let Some(id) = target.take().map(HtmlTarget::into_id) {
+                let id = id_prefix.map_or_else(|| id.clone(), |prefix| format!("{prefix}-{id}"));
+                out.push_str(&format!(r#" id="{}""#, escape_html(&id)));
             }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let vs = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                val = Some(decode_entities(&attr_str[vs..i]));
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let vs = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                val = Some(decode_entities(&attr_str[vs..i]));
-            }
+            return false;
         }
         if name.is_empty()
             || name.starts_with("on")
             || name.starts_with("data-")
             || matches!(
                 name.as_str(),
-                "srcset" | "autofocus" | "contenteditable" | "formaction" | "form" | "name"
+                "srcset" | "autofocus" | "contenteditable" | "formaction" | "form"
             )
         {
-            continue;
+            return false;
         }
         let allowed = matches!(
             name.as_str(),
@@ -247,7 +184,6 @@ fn sanitize_tag_attrs_with<'r>(
                 | "align"
                 | "color"
                 | "open"
-                | "id"
                 | "colspan"
                 | "rowspan"
                 | "scope"
@@ -273,7 +209,7 @@ fn sanitize_tag_attrs_with<'r>(
                 | "aria-sort"
         ) || (tag == "a" && matches!(name.as_str(), "href" | "rel"));
         if !allowed {
-            continue;
+            return false;
         }
         if name == "href" {
             if let Some(ref mut v) = val {
@@ -281,20 +217,13 @@ fn sanitize_tag_attrs_with<'r>(
                     match resolver(v) {
                         LinkAction::Keep(new_href) => *v = new_href,
                         LinkAction::Unwrap => {
-                            return (String::new(), true);
+                            unwrapped = true;
+                            return false;
                         }
                     }
                 }
                 if !is_safe_href(v) {
-                    continue;
-                }
-            }
-        }
-        if name == "id" {
-            if let (Some(prefix), Some(v)) = (id_prefix, val.as_mut()) {
-                let t = v.trim();
-                if !t.is_empty() {
-                    *v = format!("{prefix}-{t}");
+                    return false;
                 }
             }
         }
@@ -304,22 +233,26 @@ fn sanitize_tag_attrs_with<'r>(
                 if !norm.is_empty() {
                     out.push_str(&format!(r#" style="{}""#, escape_html(&norm)));
                 }
-                continue;
+                return false;
             }
         }
         if tag == "details" && name == "open" {
             details_seen_open = true;
-            continue;
+            return false;
         }
         match val {
             Some(v) => out.push_str(&format!(r#" {name}="{}""#, escape_html(&v))),
             None => out.push_str(&format!(r#" {name}="""#)),
         }
+        false
+    });
+    if unwrapped && !is_target {
+        return (String::new(), true);
     }
     if tag == "details" && (force_open || details_seen_open) {
         out.push_str(r#" open="""#);
     }
-    (out, false)
+    (out, unwrapped)
 }
 
 pub(super) fn is_safe_href(href: &str) -> bool {
@@ -343,55 +276,15 @@ pub(super) fn is_pdf_kept_href(href: &str) -> bool {
 }
 
 fn extract_attr_ci(tag: &str, target: &str) -> Option<String> {
-    let inner = tag.strip_prefix('<')?.strip_suffix('>')?.trim_end_matches('/');
-    let after_name = inner.split_once(char::is_whitespace)?.1;
-    let bytes = after_name.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = &after_name[n_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut val: Option<&str> = None;
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                let vs = i;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                val = Some(&after_name[vs..i]);
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                let vs = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                val = Some(&after_name[vs..i]);
-            }
-        }
+    let (_, _, rest, _) = tag_name_and_rest(tag)?;
+    let mut found = None;
+    let _ = visit_attrs(rest, |name, value| {
         if name.eq_ignore_ascii_case(target) {
-            return Some(decode_entities(val.unwrap_or("")));
+            found = Some(decode_entities(value.unwrap_or("")));
         }
-    }
-    None
+        found.is_some()
+    });
+    found
 }
 
 fn extract_href_attr(tag: &str) -> Option<String> {
@@ -491,6 +384,22 @@ pub(super) fn linkify_bare_urls(text: &str) -> String {
     out
 }
 
+/// The open tag of a link with neither `href` nor `rel`.
+fn without_address(tag: &str) -> String {
+    let mut out = String::from("<a");
+    if let Some((_, _, rest, _)) = tag_name_and_rest(tag) {
+        let _ = visit_attrs(rest, |name, value| {
+            if !name.eq_ignore_ascii_case("href") && !name.eq_ignore_ascii_case("rel") {
+                let value = decode_entities(value.unwrap_or(""));
+                out.push_str(&format!(r#" {name}="{}""#, escape_html(&value)));
+            }
+            false
+        });
+    }
+    out.push('>');
+    out
+}
+
 /// Strips `<a href="...">...</a>` wrappers for non-web/non-anchor links in
 /// raw HTML blocks and front-matter links when exporting to PDF.
 pub(crate) fn strip_pdf_local_links(html: &str) -> String {
@@ -501,8 +410,12 @@ pub(crate) fn strip_pdf_local_links(html: &str) -> String {
             let lower = part.to_ascii_lowercase();
             if lower == "<a>" || lower.starts_with("<a ") {
                 let drop = extract_href_attr(part).is_some_and(|href| !is_pdf_kept_href(&href));
-                kept_stack.push(!drop);
-                if !drop {
+                // An element that is jumped to stays, without its address.
+                let target = drop && extract_attr_ci(part, "id").is_some();
+                kept_stack.push(!drop || target);
+                if target {
+                    out.push_str(&without_address(part));
+                } else if !drop {
                     out.push_str(part);
                 }
                 continue;
@@ -773,83 +686,6 @@ fn decorate_inline_style(tag: &str, style: &str) -> String {
         parts_out.push("color: var(--folio-highlight-ink, #000000)".to_string());
     }
     parts_out.join("; ")
-}
-
-fn has_attr_ci(attrs: &str, target: &str) -> bool {
-    let bytes = attrs.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let n_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let name = &attrs[n_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut has_val = false;
-        if i < bytes.len() && bytes[i] == b'=' {
-            has_val = true;
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            } else {
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-            }
-        }
-        if has_val && name.eq_ignore_ascii_case(target) {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn is_anchor_only_inline(html: &str) -> bool {
-    let mut rest = html.trim();
-    if rest.is_empty() {
-        return false;
-    }
-    let mut count = 0usize;
-    while !rest.is_empty() {
-        let Some(after_open) = rest.strip_prefix("<a") else {
-            return false;
-        };
-        if !after_open.chars().next().is_some_and(char::is_whitespace) {
-            return false;
-        }
-        let Some(token) = HtmlTokens::new(rest).next().filter(|token| token.start == 0) else {
-            return false;
-        };
-        let attrs = &rest[2..token.end - 1];
-        if !has_attr_ci(attrs, "id") && !has_attr_ci(attrs, "name") {
-            return false;
-        }
-        let after_gt = &rest[token.end..];
-        let Some(tail) = after_gt.strip_prefix("</a>") else {
-            return false;
-        };
-        count += 1;
-        rest = tail.trim_start();
-    }
-    count > 0
 }
 
 pub(super) fn ends_with_joinable_details_opener(raw: &str) -> bool {
@@ -2872,16 +2708,24 @@ pub(crate) fn is_footnote_anchor_in_counts(ref_counts: &[usize], anchor: &str) -
 }
 
 pub(crate) fn resolve_exported_fragment(
-    authored_ids: &HashSet<String>,
+    html_targets: &HtmlTargets,
     is_footnote: impl Fn(&str) -> bool,
     table: &crate::slug::HeadingTable,
     anchor: &str,
 ) -> FragmentResolution {
-    if authored_ids.contains(anchor) || is_footnote(anchor) {
+    match html_targets.spot(table, anchor) {
+        Some(Spot::Heading(h)) => return FragmentResolution::Exact(h.id.clone()),
+        Some(Spot::Element(place)) => return FragmentResolution::Exact(place.id.clone()),
+        None => {}
+    }
+    if is_footnote(anchor) {
         return FragmentResolution::Exact(anchor.to_string());
     }
     if let Some(h) = table.resolve(anchor) {
         return FragmentResolution::Exact(h.id.clone());
+    }
+    if let Some(place) = html_targets.by_old_name(anchor) {
+        return FragmentResolution::Exact(place.id.clone());
     }
     if table.is_ambiguous_legacy(anchor) {
         return FragmentResolution::Ambiguous;
@@ -2930,6 +2774,9 @@ pub(super) fn render_columns(
 #[cfg(test)]
 mod tests {
     use super::super::{ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document};
+
+    /// How deep the notes nest that must export on a test thread's stack.
+    const DEEP: usize = 300;
 
     fn article_of(md: &str) -> String {
         let opts = ExportOptions { name: "sample.md".to_string(), ..Default::default() };
@@ -3830,21 +3677,29 @@ mod tests {
     }
 
     #[test]
-    fn deep_nesting_exports_without_stack_overflow() {
-        let n = 300;
+    fn deep_quotes_export_without_stack_overflow() {
+        let n = DEEP;
         let deep_q: String = (1..=n).map(|d| format!("{}a\n", "> ".repeat(d))).collect();
         assert_eq!(
             article_of(&deep_q),
             format!("<article>{}{}", "<blockquote>\n<p>a</p>\n".repeat(n), "</blockquote>\n".repeat(n)),
         );
+    }
 
+    #[test]
+    fn a_tag_in_deep_quotes_exports_without_stack_overflow() {
+        let n = DEEP;
         let prefix = "> ".repeat(n);
         let deep_q_tag = format!("{prefix}Hello <span\n{prefix}title=\"a\">world</span>\n");
         assert_eq!(
             article_of(&deep_q_tag),
             format!("<article>{}<p>Hello <span title=\"a\">world</span></p>\n{}", "<blockquote>\n".repeat(n), "</blockquote>\n".repeat(n)),
         );
+    }
 
+    #[test]
+    fn deep_lists_export_without_stack_overflow() {
+        let n = DEEP;
         let deep_l: String = (0..n).map(|d| format!("{}- a\n", "  ".repeat(d))).collect();
         let expected_l = format!(
             "<article>{}<ul>\n<li>a</li>\n</ul>\n{}",
@@ -3852,7 +3707,11 @@ mod tests {
             "</li>\n</ul>\n".repeat(n - 1),
         );
         assert_eq!(article_of(&deep_l), expected_l);
+    }
 
+    #[test]
+    fn deep_html_exports_without_stack_overflow() {
+        let n = DEEP;
         let deep_div = format!("{}leaf\n", "<div>".repeat(n));
         assert_eq!(article_of(&deep_div), format!("<article>{}leaf\n{}", "<div>".repeat(n), "</div>\n".repeat(n)));
 

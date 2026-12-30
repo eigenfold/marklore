@@ -556,7 +556,7 @@ impl Editor {
                 let raw = form.first.read(cx).committed_text().into_owned();
                 let res = form.anchor.as_ref().map_or_else(
                     || Err(t("这里无法加入锚点")),
-                    |a| marklore_core::ctxanchor::validate_anchor_id(&raw, &a.taken, &a.note_text),
+                    |a| marklore_core::ctxanchor::validate_anchor_id(&raw, &a.taken),
                 );
                 match res {
                     Ok(id) => {

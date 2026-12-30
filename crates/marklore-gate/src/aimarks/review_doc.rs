@@ -418,8 +418,7 @@ fn is_table_or_code(block: &Block) -> bool {
     match block {
         Block::Raw { kind: RawKind::Table, .. } => true,
         Block::Raw { kind: RawKind::Code, source, .. } => {
-            let low = source.trim_start();
-            !(low.starts_with("```mermaid") || low.starts_with("~~~mermaid"))
+            !(crate::diagram::may_be_mermaid(source) && crate::diagram::mermaid_source(source).is_some())
         }
         Block::Quote(children) | Block::Details { children, .. } => {
             children.iter().any(is_table_or_code)
@@ -3070,5 +3069,17 @@ mod tests {
         assert_eq!(marklore_core::i18n::lookup_en("待办 → 已完成"), Some("To-do → Done"));
         assert_eq!(marklore_core::i18n::lookup_en("已完成 → 待办"), Some("Done → To-do"));
         assert_eq!(marklore_core::i18n::lookup_en("任务状态变更"), Some("Task status changed"));
+    }
+
+    #[test]
+    fn is_table_or_code_reuses_diagram_rule() {
+        let upper = Block::raw("```MERMAID\ngraph TD\nA-->B\n```", RawKind::Code);
+        let tilde = Block::raw("~~~mermaid\ngraph TD\nA-->B\n~~~", RawKind::Code);
+        let other = Block::raw("```mermaidjs\nlet x = 1;\n```", RawKind::Code);
+        let rust = Block::raw("```rust\nfn main() {}\n```", RawKind::Code);
+        assert!(!is_table_or_code(&upper));
+        assert!(!is_table_or_code(&tilde));
+        assert!(is_table_or_code(&other));
+        assert!(is_table_or_code(&rust));
     }
 }

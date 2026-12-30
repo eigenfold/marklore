@@ -2500,6 +2500,70 @@ mod suite {
     }
 
     #[test]
+    fn edited_index_outlines_in_the_window() {
+        use marklore_core::index_list::{self, Place};
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/index-edits.tsv");
+        for row in table.lines().skip(1) {
+            let [before, name, action, after, parents] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("{row}") };
+            for eol in ["\n", "\r\n"] {
+                for last in ["", eol] {
+                    let page = |s: &str| s.replace('␊', eol).replace('␉', "\t") + last;
+                    let text = page(before);
+                    let scan = index_list::scan_index(&text);
+                    let at = |n| index_list::entry_of(&scan.entries, n).unwrap();
+                    let i = at(name);
+                    let edit = match action {
+                        "title" => index_list::retitle_entry(&text, i, "New"),
+                        "address" => index_list::relink_entry(&text, i, "new.md"),
+                        "remove" => index_list::remove_entry(&text, i),
+                        "insert" => index_list::insert_entry(&text, "New", "new.md", Some(i), Place::Into),
+                        "in" => index_list::indent_entry(&text, i),
+                        "out" => index_list::outdent_entry(&text, i),
+                        "after-a" => index_list::move_entry(&text, i, at("a.md"), Place::After),
+                        _ => panic!("{row}"),
+                    }.unwrap();
+                    let mut cx = TestAppContext::single();
+                    let folder = PathBuf::from("TableFolder");
+                    let (ed, vcx) = open_index(&mut cx, folder.join("SUMMARY.md"), text, view_of(&folder, Vec::new()), Mode::Edit);
+                    vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                        assert!(super::super::actions::apply_index_edit(e, edit, None, None, cx));
+                        super::super::load::sync_index_view(e, cx);
+                    }));
+                    vcx.run_until_parked();
+                    vcx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        assert_eq!(e.written_text(), page(after), "{row}");
+                        let mut levels = vec!["-"];
+                        let mut got = Vec::new();
+                        for r in entries(e) {
+                            levels.truncate(r.level);
+                            got.push(format!("{}:{}", r.title, levels[r.level - 1]));
+                            levels.push(&r.title);
+                        }
+                        assert_eq!(got.join(" "), parents, "{row}");
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_rows_stand_between_the_entries_that_own_them() {
+        let mut cx = TestAppContext::single();
+        let folder = PathBuf::from("BodyFolder");
+        let text = "- [A](a.md) tail\n  note\n  ![img](pic.png)\n  ~~~\n  cmd\n  ~~~\n  - [B](b.md)\n- [C](c.md)";
+        let (ed, vcx) = open_index(&mut cx, folder.join("SUMMARY.md"), text.into(), view_of(&folder, Vec::new()), Mode::Read);
+        let shown = vcx.update(|_, cx| {
+            ed.read(cx).index_view.as_ref().unwrap().slots.iter().filter_map(|s| match s {
+                IndexSlot::Entry(r) => Some(r.title.clone()),
+                IndexSlot::Body { text, .. } => Some(text.clone()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        });
+        assert_eq!(shown, ["A", " tail", "  note", "  ![img](pic.png)", "  ~~~", "  cmd", "  ~~~", "B", "C"]);
+    }
+
+    #[test]
     fn index_entries_table_round_trips_and_builds_expected_rows() {
         let table = include_str!("../../../marklore-core/tests/fixtures/rules/index-entries.tsv");
         for row in table.lines().skip(1) {

@@ -196,7 +196,7 @@ impl TitleEditState {
                 Submission::Held(marklore_core::i18n::t("目录正在更新，请稍后再试。")),
             RenameAction::RenameNote { folder, old_name, shown } =>
                 Submission::Rename { folder, old_name, shown, next, line: entry.line },
-            RenameAction::EditLabel => match index_list::retitle_entry(&text, at, &next) {
+            RenameAction::EditLabel => match now.retitle(at, &next) {
                 Some(edit) => Submission::Label(edit, entry.line),
                 None => Submission::Nothing,
             },

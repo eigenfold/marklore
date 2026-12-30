@@ -5,6 +5,7 @@
 //! the target without running full-document `pulldown_cmark` parsing on the first frame.
 
 use crate::backlinks::parse_line_col_anchor;
+use crate::htmltarget::visit_html_targets;
 use crate::slug::HeadingLineAnchor;
 
 /// Files smaller than 32 KiB parse quickly in full without slicing.
@@ -194,12 +195,6 @@ pub(crate) fn is_closing_fence(line: &str, ch: u8, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
-/// Checks for explicit `<a id="...">` or `name='...'` attribute matching `anchor`
-/// using the shared HTML tag/attribute reader in `rawview.rs`.
-fn line_has_explicit_anchor(line: &str, anchor: &str) -> bool {
-    crate::rawview::html_has_explicit_anchor(line, anchor)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContainerMarker {
     Quote,
@@ -338,12 +333,22 @@ fn find_raw_anchor_line(body: &str, starts: &LineStarts, anchor: &str) -> Option
             continue;
         }
 
-        // Check explicit `<a id=...>` or `<a name=...>`.
-        if row.contains('<')
-            && (line_has_explicit_anchor(row, anchor)
-                || block_id_target.is_some_and(|id| line_has_explicit_anchor(row, id)))
-        {
-            return Some(AnchorHit::Line(line_ix));
+        // An HTML jump target.
+        if row.contains('<') {
+            let mut hit = false;
+            let closed = visit_html_targets(row, |_, target| {
+                hit = target.names().any(|name| name == anchor || Some(name) == block_id_target);
+                hit
+            });
+            if hit {
+                // A tag in code is none: leave such a line to the full parse.
+                let in_code = row.contains('`') || row.starts_with("    ") || row.starts_with('\t');
+                return (!in_code).then_some(AnchorHit::Line(line_ix));
+            }
+            // So are the lines a tag or a comment goes on over.
+            if !closed {
+                return None;
+            }
         }
 
         // Headings inside columns, quotes or list items take their place in the

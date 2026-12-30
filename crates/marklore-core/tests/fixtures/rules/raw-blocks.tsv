@@ -1,0 +1,13 @@
+case	kind	nested	source	image_line	raw_html_atom	raw_html_block	local_raw	has_slots	slot_idx	slot_text	cell	folded_closed	what
+html-para	html	false	<p>Hello world</p>	false	true	true	true	true	0	Hello world	none	false	top-level HTML paragraph
+html-nested	html	true	<p>Inside quote</p>	false	true	false	false	true	0	Inside quote	none	false	nested HTML inside quote is an atom but not a top-level raw block
+html-table	html	false	<table>␊<tr><th>Head</th></tr>␊<tr><td>Cell body</td></tr>␊</table>	false	true	true	true	true	1	Cell body	1,0	false	HTML table slot maps to its table cell
+html-image	html	false	<img src="pic.png" width="200">	true	false	false	false	false	0		none	false	HTML image line is not a raw HTML atom or block
+html-image-aligned	html	false	<p align="center"><img src="pic.png" width="50%"></p>	true	false	false	false	false	0		none	false	aligned HTML image line is not a raw HTML atom or block
+html-details-summary	html	false	<details><summary>Sum</summary><p>Hidden body</p></details>	false	true	true	true	true	0	Sum	none	false	summary of closed HTML details is visible
+html-details-body-closed	html	false	<details><summary>Sum</summary><p>Hidden body</p></details>	false	true	true	true	true	1	Hidden body	none	true	body of closed HTML details is hidden
+html-details-body-open	html	false	<details open><summary>Sum</summary><p>Shown body</p></details>	false	true	true	true	true	1	Shown body	none	false	body of open HTML details is visible
+html-comment	html	false	<!-- note -->	false	true	true	true	false	0		none	false	comment-only HTML has no selectable slots
+html-fallback	html	false	<script>let x = 1;</script>	false	true	true	true	true	0	<script>let x = 1;</script>	none	false	unsupported HTML falls back to plain source slot
+footnote-def	other	false	[^1]: foot text	false	false	false	true	false	0	[^1]: foot text	none	false	footnote definition is local raw but not raw HTML
+rule	rule	false	---	false	false	false	false	false	0		none	false	thematic break is not HTML or local raw

@@ -14,9 +14,9 @@ use crate::export::{
     ExportError, FmTitleMode, FootnoteState, FormulaRenderer, FragmentResolution, HeadingEntry,
     LinkAction, MAX_EXPORT_BYTES, build_export_css, build_toc_with_title, collect_used_text,
     escape_html, is_footnote_anchor_in_counts, render_markdown_body, render_properties_card,
-    render_properties_card_with_title_mode, resolve_exported_fragment, unmask, validate_css,
-    with_export_events,
+    render_properties_card_with_title_mode, resolve_exported_fragment, validate_css,
 };
+use crate::htmltarget::HtmlTargets;
 use crate::i18n::{is_en, t, tf};
 use crate::library::link;
 use crate::linktarget::{LinkTarget, Place};
@@ -1099,15 +1099,13 @@ pub(crate) fn stage_html_folder_with_assets(
             heading_table: Some(Arc::clone(&meta.stub.heading_table)),
             body_line_base: crate::properties::front_lines(&markdown),
             note_doc: Some(doc),
-            own_authored_ids: HashSet::new(),
+            own_html_targets: HtmlTargets::default(),
             headings: Vec::new(),
             warnings: std::mem::take(&mut warnings),
             left_out_images,
             embedded_images: 0,
             unique_image_reads,
             total_html_bytes: 0,
-            seen_first_non_anchor: false,
-            single_h1: false,
             starts_with_h1: false,
             id_prefix: None,
             heading_title_level: None,
@@ -1228,15 +1226,7 @@ pub(crate) fn stage_html_folder_with_assets(
                 .iter()
                 .map(|e| e.refs.len())
                 .collect();
-            let idx_authored_ids = with_export_events(rest_src, |prep, events| {
-                let mut ids = HashSet::new();
-                for (ev, _) in events {
-                    if let pulldown_cmark::Event::Html(h) | pulldown_cmark::Event::InlineHtml(h) = ev {
-                        super::collect_authored_ids_from_html(&unmask(h, prep.marker), &mut ids);
-                    }
-                }
-                ids
-            });
+            let idx_html_targets = HtmlTargets::of(&idx_doc);
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
                 let link = LinkTarget::read(raw_href);
@@ -1247,7 +1237,7 @@ pub(crate) fn stage_html_folder_with_assets(
                     let trimmed = link.anchor.as_deref().unwrap_or_default().trim();
                     if !trimmed.is_empty()
                         && let FragmentResolution::Exact(id) = resolve_exported_fragment(
-                            &idx_authored_ids,
+                            &idx_html_targets,
                             |a| is_footnote_anchor_in_counts(&idx_fn_counts, a),
                             &idx_table,
                             trimmed,
@@ -1299,15 +1289,13 @@ pub(crate) fn stage_html_folder_with_assets(
                 heading_table: Some(Arc::clone(&idx_table)),
                 body_line_base: crate::properties::front_lines(&idx_md),
                 note_doc: Some(idx_doc),
-                own_authored_ids: HashSet::new(),
+                own_html_targets: HtmlTargets::default(),
                 headings: Vec::new(),
                 warnings: std::mem::take(&mut warnings),
                 left_out_images,
                 embedded_images: 0,
                 unique_image_reads,
                 total_html_bytes: 0,
-                seen_first_non_anchor: false,
-                single_h1: false,
                 starts_with_h1: false,
                 id_prefix: None,
                 heading_title_level: None,

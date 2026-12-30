@@ -328,7 +328,7 @@ mod outside_presses {
     }
 }
 
-fn in_note(
+pub(super) fn in_note(
     text: &str, mode: crate::modes::Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext),
 ) {
     let mut cx = gpui::TestAppContext::single();
@@ -438,8 +438,8 @@ fn block_state_follows_the_edit() {
             TextPath { block: 0, steps: vec![Step::List(0, 1), Step::List(0, 1)], cell: None }, item(1, 1)),
         ("- a1\n- b2\n- c3\n- d\n\n  ```\n  x\n  ```\n", EnterSel,
             "- a\n- 3\n- d\n\n  ```\n  x\n  ```\n", item(3, 1), item(2, 1)),
-        ("- a1\n- b2\n- c\n\n  ```\n  x\n  ```\n- c\n\n  ```\n  x\n  ```\n", PasteSel,
-            "- aZ2\n- c\n\n  ```\n  x\n  ```\n- c\n\n  ```\n  x\n  ```\n", item(3, 1), item(2, 1)),
+        ("- a1\n- c2\n\n  ```\n  x\n  ```\n- c2\n\n  ```\n  x\n  ```\n", PasteSel,
+            "- aZ2\n\n  ```\n  x\n  ```\n- c2\n\n  ```\n  x\n  ```\n", item(1, 1), item(0, 1)),
         ("- a\n\n  ```\n  x\n  ```\n- a\n\n  ```\n  x\n  ```\n", PasteList,
             "- ap1\n\n  ```\n  x\n  ```\n\n  ```\n  x\n  ```\n- p2\n- a\n\n  ```\n  x\n  ```\n", item(0, 1), item(0, 2)),
         ("- abc\n\n  ```\n  x\n  ```\n- bc\n\n  ```\n  x\n  ```\n", TwoEntersOneUndo,
@@ -647,7 +647,8 @@ fn block_state_follows_the_edit() {
         });
     }
 
-    // Native Block::Details folds changed AFTER the snapshot survive undo, redo, and reload swap.
+    // Native Block::Details folds changed AFTER the snapshot survive undo, redo, and reload swap
+    // with distinct states so a swap between the two folds cannot pass undetected.
     let details_note = "<details>\n<summary>A</summary>\n\nBody A\n\n</details>\n\n<details>\n<summary>B</summary>\n\nBody B\n\n</details>\n";
     let d_body = |b| TextPath { block: b, steps: vec![Step::Details(1)], cell: None };
     let d_sum = |b| TextPath { block: b, steps: vec![Step::Details(0)], cell: None };
@@ -657,19 +658,31 @@ fn block_state_follows_the_edit() {
             // Snapshot taken while both folds are closed.
             e.move_to(Caret { path: d_sum(0), at: 1 }, false, cx);
             e.replace_text_in_range(None, "!", w, cx);
-            // Toggle both folds AFTER the snapshot.
+            // Toggle ONLY A AFTER the snapshot so A (open) and B (closed) differ.
             e.toggle_fold(&top(0), cx);
-            e.toggle_fold(&top(1), cx);
-            assert!(!e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+            assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
             e.undo(&Undo, w, cx);
-            assert!(!e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+            assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
             e.redo(&Redo, w, cx);
-            assert!(!e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
-            // Close B after redo and verify swap moves A (open) to 1 and B (closed) to 0.
-            e.toggle_fold(&top(1), cx);
             assert!(!e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
             let swapped = "<details>\n<summary>B</summary>\n\nBody B\n\n</details>\n\n<details>\n<summary>A!</summary>\n\nBody A\n\n</details>\n";
             e.apply_document_text(swapped.into(), false, cx);
+            assert!(e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+        }));
+    });
+    // Two EQUAL native Block::Details folds with different states keep them across edit, undo, and redo.
+    let eq_fold = "<details>\n<summary>Same</summary>\n\nBody\n\n</details>\n";
+    in_note(&format!("{eq_fold}\n{eq_fold}"), Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            assert!(e.doc.is_folded_away(&d_body(0)) && e.doc.is_folded_away(&d_body(1)));
+            e.toggle_fold(&top(1), cx);
+            assert!(e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+            e.move_to(Caret { path: d_sum(0), at: 4 }, false, cx);
+            e.replace_text_in_range(None, "!", w, cx);
+            assert!(e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+            e.undo(&Undo, w, cx);
+            assert!(e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
+            e.redo(&Redo, w, cx);
             assert!(e.doc.is_folded_away(&d_body(0)) && !e.doc.is_folded_away(&d_body(1)));
         }));
     });

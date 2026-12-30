@@ -187,18 +187,12 @@ pub(crate) struct FolderInfo {
     pub(super) by_name: FolderNames,
     pub(crate) excerpts: HashMap<String, String>,
     pub(crate) asked: HashSet<String>,
-    pub(crate) statuses: HashMap<String, bool>,
+    statuses: HashMap<String, load::StatusCheckOutcome>,
     pub(crate) checking: HashSet<String>,
-    /// The folders linked deeper than a direct child (#T308), by status key:
-    /// loaded with the status checks, kept until re-checked.
-    pub(crate) linked_folders: HashMap<String, LinkedFolder>,
     /// The path each status key checks, lowercased: a change there, inside
     /// the folder or not, checks it again (#T349); the path itself, `file_only`,
-    /// the monotonic observation generation for target polling (#T358, #T368),
-    /// and whether a directory ancestor under a library root is a link.
-    pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64, bool)>,
-    /// The resolved on-disk path for each present status key, keeping disk spelling.
-    pub(crate) resolved_targets: HashMap<String, PathBuf>,
+    /// and the observation generation of its last published result.
+    status_targets: HashMap<String, (String, PathBuf, bool, u64)>,
     pub(crate) version: u64,
 }
 
@@ -227,9 +221,7 @@ impl FolderInfo {
             asked: HashSet::new(),
             statuses: HashMap::new(),
             checking: HashSet::new(),
-            linked_folders: HashMap::new(),
             status_targets: HashMap::new(),
-            resolved_targets: HashMap::new(),
             version: 0,
         }
     }
@@ -243,6 +235,25 @@ impl FolderInfo {
             removed = true;
         }
         removed
+    }
+
+    fn resolved(&self, key: &str) -> Option<&PathBuf> {
+        match &self.statuses.get(key)?.probe {
+            TargetProbe::Found { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+
+    fn linked(&self, key: &str) -> Option<&LinkedFolder> {
+        self.statuses.get(key)?.linked.as_ref()
+    }
+
+    fn present(&self, key: &str) -> Option<bool> {
+        match &self.statuses.get(key)?.probe {
+            TargetProbe::Found { .. } => Some(true),
+            TargetProbe::Missing => Some(false),
+            TargetProbe::Ambiguous => None,
+        }
     }
 
     pub(super) fn set_children(&mut self, children: Vec<FolderChild>) {
@@ -276,7 +287,8 @@ pub(crate) struct SubfolderInfo {
     pub(crate) status: LoadStatus,
     pub(crate) folder_path: PathBuf,
     pub(crate) index_path: Option<PathBuf>,
-    pub(crate) index_text: Option<String>,
+    pub(crate) index_scan: Option<std::sync::Arc<IndexScan>>,
+    live_scan: Option<std::sync::Arc<IndexScan>>,
     pub(crate) items: Vec<FolderChild>,
     pub(super) by_name: FolderNames,
     pub(crate) seeded_tree_gen: Option<u64>,
@@ -289,7 +301,8 @@ impl SubfolderInfo {
             status: LoadStatus::Loading,
             folder_path,
             index_path: None,
-            index_text: None,
+            index_scan: None,
+            live_scan: None,
             items: Vec::new(),
             by_name: FolderNames::default(),
             seeded_tree_gen: None,
@@ -438,6 +451,11 @@ pub(crate) enum IndexSlot {
         block_ix: Option<usize>,
     },
     Entry(Box<EntryRowData>),
+    Body {
+        block_ix: Option<usize>,
+        level: usize,
+        text: String,
+    },
     NewPageRow {
         level: usize,
         ancestor_rails: Vec<(usize, String)>,
@@ -463,7 +481,8 @@ impl IndexSlot {
     pub(crate) fn block_ix(&self) -> Option<usize> {
         match self {
             Self::Prose { block_ix, .. } => Some(*block_ix),
-            Self::RunHeader { block_ix, .. }
+            Self::Body { block_ix, .. }
+            | Self::RunHeader { block_ix, .. }
             | Self::RunFooter { block_ix, .. }
             | Self::NewPageRow { block_ix, .. } => *block_ix,
             Self::Entry(r) => r.block_ix,
@@ -815,9 +834,8 @@ impl IndexViewState {
             f.asked.clear();
             f.excerpts.clear();
             f.statuses.clear();
+            f.status_targets.clear();
             f.checking.clear();
-            f.linked_folders.clear();
-            f.resolved_targets.clear();
             f.version += 1;
         }
         self.excerpt_queue.clear();
@@ -851,7 +869,6 @@ impl IndexViewState {
                 info.excerpts.clear();
                 info.asked.clear();
                 info.statuses.clear();
-                info.resolved_targets.clear();
                 info.checking.clear();
                 info.version += 1;
                 self.excerpt_queue.clear();
@@ -962,7 +979,6 @@ impl IndexViewState {
                         f.excerpts.clear();
                         f.asked.clear();
                         f.statuses.clear();
-                        f.resolved_targets.clear();
                         f.checking.clear();
                         f.version += 1;
                     }
@@ -988,7 +1004,6 @@ impl IndexViewState {
                         if dir_lowers.iter().any(|d| d == &f_low) {
                             f.stale = true;
                             f.statuses.clear();
-                            f.resolved_targets.clear();
                             f.checking.clear();
                             f.version += 1;
                             root_touched = true;
@@ -997,7 +1012,6 @@ impl IndexViewState {
                             // prepared may hold the descendant's listing from before.
                             f.stale = true;
                             f.statuses.clear();
-                            f.resolved_targets.clear();
                             f.checking.clear();
                             for c in &mut f.children {
                                 if c.directory {
@@ -1163,7 +1177,7 @@ const PREP_CHANGES_MAX: usize = 1024;
 fn stale_status_keys(info: &FolderInfo, changed: Option<&[String]>) -> Vec<String> {
     info.status_targets
         .iter()
-        .filter(|(_, (t, _, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
+        .filter(|(_, (t, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
         .map(|(k, _)| k.clone())
         .collect()
 }
@@ -1307,6 +1321,43 @@ pub(super) fn strip_library_prefix(root: &Path, path: &Path) -> Option<PathBuf> 
     }
 }
 
+/// One match for the preload walk and the drawn row, including whether the
+/// containing folder has actually been listed.
+fn match_entry<'a>(
+    entry: &index_list::IndexListEntry,
+    key: &str,
+    info: Option<&'a FolderInfo>,
+    sub: Option<&'a SubfolderInfo>,
+    nested: bool,
+) -> (Option<&'a FolderChild>, bool, bool) {
+    let listing = if nested {
+        sub.filter(|s| s.status == LoadStatus::Ready).map(|s| (&s.by_name, s.items.as_slice()))
+    } else {
+        info.filter(|f| f.status == LoadStatus::Ready).map(|f| (&f.by_name, f.children.as_slice()))
+    };
+    let direct = listing.zip(entry.name.as_deref()).map(|((names, items), n)| {
+        names.resolve(n).map(|ix| &items[ix])
+    });
+    let child = direct.as_ref().and_then(|m| match m {
+        index_list::FolderMatch::One(c) => Some(*c),
+        _ => None,
+    });
+    let ambiguous = matches!(direct, Some(index_list::FolderMatch::Ambiguous))
+        || info.and_then(|f| f.statuses.get(key)).is_some_and(|o| o.probe == TargetProbe::Ambiguous);
+    let checked_missing = info.and_then(|f| f.present(key)) == Some(false);
+    let missing = entry.address.target.place == Place::Relative && !ambiguous && (
+        if explicit_folder_index_name(&entry.href).is_some() {
+            checked_missing || (listing.is_some() && entry.name.is_some() && child.is_none())
+        } else if let Some(name) = &entry.name {
+            listing.is_some() && child.is_none() && !index_list::is_attachment(name)
+        } else {
+            listing.is_some() && checked_missing
+        }
+    );
+    let folder = index_list::folder_entry(&entry.href, |_| child.is_some_and(|c| c.directory));
+    (child, missing, folder)
+}
+
 /// Three-way result of probing an index-page link target on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TargetProbe {
@@ -1317,7 +1368,7 @@ pub(crate) enum TargetProbe {
 
 /// Evaluates an index-page link target on disk using `folders`, keeping
 /// `Ambiguous` distinct from `Missing`.
-pub(super) fn probe_index_link_target_in(
+pub(crate) fn probe_index_link_target_in(
     folders: &mut treeops::Listings,
     library_root: Option<&Path>,
     path: &Path,
@@ -2322,25 +2373,18 @@ impl Editor {
     /// The paths this index page's link marks checked, with their rule,
     /// observed status, observation generation, and whether a directory
     /// ancestor under a library root is a link (#T358, #T368).
-    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, bool, u64, bool)> {
+    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, Option<bool>, u64, bool)> {
         let Some(f) = self.index_view.as_ref().filter(|_| self.is_index_view()).and_then(|ix| ix.folder.as_ref()) else {
             return Vec::new();
         };
         f.status_targets
             .iter()
-            .filter_map(|(key, (_, path, file_only, obs_gen, via_link))| {
-                f.statuses.get(key).map(|&was| {
-                    (
-                        path.clone(),
-                        crate::watch::TargetRule::IndexLink {
-                            library_root: self.library_root.clone(),
-                            file_only: *file_only,
-                        },
-                        was,
-                        *obs_gen,
-                        *via_link,
-                    )
-                })
+            .filter_map(|(key, (_, path, file_only, obs_gen))| {
+                use crate::watch::TargetRule;
+                let outcome = f.statuses.get(key)?;
+                let library_root = self.library_root.clone();
+                let rule = TargetRule::IndexLink { library_root, file_only: *file_only };
+                Some((path.clone(), rule, f.present(key), *obs_gen, outcome.via_link))
             })
             .collect()
     }

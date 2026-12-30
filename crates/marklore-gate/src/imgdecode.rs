@@ -4,11 +4,11 @@ use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
+#[cfg(test)]
+use gpui::ImageRepeat;
 use gpui::{
-    DevicePixels, ImageRepeat, ParsedSvg, Pixels, RenderImage, Size, SvgRenderer, SvgSize,
-    normalize_gif_delay,
+    DevicePixels, ParsedSvg, Pixels, RenderImage, Size, SvgRenderer, SvgSize,
 };
 use marklore_core::images::{
     DENSITY_BYTES, DataMime, ImageGrants, ImageSource, ImageWidth, LocalImageError, MAX_IMAGE_PIXELS,
@@ -18,6 +18,7 @@ use marklore_core::images::{
 
 use crate::images::raster_cache::MAX_GPU_TEXTURE_DIM;
 use crate::images::{GRANT_PATH_CHANGED, LocalImage};
+use crate::imganim::AnimBudget;
 
 #[derive(Clone)]
 pub(super) struct LoadFailure {
@@ -68,15 +69,9 @@ impl ImageMeta {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct GifAnimInfo {
-    pub delays: Arc<[Duration]>,
-    pub repeat: ImageRepeat,
-}
-
-#[derive(Clone)]
-pub(super) enum ImageContent {
-    Raster(Arc<RenderImage>, Option<GifAnimInfo>),
+pub(super) enum DecodedImage {
+    Raster(Arc<RenderImage>),
+    Animated(crate::imganim::DecodedGif),
     Svg { tree: Arc<ParsedSvg>, natural: Size<Pixels> },
 }
 
@@ -166,13 +161,17 @@ fn decode_error() -> String {
     marklore_core::i18n::t("图片解码失败，请检查文件内容或同步状态。").to_string()
 }
 
-pub(super) fn load_local(
+pub(super) async fn load_local(
     source: &LocalImage,
     grants: &ImageGrants,
     renderer: SvgRenderer,
     target: DecodeTarget,
-    decoded_budget: usize,
-) -> Result<(ImageContent, ImageMeta, u32), LoadFailure> {
+    anim_budget: Arc<AnimBudget>,
+) -> Result<(DecodedImage, ImageMeta, u32), LoadFailure> {
+    enum ReadOutcome {
+        Svg(Result<(DecodedImage, ImageMeta, u32), String>),
+        Raster(Vec<u8>),
+    }
     let info = source.info(grants).map_err(|error| LoadFailure {
         reason: image_error(error),
         path: Some(source.path.canonicalize().unwrap_or_else(|_| source.path.clone())),
@@ -188,25 +187,34 @@ pub(super) fn load_local(
     if !info.authorized {
         return Err(failure(marklore_core::i18n::t("图片位于当前授权目录之外。").into(), true));
     }
-    let file = std::fs::File::open(&info.path)
-        .map_err(|error| failure(image_error(error.into()), false))?;
-    let meta = file.metadata().map_err(|error| failure(image_error(error.into()), false))?;
-    if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
-        return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
-    }
-    if marklore_core::paths::opened_path(&file).ok().as_ref() != Some(&info.path) {
-        return Err(failure(marklore_core::i18n::t(GRANT_PATH_CHANGED).into(), false));
-    }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_LOCAL_IMAGE_BYTES + 1).read_to_end(&mut bytes)
-        .map_err(|error| failure(image_error(error.into()), false))?;
-    if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
-        return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
-    }
-    let decoded = if info.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
-        svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0))
-    } else {
-        decode_local_raster(renderer, bytes, target, decoded_budget)
+    let read_outcome = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        let file = std::fs::File::open(&info.path)
+            .map_err(|error| failure(image_error(error.into()), false))?;
+        let meta = file.metadata().map_err(|error| failure(image_error(error.into()), false))?;
+        if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
+            return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
+        }
+        if marklore_core::paths::opened_path(&file).ok().as_ref() != Some(&info.path) {
+            return Err(failure(marklore_core::i18n::t(GRANT_PATH_CHANGED).into(), false));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_LOCAL_IMAGE_BYTES + 1).read_to_end(&mut bytes)
+            .map_err(|error| failure(image_error(error.into()), false))?;
+        if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+            return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
+        }
+        if info.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("svg")) {
+            ReadOutcome::Svg(svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0)))
+        } else {
+            ReadOutcome::Raster(bytes)
+        }
+    };
+    let decoded = match read_outcome {
+        ReadOutcome::Svg(res) => res,
+        ReadOutcome::Raster(bytes) => {
+            decode_local_raster_with_budget(renderer, bytes, target, anim_budget).await
+        }
     };
     decoded.map_err(|reason| {
         // No decoder for AVIF is built in.
@@ -219,48 +227,59 @@ pub(super) fn load_local(
 }
 
 /// Decodes the picture the data URI `src` holds.
-pub(super) fn load_data(
+pub(super) async fn load_data(
     src: &str,
     renderer: &SvgRenderer,
     target: DecodeTarget,
-    decoded_budget: usize,
-) -> Result<(ImageContent, ImageMeta, u32), String> {
-    if let Some(svg) = decode_svg_data_uri(src) {
-        return svg_content(renderer, &svg?, false).map(|(content, meta)| (content, meta, 0));
-    }
-    match resolve_editor_image_source(Path::new(""), src) {
-        ImageSource::DataUri { mime, bytes } => {
-            let format = match mime {
-                DataMime::Png => image::ImageFormat::Png,
-                DataMime::Jpeg => image::ImageFormat::Jpeg,
-                DataMime::Gif => image::ImageFormat::Gif,
-                DataMime::Webp => image::ImageFormat::WebP,
-            };
-            decode_raster_bytes(format, bytes, target, decoded_budget)
+    anim_budget: Arc<AnimBudget>,
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
+    let resolved = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        if let Some(svg) = decode_svg_data_uri(src) {
+            return svg_content(renderer, &svg?, false).map(|(content, meta)| (content, meta, 0));
         }
-        ImageSource::Invalid { reason } => Err(reason.into()),
-        ImageSource::Local(_) | ImageSource::RemoteDisabled { .. } => Err(decode_error()),
-    }
+        match resolve_editor_image_source(Path::new(""), src) {
+            ImageSource::DataUri { mime, bytes } => {
+                let format = match mime {
+                    DataMime::Png => image::ImageFormat::Png,
+                    DataMime::Jpeg => image::ImageFormat::Jpeg,
+                    DataMime::Gif => image::ImageFormat::Gif,
+                    DataMime::Webp => image::ImageFormat::WebP,
+                };
+                Ok((format, bytes))
+            }
+            ImageSource::Invalid { reason } => Err(reason.into()),
+            ImageSource::Local(_) | ImageSource::RemoteDisabled { .. } => Err(decode_error()),
+        }
+    }?;
+    decode_raster_bytes(resolved.0, resolved.1, target, anim_budget).await
 }
 
 /// A shown image whose file changed, read again: what takes its place.
 pub(super) struct Reread {
-    pub image: ImageContent,
+    pub image: DecodedImage,
     pub meta: ImageMeta,
     pub max_dim: u32,
     /// The bitmaps its rows draw next, or for another size ones to show until those are drawn.
     pub bitmaps: Vec<((i32, i32), Arc<RenderImage>)>,
 }
 
-/// Compares what was read with the picture shown (`old` for one of pixels) and
-/// draws it at `sizes`. `None` when both are the same picture.
+/// Compares what was read with the picture shown (`old` for one of pixels,
+/// `old_anim_bytes` for an animated GIF) and draws it at `sizes`. `None` when both are the same picture.
 pub(super) fn reread(
     old: Option<&RenderImage>,
+    old_anim_bytes: Option<&[u8]>,
     old_meta: ImageMeta,
-    (image, meta, max_dim): (ImageContent, ImageMeta, u32),
+    (image, meta, max_dim): (DecodedImage, ImageMeta, u32),
     mut sizes: Vec<(i32, i32)>,
     renderer: &SvgRenderer,
 ) -> Option<Reread> {
+    if let DecodedImage::Animated(ref gif) = image {
+        if old_meta == meta && old_anim_bytes == Some(gif.raw_bytes.as_ref()) {
+            return None;
+        }
+        return Some(Reread { image, meta, max_dim, bitmaps: Vec::new() });
+    }
     let same_frames = |new: &RenderImage| {
         old.is_some_and(|old| {
             old.frame_count() == new.frame_count()
@@ -274,15 +293,16 @@ pub(super) fn reread(
     };
     if old_meta == meta
         && match &image {
-            ImageContent::Raster(new, _) => same_frames(new),
-            ImageContent::Svg { .. } => true,
+            DecodedImage::Raster(new) => same_frames(new),
+            DecodedImage::Animated(_) => unreachable!(),
+            DecodedImage::Svg { .. } => true,
         }
     {
         return None;
     }
     if !same_size {
         match &image {
-            ImageContent::Raster(new, _) => {
+            DecodedImage::Raster(new) => {
                 let (new, old) = (new.size(0), old.map(|old| old.size(0)));
                 if sizes.is_empty() {
                     sizes.extend(old.map(|old| (old.width.0, old.height.0)));
@@ -293,7 +313,8 @@ pub(super) fn reread(
                     *height = (*width as f32 * ratio).round().max(1.0) as i32;
                 }
             }
-            ImageContent::Svg { natural, .. } => {
+            DecodedImage::Animated(_) => unreachable!(),
+            DecodedImage::Svg { natural, .. } => {
                 for size in &mut sizes {
                     *size = svg_variant_size(*natural, gpui::size(DevicePixels(size.0), DevicePixels(size.1)));
                 }
@@ -303,8 +324,9 @@ pub(super) fn reread(
         sizes.dedup();
     }
     let draw = |(width, height): (i32, i32)| match &image {
-        ImageContent::Raster(image, _) => downsample(image, width as u32, height as u32),
-        ImageContent::Svg { tree, .. } => {
+        DecodedImage::Raster(image) => downsample(image, width as u32, height as u32),
+        DecodedImage::Animated(_) => unreachable!(),
+        DecodedImage::Svg { tree, .. } => {
             let pixels = gpui::size(DevicePixels(width), DevicePixels(height));
             renderer.render_parsed(tree, SvgSize::ExactSize(pixels)).ok()
         }
@@ -313,209 +335,105 @@ pub(super) fn reread(
     Some(Reread { image, meta, max_dim, bitmaps })
 }
 
-pub(super) fn decode_local_raster(
+#[cfg(test)]
+pub(super) async fn decode_local_raster(
     renderer: SvgRenderer,
     bytes: Vec<u8>,
     target: DecodeTarget,
     decoded_budget: usize,
-) -> Result<(ImageContent, ImageMeta, u32), String> {
-    let Ok(format) = image::guess_format(&bytes) else {
-        return svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0));
-    };
-    decode_raster_bytes(format, bytes, target, decoded_budget)
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
+    decode_local_raster_with_budget(renderer, bytes, target, AnimBudget::new(decoded_budget)).await
 }
 
-pub(super) fn parse_gif_repeat(bytes: &[u8]) -> ImageRepeat {
-    if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
-        return ImageRepeat::Finite(1);
-    }
-    let packed = bytes[10];
-    let mut pos = 13usize;
-    if packed & 0x80 != 0 {
-        pos = pos.saturating_add(3usize << ((packed & 0x07) + 1));
-    }
-    let skip_sub_blocks = |mut p: usize| -> usize {
-        while p < bytes.len() {
-            let n = bytes[p] as usize;
-            p += 1;
-            if n == 0 {
-                return p;
-            }
-            if p + n > bytes.len() {
-                return bytes.len();
-            }
-            p += n;
-        }
-        bytes.len()
-    };
-    while pos < bytes.len() {
-        match bytes[pos] {
-            0x3B => break,
-            0x21 => {
-                pos += 1;
-                if pos >= bytes.len() {
-                    break;
-                }
-                let label = bytes[pos];
-                pos += 1;
-                if label == 0xFF
-                    && pos + 12 <= bytes.len()
-                    && bytes[pos] == 11
-                    && (&bytes[pos + 1..pos + 12] == b"NETSCAPE2.0"
-                        || &bytes[pos + 1..pos + 12] == b"ANIMEXTS1.0")
-                {
-                    pos += 12;
-                    let mut first = true;
-                    while pos < bytes.len() {
-                        let sub_len = bytes[pos] as usize;
-                        pos += 1;
-                        if sub_len == 0 || pos + sub_len > bytes.len() {
-                            break;
-                        }
-                        if first && sub_len >= 3 && bytes[pos] == 1 {
-                            let count = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
-                            return if count == 0 {
-                                ImageRepeat::Infinite
-                            } else {
-                                ImageRepeat::Finite(u32::from(count) + 1)
-                            };
-                        }
-                        first = false;
-                        pos += sub_len;
-                    }
-                } else {
-                    pos = skip_sub_blocks(pos);
-                }
-            }
-            0x2C => {
-                if pos + 10 > bytes.len() {
-                    break;
-                }
-                let local_packed = bytes[pos + 9];
-                pos += 10;
-                if local_packed & 0x80 != 0 {
-                    pos = pos.saturating_add(3usize << ((local_packed & 0x07) + 1));
-                }
-                if pos >= bytes.len() {
-                    break;
-                }
-                pos = skip_sub_blocks(pos + 1);
-            }
-            _ => break,
-        }
-    }
-    ImageRepeat::Finite(1)
-}
-
-pub(super) fn first_frame_only(image: &RenderImage) -> Option<Arc<RenderImage>> {
-    let sz = image.size(0);
-    let bytes = image.as_bytes(0)?;
-    let buf = image::RgbaImage::from_raw(sz.width.0 as u32, sz.height.0 as u32, bytes.to_vec())?;
-    Some(Arc::new(RenderImage::new(vec![image::Frame::from_parts(
-        buf,
-        0,
-        0,
-        image.delay(0),
-    )])))
-}
-
-fn finalize_decoded_frames(
-    image: Arc<RenderImage>,
-    anim: Option<GifAnimInfo>,
-    density: f32,
+pub(super) async fn decode_local_raster_with_budget(
+    renderer: SvgRenderer,
+    bytes: Vec<u8>,
     target: DecodeTarget,
-) -> Result<(ImageContent, ImageMeta, u32), String> {
-    if image.frame_count() == 0 {
-        return Err(decode_error());
-    }
-    let sz = image.size(0);
-    let (nat_w, nat_h) = (sz.width.0.max(0) as u32, sz.height.0.max(0) as u32);
-    if nat_w == 0 || nat_h == 0 {
-        return Err(decode_error());
-    }
-    let max_dim = target_decode_max_dim(nat_w, nat_h, density, target);
+    anim_budget: Arc<AnimBudget>,
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
+    let format = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        let Ok(format) = image::guess_format(&bytes) else {
+            return svg_content(&renderer, &bytes, true).map(|(c, m)| (c, m, 0));
+        };
+        format
+    };
+    decode_raster_bytes(format, bytes, target, anim_budget).await
+}
+
+#[cfg(test)]
+pub(super) fn parse_gif_repeat(bytes: &[u8]) -> ImageRepeat {
+    crate::imganim::parse_gif_header(bytes).map_or(ImageRepeat::Finite(1), |h| h.repeat)
+}
+
+/// Proportional scale-down to fit within `max_dim` on the longest side.
+/// Returns `(out_w, out_h, decoded_max_dim)` where `u32::MAX` means native size.
+pub(crate) fn scaled_dimensions(nat_w: u32, nat_h: u32, max_dim: u32) -> (u32, u32, u32) {
     if max_dim > 0 && (nat_w > max_dim || nat_h > max_dim) {
         let scale = max_dim as f32 / nat_w.max(nat_h) as f32;
         let tw = (nat_w as f32 * scale).round().max(1.0) as u32;
         let th = (nat_h as f32 * scale).round().max(1.0) as u32;
-        if let Some(resized) = downsample(&image, tw, th) {
-            return raster_content_with_natural(resized, anim, nat_w, nat_h, density, max_dim);
-        }
-        if nat_w > MAX_GPU_TEXTURE_DIM || nat_h > MAX_GPU_TEXTURE_DIM {
+        (tw, th, max_dim)
+    } else {
+        (nat_w, nat_h, u32::MAX)
+    }
+}
+
+async fn decode_gif_initial(
+    bytes: Vec<u8>,
+    target: DecodeTarget,
+    anim_budget: Arc<AnimBudget>,
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
+    let (density, header, nat_w, nat_h, out_w, out_h, decoded_max_dim, max_alloc) = {
+        let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
+        let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
+        let header = crate::imganim::parse_gif_header(&bytes).ok_or_else(decode_error)?;
+        let (nat_w, nat_h) = (header.width, header.height);
+        if nat_w == 0
+            || nat_h == 0
+            || nat_w > MAX_GPU_TEXTURE_DIM
+            || nat_h > MAX_GPU_TEXTURE_DIM
+            || u64::from(nat_w) * u64::from(nat_h) > MAX_IMAGE_PIXELS
+            || header.timeline.is_empty()
+        {
             return Err(decode_error());
         }
+        let max_dim = target_decode_max_dim(nat_w, nat_h, density, target);
+        let (out_w, out_h, decoded_max_dim) = scaled_dimensions(nat_w, nat_h, max_dim);
+        let frame_bytes = (out_w as usize).saturating_mul(out_h as usize).saturating_mul(4);
+        let decoded_budget = anim_budget.budget();
+        if frame_bytes > decoded_budget {
+            return Err(decode_error());
+        }
+        let max_alloc = u64::from(nat_w)
+            .saturating_mul(u64::from(nat_h))
+            .saturating_mul(4)
+            .saturating_mul(3)
+            .max(decoded_budget as u64)
+            .min(MAX_IMAGE_PIXELS * 4);
+        (density, header, nat_w, nat_h, out_w, out_h, decoded_max_dim, max_alloc)
+    };
+
+    let gif = crate::imganim::DecodedGif::open(
+        bytes.into(), out_w, out_h, max_alloc, header, anim_budget,
+    ).await.ok_or_else(decode_error)?;
+    if gif.timeline.len() == 1 {
+        return raster_content_with_natural(gif.frame0, nat_w, nat_h, density, decoded_max_dim);
     }
-    raster_content_with_natural(image, anim, nat_w, nat_h, density, u32::MAX)
+    let meta = ImageMeta::Raster { nat_w, nat_h, density };
+    Ok((DecodedImage::Animated(gif), meta, decoded_max_dim))
 }
 
-const MAX_GIF_FRAMES: usize = 512;
-
-fn decode_gif_within_budget(
-    bytes: &[u8],
-    target: DecodeTarget,
-    decoded_budget: usize,
-) -> Result<(ImageContent, ImageMeta, u32), String> {
-    use image::{AnimationDecoder as _, ImageDecoder as _};
-
-    let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
-    let repeat = parse_gif_repeat(bytes);
-    let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-        .map_err(|_| decode_error())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_GPU_TEXTURE_DIM);
-    limits.max_image_height = Some(MAX_GPU_TEXTURE_DIM);
-    limits.max_alloc = Some(decoded_budget as u64);
-    decoder.set_limits(limits).map_err(|_| decode_error())?;
-
-    let mut frames = Vec::new();
-    let mut delays = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut hold_last = false;
-    for frame in decoder.into_frames() {
-        if frames.len() >= MAX_GIF_FRAMES {
-            hold_last = true;
-            break;
-        }
-        let Ok(mut frame) = frame else {
-            hold_last = true;
-            break;
-        };
-        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
-        let (fw, fh) = frame.buffer().dimensions();
-        let frame_bytes = (fw as usize).saturating_mul(fh as usize).saturating_mul(4);
-        if frames.is_empty() {
-            if frame_bytes > decoded_budget {
-                return Err(decode_error());
-            }
-        } else if total_bytes.saturating_add(frame_bytes) > decoded_budget {
-            frames.truncate(1);
-            delays.clear();
-            break;
-        }
-        total_bytes = total_bytes.saturating_add(frame_bytes);
-        delays.push(normalize_gif_delay(Duration::from(frame.delay())));
-        frames.push(frame);
-    }
-    let image = Arc::new(RenderImage::new(frames));
-    let repeat = if hold_last { ImageRepeat::Finite(1) } else { repeat };
-    let anim = (image.frame_count() > 1).then(|| GifAnimInfo {
-        delays: Arc::from(delays),
-        repeat,
-    });
-    finalize_decoded_frames(image, anim, density, target)
-}
-
-fn decode_raster_bytes(
+async fn decode_raster_bytes(
     format: image::ImageFormat,
     bytes: Vec<u8>,
     target: DecodeTarget,
-    decoded_budget: usize,
-) -> Result<(ImageContent, ImageMeta, u32), String> {
+    anim_budget: Arc<AnimBudget>,
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
     if format == image::ImageFormat::Gif {
-        return decode_gif_within_budget(&bytes, target, decoded_budget);
+        return decode_gif_initial(bytes, target, anim_budget).await;
     }
+    let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
     let density = image_density(&bytes[..bytes.len().min(DENSITY_BYTES)]);
     if format == image::ImageFormat::WebP {
         let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
@@ -534,7 +452,8 @@ fn decode_still(
     mut decoder: impl image::ImageDecoder,
     density: f32,
     target: DecodeTarget,
-) -> Result<(ImageContent, ImageMeta, u32), String> {
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
+    let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
     // The header gives the size, before anything is allocated for the pixels.
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS || decoder.total_bytes() > MAX_IMAGE_PIXELS * 4 {
@@ -552,27 +471,24 @@ fn decode_still(
         pixel.swap(0, 2);
     }
     let max_dim = target_decode_max_dim(nat_w, nat_h, density, target);
-    let (final_img, decoded_max_dim) = if max_dim > 0 && (nat_w > max_dim || nat_h > max_dim) {
-        let scale = max_dim as f32 / nat_w.max(nat_h) as f32;
-        let tw = (nat_w as f32 * scale).round().max(1.0) as u32;
-        let th = (nat_h as f32 * scale).round().max(1.0) as u32;
+    let (tw, th, decoded_max_dim) = scaled_dimensions(nat_w, nat_h, max_dim);
+    let final_img = if tw != nat_w || th != nat_h {
         let scaled = resize_bgra_u8(&pixels, nat_w, nat_h, tw, th).ok_or_else(decode_error)?;
         drop(pixels);
-        (Arc::new(RenderImage::new(vec![image::Frame::new(scaled)])), max_dim)
+        Arc::new(RenderImage::new(vec![image::Frame::new(scaled)]))
     } else {
-        (Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])), u32::MAX)
+        Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
     };
-    raster_content_with_natural(final_img, None, nat_w, nat_h, density, decoded_max_dim)
+    raster_content_with_natural(final_img, nat_w, nat_h, density, decoded_max_dim)
 }
 
 fn raster_content_with_natural(
     image: Arc<RenderImage>,
-    anim: Option<GifAnimInfo>,
     nat_w: u32,
     nat_h: u32,
     density: f32,
     decoded_max_dim: u32,
-) -> Result<(ImageContent, ImageMeta, u32), String> {
+) -> Result<(DecodedImage, ImageMeta, u32), String> {
     if image.frame_count() == 0 {
         return Err(decode_error());
     }
@@ -581,14 +497,14 @@ fn raster_content_with_natural(
         return Err(decode_error());
     }
     let meta = ImageMeta::Raster { nat_w, nat_h, density };
-    Ok((ImageContent::Raster(image, anim), meta, decoded_max_dim))
+    Ok((DecodedImage::Raster(image), meta, decoded_max_dim))
 }
 
 pub(super) fn svg_content(
     renderer: &SvgRenderer,
     bytes: &[u8],
     local: bool,
-) -> Result<(ImageContent, ImageMeta), String> {
+) -> Result<(DecodedImage, ImageMeta), String> {
     let svg = if local {
         renderer.parse_svg_without_file_images(bytes)
     } else {
@@ -597,7 +513,7 @@ pub(super) fn svg_content(
     let natural = svg.size();
     let mut digest = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut digest);
-    Ok((ImageContent::Svg { tree: Arc::new(svg), natural }, ImageMeta::Svg(natural, digest.finish())))
+    Ok((DecodedImage::Svg { tree: Arc::new(svg), natural }, ImageMeta::Svg(natural, digest.finish())))
 }
 
 pub(super) fn estimate_render_bytes(image: &RenderImage) -> usize {
@@ -618,46 +534,25 @@ pub(super) fn needs_downsampling(natural: Size<DevicePixels>, drawn: Size<Device
         && drawn.height.0.saturating_mul(2) < natural.height.0
 }
 
-fn resize_bgra_u8(
+pub(crate) fn resize_bgra_u8(
     bytes: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
 ) -> Option<image::RgbaImage> {
-    use image::imageops::{FilterType, resize};
+    use fast_image_resize::images::{Image, ImageRef};
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
-    // GPUI uses straight BGRA. Premultiply in u8 during filtering so transparent
-    // edges do not bleed hidden colors without allocating a 4x f32 staging buffer.
-    let mut premul = Vec::with_capacity(bytes.len());
-    for p in bytes.chunks_exact(4) {
-        let a = u16::from(p[3]);
-        if a == 255 {
-            premul.extend_from_slice(p);
-        } else if a == 0 {
-            premul.extend_from_slice(&[0, 0, 0, 0]);
-        } else {
-            let mul = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
-            premul.extend_from_slice(&[mul(p[0]), mul(p[1]), mul(p[2]), p[3]]);
-        }
-    }
-    let source = image::RgbaImage::from_raw(src_w, src_h, premul)?;
-    let mut resized = resize(&source, dst_w, dst_h, FilterType::Lanczos3);
-    for p in resized.chunks_exact_mut(4) {
-        let a = p[3];
-        if a == 0 {
-            p[0] = 0;
-            p[1] = 0;
-            p[2] = 0;
-        } else if a < 255 {
-            let a16 = u16::from(a);
-            let half = a16 / 2;
-            p[0] = ((u16::from(p[0]) * 255 + half) / a16).min(255) as u8;
-            p[1] = ((u16::from(p[1]) * 255 + half) / a16).min(255) as u8;
-            p[2] = ((u16::from(p[2]) * 255 + half) / a16).min(255) as u8;
-        }
-    }
-    Some(resized)
+    // GPUI uses straight BGRA; `use_alpha` filters it premultiplied, so
+    // transparent edges do not bleed hidden colors.
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+        .use_alpha(true);
+    let source = ImageRef::new(src_w, src_h, bytes, PixelType::U8x4).ok()?;
+    let mut resized = Image::new(dst_w, dst_h, PixelType::U8x4);
+    Resizer::new().resize(&source, &mut resized, &options).ok()?;
+    image::RgbaImage::from_raw(dst_w, dst_h, resized.into_vec())
 }
 
 pub(super) fn downsample(image: &RenderImage, width: u32, height: u32) -> Option<Arc<RenderImage>> {

@@ -12,6 +12,7 @@ use gpui::{
     Subscription, Task, Window, px,
 };
 use marklore_core::edit::{Step, TextPath};
+use marklore_core::htmltarget::{HtmlTargets, Spot};
 use marklore_core::i18n::{t, tf};
 use marklore_core::linktarget::{LinkTarget, Place};
 use marklore_core::model::plain;
@@ -419,18 +420,6 @@ pub(crate) fn resolve_target(base_file: &Path, link: LinkTarget) -> ResolvedLink
     }
 }
 
-fn collect_inline_anchor_ids(inlines: &[Inline], out: &mut Vec<String>) {
-    for i in inlines {
-        match i {
-            Inline::Raw { source } => marklore_core::rawview::html_explicit_anchor_ids(source, out),
-            Inline::Link { children, .. } | Inline::Html { children, .. } => {
-                collect_inline_anchor_ids(children, out);
-            }
-            _ => {}
-        }
-    }
-}
-
 fn block_id_suffix(inlines: &[Inline]) -> Option<String> {
     let text = plain(inlines);
     let trimmed = text.trim_end();
@@ -448,73 +437,33 @@ thread_local! {
     pub(crate) static HEADING_READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
-/// Cached per-document anchor table combining [`HeadingTable`] with explicit
-/// `<a id|name>` anchors and `^block-id` suffixes collected in one walk.
+/// Cached per-document anchor table combining [`HeadingTable`] with the names
+/// of HTML elements and `^block-id` suffixes.
 pub(crate) struct DocAnchorTable {
     headings: HeadingTable,
-    heading_orders: Vec<usize>,
-    explicit: HashMap<String, (usize, TextPath)>,
+    targets: HtmlTargets,
     block_ids: HashMap<String, TextPath>,
 }
 
 impl DocAnchorTable {
     pub(crate) fn build(doc: &Document) -> Self {
-        let headings = HeadingTable::from_doc(doc);
-        let mut heading_orders = Vec::with_capacity(headings.headings().len());
-        let mut explicit = HashMap::new();
         let mut block_ids = HashMap::new();
-        let mut order = 0usize;
-        let mut ids = Vec::new();
         walk_blocks(doc, |path, block, _| {
-            let cur = order;
-            order += 1;
-            match block {
-                Block::Heading { content, .. } => {
-                    heading_orders.push(cur);
-                    if let Some(id) = block_id_suffix(content) {
-                        block_ids.entry(id).or_insert_with(|| path.clone());
-                    }
-                }
-                Block::Paragraph(inlines) => {
-                    ids.clear();
-                    collect_inline_anchor_ids(inlines, &mut ids);
-                    for id in ids.drain(..) {
-                        explicit.entry(id).or_insert_with(|| (cur, path.clone()));
-                    }
-                    if let Some(id) = block_id_suffix(inlines) {
-                        block_ids.entry(id).or_insert_with(|| path.clone());
-                    }
-                }
-                Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. } => {
-                    ids.clear();
-                    marklore_core::rawview::html_explicit_anchor_ids(source, &mut ids);
-                    for id in ids.drain(..) {
-                        explicit.entry(id).or_insert_with(|| (cur, path.clone()));
-                    }
-                }
-                _ => {}
+            if let Block::Heading { content: inlines, .. } | Block::Paragraph(inlines) = block
+                && let Some(id) = block_id_suffix(inlines)
+            {
+                block_ids.entry(id).or_insert_with(|| path.clone());
             }
             None::<()>
         });
-        Self { headings, heading_orders, explicit, block_ids }
+        Self { headings: HeadingTable::from_doc(doc), targets: HtmlTargets::of(doc), block_ids }
     }
 
     pub(crate) fn path_exact(&self, anchor: &str) -> Option<(TextPath, String)> {
-        let h_exact = self.headings.resolve_exact(anchor).and_then(|h| {
-            let ix = self.headings.headings().iter().position(|x| x.path == h.path)?;
-            Some((self.heading_orders[ix], h))
-        });
-        let e_exact = self.explicit.get(anchor);
-        match (h_exact, e_exact) {
-            (Some((ho, h)), Some((eo, ep))) => {
-                if ho <= *eo {
-                    return Some((h.path.clone(), h.display.clone()));
-                }
-                return Some((ep.clone(), format!("#{anchor}")));
-            }
-            (Some((_, h)), None) => return Some((h.path.clone(), h.display.clone())),
-            (None, Some((_, ep))) => return Some((ep.clone(), format!("#{anchor}"))),
-            (None, None) => {}
+        match self.targets.spot(&self.headings, anchor) {
+            Some(Spot::Heading(h)) => return Some((h.path.clone(), h.display.clone())),
+            Some(Spot::Element(place)) => return Some((place.path.clone(), format!("#{anchor}"))),
+            None => {}
         }
         if let Some(h) = self.headings.resolve_ci(anchor) {
             return Some((h.path.clone(), h.display.clone()));
@@ -538,7 +487,10 @@ impl DocAnchorTable {
             HEADING_READS.with(|n| n.set((n.get().0 + 1, n.get().1 + s.reparsed_blocks)));
         }
         let _ = stats;
-        found.map(|h| (h.path.clone(), h.display.clone()))
+        found.map(|h| (h.path.clone(), h.display.clone())).or_else(|| {
+            let place = self.targets.by_old_name(anchor)?;
+            Some((place.path.clone(), format!("#{anchor}")))
+        })
     }
 }
 
@@ -570,6 +522,11 @@ impl<'a> AnchorLookup<'a> {
     /// [`find_anchor_path`] in this document.
     pub(crate) fn path(&self, anchor: &str) -> Option<(TextPath, String)> {
         self.table.path(self.doc, anchor)
+    }
+
+    /// What has exactly this name in this document.
+    pub(crate) fn spot(&self, anchor: &str) -> Option<Spot<'_>> {
+        self.table.targets.spot(&self.table.headings, anchor)
     }
 
     /// [`find_heading_block`] in this document.
@@ -2049,6 +2006,24 @@ mod tests {
             assert_eq!(matches!(opened, ResolvedLink::Note { .. }), row[1] == "yes", "{}: {opened:?}", row[0]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `marklore-core`'s table of HTML jump targets, as a click finds them.
+    #[test]
+    fn html_anchors() {
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/html-anchors.tsv");
+        for row in table.lines().skip(1) {
+            let row: Vec<&str> = row.split('\t').collect();
+            let md = row[1].replace("␊", "\n");
+            let doc = Document::open(&md);
+            let block = marklore_core::backlinks::block_for_line_col(&doc, &md, row[2].parse().unwrap(), 1);
+            for target in row[3].split(' ').filter(|t| *t != "-") {
+                let name = target.split('>').next().unwrap();
+                let found = find_anchor_path_exact(&doc, name).map(|(path, _)| path.block);
+                assert_eq!(found, block, "{}: {name}", row[0]);
+            }
+            assert_eq!(find_anchor_path_exact(&doc, row[4]), None, "{}", row[0]);
+        }
     }
 
     /// `marklore-core`'s table of note bytes, as the title of a linked note is read.

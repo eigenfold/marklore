@@ -24,7 +24,7 @@ use gpui::{
     AnyElement, App, Context, Entity, EntityId, FocusHandle, ListAlignment, ListState, MouseButton,
     SharedString, Subscription, WeakEntity, Window, div, list, px,
 };
-use marklore_core::index_list::{FolderNames, IndexListEntry, scan_index};
+use marklore_core::index_list::{FolderNames, IndexListEntry};
 use marklore_core::library;
 use marklore_core::linktarget::LinkTarget;
 use marklore_core::treeops;
@@ -104,7 +104,9 @@ pub(crate) struct FolderData {
 
 /// The rows and optional index heading of one folder (Electron `folderRows`).
 pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
-    let entries = library::list(folder, folder)?;
+    let mut folders = treeops::Listings::default();
+    let listing = library::list_in(&mut folders, folder, folder, false)?;
+    let entries = listing.entries;
     let items: Vec<&library::Entry> = entries
         .iter()
         .filter(|e| !treeops::is_index_name(&e.name) && (e.directory || treeops::is_markdown_path(&e.name)))
@@ -123,21 +125,12 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     let names = FolderNames::new(items.iter().map(|e| e.name.as_str()));
     let mut listed = vec![false; items.len()];
     let mut rows = Vec::new();
-    let file_names: Vec<&str> = entries
-        .iter()
-        .filter(|e| !e.directory)
-        .map(|e| e.name.as_str())
-        .collect();
-    let text = treeops::find_index_name(&file_names)
-        .and_then(|name| library::read_text_capped(&folder.join(name)).ok());
-    let heading = text
-        .as_deref()
-        .and_then(treeops::leading_heading)
+    let heading = listing.index.as_ref()
+        .and_then(|page| treeops::leading_heading(&page.source))
         .map(|h| h.title)
         .filter(|t| !t.trim().is_empty());
-    if let Some(text) = &text {
-        let mut folders = treeops::Listings::default();
-        let entries = scan_index(text).entries;
+    if let Some(page) = &listing.index {
+        let entries = &page.entries;
         #[allow(clippy::too_many_arguments)]
         fn build(
             folders: &mut treeops::Listings,
@@ -196,12 +189,12 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             }
         }
         for root in entries.iter().filter(|e| e.parent.is_none()) {
-            rows.push(build(&mut folders, root, &entries, folder, &items, &names, &mut listed, &as_node));
+            rows.push(build(&mut folders, root, entries, folder, &items, &names, &mut listed, &as_node));
         }
     }
     // `library::list` already puts folders first, then names in order.
     let rest: Vec<Node> = items.iter().zip(&listed).filter(|(_, l)| !**l).map(|(e, _)| as_node(e, None)).collect();
-    if text.is_none() {
+    if listing.index.is_none() {
         rows.extend(rest);
     } else if !rest.is_empty() {
         rows.push(Node { kind: Kind::Group, title: "未列入目录".into(), children: rest, page_count: None }); // i18n-key
@@ -1514,12 +1507,17 @@ impl StartContents {
             _ => (None, None),
         };
         let peek_open = peek_open.unwrap_or(false);
+        let ambiguous = (row.kind == Kind::Ambiguous)
+            .then(|| marklore_core::i18n::t("请按文件名的实际大小写修改链接"));
         let tip = match &row.kind {
+            Kind::Ambiguous => ambiguous.map(str::to_owned),
             Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) if !peek_open => Some(crate::ai_settings::plain(p)),
             _ => None,
         };
         let display_title = if is_group {
             marklore_core::i18n::t("未列入目录").to_string()
+        } else if let Some(hint) = ambiguous {
+            format!("{} · {hint}", row.title)
         } else {
             row.title.clone()
         };
@@ -2021,6 +2019,35 @@ mod tests {
     }
 
     #[test]
+    fn edited_index_outlines_on_the_start_page() {
+        fn outline(rows: &[Node], parent: &str, out: &mut Vec<String>) {
+            for node in rows.iter().filter(|r| r.kind != Kind::Group) {
+                out.push(format!("{}:{parent}", node.title));
+                outline(&node.children, &node.title, out);
+            }
+        }
+        let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-edits-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        for name in ["a.md", "b.md", "c.md", "d.md", "new.md"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let table = include_str!("../../marklore-core/tests/fixtures/rules/index-edits.tsv");
+        for row in table.lines().skip(1) {
+            let [_, _, _, text, parents] = row.split('\t').collect::<Vec<_>>()[..] else { panic!("{row}") };
+            for eol in ["\n", "\r\n"] {
+                for end in ["", eol] {
+                    let page = text.replace('␊', eol).replace('␉', "\t") + end;
+                    std::fs::write(dir.path().join("SUMMARY.md"), page).unwrap();
+                    let mut got = Vec::new();
+                    outline(&folder_data(dir.path()).unwrap().rows, "-", &mut got);
+                    assert_eq!(got.join(" "), parents, "{row}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rows_follow_the_index_then_the_unlisted_group() {
         let dir = fixture("index");
         let data = folder_data(dir.path()).unwrap();
@@ -2224,14 +2251,15 @@ mod tests {
         }
         std::fs::write(folder.join("_目录.md"), &index).unwrap();
         let _ = treeops::take_folder_reads();
+        let _ = treeops::take_folder_paths();
         let rows = folder_data(&folder).unwrap().rows;
         // The folder itself is in no entry: it stands in the group behind them.
         assert_eq!(rows.len(), 31);
         assert!(rows[..30].iter().all(|r| matches!(r.kind, Kind::Note(_))));
         assert_eq!(rows[30].kind, Kind::Group);
-        // However many entries there are: `Sub` once for its own row, then `F`
-        // and `Sub` once each for all the entries together.
-        assert_eq!(treeops::take_folder_reads(), 3);
+        // The whole load, including the first enumeration and all targets.
+        assert_eq!(treeops::take_folder_reads(), 2);
+        assert_eq!(treeops::take_folder_paths(), [folder.clone(), sub.clone()]);
 
         // On a case-sensitive disk, two spellings differing only in case yield
         // `Kind::Ambiguous` rather than `Kind::Missing`.
@@ -3076,6 +3104,11 @@ mod tests {
         let dir = fixture("peek");
         let lib = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
         let index = lib.join("_目录.md");
+        let mut index_text = std::fs::read_to_string(&index).unwrap();
+        for i in 0..40 {
+            index_text.push_str(&format!("- [Filler {i}](Extra.md)\n"));
+        }
+        std::fs::write(&index, index_text).unwrap();
         let recent = crate::appshell::Recent { entries: vec![lib.join("Extra.md"), index.clone()] };
 
         let mut cx = gpui::TestAppContext::single();
@@ -3156,6 +3189,23 @@ mod tests {
         assert!(waiting(vcx));
         vcx.simulate_event(gpui::ScrollEvent {
             position: listed,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            modifiers: ctrl,
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        assert!(waiting(vcx), "Ctrl+touchpad does not cancel contents wait");
+        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: listed,
+            delta: gpui::ScrollDelta::Lines(point(0.0, 1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        assert!(waiting(vcx), "upward wheel at top does not cancel contents wait");
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: listed,
             delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)),
             modifiers: Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
@@ -3164,6 +3214,14 @@ mod tests {
         assert!(!waiting(vcx));
         rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
         assert_eq!(shown(vcx), None);
+        vcx.update(|w, cx| {
+            sc.update(cx, |s, cx| {
+                s.list.scroll_to(gpui::ListOffset::default());
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
         vcx.simulate_mouse_move(point(px(3.0), px(990.0)), None, Modifiers::default());
 
         // A note takes the page's place: its card goes with it.

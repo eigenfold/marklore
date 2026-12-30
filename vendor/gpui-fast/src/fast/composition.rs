@@ -539,7 +539,9 @@ impl Scene {
         }
         for operation in operations {
             match operation {
-                PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
+                PaintOperation::Primitive(primitive) => {
+                    self.insert_primitive(Scene::resolved_primitive(previous_scene, primitive))
+                }
                 PaintOperation::StartLayer(bounds) => {
                     active_layers.push(*bounds);
                     self.push_layer(*bounds);

@@ -319,9 +319,17 @@ impl RenderOnce for TooltipTrigger {
                         }
                         if visible || has_pending {
                             let s1 = dismiss_state.clone();
-                            window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                            window.on_mouse_event(move |_: &ScrollEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    s1.update(cx, hide);
+                                    let before = crate::smooth_scroll::scroll_epoch();
+                                    let s1 = s1.downgrade();
+                                    window.defer(cx, move |_, cx| {
+                                        if crate::smooth_scroll::scroll_epoch() != before
+                                            && let Some(s1) = s1.upgrade()
+                                        {
+                                            s1.update(cx, hide);
+                                        }
+                                    });
                                 }
                             });
                         }

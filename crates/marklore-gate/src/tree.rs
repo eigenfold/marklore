@@ -9,7 +9,6 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UniformListScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{t, tf};
-use marklore_core::index_list::scan_index;
 use marklore_core::library::{self, Entry};
 use marklore_core::treeops::{self, CaseTwins, DropPlace, IndexEdit};
 
@@ -146,32 +145,23 @@ impl FolderRows {
         folder: &Path,
         other_formats: bool,
     ) -> std::io::Result<(Self, treeops::CaseRecoveryReport)> {
-        let listing = library::list_with_diffs_and_extras(root, folder, other_formats)?;
+        let mut folders = treeops::Listings::default();
+        let listing = library::list_in(&mut folders, root, folder, other_formats)?;
         let entries = listing.entries;
         let extra_notes = listing.extra_notes;
-        let names: Vec<_> = entries
-            .iter()
-            .filter(|entry| !entry.directory)
-            .map(|entry| entry.name.as_str())
-            .collect();
-        let index_name = treeops::find_index_name(&names).map(str::to_string);
+        let index_name = listing.index_name;
         let mut own_links = Vec::new();
-        let (listed, heading) = match index_name.as_deref() {
-            Some(index) => {
-                let index_path = folder.join(index);
-                match library::read_text_capped(&index_path) {
-                    Ok(text) => {
-                        let heading = treeops::leading_heading(&text).map(|h| h.title);
-                        let listed = library::listed_names(&scan_index(&text).entries, entries.iter().chain(&extra_notes));
-                        own_links = library::index_links(folder, &index_path, &text);
-                        (Some(listed), heading)
-                    }
-                    Err(_) => (Some(HashSet::new()), None),
-                }
+        let (listed, heading) = match (index_name.as_deref(), listing.index) {
+            (Some(index), Some(page)) => {
+                let heading = treeops::leading_heading(&page.source).map(|h| h.title);
+                let listed = library::listed_names(&page.entries, entries.iter().chain(&extra_notes));
+                own_links = library::index_links_in(&mut folders, folder, &folder.join(index), &page);
+                (Some(listed), heading)
             }
-            None => (None, None),
+            (Some(_), None) => (Some(HashSet::new()), None),
+            (None, _) => (None, None),
         };
-        let index_missing = own_links.iter().filter(|l| !l.present).count();
+        let index_missing = library::missing_links(&own_links);
         // The listing read each child index once for its row and its badge (#T319).
         let (child_indexes, listed_folders) = (listing.child_indexes, listing.listed_folders);
         let links = FolderLinks {

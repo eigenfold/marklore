@@ -1478,7 +1478,7 @@ impl Editor {
                     .is_some_and(|r| r.table == *tpath && r.contains(row, col));
             if hit_path.as_ref() != Some(&cell_path)
                 && !in_cell_sel
-                && self.doc.flat(&cell_path).is_some()
+                && self.flat_cached(&cell_path).is_some()
             {
                 self.move_to(Caret { path: cell_path.clone(), at: 0 }, false, cx);
             }
@@ -1507,7 +1507,7 @@ impl Editor {
                 node_sel.as_ref(),
                 painted_code.map(|(bounds, lay)| (bounds, &**lay)),
             );
-            if !in_code_sel && self.doc.flat(&path).is_some() {
+            if !in_code_sel && self.flat_cached(&path).is_some() {
                 self.move_to(hit, false, cx);
             }
             hit_path = Some(path);
@@ -1614,7 +1614,7 @@ impl Editor {
         });
         if link_target
             .as_ref()
-            .is_some_and(|t| (t.path.cell.is_some() || cell_path.is_some()) && cell_path != self.doc.cell_path(&t.path))
+            .is_some_and(|t| (t.path.cell.is_some() || cell_path.is_some()) && cell_path != self.cell_path_cached(&t.path))
         {
             link_target = None;
             can_add_link = false;

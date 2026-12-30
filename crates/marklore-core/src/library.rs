@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::i18n::{t, tf};
-use crate::index_list::{FolderMatch, FolderNames, IndexListEntry, scan_index};
+use crate::index_list::{FolderMatch, FolderNames, IndexListEntry, IndexScan, scan_index};
 use crate::treeops::{
     FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with, find_index_name, is_index_name,
     is_markdown_path,
@@ -32,6 +32,8 @@ pub struct UnreadableEntry {
 
 #[derive(Clone, Debug)]
 pub struct FolderListing {
+    pub index: Option<std::sync::Arc<IndexScan>>,
+    pub index_name: Option<String>,
     pub entries: Vec<Entry>,
     pub extra_notes: Vec<Entry>,
     /// Each child folder's index badge for its closed row (as
@@ -54,7 +56,8 @@ pub struct FolderListing {
 pub struct IndexLink {
     pub target: PathBuf,
     pub key: String,
-    pub present: bool,
+    /// None means more than one spelling. Keep watching the written path.
+    pub present: Option<bool>,
 }
 
 /// Whether an index entry's target is there, as the badge counts it.
@@ -66,22 +69,39 @@ pub fn index_link_present(target: &Path) -> bool {
 /// [`crate::treeops::missing_index_entries`] does: the badge is the number
 /// not present.
 pub fn index_links(folder: &Path, index_path: &Path, text: &str) -> Vec<IndexLink> {
-    crate::treeops::checked_targets(folder, index_path, text)
+    index_links_in(&mut crate::treeops::Listings::default(), folder, index_path, &scan_index(text))
+}
+
+pub fn index_links_in(
+    folders: &mut crate::treeops::Listings,
+    folder: &Path,
+    index_path: &Path,
+    scan: &IndexScan,
+) -> Vec<IndexLink> {
+    crate::treeops::checked_targets_in(folders, folder, index_path, scan)
         .into_iter()
-        .filter_map(|(_, outcome, target)| {
-            let present = match outcome {
-                FolderMatch::One(real) => index_link_present(&real),
-                FolderMatch::Ambiguous => return None,
-                FolderMatch::None => false,
-            };
+        .map(|(_, outcome, target)| {
+            let present = badge_presence(outcome);
             let key = crate::backlinks::path_key(&target);
-            Some(IndexLink { present, target, key })
+            IndexLink { present, target, key }
         })
         .collect()
 }
 
-fn missing_links(links: &[IndexLink]) -> usize {
-    links.iter().filter(|l| !l.present).count()
+fn badge_presence(found: FolderMatch<PathBuf>) -> Option<bool> {
+    match found {
+        FolderMatch::One(real) => Some(index_link_present(&real)),
+        FolderMatch::Ambiguous => None,
+        FolderMatch::None => Some(false),
+    }
+}
+
+pub fn badge_presence_in(folders: &mut crate::treeops::Listings, path: &Path) -> Option<bool> {
+    badge_presence(resolve_path_on_disk_in(folders, None, path))
+}
+
+pub fn missing_links(links: &[IndexLink]) -> usize {
+    links.iter().filter(|l| l.present == Some(false)).count()
 }
 
 const META_READ_BYTES: u64 = 4 * 1024;
@@ -1137,12 +1157,14 @@ pub fn probe_folder_index(folder: &Path) -> Option<(String, usize)> {
 
 /// [`probe_folder_index`] with the entries its badge checked ([`index_links`]).
 pub fn probe_folder_index_links(folder: &Path) -> Option<((String, usize), Vec<IndexLink>)> {
-    let index_path = crate::treeops::find_index_file(folder)?;
-    let name = index_path.file_name()?.to_str()?.to_string();
-    let links = read_text_capped_limit(&index_path, LARGE_INDEX_BYTES)
-        .ok()
-        .map_or_else(Vec::new, |text| index_links(folder, &index_path, &text));
-    Some(((name, missing_links(&links)), links))
+    probe_folder_with_heading(folder).map(|(badge, _, links)| (badge, links))
+}
+
+/// The same reading supplies a folded folder's badge and its display name.
+pub fn probe_folder_with_heading(folder: &Path) -> Option<((String, usize), Option<String>, Vec<IndexLink>)> {
+    let ((_, heading, index), links) =
+        child_folder_meta(&mut crate::treeops::Listings::default(), folder, false);
+    Some((index?, heading, links))
 }
 
 /// A child folder's row as its parent's listing shows it.
@@ -1160,8 +1182,15 @@ pub struct FolderRowMeta {
 /// its index file: its page count (when the parent's index lists it:
 /// `listed`), its label and its index badge.
 pub fn folder_row_meta(folder: &Path, listed: bool) -> FolderRowMeta {
-    let ((page_count, heading, index), _) = child_folder_meta(folder, listed);
+    let ((page_count, heading, index), _) = child_folder_meta(&mut crate::treeops::Listings::default(), folder, listed);
     FolderRowMeta { page_count, label: heading.unwrap_or_else(|| path_display_name(folder)), index }
+}
+
+pub(crate) fn index_start_heading(text: &str) -> Option<String> {
+    if text.len() <= META_READ_MAX_BYTES as usize {
+        return heading(text);
+    }
+    heading(&text[..text.floor_char_boundary(META_READ_MAX_BYTES as usize)])
 }
 
 /// A child folder's page count, heading and badge, and the entries the badge checked.
@@ -1170,13 +1199,14 @@ type ChildMeta = ((Option<usize>, Option<String>, Option<(String, usize)>), Vec<
 /// One read of a child folder's index for its row (#T319): the page count
 /// (with `count`) and the heading, and the badge [`probe_folder_index`] gives
 /// with its entries. An index over [`LARGE_INDEX_BYTES`] gives its heading only.
-fn child_folder_meta(folder: &Path, count: bool) -> ChildMeta {
+fn child_folder_meta(folders: &mut crate::treeops::Listings, folder: &Path, count: bool) -> ChildMeta {
     let mut links = Vec::new();
-    let meta = child_folder_row(folder, count, &mut links);
+    let meta = child_folder_row(folders, folder, count, &mut links);
     (meta, links)
 }
 
 fn child_folder_row(
+    folders: &mut crate::treeops::Listings,
     folder: &Path,
     count: bool,
     links: &mut Vec<IndexLink>,
@@ -1188,44 +1218,27 @@ fn child_folder_row(
         return (None, None, None);
     }
     // `find_index_file` gives only a real file, never a link.
-    let Some(index_path) = crate::treeops::find_index_file(folder) else {
-        return (count.then(|| folder_item_count(folder)).flatten(), None, None);
+    let Some(index_path) = crate::treeops::find_index_in(folders, folder) else {
+        return (count.then(|| folder_item_count(folders, folder)).flatten(), None, None);
     };
     let Some(name) = index_path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
         return (None, None, None);
     };
-    let Ok(mut file) = File::open(&index_path) else {
-        return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
-    };
-    let small = file.metadata().is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
-    let read = if small {
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).and_then(|_| decode_note_bytes(buf))
-    } else {
-        read_meta_prefix(&mut file).map(|(text, _)| text)
-    };
+    let small = fs::metadata(&index_path).is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
+    if !small {
+        return (None, folders.index_heading(&index_path), Some((name, 0)));
+    }
     // An unlisted folder's heading comes from the start of its index at any
     // size, as [`folder_heading`] reads it, so growing past the large size
     // keeps it (#T331); a listed one's from the whole small index.
-    let start_heading = |text: &str| {
-        if text.len() <= META_READ_MAX_BYTES as usize {
-            return heading(text);
-        }
-        heading(&text[..text.floor_char_boundary(META_READ_MAX_BYTES as usize)])
-    };
-    match read {
-        Ok(text) if small => {
-            let pages = count.then(|| scan_index(&text).entries.len());
-            *links = index_links(folder, &index_path, &text);
-            let title = if count { heading(&text) } else { start_heading(&text) };
-            (pages, title, Some((name, missing_links(links))))
-        }
-        Ok(text) => (None, heading(&text), Some((name, 0))),
-        // Not valid UTF-8 or contains NUL: no heading, entries or links.
-        Err(_) => {
-            let pages = (count && small).then(|| folder_item_count(folder)).flatten();
-            (pages, None, Some((name, 0)))
-        }
+    if let Some(page) = folders.index_page(&index_path, None) {
+        let pages = count.then_some(page.entries.len());
+        *links = index_links_in(folders, folder, &index_path, &page);
+        let title = if count { heading(&page.source) } else { index_start_heading(&page.source) };
+        (pages, title, Some((name, missing_links(links))))
+    } else {
+        let pages = count.then(|| folder_item_count(folders, folder)).flatten();
+        (pages, None, Some((name, 0)))
     }
 }
 
@@ -1250,29 +1263,27 @@ pub fn folder_meta_in(
     // `find_index_in` gives only a real file, never a link.
     if let Some(index_path) = crate::treeops::find_index_in(folders, folder) {
         if count {
-            if let Ok(text) = read_text_capped(&index_path) {
-                let pages = scan_index(&text).entries.len();
-                return (Some(pages), heading(&text));
+            if let Some(scan) = folders.index_page(&index_path, None) {
+                return (Some(scan.entries.len()), heading(&scan.source));
             }
         } else {
-            return (None, file_leading_heading(&index_path));
+            return (None, folders.index_heading(&index_path));
         }
     }
     if !count {
         return (None, None);
     }
-    (folder_item_count(folder), None)
+    (folder_item_count(folders, folder), None)
 }
 
-fn folder_item_count(folder: &Path) -> Option<usize> {
-    let rd = fs::read_dir(folder).ok()?;
+fn folder_item_count(folders: &mut crate::treeops::Listings, folder: &Path) -> Option<usize> {
     let mut count = 0usize;
-    for item in rd.flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
+    for item in folders.read_names(folder).ok()? {
+        let name = item.to_string_lossy().into_owned();
         if hidden(&name) || is_index_name(&name) {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(item.path()) else {
+        let Ok(meta) = fs::symlink_metadata(folder.join(item)) else {
             continue;
         };
         if link(&meta) {
@@ -1298,10 +1309,17 @@ pub fn list_with_diffs_and_extras(
     folder: &Path,
     other_formats: bool,
 ) -> io::Result<FolderListing> {
-    list_with_diffs_and_extras_with_meta(root, folder, other_formats, |path| fs::symlink_metadata(path))
+    list_in(&mut crate::treeops::Listings::default(), root, folder, other_formats)
+}
+
+pub fn list_in(
+    folders: &mut crate::treeops::Listings, root: &Path, folder: &Path, other_formats: bool,
+) -> io::Result<FolderListing> {
+    list_with_diffs_and_extras_with_meta(folders, root, folder, other_formats, |path| fs::symlink_metadata(path))
 }
 
 fn list_with_diffs_and_extras_with_meta(
+    folders: &mut crate::treeops::Listings,
     root: &Path,
     folder: &Path,
     other_formats: bool,
@@ -1318,10 +1336,9 @@ fn list_with_diffs_and_extras_with_meta(
     }
     let mut pending = Vec::new();
     let mut unreadable = Vec::new();
-    for item in fs::read_dir(&folder)? {
-        let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        let path = item.path();
+    for item in folders.read_names(&folder)? {
+        let name = item.to_string_lossy().into_owned();
+        let path = folder.join(item);
         if hidden(&name) { continue; }
         let meta = match stat(&path) {
             Ok(meta) => meta,
@@ -1350,14 +1367,13 @@ fn list_with_diffs_and_extras_with_meta(
     }
 
     let files: Vec<&str> = pending.iter().filter(|p| !p.is_dir).map(|p| p.name.as_str()).collect();
-    let index = find_index_name(&files)
-        .and_then(|name| read_text_capped(&folder.join(name)).ok().map(|s| (name.to_string(), s)));
-
-    let index_entries = index.as_ref().map_or(Vec::new(), |(_, text)| scan_index(text).entries);
+    let index_name = find_index_name(&files).map(str::to_owned);
+    let index = index_name.as_ref().and_then(|name| folders.index_page(&folder.join(name), None));
+    let index_entries = index.as_ref().map_or(&[][..], |page| page.entries.as_slice());
     let names = FolderNames::new(pending.iter().map(|p| p.name.as_str()));
     let mut listed = vec![false; pending.len()];
     let mut with_excerpt = vec![false; pending.len()];
-    for entry in &index_entries {
+    for entry in index_entries {
         let Some(i) = entry.name.as_deref().and_then(|name| names.find(name)) else { continue };
         listed[i] = true;
         let folder = crate::index_list::folder_entry(&entry.href, |_| pending[i].is_dir);
@@ -1378,7 +1394,7 @@ fn list_with_diffs_and_extras_with_meta(
             // One read of its index, whole only when small (#T301), serves its
             // count, its label and the tree's badge for it (#T319).
             let (index, links);
-            ((page_count, label, index), links) = child_folder_meta(&item.path, listed);
+            ((page_count, label, index), links) = child_folder_meta(folders, &item.path, listed);
             if let Some(index) = index {
                 child_indexes.insert(item.path.clone(), index);
             }
@@ -1388,6 +1404,8 @@ fn list_with_diffs_and_extras_with_meta(
             if listed {
                 listed_folders.insert(item.path.clone());
             }
+        } else if index_name.as_ref() == Some(&item.name) {
+            label = index.as_ref().and_then(|page| heading(&page.source));
         } else if !item.diff {
             if let Ok((text, _)) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f))
             {
@@ -1417,9 +1435,9 @@ fn list_with_diffs_and_extras_with_meta(
             entries.push(entry);
         }
     }
-    order_entries(&mut entries, index.as_ref().map(|(name, _)| (name.as_str(), index_entries.as_slice())));
+    order_entries(&mut entries, index_name.as_deref().zip(index.as_ref()).map(|(name, _)| (name, index_entries)));
     extra_notes.sort_by(|a, b| name_order(&a.name, &b.name));
-    Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
+    Ok(FolderListing { index, index_name, entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
 }
 
 #[cfg(test)]
@@ -1653,17 +1671,17 @@ mod tests {
         let links = index_links(&dir, &index, &text);
         let missing = crate::treeops::missing_index_entries(&dir, &index, &text);
         assert_eq!(missing_links(&links), missing.len());
-        let mut gone: Vec<PathBuf> = links.iter().filter(|l| !l.present).map(|l| l.target.clone()).collect();
+        let mut gone: Vec<PathBuf> = links.iter().filter(|l| l.present == Some(false)).map(|l| l.target.clone()).collect();
         let mut want: Vec<PathBuf> = missing.into_iter().map(|m| m.target).collect();
         gone.sort();
         want.sort();
         assert_eq!(gone, want);
         // A link to a folder further down is not an entry the badge checks.
         assert_eq!(links.len(), 3);
-        assert!(links.iter().any(|l| crate::backlinks::same_path(&l.target, &sub.join("a.md")) && l.present));
+        assert!(links.iter().any(|l| crate::backlinks::same_path(&l.target, &sub.join("a.md")) && l.present == Some(true)));
         assert!(!links.iter().any(|l| crate::backlinks::same_path(&l.target, &sub.join("deep"))));
         assert!(links.iter().all(|l| l.key == crate::backlinks::path_key(&l.target)));
-        assert!(links.iter().any(|l| crate::backlinks::same_path(&l.target, &sub.join("SUMMARY.md")) && !l.present));
+        assert!(links.iter().any(|l| crate::backlinks::same_path(&l.target, &sub.join("SUMMARY.md")) && l.present == Some(false)));
         // A listing and a probe give a child's entries with its badge.
         fs::write(sub.join("SUMMARY.md"), "- [A](a.md)\n- [B](b.md)\n").unwrap();
         let listing = list_with_diffs_and_extras(&dir, &dir, false).unwrap();
@@ -1671,7 +1689,7 @@ mod tests {
         assert_eq!(listing.child_indexes[&sub], badge);
         assert_eq!(listing.child_index_links[&sub], probed);
         assert_eq!(probed.iter().map(|l| (l.target.clone(), l.present)).collect::<Vec<_>>(),
-            vec![(sub.join("a.md"), true), (sub.join("b.md"), false)]);
+            vec![(sub.join("a.md"), Some(true)), (sub.join("b.md"), Some(false))]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2880,7 +2898,7 @@ mod tests {
         fs::write(&blocked, "# Blocked\n").unwrap();
         fs::write(dir.join("gone.md"), "# Gone\n").unwrap();
 
-        let listing = list_with_diffs_and_extras_with_meta(&dir, &dir, false, |path| {
+        let listing = list_with_diffs_and_extras_with_meta(&mut crate::treeops::Listings::default(), &dir, &dir, false, |path| {
             if path.file_name().and_then(|n| n.to_str()) == Some("blocked.md") {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
             } else if path.file_name().and_then(|n| n.to_str()) == Some("gone.md") {
