@@ -822,7 +822,7 @@ pub(super) fn render_html_block(
     let html_path = match loc {
         super::export_footnotes::HtmlBlockLoc::Direct(p) => Some(p),
         super::export_footnotes::HtmlBlockLoc::ByLine(ln) if !markdown_label => {
-            ctx.footnotes.path_at(ln, crate::read::BlockRefKind::RawHtml)
+            ctx.footnotes.path_at(ln, crate::places::BlockRefKind::RawHtml)
         }
         super::export_footnotes::HtmlBlockLoc::ByLine(_) => None,
     };
@@ -888,7 +888,7 @@ pub(super) fn render_html_block(
                 out.push_str(&sanitize_html_tag(&trimmed[heading.start..heading.end], ctx, false));
             }
             let summary_place = if markdown_label {
-                ctx.footnotes.place_at(block_line, crate::read::BlockRefKind::DetailsSummary)
+                ctx.footnotes.place_at(block_line, crate::places::BlockRefKind::DetailsSummary)
             } else {
                 summary_paths.get(&token.start).map(|p| ctx.footnotes.make_place(p.clone()))
             };

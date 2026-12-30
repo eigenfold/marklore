@@ -312,7 +312,7 @@ pub(crate) fn fold_blocks_with_places(
                     let (open_tag, head_targets, summary_targets) = place_slots
                         .get_mut(base + i)
                         .and_then(Option::take)
-                        .and_then(|n| match n {
+                        .and_then(|n| match &n {
                             crate::places::PlaceNode::Raw(r) => {
                                 if let Some(d) = r.details_open.clone() {
                                     Some((d.open_tag, d.head_targets, d.summary_targets))

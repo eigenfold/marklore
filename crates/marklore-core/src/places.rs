@@ -144,7 +144,7 @@ pub(crate) struct DetailsOpenPlace {
 }
 
 /// Place information for a folded `Block::Details`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct DetailsPlace {
     pub(crate) open_tag: Range<usize>,
     pub(crate) head_targets: Vec<TargetSpan>,

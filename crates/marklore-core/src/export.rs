@@ -1543,7 +1543,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                 let end = skip_event(&events, i);
                 let lvl = *level as u8;
                 let at = events[i].1.start;
-                let place = ctx.footnotes.place_at(buf.block_line(at), crate::read::BlockRefKind::Heading);
+                let place = ctx.footnotes.place_at(buf.block_line(at), crate::places::BlockRefKind::Heading);
                 let prev_place = ctx.footnotes.swap_place(place);
                 let outer = std::mem::take(&mut ctx.left_out_closers);
                 let rendered = render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx);
@@ -1799,7 +1799,7 @@ fn render_split_inlines(
             return Ok(img_para);
         }
         let para_line = inner_ev.first().and_then(|(_, r)| buf.block_line(r.start));
-        let place = ctx.footnotes.place_at(para_line, crate::read::BlockRefKind::Paragraph);
+        let place = ctx.footnotes.place_at(para_line, crate::places::BlockRefKind::Paragraph);
         let prev_place = ctx.footnotes.swap_place(place);
         let mut html_state = HtmlBlockState::default();
         let res = if wrap_p {
@@ -1841,7 +1841,7 @@ fn render_split_inlines(
                 return Ok(());
             }
             let para_line = sub.first().and_then(|(_, r)| buf.block_line(r.start));
-            let place = ctx.footnotes.place_at(para_line, crate::read::BlockRefKind::Paragraph);
+            let place = ctx.footnotes.place_at(para_line, crate::places::BlockRefKind::Paragraph);
             let prev_place = ctx.footnotes.swap_place(place);
             let res = if wrap_p {
                 render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut()).map(|html| {
@@ -1965,7 +1965,7 @@ fn render_single_block(
         Event::Start(Tag::Heading { level, .. }) => {
             let lvl = (*level as u8).saturating_add(ctx.heading_shift).min(6);
             let at = events[0].1.start;
-            let place = ctx.footnotes.place_at(buf.block_line(at), crate::read::BlockRefKind::Heading);
+            let place = ctx.footnotes.place_at(buf.block_line(at), crate::places::BlockRefKind::Heading);
             let prev_place = ctx.footnotes.swap_place(place);
             let rendered = render_inlines_for_heading(buf, &events[1..events.len() - 1], ctx);
             ctx.footnotes.restore_place(prev_place);
@@ -2090,7 +2090,7 @@ fn render_single_block(
         Event::Start(Tag::Table(aligns)) => {
             let table_path = ctx.footnotes.path_at(
                 buf.block_line(events[0].1.start),
-                crate::read::BlockRefKind::Table,
+                crate::places::BlockRefKind::Table,
             );
             render_table(buf, aligns, &events[1..events.len() - 1], table_path, ctx)
         }

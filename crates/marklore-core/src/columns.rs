@@ -399,7 +399,7 @@ fn parse_body_inner(
     let local_defs = (!crate::read::has_active_ref_defs() && body.contains("]:"))
         .then(|| crate::refdefs::extract(body))
         .filter(|d| !d.is_empty());
-    let mut run = || {
+    let run = || {
         let mut out = Vec::new();
         let mut out_places = Vec::new();
         for sp in crate::read::split(body) {
