@@ -571,7 +571,7 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
     });
 
     // C (imglayout/structure): edit_image_attrs and move_beside preserve Block::Raw ID + undo/redo.
-    let img_row = "<img src=\"a.png\" width=\"45%\"> <img src=\"b.png\" width=\"45%\">\n";
+    let img_row = "<p align=\"center\"><img src=\"a.png\" width=\"45%\"> <img src=\"b.png\" width=\"45%\"></p>\n";
     in_note(img_row, Mode::Edit, |ed, vcx| {
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
             let raw_id = e.doc.blocks[0].block.id().unwrap();
@@ -616,7 +616,7 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
     });
 
     // C (imglayout/gaps): move_to_gap out of a 3-image HTML row inside a fold keeps remaining row ID + undo/redo.
-    let gap_note = "<details open>\n<summary>S</summary>\n\n<img src=\"a.png\" width=\"30%\"> <img src=\"b.png\" width=\"30%\"> <img src=\"c.png\" width=\"30%\">\n\n</details>\n";
+    let gap_note = "<details open>\n<summary>S</summary>\n\n<p align=\"center\"><img src=\"a.png\" width=\"30%\"> <img src=\"b.png\" width=\"30%\"> <img src=\"c.png\" width=\"30%\"></p>\n\n</details>\n";
     in_note(gap_note, Mode::Edit, |ed, vcx| {
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
             let row_path = TextPath { block: 0, steps: vec![Step::Details(1)], cell: None };

@@ -3794,7 +3794,7 @@ mod tests {
         assert_eq!(new_two.node(&TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }).unwrap().id(), Some(first_x));
 
         // C (gaps): moving one image out of a 3-image HTML row inside a fold keeps the remaining row's ID.
-        let img_src = "<details open>\n<summary>S</summary>\n\n<img src=\"a.png\" width=\"30%\"> <img src=\"b.png\" width=\"30%\"> <img src=\"c.png\" width=\"30%\">\n\n</details>\n";
+        let img_src = "<details open>\n<summary>S</summary>\n\n<p align=\"center\"><img src=\"a.png\" width=\"30%\"> <img src=\"b.png\" width=\"30%\"> <img src=\"c.png\" width=\"30%\"></p>\n\n</details>\n";
         let mut img_doc = Document::open(img_src);
         let row_path = TextPath { block: 0, steps: vec![Step::Details(1)], cell: None };
         let row_id = img_doc.node(&row_path).unwrap().id().unwrap();
