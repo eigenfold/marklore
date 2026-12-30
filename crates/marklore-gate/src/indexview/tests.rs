@@ -647,7 +647,7 @@ mod suite {
         let a_start = before_scan.lines[a_entry.line].start;
 
         let mut ix = IndexViewState::new();
-        ix.scan = Rc::new(index_list::scan_index(&after));
+        ix.scan = Arc::new(index_list::scan_index(&after));
         ix.last_edit_delta = Some((
             1,
             2,
@@ -667,6 +667,7 @@ mod suite {
             excerpt_key: None,
             is_folder: false,
             missing: false,
+            ambiguous: false,
             can_create_missing: false,
             can_unify: false,
             expandable: false,
@@ -846,7 +847,7 @@ mod suite {
 
         let mut ix = IndexViewState::new();
         ix.doc_rev = 2;
-        ix.scan = Rc::new(index_list::scan_index(after));
+        ix.scan = Arc::new(index_list::scan_index(after));
         for e in &ix.scan.entries {
             ix.slots.push(IndexSlot::Entry(Box::new(EntryRowData {
                 ix_id: format!("own:{}", e.line),
@@ -862,6 +863,7 @@ mod suite {
                 excerpt_key: None,
                 is_folder: false,
                 missing: false,
+                ambiguous: false,
                 can_create_missing: false,
                 can_unify: false,
                 expandable: false,
@@ -1075,7 +1077,7 @@ mod suite {
         let outside_note = outside.join("Secret.md");
         fs::write(&outside_note, "# Secret\n").unwrap();
 
-        let scan_root = index_list::scan_index(&fs::read_to_string(lib.join("_目录.md")).unwrap());
+        let scan_root = Arc::new(index_list::scan_index(&fs::read_to_string(lib.join("_目录.md")).unwrap()));
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(lib.clone()),
             watch_roots: vec![lib.clone()],
@@ -1141,7 +1143,7 @@ mod suite {
         fs::write(sub_dir.join("B.md"), "# Note B\n\nSubfolder B excerpt.\n").unwrap();
 
         // F5: cached subfolder without its own index must preload Below excerpts during preparation.
-        let scan_root = index_list::scan_index("- [Sub](Sub/)\n");
+        let scan_root = Arc::new(index_list::scan_index("- [Sub](Sub/)\n"));
         let cached_sub_children = vec![
             FolderChild {
                 name: "A.md".into(),
@@ -1275,7 +1277,7 @@ mod suite {
 
         // Chinese library open + subfolder prep succeeds.
         let scan_cjk =
-            index_list::scan_index(&fs::read_to_string(sibling_cjk.join("_目录.md")).unwrap());
+            Arc::new(index_list::scan_index(&fs::read_to_string(sibling_cjk.join("_目录.md")).unwrap()));
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(sibling_cjk.clone()),
             watch_roots: vec![sibling_cjk.clone()],
@@ -1384,7 +1386,7 @@ mod suite {
         assert!(listed.items.iter().any(|c| c.name == long_name));
         assert!(listed.items.iter().any(|c| c.name == spaced_name));
 
-        let scan = index_list::scan_index(&idx);
+        let scan = Arc::new(index_list::scan_index(&idx));
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(base.clone()),
             watch_roots: vec![base.clone()],
@@ -1662,7 +1664,7 @@ mod suite {
             watch_roots: vec![base.clone()],
             folder_path: plain.clone(),
             is_generated: true,
-            scan_root: index_list::scan_index(""),
+            scan_root: Arc::new(index_list::scan_index("")),
             folded: HashSet::from(["+ix:sub".to_string()]),
             cached_root: None,
             cached_subfolders: HashMap::new(),
@@ -1776,6 +1778,7 @@ mod suite {
             excerpt_key: None,
             is_folder: false,
             missing,
+            ambiguous: false,
             can_create_missing: can_create,
             can_unify: false,
             expandable: false,
@@ -2205,6 +2208,7 @@ mod suite {
             excerpt_key: excerpt_key.map(String::from),
             is_folder,
             missing,
+            ambiguous: false,
             can_create_missing: false,
             can_unify: false,
             expandable: is_folder,
@@ -2505,7 +2509,7 @@ mod suite {
             watch_roots: vec![dir.clone()],
             folder_path: dir.clone(),
             is_generated: false,
-            scan_root: index_list::scan_index(&index),
+            scan_root: Arc::new(index_list::scan_index(&index)),
             folded: HashSet::new(),
             cached_root: None,
             cached_subfolders: HashMap::new(),

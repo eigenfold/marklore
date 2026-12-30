@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, Pixels, Point, Subscription, Task, Window, actions,
@@ -55,6 +56,7 @@ use crate::sectionfold::Level;
 pub(crate) use load::format_case_recovery_toast;
 #[cfg(test)]
 pub(crate) use create::{NewPageError, created_dest, new_page_write};
+pub(crate) use actions::current_scan;
 #[cfg(test)]
 pub(crate) use actions::{MissingCreated, MissingMake, missing_entry_write};
 use actions::parse_missing_create_target;
@@ -355,6 +357,7 @@ pub(crate) struct EntryRowData {
     pub(crate) excerpt_key: Option<String>,
     pub(crate) is_folder: bool,
     pub(crate) missing: bool,
+    pub(crate) ambiguous: bool,
     pub(crate) can_create_missing: bool,
     pub(crate) can_unify: bool,
     pub(crate) expandable: bool,
@@ -637,7 +640,7 @@ pub(crate) struct IndexViewState {
     pub(crate) generated_folder: Option<PathBuf>,
     pub(crate) doc_rev: u64,
     pub(crate) mode_is_edit: bool,
-    pub(crate) scan: Rc<IndexScan>,
+    pub(crate) scan: Arc<IndexScan>,
     pub(crate) folder: Option<FolderInfo>,
     pub(crate) subfolders: HashMap<String, SubfolderInfo>,
     pub(crate) sub_version: u64,
@@ -725,7 +728,7 @@ impl IndexViewState {
             generated_folder,
             doc_rev: 0,
             mode_is_edit: false,
-            scan: Rc::new(index_list::scan_index("")),
+            scan: Arc::new(index_list::scan_index("")),
             folder: None,
             subfolders: HashMap::new(),
             sub_version: 0,
@@ -1321,6 +1324,19 @@ pub(super) fn strip_library_prefix(root: &Path, path: &Path) -> Option<PathBuf> 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryMatchState {
+    Present,
+    Missing,
+    Ambiguous,
+}
+
+pub(super) struct MatchedEntry<'a> {
+    pub(super) child: Option<&'a FolderChild>,
+    pub(super) state: EntryMatchState,
+    pub(super) is_folder: bool,
+}
+
 /// One match for the preload walk and the drawn row, including whether the
 /// containing folder has actually been listed.
 fn match_entry<'a>(
@@ -1329,7 +1345,7 @@ fn match_entry<'a>(
     info: Option<&'a FolderInfo>,
     sub: Option<&'a SubfolderInfo>,
     nested: bool,
-) -> (Option<&'a FolderChild>, bool, bool) {
+) -> MatchedEntry<'a> {
     let listing = if nested {
         sub.filter(|s| s.status == LoadStatus::Ready).map(|s| (&s.by_name, s.items.as_slice()))
     } else {
@@ -1354,8 +1370,15 @@ fn match_entry<'a>(
             listing.is_some() && checked_missing
         }
     );
-    let folder = index_list::folder_entry(&entry.href, |_| child.is_some_and(|c| c.directory));
-    (child, missing, folder)
+    let is_folder = index_list::folder_entry(&entry.href, |_| child.is_some_and(|c| c.directory));
+    let state = if ambiguous {
+        EntryMatchState::Ambiguous
+    } else if missing {
+        EntryMatchState::Missing
+    } else {
+        EntryMatchState::Present
+    };
+    MatchedEntry { child, state, is_folder }
 }
 
 /// Three-way result of probing an index-page link target on disk.
@@ -1383,20 +1406,6 @@ pub(crate) fn probe_index_link_target_in(
             }
             _ => TargetProbe::Missing,
         },
-    }
-}
-
-/// Evaluates an index-page link target on disk: returns `(resolved_valid, exists, is_dir)`.
-/// Checks library scope (`resolve_library_path`) before file/link kind so callers
-/// and target polling share one authoritative rule (#T368).
-pub(crate) fn probe_index_link_target(
-    library_root: Option<&Path>,
-    path: &Path,
-    file_only: bool,
-) -> (Option<PathBuf>, bool, bool) {
-    match probe_index_link_target_in(&mut treeops::Listings::default(), library_root, path, file_only) {
-        TargetProbe::Found { path, is_dir } => (Some(path), true, is_dir),
-        TargetProbe::Ambiguous | TargetProbe::Missing => (None, false, false),
     }
 }
 

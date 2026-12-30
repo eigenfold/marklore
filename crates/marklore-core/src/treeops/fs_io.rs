@@ -2647,13 +2647,16 @@ pub fn edit_tree_index(
         tree_child(root, folder, target)?;
     }
     let index = saved_index(folder, drafts)?.ok_or_else(|| t("这个文件夹没有目录文件"))?;
-    let folders: HashSet<_> = fs::read_dir(folder).map_err(|e| e.to_string())?
+    let children: Vec<(String, bool)> = fs::read_dir(folder).map_err(|e| e.to_string())?
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .map(|entry| {
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            (entry.file_name().to_string_lossy().into_owned(), is_dir)
+        })
         .collect();
+    let names = crate::index_list::FolderNames::new(children.iter().map(|(n, _)| n.as_str()));
     rewrite_file_with(&index, backups, |text| {
-        edit_index_text(text, name, edit, |n| folders.contains(&n.to_lowercase()))
+        edit_index_text(text, &names, name, edit, |n| names.find(n).is_some_and(|i| children[i].1))
     })
     .map(|write| write.map(|(record, before, after)| {
         let text = library::decode_note_bytes(before).ok().zip(library::decode_note_bytes(after).ok());
@@ -2870,17 +2873,19 @@ pub(super) fn create_entry_in(
 
     let mut change = ParentIndexChange::default();
     if let Some(index) = find_index(&folder_canon) {
+        let dir_names = Listings::default().names(&folder_canon);
+        let names = crate::index_list::FolderNames::new(dir_names.iter().map(String::as_str));
         let idx_key = path_key(&index.path.to_string_lossy());
         let apply = |idx_text: &str| -> Option<String> {
             let mut next = idx_text.to_string();
             if let Some(u) = under {
-                if let Some(added_parent) = insert_entry(&next, u, false, None, None) {
+                if let Some(added_parent) = insert_entry_in(&next, &names, u, false, None, None) {
                     next = added_parent;
                 }
-                if let Some(added) = insert_entry(&next, &full, is_folder, None, Some(u)) {
+                if let Some(added) = insert_entry_in(&next, &names, &full, is_folder, None, Some(u)) {
                     next = added;
                 }
-            } else if let Some(added) = insert_entry(&next, &full, is_folder, None, None) {
+            } else if let Some(added) = insert_entry_in(&next, &names, &full, is_folder, None, None) {
                 next = added;
             }
             (next != idx_text).then_some(next)

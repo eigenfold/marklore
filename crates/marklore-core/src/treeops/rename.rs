@@ -1660,7 +1660,7 @@ pub(super) fn execute_library_rename_with_hooks(
 
     for (w, result) in write_prepared_disk_chunks(&disk_writes, planned_backups, before_write_hook) {
         if let Err(ReplaceCheckedError::Drifted(_)) = &result {
-            let mut drift = roll_back_writes(file_label(&w.now_path), &written_entries);
+            let mut drift = roll_back_writes(file_label(&w.now_path), None, &written_entries);
             let remaining = if moved {
                 roll_back_moves(&moves, std::slice::from_ref(&plan.source_id), &mut drift)
             } else {
