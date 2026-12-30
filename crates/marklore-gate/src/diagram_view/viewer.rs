@@ -817,13 +817,21 @@ impl gpui::Render for ViewerView {
             )
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
+                let step = match crate::smooth_scroll::ctrl_wheel_action_at(
+                    ev,
+                    cx.background_executor().now(),
+                ) {
+                    crate::smooth_scroll::CtrlWheel::Swallow => return,
+                    crate::smooth_scroll::CtrlWheel::Zoom(_) => 0.01,
+                    crate::smooth_scroll::CtrlWheel::Pass => 0.0015,
+                };
                 // Three lines of 20 px a notch, also where a notch is a whole screen.
                 let page = size(px(60.0), px(60.0));
                 let dy = f32::from(crate::smooth_scroll::wheel_px(ev.delta, px(20.0), page).y);
                 if dy != 0.0 {
-                    let step = if crate::keys::primary_or_ctrl(&ev.modifiers) { 0.01 } else { 0.0015 };
                     let animate = crate::motion::enabled(cx);
                     if v.state.borrow_mut().zoom_by((dy * step).exp(), Some(ev.position), window, animate) {
+                        crate::smooth_scroll::note_view_scroll(cx.entity_id());
                         cx.notify();
                     }
                 }
@@ -863,7 +871,7 @@ mod tests {
     fn characterize_diagram_viewer_frame_scrim_focus_and_keys() {
         use std::rc::Rc;
         use std::sync::Arc;
-        use gpui::{Bounds, Modifiers, MouseButton, point, px, size};
+        use gpui::{Bounds, Modifiers, MouseButton, ScrollEvent, point, px, size};
         use super::super::{Compiled, CompileKey, DiagramPicture};
         use super::ZOOM_MIN;
 
@@ -1021,6 +1029,53 @@ mod tests {
             assert!(ed.read(cx).diagram_viewer.is_none());
             assert!(ed_focus.is_focused(w));
         });
+
+        // Before #3: Ctrl+touchpad is swallowed without zooming; Ctrl+wheel zooms and bumps view epoch.
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.open_diagram_viewer_compiled(compiled.clone(), w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let (viewer_id, center) = vcx.update(|_, cx| {
+            let v = ed.read(cx).diagram_viewer.as_ref().unwrap();
+            (v.entity.entity_id(), v.state.borrow().area.get().expect("viewer area").center())
+        });
+        let epoch0 = crate::smooth_scroll::view_scroll_epoch(viewer_id);
+        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        vcx.simulate_mouse_move(center, None, Modifiers::none());
+        vcx.update(|w, cx| {
+            w.dispatch_event(
+                gpui::PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+                    modifiers: Modifiers { control: true, ..Default::default() },
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: Default::default(),
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).diagram_viewer.as_ref().unwrap().state.borrow().zoom), None, "viewer: Ctrl+touchpad swallowed");
+        assert_eq!(crate::smooth_scroll::view_scroll_epoch(viewer_id), epoch0, "viewer: Ctrl+touchpad did not bump epoch");
+        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        vcx.update(|w, cx| {
+            w.dispatch_event(
+                gpui::PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: gpui::ScrollDelta::Lines(point(0.0, 2.0)),
+                    modifiers: Modifiers { control: true, ..Default::default() },
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: Default::default(),
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| ed.read(cx).diagram_viewer.as_ref().unwrap().state.borrow().zoom.is_some()), "viewer: Ctrl+wheel zooms");
+        assert_ne!(crate::smooth_scroll::view_scroll_epoch(viewer_id), epoch0, "viewer: Ctrl+wheel bumps view epoch");
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
 
         // Reopen: click inside surface keeps open; right/left click in top 16 px scrim margin over tab0 occludes tab0 and closes on left click.
         vcx.update(|w, cx| {

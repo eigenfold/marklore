@@ -1483,16 +1483,23 @@ fn tab_strip_wheel(scroll: ScrollHandle, glide: TabStripGlide, shell_id: EntityI
                 if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                     return;
                 }
-                match classify_tab_wheel(ev.delta, scroll.bounds().size.width) {
+                if crate::smooth_scroll::ctrl_wheel_action_at(ev, cx.background_executor().now())
+                    != crate::smooth_scroll::CtrlWheel::Pass
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                let outcome = match classify_tab_wheel(ev.delta, scroll.bounds().size.width) {
                     Some(TabWheelAction::Browse { delta, smooth }) => {
-                        glide.browse(delta, smooth, &scroll, shell_id, window, cx);
-                        cx.stop_propagation();
+                        glide.browse(delta, smooth, &scroll, shell_id, window, cx)
                     }
                     Some(TabWheelAction::HorizontalDirect { delta }) => {
-                        glide.direct_horizontal(delta, &scroll, shell_id, cx);
-                        cx.stop_propagation();
+                        glide.direct_horizontal(delta, &scroll, shell_id, cx)
                     }
-                    None => {}
+                    None => crate::smooth_scroll::WheelOutcome::IGNORED,
+                };
+                if outcome.used {
+                    cx.stop_propagation();
                 }
             });
         },

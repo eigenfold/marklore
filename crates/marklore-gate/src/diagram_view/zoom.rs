@@ -26,11 +26,11 @@ pub(super) const ZOOM_MAX: f32 = 4.0;
 const ZOOM_STEPS: &[f32] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
 
 pub(crate) fn step_zoom_in(current: f32) -> f32 {
-    ZOOM_STEPS.iter().copied().find(|&s| s > current + 0.005).unwrap_or(ZOOM_MAX)
+    ZOOM_STEPS.iter().copied().find(|&s| s > current + 0.005).unwrap_or(current.max(ZOOM_MAX))
 }
 
 pub(crate) fn step_zoom_out(current: f32) -> f32 {
-    ZOOM_STEPS.iter().rev().copied().find(|&s| s < current - 0.005).unwrap_or(ZOOM_MIN)
+    ZOOM_STEPS.iter().rev().copied().find(|&s| s < current - 0.005).unwrap_or(current.min(ZOOM_MIN))
 }
 
 pub(super) fn can_zoom_in(current: f32) -> bool {
@@ -223,21 +223,27 @@ pub(super) fn diagram_card(
                 if !ed_out.read(cx).preview_hit_is_stale(doc_rev)
                     && inline_zoom_step(&ed_out, &p_out, base_fit, -1, cx)
                 {
-                    ed_out.update(cx, |e, cx| e.dismiss_floating_on_viewport_change(window, cx));
+                    ed_out.update(cx, |e, cx| {
+                        e.dismiss_floating_on_viewport_change(crate::editor::ViewportChange::PageLayout, window, cx);
+                    });
                 }
             }),
             on_reset: Rc::new(move |window, cx| {
                 if !ed_reset.read(cx).preview_hit_is_stale(doc_rev)
                     && set_inline_zoom(&ed_reset, &p_reset, None, cx)
                 {
-                    ed_reset.update(cx, |e, cx| e.dismiss_floating_on_viewport_change(window, cx));
+                    ed_reset.update(cx, |e, cx| {
+                        e.dismiss_floating_on_viewport_change(crate::editor::ViewportChange::PageLayout, window, cx);
+                    });
                 }
             }),
             on_zoom_in: Rc::new(move |window, cx| {
                 if !ed_in.read(cx).preview_hit_is_stale(doc_rev)
                     && inline_zoom_step(&ed_in, &p_in, base_fit, 1, cx)
                 {
-                    ed_in.update(cx, |e, cx| e.dismiss_floating_on_viewport_change(window, cx));
+                    ed_in.update(cx, |e, cx| {
+                        e.dismiss_floating_on_viewport_change(crate::editor::ViewportChange::PageLayout, window, cx);
+                    });
                 }
             }),
         }
@@ -409,7 +415,9 @@ pub(super) fn host_card(
                             && !ed.read(cx).preview_hit_is_stale(rev)
                             && inline_zoom_step(&ed, &at_zoom, base_scale, i32::from(step), cx)
                         {
-                            ed.update(cx, |e, cx| e.dismiss_floating_on_viewport_change(window, cx));
+                            ed.update(cx, |e, cx| {
+                                e.dismiss_floating_on_viewport_change(crate::editor::ViewportChange::PageLayout, window, cx);
+                            });
                         }
                     });
                 },

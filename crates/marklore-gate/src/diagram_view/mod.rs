@@ -905,6 +905,16 @@ pub(crate) fn pending_count() -> usize {
     STORE.with(|s| s.borrow().compiling.len() + s.borrow().raster_queue.len())
 }
 
+#[cfg(test)]
+pub(crate) fn is_compiling_for_test() -> bool {
+    STORE.with(|s| !s.borrow().compiling.is_empty())
+}
+
+#[cfg(test)]
+pub(crate) fn inline_zoom_gen_for_test() -> u64 {
+    STORE.with(|s| s.borrow().inline_zoom_gen)
+}
+
 /// Drops any in-flight diagram fade-in overlays so a diagram that finished
 /// during startup settle paints at full opacity on the first presented frame.
 pub(crate) fn clear_active_fades() {
@@ -2612,6 +2622,8 @@ mod tests {
         assert_eq!(step_zoom_in(4.0), ZOOM_MAX);
         assert_eq!(step_zoom_out(1.25), 1.0);
         assert_eq!(step_zoom_out(0.25), ZOOM_MIN);
+        assert_eq!(step_zoom_out(0.15), 0.15);
+        assert_eq!(step_zoom_in(0.15), 0.25);
         assert!(can_zoom_in(1.0) && !can_zoom_in(4.0));
         assert!(can_zoom_out(1.0) && !can_zoom_out(0.25));
         assert_eq!(format_zoom_pct(0.8), "80%");

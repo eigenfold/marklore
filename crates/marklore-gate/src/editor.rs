@@ -32,7 +32,7 @@ mod outline_step;
 pub(crate) use outline_step::*;
 
 mod render;
-pub(crate) use render::EditorHost;
+pub(crate) use render::{EditorHost, ViewportChange};
 
 #[path = "editor_savebase.rs"]
 mod savebase;
@@ -1883,6 +1883,9 @@ impl Editor {
         }
         self.flush_drag_move(cx);
         self.autoscroll = Some(ev.position);
+        if self.drag.pending_drag_sample.is_some() {
+            self.drag.pending_drag_sample = Some(ev.position);
+        }
         if self.smooth_scroll.is_animating() {
             self.smooth_scroll.cancel();
         }
@@ -1891,7 +1894,7 @@ impl Editor {
 
     /// One frame of edge drag scroll using the real elapsed time since the last
     /// frame; post-paint selection extension runs against the newly drawn frame.
-    fn step_edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.autoscroll.filter(|_| self.dragging) else { return };
         let view = self.effective_drag_viewport();
         let mut track = self.drag.edge_track;
@@ -1907,6 +1910,7 @@ impl Editor {
                 return;
             }
             crate::find::input_drag::EdgeStep::AtEnd => {
+                self.drag.edge_track.park_at_end(&self.list, pos);
                 self.drag.pending_drag_sample = Some(pos);
                 self.autoscroll = None;
                 cx.notify();
@@ -1919,6 +1923,7 @@ impl Editor {
                 self.drag.pending_drag_sample = Some(pos);
                 cx.notify();
                 if !more {
+                    self.drag.edge_track.park_at_end(&self.list, pos);
                     self.autoscroll = None;
                     return;
                 }
