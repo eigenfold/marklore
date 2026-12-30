@@ -275,25 +275,30 @@ impl TargetLines {
     }
 }
 
-/// Every place in a block's source that reads as a target, in order: read as a
-/// whole, for tags over several lines, and line by line, for those after a `<`
-/// in code, which is no tag.
+/// Every place in a block's source that reads as a target, in order: those
+/// within a line, and the tags over several lines. A `<` in code is no tag, but
+/// reads as one that ends with the next element: what holds a place found
+/// within a line is not taken for a tag.
 fn places_in_source(text: &str) -> Vec<(usize, HtmlTarget)> {
     let mut found = Vec::new();
-    let mut read = |start: usize, part: &str| {
-        visit_html_targets(part, |tag, target| {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        visit_html_targets(line, |tag, target| {
             found.push((start + tag.start, target));
             false
         });
-    };
-    read(0, text);
-    let mut start = 0;
-    for line in text.split_inclusive('\n') {
-        read(start, line);
         start += line.len();
     }
+    let mut over_lines = Vec::new();
+    visit_html_targets(text, |tag, target| {
+        let next = found.partition_point(|(at, _)| *at < tag.start);
+        if found.get(next).is_none_or(|(at, _)| *at >= tag.end) {
+            over_lines.push((tag.start, target));
+        }
+        false
+    });
+    found.extend(over_lines);
     found.sort_by_key(|(at, _)| *at);
-    found.dedup_by_key(|(at, _)| *at);
     found
 }
 
