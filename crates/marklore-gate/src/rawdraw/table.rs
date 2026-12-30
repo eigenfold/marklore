@@ -137,22 +137,34 @@ pub(crate) struct NoteVersion {
     pub cjk_emphasis: bool,
 }
 
-/// What the kept texts of a raw block were read from: the note's revision, how
-/// emphasis is read, and the block's source by where it lies and how long it
-/// is. An edit asks for texts before it gives the note its next revision; the
-/// source it wrote lies elsewhere, so what was read before does not answer.
-#[derive(Clone, Copy, PartialEq)]
-struct TextsVersion {
+/// What a note's cached raw-block texts and views depend on: the note's
+/// revision, raw-block inner revision, emphasis setting, and link definitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RawVersion {
     doc_rev: u64,
+    raw_inner_rev: u64,
     cjk_emphasis: bool,
-    source: (usize, usize),
+    ref_hash: u64,
+}
+
+impl RawVersion {
+    pub(crate) fn of(doc_rev: u64, doc: &marklore_core::Document) -> Self {
+        Self {
+            doc_rev,
+            raw_inner_rev: doc.raw_inner_rev(),
+            cjk_emphasis: marklore_core::read::cjk_emphasis(),
+            ref_hash: doc.ref_defs().hash(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct NoteRead {
     table: Option<(NoteVersion, Rc<NoteTable>)>,
-    texts: Option<(TextsVersion, Rc<RawTexts>)>,
-    view: Option<((u64, u8, u64), Rc<PreparedView>)>,
+    texts: Option<((RawVersion, RawKind), Rc<RawTexts>)>,
+    view: Option<((RawVersion, RawKind), Rc<PreparedView>)>,
+    last_paint: u64,
+    last_used: u64,
 }
 
 /// The table at `path` of the note drawn into `hits`, read once for each
@@ -164,13 +176,19 @@ pub(crate) fn note_table(
     read: impl FnOnce() -> NoteTable,
 ) -> Rc<NoteTable> {
     let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
+    let paint = hits.paint_gen();
     let kept = TABLE_CACHE.with(|c| {
-        c.borrow()
-            .notes
-            .get(&place)
-            .and_then(|n| n.table.as_ref())
+        let mut cache = c.borrow_mut();
+        let stamp = cache.next_stamp();
+        let entry = cache.notes.get_mut(&place)?;
+        let hit = entry
+            .table
+            .as_ref()
             .filter(|(v, _)| *v == version)
-            .map(|(_, table)| Rc::clone(table))
+            .map(|(_, table)| Rc::clone(table))?;
+        entry.last_used = stamp;
+        entry.last_paint = paint;
+        Some(hit)
     });
     if let Some(table) = kept {
         return table;
@@ -179,68 +197,93 @@ pub(crate) fn note_table(
     table_work::count(|w| w.tables_read += 1);
     let table = Rc::new(read());
     TABLE_CACHE.with(|c| {
-        keep_entry(&mut c.borrow_mut().notes, place).table = Some((version, Rc::clone(&table)));
+        let mut cache = c.borrow_mut();
+        let stamp = cache.next_stamp();
+        let entry = cache.note_entry(place, version.doc_rev, None, Some(version), paint);
+        entry.table = Some((version, Rc::clone(&table)));
+        entry.last_used = stamp;
+        entry.last_paint = paint;
     });
     table
 }
 
 /// The texts of the raw block at `path` of the note drawn into `hits`, kept by
-/// path and [`TextsVersion`] so lookups neither hash nor copy `source`.
+/// path and `(RawVersion, RawKind)` so lookups neither hash nor copy `source`.
 pub(crate) fn note_raw_texts(
     hits: &TableHits,
     path: &TextPath,
-    doc_rev: u64,
-    source: &str,
+    version: RawVersion,
+    kind: RawKind,
     read: impl FnOnce() -> Rc<RawTexts>,
 ) -> Rc<RawTexts> {
     let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
-    let version = TextsVersion {
-        doc_rev,
-        cjk_emphasis: marklore_core::read::cjk_emphasis(),
-        source: (source.as_ptr() as usize, source.len()),
-    };
+    let key = (version, kind);
+    let paint = hits.paint_gen();
     let kept = TABLE_CACHE.with(|c| {
-        c.borrow()
-            .notes
-            .get(&place)
-            .and_then(|n| n.texts.as_ref())
-            .filter(|(v, _)| *v == version)
-            .map(|(_, texts)| Rc::clone(texts))
+        let mut cache = c.borrow_mut();
+        let stamp = cache.next_stamp();
+        let entry = cache.notes.get_mut(&place)?;
+        let hit = entry
+            .texts
+            .as_ref()
+            .filter(|(v, _)| *v == key)
+            .map(|(_, texts)| Rc::clone(texts))?;
+        entry.last_used = stamp;
+        entry.last_paint = paint;
+        Some(hit)
     });
     if let Some(texts) = kept {
         return texts;
     }
     let texts = read();
     TABLE_CACHE.with(|c| {
-        keep_entry(&mut c.borrow_mut().notes, place).texts = Some((version, Rc::clone(&texts)));
+        let mut cache = c.borrow_mut();
+        let stamp = cache.next_stamp();
+        let entry = cache.note_entry(place, version.doc_rev, Some(version), None, paint);
+        entry.texts = Some((key, Rc::clone(&texts)));
+        entry.last_used = stamp;
+        entry.last_paint = paint;
     });
     texts
 }
 
 /// The parsed view of the raw block at `path` of the note drawn into `hits`,
-/// kept by `(doc_rev, kind_tag, ref_hash)` and path so painting neither hashes
-/// nor compares `source`.
+/// kept by path and `(RawVersion, RawKind)` so painting neither hashes nor
+/// compares `source`.
 pub(super) fn note_raw_view(
     hits: &TableHits,
     path: &TextPath,
-    version: (u64, u8, u64),
+    version: RawVersion,
+    kind: RawKind,
     read: impl FnOnce() -> Rc<PreparedView>,
 ) -> Rc<PreparedView> {
     let place = TablePlace { owner: TableOwner::of_note(hits), path: path.clone() };
+    let key = (version, kind);
+    let paint = hits.paint_gen();
     let kept = TABLE_CACHE.with(|c| {
-        c.borrow()
-            .notes
-            .get(&place)
-            .and_then(|n| n.view.as_ref())
-            .filter(|(v, _)| *v == version)
-            .map(|(_, view)| Rc::clone(view))
+        let mut cache = c.borrow_mut();
+        let stamp = cache.next_stamp();
+        let entry = cache.notes.get_mut(&place)?;
+        let hit = entry
+            .view
+            .as_ref()
+            .filter(|(v, _)| *v == key)
+            .map(|(_, view)| Rc::clone(view))?;
+        entry.last_used = stamp;
+        entry.last_paint = paint;
+        Some(hit)
     });
     if let Some(view) = kept {
         return view;
     }
     let view = read();
     TABLE_CACHE.with(|c| {
-        keep_entry(&mut c.borrow_mut().notes, place).view = Some((version, Rc::clone(&view)));
+        let mut cache = c.borrow_mut();
+        let stamp = cache.next_stamp();
+        let entry = cache.note_entry(place, version.doc_rev, Some(version), None, paint);
+        entry.view = Some((key, Rc::clone(&view)));
+        entry.last_used = stamp;
+        entry.last_paint = paint;
     });
     view
 }
@@ -269,6 +312,13 @@ impl TableOwner {
         match self {
             Self::Note(boxes) => boxes.as_ptr() as usize,
             Self::Text(table) => Rc::as_ptr(table) as usize,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Note(boxes) => boxes.strong_count() > 0,
+            Self::Text(_) => true,
         }
     }
 }
@@ -381,32 +431,127 @@ impl TableLayout {
     }
 }
 
+const NOTES_CAP: usize = 128;
+const LAYOUTS_CAP: usize = 128;
+
+fn is_ancestor(parent: &TextPath, child: &TextPath) -> bool {
+    parent.block == child.block
+        && parent.cell.is_none()
+        && child.steps.starts_with(&parent.steps)
+}
+
 /// What is kept of the tables and raw blocks drawn: each note's as read
-/// (`note_table`, `note_raw_texts`), and each table's last layout in a context.
+/// (`note_table`, `note_raw_texts`, `note_raw_view`), and each table's last
+/// layout in a context.
 #[derive(Default)]
 struct TableCache {
+    stamp: u64,
     notes: HashMap<TablePlace, NoteRead>,
-    layouts: HashMap<(TablePlace, TableLayoutContext), Rc<TableLayout>>,
+    layouts: HashMap<(TablePlace, TableLayoutContext), (u64, Rc<TableLayout>)>,
+}
+
+impl TableCache {
+    fn next_stamp(&mut self) -> u64 {
+        self.stamp = self.stamp.wrapping_add(1);
+        self.stamp
+    }
+
+    fn evict_notes(
+        &mut self,
+        place: &TablePlace,
+        cur_doc_rev: u64,
+        cur_raw: Option<RawVersion>,
+        cur_table: Option<NoteVersion>,
+        cur_paint: u64,
+    ) {
+        if self.notes.len() < NOTES_CAP || self.notes.contains_key(place) {
+            return;
+        }
+        self.notes.retain(|k, _| k.owner.is_alive());
+        self.notes.retain(|k, v| {
+            if k.owner != place.owner {
+                return true;
+            }
+            if v.table.as_ref().is_some_and(|(tv, _)| {
+                tv.doc_rev != cur_doc_rev || cur_table.is_some_and(|cv| *tv != cv)
+            }) {
+                v.table = None;
+            }
+            if v.texts.as_ref().is_some_and(|((tv, _), _)| {
+                tv.doc_rev != cur_doc_rev || cur_raw.is_some_and(|cv| *tv != cv)
+            }) {
+                v.texts = None;
+            }
+            if v.view.as_ref().is_some_and(|((vv, _), _)| {
+                vv.doc_rev != cur_doc_rev || cur_raw.is_some_and(|cv| *vv != cv)
+            }) {
+                v.view = None;
+            }
+            v.table.is_some() || v.texts.is_some() || v.view.is_some()
+        });
+        while self.notes.len() >= NOTES_CAP {
+            let victim = self
+                .notes
+                .iter()
+                .filter(|(k, _)| k.owner != place.owner)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    self.notes
+                        .iter()
+                        .filter(|(k, v)| {
+                            k.owner == place.owner
+                                && !is_ancestor(&k.path, &place.path)
+                                && !(cur_paint > 0 && v.last_paint == cur_paint)
+                        })
+                        .min_by_key(|(_, v)| (v.texts.is_some(), v.last_used))
+                        .map(|(k, _)| k.clone())
+                });
+            match victim {
+                Some(k) => {
+                    self.notes.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn note_entry(
+        &mut self,
+        place: TablePlace,
+        cur_doc_rev: u64,
+        cur_raw: Option<RawVersion>,
+        cur_table: Option<NoteVersion>,
+        cur_paint: u64,
+    ) -> &mut NoteRead {
+        self.evict_notes(&place, cur_doc_rev, cur_raw, cur_table, cur_paint);
+        self.notes.entry(place).or_default()
+    }
+
+    fn keep_layout(&mut self, key: (TablePlace, TableLayoutContext), value: Rc<TableLayout>) {
+        let stamp = self.next_stamp();
+        if self.layouts.len() >= LAYOUTS_CAP && !self.layouts.contains_key(&key) {
+            self.layouts.retain(|(p, _), _| p.owner.is_alive());
+            while self.layouts.len() >= LAYOUTS_CAP {
+                let victim = self
+                    .layouts
+                    .iter()
+                    .min_by_key(|(_, (used, _))| *used)
+                    .map(|(k, _)| k.clone());
+                match victim {
+                    Some(k) => {
+                        self.layouts.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.layouts.insert(key, (stamp, value));
+    }
 }
 
 thread_local! {
     static TABLE_CACHE: RefCell<TableCache> = RefCell::default();
-}
-
-fn cap_cache<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: &K) {
-    if map.len() >= 128 && !map.contains_key(key) {
-        map.clear();
-    }
-}
-
-fn keep_entry<K: Eq + Hash, V: Default>(map: &mut HashMap<K, V>, key: K) -> &mut V {
-    cap_cache(map, &key);
-    map.entry(key).or_default()
-}
-
-fn keep<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, value: V) {
-    cap_cache(map, &key);
-    map.insert(key, value);
 }
 
 pub(super) fn clear_cache() {
@@ -418,7 +563,7 @@ pub(super) fn cached_footnote_numbers(owner: Option<usize>) -> Vec<(usize, Vec<O
     TABLE_CACHE.with(|c| {
         let cache = c.borrow();
         let mut out = Vec::new();
-        for ((_, ctx), lay) in &cache.layouts {
+        for ((_, ctx), (_, lay)) in &cache.layouts {
             if ctx.fn_owner == owner {
                 for (&row, nums) in &lay.numbers {
                     out.push((row, nums.clone()));
@@ -795,7 +940,13 @@ impl TableElement {
             fn_occ_hash: self.fn_occ_hash,
         };
         let key = (place, ctx);
-        let last = TABLE_CACHE.with(|c| c.borrow().layouts.get(&key).cloned());
+        let last = TABLE_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let stamp = cache.next_stamp();
+            let entry = cache.layouts.get_mut(&key)?;
+            entry.0 = stamp;
+            Some(Rc::clone(&entry.1))
+        });
 
         let footnotes = &self.doc_ctx.footnotes;
         let same_index = |last: &TableLayout| match (&*last.footnotes.borrow(), footnotes) {
@@ -931,7 +1082,7 @@ impl TableElement {
             divider_h,
             row_ys: RefCell::default(),
         });
-        TABLE_CACHE.with(|c| keep(&mut c.borrow_mut().layouts, key, Rc::clone(&layout)));
+        TABLE_CACHE.with(|c| c.borrow_mut().keep_layout(key, Rc::clone(&layout)));
         layout
     }
 }
@@ -1540,9 +1691,18 @@ pub struct TableHits {
     boxes: Rc<RefCell<std::collections::BTreeMap<TextPath, TableBoxes>>>,
     scroll_boxes: Rc<RefCell<std::collections::BTreeMap<TextPath, hscroll::ScrollBox>>>,
     virtuals: Rc<RefCell<TableVirtuals>>,
+    paint_gen: Rc<std::cell::Cell<u64>>,
 }
 
 impl TableHits {
+    pub(crate) fn begin_paint(&self) {
+        self.paint_gen.set(self.paint_gen.get().wrapping_add(1).max(1));
+    }
+
+    pub(super) fn paint_gen(&self) -> u64 {
+        self.paint_gen.get()
+    }
+
     /// Called as the note is drawn again (with the painted text blocks).
     pub fn clear(&self) {
         self.boxes.borrow_mut().clear();
@@ -2245,7 +2405,7 @@ mod tests {
                 let shown: BTreeMap<usize, FootnoteNumbers> = TABLE_CACHE.with(|c| {
                     let cache = c.borrow();
                     let of_note = cache.layouts.iter().filter(|((place, _), _)| place.owner == owner);
-                    of_note.map(|((place, _), layout)| (place.path.block, layout.numbers.clone())).collect()
+                    of_note.map(|((place, _), (_, layout))| (place.path.block, layout.numbers.clone())).collect()
                 });
                 let number = |n: usize| FootnoteNumbers::from([(1, vec![Some(n)])]);
                 assert_eq!(shown, BTreeMap::from([(8, number(9)), (10, number(10))]));
@@ -2504,5 +2664,93 @@ mod tests {
                 assert!(b.first_row().expect("first row").left() < left_before);
             });
         });
+    }
+
+    #[test]
+    fn raw_cache_keeps_active_parent_when_many_children_enter() {
+        let hits = TableHits::default();
+        let parent = TextPath::top(0);
+        let doc = marklore_core::Document::open("<div><p>Parent</p></div>\n");
+        let version = RawVersion::of(1, &doc);
+        hits.begin_paint();
+
+        let mut parent_reads = 0usize;
+        let _ = note_raw_texts(&hits, &parent, version, RawKind::Html, || {
+            parent_reads += 1;
+            Rc::new(RawTexts::default())
+        });
+        let _ = note_raw_view(&hits, &parent, version, RawKind::Html, || {
+            parent_reads += 1;
+            Rc::new(PreparedView::Fallback)
+        });
+        assert_eq!(parent_reads, 2);
+
+        // Exceed NOTES_CAP with children inside `parent` during the same paint frame.
+        for i in 0..(NOTES_CAP + 20) {
+            let child = TextPath {
+                block: 0,
+                steps: vec![marklore_core::edit::Step::Quote(i)],
+                cell: None,
+            };
+            let _ = note_raw_view(&hits, &child, version, RawKind::Html, || {
+                Rc::new(PreparedView::Fallback)
+            });
+        }
+
+        // Parent's texts and view must both still be cached.
+        let _ = note_raw_texts(&hits, &parent, version, RawKind::Html, || {
+            parent_reads += 1;
+            Rc::new(RawTexts::default())
+        });
+        let _ = note_raw_view(&hits, &parent, version, RawKind::Html, || {
+            parent_reads += 1;
+            Rc::new(PreparedView::Fallback)
+        });
+        assert_eq!(parent_reads, 2, "active parent must not be evicted by its own children");
+    }
+
+    #[test]
+    fn raw_version_distinguishes_inner_rev_refs_and_doc_rev() {
+        let hits = TableHits::default();
+        let path = TextPath::top(0);
+        let mut doc_inner = marklore_core::Document::open("<div><details><summary>F</summary><p>b</p></details></div>\n");
+        let v_before_inner = RawVersion::of(1, &doc_inner);
+        assert!(doc_inner.toggle_html_details(&path, 0, false));
+        let v_after_inner = RawVersion::of(1, &doc_inner);
+        assert_ne!(v_before_inner, v_after_inner);
+
+        let v_cjk_off = marklore_core::read::with_cjk_emphasis(false, || RawVersion::of(1, &doc_inner));
+        let v_cjk_on = marklore_core::read::with_cjk_emphasis(true, || RawVersion::of(1, &doc_inner));
+        assert_ne!(v_cjk_off, v_cjk_on);
+
+        let doc_old = marklore_core::Document::open("<div><p>[a][r]</p></div>\n\n[r]: https://old.example\n");
+        let doc_new = marklore_core::Document::open("<div><p>[a][r]</p></div>\n\n[r]: https://new.example\n");
+        let v1 = RawVersion::of(1, &doc_old);
+        let v_refs = RawVersion::of(1, &doc_new);
+        let v_rev = RawVersion::of(2, &doc_old);
+        assert_ne!(v1, v_refs);
+        assert_ne!(v1, v_rev);
+
+        let mut reads = 0usize;
+        let _ = note_raw_texts(&hits, &path, v1, RawKind::Html, || {
+            reads += 1;
+            Rc::new(RawTexts::default())
+        });
+        let _ = note_raw_view(&hits, &path, v1, RawKind::Html, || {
+            reads += 1;
+            Rc::new(PreparedView::Fallback)
+        });
+        assert_eq!(reads, 2);
+
+        // Changing ref defs invalidates both texts and view even at the same doc_rev.
+        let _ = note_raw_texts(&hits, &path, v_refs, RawKind::Html, || {
+            reads += 1;
+            Rc::new(RawTexts::default())
+        });
+        let _ = note_raw_view(&hits, &path, v_refs, RawKind::Html, || {
+            reads += 1;
+            Rc::new(PreparedView::Fallback)
+        });
+        assert_eq!(reads, 4);
     }
 }

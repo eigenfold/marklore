@@ -313,6 +313,15 @@ fn divider_bounds(left: Bounds<Pixels>, right: Bounds<Pixels>) -> Option<Bounds<
     Some(Bounds::new(point(mid - half, top), size(half * 2.0, bottom - top)))
 }
 
+fn image_atom_offset_in(flat: &marklore_core::edit::Flat, index: usize) -> Option<usize> {
+    flat.objects()
+        .filter(|(_, a)| matches!(a, marklore_core::Inline::Raw { source }
+            if marklore_core::images::is_image_raw(source)
+                || imglayout::read_img_tag(source).is_some()))
+        .nth(index)
+        .map(|(off, _)| off)
+}
+
 impl Editor {
     fn set_img_drag_fast(&mut self, pause: bool) {
         if self.img_edit.drag_paused_idle != pause {
@@ -495,7 +504,7 @@ impl Editor {
 
     /// The selected image, as long as the image picked still stands there. The box and the bar
     /// ask this before they write; a change elsewhere in the note does not matter to them.
-    fn current_image(&self) -> Option<&ImagePlace> {
+    pub(crate) fn current_image(&self) -> Option<&ImagePlace> {
         let at = self.img_edit.selected.as_ref()?;
         let id = imglayout::image_identity(&self.doc, at)?;
         (self.img_edit.selected_id.as_ref() == Some(&id)).then_some(at)
@@ -632,14 +641,8 @@ impl Editor {
 
     /// The offset of image `at`'s inline atom inside its text block, when present.
     fn image_atom_offset(&self, at: &ImagePlace) -> Option<usize> {
-        self.doc
-            .flat(&at.line)?
-            .objects()
-            .filter(|(_, a)| matches!(a, marklore_core::Inline::Raw { source }
-                if marklore_core::images::is_image_raw(source)
-                    || imglayout::read_img_tag(source).is_some()))
-            .nth(at.index)
-            .map(|(off, _)| off)
+        self.flat_cached(&at.line)
+            .and_then(|flat| image_atom_offset_in(&flat, at.index))
     }
 
     /// The selected image when the current text selection covers exactly that
@@ -975,8 +978,8 @@ impl Editor {
         self.img_edit.selected = Some(at.clone());
         self.sync_image_box_inputs(at.clone(), cx);
         let path = at.line.clone();
-        if self.flat_cached(&path).is_some() {
-            if let Some(off) = self.image_atom_offset(&at) {
+        if let Some(flat) = self.flat_cached(&path) {
+            if let Some(off) = image_atom_offset_in(&flat, at.index) {
                 self.move_to(Caret { path: path.clone(), at: off }, false, cx);
                 self.move_to(Caret { path, at: off + marklore_core::edit::ATOM.len_utf8() }, true, cx);
                 return;
@@ -1378,8 +1381,8 @@ impl Editor {
             })?;
             return Some(Caret { at: len(&path)?, path });
         }
-        if !self.is_folded_away_cached(line) && let Some(len) = len(line) {
-            let at = if row_stays { self.image_atom_offset(at).unwrap_or(len) } else { 0 };
+        if !self.is_folded_away_cached(line) && let Some(flat) = self.flat_cached(line) {
+            let at = if row_stays { image_atom_offset_in(&flat, at.index).unwrap_or(flat.text.len()) } else { 0 };
             return Some(Caret { path: line.clone(), at });
         }
         let (_, holder) = line.steps.split_last()?;
@@ -1416,6 +1419,9 @@ impl Editor {
         let selected = edit.selected.clone();
         let snap = self.snapshot();
         edit.apply(&mut self.doc);
+        let (lo, old_hi, new_hi) = self.span_after_edit(range.start, range.end);
+        self.push_undo(snap);
+        self.bump_rev();
         if let Some(at) = selected {
             self.select_image(at, cx);
         } else {
@@ -1438,8 +1444,7 @@ impl Editor {
                 })
                 .unwrap_or_else(|| Caret { path: TextPath::top(0), at: 0 });
         }
-        self.push_undo(snap);
-        self.edited_span(range.start, range.end, cx);
+        self.finish_edited_range(lo, old_hi, new_hi, cx);
         true
     }
 

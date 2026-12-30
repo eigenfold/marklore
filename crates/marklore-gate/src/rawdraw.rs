@@ -485,11 +485,10 @@ fn draw_raw_view(
     let (note, cells, code_box) = (parts.note.take(), parts.cells.take(), parts.code.take());
     let view = match &note {
         Some(note) => Rc::clone(&note.view),
+        None if kind == RawKind::Rule => Rc::new(PreparedView::Rule),
         None => {
-            if let Some((hits, doc_rev)) = parts.table_hits.zip(parts.doc_rev) {
-                let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
-                let ref_hash = active_ref_defs_hash();
-                table::note_raw_view(hits, path, (doc_rev, tag, ref_hash), || cached_view(kind, source))
+            if let Some((hits, version)) = parts.table_hits.zip(parts.raw_version) {
+                table::note_raw_view(hits, path, version, kind, || cached_view(kind, source))
             } else {
                 cached_view(kind, source)
             }
@@ -1372,7 +1371,7 @@ pub(crate) use drawn::{DrawnText, DrawnTexts};
 use html::{HtmlBox, RawHost, render_html_blocks};
 use table::{PreparedTable, TableTexts, cell_images, render_table};
 pub use table::{TableBoxes, TableHits, TablePins};
-pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, note_raw_texts, note_table};
+pub(crate) use table::{CaretCells, FnOccMap, NoteTable, NoteVersion, RawVersion, note_raw_texts, note_table};
 #[cfg(test)]
 pub(crate) use table::table_work;
 #[cfg(feature = "shot")]

@@ -555,7 +555,7 @@ pub fn preview_point_to_source_range_with_ranges(
             .max(px(0.0))
             .min((bounds.size.height - px(1.0)).max(px(0.0)));
         let local_pt = point(local.x.max(px(0.0)), clamped_y);
-        let Some(flat) = ed.doc.flat(path) else {
+        let Some(flat) = ed.flat_cached(path) else {
             let r = ranges.get(path.block)?;
             return Some(r.start..r.start);
         };
@@ -874,11 +874,11 @@ impl Editor {
         let Some(src) = self.modes.source.clone() else {
             return false;
         };
-        let caret = crate::editor::sanitize_caret(&self.doc, caret.clone());
+        let caret = self.sanitize_caret_cached(caret.clone());
         let flat_range = if let Some(at) = formula {
             at..at + ATOM.len_utf8()
         } else {
-            let text = self.doc.flat(&caret.path).map(|f| f.text).unwrap_or_default();
+            let text = self.flat_cached(&caret.path).map(|f| f.text).unwrap_or_default();
             crate::words::word_at(&text, caret.at)
         };
         let (text, ranges) = self.cached_source_map();
@@ -925,8 +925,19 @@ impl Editor {
         let rev = self.modes.preview_press_rev(self.doc_rev());
         self.hit_is_stale(rev, paint_rev)
             || (rev != self.doc_rev()
-                && !crate::editor::caret_path_kept(&self.doc, self.modes.press_change.as_ref(), path, text))
+                && !caret_path_kept_with(self.modes.press_change.as_ref(), path, text, |p| self.flat_cached(p)))
     }
+}
+
+/// Across a press's own edit, keep a hit only outside the affected path
+/// range and while the live path still holds the painted text.
+pub(crate) fn caret_path_kept_with(
+    change: Option<&Range<usize>>,
+    path: &TextPath,
+    text: &str,
+    flat: impl FnOnce(&TextPath) -> Option<Flat>,
+) -> bool {
+    change.is_some_and(|paths| !paths.contains(&path.block)) && flat(path).is_some_and(|f| f.text == text)
 }
 
 #[cfg_attr(not(feature = "shot"), allow(dead_code))]

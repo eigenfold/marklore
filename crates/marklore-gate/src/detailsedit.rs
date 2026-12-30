@@ -37,13 +37,13 @@ pub(crate) fn caret_in_details(caret: &TextPath, fold_path: &TextPath) -> bool {
 
 fn note_raw_texts_for(
     table_hits: &crate::rawdraw::TableHits,
-    doc_rev: u64,
+    version: crate::rawdraw::RawVersion,
     ref_defs: &std::sync::Arc<marklore_core::refdefs::RefDefs>,
     raw_path: &TextPath,
     kind: marklore_core::RawKind,
     source: &str,
 ) -> Rc<marklore_core::rawview::RawTexts> {
-    crate::rawdraw::note_raw_texts(table_hits, raw_path, doc_rev, source, || {
+    crate::rawdraw::note_raw_texts(table_hits, raw_path, version, kind, || {
         marklore_core::Document::read_raw_texts_with_refs(ref_defs, kind, source)
     })
 }
@@ -248,11 +248,11 @@ impl Editor {
         if let Some(old) = self.raw_block_open() && old.block < self.list.item_count() {
             self.list.remeasure_items(old.block..old.block + 1);
         }
-        let doc_rev = self.doc_rev();
+        let version = self.raw_version();
         let ref_defs = std::sync::Arc::clone(self.doc.ref_defs_arc());
         let table_hits = &self.table_hits;
         self.doc.set_open_raw_block_with(path, |rp, kind, source| {
-            note_raw_texts_for(table_hits, doc_rev, &ref_defs, rp, kind, source)
+            note_raw_texts_for(table_hits, version, &ref_defs, rp, kind, source)
         });
     }
 
@@ -289,10 +289,10 @@ impl Editor {
         if !self.doc.close_footnote_def(path) {
             return;
         }
-        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
-        self.anchor = self.anchor.take().map(|a| crate::editor::sanitize_caret(&self.doc, a));
-        self.active = None;
         self.bump_rev_keep_redo();
+        self.caret = self.sanitize_caret_cached(self.caret.clone());
+        self.anchor = self.anchor.take().map(|a| self.sanitize_caret_cached(a));
+        self.active = None;
         self.undo.sync_block(&self.doc, path.block, self.doc_rev());
     }
 
@@ -335,6 +335,7 @@ impl Editor {
             self.close_footnote_source(&old);
             return false;
         };
+        self.bump_rev();
         let adjust = |c: &mut Caret| {
             if c.path.steps.is_empty() && c.path.block == old.block {
                 c.path = TextPath::top(lo.min(self.doc.blocks.len().saturating_sub(1)));
@@ -343,10 +344,10 @@ impl Editor {
             }
         };
         adjust(&mut self.caret);
-        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
-        if let Some(a) = &mut self.anchor {
-            adjust(a);
-            *a = crate::editor::sanitize_caret(&self.doc, a.clone());
+        self.caret = self.sanitize_caret_cached(self.caret.clone());
+        if let Some(mut a) = self.anchor.take() {
+            adjust(&mut a);
+            self.anchor = Some(self.sanitize_caret_cached(a));
         }
         if delta != 0 {
             let new_span = (old_hi as isize - lo as isize + delta).max(0) as usize;
@@ -355,7 +356,6 @@ impl Editor {
             self.list.remeasure_items(lo..lo + 1);
         }
         self.active = None;
-        self.bump_rev();
         self.undo.sync_span(&self.doc, lo, old_hi, old_hi.saturating_add_signed(delta), self.doc_rev());
         self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
         self.footnotes_rev = self.doc_rev();
@@ -434,15 +434,19 @@ impl Editor {
             || self.anchor.as_ref().is_some_and(|a| self.raw_html_slot_cached(&a.path).is_some())
     }
 
+    pub(crate) fn raw_version(&self) -> crate::rawdraw::RawVersion {
+        crate::rawdraw::RawVersion::of(self.doc_rev(), &self.doc)
+    }
+
     /// Cached reading of any raw block at `raw_path` (including HTML image lines),
-    /// keyed by `(doc_rev, path)` without hashing or copying `source`.
+    /// keyed by `(RawVersion, RawKind)` and path without hashing or copying `source`.
     pub(crate) fn raw_texts_any(
         &self,
         raw_path: &TextPath,
         kind: marklore_core::RawKind,
         source: &str,
     ) -> Rc<marklore_core::rawview::RawTexts> {
-        note_raw_texts_for(&self.table_hits, self.doc_rev(), self.doc.ref_defs_arc(), raw_path, kind, source)
+        note_raw_texts_for(&self.table_hits, self.raw_version(), self.doc.ref_defs_arc(), raw_path, kind, source)
     }
 
     /// Cached reading of the raw block at `raw_path` (excluding front matter,
@@ -496,11 +500,11 @@ impl Editor {
     }
 
     pub(crate) fn reveal_folds_cached(&mut self, p: &TextPath) -> bool {
-        let doc_rev = self.doc_rev();
+        let version = self.raw_version();
         let ref_defs = std::sync::Arc::clone(self.doc.ref_defs_arc());
         let table_hits = &self.table_hits;
         self.doc.reveal_folds_with(p, |rp, kind, source| {
-            note_raw_texts_for(table_hits, doc_rev, &ref_defs, rp, kind, source)
+            note_raw_texts_for(table_hits, version, &ref_defs, rp, kind, source)
         })
     }
 
@@ -516,9 +520,8 @@ impl Editor {
         if self.is_raw_block_open(path) {
             return None;
         }
-        let texts = self.raw_texts_cached(path)?;
-        let selectable = matches!(self.doc.node(path), Some(Block::Raw { kind: marklore_core::RawKind::Html, .. }))
-            && !texts.slots.is_empty();
+        self.raw_texts_cached(path)?;
+        let selectable = self.raw_html_has_text_slots_cached(path);
         let active = if self.editable {
             self.raw_html_slot_info_cached(&self.caret.path)
                 .filter(|(rp, _, _)| rp == path)

@@ -1164,8 +1164,10 @@ impl Editor {
             }
             self.checkpoint(Kind::Typing);
         }
+        let mut pre_mutated = over_node.is_some() || gap_block.is_some() || self.cells.sel.is_some();
         self.type_over_cells();
-        let (r, (mut lo, mut hi)) = self.input_range(range_utf16);
+        let (r, (mut lo, mut hi), sel_mutated) = self.input_range(range_utf16);
+        pre_mutated |= sel_mutated;
         if let Some((nlo, nhi)) = over_node {
             lo = lo.min(nlo);
             hi = hi.max(nhi);
@@ -1180,7 +1182,12 @@ impl Editor {
             && text.chars().all(char::is_whitespace))
         .then(|| self.snapshot());
         let path = self.caret.path.clone();
-        if self.is_local_raw_block_cached(&path) || self.doc.is_code(&path) {
+        let local_raw = if pre_mutated {
+            self.doc.is_local_raw_block(&path)
+        } else {
+            self.is_local_raw_block_cached(&path)
+        };
+        if local_raw || self.doc.is_code(&path) {
             let stored = self.stored_marks.take();
             self.caret = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, text, stored);
             self.marked = None;
@@ -1191,7 +1198,16 @@ impl Editor {
         self.doc.delete_range(&path, r.start, r.end);
         let from = Caret { path, at: r.start };
         let stored = self.stored_marks.take();
-        let inside_code = stored.unwrap_or_else(|| marklore_core::rules::inline_code_sides(&self.flat(), from.at).0).code;
+        let inside_code = stored
+            .unwrap_or_else(|| {
+                let flat = if pre_mutated || r.start != r.end {
+                    self.doc.flat(&from.path).unwrap_or_else(|| Flat::from_inlines(&[]))
+                } else {
+                    self.flat()
+                };
+                marklore_core::rules::inline_code_sides(&flat, from.at).0
+            })
+            .code;
         let typed_markdown = (cfg.type_markdown && !inside_code)
             .then(|| marklore_core::rules::typed_markdown_source(&self.doc, &from, text)).flatten();
         self.caret = marklore_core::rules::insert_text_with_marks(&mut self.doc, &from, text, stored);
@@ -1214,7 +1230,7 @@ impl Editor {
         if let Some((source, before)) = typed_markdown
             && let Some(caret) = marklore_core::rules::apply_typed_markdown(&mut self.doc, &self.caret, &source, &before)
         {
-            let flat = self.flat();
+            let flat = self.doc.flat(&caret.path).unwrap_or_else(|| Flat::from_inlines(&[]));
             self.stored_marks = Some(if caret.at < flat.text.len() { flat.marks_at(flat.next(caret.at)) } else { Default::default() });
             self.caret = caret;
         }
@@ -1223,22 +1239,24 @@ impl Editor {
 
     /// What the input method replaces: its range, else the composition, else
     /// the selection (deleted first: it may span blocks), else nothing at the
-    /// caret. Also the top-level blocks the edit may touch.
-    fn input_range(&mut self, range_utf16: Option<Range<usize>>) -> (Range<usize>, (usize, usize)) {
+    /// caret. Also the top-level blocks the edit may touch and whether a
+    /// selection was deleted from `self.doc`.
+    fn input_range(&mut self, range_utf16: Option<Range<usize>>) -> (Range<usize>, (usize, usize), bool) {
         let block = self.caret.path.block;
         if let Some(r) = range_utf16 {
-            return (range_from_utf16(&self.flat().text, r), (block, block + 1));
+            return (range_from_utf16(&self.flat().text, r), (block, block + 1), false);
         }
         if let Some(m) = self.marked.clone() {
-            return (m, (block, block + 1));
+            return (m, (block, block + 1), false);
         }
         if let Some(r) = self.source_selection() {
             self.anchor = None;
             *self.sel_edge_mut() = Default::default();
-            return (r, (block, block + 1));
+            return (r, (block, block + 1), false);
         }
-        let span = self.take_selection().unwrap_or((block, block + 1));
-        (self.caret.at..self.caret.at, span)
+        let span = self.take_selection();
+        let mutated = span.is_some();
+        (self.caret.at..self.caret.at, span.unwrap_or((block, block + 1)), mutated)
     }
 }
 
@@ -1376,9 +1394,12 @@ impl EntityInputHandler for Editor {
             // The composition's step holds a block selected whole too.
             over_node = self.take_node_selection(NodeEdit::ReplaceInline);
         }
+        let mut pre_mutated = over_node.is_some() || self.cells.sel.is_some();
         self.type_over_cells();
         let gap_block = self.materialize_quote_gap().or_else(|| self.materialize_block_gap());
-        let (r, (mut lo, mut hi)) = self.input_range(range_utf16);
+        pre_mutated |= gap_block.is_some();
+        let (r, (mut lo, mut hi), sel_mutated) = self.input_range(range_utf16);
+        pre_mutated |= sel_mutated;
         if let Some((nlo, nhi)) = over_node {
             lo = lo.min(nlo);
             hi = hi.max(nhi);
@@ -1389,7 +1410,12 @@ impl EntityInputHandler for Editor {
         }
         let path = self.caret.path.clone();
         if first && self.stored_marks.is_none() {
-            self.stored_marks = Some(marklore_core::rules::inline_code_sides(&self.flat(), r.start).0);
+            let flat = if pre_mutated {
+                self.doc.flat(&path).unwrap_or_else(|| Flat::from_inlines(&[]))
+            } else {
+                self.flat()
+            };
+            self.stored_marks = Some(marklore_core::rules::inline_code_sides(&flat, r.start).0);
         }
         let end = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, &clean, self.stored_marks).at;
         self.marked = Some(r.start..end);

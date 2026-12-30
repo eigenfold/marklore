@@ -570,7 +570,7 @@ impl Editor {
             self.doc.place_toolbar_block(&self.caret, block, split || replaced.is_some())
         };
         let Some(path) = placed else {
-            self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
+            self.undo.apply_restore_live(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
             self.caret = snap.caret;
             self.anchor = snap.anchor;
             self.block_gap = snap.block_gap;
@@ -674,7 +674,7 @@ impl Editor {
             self.push_undo(snap);
             self.edited_span(a.path.block, b.path.block + 1, cx);
         } else {
-            self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
+            self.undo.apply_restore_live(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
             self.caret = snap.caret;
             self.anchor = snap.anchor;
             self.block_gap = snap.block_gap;

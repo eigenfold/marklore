@@ -2171,9 +2171,11 @@ fn raw_blocks() {
             local_s,
             has_slots_s,
             slot_idx_s,
+            slot_exists_s,
             slot_text_s,
             cell_s,
             folded_s,
+            reads_s,
             what,
         ] = row[..]
         else {
@@ -2188,8 +2190,10 @@ fn raw_blocks() {
         let want_local = parse_bool(local_s, case);
         let want_has_slots = parse_bool(has_slots_s, case);
         let slot_idx: usize = slot_idx_s.parse().unwrap();
+        let want_slot_exists = parse_bool(slot_exists_s, case);
         let want_slot_text = written(slot_text_s);
         let want_folded = parse_bool(folded_s, case);
+        let want_reads: usize = reads_s.parse().unwrap();
 
         let raw = Block::raw(source.clone(), kind);
         let top = if nested { Block::Quote(vec![raw]) } else { raw };
@@ -2225,8 +2229,8 @@ fn raw_blocks() {
         assert_eq!(doc.is_local_raw_block(&p), want_local, "{case} ({what}): local");
         assert_eq!(doc.raw_html_has_text_slots_with(&p, read), want_has_slots, "{case} ({what}): has_slots_with");
         assert_eq!(doc.raw_html_has_text_slots(&p), want_has_slots, "{case} ({what}): has_slots");
-        assert_eq!(doc.raw_html_slot_with(&sp, read).is_some(), want_atom, "{case} ({what}): raw_html_slot_with");
-        assert_eq!(doc.raw_html_slot(&sp).is_some(), want_atom, "{case} ({what}): raw_html_slot");
+        assert_eq!(doc.raw_html_slot_with(&sp, read).is_some(), want_slot_exists, "{case} ({what}): raw_html_slot_with");
+        assert_eq!(doc.raw_html_slot(&sp).is_some(), want_slot_exists, "{case} ({what}): raw_html_slot");
         assert_eq!(doc.cell_path_with(&sp, read), want_cell, "{case} ({what}): cell_path_with");
         assert_eq!(doc.cell_path(&sp), want_cell, "{case} ({what}): cell_path");
         assert_eq!(doc.is_folded_away_with(&sp, read), want_folded, "{case} ({what}): is_folded_away_with");
@@ -2234,12 +2238,14 @@ fn raw_blocks() {
 
         let info_with = doc.raw_html_slot_info_with(&sp, read);
         let info = doc.raw_html_slot_info(&sp);
+        assert_eq!(info_with.is_some(), want_slot_exists, "{case} ({what}): raw_html_slot_info_with");
+        assert_eq!(info.is_some(), want_slot_exists, "{case} ({what}): raw_html_slot_info");
         assert_eq!(
             info_with.as_ref().map(|(rp, idx, s)| (rp.clone(), *idx, s.flat.text.clone())),
             info.as_ref().map(|(rp, idx, s)| (rp.clone(), *idx, s.flat.text.clone())),
             "{case} ({what}): raw_html_slot_info",
         );
-        if want_atom && !want_slot_text.is_empty() {
+        if want_slot_exists && !want_slot_text.is_empty() {
             assert_eq!(info.as_ref().map(|(_, _, s)| s.flat.text.as_str()), Some(want_slot_text.as_str()), "{case} ({what}): slot text");
             assert_eq!(doc.flat_with(&sp, read).map(|f| f.text), Some(want_slot_text.clone()), "{case} ({what}): flat_with");
             assert_eq!(doc.flat(&sp).map(|f| f.text), Some(want_slot_text.clone()), "{case} ({what}): flat");
@@ -2258,7 +2264,26 @@ fn raw_blocks() {
                 "{case} ({what}): raw_text_at text",
             );
         }
-        assert!(misses.get() <= 1, "{case} ({what}): cache missed {} times", misses.get());
+        assert_eq!(misses.get(), want_reads, "{case} ({what}): cache missed {} times, want {want_reads}", misses.get());
+
+        // Each judgement that depends on parsed HTML must read exactly once on a fresh cache
+        // (and zero times on a rule block).
+        if matches!(case, "html-para" | "rule") {
+            let count_one = |f: &dyn Fn(&mut dyn FnMut(&TextPath, RawKind, &str) -> Rc<rawview::RawTexts>)| {
+                let calls = Cell::new(0usize);
+                let mut reader = |_: &TextPath, k: RawKind, src: &str| {
+                    calls.set(calls.get() + 1);
+                    Document::read_raw_texts_with_refs(doc.ref_defs_arc(), k, src)
+                };
+                f(&mut reader);
+                assert_eq!(calls.get(), want_reads, "{case}: expected {want_reads} read(s), got {}", calls.get());
+            };
+            count_one(&|r| { let _ = doc.is_html_image_line_with(&p, r); });
+            count_one(&|r| { let _ = doc.raw_html_has_text_slots_with(&p, r); });
+            count_one(&|r| { let _ = doc.raw_html_slot_with(&sp, r); });
+            count_one(&|r| { let _ = doc.raw_html_slot_info_with(&sp, r); });
+            count_one(&|r| { let _ = doc.flat_with(&sp, r); });
+        }
 
         if want_folded {
             let mut d_cached = doc.clone();

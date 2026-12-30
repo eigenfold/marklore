@@ -1823,7 +1823,7 @@ impl Editor {
                     }
                     return;
                 }
-                if self.doc.flat(&self.caret.path).is_none()
+                if self.flat_cached(&self.caret.path).is_none()
                     && let Some(b) = self
                         .block_to_list_item(self.caret.path.block)
                         .and_then(|ix| self.list.bounds_for_item(ix))
@@ -1870,7 +1870,7 @@ impl Editor {
                     return;
                 }
                 if req.asker == RevealAsker::HeadingLink
-                    && (block_fallback || self.doc.flat(&path).is_none() || req.tries + 1 >= req.max_tries)
+                    && (block_fallback || self.flat_cached(&path).is_none() || req.tries + 1 >= req.max_tries)
                     && view.size.height > px(0.0)
                     && let Some(item_ix) = self.block_to_list_item(path.block)
                     && let Some(b) = self.list.bounds_for_item(item_ix)
