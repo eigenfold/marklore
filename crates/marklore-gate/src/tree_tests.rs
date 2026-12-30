@@ -1284,7 +1284,7 @@ mod suite {
     #[test]
     fn ctrl_under_a_resting_pointer_previews_the_row_unless_it_is_a_shortcut() {
         use crate::shell_style::motion;
-        use gpui::{Modifiers, PlatformInput, ScrollDelta, TouchPhase, point, size};
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point, size};
 
         struct TempDir(PathBuf);
         impl Drop for TempDir {
@@ -2375,7 +2375,7 @@ mod suite {
     #[cfg(feature = "shot")]
     #[test]
     fn wheel_scroll_and_folder_toggle_recompute_hovered_row_under_resting_pointer() {
-        use gpui::{Modifiers, PlatformInput, ScrollDelta, TouchPhase, point, size};
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point, size};
 
         struct TempDir(PathBuf);
         impl Drop for TempDir {

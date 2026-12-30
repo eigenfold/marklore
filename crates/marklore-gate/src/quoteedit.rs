@@ -1862,7 +1862,8 @@ impl Editor {
         }
         if self.dragging && self.autoscroll.is_none() {
             let view = self.effective_drag_viewport();
-            let resumed = self.drag.edge_track.resume_if_grown(&self.list, view);
+            let list = self.list.clone();
+            let resumed = self.drag_state_mut().edge_track.resume_if_grown(&list, view);
             if let Some(pos) = resumed {
                 self.autoscroll = Some(pos);
                 self.step_edge_scroll(0.0, window, cx);

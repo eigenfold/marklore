@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, ListState, MouseButton, MouseMoveEvent,
-    Pixels, Point, ScrollEvent, SharedString, WeakEntity, Window, canvas, div, linear_color_stop,
+    Pixels, Point, SharedString, WeakEntity, Window, canvas, div, linear_color_stop,
     linear_gradient, list, point, px, size,
 };
 use marklore_core::edit::TextPath;
@@ -1546,7 +1546,7 @@ mod tests {
     #[test]
     fn wheel_during_a_drag_keeps_the_end_at_the_pointer() {
         use super::super::{NotePeekHost, PeekPlacement, PeekTrigger};
-        use gpui::{MouseDownEvent, PlatformInput, TouchPhase};
+        use gpui::{MouseDownEvent, PlatformInput, ScrollEvent, TouchPhase};
         use std::{path::Path, sync::Arc};
 
         let mut text = String::from("See[^a].\n\n[^a]: first\n");
