@@ -1106,24 +1106,6 @@ impl Shell {
         } else {
             0
         };
-        let has_subpages = if !is_dir && !is_index {
-            let wanted = name.to_lowercase();
-            let open_index_text = tree.index_path_for_folder(&folder).and_then(|idx_p| {
-                self.tabs
-                    .iter()
-                    .find(|t| !t.untitled && !t.is_start() && t.path == idx_p)
-                    .and_then(|t| t.in_memory_text(cx))
-            });
-            open_index_text.is_some_and(|txt| {
-                marklore_core::index_list::scan_index(&txt)
-                    .entries
-                    .iter()
-                    .find(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-                    .is_some_and(|e| !e.children.is_empty())
-            })
-        } else {
-            false
-        };
         Some(TreeMenuTarget {
             path: path.to_path_buf(),
             name,
@@ -1135,7 +1117,8 @@ impl Shell {
             heading,
             mismatch,
             missing_count,
-            has_subpages,
+            // Read from the disk by the menu's probe.
+            has_subpages: false,
         })
     }
 
@@ -1194,7 +1177,7 @@ impl Shell {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        queue::probe_tree_menu_target_capped(
+                        queue::probe_tree_menu_target(
                             &probe_target,
                             need_heading,
                             need_subpages,

@@ -491,7 +491,7 @@ fn index_entries() {
             assert_eq!(r_names, exp, "rename {what}: {renamed}");
             let by_name = treeops::remove_entry(text, target)
                 .unwrap_or_else(|| panic!("treeops::remove_entry {what} ({target}) returned None"));
-            let exact_idx = index_list::entry_of(&scan.entries, target).unwrap();
+            let exact_idx = index_list::FolderNames::default().entry_of(&scan.entries, target).unwrap();
             assert_eq!(
                 by_name,
                 index_list::remove_entry(text, exact_idx).unwrap().text,
@@ -562,7 +562,7 @@ fn whole_index_edits() {
                 let text = page(before);
                 let want = page(after);
                 let scan = index_list::scan_index(&text);
-                let at = |n| index_list::entry_of(&scan.entries, n).unwrap();
+                let at = |n| index_list::FolderNames::default().entry_of(&scan.entries, n).unwrap();
                 let i = at(name);
                 use index_list::Place;
                 let edit = match action {
@@ -627,7 +627,7 @@ fn index_moves() {
         let [text, name, how, other, after, outline] = row[..] else { panic!("{row:?}") };
         let (text, after) = (&written(text), written(after));
         let entries = index_list::scan_index(text).entries;
-        let at = |name| index_list::entry_of(&entries, name).unwrap();
+        let at = |name| index_list::FolderNames::default().entry_of(&entries, name).unwrap();
         let i = at(name);
         let (page, tree) = match how {
             "up" => (index_list::shift_entry(text, i, -1), treeops::IndexEdit::Shift { up: true }),

@@ -985,7 +985,8 @@ impl TreeOpJob {
     }
 }
 
-pub(crate) const TREE_MENU_READ_CAP: u64 = 64 * 1024;
+/// How much of a note is read for its heading. An index page is read whole.
+pub(crate) const TREE_MENU_HEADING_CAP: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeMenuProbeResult {
@@ -996,31 +997,7 @@ pub(crate) struct TreeMenuProbeResult {
     pub has_subpages: bool,
 }
 
-pub(crate) fn note_has_subpages_capped(
-    folder: &Path,
-    note_name: &str,
-    open_drafts: &std::collections::HashMap<String, String>,
-) -> bool {
-    let Some(idx_path) = treeops::find_index_file(folder) else {
-        return false;
-    };
-    let key = treeops::path_key(&idx_path.to_string_lossy());
-    let text = if let Some(draft) = open_drafts.get(&key) {
-        draft.clone()
-    } else if let Some(head) = marklore_core::library::read_text_head(&idx_path, TREE_MENU_READ_CAP).ok() {
-        head
-    } else {
-        return false;
-    };
-    let scan = marklore_core::index_list::scan_index(&text);
-    let wanted = note_name.to_lowercase();
-    scan.entries
-        .iter()
-        .find(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
-        .is_some_and(|e| !e.children.is_empty())
-}
-
-pub(crate) fn probe_tree_menu_target_capped(
+pub(crate) fn probe_tree_menu_target(
     target: &TreeMenuTarget,
     need_heading: bool,
     need_subpages: bool,
@@ -1028,7 +1005,7 @@ pub(crate) fn probe_tree_menu_target_capped(
     open_drafts: &std::collections::HashMap<String, String>,
 ) -> TreeMenuProbeResult {
     let heading = if !target.is_dir && !target.is_index && need_heading {
-        marklore_core::library::read_text_head(&target.path, TREE_MENU_READ_CAP).ok()
+        marklore_core::library::read_text_head(&target.path, TREE_MENU_HEADING_CAP).ok()
             .as_deref()
             .and_then(treeops::leading_heading)
             .map(|lh| lh.raw)
@@ -1050,7 +1027,7 @@ pub(crate) fn probe_tree_menu_target_capped(
             let idx_text = if let Some(draft) = open_drafts.get(&key) {
                 Some(draft.clone())
             } else {
-                marklore_core::library::read_text_head(idx_p, TREE_MENU_READ_CAP).ok()
+                marklore_core::library::read_text_capped(idx_p).ok()
             };
             idx_text.map_or(0, |t| treeops::missing_index_entries(&target.path, idx_p, &t).len())
         } else {
@@ -1061,7 +1038,7 @@ pub(crate) fn probe_tree_menu_target_capped(
         (target.index_path.clone(), target.missing_count)
     };
     let has_subpages = if !target.is_dir && !target.is_index && need_subpages {
-        note_has_subpages_capped(&target.folder, &target.name, open_drafts)
+        marklore_core::export_multi::note_has_subpages(&target.folder, &target.name, open_drafts)
     } else {
         target.has_subpages
     };

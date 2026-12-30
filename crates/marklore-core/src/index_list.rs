@@ -1358,8 +1358,9 @@ impl FolderNames {
         self.resolve(name).one()
     }
 
-    /// [`entry_of`] in the index of this folder, never the entry of another of
-    /// its files.
+    /// The entry that stands for the file or folder `name` in the index of this
+    /// folder: the first spelled so, else the first in other letter case, never
+    /// the entry of another of its files.
     pub fn entry_of(&self, entries: &[IndexListEntry], name: &str) -> Option<usize> {
         let meant = self.find(name);
         let first = |fits: &dyn Fn(&str) -> bool| {
@@ -1370,14 +1371,6 @@ impl FolderNames {
         let lower = name.to_lowercase();
         first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
     }
-}
-
-/// The entry that stands for the file or folder `name`: the first spelled so,
-/// else the first in other letter case.
-pub fn entry_of(entries: &[IndexListEntry], name: &str) -> Option<usize> {
-    let first = |fits: &dyn Fn(&str) -> bool| entries.iter().position(|e| e.name.as_deref().is_some_and(fits));
-    let lower = name.to_lowercase();
-    first(&|n| n == name).or_else(|| first(&|n| n.to_lowercase() == lower))
 }
 
 fn heading_path(scan: &IndexScan, entry_idx: usize) -> Vec<(u8, &str)> {

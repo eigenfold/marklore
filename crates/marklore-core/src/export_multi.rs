@@ -31,7 +31,7 @@ pub use export_folder::{
 };
 use crate::i18n::{t, tf};
 use crate::images::{ImageGrants, is_image_raw};
-use crate::index_list::{FolderNames, entry_of, scan_index};
+use crate::index_list::{FolderNames, scan_index};
 use crate::library::{link, name_order, read_text_capped, read_text_capped_limit, read_text_head};
 use crate::linktarget::{LinkTarget, Place};
 use crate::model::{Block, Inline};
@@ -238,6 +238,8 @@ fn preview_note_info(
     (title, est_bytes)
 }
 
+/// Whether the folder's index page lists notes under the entry of `note_name`,
+/// the same entry [`plan_subpages_export`] starts from.
 pub fn note_has_subpages(
     folder: &Path,
     note_name: &str,
@@ -250,7 +252,9 @@ pub fn note_has_subpages(
         return false;
     };
     let scan = scan_index(&text);
-    entry_of(&scan.entries, note_name).is_some_and(|i| !scan.entries[i].children.is_empty())
+    let children = read_folder_children(folder, true, &[]);
+    let names = FolderNames::new(children.iter().map(|c| c.name.as_str()));
+    names.entry_of(&scan.entries, note_name).is_some_and(|i| !scan.entries[i].children.is_empty())
 }
 
 struct DirEntryItem {
@@ -1503,6 +1507,13 @@ mod tests {
         let drafts = HashMap::new();
         assert!(note_has_subpages(&dir, "a.md", &drafts));
         assert!(!note_has_subpages(&dir, "b.md", &drafts));
+
+        // Where the disk tells letter case apart, `A.md` is another note and has no entry.
+        fs::write(dir.join("A.md"), "# 大写\n").unwrap();
+        let twins = fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().eq_ignore_ascii_case("a.md")).count();
+        assert_eq!(note_has_subpages(&dir, "A.md", &drafts), twins == 1);
+        fs::remove_file(dir.join("A.md")).unwrap();
+        fs::write(dir.join("a.md"), "# 章节一\n\n## 背景\n").unwrap();
 
         let plan_off = plan_folder_export(&dir, true, false, &drafts);
         assert!(plan_off.has_index);

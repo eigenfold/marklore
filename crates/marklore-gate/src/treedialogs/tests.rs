@@ -946,7 +946,7 @@ pub(crate) mod suite {
     }
 
     #[test]
-    fn probe_tree_menu_target_capped_limits_note_and_index_reads_to_64_kib() {
+    fn tree_menu_probe_reads_the_head_of_a_note_and_a_whole_index_page() {
         let dir = std::env::temp_dir().join(format!("marklore-tree-probe-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -959,17 +959,18 @@ pub(crate) mod suite {
         }
         std::fs::write(&note_path, &note_bytes).unwrap();
 
-        // > 64 KiB _目录.md: missing entry before 64 KiB is counted, missing entry after 64 KiB is beyond cap.
+        // An index page longer than that is read to its end.
         let folder = dir.join("closed");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("filler.md"), "# Filler\n").unwrap();
         let idx_path = folder.join("_目录.md");
         let mut idx_bytes = String::from("- [Missing Early](missing-early.md)\n");
-        while idx_bytes.len() < (TREE_MENU_READ_CAP as usize) + 1024 {
+        while idx_bytes.len() < (TREE_MENU_HEADING_CAP as usize) + 1024 {
             idx_bytes.push_str("  - [Filler](filler.md)\n");
         }
-        idx_bytes.push_str("- [Missing Late](missing-late.md)\n");
+        idx_bytes.push_str("- [Missing Late](missing-late.md)\n- [Late](late.md)\n  - [Filler](filler.md)\n");
         std::fs::write(&idx_path, &idx_bytes).unwrap();
+        std::fs::write(folder.join("late.md"), "# Late\n").unwrap();
 
         let note_target = TreeMenuTarget {
             path: note_path,
@@ -985,9 +986,17 @@ pub(crate) mod suite {
             has_subpages: false,
         };
         let drafts = std::collections::HashMap::new();
-        let note_probe = probe_tree_menu_target_capped(&note_target, true, true, false, &drafts);
+        let note_probe = probe_tree_menu_target(&note_target, true, true, false, &drafts);
         assert_eq!(note_probe.heading.as_deref(), Some("新标题"));
         assert!(note_probe.mismatch);
+        assert!(!note_probe.has_subpages);
+        let late = TreeMenuTarget {
+            path: folder.join("late.md"),
+            name: "late.md".into(),
+            folder: folder.clone(),
+            ..note_target.clone()
+        };
+        assert!(probe_tree_menu_target(&late, true, true, false, &drafts).has_subpages);
 
         let dir_target = TreeMenuTarget {
             path: folder.clone(),
@@ -1002,9 +1011,9 @@ pub(crate) mod suite {
             missing_count: 0,
             has_subpages: false,
         };
-        let dir_probe = probe_tree_menu_target_capped(&dir_target, false, false, true, &drafts);
+        let dir_probe = probe_tree_menu_target(&dir_target, false, false, true, &drafts);
         assert_eq!(dir_probe.index_path.as_deref(), Some(idx_path.as_path()));
-        assert_eq!(dir_probe.missing_count, 1);
+        assert_eq!(dir_probe.missing_count, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

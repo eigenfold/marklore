@@ -2944,7 +2944,7 @@ mod suite {
                     let page = |s: &str| s.replace('␊', eol).replace('␉', "\t") + last;
                     let text = page(before);
                     let scan = index_list::scan_index(&text);
-                    let at = |n| index_list::entry_of(&scan.entries, n).unwrap();
+                    let at = |n| index_list::FolderNames::default().entry_of(&scan.entries, n).unwrap();
                     let i = at(name);
                     let edit = match action {
                         "title" => index_list::retitle_entry(&text, i, "New"),
