@@ -8,6 +8,7 @@
 
 
 mod actions;
+pub(crate) use actions::index_slot_top_pad;
 mod create;
 mod hover;
 mod load;
@@ -1713,6 +1714,7 @@ impl Editor {
 
     pub(crate) fn remeasure_doc_block(&mut self, block_ix: usize) {
         if let Some(item_ix) = self.block_to_list_item(block_ix) {
+            self.invalidate_drawn_layout();
             self.list.remeasure_items(item_ix..item_ix + 1);
         }
     }
@@ -2739,14 +2741,6 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         actions::scroll_to_index_outline(self, path, window, cx);
-    }
-
-    pub(crate) fn step_index_outline_target(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        actions::step_index_outline_target(self, window, cx);
     }
 
     pub(crate) fn request_create_index_for_generated(

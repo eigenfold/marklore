@@ -684,7 +684,9 @@ impl Editor {
 
     fn find_current_block(&self) -> Option<usize> {
         let f = self.find.as_ref()?;
-        f.matches.get(f.current?).map(|m| m.block)
+        let m = f.matches.get(f.current?)?;
+        let target = self.resolve_find_match_target(m)?;
+        self.resolve_show_place(&target).unfold_path.map(|p| p.block)
     }
 
     /// Unfolds the sections around block `b` immediately (navigation reveal: 0 ms).
@@ -780,7 +782,6 @@ impl Editor {
         }
         if remeasure_block {
             self.modes.folds.changed();
-            self.forget_paint();
             self.note_height_row(path.block, false);
         }
         changed
