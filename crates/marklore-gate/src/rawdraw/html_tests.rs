@@ -926,11 +926,12 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
                 e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(0.0) });
                 w.refresh();
                 let before = e.list.logical_scroll_top();
+                // With the places on screen out of date a request waits for a frame. The find bar
+                // opens with the last query and asks for its match too.
+                e.invalidate_drawn_layout();
                 e.open_find(w, cx);
                 e.find_input.update(cx, |inp, cx| inp.set_text("far_needle", cx));
                 e.refresh_find(true, cx);
-                // With the places on screen out of date the request waits for a frame.
-                e.invalidate_drawn_layout();
                 e.scroll_to_current_match(w, cx);
                 assert!(e.has_pending_reveal(), "{action}: expected queued find reveal");
                 match action {
@@ -962,6 +963,7 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
         ed.update(cx, |e, cx| {
             // Opening the search goes to its current hit, so the mark is asked for after that.
             e.open_find(w, cx);
+            e.invalidate_drawn_layout();
             let far = TextPath::top(51);
             e.ai_marks.spans.insert(far.clone(), vec![crate::aimarks::Span {
                 id: "m-keep".into(),
