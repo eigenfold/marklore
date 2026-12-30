@@ -1548,8 +1548,8 @@ impl Editor {
         let refs_changed = self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
         self.note_outline_touch(lo, old_hi, new_hi);
         self.sync_list_after_doc_edit(lo, old_hi, new_hi);
-        if refs_changed && !self.is_index_view() && self.list.item_count() > 0 {
-            self.list.remeasure_items(0..self.list.item_count());
+        if refs_changed && !self.is_index_view() {
+            self.note_heights_all();
         }
     }
 
@@ -1823,6 +1823,7 @@ impl Editor {
                 self.list.remeasure_items(lo - 1..lo);
             }
         }
+        self.note_edited_heights(lo, old_hi, new_hi);
     }
 
     pub(crate) fn land_caret_from_index(&mut self, block_ix: usize, from_top: bool) {
