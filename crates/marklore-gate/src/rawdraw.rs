@@ -18,6 +18,7 @@ use gpui::{
 };
 use marklore_core::edit::{ATOM, Flat, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
+use marklore_core::htmltarget::is_bare_target;
 use marklore_core::images::ImageAlign;
 use marklore_core::model::plain;
 use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView};
@@ -614,11 +615,6 @@ fn stroke_thickness(style: &TextStyle) -> Pixels {
     px((f32::from(style.size) / 16.0).max(1.0))
 }
 
-fn is_anchor(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.starts_with("<a ") && (l.contains(" id=") || l.contains(" name=")) && !l.contains("href")
-}
-
 pub(crate) fn needs_rich_layout(inlines: &[Inline]) -> bool {
     inlines.iter().any(|i| match i {
         Inline::Math { .. } | Inline::Code { .. } => true,
@@ -779,7 +775,7 @@ fn push_inlines_to_runs(
                 );
             }
             // A link target (`<a id=…></a>`) draws nothing, as Electron's page.
-            Inline::Raw { source } if is_anchor(source) || source.eq_ignore_ascii_case("</a>") => {}
+            Inline::Raw { source } if is_bare_target(source) || source.eq_ignore_ascii_case("</a>") => {}
             // Inline HTML as the sanitized page shows it (`rawview::inline_atom`).
             Inline::Raw { source } if rawview::inline_atom(source) != rawview::InlineAtom::Source => {
                 let (shown, link) = match rawview::inline_atom(source) {

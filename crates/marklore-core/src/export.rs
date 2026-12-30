@@ -20,6 +20,7 @@ use crate::export_css::{
     paper_size_css, reading_style_css, resolve_export_code_stack, resolve_export_family_stack,
     theme_css,
 };
+use crate::htmltarget::{ExportedTargets, is_only_link_targets};
 use crate::i18n::{is_en, t, tf};
 use crate::images::{
     ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
@@ -51,7 +52,7 @@ use export_html::{
 };
 pub use export_html::{HtmlPart, restore_raw_html_math, scan_html_parts};
 pub(crate) use export_html::{
-    FmTitleMode, FragmentResolution, body_section_spans_from_doc, is_anchor_only_inline,
+    FmTitleMode, FragmentResolution, body_section_spans_from_doc,
     is_footnote_anchor_in_counts, render_properties_card, render_properties_card_with_title_mode,
     resolve_exported_fragment, split_tags_and_text, strip_pdf_local_links,
 };
@@ -609,7 +610,7 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) heading_table: Option<Arc<crate::slug::HeadingTable>>,
     pub(crate) body_line_base: usize,
     pub(crate) note_doc: Option<crate::Document>,
-    pub(crate) own_authored_ids: HashSet<String>,
+    pub(crate) own_html_targets: ExportedTargets,
     pub(crate) headings: Vec<HeadingEntry>,
     pub(crate) warnings: Vec<String>,
     /// How many of `warnings`, all at its start, are about pictures left out
@@ -736,7 +737,7 @@ impl<'a> ExportContext<'a> {
         {
             let fn_index = &self.footnotes.index;
             let res = resolve_exported_fragment(
-                &self.own_authored_ids,
+                &self.own_html_targets,
                 |a| fn_index.entry_by_anchor(a).is_some() || fn_index.ref_target_by_anchor(a).is_some(),
                 table,
                 anchor,
@@ -1494,11 +1495,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
         ctx.heading_table = Some(Arc::new(crate::slug::HeadingTable::from_doc_and_source(body_doc, src)));
     }
     if ctx.link_resolver.is_none() {
-        for (ev, _) in &events {
-            if let Event::Html(h) | Event::InlineHtml(h) = ev {
-                crate::export_multi::collect_authored_ids_from_html(&unmask(h, prep.marker), &mut ctx.own_authored_ids);
-            }
-        }
+        ctx.own_html_targets = ExportedTargets::of(body_doc);
     }
     let fn_index = FootnoteIndex::build(body_doc);
     let top_blocks = if fn_index.is_empty() {
@@ -1829,7 +1826,7 @@ fn render_split_inlines(
         let mut html_state = HtmlBlockState::default();
         let res = if wrap_p {
             render_inlines_with(buf, inner_ev, ctx, &mut html_state, outer_html).map(|html| {
-                if is_anchor_only_inline(&html) {
+                if is_only_link_targets(&html) {
                     format!("<p class=\"anchor-only\">{html}</p>\n")
                 } else {
                     format!("<p>{html}</p>\n")
@@ -1869,7 +1866,7 @@ fn render_split_inlines(
             let prev_place = ctx.footnotes.swap_place(para_path.map(|p| ctx.footnotes.make_place(p)));
             let res = if wrap_p {
                 render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut()).map(|html| {
-                    if is_anchor_only_inline(&html) {
+                    if is_only_link_targets(&html) {
                         out.push_str(&format!("<p class=\"anchor-only\">{html}</p>\n"));
                     } else {
                         out.push_str(&format!("<p>{html}</p>\n"));
@@ -2802,7 +2799,7 @@ pub fn export_html_document_with_assets(
         heading_table: Some(heading_table),
         body_line_base,
         note_doc: Some(doc),
-        own_authored_ids: HashSet::new(),
+        own_html_targets: ExportedTargets::default(),
         headings: Vec::new(),
         warnings: Vec::new(),
         left_out_images: 0,
@@ -3309,9 +3306,9 @@ mod tests {
 
     #[test]
     fn malformed_anchor_and_aligned_html_do_not_panic() {
-        assert!(!is_anchor_only_inline("<a </a>"));
-        assert!(!is_anchor_only_inline("<a 法</a>"));
-        assert!(is_anchor_only_inline("<a id=\"pin\"></a>"));
+        assert!(!is_only_link_targets("<a </a>"));
+        assert!(!is_only_link_targets("<a 法</a>"));
+        assert!(is_only_link_targets("<a id=\"pin\"></a>"));
         assert_eq!(parse_aligned_img_block("<p align=\"left\"</p>"), None);
         assert_eq!(parse_aligned_img_block("<div center</div>"), None);
 
@@ -4699,7 +4696,7 @@ mod tests {
                 heading_table: None,
                 body_line_base: 0,
                 note_doc: None,
-                own_authored_ids: HashSet::new(),
+                own_html_targets: ExportedTargets::default(),
                 headings: Vec::new(),
                 warnings: Vec::new(),
                 left_out_images: 0,

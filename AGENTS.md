@@ -30,6 +30,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | frontmatter | `crates/marklore-core/src/properties.rs` | Where a note's YAML front matter (`---`) begins and ends, and what its properties are (`split_front`, `split_frontmatter_block`, `read_properties`) |
 | local-time | `crates/marklore-core/src/localtime.rs` | What the system's local time and UTC offset are (`LocalTime::now`) |
 | heading-outline | `crates/marklore-core/src/slug.rs`, `crates/marklore-core/src/outline.rs` | What slug a heading gets and what outline a document has (`heading_slug`) |
+| html-targets | `crates/marklore-core/src/htmltarget.rs` | Which names of an HTML element a link can lead to, and the `id` it has in an exported page (`visit_html_targets`, `ExportedTargets`) |
 | treeops | `crates/marklore-core/src/treeops/mod.rs`, `crates/marklore-core/src/treeops/fs_io.rs` | How tree files are created, renamed, moved, trashed, rewritten, and undone atomically |
 | note-names | `crates/marklore-core/src/treeops/naming.rs` | Which file names are notes and what a note's title is from its name (`is_markdown_path`, `is_note_file`, `base_name`) |
 | index-names | `crates/marklore-core/src/treeops/index_text.rs` | Which names an index page may have and which file is a folder's index (`is_index_name`, `find_index_name`, `find_index_file`, `starter_index_name_for`) |

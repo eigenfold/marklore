@@ -14,10 +14,11 @@ use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
     FormulaRenderer, FragmentResolution, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES,
     PreparedExport, assemble_html_document, build_toc_with_title, escape_html, html_too_large,
-    heading_plain_text, is_anchor_only_inline, is_footnote_anchor_in_counts,
+    heading_plain_text, is_footnote_anchor_in_counts,
     render_markdown_body, render_properties_card_with_title_mode, resolve_exported_fragment,
-    skip_event, split_tags_and_text, unmask, with_export_events,
+    skip_event, with_export_events,
 };
+use crate::htmltarget::{ExportedTargets, is_only_link_targets};
 use crate::slug::HeadingTable;
 
 #[path = "export_folder.rs"]
@@ -262,7 +263,7 @@ fn is_anchor_only_events(inner: &[(Event<'_>, std::ops::Range<usize>)]) -> bool 
             _ => return false,
         }
     }
-    is_anchor_only_inline(&joined)
+    is_only_link_targets(&joined)
 }
 
 fn resolve_note_title(
@@ -1031,70 +1032,7 @@ pub(crate) struct PrescannedNote {
     pub(crate) heading_table: Arc<HeadingTable>,
     pub(crate) doc: Option<crate::Document>,
     pub(crate) footnote_ref_counts: Vec<usize>,
-    pub(crate) authored_ids: HashSet<String>,
-}
-
-pub(crate) fn collect_authored_ids_from_html(raw_html: &str, out: &mut HashSet<String>) {
-    for part in split_tags_and_text(raw_html) {
-        if !(part.starts_with('<') && part.ends_with('>')) {
-            continue;
-        }
-        let inner = &part[1..part.len() - 1];
-        if inner.trim_start().starts_with('/') {
-            continue;
-        }
-        let Some(after_name) = inner.split_once(char::is_whitespace).map(|(_, r)| r) else {
-            continue;
-        };
-        let bytes = after_name.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let n_start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-                i += 1;
-            }
-            let name = &after_name[n_start..i];
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let mut val: Option<&str> = None;
-            if i < bytes.len() && bytes[i] == b'=' {
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                    let q = bytes[i];
-                    i += 1;
-                    let vs = i;
-                    while i < bytes.len() && bytes[i] != q {
-                        i += 1;
-                    }
-                    val = Some(&after_name[vs..i]);
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                } else {
-                    let vs = i;
-                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    val = Some(&after_name[vs..i]);
-                }
-            }
-            if name.eq_ignore_ascii_case("id") {
-                if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
-                    out.insert(v.to_string());
-                }
-            }
-        }
-    }
+    pub(crate) html_targets: ExportedTargets,
 }
 
 pub(crate) fn prescan_note(
@@ -1124,7 +1062,8 @@ pub(crate) fn prescan_note(
         .iter()
         .map(|e| e.refs.len())
         .collect();
-    let (title_source, authored_ids, min_body_heading) = with_export_events(rest_src, |prep, events| {
+    let html_targets = ExportedTargets::of(&doc);
+    let (title_source, min_body_heading) = with_export_events(rest_src, |prep, events| {
         let title_source = resolve_note_title(
             front,
             leading_single_h1_plain(prep, events),
@@ -1132,7 +1071,6 @@ pub(crate) fn prescan_note(
             &fallback_name,
         );
 
-        let mut authored_ids = HashSet::new();
         let mut min_body_heading = 6u8;
         let mut skipped_leading_h1 = false;
         let mut i = 0usize;
@@ -1143,11 +1081,6 @@ pub(crate) fn prescan_note(
                 Event::Start(Tag::Heading { level, .. }) => {
                     let end = skip_event(events, i);
                     let lvl = *level as u8;
-                    for (ev, _) in &events[i + 1..end - 1] {
-                        if let Event::InlineHtml(h) = ev {
-                            collect_authored_ids_from_html(&unmask(h, prep.marker), &mut authored_ids);
-                        }
-                    }
                     let is_leading_title = matches!(title_source, NoteTitleSource::LeadingH1(_))
                         && depth == 0
                         && lvl == 1
@@ -1160,16 +1093,13 @@ pub(crate) fn prescan_note(
                     i = end;
                     continue;
                 }
-                Event::Html(h) | Event::InlineHtml(h) => {
-                    collect_authored_ids_from_html(&unmask(h, prep.marker), &mut authored_ids);
-                }
                 Event::Start(_) => depth += 1,
                 Event::End(_) => depth = depth.saturating_sub(1),
                 _ => {}
             }
             i += 1;
         }
-        (title_source, authored_ids, min_body_heading)
+        (title_source, min_body_heading)
     });
 
     Ok(PrescannedNote {
@@ -1180,7 +1110,7 @@ pub(crate) fn prescan_note(
         heading_table,
         doc: Some(doc),
         footnote_ref_counts,
-        authored_ids,
+        html_targets,
     })
 }
 
@@ -1194,7 +1124,7 @@ pub(crate) fn resolve_fragment(target: &PrescannedNote, anchor: Option<&str>) ->
         return target.prefix.clone();
     }
     match resolve_exported_fragment(
-        &target.authored_ids,
+        &target.html_targets,
         |a| is_footnote_anchor_in_counts(&target.footnote_ref_counts, a),
         &target.heading_table,
         trimmed,
@@ -1441,7 +1371,7 @@ pub fn export_multi_html_document_with_assets(
                     heading_table: Some(Arc::clone(&pre.heading_table)),
                     body_line_base: crate::properties::front_lines(&pre.markdown),
                     note_doc: Some(doc),
-                    own_authored_ids: HashSet::new(),
+                    own_html_targets: ExportedTargets::default(),
                     headings: Vec::new(),
                     warnings: std::mem::take(&mut warnings),
                     left_out_images,

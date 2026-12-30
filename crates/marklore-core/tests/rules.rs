@@ -1324,6 +1324,143 @@ fn heading_anchors() {
     }
 }
 
+#[test]
+fn html_anchors() {
+    use marklore_core::{ctxanchor, htmltarget, preview_scan};
+    let filler = "filler text ".repeat(preview_scan::PARTIAL_THRESHOLD_BYTES / 12 + 1);
+    let planned = |name: String, path: PathBuf, text: String| {
+        export_multi::PlanItem::Note(export_multi::PlannedNote {
+            path: Some(path),
+            title: name,
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: Some(text),
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        })
+    };
+    let dir = fresh("rule-html-anchors");
+    let (src_dir, out_dir) = (dir.join("src"), dir.join("out"));
+    fs::create_dir_all(&src_dir).unwrap();
+    let (mut notes, mut links) = (Vec::new(), Vec::new());
+    // The note, the name a link uses, the `id` of the exported element.
+    let mut targets: Vec<(usize, String, String)> = Vec::new();
+    let mut none: Vec<(usize, String)> = Vec::new();
+    for (ix, row) in rows(include_str!("fixtures/rules/html-anchors.tsv")).enumerate() {
+        let [what, md, line, wanted, no, preview] = row[..] else { panic!("{row:?}") };
+        let (md, line) = (written(md), line.parse::<usize>().unwrap());
+        let wanted: Vec<(&str, &str)> = wanted
+            .split(' ')
+            .filter(|w| *w != "-")
+            .map(|w| w.split_once('>').unwrap_or((w, w)))
+            .collect();
+        let doc = Document::open(&md);
+        let taken = ctxanchor::collect_taken_anchor_ids(&doc);
+        let badges: Vec<String> = (0..doc.blocks.len()).flat_map(|b| backlinks::block_anchor_ids(&doc, b)).collect();
+        let big = format!("{md}\n\n{filler}\n");
+        for (name, id) in &wanted {
+            assert!(taken.contains(*name), "{what}: {name} is free");
+            assert!(badges.iter().any(|b| b == name), "{what}: no badge for {name} in {badges:?}");
+            assert!(preview == "full" || htmltarget::html_has_target(&md, name), "{what}: {name} not read");
+            match preview_scan::slice_for_preview(&big, Some(name)) {
+                preview_scan::ScanResult::Slice(s) => {
+                    assert_eq!((preview, s.target_line), ("yes", Some(line)), "{what}: preview of {name}");
+                }
+                other => assert_eq!((preview, &other), ("full", &preview_scan::ScanResult::FallbackFull), "{what}: {name}"),
+            }
+            targets.push((ix, name.to_string(), id.to_string()));
+            links.push(format!("[l{}](r{ix}.md#{name})", targets.len() - 1));
+        }
+        if no != "-" {
+            assert!(!taken.contains(no), "{what}: {no} is taken");
+            assert!(!badges.iter().any(|b| b == no), "{what}: badge for {no}");
+            assert_eq!(
+                preview_scan::slice_for_preview(&big, Some(no)),
+                preview_scan::ScanResult::FallbackFull,
+                "{what}: preview of {no}"
+            );
+            none.push((ix, no.to_string()));
+        }
+        // A note's own links, in its own page.
+        let own: String = wanted.iter().map(|(name, _)| format!(" [own](#{name})")).collect();
+        let html = export::export_html_document(
+            &format!("{md}\n\nlinks{own}\n"),
+            &export::ExportOptions { name: "main.md".into(), ..Default::default() },
+            &mut export::PlainFormulaRenderer,
+            &export::NoopHighlighter,
+        )
+        .unwrap()
+        .html;
+        for (name, id) in &wanted {
+            assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "{what}: id {id} in {html}");
+            assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">own</a>")), "{what}: link to {name} in {html}");
+        }
+        let path = src_dir.join(format!("r{ix}.md"));
+        fs::write(&path, &md).unwrap();
+        notes.push(planned(format!("r{ix}"), path, md));
+    }
+    let links = links.join(" ");
+    fs::write(src_dir.join("links.md"), &links).unwrap();
+    notes.push(planned("links".into(), src_dir.join("links.md"), links));
+    let plan = export_multi::MultiExportPlan { note_count: notes.len(), items: notes, ..Default::default() };
+    let opts = export_multi::MultiExportOptions {
+        title: "Book".into(),
+        page_breaks: false,
+        paged: false,
+        library_roots: vec![src_dir.clone()],
+        image_grants: Default::default(),
+        export: Default::default(),
+    };
+
+    // All notes in one page: each `id` has its note's number before it.
+    let html = export_multi::export_multi_html_document_with_assets(
+        &plan,
+        &HashMap::new(),
+        &opts,
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap()
+    .html;
+    for (n, (ix, name, id)) in targets.iter().enumerate() {
+        let id = format!("n{}-{id}", ix + 1);
+        assert_eq!(html.matches(&format!(" id=\"{id}\"")).count(), 1, "one page: id {id} in {html}");
+        assert!(html.contains(&format!("<a href=\"#{id}\" rel=\"noreferrer\">l{n}</a>")), "one page: r{ix}#{name} in {html}");
+    }
+    for (ix, no) in &none {
+        assert!(!html.contains(&format!(" id=\"n{}-{no}\"", ix + 1)), "one page: r{ix}#{no} in {html}");
+    }
+
+    // A page for each note.
+    export_multi::export_multi_html_folder_with_assets(
+        &plan,
+        &HashMap::new(),
+        &out_dir,
+        &opts,
+        Some(&src_dir),
+        &[],
+        &mut export::PlainFormulaRenderer,
+        &export::NoopHighlighter,
+        &mut (),
+        None,
+        |_, _| {},
+    )
+    .unwrap();
+    let links_html = fs::read_to_string(out_dir.join("links.html")).unwrap();
+    for (n, (ix, name, id)) in targets.iter().enumerate() {
+        let page = fs::read_to_string(out_dir.join(format!("r{ix}.html"))).unwrap();
+        assert_eq!(page.matches(&format!(" id=\"{id}\"")).count(), 1, "folder: id {id} in {page}");
+        assert!(
+            links_html.contains(&format!("<a href=\"r{ix}.html#{id}\" rel=\"noreferrer\">l{n}</a>")),
+            "folder: r{ix}#{name} in {links_html}"
+        );
+    }
+}
+
 fn assert_unique_footnote_targets(html: &str, label: &str) {
     let mut backrefs = 0usize;
     let mut rest = html;

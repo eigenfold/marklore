@@ -33,6 +33,7 @@ pub mod font_subset;
 pub mod footnotes;
 pub mod formula;
 pub mod htmlmark;
+pub mod htmltarget;
 #[allow(unsafe_code)]
 pub mod http;
 #[cfg_attr(windows, allow(unsafe_code))]

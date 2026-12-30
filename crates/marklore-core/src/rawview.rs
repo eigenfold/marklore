@@ -578,7 +578,7 @@ fn decode_one_entity(entity: &str) -> Option<String> {
     (text != reference && !text.is_empty()).then_some(text)
 }
 
-fn visit_attrs<'a>(
+pub(crate) fn visit_attrs<'a>(
     s: &'a str,
     mut f: impl FnMut(&'a str, Option<&'a str>) -> bool,
 ) -> Option<bool> {
@@ -644,97 +644,11 @@ fn parse_attrs(s: &str) -> Option<(Vec<(String, String)>, bool)> {
     Some((attrs, self_close))
 }
 
-/// Extracts the non-empty `id` (preferred) or `name` attribute value from a
-/// tag's attribute list.
-pub(crate) fn anchor_attr_value(attrs: &str) -> Option<&str> {
-    let mut id_val = None;
-    let mut name_val = None;
-    let _ = visit_attrs(attrs, |name, val| {
-        let Some(v) = val.map(str::trim).filter(|v| !v.is_empty()) else {
-            return false;
-        };
-        if name.eq_ignore_ascii_case("id") && id_val.is_none() {
-            id_val = Some(v);
-            return true;
-        }
-        if name.eq_ignore_ascii_case("name") && name_val.is_none() {
-            name_val = Some(v);
-        }
-        false
-    });
-    id_val.or(name_val)
-}
-
-/// Returns `true` when any HTML open tag in `s` carries an `id` or `name`
-/// attribute equal to `anchor` (supporting quoted `>`, spaces around `=`,
-/// and running in single-pass O(n) time even on unclosed tags).
-pub fn html_has_explicit_anchor(s: &str, anchor: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let Some(rel) = s[i..].find('<') else {
-            break;
-        };
-        i += rel;
-        if starts_open_tag(bytes, i) {
-            let Some((gt, _, attrs)) = read_open_tag_header(s, i) else {
-                break;
-            };
-            let mut matched = false;
-            let _ = visit_attrs(attrs, |name, val| {
-                if (name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name"))
-                    && val == Some(anchor)
-                {
-                    matched = true;
-                    return true;
-                }
-                false
-            });
-            if matched {
-                return true;
-            }
-            i = gt + 1;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-/// Collects every `id` or `name` attribute value from HTML open tags in `s`
-/// in single-pass O(n) time.
-pub fn html_explicit_anchor_ids(s: &str, out: &mut Vec<String>) {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let Some(rel) = s[i..].find('<') else {
-            break;
-        };
-        i += rel;
-        if starts_open_tag(bytes, i) {
-            let Some((gt, _, attrs)) = read_open_tag_header(s, i) else {
-                break;
-            };
-            let _ = visit_attrs(attrs, |name, val| {
-                if (name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name"))
-                    && let Some(v) = val
-                {
-                    out.push(v.to_string());
-                }
-                false
-            });
-            i = gt + 1;
-        } else {
-            i += 1;
-        }
-    }
-}
-
-fn starts_open_tag(bytes: &[u8], lt: usize) -> bool {
+pub(crate) fn starts_open_tag(bytes: &[u8], lt: usize) -> bool {
     bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic)
 }
 
-fn read_open_tag_header(src: &str, lt: usize) -> Option<(usize, &str, &str)> {
+pub(crate) fn read_open_tag_header(src: &str, lt: usize) -> Option<(usize, &str, &str)> {
     let gt = find_tag_end(src, lt + 1)?;
     let inner = src[lt + 1..gt].trim();
     let name_end = inner.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(inner.len());
@@ -3114,6 +3028,7 @@ mod tests {
 
     #[test]
     fn html_explicit_anchor_handles_quoted_gt_spaces_and_unclosed_tags() {
+        use crate::htmltarget::html_has_target as html_has_explicit_anchor;
         assert!(html_has_explicit_anchor("<div title=\"a > b\" id=\"spot\">body</div>", "spot"));
         assert!(html_has_explicit_anchor("<div id = \"spot\">Target</div>", "spot"));
         assert!(html_has_explicit_anchor("<a name = 'spot' />", "spot"));
