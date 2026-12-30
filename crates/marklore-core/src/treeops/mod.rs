@@ -89,7 +89,7 @@ use fs_io::{
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
-    edit_index_text, find_index_for_rewrite, rename_in_index_for_kind,
+    edit_index_text, find_index_for_rewrite, insert_entry_in, remove_entry_in, rename_in_index_for_kind,
 };
 use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{

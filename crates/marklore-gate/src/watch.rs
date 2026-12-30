@@ -611,7 +611,7 @@ pub fn next_obs_gen() -> u64 {
 pub enum TargetRule {
     /// Tree badge (`marklore_core::library::index_link_present`).
     Badge,
-    /// Index-page link (`crate::indexview::probe_index_link_target`).
+    /// Index-page link (`crate::indexview::probe_index_link_target_in`).
     IndexLink { library_root: Option<PathBuf>, file_only: bool },
 }
 
@@ -620,7 +620,40 @@ pub type TargetSample = (Option<bool>, bool);
 
 /// Evaluates `path` under `rule` using the owner's authoritative status check.
 pub fn sample_target(path: &Path, rule: &TargetRule) -> TargetSample {
-    sample_in(&mut marklore_core::treeops::Listings::default(), path, rule)
+    sample_target_in(&mut marklore_core::treeops::Listings::default(), path, rule, false)
+}
+
+fn exact_sample(path: &Path, rule: &TargetRule) -> Option<TargetSample> {
+    match rule {
+        TargetRule::Badge => {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            (!marklore_core::library::link(&meta)).then_some((Some(true), false))
+        }
+        TargetRule::IndexLink { library_root, file_only } => {
+            let resolved = match library_root.as_deref() {
+                Some(root) => {
+                    let rel = marklore_core::library::relative_to_root(root, path).ok()?;
+                    marklore_core::library::resolve(root, &rel).ok()?
+                }
+                None => path.to_path_buf(),
+            };
+            let meta = std::fs::symlink_metadata(&resolved).ok()?;
+            (!marklore_core::library::link(&meta) && (!file_only || meta.is_file()))
+                .then_some((Some(true), meta.is_dir()))
+        }
+    }
+}
+
+fn sample_target_in(
+    folders: &mut marklore_core::treeops::Listings,
+    path: &Path,
+    rule: &TargetRule,
+    seen_ambiguous: bool,
+) -> TargetSample {
+    if !seen_ambiguous && let Some(hit) = exact_sample(path, rule) {
+        return hit;
+    }
+    sample_in(folders, path, rule)
 }
 
 fn sample_in(folders: &mut marklore_core::treeops::Listings, path: &Path, rule: &TargetRule) -> TargetSample {
@@ -880,8 +913,8 @@ fn poll_targets(shared: &Mutex<TargetPollState>, tx: &mpsc::Sender<Raw>, stop: &
             known.remove(&key);
         }
         let mut folders = marklore_core::treeops::Listings::default();
-        for c in sample_target_entries(&mut known, round.iter().map(|(k, e)| (k, *e)), |p, rule| {
-            sample_in(&mut folders, p, rule)
+        for c in sample_target_entries(&mut known, round.iter().map(|(k, e)| (k, *e)), |p, rule, seen_ambiguous| {
+            sample_target_in(&mut folders, p, rule, seen_ambiguous)
         }) {
             if tx.send(Raw::Change(c)).is_err() {
                 return;
@@ -928,11 +961,12 @@ pub fn next_target_round(
 fn sample_target_entries<'a>(
     known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
     entries: impl IntoIterator<Item = (&'a (PathBuf, TargetRule), TargetExpect)>,
-    mut sample: impl FnMut(&Path, &TargetRule) -> TargetSample,
+    mut sample: impl FnMut(&Path, &TargetRule, bool) -> TargetSample,
 ) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
     for (key, expect) in entries {
-        let now = sample(&key.0, &key.1);
+        let seen_ambiguous = expect.ambiguous_gen > 0 || known.get(key).is_some_and(|(prev, _)| prev.0.is_none());
+        let now = sample(&key.0, &key.1, seen_ambiguous);
         let stale_gen = expect.disagreeing_generation(now.0);
         let changed = match known.get_mut(key) {
             None => {
@@ -978,7 +1012,7 @@ pub fn target_changes(
     sample: impl Fn(&Path, &TargetRule) -> TargetSample,
 ) -> Vec<Change> {
     known.retain(|k, _| wanted.contains_key(k));
-    sample_target_entries(known, wanted.iter().map(|(k, &e)| (k, e)), sample)
+    sample_target_entries(known, wanted.iter().map(|(k, &e)| (k, e)), |p, r, _| sample(p, r))
 }
 
 /// Polls one bounded round of up to `limit` distinct paths from `wanted`,
@@ -992,7 +1026,7 @@ pub fn target_changes_round(
     sample: impl Fn(&Path, &TargetRule) -> TargetSample,
 ) -> Vec<Change> {
     let round = next_target_round(wanted, cursor, limit);
-    sample_target_entries(known, round.iter().map(|(k, e)| (k, *e)), sample)
+    sample_target_entries(known, round.iter().map(|(k, e)| (k, *e)), |p, r, _| sample(p, r))
 }
 
 fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
@@ -1716,14 +1750,19 @@ mod tests {
         let target = outside.join("real.md");
         std::fs::write(&target, "# Real\n").unwrap();
 
-        let (_, exists, _) = crate::indexview::probe_index_link_target(Some(&lib), &target, false);
-        assert!(!exists, "file outside library root must be rejected by index link check");
+        let probe = crate::indexview::probe_index_link_target_in(
+            &mut marklore_core::treeops::Listings::default(),
+            Some(&lib),
+            &target,
+            false,
+        );
+        assert_eq!(probe, crate::indexview::TargetProbe::Missing, "file outside library root must be rejected by index link check");
 
         let mut known = HashMap::new();
         let wanted = BTreeMap::from([
             (
                 (target.clone(), TargetRule::IndexLink { library_root: Some(lib.clone()), file_only: false }),
-                TargetExpect::from_obs(exists, 1),
+                TargetExpect::from_obs(false, 1),
             ),
             ((target.clone(), TargetRule::Badge), TargetExpect::from_obs(true, 1)),
         ]);
@@ -2013,5 +2052,60 @@ mod tests {
         }
         assert_eq!(followed(&["a>A"]), ["a>A"]);
         assert_eq!(followed(&["a>A", "A>bak", "tmp>A", "-bak"]), ["a>A"]);
+    }
+
+    #[test]
+    fn poller_skips_folder_listing_for_exact_targets_and_lists_for_missing_or_ambiguous() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-watch-poll-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let sub = lib.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let a = lib.join("A.md");
+        let c = sub.join("C.md");
+        std::fs::write(&a, "# A\n").unwrap();
+        std::fs::write(&c, "# C\n").unwrap();
+
+        let badge = TargetRule::Badge;
+        let idx_link = TargetRule::IndexLink { library_root: Some(lib.clone()), file_only: false };
+        let mut known = HashMap::new();
+        let _ = marklore_core::treeops::take_folder_reads();
+
+        // Round 1: exact existing targets need no folder listing.
+        let round1 = BTreeMap::from([
+            ((a.clone(), badge.clone()), TargetExpect::from_obs(true, 1)),
+            ((c.clone(), idx_link.clone()), TargetExpect::from_obs(true, 1)),
+        ]);
+        let mut folders = marklore_core::treeops::Listings::default();
+        assert!(sample_target_entries(&mut known, round1.iter().map(|(k, &e)| (k, e)), |p, r, amb| {
+            sample_target_in(&mut folders, p, r, amb)
+        }).is_empty());
+        assert_eq!(marklore_core::treeops::take_folder_reads(), 0);
+
+        // Round 2: missing targets in the same folder list that folder once.
+        let missing1 = lib.join("Missing1.md");
+        let missing2 = lib.join("Missing2.md");
+        let round2 = BTreeMap::from([
+            ((missing1, badge.clone()), TargetExpect::from_obs(false, 2)),
+            ((missing2, badge.clone()), TargetExpect::from_obs(false, 2)),
+        ]);
+        let mut folders = marklore_core::treeops::Listings::default();
+        let _ = sample_target_entries(&mut known, round2.iter().map(|(k, &e)| (k, e)), |p, r, amb| {
+            sample_target_in(&mut folders, p, r, amb)
+        });
+        assert_eq!(marklore_core::treeops::take_folder_reads(), 1);
+
+        // Round 3: a target previously seen as ambiguous forces listing even if its exact name exists.
+        let mut amb_expect = TargetExpect::default();
+        amb_expect.observe(None, next_obs_gen());
+        let round3 = BTreeMap::from([((a, badge), amb_expect)]);
+        let mut folders = marklore_core::treeops::Listings::default();
+        let _ = sample_target_entries(&mut known, round3.iter().map(|(k, &e)| (k, e)), |p, r, amb| {
+            sample_target_in(&mut folders, p, r, amb)
+        });
+        assert_eq!(marklore_core::treeops::take_folder_reads(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

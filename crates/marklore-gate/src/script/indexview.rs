@@ -690,6 +690,7 @@ mod tests {
             excerpt_key: None,
             is_folder: false,
             missing: false,
+            ambiguous: false,
             can_create_missing: false,
             can_unify: false,
             expandable: false,

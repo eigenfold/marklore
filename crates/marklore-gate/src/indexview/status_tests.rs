@@ -273,4 +273,88 @@ mod suite {
         });
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn status_checks_preserve_prior_state_and_publish_via_queue() {
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-ixstatus-queue-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("x.md");
+        fs::write(&target, "# X\n").unwrap();
+        let index_text = "- [x](Sub/x.md)\n";
+        fs::write(dir.join("_目录.md"), index_text).unwrap();
+        let key = status_check_key(&dir, "Sub/x.md");
+
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window(
+            dir.join("_目录.md"),
+            index_text,
+            &mut cx,
+            |ed, _| {
+                let mut info = FolderInfo::new(dir.clone());
+                info.status = LoadStatus::Ready;
+                info.has_presented = true;
+                info.unlisted_meta_loaded = true;
+                let mut ix = IndexViewState::new();
+                ix.folder = Some(info);
+                ed.library_root = Some(dir.clone());
+                ed.index_view = Some(ix);
+            },
+        );
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+            });
+        });
+        cx.run_until_parked();
+        let obs_gen1 = cx.update(|cx| {
+            let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert_eq!(info.present(&key), Some(true));
+            info.status_targets[&key].3
+        });
+
+        // Remove the file and re-queue; prior result and observation generation stay intact while queued.
+        fs::remove_file(&target).unwrap();
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                let ix = ed.index_view.as_mut().unwrap();
+                assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+                let info = ed.index_view.as_ref().unwrap().folder.as_ref().unwrap();
+                assert_eq!(info.present(&key), Some(true));
+                assert_eq!(info.status_targets[&key].3, obs_gen1);
+            });
+        });
+        cx.run_until_parked();
+        let obs_gen2 = cx.update(|cx| {
+            let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert_eq!(info.present(&key), Some(false));
+            assert!(info.status_targets[&key].3 > obs_gen1);
+            info.status_targets[&key].3
+        });
+
+        // Invalidate the in-flight check by clearing and re-queueing before the first task finishes.
+        fs::write(&target, "# X\n").unwrap();
+        cx.update(|cx| {
+            ed.update(cx, |ed, cx| {
+                let ix = ed.index_view.as_mut().unwrap();
+                assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+                fs::remove_file(&target).unwrap();
+                let ix = ed.index_view.as_mut().unwrap();
+                assert!(ix.recheck_link_targets(std::slice::from_ref(&target)));
+                super::super::load::start_status_checks(ed, vec![(key.clone(), target.clone(), false)], cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let info = ed.read(cx).index_view.as_ref().unwrap().folder.as_ref().unwrap();
+            assert_eq!(info.present(&key), Some(false));
+            assert!(info.status_targets[&key].3 > obs_gen2);
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

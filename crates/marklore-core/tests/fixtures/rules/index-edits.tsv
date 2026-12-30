@@ -10,3 +10,6 @@ Intro␊1. [A](a.md)␊2. [B](b.md)	a.md	remove	Intro␊1. [B](b.md)	B:-
 - [A](a.md)␊  - [B](b.md)␊    note␊- [C](c.md)	b.md	out	- [A](a.md)␊- [B](b.md)␊  note␊- [C](c.md)	A:- B:- C:-
 - [A](a.md)␊- [B](b.md)␊  ~~~␊  ␉cmd␊  ~~~	b.md	in	- [A](a.md)␊  - [B](b.md)␊    ~~~␊    ␉cmd␊    ~~~	A:- B:A
 - [A](a.md)␊  - Notes␊    - [B](b.md)␊- [C](c.md)	b.md	title	- [A](a.md)␊  - Notes␊    - [New](b.md)␊- [C](c.md)	A:- New:A C:-
+- [A](a.md)␊  - [B](b.md)␊␊  - [C](c.md)	a.md	remove	- [B](b.md)␊␊- [C](c.md)	B:- C:-
+- [A](a.md)␊  $$x$$␊  1. [B](b.md)␊  2. [C](c.md)	b.md	remove	- [A](a.md)␊  $$x$$␊  1. [C](c.md)	A:- C:A
+- [A](a.md)␊  [^1]␊  1. [B](b.md)␊  2. [C](c.md)	b.md	remove	- [A](a.md)␊  [^1]␊  1. [C](c.md)	A:- C:A

@@ -980,6 +980,16 @@ pub(crate) fn render_title(
         .into_any_element()
 }
 
+/// Hint shown when a link matches several names differing only in letter case.
+pub(crate) fn ambiguous_link_hint() -> &'static str {
+    marklore_core::i18n::t("请按文件名的实际大小写修改链接")
+}
+
+/// Entry title with the ambiguity hint appended.
+pub(crate) fn ambiguous_row_title(title: &str) -> String {
+    format!("{title} · {}", ambiguous_link_hint())
+}
+
 pub(crate) fn render_missing_tag(ui: crate::shell_style::UiScale, p: &Palette, cx: &App) -> AnyElement {
     let xs = ui.xs;
     div()

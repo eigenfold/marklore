@@ -38,3 +38,4 @@ text	entry	how	other	after	outline
 -   [A](a.md)␊  - [C](c.md)␊- [B](b.md)␊	b.md	after	a.md	-   [A](a.md)␊-  [B](b.md)␊  - [C](c.md)␊	A:- B:- C:-
 - [A](a.md)␊    - [B](b.md)␊- [C](c.md)	c.md	into	a.md	- [A](a.md)␊    - [B](b.md)␊  - [C](c.md)	A:- B:A C:A
 - [C](c.md)␊- [A](a.md)␊  ~~~␊  ␉cmd␊  ~~~␊	a.md	in		- [C](c.md)␊  - [A](a.md)␊    ~~~␊    ␉cmd␊    ~~~␊	C:- A:C
+- [A](a.md)␊  - [B](b.md)␊␊  note␊␊    - [C](c.md)␊- [D](d.md)␊	d.md	after	b.md	- [A](a.md)␊  - [B](b.md)␊  - [D](d.md)␊␊  note␊␊    - [C](c.md)␊	A:- B:A D:A C:A

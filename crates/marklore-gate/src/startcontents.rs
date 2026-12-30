@@ -1445,6 +1445,16 @@ impl StartContents {
         self.sanitize_kb_focus();
     }
 
+    fn flat_row_display_title(row: &FlatRow) -> String {
+        if row.kind == Kind::Group {
+            marklore_core::i18n::t("未列入目录").to_string()
+        } else if row.kind == Kind::Ambiguous {
+            indexrow::ambiguous_row_title(&row.title)
+        } else {
+            row.title.clone()
+        }
+    }
+
     /// `guide`: where the row notes its fold guide lines; `None` for a row in a moving fold.
     fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, guide: Option<&SlotGuide>, ui: crate::shell_style::UiScale, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
@@ -1505,20 +1515,12 @@ impl StartContents {
             _ => (None, None),
         };
         let peek_open = peek_open.unwrap_or(false);
-        let ambiguous = (row.kind == Kind::Ambiguous)
-            .then(|| marklore_core::i18n::t("请按文件名的实际大小写修改链接"));
         let tip = match &row.kind {
-            Kind::Ambiguous => ambiguous.map(str::to_owned),
+            Kind::Ambiguous => Some(indexrow::ambiguous_link_hint().to_owned()),
             Kind::Folder(p) | Kind::Note(p) | Kind::LinkedNote(p) if !peek_open => Some(crate::ai_settings::plain(p)),
             _ => None,
         };
-        let display_title = if is_group {
-            marklore_core::i18n::t("未列入目录").to_string()
-        } else if let Some(hint) = ambiguous {
-            format!("{} · {hint}", row.title)
-        } else {
-            row.title.clone()
-        };
+        let display_title = Self::flat_row_display_title(row);
         let title_el = indexrow::render_title(
             SharedString::from(format!("{id_base}:title")),
             display_title,
@@ -3981,5 +3983,41 @@ mod tests {
             assert!(s.flat_rows[0].closed, "folded before the button comes up");
             assert!(s.flat_rows.iter().all(|row| row.title != "Note1"));
         });
+    }
+
+    #[test]
+    fn ambiguous_entry_shows_case_hint_on_start_page() {
+        let row = FlatRow {
+            id_path: "ambig".into(),
+            fold_key: "ambiguous::X".into(),
+            level: 1,
+            kind: Kind::Ambiguous,
+            title: "X".into(),
+            expandable: false,
+            closed: false,
+            count: 0,
+            unlisted: false,
+            ancestor_rails: Vec::new(),
+            top_pad: 0.0,
+        };
+        let shown = StartContents::flat_row_display_title(&row);
+        assert_eq!(shown, indexrow::ambiguous_row_title("X"));
+        assert!(shown.contains("请按文件名的实际大小写修改链接"), "{shown}");
+
+        let dir = Fixture(
+            marklore_core::paths::canonical_temp_dir()
+                .join(format!("marklore-start-ambig-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(dir.path().join("Dup.md"), "# Upper\n").unwrap();
+        if std::fs::File::create_new(dir.path().join("dup.md")).is_ok() {
+            std::fs::write(dir.path().join("_目录.md"), "- [X](DUP.md)\n").unwrap();
+            let data = folder_data(dir.path()).unwrap();
+            assert_eq!(data.rows.len(), 1);
+            assert_eq!(data.rows[0].kind, Kind::Ambiguous);
+            let node_row = FlatRow { kind: data.rows[0].kind.clone(), title: data.rows[0].title.clone(), ..row };
+            assert_eq!(StartContents::flat_row_display_title(&node_row), indexrow::ambiguous_row_title("X"));
+        }
     }
 }
