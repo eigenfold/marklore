@@ -1397,7 +1397,7 @@ impl AnimatedImageSource for GifAnimStream {
                             .as_ref()
                             .is_some_and(|r| r.target.index == upcoming && r.target.size == target.size)
                     {
-                        prefetch_due_at = now.saturating_add(remaining);
+                        prefetch_due_at = now + remaining;
                         Some(Target {
                             index: upcoming,
                             ..target

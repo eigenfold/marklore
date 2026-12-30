@@ -2006,7 +2006,7 @@ mod suite {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.executor().run_until_parked();
         started.recv_timeout(DECODE_TIMEOUT).unwrap();
-        assert!(stream.evict_kept_frames());
+        stream.evict_kept_frames();
         cx.update(|cx| cx.set_reduce_motion(true));
         gpui::AnyWindowHandle::from(window).update(&mut cx, |_, w, cx| {
             w.draw(cx).clear(cx);

@@ -593,6 +593,7 @@ impl ImageStore {
                     bytes,
                     last_used,
                     painted_frame,
+                    retained_frame,
                     decoded_max_dim,
                 }) = c.entries.get_mut(key)
                     && new_max_dim >= *decoded_max_dim
@@ -609,6 +610,7 @@ impl ImageStore {
                     *last_used = tick;
                     if pin {
                         *painted_frame = paint_frame;
+                        *retained_frame = paint_frame;
                     }
                 }
                 let upgraded = new_img.is_none();
