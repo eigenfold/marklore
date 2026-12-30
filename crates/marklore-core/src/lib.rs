@@ -77,7 +77,9 @@ pub mod write;
 
 pub use doc::{Document, Entry, round_trips};
 pub use htmlmark::HtmlMark;
-pub use model::{Block, BlockId, Inline, LinkRef, ListItem, Marks, RawKind, TransientId};
+pub use model::{Block, BlockId, Inline, LinkRef, ListItem, Marks, RawInner, RawKind, TransientId};
+#[cfg(any(test, feature = "test-support"))]
+pub use model::RawInnerProbe;
 
 /// Strips one trailing line break (`\r\n` or `\n`), if present.
 pub(crate) fn strip_eol(s: &str) -> &str {

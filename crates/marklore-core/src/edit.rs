@@ -980,12 +980,45 @@ impl Document {
         if !self.is_open_raw_block(p) {
             return;
         }
-        if let Some(Block::Raw { source: dst, .. }) = self.node_mut(p)
-            && *dst != source
-        {
-            *dst = source;
+        let replaced = match self.node_mut(p) {
+            Some(Block::Raw { source: dst, kind, inner, .. }) if *dst != source => {
+                let old_src = std::mem::replace(dst, source);
+                let old_inner = matches!(kind, RawKind::Html | RawKind::Quote)
+                    .then(|| inner.take())
+                    .flatten();
+                Some((*kind, old_src, old_inner))
+            }
+            _ => None,
+        };
+        if replaced.is_none() {
+            return;
         }
         self.refresh_ref_defs();
+        if let Some((kind, old_src, Some(old_inner))) = replaced {
+            let new_refs = std::sync::Arc::clone(self.ref_defs_arc());
+            if let Some(Block::Raw { source: cur_src, inner, .. }) = self.node_mut(p) {
+                *inner = crate::doc::remap_single_raw_inner(kind, &old_src, &old_inner, cur_src.as_str(), &new_refs);
+            }
+        }
+    }
+
+    /// Replaces `from..to` inside a raw block's local source editor in one
+    /// atomic `set_flat` call so `RawInner` IDs remap directly from old to new
+    /// source without passing through an empty intermediate string.
+    pub fn replace_raw_range(&mut self, path: &TextPath, from: usize, to: usize, text: &str) -> Caret {
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        let Some(mut f) = self.flat(path) else {
+            return Caret { path: path.clone(), at: from };
+        };
+        let lo = from.min(f.text.len());
+        let hi = to.min(f.text.len()).max(lo);
+        if lo < hi {
+            f.delete(lo, hi);
+        }
+        f.insert(lo, &clean);
+        self.set_flat(path, &f);
+        let at = (lo + clean.len()).min(self.flat(path).map_or(0, |f| f.text.len()));
+        Caret { path: path.clone(), at }
     }
 
     pub fn is_html_image_line(&self, p: &TextPath) -> bool {

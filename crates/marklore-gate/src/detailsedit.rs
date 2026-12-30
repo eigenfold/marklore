@@ -111,6 +111,7 @@ impl Editor {
     pub(crate) fn reveal_caret_fold(&mut self) {
         let p = self.caret.path.clone();
         if in_fold(&p) && self.doc.reveal_folds(&p) {
+            self.undo.sync_block(&self.doc, p.block, self.doc_rev());
             if let Some(owner) = self.modes.folds.owner_id() {
                 for (i, s) in p.steps.iter().enumerate() {
                     if matches!(s, Step::Details(_)) {
@@ -497,6 +498,7 @@ impl Editor {
 
     pub(crate) fn toggle_html_details(&mut self, raw_path: &TextPath, detail_index: usize, default_open: bool, cx: &mut Context<Self>) {
         let now_open = self.doc.toggle_html_details(raw_path, detail_index, default_open);
+        self.undo.sync_block(&self.doc, raw_path.block, self.doc_rev());
         self.modes.folds.changed();
         self.forget_paint();
         if !now_open && (self.is_folded_away_cached(&self.caret.path) || self.anchor.as_ref().is_some_and(|a| self.is_folded_away_cached(&a.path))) {

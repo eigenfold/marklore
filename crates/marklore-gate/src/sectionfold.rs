@@ -748,6 +748,7 @@ impl Editor {
         }
         let mut remeasure_block = false;
         if self.doc.reveal_folds(path) {
+            self.undo.sync_block(&self.doc, path.block, self.doc_rev());
             remeasure_block = true;
             changed = true;
         }
@@ -765,11 +766,14 @@ impl Editor {
         if let Some(cb) = self.code_shown_at_cached(&code_path)
             && crate::rawdraw::codetoolbar::foldable_code_lines(editable_note_code, cb.params(), cb.text()).is_some()
         {
-            if let Some(key) = self.doc.ensure_code_key(&code_path)
-                && self.modes.folds.code_open.insert(key)
-            {
-                remeasure_block = true;
-                changed = true;
+            if let Some(key) = self.doc.ensure_code_key(&code_path) {
+                if marklore_core::Document::split_raw_html_path(&code_path).is_some() {
+                    self.undo.sync_block(&self.doc, code_path.block, self.doc_rev());
+                }
+                if self.modes.folds.code_open.insert(key) {
+                    remeasure_block = true;
+                    changed = true;
+                }
             }
             if let Some(o) = owner
                 && motion::fold_cancel(o, &motion::FoldKey::Code(code_path)).is_some()

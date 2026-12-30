@@ -1174,6 +1174,14 @@ impl Editor {
             && text.chars().all(char::is_whitespace))
         .then(|| self.snapshot());
         let path = self.caret.path.clone();
+        if self.doc.is_local_raw_block(&path) {
+            let stored = self.stored_marks.take();
+            self.caret = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, text, stored);
+            self.marked = None;
+            self.anchor = None;
+            self.edited_span(lo, hi, cx);
+            return;
+        }
         self.doc.delete_range(&path, r.start, r.end);
         let from = Caret { path, at: r.start };
         let stored = self.stored_marks.take();
@@ -1217,6 +1225,14 @@ impl Editor {
         }
         if let Some(m) = self.marked.clone() {
             return (m, (block, block + 1));
+        }
+        if let Some((s, e)) = self.sel()
+            && s.path == e.path
+            && self.doc.is_local_raw_block(&s.path)
+        {
+            self.anchor = None;
+            *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
+            return (s.at..e.at, (block, block + 1));
         }
         let span = self.take_selection().unwrap_or((block, block + 1));
         (self.caret.at..self.caret.at, span)
@@ -1372,8 +1388,7 @@ impl EntityInputHandler for Editor {
         if first && self.stored_marks.is_none() {
             self.stored_marks = Some(marklore_core::rules::inline_code_sides(&self.flat(), r.start).0);
         }
-        self.doc.delete_range(&path, r.start, r.end);
-        let end = marklore_core::rules::insert_text_with_marks(&mut self.doc, &Caret { path: path.clone(), at: r.start }, &clean, self.stored_marks).at;
+        let end = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, &clean, self.stored_marks).at;
         self.marked = Some(r.start..end);
         let caret_at = match &new_selected_utf16 {
             Some(sel) => r.start + utf16_to_byte(&clean, sel.end),

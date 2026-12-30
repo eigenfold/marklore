@@ -389,7 +389,55 @@ pub fn container_len(text: &str) -> Option<usize> {
 
 /// A column's blocks, as drawn.
 pub fn blocks(column: &Column) -> Vec<Block> {
-    parse_blocks(&column.body)
+    parse_body_inner(&column.body, None)
+        .into_iter()
+        .map(|(b, _)| b)
+        .collect()
+}
+
+/// A column's parsed leaves paired with each leaf's byte range in
+/// `column.body` when a single split span produced exactly that one block.
+/// Spans that produce no block (such as link reference definitions) emit no
+/// entry.
+pub(crate) fn blocks_with_spans(column: &Column) -> Vec<(Block, Option<Range<usize>>)> {
+    parse_body_inner(&column.body, None)
+}
+
+fn parse_body_inner(
+    body: &str,
+    mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+) -> Vec<(Block, Option<Range<usize>>)> {
+    let local_defs = (!crate::read::has_active_ref_defs() && body.contains("]:"))
+        .then(|| crate::refdefs::extract(body))
+        .filter(|d| !d.is_empty());
+    let mut run = || {
+        let mut out = Vec::new();
+        for sp in crate::read::split(body) {
+            let slice = &body[sp.from..sp.to];
+            let parsed = if let Some(hspans) = heading_spans.as_deref_mut() {
+                let (b, hs) = crate::read::parse_blocks_with_heading_spans(slice);
+                hspans.extend(
+                    hs.into_iter()
+                        .map(|opt| opt.map(|r| sp.from + r.start..sp.from + r.end)),
+                );
+                b
+            } else {
+                parse_blocks(slice)
+            };
+            if parsed.len() == 1 {
+                out.push((parsed.into_iter().next().unwrap(), Some(sp.from..sp.to)));
+            } else {
+                for b in parsed {
+                    out.push((b, None));
+                }
+            }
+        }
+        out
+    };
+    match local_defs {
+        Some(defs) => crate::read::with_ref_defs(&defs, run),
+        None => run(),
+    }
 }
 
 /// Update the two headers while preserving everything else in the container.
@@ -449,16 +497,19 @@ fn parse_block_inner(
         .map(|(open, close, _)| {
             let width = column_open_raw(scan.lines[open].1).flatten();
             let body_range = scan.body(open, close);
-            let mut blocks = if want_headings {
-                let (b, spans) =
-                    crate::read::parse_blocks_with_heading_spans(&source[body_range.clone()]);
-                heading_spans.extend(spans.into_iter().map(|opt| {
+            let mut body_headings = Vec::new();
+            let mut blocks: Vec<Block> = parse_body_inner(
+                &source[body_range.clone()],
+                want_headings.then_some(&mut body_headings),
+            )
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect();
+            if want_headings {
+                heading_spans.extend(body_headings.into_iter().map(|opt| {
                     opt.map(|r| body_range.start + r.start..body_range.start + r.end)
                 }));
-                b
-            } else {
-                parse_blocks(&source[body_range])
-            };
+            }
             if blocks.is_empty() {
                 blocks.push(Block::empty_paragraph());
             }

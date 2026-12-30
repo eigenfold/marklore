@@ -40,6 +40,9 @@ use savebase::SaveBaseline;
 #[cfg(test)]
 #[path = "editor_state_tests.rs"]
 pub(crate) mod state_tests;
+#[cfg(test)]
+#[path = "editor_raw_inner_tests.rs"]
+mod raw_inner_tests;
 
 #[path = "editor_events.rs"]
 mod events;
@@ -2076,6 +2079,17 @@ impl Editor {
             }
             self.checkpoint(Kind::Other);
         }
+        if let Some((s, e)) = self.sel()
+            && s.path == e.path
+            && self.doc.is_local_raw_block(&s.path)
+        {
+            let block = s.path.block;
+            self.anchor = None;
+            *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
+            self.caret = self.doc.replace_raw_range(&s.path, s.at, e.at, text);
+            self.edited_span(block, block + 1, cx);
+            return;
+        }
         let block = self.caret.path.block;
         let (mut lo, mut hi) = self.take_selection().unwrap_or((block, block + 1));
         if let Some(gb) = gap_block {
@@ -2205,7 +2219,6 @@ impl Editor {
     pub(crate) fn bump_rev(&mut self) -> u64 {
         #[cfg(test)]
         assert_eq!(self.doc.duplicate_block_id(), None, "duplicate BlockId in document");
-        self.doc.sync_raw_inner();
         self.table_sorts.follow(&self.doc);
         let prev = self.doc_rev; self.doc_rev = prev.wrapping_add(1); prev
     }
