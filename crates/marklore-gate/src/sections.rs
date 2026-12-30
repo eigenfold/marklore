@@ -1072,7 +1072,7 @@ fn estimate_block_body(
             }
             (if stacked { stacked_sum } else { max_h }).max(font_px * line_height)
         }
-        Block::Raw { id, kind, source } => match kind {
+        Block::Raw { id, kind, source, .. } => match kind {
             RawKind::FrontMatter => 40.0,
             RawKind::Rule => font_px * 1.5,
             RawKind::Code => marklore_core::codeblock::parse(source)
