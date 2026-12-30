@@ -327,11 +327,18 @@ impl Document {
     /// A table inside a container reads back with the note's line ends: gives
     /// a new one going in beside `path` the same.
     fn match_container_crlf(&self, path: &TextPath, block: &mut Block) {
-        if !path.steps.is_empty()
-            && let Block::Raw { source, kind: RawKind::Table, .. } = block
-            && let Some(slot) = self.blocks[path.block].origin.and_then(|origin| self.slots().get(origin))
-        {
-            *source = crate::match_crlf(slot.text.as_deref().unwrap_or_default(), source);
+        if path.steps.is_empty() {
+            return;
+        }
+        let next = match &*block {
+            Block::Raw { source, kind: RawKind::Table, .. } => self.blocks[path.block]
+                .origin
+                .and_then(|origin| self.slots().get(origin))
+                .map(|slot| crate::match_crlf(slot.text.as_deref().unwrap_or_default(), source)),
+            _ => None,
+        };
+        if let Some(next) = next {
+            block.replace_raw_source(None, &next);
         }
     }
 
@@ -525,15 +532,21 @@ impl Document {
         if top_level {
             let mut code = before_closer.clone();
             code.push_str(fence.closer.map_or(fence.markup, |(line, _)| line));
-            if let Block::Raw { source, .. } = &mut self.blocks[path.block].block {
-                crate::edit::replace_source(source, None, &code, None);
-            }
-        } else if let Block::Raw { source, kind: RawKind::Table, .. } = &mut block {
+            self.blocks[path.block].block.replace_raw_source(None, &code);
+        } else {
             // The closer's final line break can be outside the block's save range.
-            match fence.closer.map(|(_, ending)| ending).filter(|ending| !ending.is_empty()) {
-                Some("\r\n") => *source = crate::match_crlf("\r\n", source),
-                Some("\n") if source.contains("\r\n") => *source = source.replace("\r\n", "\n"),
-                _ => {}
+            let next = match &block {
+                Block::Raw { source, kind: RawKind::Table, .. } => {
+                    match fence.closer.map(|(_, ending)| ending).filter(|ending| !ending.is_empty()) {
+                        Some("\r\n") => Some(crate::match_crlf("\r\n", source)),
+                        Some("\n") if source.contains("\r\n") => Some(source.replace("\r\n", "\n")),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(next) = next {
+                block.replace_raw_source(None, &next);
             }
         }
         let placed = self.insert_blocks_at(path, false, vec![block]);

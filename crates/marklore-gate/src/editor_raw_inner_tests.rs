@@ -379,3 +379,332 @@ fn raw_html_inner_delete_undo_ime_exchange_cost_and_drop() {
         },
     );
 }
+
+#[test]
+fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
+    use crate::editor::{Redo, SelectAll, Undo};
+    use crate::modes::Mode;
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::{Caret, Step, TextPath};
+    use marklore_core::imglayout::{self, Gap, ImagePlace, SideTarget};
+
+    let top = TextPath::top;
+    let code_slots = |e: &Editor, raw: &TextPath| -> Vec<TextPath> {
+        e.doc
+            .raw_texts(raw)
+            .expect("raw HTML texts")
+            .in_order()
+            .filter(|(_, s)| s.kind == marklore_core::rawview::HtmlSlotKind::Code)
+            .map(|(ix, _)| marklore_core::Document::raw_html_path(raw, ix))
+            .collect()
+    };
+
+    enable_test_clipboard();
+
+    // A: Swapped two folds with equal code blocks through reload_from_disk, reload_external_text,
+    // replace_text_in_memory, and apply_draft_patch.
+    let swap_before = "<div>\n<details><summary>A</summary><pre><code>same</code></pre></details>\n<details><summary>B</summary><pre><code>same</code></pre></details>\n</div>\n";
+    let swap_after = "<div>\n<details><summary>B</summary><pre><code>same</code></pre></details>\n<details><summary>A</summary><pre><code>same</code></pre></details>\n</div>\n";
+    for way in ["disk", "external", "memory", "draft"] {
+        in_note(swap_before, Mode::Edit, |ed, vcx| {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| {
+                let cs = code_slots(e, &top(0));
+                assert_eq!(cs.len(), 2);
+                assert!(e.set_code_wrapped(&cs[1], false));
+                e.toggle_html_details(&top(0), 1, false, cx);
+                match way {
+                    "disk" => {
+                        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../marklore-core/tests/fixtures/rules/raw-reload-swap.md");
+                        e.set_file_path_with_root(file, None, cx);
+                        e.reload_from_disk(cx);
+                    }
+                    "external" => assert!(e.reload_external_text(swap_after, cx)),
+                    "memory" => e.replace_text_in_memory(swap_after.to_string(), cx),
+                    "draft" => {
+                        let patch = marklore_core::treeops::DraftPatch::from_texts(
+                            e.file.clone(),
+                            swap_before.to_string(),
+                            swap_after.to_string(),
+                        );
+                        assert_eq!(e.apply_draft_patch(&patch, cx).skipped_conflicts, 0);
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(e.doc.duplicate_block_id(), None, "{way}");
+                assert_eq!(e.doc.html_details_overrides(&top(0)), HashMap::from([(0, true)]), "{way}");
+                let cs2 = code_slots(e, &top(0));
+                assert!(!e.is_code_wrapped(&cs2[0]) && e.is_code_wrapped(&cs2[1]), "{way}");
+            }));
+        });
+    }
+
+    // B: One replacement across three tracked inner blocks (two folds + one code) via paste_plain_clipboard + undo/redo.
+    let before3 = "<div>\n<details><summary>A</summary><p>a1</p></details><pre><code>c1</code></pre><details><summary>B</summary><p>b1</p></details>\n</div>\n";
+    let after3 = "<div>\n<details><summary>A</summary><p>a2</p></details><pre><code>c2</code></pre><details><summary>B</summary><p>b2</p></details>\n</div>\n";
+    in_note(before3, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let cs = code_slots(e, &top(0));
+            assert!(e.set_code_wrapped(&cs[0], false));
+            e.toggle_html_details(&top(0), 0, false, cx);
+            e.toggle_html_details(&top(0), 1, false, cx);
+
+            e.open_raw_block(top(0), w, cx);
+            e.select_all(&SelectAll, w, cx);
+            Editor::write_clipboard_text(after3.to_string(), cx);
+            e.paste_plain_clipboard(cx);
+            e.close_raw_block_quiet();
+
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.html_details_overrides(&top(0)), HashMap::from([(0, true), (1, true)]));
+            assert!(!e.is_code_wrapped(&code_slots(e, &top(0))[0]));
+
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.html_details_overrides(&top(0)), HashMap::from([(0, true), (1, true)]));
+            assert!(!e.is_code_wrapped(&code_slots(e, &top(0))[0]));
+
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.html_details_overrides(&top(0)), HashMap::from([(0, true), (1, true)]));
+            assert!(!e.is_code_wrapped(&code_slots(e, &top(0))[0]));
+        }));
+    });
+
+    // E (rare #7): Splitting a list item with two equal code blocks via Source mode + undo/redo.
+    let list_before = "- one\n\n  ```\n  X\n  ```\n\n  two\n\n  ```\n  X\n  ```\n";
+    let list_after = "- one\n\n  ```\n  X\n  ```\n\n- two\n\n  ```\n  X\n  ```\n";
+    in_note(list_before, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let x1 = TextPath { block: 0, steps: vec![Step::List(0, 3)], cell: None };
+            assert!(e.set_code_wrapped(&x1, false));
+            e.set_mode(Mode::Source, w, cx);
+        }));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let source = ed.read(cx).modes.source.clone().unwrap();
+            source.update(cx, |s, cx| {
+                s.select_all_text(cx);
+                s.replace_text_in_range(None, list_after, w, cx);
+            });
+            ed.update(cx, |e, cx| {
+                e.commit_pending_source(cx);
+                assert_eq!(e.doc.duplicate_block_id(), None);
+                let x0 = TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None };
+                let x1 = TextPath { block: 0, steps: vec![Step::List(1, 1)], cell: None };
+                assert!(e.is_code_wrapped(&x0) && !e.is_code_wrapped(&x1));
+            });
+            source.update(cx, |s, cx| s.edit_history(false, None, cx));
+            ed.update(cx, |e, _| {
+                assert_eq!(e.doc.duplicate_block_id(), None);
+                let x0 = TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None };
+                let x1 = TextPath { block: 0, steps: vec![Step::List(0, 3)], cell: None };
+                assert!(e.is_code_wrapped(&x0) && !e.is_code_wrapped(&x1));
+            });
+            source.update(cx, |s, cx| s.edit_history(true, None, cx));
+            ed.update(cx, |e, _| {
+                assert_eq!(e.doc.duplicate_block_id(), None);
+                let x0 = TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None };
+                let x1 = TextPath { block: 0, steps: vec![Step::List(1, 1)], cell: None };
+                assert!(e.is_code_wrapped(&x0) && !e.is_code_wrapped(&x1));
+            });
+        });
+    });
+
+    // C (clipboard): pasting a table with ref links (inline_ref_links_in_block) + undo/redo.
+    in_note("Para\n", Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let end = e.doc.flat(&top(0)).unwrap().text.len();
+            e.move_to(Caret { path: top(0), at: end }, false, cx);
+            e.paste_text_with_mode(
+                "| Link |\n| --- |\n| [A][r] |\n\n[r]: https://example.com\n",
+                true,
+                cx,
+            );
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert!(e.doc.save().contains("https://example.com"));
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), "Para\n");
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert!(e.doc.save().contains("https://example.com"));
+        }));
+    });
+
+    // C (clipboard + cell): pasting multi-block Markdown (with HTML) into a CRLF table cell (split_table_at / match_block_crlf) + undo/redo.
+    let crlf_table = "| H |\r\n| --- |\r\n| cell |\r\n";
+    in_note(crlf_table, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let cell = TextPath { block: 0, steps: Vec::new(), cell: Some((1, 0)) };
+            e.move_to(Caret { path: cell, at: 2 }, false, cx);
+            e.paste_text_with_mode("p1\n\n<div>\n<p>html</p>\n</div>\n\np2", true, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            let after = e.doc.save();
+            assert!(after.contains("<div>") && after.contains("\r\n"), "{after:?}");
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), crlf_table);
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), after);
+        }));
+    });
+
+    // C (block_edit): place_new_table inside a CRLF blockquote and after a fenced code block inside a CRLF blockquote + undo/redo.
+    let crlf_quote_fence = "> ```rust\r\n> let x = 1;\r\n> ```\r\n";
+    in_note(crlf_quote_fence, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let spot = TextPath { block: 0, steps: vec![Step::Quote(0)], cell: None };
+            let placed = e.place_new_table("| A |\n| --- |\n| 1 |\n".into(), &spot, cx);
+            assert_ne!(placed, spot);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            let after = e.doc.save();
+            assert!(after.contains("| A |"), "{after:?}");
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), crlf_quote_fence);
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), after);
+        }));
+    });
+
+    // C (imglayout/structure): edit_image_attrs keeps the row's ID; move_beside writes the row as a
+    // paragraph, which has none, and undo brings the raw row back under its ID.
+    let img_row = "<p align=\"center\"><img src=\"a.png\" width=\"45%\"> <img src=\"b.png\" width=\"45%\"></p>\n";
+    in_note(img_row, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let raw_id = e.doc.blocks[0].block.id().unwrap();
+            let edit = imglayout::edit_image_attrs(
+                &e.doc,
+                ImagePlace { line: top(0), index: 0 },
+                "c.png",
+                "C",
+                "",
+            );
+            assert!(e.apply_image_layout(edit, cx));
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.blocks[0].block.id(), Some(raw_id));
+            assert!(e.doc.save().contains("c.png"));
+
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), img_row);
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.blocks[0].block.id(), Some(raw_id));
+            assert!(e.doc.save().contains("c.png"));
+
+            let swap = imglayout::move_beside(
+                &e.doc,
+                ImagePlace { line: top(0), index: 0 },
+                SideTarget::Image(ImagePlace { line: top(0), index: 1 }),
+                true,
+            );
+            let before = e.doc.save();
+            assert!(e.apply_image_layout(swap, cx));
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.blocks[0].block.id(), None);
+            let swapped = e.doc.save();
+            assert!(swapped.find("b.png").unwrap() < swapped.find("c.png").unwrap(), "{swapped:?}");
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), before);
+            assert_eq!(e.doc.blocks[0].block.id(), Some(raw_id));
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), swapped);
+            assert_eq!(e.doc.blocks[0].block.id(), None);
+        }));
+    });
+
+    // C (imglayout/gaps): move_to_gap out of a 3-image HTML row inside a fold keeps remaining row ID + undo/redo.
+    let gap_note = "<details open>\n<summary>S</summary>\n\n<p align=\"center\"><img src=\"a.png\" width=\"30%\"> <img src=\"b.png\" width=\"30%\"> <img src=\"c.png\" width=\"30%\"></p>\n\n</details>\n";
+    in_note(gap_note, Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let row_path = TextPath { block: 0, steps: vec![Step::Details(1)], cell: None };
+            let row_id = e.doc.node(&row_path).unwrap().id().unwrap();
+            let edit = imglayout::move_to_gap(
+                &e.doc,
+                ImagePlace { line: row_path.clone(), index: 0 },
+                &Gap::in_note(0),
+                |t| marklore_core::Document::open(t),
+            );
+            assert!(e.apply_image_layout(edit, cx));
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            let kept = TextPath { block: 1, steps: vec![Step::Details(1)], cell: None };
+            assert_eq!(e.doc.node(&kept).unwrap().id(), Some(row_id));
+            let after = e.doc.save();
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), gap_note);
+            assert_eq!(e.doc.node(&row_path).unwrap().id(), Some(row_id));
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), after);
+            assert_eq!(e.doc.node(&kept).unwrap().id(), Some(row_id));
+        }));
+    });
+
+    // C (undo): update_frontmatter_snapshots rewrites history through replace_raw_source + undo/redo.
+    let fm_old = "---\ntitle: Old\n---";
+    let fm_new = "---\ntitle: New\n---";
+    in_note(&format!("{fm_old}\n\nBody\n"), Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let end = e.doc.flat(&top(1)).unwrap().text.len();
+            e.move_to(Caret { path: top(1), at: end }, false, cx);
+            e.replace_text_in_range(None, "!", w, cx);
+            assert!(e.doc.set_frontmatter_source(&top(0), fm_new.to_string()));
+            e.undo.sync_block(&e.doc, 0, e.doc_rev);
+            e.undo.update_frontmatter_snapshots(&e.doc, fm_old, fm_new);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            e.undo(&Undo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), format!("{fm_new}\n\nBody\n"));
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.duplicate_block_id(), None);
+            assert_eq!(e.doc.save(), format!("{fm_new}\n\nBody!\n"));
+        }));
+    });
+}
+
+/// Saving in Source mode stamps the date; undoing in the page afterwards must not bring the old one back.
+#[test]
+fn a_date_stamped_in_source_mode_outlives_undo_and_redo_in_the_page() {
+    use crate::editor::{Redo, Undo};
+    use crate::modes::Mode;
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::{Caret, TextPath};
+
+    let top = TextPath::top;
+    crate::settings::set(crate::settings::Settings { stamp_modified: true, ..crate::settings::current() });
+    in_note("---\nmodified: 2001-01-01\n---\n\nBody\n", Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let end = e.doc.flat(&top(1)).unwrap().text.len();
+            e.move_to(Caret { path: top(1), at: end }, false, cx);
+            e.replace_text_in_range(None, "!", w, cx);
+            e.set_mode(Mode::Source, w, cx);
+        }));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.stamp_modified_before_save(cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.set_mode(Mode::Edit, w, cx);
+            let stamped = e.doc.save();
+            assert!(!stamped.contains("2001-01-01") && stamped.ends_with("\n\nBody!\n"), "{stamped:?}");
+            let front = e.doc.frontmatter_source(&top(0)).map(str::to_string);
+            let end = e.doc.flat(&top(1)).unwrap().text.len();
+            e.move_to(Caret { path: top(1), at: end }, false, cx);
+            e.replace_text_in_range(None, "?", w, cx);
+            let typed = e.doc.save();
+            assert_eq!(typed, stamped.replace("Body!", "Body!?"));
+            e.undo(&Undo, w, cx);
+            // Whether the two letters are one step is not asked here.
+            assert_eq!(e.doc.frontmatter_source(&top(0)).map(str::to_string), front);
+            assert_ne!(e.doc.save(), typed);
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.save(), typed);
+        }));
+    });
+}

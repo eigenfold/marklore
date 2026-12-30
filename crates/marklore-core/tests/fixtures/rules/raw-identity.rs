@@ -25,6 +25,21 @@
         ("table", HEAD, ONE, "</div>\n\n| H |\n| --- |\n| a |\n", "", 0, Some(0)),
         ("image", HEAD, ONE, "</div>\n\n![A](a.png)\n", "", 0, Some(0)),
         ("code", "a", "b", "c", "X\r\n中\rY", 0, Some(0)),
+        ("source proposal", "<div>\n",
+            "<details><summary>A</summary><pre><code>same</code></pre></details>\n<details><summary>B</summary><pre><code>same</code></pre></details>",
+            "\n</div>\n",
+            "<details><summary>B</summary><pre><code>same</code></pre></details>\n<details><summary>A</summary><pre><code>same</code></pre></details>",
+            1, Some(0)),
+        ("source proposal", "<div>\n<ul>\n",
+            "<li><p>A</p><details><summary>S</summary><p>a</p></details><pre><code>same</code></pre></li>\n<li><p>B</p><details><summary>S</summary><p>a</p></details><pre><code>same</code></pre></li>",
+            "\n</ul>\n</div>\n",
+            "<li><p>B</p><details><summary>S</summary><p>a</p></details><pre><code>same</code></pre></li>\n<li><p>A</p><details><summary>S</summary><p>a</p></details><pre><code>same</code></pre></li>",
+            1, Some(0)),
+        ("rich plain own source proposal", "<div>\n",
+            "<details><summary>A</summary><p>a1</p></details><pre><code>c1</code></pre><details><summary>B</summary><p>b1</p></details>",
+            "\n</div>\n",
+            "<details><summary>A</summary><p>a2</p></details><pre><code>c2</code></pre><details><summary>B</summary><p>b2</p></details>",
+            0, Some(0)),
     ];
     ROWS
 }
