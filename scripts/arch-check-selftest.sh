@@ -39,13 +39,19 @@ trap 'rm -rf -- "$work"' EXIT
 # The scripts run below change folder: a relative TMPDIR would point nowhere there.
 export TMPDIR="$work"
 
+# The script under test in ROOT, where the crate map is no concern of the fixtures.
+put_script() {
+  cp "$SCRIPT" "$1/scripts/arch-check.sh"
+  printf 'exit 0;\n' > "$1/scripts/arch-map.pl"
+}
+
 bad=0
 for dir in "$HERE"/arch-fixtures/*/; do
   name="$(basename "$dir")"
   root="$work/$name"
   src="$root/crates/marklore-gate/src"
   mkdir -p "$root/scripts" "$src" "$root/crates/marklore-core"
-  cp "$SCRIPT" "$root/scripts/arch-check.sh"
+  put_script "$root"
   : > "$root/crates/marklore-core/Cargo.toml"
   cp -R "$dir/src/." "$src/"
   [[ -f "$src/editor.rs" ]] || printf 'pub struct Editor {\n}\n' > "$src/editor.rs"
@@ -69,7 +75,7 @@ name="owner-paths"
 root="$work/$name"
 src="$root/crates/marklore-gate/src"
 mkdir -p "$root/scripts" "$src/sub" "$root/crates/marklore-core"
-cp "$SCRIPT" "$root/scripts/arch-check.sh"
+put_script "$root"
 : > "$root/crates/marklore-core/Cargo.toml"
 cat > "$src/editor.rs" << 'EOF'
 pub struct Editor {
@@ -161,7 +167,7 @@ name="duplicate-baseline-key"
 root="$work/$name"
 src="$root/crates/marklore-gate/src"
 mkdir -p "$root/scripts" "$src" "$root/crates/marklore-core"
-cp "$SCRIPT" "$root/scripts/arch-check.sh"
+put_script "$root"
 : > "$root/crates/marklore-core/Cargo.toml"
 printf 'pub struct Editor {\n}\n' > "$src/editor.rs"
 printf 'pub struct Shell {\n}\n' > "$src/shell.rs"
@@ -185,13 +191,27 @@ else
   bad=1
 fi
 
+# Without the script that draws the crate map, the map is not checked: that must fail.
+name="missing-arch-map"
+mv "$root/scripts/arch-map.pl" "$root/scripts/arch-map.gone"
+printf '# arch-check baseline\nimpl-files:Editor 0\n' > "$root/scripts/arch-baseline.txt"
+map_out="$(bash "$root/scripts/arch-check.sh" 2>&1)"
+map_rc=$?
+if (( map_rc != 0 )) && [[ "$map_out" == *"arch-map.pl did not run"* ]]; then
+  echo "ok   $name"
+else
+  echo "FAIL $name"
+  echo "  rc=$map_rc out=$map_out"
+  bad=1
+fi
+
 # Write/body scan error during body() must fail arch-check.sh rather than passing silently.
 name="body-write-error"
 root="$work/$name"
 src="$root/crates/marklore-gate/src"
 shim="$work/awk-shim"
 mkdir -p "$root/scripts" "$src" "$root/crates/marklore-core" "$shim"
-cp "$SCRIPT" "$root/scripts/arch-check.sh"
+put_script "$root"
 : > "$root/crates/marklore-core/Cargo.toml"
 printf 'pub struct Editor {\n}\n' > "$src/editor.rs"
 printf 'pub struct Shell {\n}\n' > "$src/shell.rs"
@@ -228,7 +248,7 @@ name="leading-zero-baseline"
 root="$work/$name"
 src="$root/crates/marklore-gate/src"
 mkdir -p "$root/scripts" "$src" "$root/crates/marklore-core"
-cp "$SCRIPT" "$root/scripts/arch-check.sh"
+put_script "$root"
 : > "$root/crates/marklore-core/Cargo.toml"
 printf 'pub struct Editor {\n}\n' > "$src/editor.rs"
 printf 'pub struct Shell {\n}\n' > "$src/shell.rs"
@@ -461,20 +481,37 @@ EOF
   git -C "$ck_repo" add -- scripts/check.sh scripts/sample-baseline.txt
   git -C "$ck_repo" commit -q --no-verify -m "base"
   printf '# b\nfoo 2\nfoo 1\n' > "$ck_repo/scripts/sample-baseline.txt"
-  ck_out="$(cd "$ck_repo" && bash -c '
+  ck_run() { (cd "$ck_repo" && bash -c '
     set -u
     logs="$(mktemp -d)" || exit 9
     trap "rm -rf \"$logs\"" EXIT
     base_ref=HEAD
     eval "$(sed -n "/^baselines_shrink_only()/,/^}/p" scripts/check.sh)"
     baselines_shrink_only
-  ' 2>&1)"
+  ' 2>&1); }
+  ck_out="$(ck_run)"
   ck_rc=$?
   if (( ck_rc != 0 )) && [[ "$ck_out" == *"scripts/sample-baseline.txt"* && "$ck_out" == *"duplicate key 'foo'"* ]]; then
     echo "ok   check-sh-duplicate-baseline"
   else
     echo "FAIL check-sh-duplicate-baseline"
     echo "  rc=$ck_rc out=$ck_out"
+    bad=1
+  fi
+
+  # A baseline that is gone or renamed must fail, also when no baseline is left at all.
+  mv "$ck_repo/scripts/sample-baseline.txt" "$ck_repo/scripts/other-baseline.txt"
+  ck_moved="$(ck_run)"
+  ck_moved_rc=$?
+  rm "$ck_repo/scripts/other-baseline.txt"
+  ck_gone="$(ck_run)"
+  ck_gone_rc=$?
+  if (( ck_moved_rc != 0 && ck_gone_rc != 0 )) && [[ "$ck_moved" == *"scripts/other-baseline.txt is new"* && "$ck_moved" == *"scripts/sample-baseline.txt is gone"* && "$ck_gone" == *"scripts/sample-baseline.txt is gone"* ]]; then
+    echo "ok   check-sh-new-and-missing-baseline"
+  else
+    echo "FAIL check-sh-new-and-missing-baseline"
+    echo "  moved rc=$ck_moved_rc out=$ck_moved"
+    echo "  gone rc=$ck_gone_rc out=$ck_gone"
     bad=1
   fi
 

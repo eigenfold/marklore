@@ -181,6 +181,7 @@ struct FileScan {
     index_names: usize,
     note_names: usize,
     wheel_delta: usize,
+    leftover: usize,
 }
 
 /// Files where these words are something else than the names of notes: the
@@ -779,7 +780,10 @@ fn scan_file(
         } else if t.kind == K_IDENT {
             let raw_id = t.slice(src);
             let id = raw_id.strip_prefix("r#").unwrap_or(raw_id);
-            if id == "raw_os_error" {
+            let next = toks.get(i + 1).copied();
+            if matches!(id, "dbg" | "todo" | "unimplemented") && next.is_some_and(|t| t.kind == b'!') {
+                sc.leftover += 1;
+            } else if id == "raw_os_error" {
                 let win = &toks[i.saturating_sub(12)..(i + 32).min(toks.len())];
                 if win.iter().any(|&w| {
                     (w.kind == K_NUM && matches!(parse_int(w.slice(src)), Some(32 | 33)))
@@ -1488,6 +1492,7 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
         if sc.index_names > 0 && !owners["index-names"].contains(rel) { m.insert(format!("pat:index-names:{rel}"), sc.index_names); }
         if sc.note_names > 0 && !owners["note-names"].contains(rel) && !NOT_NOTE_NAMES.contains(&rel.as_str()) { m.insert(format!("pat:note-names:{rel}"), sc.note_names); }
         if sc.wheel_delta > 0 && !owners["wheel"].contains(rel) { m.insert(format!("pat:wheel-delta:{rel}"), sc.wheel_delta); }
+        if sc.leftover > 0 { m.insert(format!("pat:leftover-macro:{rel}"), sc.leftover); }
     }
     let mut test_toks = Vec::with_capacity(4096);
     for rel in &test_files {
@@ -1547,6 +1552,7 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
                 else if k.starts_with("pat:local-time:") { "Route local-time reads through AGENTS.md OWNERS 'local-time' (crates/marklore-core/src/localtime.rs)." }
                 else if k.starts_with("pat:index-names:") { "Ask AGENTS.md OWNERS 'index-names' (treeops::is_index_name, find_index_name, starter_index_name_for) for the name of an index page." }
                 else if k.starts_with("pat:note-names:") { "Ask AGENTS.md OWNERS 'note-names' (treeops::is_markdown_path, is_note_file, base_name, NOTE_EXTENSIONS) which names are notes." }
+                else if k.starts_with("pat:leftover-macro:") { "Take out dbg!, todo! and unimplemented!." }
                 else if k.starts_with("pat:wheel-delta:") { "Route wheel delta conversion through AGENTS.md OWNERS 'wheel' (crates/marklore-gate/src/smooth_scroll.rs)." }
                 else { "Route YAML frontmatter '---' parsing through AGENTS.md OWNERS 'frontmatter'." };
             errs.push(format!("ARCH AUDIT FAIL: {k} = {cv} (baseline {bv}). {hint}"));
@@ -1706,6 +1712,18 @@ mod fixture_tests {
         assert!(errs.contains("pat:win-prefix:crates/demo/src/other.rs = 2"), "{errs}");
         assert!(errs.contains("pat:lock-retry:crates/demo/src/other.rs = 1"), "{errs}");
         assert!(errs.contains("pat:frontmatter:crates/demo/src/other.rs = 2"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_leftover_macros_are_refused() {
+        let repo = ScratchRepo::new("leftover", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", "pub fn todo() {}\n#[cfg(test)]\nmod t { fn f() { dbg!(1); } }\n"),
+            ("crates/demo/src/leaf.rs", "fn f() { dbg!(1); todo!() }\nfn g() { std::unimplemented!() }\n// todo!()\n"),
+        ]);
+        let errs = run_arch_audit(&repo.0, false).unwrap_err().join("\n");
+        assert!(errs.contains("pat:leftover-macro:crates/demo/src/leaf.rs = 3") && !errs.contains("owners.rs ="), "{errs}");
     }
 
     #[test]
