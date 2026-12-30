@@ -1831,11 +1831,19 @@ impl Document {
     }
 
     /// Whether `p` can stay open as a local raw block source editor.
-    fn can_hold_open_raw_block(&self, p: &TextPath) -> bool {
+    fn can_hold_open_raw_block_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
         p.steps.is_empty()
             && p.cell.is_none()
             && matches!(self.node(p), Some(Block::Raw { kind: RawKind::Other | RawKind::Html, .. }))
-            && !self.is_html_image_line(p)
+            && !self.is_html_image_line_with(p, read)
+    }
+
+    fn can_hold_open_raw_block(&self, p: &TextPath) -> bool {
+        self.can_hold_open_raw_block_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     /// Hands `old`'s `BlockId`s (and transient view state: HTML fold overrides,
@@ -1980,23 +1988,49 @@ impl Document {
     }
 
     /// Marks `path` as the raw block currently open for local editing.
-    pub fn set_open_raw_block(&mut self, path: Option<TextPath>) {
+    pub fn set_open_raw_block_with(
+        &mut self,
+        path: Option<TextPath>,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) {
         self.open_raw_block = path
-            .filter(|p| self.can_hold_open_raw_block(p))
+            .filter(|p| self.can_hold_open_raw_block_with(p, read))
             .and_then(|p| self.node(&p)?.id());
     }
 
-    pub fn open_raw_block(&self) -> Option<TextPath> {
+    pub fn set_open_raw_block(&mut self, path: Option<TextPath>) {
+        let ref_defs = Arc::clone(&self.ref_defs);
+        self.set_open_raw_block_with(path, |_, kind, source| {
+            Self::read_raw_texts_with_refs(&ref_defs, kind, source)
+        });
+    }
+
+    pub fn open_raw_block_with(
+        &self,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> Option<TextPath> {
         let id = self.open_raw_block?;
         let ix = self.blocks.iter().position(|e| e.block.id() == Some(id))?;
         let p = TextPath::top(ix);
-        self.can_hold_open_raw_block(&p).then_some(p)
+        self.can_hold_open_raw_block_with(&p, read).then_some(p)
+    }
+
+    pub fn open_raw_block(&self) -> Option<TextPath> {
+        self.open_raw_block_with(|rp, kind, source| self.read_raw_texts(rp, kind, source))
+    }
+
+    pub fn is_raw_block_open_with(
+        &self,
+        p: &TextPath,
+        read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
+    ) -> bool {
+        self.open_raw_block.is_some_and(|id| {
+            self.node(p).and_then(Block::id) == Some(id) && self.can_hold_open_raw_block_with(p, read)
+        })
     }
 
     pub fn is_raw_block_open(&self, p: &TextPath) -> bool {
-        self.open_raw_block.is_some_and(|id| {
-            self.can_hold_open_raw_block(p) && self.node(p).and_then(Block::id) == Some(id)
-        })
+        self.is_raw_block_open_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
     pub fn has_open_raw_block_id(&self) -> bool {

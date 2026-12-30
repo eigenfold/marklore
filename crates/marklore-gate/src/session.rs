@@ -830,7 +830,7 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
                 src.update(cx, |s, _| s.scroll_to_offset_quiet(at));
             }
         }
-        if e.doc.is_folded_away(&e.caret.path) {
+        if e.is_folded_away_cached(&e.caret.path) {
             for k in 0..e.caret.path.steps.len() {
                 if let Step::Details(i) = e.caret.path.steps[k] {
                     let direct_summary = i == 0 && k + 1 == e.caret.path.steps.len();

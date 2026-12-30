@@ -2295,7 +2295,7 @@ fn build(
         let ed = editor.read(cx);
         let flat = ed.preview_flat(
             path,
-            preset.cloned().unwrap_or_else(|| Rc::new(ed.doc.flat(path).unwrap_or_else(|| Flat::from_inlines(&[])))),
+            preset.cloned().unwrap_or_else(|| Rc::new(ed.flat_cached(path).unwrap_or_else(|| Flat::from_inlines(&[])))),
         );
         let images = has_image_atom(&flat).then(|| {
             let mut ctx = ed.image_context(path.block);

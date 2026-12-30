@@ -747,7 +747,7 @@ impl Editor {
             }
         }
         let mut remeasure_block = false;
-        if self.doc.reveal_folds(path) {
+        if self.reveal_folds_cached(path) {
             self.undo.sync_block(&self.doc, path.block, self.doc_rev());
             remeasure_block = true;
             changed = true;

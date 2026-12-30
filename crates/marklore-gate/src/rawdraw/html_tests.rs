@@ -1152,3 +1152,220 @@ fn footnote_definition_find_index_page_and_missing_footnote_end_cleanly() {
     settle(vcx);
     vcx.update(|_, cx| assert!(!ed.read(cx).has_pending_reveal()));
 }
+
+#[test]
+fn long_html_block_does_not_look_up_by_source_after_first_frame() {
+    use marklore_core::edit::raw_source_lookups;
+
+    let note = format!(
+        "<div>\n<details open><summary>Fold summary</summary>\n<p>Caret line here</p>\n</details>\n{}</div>\n",
+        long_html("Shown"),
+    );
+
+    // Edit mode: three frames with pointer moving over the block and caret standing in it.
+    let mut cx = TestAppContext::single();
+    raw_source_lookups::take();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, &note);
+    settle(vcx);
+    let first_frame = raw_source_lookups::take();
+    assert!(first_frame > 0, "expected initial frame to read raw HTML block from source");
+
+    let slot_path = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let texts = e.raw_texts_cached(&TextPath::top(0)).expect("raw HTML texts");
+        let num = texts.in_order().find(|(_, t)| t.flat.text.contains("Caret line here")).expect("caret slot").0;
+        Document::raw_html_path(&TextPath::top(0), num)
+    });
+    let pt_start = point_at(vcx, &ed, &slot_path, "Caret line here", false);
+    let pt_mid = point_at(vcx, &ed, &slot_path, "line", false);
+    let pt_end = point_at(vcx, &ed, &slot_path, "Caret line here", true);
+
+    raw_source_lookups::take();
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.move_to(Caret { path: slot_path.clone(), at: 4 }, false, cx);
+        });
+    });
+    for pos in [pt_start, pt_mid, pt_end] {
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        vcx.update(|w, cx| {
+            let e = ed.read(cx);
+            let _ = e.resolve_pointer_target(pos, false);
+            let _ = e.resolve_pointer_target(pos, true);
+            assert_eq!(e.caret.path, slot_path, "caret must stay inside HTML slot");
+            w.refresh();
+        });
+        settle(vcx);
+    }
+    assert_eq!(raw_source_lookups::take(), 0, "edit frames/pointer/caret must not look up raw HTML by source");
+
+    // Read mode: three frames with pointer moving over the block.
+    let mut cx = TestAppContext::single();
+    raw_source_lookups::take();
+    let (ed, vcx) = open(&mut cx, Mode::Read, &note);
+    settle(vcx);
+    assert!(raw_source_lookups::take() > 0, "expected initial read frame to read raw HTML block");
+
+    let slot_path = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let texts = e.raw_texts_cached(&TextPath::top(0)).expect("raw HTML texts");
+        let num = texts.in_order().find(|(_, t)| t.flat.text.contains("Caret line here")).expect("caret slot").0;
+        Document::raw_html_path(&TextPath::top(0), num)
+    });
+    let pt_start = point_at(vcx, &ed, &slot_path, "Caret line here", false);
+    let pt_mid = point_at(vcx, &ed, &slot_path, "line", false);
+    let pt_end = point_at(vcx, &ed, &slot_path, "Caret line here", true);
+
+    raw_source_lookups::take();
+    for pos in [pt_start, pt_mid, pt_end] {
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        vcx.update(|w, cx| {
+            let e = ed.read(cx);
+            let _ = e.resolve_pointer_target(pos, false);
+            let _ = e.resolve_pointer_target(pos, true);
+            w.refresh();
+        });
+        settle(vcx);
+    }
+    assert_eq!(raw_source_lookups::take(), 0, "read frames/pointer must not look up raw HTML by source");
+}
+
+#[test]
+fn raw_block_rule_table_matches_cached_editor_queries() {
+    use marklore_core::edit::{Step, raw_source_lookups};
+    use marklore_core::{Block, Entry};
+
+    let parse_bool = |s: &str, case: &str| match s {
+        "true" => true,
+        "false" => false,
+        other => panic!("{case}: invalid bool {other:?}"),
+    };
+    let parse_kind = |s: &str, case: &str| match s {
+        "html" => RawKind::Html,
+        "other" => RawKind::Other,
+        "rule" => RawKind::Rule,
+        other => panic!("{case}: invalid kind {other:?}"),
+    };
+    let written = |text: &str| {
+        [("␊", "\n"), ("␍", "\r"), ("␉", "\t"), ("<BOM>", "\u{feff}")]
+            .iter()
+            .fold(text.to_string(), |t, (sign, c)| t.replace(sign, c))
+    };
+
+    let table = include_str!("../../../marklore-core/tests/fixtures/rules/raw-blocks.tsv");
+    for line in table.lines().skip(1) {
+        let row: Vec<&str> = line.split('\t').collect();
+        let [
+            case,
+            kind_s,
+            nested_s,
+            source_s,
+            image_line_s,
+            atom_s,
+            block_s,
+            local_s,
+            has_slots_s,
+            slot_idx_s,
+            slot_text_s,
+            cell_s,
+            folded_s,
+            what,
+        ] = row[..]
+        else {
+            panic!("{row:?}");
+        };
+        let kind = parse_kind(kind_s, case);
+        let nested = parse_bool(nested_s, case);
+        let source = written(source_s);
+        let want_image = parse_bool(image_line_s, case);
+        let want_atom = parse_bool(atom_s, case);
+        let want_block = parse_bool(block_s, case);
+        let want_local = parse_bool(local_s, case);
+        let want_has_slots = parse_bool(has_slots_s, case);
+        let slot_idx: usize = slot_idx_s.parse().unwrap();
+        let want_slot_text = written(slot_text_s);
+        let want_folded = parse_bool(folded_s, case);
+
+        let p = if nested {
+            TextPath { block: 0, steps: vec![Step::Quote(0)], cell: None }
+        } else {
+            TextPath::top(0)
+        };
+        let sp = Document::raw_html_path(&p, slot_idx);
+        let want_cell = if cell_s == "none" {
+            None
+        } else {
+            let (r, c) = cell_s.split_once(',').unwrap();
+            Some(TextPath { cell: Some((r.parse().unwrap(), c.parse().unwrap())), ..p.clone() })
+        };
+
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_file(&mut cx, Path::new("Rule.md"), Mode::Edit, "", |e| {
+            let raw = Block::raw(source.clone(), kind);
+            let top = if nested { Block::Quote(vec![raw]) } else { raw };
+            e.doc.blocks = vec![Entry::new(top, None)];
+            e.bump_rev();
+        });
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            // Warm the per-version cache once.
+            let _ = e.is_html_image_line_cached(&p);
+            let _ = e.raw_texts_cached(&p);
+            let _ = e.is_raw_block_open(&p);
+            let _ = e.raw_block_open();
+            raw_source_lookups::take();
+
+            assert_eq!(e.is_html_image_line_cached(&p), want_image, "{case} ({what})");
+            assert_eq!(e.is_raw_html_atom_cached(&p), want_atom, "{case} ({what})");
+            assert_eq!(e.is_raw_html_block_cached(&p), want_block, "{case} ({what})");
+            assert_eq!(e.is_local_raw_block_cached(&p), want_local, "{case} ({what})");
+            assert_eq!(e.raw_html_slots_cached(&p).is_some(), want_atom, "{case} ({what})");
+            assert_eq!(e.raw_html_has_text_slots_cached(&p), want_has_slots, "{case} ({what})");
+            assert_eq!(e.raw_html_slot_cached(&sp).is_some(), want_atom, "{case} ({what})");
+            assert_eq!(e.cell_path_cached(&sp), want_cell, "{case} ({what})");
+            assert_eq!(e.is_folded_away_cached(&sp), want_folded, "{case} ({what})");
+            assert!(!e.is_raw_block_open(&p), "{case} ({what})");
+            assert_eq!(e.raw_block_open(), None, "{case} ({what})");
+            if want_atom && !want_slot_text.is_empty() {
+                assert_eq!(
+                    e.raw_html_slot_info_cached(&sp).map(|(_, _, info)| info.flat.text),
+                    Some(want_slot_text.clone()),
+                    "{case} ({what})",
+                );
+                assert_eq!(e.flat_cached(&sp).map(|f| f.text), Some(want_slot_text.clone()), "{case} ({what})");
+            }
+            assert_eq!(
+                raw_source_lookups::take(),
+                0,
+                "{case} ({what}): cached editor queries must not look up by source",
+            );
+
+            // Agree with uncached Document methods.
+            assert_eq!(e.is_html_image_line_cached(&p), e.doc.is_html_image_line(&p), "{case}");
+            assert_eq!(e.is_raw_html_atom_cached(&p), e.doc.is_raw_html_atom(&p), "{case}");
+            assert_eq!(e.is_raw_html_block_cached(&p), e.doc.is_raw_html_block(&p), "{case}");
+            assert_eq!(e.is_local_raw_block_cached(&p), e.doc.is_local_raw_block(&p), "{case}");
+            assert_eq!(e.raw_html_has_text_slots_cached(&p), e.doc.raw_html_has_text_slots(&p), "{case}");
+            assert_eq!(e.cell_path_cached(&sp), e.doc.cell_path(&sp), "{case}");
+            assert_eq!(e.is_folded_away_cached(&sp), e.doc.is_folded_away(&sp), "{case}");
+            assert_eq!(e.flat_cached(&sp).map(|f| f.text), e.doc.flat(&sp).map(|f| f.text), "{case}");
+        });
+    }
+}
+
+/// An edit asks for a block's texts before it gives the note its next revision.
+#[test]
+fn texts_kept_for_a_raw_block_do_not_answer_for_what_an_edit_put_there() {
+    let mut cx = TestAppContext::single();
+    let (ed, vcx) = open(&mut cx, Mode::Edit, "<div>Before</div>\n");
+    settle(vcx);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let at = TextPath::top(0);
+            let first = |e: &Editor| e.raw_texts_cached(&at).and_then(|t| t.slots.first().map(|s| s.flat.text.clone()));
+            assert_eq!(first(e).as_deref(), Some("Before"));
+            e.doc.blocks[0] = marklore_core::Entry::new(marklore_core::Block::raw("<div>Behind</div>".to_string(), RawKind::Html), None);
+            assert_eq!(first(e).as_deref(), Some("Behind"));
+        });
+    });
+}

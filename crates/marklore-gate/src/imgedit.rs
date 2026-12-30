@@ -391,7 +391,7 @@ impl Editor {
                 if path.cell.is_some() {
                     continue;
                 }
-                if !matches!(self.doc.node(path), Some(Block::Paragraph(_))) && !self.doc.is_html_image_line(path) {
+                if !matches!(self.doc.node(path), Some(Block::Paragraph(_))) && !self.is_html_image_line_cached(path) {
                     continue;
                 }
                 let figures = lay.image_figures(bounds.origin);
@@ -471,7 +471,7 @@ impl Editor {
 
     /// Whether the body of the fold at `path` is open to view.
     fn shows_body_of(&self, path: &TextPath) -> bool {
-        !self.doc.is_folded_away(path) && self.doc.fold(path).is_some_and(|fold| !fold.folded)
+        !self.is_folded_away_cached(path) && self.doc.fold(path).is_some_and(|fold| !fold.folded)
     }
 
     /// Forgets where the bodies of the folds of `block` were drawn: one of them opens or closes.
@@ -564,7 +564,7 @@ impl Editor {
     }
 
     pub(crate) fn clear_folded_image(&mut self, cx: &mut Context<Self>) {
-        if self.img_edit.selected.as_ref().is_some_and(|at| self.doc.is_folded_away(&at.line)) {
+        if self.img_edit.selected.as_ref().is_some_and(|at| self.is_folded_away_cached(&at.line)) {
             self.cancel_image_gesture(cx);
             self.img_edit.selected = None;
             self.img_edit.selected_id = None;
@@ -975,7 +975,7 @@ impl Editor {
         self.img_edit.selected = Some(at.clone());
         self.sync_image_box_inputs(at.clone(), cx);
         let path = at.line.clone();
-        if self.doc.flat(&path).is_some() {
+        if self.flat_cached(&path).is_some() {
             if let Some(off) = self.image_atom_offset(&at) {
                 self.move_to(Caret { path: path.clone(), at: off }, false, cx);
                 self.move_to(Caret { path, at: off + marklore_core::edit::ATOM.len_utf8() }, true, cx);
@@ -1356,7 +1356,7 @@ impl Editor {
     fn landing_after_image(&self, removed: RemovedImage) -> Option<Caret> {
         let RemovedImage { at, row_stays, before, blocks } = removed;
         let line = &at.line;
-        let len = |path: &TextPath| self.doc.flat(path).map(|flat| flat.text.len());
+        let len = |path: &TextPath| self.flat_cached(path).map(|flat| flat.text.len());
         if let Some(&Step::Column(col, _)) = line.steps.first()
             && !matches!(self.doc.blocks.get(line.block).map(|e| &e.block), Some(Block::Columns(_)))
         {
@@ -1374,11 +1374,11 @@ impl Editor {
                     .text_paths_in(block)
                     .into_iter()
                     .rev()
-                    .find(|p| !self.doc.is_folded_away(p))
+                    .find(|p| !self.is_folded_away_cached(p))
             })?;
             return Some(Caret { at: len(&path)?, path });
         }
-        if !self.doc.is_folded_away(line) && let Some(len) = len(line) {
+        if !self.is_folded_away_cached(line) && let Some(len) = len(line) {
             let at = if row_stays { self.image_atom_offset(at).unwrap_or(len) } else { 0 };
             return Some(Caret { path: line.clone(), at });
         }
@@ -1387,7 +1387,7 @@ impl Editor {
             .doc
             .text_paths_in(line.block)
             .into_iter()
-            .filter(|p| !self.doc.is_folded_away(p))
+            .filter(|p| !self.is_folded_away_cached(p))
             .collect();
         let next = texts.iter().find(|path| *path > line);
         let prev = texts.iter().rev().find(|path| *path < line);
@@ -1431,7 +1431,7 @@ impl Editor {
                         .doc
                         .leaf_paths()
                         .into_iter()
-                        .filter(|p| !self.doc.is_folded_away(p))
+                        .filter(|p| !self.is_folded_away_cached(p))
                         .collect();
                     let path = leaves.iter().find(|p| p.block >= block).or(leaves.first())?.clone();
                     Some(Caret { path, at: 0 })

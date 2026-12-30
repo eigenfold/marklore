@@ -315,6 +315,7 @@ pub(crate) struct RawParts<'a> {
     pub(crate) images: Option<Cow<'a, ImageContext>>,
     pub(crate) hits: Option<&'a RawHitMap>,
     pub(crate) marks: Option<RawMarksCtx<'a>>,
+    pub(crate) doc_rev: Option<u64>,
     pub(crate) table_hits: Option<&'a TableHits>,
     pub(crate) note: Option<Rc<NoteTable>>,
     pub(crate) cells: Option<CellBox>,
@@ -330,6 +331,8 @@ pub(crate) trait BlockHost {
     fn formulas(&self) -> &Formulas;
     fn footnotes(&self) -> Option<&Arc<FootnoteIndex>>;
     fn raw_texts(&self, _path: &TextPath, kind: RawKind, source: &str) -> Rc<marklore_core::rawview::RawTexts> {
+        #[cfg(test)]
+        marklore_core::edit::raw_source_lookups::count();
         marklore_core::rawview::raw_texts_cached(kind, source)
     }
     /// Footnote numbers read as links.
@@ -561,7 +564,7 @@ pub(crate) fn draw_columns(
                 continue;
             }
             let image = matches!(child, Block::Paragraph(inl) if marklore_core::images::is_image_line(inl))
-                || matches!(child, Block::Raw { kind: RawKind::Html, source, .. } if marklore_core::imglayout::is_html_image_line(source));
+                || matches!(child, Block::Raw { kind: RawKind::Html, source, .. } if host.raw_texts(&child_path, RawKind::Html, source).is_image_line());
             let (above, after) = if image { (IMG_GAP_Y, IMG_GAP_Y) } else { (0.0, n) };
             let top = if first_shown { 0.0 } else { above.max(below) };
             first_shown = false;

@@ -545,7 +545,7 @@ impl Editor {
         if s.path != e.path
             || self.doc.is_code(&s.path)
             || self.doc.is_frontmatter(&s.path)
-            || self.doc.is_local_raw_block(&s.path)
+            || self.is_local_raw_block_cached(&s.path)
             || self.doc.is_math_display(&s.path)
             || !marklore_core::clipboard::is_paste_link_url(text)
         {
@@ -1012,7 +1012,7 @@ impl Editor {
         };
         let path = match self.node_selection() {
             Some(Some(path)) if textless(path) => path.clone(),
-            None if self.anchor.is_none() && self.doc.flat(&self.caret.path).is_none() => self.caret.path.clone(),
+            None if self.anchor.is_none() && self.flat_cached(&self.caret.path).is_none() => self.caret.path.clone(),
             _ => return None,
         };
         self.checkpoint_isolated();

@@ -227,6 +227,8 @@ fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
 }
 
 pub(super) fn cached_view(kind: RawKind, source: &str) -> Rc<PreparedView> {
+    #[cfg(test)]
+    marklore_core::edit::raw_source_lookups::count();
     let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
     let ref_hash = active_ref_defs_hash();
     let key = cache_key(tag, ref_hash, source);
@@ -483,12 +485,7 @@ fn draw_raw_view(
     let view = match &note {
         Some(note) => Rc::clone(&note.view),
         None => {
-            let paint_rev = parts
-                .editor
-                .as_ref()
-                .map(|e| e.paint_rev)
-                .or_else(|| host.within_raw().and_then(|w| w.parts.editor.as_ref()).map(|e| e.paint_rev));
-            if let Some((hits, doc_rev)) = parts.table_hits.zip(paint_rev) {
+            if let Some((hits, doc_rev)) = parts.table_hits.zip(parts.doc_rev) {
                 let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
                 let ref_hash = active_ref_defs_hash();
                 table::note_raw_view(hits, path, (doc_rev, tag, ref_hash), || cached_view(kind, source))

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use marklore_core::edit::{TextPath, frontmatter_field_texts};
+use marklore_core::edit::{Step, TextPath, frontmatter_field_texts};
 use marklore_core::linktarget::LinkTarget;
 use marklore_core::properties::{PropertyField, card_layout, read_properties};
 use marklore_core::treeops::CaseTwins;
@@ -1817,5 +1817,173 @@ fn code_blocks() {
         let texts = rawview::raw_texts_cached(RawKind::Code, &source);
         let slot = texts.get(0).unwrap_or_else(|| panic!("{what}: expected raw text slot"));
         assert_eq!((slot.lang.as_deref(), slot.flat.text.as_str()), (want_lang, want_text.as_str()), "{what}");
+    }
+}
+
+/// Raw-block judgement (`image_line`, `raw_html_*`, `local_raw`, `cell_path`,
+/// `is_folded_away`, `reveal_folds`, `flat`, `is_raw_block_open`) through both
+/// uncached `Document` methods and `*_with` backed by a per-block cache.
+#[test]
+fn raw_blocks() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    let parse_bool = |s: &str, case: &str| match s {
+        "true" => true,
+        "false" => false,
+        other => panic!("{case}: invalid bool {other:?}"),
+    };
+    let parse_kind = |s: &str, case: &str| match s {
+        "html" => RawKind::Html,
+        "other" => RawKind::Other,
+        "rule" => RawKind::Rule,
+        other => panic!("{case}: invalid kind {other:?}"),
+    };
+    let parse_cell = |s: &str, base: &TextPath, case: &str| {
+        if s == "none" {
+            None
+        } else {
+            let (r, c) = s.split_once(',').unwrap_or_else(|| panic!("{case}: invalid cell {s:?}"));
+            Some(TextPath {
+                cell: Some((r.parse().unwrap(), c.parse().unwrap())),
+                ..base.clone()
+            })
+        }
+    };
+
+    let table = include_str!("fixtures/rules/raw-blocks.tsv");
+    for row in rows(table) {
+        let [
+            case,
+            kind_s,
+            nested_s,
+            source_s,
+            image_line_s,
+            atom_s,
+            block_s,
+            local_s,
+            has_slots_s,
+            slot_idx_s,
+            slot_text_s,
+            cell_s,
+            folded_s,
+            what,
+        ] = row[..]
+        else {
+            panic!("{row:?}");
+        };
+        let kind = parse_kind(kind_s, case);
+        let nested = parse_bool(nested_s, case);
+        let source = written(source_s);
+        let want_image = parse_bool(image_line_s, case);
+        let want_atom = parse_bool(atom_s, case);
+        let want_block = parse_bool(block_s, case);
+        let want_local = parse_bool(local_s, case);
+        let want_has_slots = parse_bool(has_slots_s, case);
+        let slot_idx: usize = slot_idx_s.parse().unwrap();
+        let want_slot_text = written(slot_text_s);
+        let want_folded = parse_bool(folded_s, case);
+
+        let raw = Block::raw(source.clone(), kind);
+        let top = if nested { Block::Quote(vec![raw]) } else { raw };
+        let mut doc = Document::open("");
+        doc.blocks = vec![Entry::new(top, None)];
+        let p = if nested {
+            TextPath { block: 0, steps: vec![Step::Quote(0)], cell: None }
+        } else {
+            TextPath::top(0)
+        };
+        let sp = Document::raw_html_path(&p, slot_idx);
+        let want_cell = parse_cell(cell_s, &p, case);
+
+        let cache: RefCell<HashMap<TextPath, Rc<rawview::RawTexts>>> = RefCell::new(HashMap::new());
+        let misses = Cell::new(0usize);
+        let read = |rp: &TextPath, k: RawKind, src: &str| {
+            if let Some(hit) = cache.borrow().get(rp) {
+                return Rc::clone(hit);
+            }
+            misses.set(misses.get() + 1);
+            let parsed = Document::read_raw_texts_with_refs(doc.ref_defs_arc(), k, src);
+            cache.borrow_mut().insert(rp.clone(), Rc::clone(&parsed));
+            parsed
+        };
+
+        assert_eq!(doc.is_html_image_line_with(&p, read), want_image, "{case} ({what}): image_line_with");
+        assert_eq!(doc.is_html_image_line(&p), want_image, "{case} ({what}): image_line");
+        assert_eq!(doc.is_raw_html_atom_with(&p, read), want_atom, "{case} ({what}): atom_with");
+        assert_eq!(doc.is_raw_html_atom(&p), want_atom, "{case} ({what}): atom");
+        assert_eq!(doc.is_raw_html_block_with(&p, read), want_block, "{case} ({what}): block_with");
+        assert_eq!(doc.is_raw_html_block(&p), want_block, "{case} ({what}): block");
+        assert_eq!(doc.is_local_raw_block_with(&p, read), want_local, "{case} ({what}): local_with");
+        assert_eq!(doc.is_local_raw_block(&p), want_local, "{case} ({what}): local");
+        assert_eq!(doc.raw_html_has_text_slots_with(&p, read), want_has_slots, "{case} ({what}): has_slots_with");
+        assert_eq!(doc.raw_html_has_text_slots(&p), want_has_slots, "{case} ({what}): has_slots");
+        assert_eq!(doc.raw_html_slot_with(&sp, read).is_some(), want_atom, "{case} ({what}): raw_html_slot_with");
+        assert_eq!(doc.raw_html_slot(&sp).is_some(), want_atom, "{case} ({what}): raw_html_slot");
+        assert_eq!(doc.cell_path_with(&sp, read), want_cell, "{case} ({what}): cell_path_with");
+        assert_eq!(doc.cell_path(&sp), want_cell, "{case} ({what}): cell_path");
+        assert_eq!(doc.is_folded_away_with(&sp, read), want_folded, "{case} ({what}): is_folded_away_with");
+        assert_eq!(doc.is_folded_away(&sp), want_folded, "{case} ({what}): is_folded_away");
+
+        let info_with = doc.raw_html_slot_info_with(&sp, read);
+        let info = doc.raw_html_slot_info(&sp);
+        assert_eq!(
+            info_with.as_ref().map(|(rp, idx, s)| (rp.clone(), *idx, s.flat.text.clone())),
+            info.as_ref().map(|(rp, idx, s)| (rp.clone(), *idx, s.flat.text.clone())),
+            "{case} ({what}): raw_html_slot_info",
+        );
+        if want_atom && !want_slot_text.is_empty() {
+            assert_eq!(info.as_ref().map(|(_, _, s)| s.flat.text.as_str()), Some(want_slot_text.as_str()), "{case} ({what}): slot text");
+            assert_eq!(doc.flat_with(&sp, read).map(|f| f.text), Some(want_slot_text.clone()), "{case} ({what}): flat_with");
+            assert_eq!(doc.flat(&sp).map(|f| f.text), Some(want_slot_text.clone()), "{case} ({what}): flat");
+        }
+        let text_with = doc.raw_text_at_with(&sp, read);
+        let text = doc.raw_text_at(&sp);
+        assert_eq!(
+            text_with.as_ref().and_then(|(_, i, t)| t.get(*i).map(|s| s.flat.text.clone())),
+            text.as_ref().and_then(|(_, i, t)| t.get(*i).map(|s| s.flat.text.clone())),
+            "{case} ({what}): raw_text_at",
+        );
+        if !want_slot_text.is_empty() {
+            assert_eq!(
+                text.as_ref().and_then(|(_, i, t)| t.get(*i).map(|s| s.flat.text.as_str())),
+                Some(want_slot_text.as_str()),
+                "{case} ({what}): raw_text_at text",
+            );
+        }
+        assert!(misses.get() <= 1, "{case} ({what}): cache missed {} times", misses.get());
+
+        if want_folded {
+            let mut d_cached = doc.clone();
+            let refs = std::sync::Arc::clone(d_cached.ref_defs_arc());
+            let reveal_read = |rp: &TextPath, k: RawKind, src: &str| {
+                if let Some(hit) = cache.borrow().get(rp) {
+                    return Rc::clone(hit);
+                }
+                let parsed = Document::read_raw_texts_with_refs(&refs, k, src);
+                cache.borrow_mut().insert(rp.clone(), Rc::clone(&parsed));
+                parsed
+            };
+            assert!(d_cached.reveal_folds_with(&sp, reveal_read), "{case} ({what}): reveal_folds_with");
+            assert!(!d_cached.is_folded_away_with(&sp, reveal_read), "{case} ({what}): unhidden after reveal_folds_with");
+
+            let mut d_plain = doc.clone();
+            assert!(d_plain.reveal_folds(&sp), "{case} ({what}): reveal_folds");
+            assert!(!d_plain.is_folded_away(&sp), "{case} ({what}): unhidden after reveal_folds");
+        }
+
+        if !nested {
+            let mut d_open = doc.clone();
+            d_open.set_open_raw_block(Some(p.clone()));
+            let want_open = want_local;
+            assert_eq!(d_open.is_raw_block_open(&p), want_open, "{case} ({what}): is_raw_block_open");
+            assert_eq!(d_open.is_raw_block_open_with(&p, read), want_open, "{case} ({what}): is_raw_block_open_with");
+            if want_open {
+                assert_eq!(d_open.raw_html_slot_with(&sp, read), None, "{case} ({what}): open slot hidden");
+                assert_eq!(d_open.raw_text_at_with(&sp, read).map(|_| ()), None, "{case} ({what}): open text_at hidden");
+                assert_eq!(d_open.flat_with(&p, read).map(|f| f.text), Some(source.clone()), "{case} ({what}): open flat");
+                assert_eq!(d_open.flat(&p).map(|f| f.text), Some(source), "{case} ({what}): open flat uncached");
+            }
+        }
     }
 }

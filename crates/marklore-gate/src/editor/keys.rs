@@ -23,7 +23,7 @@ impl Editor {
                 && !whole
                 && (self.doc.is_code(&self.caret.path)
                     || self.doc.is_frontmatter(&self.caret.path)
-                    || self.doc.is_local_raw_block(&self.caret.path)
+                    || self.is_local_raw_block_cached(&self.caret.path)
                     || self.doc.is_math_display(&self.caret.path)
                     || self.touches_raw_html_slot()))
         {
@@ -48,7 +48,7 @@ impl Editor {
         if let Some((ns, ne)) = marklore_core::rules::wrap_inline_math(&mut self.doc, &s, &e) {
             self.undo.isolated(snap);
             if ns.path.cell.is_some() {
-                let len = self.doc.flat(&ns.path).map_or(0, |f| f.text.len());
+                let len = self.flat_cached(&ns.path).map_or(0, |f| f.text.len());
                 self.anchor = None;
                 self.caret = Caret { path: ns.path, at: (s.at + ATOM.len_utf8()).min(len) };
             } else {
@@ -173,7 +173,7 @@ impl Editor {
             || (self.block_gap.is_none()
                 && ((self.doc.is_math_display(p) && !self.is_math_open(p))
                     || (self.doc.is_frontmatter(p) && self.prop_card.source_open != Some(p.block))
-                    || (self.doc.is_local_raw_block(p) && !self.is_raw_block_open(p))
+                    || (self.is_local_raw_block_cached(p) && !self.is_raw_block_open(p))
                     || matches!(self.doc.node(p), Some(Block::Raw { kind: RawKind::IndexRun, .. }))
                     || self.touches_raw_html_slot()))
     }
@@ -261,7 +261,7 @@ impl Editor {
                 }
                 None => {
                     let path = self.doc.text_paths().into_iter().next().unwrap_or(TextPath::top(0));
-                    if self.doc.flat(&path).is_none() {
+                    if self.flat_cached(&path).is_none() {
                         self.block_gap = Some((path.clone(), true));
                     }
                     self.caret = Caret { path, at: 0 };
@@ -341,7 +341,7 @@ impl Editor {
                 Some(path) if self.is_diagram_atom(&path) => {
                     return self.open_diagram_source(&path, window, cx);
                 }
-                Some(path) if self.doc.is_local_raw_block(&path) => {
+                Some(path) if self.is_local_raw_block_cached(&path) => {
                     return self.open_raw_block(path, window, cx);
                 }
                 Some(path) => {
@@ -488,7 +488,7 @@ impl Editor {
         }
         let in_raw_or_code = self.doc.is_code(&self.caret.path)
             || self.doc.is_frontmatter(&self.caret.path)
-            || self.doc.is_local_raw_block(&self.caret.path)
+            || self.is_local_raw_block_cached(&self.caret.path)
             || self.doc.is_math_display(&self.caret.path)
             || self.touches_raw_html_slot();
         if in_raw_or_code || self.list_level(!back, cx) {
@@ -642,7 +642,7 @@ impl Editor {
                     if !select && self.is_selectable_atom(&p) {
                         return self.apply_node_landing(p, cx);
                     }
-                    let at = if forward { 0 } else { self.doc.flat(&p).map(|f| f.text.len()).unwrap_or(0) };
+                    let at = if forward { 0 } else { self.flat_cached(&p).map(|f| f.text.len()).unwrap_or(0) };
                     self.move_to(Caret { path: p, at }, select, cx);
                 }
             }
@@ -956,7 +956,7 @@ impl Editor {
                 p.cell.is_none()
                     && !self.doc.is_frontmatter(p)
                     && !self.doc.is_math_display(p)
-                    && !self.doc.is_local_raw_block(p)
+                    && !self.is_local_raw_block_cached(p)
             }
         };
         let p = if end {
@@ -970,7 +970,7 @@ impl Editor {
                 .find(&can_land)
         };
         let Some(p) = p else { return };
-        let at = if end { self.doc.flat(&p).map(|f| f.text.len()).unwrap_or(0) } else { 0 };
+        let at = if end { self.flat_cached(&p).map(|f| f.text.len()).unwrap_or(0) } else { 0 };
         self.move_to(Caret { path: p, at }, select, cx);
     }
     pub(super) fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
@@ -1087,7 +1087,7 @@ impl Editor {
                         && r.start.path == r.end.path
                         && (self.doc.is_code(&r.start.path)
                             || self.doc.is_frontmatter(&r.start.path)
-                            || self.doc.is_local_raw_block(&r.start.path)
+                            || self.is_local_raw_block_cached(&r.start.path)
                             || self.doc.is_math_display(&r.start.path))
                 }));
         if !plain_only
@@ -1174,7 +1174,7 @@ impl Editor {
             && text.chars().all(char::is_whitespace))
         .then(|| self.snapshot());
         let path = self.caret.path.clone();
-        if self.doc.is_local_raw_block(&path) {
+        if self.is_local_raw_block_cached(&path) {
             let stored = self.stored_marks.take();
             self.caret = marklore_core::rules::replace_range_with_marks(&mut self.doc, &path, r.start, r.end, text, stored);
             self.marked = None;
@@ -1228,7 +1228,7 @@ impl Editor {
         }
         if let Some((s, e)) = self.sel()
             && s.path == e.path
-            && self.doc.is_local_raw_block(&s.path)
+            && self.is_local_raw_block_cached(&s.path)
         {
             self.anchor = None;
             *self.sel_edge_mut() = crate::quoteedit::SelEdge::default();
@@ -1299,7 +1299,7 @@ impl EntityInputHandler for Editor {
             && (beside
                 || (!self.doc.is_code(&self.caret.path)
                     && !self.doc.is_frontmatter(&self.caret.path)
-                    && !self.doc.is_local_raw_block(&self.caret.path)
+                    && !self.is_local_raw_block_cached(&self.caret.path)
                     && !self.doc.is_math_display(&self.caret.path)))
         {
             let can_open = if beside {
@@ -1307,7 +1307,7 @@ impl EntityInputHandler for Editor {
             } else {
                 match self.sel() {
                     Some((s, e)) => s.path == e.path,
-                    None => self.doc.flat(&self.caret.path).is_some_and(|f| {
+                    None => self.flat_cached(&self.caret.path).is_some_and(|f| {
                         !f.marks_at(self.caret.at).src && !self.stored_marks.unwrap_or(marklore_core::rules::inline_code_sides(&f, self.caret.at).0).code
                             && !crate::mathpop::is_escaped_dollar(&f.text, self.caret.at)
                     }),
