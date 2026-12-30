@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::edit::TextPath;
 use crate::merge::merge_with_defs;
-use crate::model::{Block, BlockId, RawInner, RawInnerIds, RawKind};
+use crate::model::{Block, BlockId, RawInner, RawInnerIds, RawKind, TransientId};
 use crate::read::{Span, parse_blocks, parse_blocks_with_heading_spans, split, split_index, with_ref_defs_arc};
 use crate::refdefs::RefDefs;
 use crate::write::{joins_text_above, write_block};
@@ -1003,7 +1003,7 @@ fn copy_block_ids_and_folds(from: &Block, to: &mut Block) {
 fn adopt_blocks(old: &[Entry], new: &mut [Entry]) {
     #[derive(Clone, Copy)]
     enum Transfer {
-        Raw(BlockId),
+        Raw(TransientId),
         Fold { id: BlockId, folded: Option<bool> },
     }
 
