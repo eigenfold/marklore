@@ -43,7 +43,7 @@ use crate::floating::{
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
 use crate::modes::TextKey;
-use crate::scrollbar::{OVERDRAW, Scrollbar, forget_heights, set_item_height_hints};
+use crate::scrollbar::{OVERDRAW, Scrollbar, replace_item_height_hints, set_item_height_hints};
 use crate::sections::{self, Place};
 use crate::shell::Shell;
 use crate::shell_style::{
@@ -104,12 +104,20 @@ pub(crate) struct RowLook {
 impl RowLook {
     pub(crate) fn of(ed: &Editor) -> Self {
         let font_px = f32::from(ed.style.size);
-        let inner_w = crate::settings::wide_column_px();
+        let pane_w = ed.chrome_insets.get().editor_w;
+        let list_w = if pane_w > 1.0 { pane_w } else { ed.live_list_width(None) };
+        let inner_w = if list_w > 1.0 {
+            crate::settings::wide_column_in(list_w)
+        } else {
+            0.0
+        };
+        let col_w = crate::settings::with_current(|s| s.column_width_in(font_px, inner_w));
+        let col_w = if inner_w > 0.0 { col_w.min(inner_w) } else { col_w };
         Self {
             font_px,
             line_height: ed.style.line_height,
             inner_w,
-            col_w: crate::settings::current().column_width_px(font_px).min(inner_w),
+            col_w,
             settings_rev: crate::settings::revision(),
         }
     }
@@ -216,8 +224,7 @@ impl ActiveReview {
                 *places = revise_places(revise, look);
             }
             self.stop_scrolling();
-            forget_heights(&self.list);
-            set_item_height_hints(&self.list, pane::estimate_rows(&cache.body, look));
+            replace_item_height_hints(&self.list, pane::estimate_rows(&cache.body, look));
         }
         if guard.as_ref().is_some_and(|c| c.key == key) {
             return;
@@ -235,9 +242,9 @@ impl ActiveReview {
                     &colors,
                 );
                 let places = revise_places(&revise, look);
-                let last_visible = (0..revise.doc.blocks.len())
-                    .rev()
-                    .find(|&b| !revise.footnotes.is_def_block(b));
+                let last_visible = sections::last_visible_row(revise.doc.blocks.len(), |b| {
+                    revise.footnotes.is_def_block(b)
+                });
                 let change_row = revise.change_row.clone();
                 let change_kinds = revise.change_kinds.clone();
                 (

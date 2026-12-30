@@ -50,10 +50,21 @@ pub fn is_diagram(block: &marklore_core::codeblock::CodeBlock) -> bool {
     !block.markup.is_empty() && is_mermaid_info(&block.params)
 }
 
-/// A cheap test before parsing: the first line holds `mermaid`.
+/// A cheap test before parsing: the opening fence's info string starts with `mermaid`.
 pub fn may_be_mermaid(raw: &str) -> bool {
-    let first = raw.lines().next().unwrap_or("");
-    first.len() < 200 && first.to_ascii_lowercase().contains("mermaid")
+    let first = raw.split('\n').next().unwrap_or("").trim_end_matches('\r');
+    let after_indent = first.trim_start_matches(' ');
+    if first.len() - after_indent.len() > 3 {
+        return false;
+    }
+    let Some(&fence_ch) = after_indent.as_bytes().first() else {
+        return false;
+    };
+    if fence_ch != b'`' && fence_ch != b'~' {
+        return false;
+    }
+    let fence_len = after_indent.bytes().take_while(|&b| b == fence_ch).count();
+    fence_len >= 3 && is_mermaid_info(&after_indent[fence_len..])
 }
 
 pub fn is_mermaid_info(info: &str) -> bool {
@@ -742,24 +753,6 @@ pub fn placeholder_size(source: &str, avail_w: f32, viewport_h: f32) -> (f32, f3
     (avail_w.max(1.0), est_h)
 }
 
-/// Box reserved for a diagram while compiling: exact fitted frame when a prior
-/// or cached natural size is known, otherwise `placeholder_size`.
-pub fn reserved_size(
-    known: Option<(f32, f32)>,
-    source: &str,
-    avail_w: f32,
-    viewport_h: f32,
-    font_px: f32,
-) -> (f32, f32) {
-    match known {
-        Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
-            let f = fit(w, h, avail_w, viewport_h, font_px);
-            (f.frame_w, f.frame_h)
-        }
-        _ => placeholder_size(source, avail_w, viewport_h),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Cache keys
 // ---------------------------------------------------------------------------
@@ -991,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_size_is_bounded_and_known_size_matches_fit() {
+    fn placeholder_size_is_bounded() {
         // Short source clamps at min(120, cap).
         let small = placeholder_size("%% comment\n\ngraph TD\nA-->B", 654.0, 1000.0);
         assert_eq!(small, (654.0, 120.0));
@@ -1004,13 +997,17 @@ mod tests {
         let many_lines = (0..60).map(|i| format!("N{i}-->N{}", i + 1)).collect::<Vec<_>>().join("\n");
         let capped = placeholder_size(&many_lines, 654.0, 1000.0);
         assert_eq!(capped, (654.0, 480.0));
+    }
 
-        // Known natural size reserves the exact fitted frame without a second jump.
-        let exact = reserved_size(Some((389.0, 1018.0)), &many_lines, 654.0, 780.0, 12.8);
-        let f = fit(389.0, 1018.0, 654.0, 780.0, 12.8);
-        assert_eq!(exact, (f.frame_w, f.frame_h));
-        let (pw, ph) = reserved_size(None, &many_lines, 654.0, 780.0, 12.8);
-        assert_eq!(pw, 654.0);
-        assert!((ph - cap_height(780.0)).abs() < 0.01);
+    #[test]
+    fn may_be_mermaid_accepts_long_first_lines_matching_fence_rule() {
+        let long_info = format!("```mermaid {}", "x".repeat(240));
+        assert!(may_be_mermaid(&long_info));
+        let long_fence = format!("{}mermaid\ngraph TD\nA-->B", "`".repeat(210));
+        assert!(may_be_mermaid(&long_fence));
+        assert!(may_be_mermaid("   ~~~MERMAID title\nA-->B"));
+        assert!(!may_be_mermaid("    ```mermaid\nA-->B"));
+        assert!(!may_be_mermaid("```mermaidjs\nA-->B"));
+        assert!(!may_be_mermaid("```rust\nfn main() {}"));
     }
 }

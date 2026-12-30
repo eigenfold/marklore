@@ -561,9 +561,11 @@ impl Editor {
         ed.modes.folds.set_owner_id(cx.entity_id());
         ed.modes_opened(cx);
         if ed.is_index_view() {
-            crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights(0..ed.doc.blocks.len()));
+            let hints = ed.estimate_doc_rows(0.0, 0.0, 0..ed.doc.blocks.len(), None, None);
+            crate::scrollbar::set_item_height_hints(&ed.list, hints);
         } else {
-            ed.reestimate_rows(None, false);
+            ed.note_heights_all();
+            ed.flush_height_updates(0.0, 0.0);
         }
         #[cfg(feature = "shot")]
         {
@@ -887,7 +889,7 @@ impl Editor {
             self.places_rev = 0;
             self.list.remeasure();
         } else {
-            self.reestimate_note_heights();
+            self.invalidate_places_and_heights();
         }
         // The source view is cached: it takes the new size only when it draws.
         if let Some(src) = &self.modes.source {
@@ -923,7 +925,7 @@ impl Editor {
         }
         if self.last_show_breadcrumb != s.show_breadcrumb {
             self.last_show_breadcrumb = s.show_breadcrumb;
-            self.list.remeasure_items(0..1);
+            self.note_height_row(0, false);
         }
         if self.last_cjk_emphasis != s.cjk_emphasis {
             self.last_cjk_emphasis = s.cjk_emphasis;
@@ -939,7 +941,7 @@ impl Editor {
                 self.places_rev = 0;
                 self.list.remeasure();
             } else {
-                self.reestimate_note_heights();
+                self.invalidate_places_and_heights();
             }
         }
         cx.notify();
@@ -1004,6 +1006,7 @@ impl Editor {
         };
         let (lo, old_hi, new_hi) = (lo, (lo + span_old).min(old), (lo + span_new).min(new));
         self.finish_edited_doc(lo, old_hi, new_hi, cx);
+        self.note_edited_heights(lo, old_hi, new_hi);
         if let Some(pk) = self.note_peek().cloned() {
             let path = self.file.clone();
             pk.update(cx, |p, cx| p.schedule_live_refresh(&path, cx));
@@ -1084,6 +1087,7 @@ impl Editor {
         self.active = None;
         self.upstream = false;
         self.finish_edited_doc(lo, old_hi, new_hi, cx);
+        self.note_edited_heights(lo, old_hi, new_hi);
     }
 
     /// What an edit of blocks `lo..old_hi` replaced: `lo..old_hi` as they were
@@ -1177,6 +1181,7 @@ impl Editor {
         }
         // Keep `raw_block_open` aligned before sanitizing the caret or settling.
         self.blocks_edited(lo, old_hi, new_hi);
+        self.note_edited_heights(lo, old_hi, new_hi);
         self.picked_inline = false;
         self.marked = None;
         self.composition_before = None;
@@ -1323,7 +1328,7 @@ impl Editor {
                     u.start.at = map_offset(u.start.at, &ch);
                     u.end.at = map_offset(u.end.at, &ch);
                 }
-                self.remeasure_block_keeping_reading_line(k);
+                self.note_height_row(k, true);
                 self.active = None;
                 self.undo.sync_block(&self.doc, k, self.doc_rev);
             }
@@ -1439,7 +1444,7 @@ impl Editor {
                 u.start.at = map_offset(u.start.at, &ch);
                 u.end.at = map_offset(u.end.at, &ch);
             }
-            self.list.remeasure_items(k..k + 1);
+            self.note_height_row(k, false);
             self.active = None;
         }
         if any_closed {
@@ -1465,7 +1470,7 @@ impl Editor {
         self.opened = Some((self.caret.path.clone(), r));
         self.active = None;
         self.upstream = false;
-        self.list.remeasure_items(block..block + 1);
+        self.note_height_row(block, false);
         self.request_reveal();
         cx.notify();
         true
@@ -1491,7 +1496,7 @@ impl Editor {
         self.opened = Some((self.caret.path.clone(), r));
         self.active = None;
         self.upstream = false;
-        self.list.remeasure_items(block..block + 1);
+        self.note_height_row(block, false);
         self.request_reveal();
         cx.notify();
         true
@@ -2383,11 +2388,15 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
+        self.modes.height_dirty.clear_last_visible();
+        if let Some(owner_id) = self.modes.folds.owner_id() {
+            crate::diagram_view::clear_editor_host_widths(owner_id);
+        }
         if self.is_index_view() {
-            let hints = self.estimate_note_heights(0..self.doc.blocks.len());
+            let hints = self.estimate_doc_rows(0.0, 0.0, 0..self.doc.blocks.len(), None, None);
             crate::scrollbar::set_item_height_hints(&self.list, hints);
         } else {
-            self.reestimate_rows(None, false);
+            self.note_heights_all();
         }
         self.settle();
         self.on_find_doc_edited(cx);
@@ -2604,7 +2613,7 @@ impl Editor {
         }
         self.bump_rev_keep_redo();
         if !self.doc.blocks.is_empty() {
-            self.list.remeasure_items(0..1);
+            self.note_height_row(0, false);
         }
         self.on_find_doc_edited(cx);
         cx.notify();

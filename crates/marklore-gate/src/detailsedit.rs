@@ -115,7 +115,7 @@ impl Editor {
             );
         }
         // The fold motion anchors the summary row (fold_set_anchor), so no reading pin here.
-        self.reestimate_rows(Some(fold_path.block..fold_path.block + 1), false);
+        self.note_height_row(fold_path.block, false);
         cx.notify();
     }
 
@@ -133,7 +133,7 @@ impl Editor {
                     }
                 }
             }
-            self.remeasure_block_keeping_reading_line(p.block);
+            self.note_height_row(p.block, true);
         }
     }
 
@@ -247,7 +247,7 @@ impl Editor {
 
     pub(crate) fn set_raw_block_open(&mut self, path: Option<TextPath>) {
         if let Some(old) = self.raw_block_open() && old.block < self.list.item_count() {
-            self.list.remeasure_items(old.block..old.block + 1);
+            self.note_height_row(old.block, false);
         }
         let doc_rev = self.doc_rev();
         let ref_defs = std::sync::Arc::clone(self.doc.ref_defs_arc());
@@ -277,7 +277,7 @@ impl Editor {
         self.upstream = false;
         window.focus(&self.focus, cx);
         if path.block < self.list.item_count() {
-            self.list.remeasure_items(path.block..path.block + 1);
+            self.note_height_row(path.block, false);
         }
         self.request_reveal();
         cx.notify();
@@ -303,7 +303,7 @@ impl Editor {
         self.doc.set_open_raw_block(None);
         if let Some(open) = open {
             if open.block < self.list.item_count() {
-                self.list.remeasure_items(open.block..open.block + 1);
+                self.note_height_row(open.block, false);
             }
             self.close_footnote_source(&open);
         }
@@ -330,7 +330,7 @@ impl Editor {
             return false;
         };
         if old.block < self.list.item_count() {
-            self.list.remeasure_items(old.block..old.block + 1);
+            self.note_height_row(old.block, false);
         }
         let Some((lo, old_hi, delta)) = self.doc.reclassify_raw_block(&old) else {
             self.close_footnote_source(&old);
@@ -353,7 +353,7 @@ impl Editor {
             let new_span = (old_hi as isize - lo as isize + delta).max(0) as usize;
             self.list.splice(lo..old_hi.min(self.list.item_count()), new_span);
         } else if lo < self.list.item_count() {
-            self.list.remeasure_items(lo..lo + 1);
+            self.note_height_row(lo, false);
         }
         self.active = None;
         self.bump_rev();
@@ -562,7 +562,7 @@ impl Editor {
             self.caret = Caret { path: summary, at: 0 };
             self.active = None;
         }
-        self.remeasure_doc_block(raw_path.block);
+        self.note_height_row(raw_path.block, false);
         cx.notify();
     }
 

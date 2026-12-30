@@ -357,7 +357,7 @@ impl Editor {
             if uses_pop || *open != self.caret.path || !self.doc.is_math_display(open) {
                 let old = self.math_edit.open.take().unwrap();
                 self.drop_blank_math_lines(&old);
-                self.remeasure_block_keeping_reading_line(old.block);
+                self.note_height_row(old.block, true);
                 self.active = None;
             }
         }
@@ -373,7 +373,7 @@ impl Editor {
         {
             let b = self.caret.path.block;
             self.math_edit.open = Some(self.caret.path.clone());
-            self.remeasure_block_keeping_reading_line(b);
+            self.note_height_row(b, true);
             self.active = None;
         }
     }
@@ -404,7 +404,7 @@ impl Editor {
     pub(crate) fn close_math_as_it_is(&mut self) {
         self.math_edit.pressed = None;
         if let Some(old) = self.math_edit.open.take() {
-            self.remeasure_block_keeping_reading_line(old.block);
+            self.note_height_row(old.block, true);
             self.active = None;
         }
     }
@@ -438,7 +438,7 @@ impl Editor {
             return;
         };
         self.drop_blank_math_lines(&open);
-        self.remeasure_block_keeping_reading_line(open.block);
+        self.note_height_row(open.block, true);
         self.anchor = None;
         self.stored_marks = None;
         self.active = None;

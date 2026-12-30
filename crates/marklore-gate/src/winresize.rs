@@ -20,6 +20,10 @@ impl WindowResizeState {
         }
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub(crate) fn sync<S: 'static>(
         &mut self,
         vp_size: Size<Pixels>,

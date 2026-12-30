@@ -450,8 +450,15 @@ impl Editor {
             )
     }
 
+    pub(crate) fn is_diagram_open_for(&self, path: &TextPath, is_diagram: bool) -> bool {
+        is_diagram
+            && path.cell.is_none()
+            && self.editable
+            && self.drag_state().diagram_open.as_ref() == Some(path)
+    }
+
     pub(crate) fn is_diagram_open(&self, path: &TextPath) -> bool {
-        self.editable && self.drag_state().diagram_open.as_ref() == Some(path) && self.is_diagram_block(path)
+        self.is_diagram_open_for(path, self.is_diagram_block(path))
     }
 
     pub(crate) fn set_diagram_open(&mut self, path: Option<TextPath>) {
@@ -461,10 +468,10 @@ impl Editor {
         let old = self.drag_state_mut().diagram_open.take();
         self.drag_state_mut().diagram_open = path.clone();
         if let Some(prev) = old {
-            self.remeasure_block_keeping_reading_line(prev.block);
+            self.note_height_row(prev.block, true);
         }
         if let Some(next) = path {
-            self.remeasure_block_keeping_reading_line(next.block);
+            self.note_height_row(next.block, true);
         }
         self.active = None;
     }
@@ -507,7 +514,15 @@ impl Editor {
             && !e.anchor_before
             && !e.anchor_after;
         let path = open.then(|| self.caret.path.clone());
-        self.drag_state_mut().diagram_open = path;
+        let old = std::mem::replace(&mut self.drag_state_mut().diagram_open, path.clone());
+        if old != path {
+            if let Some(prev) = old {
+                self.note_height_row(prev.block, true);
+            }
+            if let Some(next) = path {
+                self.note_height_row(next.block, true);
+            }
+        }
     }
 
     pub(crate) fn close_open_block_editors(&mut self) {
@@ -1512,10 +1527,6 @@ impl Editor {
 
     pub(crate) fn effective_drag_viewport(&self) -> Bounds<Pixels> {
         compute_effective_drag_viewport(self.list.viewport_bounds(), self.toolbar_cover())
-    }
-
-    pub(crate) fn remeasure_block_keeping_reading_line(&mut self, ix: usize) {
-        self.reestimate_rows(Some(ix..ix + 1), true);
     }
 
     fn is_atomic_pin_path(&self, path: &TextPath) -> bool {

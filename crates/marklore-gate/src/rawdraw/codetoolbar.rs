@@ -87,6 +87,15 @@ pub(crate) struct CodeLook {
     pub diagram_owner: Option<crate::diagram_view::DiagramOwner>,
 }
 
+/// Resolved code card display state shared by drawing and height estimation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedCodeLook {
+    pub look: CodeLook,
+    pub fold_lines: Option<usize>,
+    pub is_collapsed: bool,
+    pub fold_frame: Option<crate::motion::FoldFrame>,
+}
+
 /// One decision shared by drawing and height estimation for code card display state.
 pub(crate) fn resolve_code_look(
     editable: bool,
@@ -99,16 +108,14 @@ pub(crate) fn resolve_code_look(
     viewport_h: Option<f32>,
     page_scale: f32,
     diagram_owner: Option<crate::diagram_view::DiagramOwner>,
-) -> (CodeLook, Option<usize>, bool) {
+) -> ResolvedCodeLook {
     let is_mermaid = crate::diagram::is_mermaid_info(params);
     let fold_lines = foldable_code_lines(editable, params, text);
     let is_collapsed = fold_lines.is_some() && !code_open;
-    let cut_h = fold_lines.and_then(|_| {
-        let moving = fold_frame.filter(|frame| frame.target_expanded != is_collapsed);
-        match moving {
-            Some(frame) => (!frame.need_measure || frame.target_expanded).then_some(frame.cur_h),
-            None => is_collapsed.then(|| folded_code_h(font_px)),
-        }
+    let active_frame = fold_lines.and_then(|_| fold_frame.filter(|frame| frame.target_expanded == !is_collapsed));
+    let cut_h = fold_lines.and_then(|_| match active_frame {
+        Some(frame) => (!frame.need_measure || frame.target_expanded).then_some(frame.cur_h),
+        None => is_collapsed.then(|| folded_code_h(font_px)),
     });
     let look = CodeLook {
         wrap: is_mermaid || code_wrap,
@@ -117,7 +124,12 @@ pub(crate) fn resolve_code_look(
         page_scale,
         diagram_owner,
     };
-    (look, fold_lines, is_collapsed)
+    ResolvedCodeLook {
+        look,
+        fold_lines,
+        is_collapsed,
+        fold_frame: active_frame,
+    }
 }
 
 impl CodeLook {
@@ -148,7 +160,7 @@ impl CodeLook {
             page_scale,
             None,
         )
-        .0
+        .look
     }
 }
 
@@ -1110,18 +1122,27 @@ impl RenderOnce for CodeCard {
         let is_diff = crate::highlight::canonical_lang(params_lang(&params)) == Some("Diff")
             && !flat.text.is_empty()
             && flat.text.len() <= 100_000;
-        let (look, fold_lines, is_collapsed) = resolve_code_look(
+        let fold_key = crate::motion::FoldKey::Code(path.clone());
+        let raw_fold_frame = ed_id.and_then(|eid| crate::motion::fold_state(eid, &fold_key));
+        let ResolvedCodeLook { look, fold_lines, is_collapsed, fold_frame } = resolve_code_look(
             editable,
             &params,
             &flat.text,
             code_open,
             wrap,
-            None,
+            raw_fold_frame,
             f32::from(style.size),
             None,
             style.page_scale,
             None,
         );
+        if let Some(eid) = ed_id
+            && raw_fold_frame.is_some()
+            && fold_frame.is_none()
+        {
+            crate::motion::fold_cancel(eid, &fold_key);
+        }
+        let fold_anim = ed_id.zip(fold_frame);
         let effective_wrap = look.wrap;
         let m = toolbar_metrics(style.page_scale);
         let p = crate::theme::palette();
@@ -1285,7 +1306,7 @@ impl RenderOnce for CodeCard {
                             e.set_code_wrapped(&path_wrap, !wrap);
                             crate::motion::fold_cancel(cx.entity_id(), &key);
                             crate::motion::fold_clear_open_height(cx.entity_id(), &key);
-                            e.reestimate_rows(Some(block_ix..block_ix + 1), true);
+                            e.note_height_row(block_ix, true);
                             cx.notify();
                         });
                     } else if let Some(pk) = peek_wrap.as_ref().and_then(gpui::WeakEntity::upgrade) {
@@ -1367,7 +1388,7 @@ impl RenderOnce for CodeCard {
                                 viewport_h,
                                 crate::motion::enabled(cx),
                             );
-                            e.reestimate_rows(Some(block_ix..block_ix + 1), false);
+                            e.note_height_row(block_ix, false);
                             cx.notify();
                         });
                     } else if let Some(pk) = peek_fold.as_ref().and_then(gpui::WeakEntity::upgrade) {
@@ -1412,18 +1433,7 @@ impl RenderOnce for CodeCard {
         let max_fold_h = folded_code_h(f32::from(style.size));
         let fold_fade_h = f32::from(style.size) * CODE_SIZE * FOLD_FADE_EM;
         let hscroll_key = format!("code:{ed_id:?}:{path:?}");
-        let fold_key = crate::motion::FoldKey::Code(path.clone());
         let code_style = crate::codeedit::readonly_code_style(&style);
-        let fold_anim = ed_id.and_then(|eid| {
-            crate::motion::fold_state(eid, &fold_key).and_then(|frame| {
-                if editable || fold_lines.is_none() || frame.target_expanded != !is_collapsed {
-                    crate::motion::fold_cancel(eid, &fold_key);
-                    None
-                } else {
-                    Some((eid, frame))
-                }
-            })
-        });
         let scroll_box = editor.as_ref().filter(|_| !effective_wrap).map(|ed| {
             (ed.read(cx).table_hits.clone(), path.clone(), hscroll.clone())
         });

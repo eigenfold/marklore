@@ -601,37 +601,19 @@ pub(crate) fn set_item_height_hints(
     list.set_item_height_hints(heights);
 }
 
-/// Drops the heights of a list whose rows all get another size, estimates included. The row at
-/// the top is measured before anything is drawn and stays scrolled by the same share of its height.
+/// Drops the heights of a list whose rows all get another size, estimates included,
+/// without splicing structure so scroll anchors, held places, and pending reveals stay intact.
 pub(crate) fn forget_heights(list: &ListState) {
-    list.remeasure();
-    let count = list.item_count();
-    let above = list.logical_scroll_top().item_ix.min(count);
-    // Replaced around the top row: a list keeps the estimates of the rows it remeasures.
-    if above > 0 {
-        list.splice(0..above, above);
-    }
-    if above + 1 < count {
-        list.splice(above + 1..count, count - above - 1);
-    }
+    list.remeasure_with_height_hints(std::iter::empty());
 }
 
-/// Replaces all row height estimates (including the top row) while keeping the top
-/// row's scroll anchor position.
+/// Replaces all row height estimates (including the top row) while keeping scroll
+/// anchors, held places, and pending reveals intact.
 pub(crate) fn replace_item_height_hints(list: &ListState, hints: Vec<Pixels>) {
-    let count = list.item_count();
-    if count == 0 {
+    if list.item_count() == 0 {
         return;
     }
-    let above = list.logical_scroll_top().item_ix.min(count);
-    let top_hint = hints.get(above).copied();
-    forget_heights(list);
-    set_item_height_hints(list, hints);
-    if let Some(h) = top_hint
-        && above < count
-    {
-        list.remeasure_item_as(above, h);
-    }
+    list.remeasure_with_height_hints(hints);
 }
 
 fn scroll_delta_from(
@@ -873,5 +855,46 @@ mod tests {
         let list = gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.0));
         sb.cancel(&list);
         assert!(sb.held.get().is_none());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn replace_item_height_hints_keeps_held_place_and_pending_reveal() {
+        use gpui::{Context, IntoElement, ListAlignment, ListState, Render, Styled, Window, div, list, size};
+
+        struct ListView {
+            list: ListState,
+        }
+
+        impl Render for ListView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.list.clone(), |_, _, _| div().w_full().h(px(30.0))).size_full()
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        let (view, vcx) = cx.add_window_view(|_, _| {
+            let state = super::with_item_height_hints(
+                ListState::new(40, ListAlignment::Top, px(0.0)),
+                vec![px(20.0); 40],
+            );
+            ListView { list: state }
+        });
+        vcx.simulate_resize(size(px(400.0), px(200.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let state = view.read_with(vcx, |v, _| v.list.clone());
+        vcx.update(|w, cx| {
+            state.hold_place_at(px(200.0));
+            state.scroll_to_reveal_measured_item(30);
+            super::replace_item_height_hints(&state, vec![px(30.0); 40]);
+            assert!(state.held_offset().is_some(), "replacing hints must keep held place");
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+        vcx.update(|_, _| {
+            assert!(state.held_offset().is_some(), "held place must survive draw after replacing hints");
+            assert!(state.bounds_for_item(30).is_some(), "pending reveal must survive replacing hints");
+        });
     }
 }

@@ -162,14 +162,21 @@ impl PreparedPreview {
         let lh_changed = (self.bundle.line_height - line_height).abs() > 1e-4;
         let width_changed = (self.bundle.col_w - col_w).abs() > 0.5;
         let style_changed = self.bundle.reading_style != reading_style;
-        if size_changed {
+        if size_changed || style_changed {
             let blocks: Vec<&Block> = self.bundle.doc.blocks.iter().map(|e| &e.block).collect();
             self.bundle.places = Arc::new(sections::places(&blocks, preview_px));
             self.bundle.preview_px = preview_px;
             self.initial_offset = initial_target_offset(&self.bundle.places, self.target_path.as_ref());
         }
+        let last_visible = preview_last_visible(
+            &self.bundle.doc,
+            &self.bundle.places,
+            &self.bundle.footnotes,
+            None,
+            false,
+        );
         if size_changed || lh_changed || width_changed || style_changed {
-            self.hints = preview_height_hints_with(
+            self.hints = preview_height_hints_for_rows(
                 &self.bundle.doc,
                 &self.bundle.places,
                 &self.bundle.footnotes,
@@ -182,6 +189,7 @@ impl PreparedPreview {
                 col_w,
                 viewport_h,
                 false,
+                last_visible,
                 0..self.bundle.doc.blocks.len(),
             );
             self.bundle.line_height = line_height;
@@ -189,28 +197,48 @@ impl PreparedPreview {
             self.bundle.viewport_h = viewport_h;
             self.bundle.reading_style = reading_style;
         } else {
+            let mut touched = Vec::new();
             for (ix, entry) in self.bundle.doc.blocks.iter().enumerate() {
-                let touched = sections::block_has_diagram(&entry.block)
-                    || self.details_folds.keys().any(|p| p.block == ix)
-                    || code_open.is_some_and(|s| s.iter().any(|p| p.block == ix))
-                    || code_unwrapped.is_some_and(|s| s.iter().any(|p| p.block == ix));
-                if touched && ix < self.hints.len() {
-                    let height = preview_height_hints_with(
-                        &self.bundle.doc,
-                        &self.bundle.places,
-                        &self.bundle.footnotes,
-                        None,
-                        Some(&self.details_folds),
-                        code_open,
-                        code_unwrapped,
-                        preview_px,
-                        line_height,
-                        col_w,
-                        viewport_h,
-                        false,
-                        ix..ix + 1,
-                    );
-                    self.hints.splice(ix..ix + 1, height);
+                if sections::block_has_diagram(&entry.block) {
+                    touched.push(ix);
+                }
+            }
+            for p in self.details_folds.keys() {
+                touched.push(p.block);
+            }
+            if let Some(s) = code_open {
+                for p in s {
+                    touched.push(p.block);
+                }
+            }
+            if let Some(s) = code_unwrapped {
+                for p in s {
+                    touched.push(p.block);
+                }
+            }
+            let len = self.hints.len().min(self.bundle.doc.blocks.len());
+            touched.retain(|&ix| ix < len);
+            touched.sort_unstable();
+            touched.dedup();
+            if !touched.is_empty() {
+                let heights = preview_height_hints_for_rows(
+                    &self.bundle.doc,
+                    &self.bundle.places,
+                    &self.bundle.footnotes,
+                    None,
+                    Some(&self.details_folds),
+                    code_open,
+                    code_unwrapped,
+                    preview_px,
+                    line_height,
+                    col_w,
+                    viewport_h,
+                    false,
+                    last_visible,
+                    touched.iter().copied(),
+                );
+                for (ix, h) in touched.into_iter().zip(heights) {
+                    self.hints[ix] = h;
                 }
             }
             self.bundle.viewport_h = viewport_h;
@@ -398,7 +426,22 @@ impl PreviewBundle {
     }
 }
 
-pub(super) fn preview_height_hints_with(
+pub(super) fn preview_last_visible(
+    doc: &Document,
+    places: &[Place],
+    footnotes: &FootnoteIndex,
+    folded: Option<(&crate::sectionfold::Sections, &HashSet<String>)>,
+    is_footnote_preview: bool,
+) -> Option<usize> {
+    sections::last_visible_row(doc.blocks.len(), |ix| {
+        let anchor = places.get(ix).is_some_and(|p| p.anchor);
+        let is_folded = folded.is_some_and(|(sec, set)| sec.hidden(ix, set));
+        let drawn_at_end = !is_footnote_preview && footnotes.is_def_block(ix);
+        sections::undrawn_row_height(anchor, is_folded, drawn_at_end, false).is_some()
+    })
+}
+
+pub(super) fn preview_height_hints_for_rows(
     doc: &Document,
     places: &[Place],
     footnotes: &FootnoteIndex,
@@ -411,16 +454,15 @@ pub(super) fn preview_height_hints_with(
     col_w: f32,
     viewport_h: f32,
     is_footnote_preview: bool,
-    rows: Range<usize>,
+    last_visible: Option<usize>,
+    rows: impl IntoIterator<Item = usize>,
 ) -> Vec<Pixels> {
-    let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+    let est = sections::EstimateStyle::current(preview_px, line_height);
     let is_undrawn = |ix: usize, anchor: bool| {
         let is_folded = folded.is_some_and(|(sec, set)| sec.hidden(ix, set));
         let drawn_at_end = !is_footnote_preview && footnotes.is_def_block(ix);
         sections::undrawn_row_height(anchor, is_folded, drawn_at_end, false)
     };
-    let last_visible =
-        (0..blocks.len()).rev().find(|&ix| is_undrawn(ix, places.get(ix).is_some_and(|p| p.anchor)).is_none());
     let code_look = |path: &TextPath, block: &marklore_core::codeblock::CodeBlock, _: Option<marklore_core::BlockId>| {
         crate::rawdraw::codetoolbar::CodeLook::for_preview(
             block,
@@ -437,46 +479,18 @@ pub(super) fn preview_height_hints_with(
     let view = sections::EstimateView {
         code_look: &code_look,
         details_folded: &folded_fn,
-        hide_footnote_defs: !is_footnote_preview,
+        hidden_footnotes: (!is_footnote_preview).then_some(footnotes),
     };
-    sections::estimate_block_heights(
-        &blocks,
+    sections::estimate_block_heights_by_index(
+        |ix| &doc.blocks[ix].block,
         places,
         rows,
-        preview_px,
-        line_height,
+        &est,
         |_, indent| (col_w - indent).max(crate::shell_style::layout::NOTE_MIN_COL_W),
         space::S4,
         |ix| if Some(ix) == last_visible { space::S4 } else { 0.0 },
         is_undrawn,
         &view,
-    )
-}
-
-pub(super) fn preview_height_hints(
-    doc: &Document,
-    places: &[Place],
-    footnotes: &FootnoteIndex,
-    folded: Option<(&crate::sectionfold::Sections, &HashSet<String>)>,
-    preview_px: f32,
-    line_height: f32,
-    col_w: f32,
-    is_footnote_preview: bool,
-) -> Vec<Pixels> {
-    preview_height_hints_with(
-        doc,
-        places,
-        footnotes,
-        folded,
-        None,
-        None,
-        None,
-        preview_px,
-        line_height,
-        col_w,
-        0.0,
-        is_footnote_preview,
-        0..doc.blocks.len(),
     )
 }
 
@@ -1031,15 +1045,22 @@ fn build_bundle_from_doc(
     sections.join_breaks(&doc, &footnotes, is_partial);
     let sections = Arc::new(sections);
     let hints_t = Instant::now();
-    let hints = Arc::new(preview_height_hints(
+    let last_visible = preview_last_visible(&doc, &places, &footnotes, None, false);
+    let hints = Arc::new(preview_height_hints_for_rows(
         &doc,
         &places,
         &footnotes,
         None,
+        None,
+        None,
+        None,
         preview_px,
         line_height,
         col_w,
+        0.0,
         false,
+        last_visible,
+        0..doc.blocks.len(),
     ));
     let hints_ms = hints_t.elapsed().as_secs_f64() * 1000.0;
     let bundle = PreviewBundle {

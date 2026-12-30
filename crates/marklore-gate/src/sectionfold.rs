@@ -580,7 +580,7 @@ impl Editor {
             let lo = r.start.min(count);
             let hi = r.end.min(count);
             if lo < hi {
-                self.list.remeasure_items(lo..hi);
+                self.note_height_range(lo..hi, false);
             }
         }
         if !ranges.is_empty() {
@@ -626,7 +626,7 @@ impl Editor {
             let lo = r.start.min(count);
             let hi = r.end.min(count);
             if lo < hi {
-                self.list.remeasure_items(lo..hi);
+                self.note_height_range(lo..hi, false);
             }
         }
         if self.is_index_view() {
@@ -778,10 +778,10 @@ impl Editor {
                 changed = true;
             }
         }
-        if remeasure_block && !sections_changed {
+        if remeasure_block {
             self.modes.folds.changed();
             self.forget_paint();
-            self.reestimate_rows(Some(path.block..path.block + 1), false);
+            self.note_height_row(path.block, false);
         }
         changed
     }
@@ -817,7 +817,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.mark_dirty();
         }
-        self.reestimate_rows(None, false);
+        self.note_heights_all();
     }
 
     fn section_open_height_hint(
@@ -917,7 +917,7 @@ impl Editor {
             }
             let count = self.list.item_count();
             if head_item < count {
-                self.list.remeasure_items(head_item..head_item + 1);
+                self.note_height_row(sec.head, false);
             }
         } else {
             let count = self.list.item_count();
@@ -927,7 +927,7 @@ impl Editor {
                 sec.end.min(count)
             };
             if sec.head < hi {
-                self.list.remeasure_items(sec.head..hi);
+                self.note_height_range(sec.head..hi, false);
             }
         }
         cx.notify();
@@ -993,8 +993,7 @@ impl Editor {
             motion::fold_set_anchor(owner, item_of(self, anchor_head));
             let mode_tag = self.modes.mode as u8;
             let before_rc = Rc::new(before.clone());
-            let mut min_head = self.list.item_count();
-            let mut max_end = 0usize;
+            let mut dirty_ranges: Vec<std::ops::Range<usize>> = Vec::new();
             for (s, target_expanded) in changed {
                 let sec = &map.list[s];
                 let mut inner_changed = false;
@@ -1005,7 +1004,6 @@ impl Editor {
                 }
                 self.modes.folds.clip_folded.remove(&sec.key);
                 let head_item = item_of(self, sec.head);
-                min_head = min_head.min(head_item);
                 let (clip_slots, open_h) = if target_expanded {
                     (Vec::new(), None)
                 } else if in_index {
@@ -1014,14 +1012,14 @@ impl Editor {
                 } else {
                     (Vec::new(), self.section_open_height_hint(map, s, before, viewport_h))
                 };
-                let (end_for_remeasure, settle_range) = if in_index {
-                    (head_item + 1, head_item..(head_item + 1))
+                let (dirty_range, settle_range) = if in_index {
+                    (sec.head..(sec.head + 1), head_item..(head_item + 1))
                 } else if target_expanded {
-                    (sec.head + 1, sec.head..sec.end)
+                    (sec.head..(sec.head + 1), sec.head..sec.end)
                 } else {
-                    (sec.end, sec.head..(sec.head + 1))
+                    (sec.head..sec.end, sec.head..(sec.head + 1))
                 };
-                max_end = max_end.max(end_for_remeasure);
+                dirty_ranges.push(dirty_range);
                 let animating = motion::fold_start(
                     owner,
                     self.doc_rev(),
@@ -1054,10 +1052,13 @@ impl Editor {
                 ix.section_fold_anchor = Some(anchor_head);
                 ix.mark_dirty();
             }
-            let count = self.list.item_count();
-            let hi = max_end.min(count);
-            if min_head < hi {
-                self.list.remeasure_items(min_head..hi);
+            let count = self.doc.blocks.len();
+            for range in dirty_ranges {
+                let lo = range.start.min(count);
+                let hi = range.end.min(count);
+                if lo < hi {
+                    self.note_height_range(lo..hi, false);
+                }
             }
         } else {
             motion::fold_finish_all(owner, false);
@@ -1227,6 +1228,7 @@ impl Editor {
             let mark_ed = this.clone();
             let mut marker_btn = div()
                 .id(("section-fold", s))
+                .debug_selector(move || format!("section-fold:{s}"))
                 .absolute()
                 .left(px(axis - HALF_HIT))
                 .top(px(node - HALF_HIT))
@@ -1343,17 +1345,13 @@ impl Editor {
         };
         let block_slots = self.block_slot_ranges().map(Rc::new);
         let head_px = [1u8, 2, 3, 4, 5, 6].map(|l| f32::from(self.style.heading(l).size));
-        let last_visible = if self.is_index_view() {
-            self.list.item_count().checked_sub(1)
-        } else {
-            (0..self.doc.blocks.len()).rev().find(|&j| !self.folded_away(j))
-        };
+        let last_visible = self.last_visible_row();
         let bottom_pad = if last_visible.is_some() {
-            px((self.viewport_h * 0.25).clamp(80.0, 200.0))
+            Self::bottom_pad_for_viewport(self.viewport_height(None))
         } else {
             px(0.0)
         };
-        let col_w = px(crate::settings::current().column_width_px(body_px));
+        let col_w = px(self.column_width_for_list(self.live_list_width(None)));
         let props = SectionRailProps {
             ed: this.clone(),
             list: self.list.clone(),
@@ -2365,9 +2363,9 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 .get(&self.key)
                 .map_or(&ed.modes.folds.folded, |rc| &**rc);
             let size = f32::from(ed.style.size);
-            let layout = ed.index_layout();
             let list_w = ed.live_list_width(Some(window));
-            let eff_col_w = px(ed.effective_column_width(list_w, layout.col_w));
+            let col_w = ed.column_width_for_list(list_w);
+            let eff_col_w = px(ed.effective_column_width(list_w, col_w));
             let clip_est = crate::sections::EstimateStyle::current(size, ed.style.line_height);
             let clip_code_look = |path: &TextPath, block: &marklore_core::codeblock::CodeBlock, id: Option<marklore_core::BlockId>| {
                 ed.code_look(path, block, id)
@@ -2375,7 +2373,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             let clip_view = crate::sections::EstimateView {
                 code_look: &clip_code_look,
                 details_folded: &crate::sections::default_details_folded,
-                hide_footnote_defs: ed.modes.is_read(),
+                hidden_footnotes: ed.modes.is_read().then_some(ed.footnotes.as_ref()),
             };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
             let budget_h = if self.frame.need_measure {
@@ -2392,7 +2390,9 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 if place.anchor || ed.footnotes.is_def_block(j) {
                     return None;
                 }
-                let block_w = px(ed.block_usable_width(j, list_w, f32::from(eff_col_w), place.indent));
+                let (body_w, reserve_right, _) =
+                    ed.block_width_and_badge_slot(j, list_w, f32::from(eff_col_w), place.indent);
+                let block_w = px(body_w);
                 let (decor, join) = render_clip_section_decor(
                     map,
                     &ed.places,
@@ -2423,6 +2423,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 if let Some(s) = head_sec {
                     block_el = section_heading(j, block_el, clip_folded.contains(&map.list[s].key));
                 }
+                let wrapped_el = ed.wrap_block_container(block_el, place.indent, reserve_right, None, None);
                 let nested_summary = head_sec.and_then(|s| {
                     let sec = &map.list[s];
                     clip_folded.contains(&sec.key).then(|| {
@@ -2446,9 +2447,8 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     .w_full()
                     .relative()
                     .pt(px(place.space_above))
-                    .pl(px(place.indent))
                     .children(decor)
-                    .child(block_el)
+                    .child(wrapped_el)
                     .children(nested_summary)
                     .children(place_break)
                     .into_any_element();
@@ -2683,7 +2683,7 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
     let viewport = ed.list.viewport_bounds();
     let vis = ed.list.laid_out_item_range();
     let body_px = f32::from(ed.style.size);
-    let col_w = px(crate::settings::current().column_width_px(body_px));
+    let col_w = px(ed.column_width_for_list(ed.live_list_width(None)));
     let (col_left, col_right) = compute_column_x(viewport, col_w, crate::shell_style::layout::NOTE_PAD_X);
     if viewport.size.height <= px(0.0) || vis.is_empty() || !ed.modes.is_read() {
         return (viewport, col_left, col_right, vis, Vec::new());
@@ -2692,13 +2692,9 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
     let hidden = ed.hidden_blocks();
     let block_slots = ed.block_slot_ranges();
     let head_px = [1u8, 2, 3, 4, 5, 6].map(|l| f32::from(ed.style.heading(l).size));
-    let last_visible = if ed.is_index_view() {
-        ed.list.item_count().checked_sub(1)
-    } else {
-        (0..ed.doc.blocks.len()).rev().find(|&j| !ed.folded_away(j))
-    };
+    let last_visible = ed.last_visible_row();
     let bottom_pad = if last_visible.is_some() {
-        px((ed.viewport_h * 0.25).clamp(80.0, 200.0))
+        Editor::bottom_pad_for_viewport(ed.viewport_height(None))
     } else {
         px(0.0)
     };

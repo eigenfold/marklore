@@ -100,7 +100,7 @@ pub(crate) fn set_inline_zoom(ed: &Entity<Editor>, path: &TextPath, zoom: Option
         return false;
     }
     ed.update(cx, |e, cx| {
-        e.remeasure_block_keeping_reading_line(path.block);
+        e.note_height_row(path.block, true);
         cx.notify();
     });
     true
@@ -155,7 +155,7 @@ pub(super) fn icon_button(
     id: impl Into<gpui::ElementId>,
     glyph: Icon,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     let p = crate::theme::palette();
     crate::icons::standard_hit_box(id)
         .bg(p.paper)
@@ -197,7 +197,9 @@ pub(super) fn diagram_card(
                     e.open_diagram_source(&at, window, cx);
                 }
             });
-        }).into_any_element()
+        })
+        .debug_selector(|| "diagram-code".to_string())
+        .into_any_element()
     });
     let expand = reduced.then(|| {
         let ed = this.clone();
@@ -345,21 +347,23 @@ pub(super) fn pending_frame(
     key: CompileKey,
     raw: Arc<str>,
     text: String,
-    known_size: Option<(f32, f32)>,
+    frame: (f32, f32),
     fit_inputs: FitInputs,
+    owner: Option<super::DiagramOwner>,
+    page_scale: f32,
     waiter: impl FnOnce(&Window) -> Waiter + 'static,
     target: Option<(EntityId, u64, TextPath)>,
 ) -> gpui::Div {
     let paper = crate::theme::palette().reading_paper;
     let theme = crate::theme::current();
-    let (fw, fh) = diagram::reserved_size(known_size, &text, fit_inputs.inner_w, fit_inputs.viewport_h, fit_inputs.font_px);
+    let (fw, fh) = frame;
     let placeholder = canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             record_paint_state(target.as_ref().map(|(e, r, p)| (*e, *r, p)), bounds, false, false, (0, 0), None, None);
             window.paint_quad(gpui::fill(bounds, paper));
             let waiter = waiter(window);
-            request_compile(key, raw, text, theme, fit_inputs, Some((fw, fh)), waiter, window, cx);
+            request_compile(key, raw, text, theme, fit_inputs, Some((fw, fh)), owner, page_scale, waiter, window, cx);
         },
     );
     div().relative().flex_none().w(px(fw)).h(px(fh)).bg(paper).overflow_hidden().child(placeholder.size_full())

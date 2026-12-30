@@ -227,11 +227,13 @@ gpui-fast crates goes with them.
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore): adds
   `ListState::remeasure_item_as`, which has one item measured again and takes
   it to be as tall as the caller says until then, without a walk over the
-  others, and `ListState::scroll_to_reveal_measured_item`, which leaves a reveal
-  to the next prepaint (`reveal_measured`), so that the item is placed from
-  measured heights. `resolve_pending_reveal` no longer moves the list when the
-  item is fully visible already, and places an item taller than the viewport at
-  its top.
+  others, `ListState::remeasure_with_height_hints`, which replaces all height
+  hints without splicing structure (preserving scroll anchors, `held`, and
+  `pending_reveal`), and `ListState::scroll_to_reveal_measured_item`, which
+  leaves a reveal to the next prepaint (`reveal_measured`), so that the item is
+  placed from measured heights. `resolve_pending_reveal` no longer moves the
+  list when the item is fully visible already, and places an item taller than
+  the viewport at its top.
 - `src/fast/layers/policy.rs`, `src/gpui.rs` (marklore, profiling only):
   thread-local counters of scroll-layer decisions and of why a container was
   drawn without its layer, exported as `scroll_layer_decisions` and

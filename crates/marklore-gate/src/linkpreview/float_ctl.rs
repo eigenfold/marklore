@@ -90,15 +90,6 @@ impl NotePeek {
         FloatRect::new(l, t, w, h)
     }
 
-    pub(super) fn remeasure_preserving_scroll(&self) {
-        if let Some(loaded) = &self.loaded {
-            let top = loaded.list.logical_scroll_top();
-            let (inner_w, viewport_h) = self.preview_card_metrics();
-            self.reestimate_loaded_for(inner_w, viewport_h);
-            loaded.list.scroll_to(top);
-        }
-    }
-
     pub(crate) fn toggle_pin(&mut self, window: Option<&Window>, cx: &mut Context<Self>) -> bool {
         if !self.visible {
             return false;
@@ -125,7 +116,6 @@ impl NotePeek {
                     snap_bottom: false,
                 });
             }
-            self.remeasure_preserving_scroll();
         } else {
             let cur = self.resolved_rect(vp, cx);
             self.pinned = false;
@@ -182,6 +172,7 @@ impl NotePeek {
             activated: true,
         });
         self.last_resize_remeasure = Some(Instant::now());
+        self.resize_flush_due.set(false);
         self.notify_card_view(cx);
     }
 
@@ -261,7 +252,7 @@ impl NotePeek {
                     });
                     if due {
                         self.last_resize_remeasure = Some(now);
-                        self.remeasure_preserving_scroll();
+                        self.resize_flush_due.set(true);
                     }
                 }
                 self.notify_card_view(cx);
@@ -271,13 +262,11 @@ impl NotePeek {
     }
 
     pub(crate) fn finish_drag(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.drag.take() else {
+        let Some(_drag) = self.drag.take() else {
             return false;
         };
-        if matches!(drag.kind, DragKind::Resize(_)) {
-            self.remeasure_preserving_scroll();
-        }
         self.last_resize_remeasure = None;
+        self.resize_flush_due.set(false);
         self.notify_card_view(cx);
         true
     }
@@ -311,7 +300,6 @@ impl NotePeek {
                 snap_bottom: false,
             });
         }
-        self.remeasure_preserving_scroll();
         self.notify_card_view(cx);
     }
 
@@ -349,7 +337,6 @@ impl NotePeek {
             snap_right,
             snap_bottom: false,
         });
-        self.remeasure_preserving_scroll();
         self.notify_card_view(cx);
     }
 
