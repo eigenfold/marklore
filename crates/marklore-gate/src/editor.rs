@@ -40,7 +40,7 @@ use savebase::SaveBaseline;
 #[cfg(test)]
 #[path = "editor_state_tests.rs"]
 pub(crate) mod state_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 #[path = "editor_raw_inner_tests.rs"]
 mod raw_inner_tests;
 
