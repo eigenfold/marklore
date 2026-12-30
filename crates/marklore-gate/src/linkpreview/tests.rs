@@ -1856,7 +1856,7 @@ mod suite {
             w.draw(cx).clear(cx);
         });
         vcx.run_until_parked();
-        vcx.update(|_, cx| {
+        vcx.update(|w, cx| {
             ed.update(cx, |ed, cx| {
                 let live = super::super::LivePreviewDoc::of(ed, false);
                 assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev()));
@@ -1867,8 +1867,14 @@ mod suite {
                 let next_size = ed.body_size + 1;
                 ed.take_body_size(next_size, cx);
                 let resized = super::super::LivePreviewDoc::of(ed, false);
+                assert!(resized.places.is_none(), "places of the old size are not handed on");
+            });
+            w.draw(cx).clear(cx);
+            ed.update(cx, |ed, _| {
+                let next_size = ed.body_size;
+                let resized = super::super::LivePreviewDoc::of(ed, false);
                 let blocks: Vec<&Block> = resized.doc.blocks.iter().map(|e| &e.block).collect();
-                let (px_after, places_after) = resized.places.expect("reestimated note carries new-size places");
+                let (px_after, places_after) = resized.places.expect("the next frame works the places out again");
                 assert_eq!(px_after, f32::from(next_size));
                 let gaps = |places: &[sections::Place]| places.iter().map(|p| p.space_above).collect::<Vec<_>>();
                 assert_eq!(gaps(&places_after), gaps(&sections::places(&blocks, px_after)));

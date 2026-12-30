@@ -2487,7 +2487,12 @@ impl Element for List {
         {
             state.fast_measure.live_resize_dirty = false;
             if !crate::fast::list_measure::defers_width_change(state) {
-                let keep_hints = last_item_width.is_none() || state.fast_measure.idle_on;
+                // marklore: with nothing measured at the old width the hints
+                // were just replaced for the new one, so they stay.
+                let summary = state.items.summary();
+                let keep_hints = last_item_width.is_none()
+                    || state.fast_measure.idle_on
+                    || summary.fast_unrendered.0 == summary.count;
                 let default_hint = crate::fast::list_height_hint::size_hint(state);
                 let new_items = SumTree::from_iter(
                     state.items.iter().map(|item| ListItem::Unmeasured {

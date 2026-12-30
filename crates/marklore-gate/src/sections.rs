@@ -1732,10 +1732,7 @@ mod tests {
         assert!((fn_h - crate::blockdraw::footnote_def_height("[^1]: Used footnote.", 16.0, 600.0)).abs() < 0.01);
         let unused_fn_def = &doc.blocks[2].block;
         let unused_h = super::block_height_hint_in(unused_fn_def, TextPath::top(2), &est, 600.0, &hidden_fns);
-        assert!(
-            (unused_h - crate::blockdraw::footnote_def_height("[^99]: Unused footnote.", 16.0, 600.0)).abs() < 0.01,
-            "unreferenced footnote def must stay visible when FootnoteIndex does not list it"
-        );
+        assert_eq!(unused_h, 0.0, "reading draws no definition in its place, referred to or not");
         let other = Block::raw("line1\nline2", RawKind::Other);
         let other_h = super::block_height_hint_in(&other, TextPath::top(0), &est, 600.0, &shown_fns);
         assert!((other_h - crate::rawdraw::raw_source_height("line1\nline2", 16.0, 1.7, 600.0)).abs() < 0.01);

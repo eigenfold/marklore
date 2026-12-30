@@ -229,7 +229,8 @@ gpui-fast crates goes with them.
   it to be as tall as the caller says until then, without a walk over the
   others, `ListState::remeasure_with_height_hints`, which replaces all height
   hints without splicing structure (preserving scroll anchors, `held`, and
-  `pending_reveal`), and `ListState::scroll_to_reveal_measured_item`, which
+  `pending_reveal`; a width change keeps hints when no item is measured yet),
+  and `ListState::scroll_to_reveal_measured_item`, which
   leaves a reveal to the next prepaint (`reveal_measured`), so that the item is
   placed from measured heights. `resolve_pending_reveal` no longer moves the
   list when the item is fully visible already, and places an item taller than
