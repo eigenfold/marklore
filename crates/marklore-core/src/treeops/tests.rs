@@ -1079,14 +1079,21 @@ mod suite {
         let rows = include_str!("../../tests/fixtures/rules/title-renames.tsv");
         for row in rows.lines().skip(1) {
             let fields: Vec<_> = row.split('\t').collect();
-            let [case, source, heading, typed, blocked, file, title, applied] = fields[..] else { panic!("{row}") };
+            let [case, source, heading, index_label, typed, index_state, blocked, file, title, applied] = fields[..] else { panic!("{row}") };
             let dir = std::env::temp_dir().join(format!("marklore-rename-effect-{case}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             let root = dir.join("kb");
             let copies = dir.join("copies");
             fs::create_dir_all(&root).unwrap();
-            fs::write(root.join(source), format!("# {heading}\n")).unwrap();
-            fs::write(root.join("_目录.md"), format!("- [{}]({source})\n", base_name(source))).unwrap();
+            let note = if heading == "-" { "text\n".to_string() } else { format!("# {heading}\n") };
+            fs::write(root.join(source), &note).unwrap();
+            let page = format!("- [{index_label}]({source})\n");
+            let index_path = root.join("_目录.md");
+            match index_state {
+                "invalid-utf8" => fs::write(&index_path, b"\xff\xfe").unwrap(),
+                "missing" => {}
+                _ => fs::write(&index_path, &page).unwrap(),
+            }
             fs::write(root.join("Linker.md"), format!("[link]({source})\n")).unwrap();
             if blocked != "-" {
                 // Backups stand under the name after the move.
@@ -1094,12 +1101,33 @@ mod suite {
                 let before = fs::read(&path).unwrap_or_else(|_| fs::read(root.join(source)).unwrap());
                 fs::create_dir_all(backups::backup_path(&copies, &path, &before)).unwrap();
             }
-            let drafts = HashMap::new();
+            let mut drafts = HashMap::new();
+            let is_draft = matches!(index_state, "draft-ok" | "draft-conflict");
+            if is_draft {
+                drafts.insert(path_key(&index_path.to_string_lossy()), format!("{page}- [Extra](Extra.md)\n"));
+            }
             let plan = test_plan_rename(&root, &root, source, typed, &drafts).unwrap();
             let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
-            assert_eq!(out.rename.unwrap().achieved(None), applied == "yes", "{case}");
-            assert_eq!(out.failed, (blocked != "-").then_some(blocked).into_iter().collect::<Vec<_>>());
-            assert_eq!(fs::read_to_string(root.join(file)).unwrap(), format!("# {title}\n"));
+            let effect = out.rename.unwrap();
+            let live_index = match index_state {
+                "draft-ok" => Some(out.draft_patches.iter().find(|p| p.path == index_path).unwrap().text.clone()),
+                "draft-conflict" => drafts.get(&path_key(&index_path.to_string_lossy())).cloned(),
+                _ => None,
+            };
+            assert_eq!(effect.achieved(None, live_index.as_deref(), true), applied == "yes", "{case}");
+            if case == "moved-missing-index" {
+                assert!(effect.achieved(None, None, false), "sidebar rename without index page");
+            }
+            if case == "entry-only-missing-index" {
+                assert!(!effect.achieved(None, None, false), "entry-only rename requires an index page");
+            }
+            if blocked != "-" {
+                assert_eq!(out.failed, vec![blocked], "{case}");
+            } else {
+                assert!(out.failed.is_empty(), "{case}");
+            }
+            let want_note = if title == "-" { "text\n".to_string() } else { format!("# {title}\n") };
+            assert_eq!(fs::read_to_string(root.join(file)).unwrap(), want_note, "{case}");
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -1125,7 +1153,7 @@ mod suite {
                 let plan = test_plan_rename(&root, &root, source, typed, &drafts).unwrap();
                 assert_eq!(plan.source, plan.target);
                 let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
-                assert_eq!(out.rename.unwrap().achieved(None), !blocked, "{source}");
+                assert_eq!(out.rename.unwrap().achieved(None, None, true), !blocked, "{source}");
                 let now = if blocked { page.clone() } else { page.replace("Old", typed) };
                 assert_eq!(fs::read_to_string(&index).unwrap(), now);
             }

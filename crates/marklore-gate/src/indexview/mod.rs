@@ -14,7 +14,7 @@ mod load;
 mod render;
 mod slots;
 mod title;
-pub(crate) use title::{RenameRequest, TitleEditState};
+pub(crate) use title::{RenameFollow, RenameRequest, TitleEditState};
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, feature = "shot"))]
@@ -2053,13 +2053,10 @@ impl Editor {
     }
 
     pub(crate) fn try_index_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.is_index_view() {
-            return false;
-        }
         if actions::cancel_index_inline_edits(self, true, window, cx) {
             return true;
         }
-        if self.index_view.as_mut().is_some_and(IndexViewState::close_relocate) {
+        if self.is_index_view() && self.index_view.as_mut().is_some_and(IndexViewState::close_relocate) {
             cx.notify();
             return true;
         }
@@ -2766,12 +2763,12 @@ impl Editor {
     }
 
     pub(crate) fn has_unfinished_index_title(&self) -> bool {
-        self.title_edit().is_some_and(TitleEditState::has_change)
+        self.unfinished_index_title().is_some()
     }
 
     /// Typed on the page and not handed in yet. A frozen title belongs to its rename.
     pub(crate) fn has_pending_index_input(&self) -> bool {
-        self.title_edit().is_some_and(|f| !f.renaming() && f.has_change())
+        matches!(self.unfinished_index_title(), Some(s) if s != UnfinishedTitle::Renaming)
             || self.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some())
     }
 
@@ -2784,10 +2781,11 @@ impl Editor {
         request: &RenameRequest,
         committed: bool,
         focus_field: bool,
+        follow: Option<RenameFollow<'_>>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        actions::settle_index_rename(self, request, committed, focus_field, window, cx)
+        actions::settle_index_rename(self, request, committed, focus_field, follow, window, cx)
     }
 
     /// The title being typed whose entry is not in the list, for the place above the list.

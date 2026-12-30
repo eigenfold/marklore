@@ -7,6 +7,13 @@ use crate::indexrow::RowKind;
 #[derive(Clone, Debug)]
 pub(crate) struct RenameRequest(Rc<()>);
 
+#[derive(Clone, Copy)]
+pub(crate) struct RenameFollow<'a> {
+    pub(crate) old_name: &'a str,
+    pub(crate) new_name: &'a str,
+    pub(crate) entry_title: Option<&'a str>,
+}
+
 enum Phase {
     Editing,
     Renaming(RenameRequest),
@@ -65,6 +72,7 @@ impl TitleEditState {
     #[cfg(test)]
     pub(super) fn current_entry(&self) -> Option<usize> { self.row.as_ref().map(|_| self.last.index) }
     pub(super) fn is_in_row(&self, id: &str) -> bool { self.row.as_deref() == Some(id) }
+    pub(super) fn row_id(&self) -> Option<&str> { self.row.as_deref() }
 
     pub(crate) fn renaming(&self) -> bool { matches!(self.phase, Phase::Renaming(_)) }
 
@@ -98,7 +106,7 @@ impl TitleEditState {
         (Some(&next) != self.first.as_ref()).then_some(next)
     }
 
-    pub(crate) fn has_change(&self) -> bool {
+    fn has_change(&self) -> bool {
         self.renaming() || self.next().is_some()
     }
 
@@ -140,6 +148,23 @@ impl TitleEditState {
             Some(slots::own_row_id(now.entries[index].line))
         });
         self.listed() || self.has_change()
+    }
+
+    pub(crate) fn follow_rename(&mut self, now: &Rc<IndexScan>, rename: &RenameFollow<'_>) {
+        let index = self.place_in(now).or_else(|| {
+            index_list::same_entry_after_rename(
+                &self.last.scan,
+                self.last.index,
+                now,
+                rename.old_name,
+                rename.new_name,
+                rename.entry_title,
+            )
+        });
+        self.row = index.map(|index| {
+            self.last = Place { scan: now.clone(), index };
+            slots::own_row_id(now.entries[index].line)
+        });
     }
 
     pub(super) fn submission(&self, ed: &Editor) -> Submission {

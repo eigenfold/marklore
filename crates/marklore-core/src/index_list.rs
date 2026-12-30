@@ -1378,6 +1378,50 @@ pub fn same_entry(before: &IndexScan, i: usize, now: &IndexScan) -> Option<usize
     only(now, parent)
 }
 
+/// Where entry `i` of `before` stands in `now` after a rename of `old_name`
+/// to `new_name` (and optional `new_title`) in the same folder.
+pub fn same_entry_after_rename(
+    before: &IndexScan,
+    i: usize,
+    now: &IndexScan,
+    old_name: &str,
+    new_name: &str,
+    new_title: Option<&str>,
+) -> Option<usize> {
+    let entry = before.entries.get(i)?;
+    if entry.name.as_deref()?.to_lowercase() != old_name.to_lowercase() {
+        return None;
+    }
+    let parent = match entry.parent {
+        Some(p) => Some(same_entry(before, p, now)?),
+        None => None,
+    };
+    let orig_heading = heading_path(before, i);
+    let want_title = new_title.and_then(writable_title);
+    let want_lower = new_name.to_lowercase();
+    let matches_renamed = |e: &IndexListEntry| {
+        e.parent == parent
+            && heading_path(now, e.index) == orig_heading
+            && e.name.as_deref().is_some_and(|n| {
+                n == new_name || (old_name == new_name && n.to_lowercase() == want_lower)
+            })
+            && (want_title.as_deref().is_none_or(|t| e.title == t) || e.title == entry.title)
+    };
+    let mut fitting = now.entries.iter().filter(|e| matches_renamed(e));
+    if let Some(first) = fitting.next()
+        && fitting.next().is_none()
+    {
+        return Some(first.index);
+    }
+    if before.lines.len() == now.lines.len()
+        && before.entries.len() == now.entries.len()
+        && now.entries.get(i).is_some_and(|e| e.line == entry.line && matches_renamed(e))
+    {
+        return Some(i);
+    }
+    None
+}
+
 pub fn last_under(scan: &IndexScan, i: usize) -> usize {
     let entry = &scan.entries[i];
     if let Some(&last) = entry.children.last() {
@@ -3249,6 +3293,35 @@ mod tests {
         // Renaming the heading above makes the match uncertain.
         let renamed_h = scan_index(&format!("## 丙\n- [X](https://x) 甲的说明\n\n{sec_b}"));
         assert_eq!(same_entry(&before, 0, &renamed_h), None);
+    }
+
+    #[test]
+    fn same_entry_after_rename_follows_renamed_entry_and_rejects_vanished() {
+        let before = scan_index("- [Alpha](Alpha.md)\n- [Other](Other.md)\n");
+        let moved = scan_index("- [Beta](Beta.md)\n- [Other](Other.md)\n");
+        assert_eq!(
+            same_entry_after_rename(&before, 0, &moved, "Alpha.md", "Beta.md", Some("Beta")),
+            Some(0)
+        );
+        // Shifted lines above still follow the renamed entry.
+        let shifted = scan_index("- [Top](Top.md)\n- [Beta](Beta.md)\n- [Other](Other.md)\n");
+        assert_eq!(
+            same_entry_after_rename(&before, 0, &shifted, "Alpha.md", "Beta.md", Some("Beta")),
+            Some(1)
+        );
+        // Same-file retitled (e.g. note without heading or folder).
+        let retitled_before = scan_index("- [Old](New.md)\n");
+        let retitled_now = scan_index("- [New](New.md)\n");
+        assert_eq!(
+            same_entry_after_rename(&retitled_before, 0, &retitled_now, "New.md", "New.md", Some("New")),
+            Some(0)
+        );
+        // Vanished entry returns None.
+        let gone = scan_index("- [Other](Other.md)\n");
+        assert_eq!(
+            same_entry_after_rename(&before, 0, &gone, "Alpha.md", "Beta.md", Some("Beta")),
+            None
+        );
     }
 
     #[test]

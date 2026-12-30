@@ -3900,14 +3900,14 @@ mod suite {
             let e = ed.read(cx);
             assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
             assert!(e.ctx_menu.is_some());
-            assert_eq!(e.file_text(), text);
+            assert_eq!(e.note_text(), text);
         });
         vcx.simulate_mouse_up(beta_drop, MouseButton::Right, Modifiers::default());
         vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
         vcx.update(|w, cx| {
             ed.update(cx, |e, cx| {
-                assert_eq!(e.file_text(), text);
+                assert_eq!(e.note_text(), text);
                 e.close_ctx_menu(false, w, cx);
             });
         });
@@ -3924,12 +3924,12 @@ mod suite {
             let e = ed.read(cx);
             assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
             assert!(e.ctx_menu.is_none());
-            assert_eq!(e.file_text(), text);
+            assert_eq!(e.note_text(), text);
         });
         vcx.simulate_mouse_up(beta_drop, MouseButton::Middle, Modifiers::default());
         vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
-        vcx.update(|_, cx| assert_eq!(ed.read(cx).file_text(), text));
+        vcx.update(|_, cx| assert_eq!(ed.read(cx).note_text(), text));
 
         // 3. Control: an uninterrupted left drag drops Alpha after Beta.
         vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
@@ -3937,7 +3937,7 @@ mod suite {
         vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
         vcx.update(|_, cx| {
-            assert_ne!(ed.read(cx).file_text(), text);
+            assert_ne!(ed.read(cx).note_text(), text);
         });
     }
 

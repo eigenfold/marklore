@@ -313,8 +313,9 @@ pub(crate) fn reload_clean_editor(
     text: &str,
     cx: &mut Context<crate::editor::Editor>,
 ) -> bool {
-    if ed.file.as_path() != expected_path || ed.open_page_draft().is_some() || crate::extsync::editor_dirty_for_sync(ed, cx)
-        || expected_text.is_some_and(|expected| ed.file_text() != expected)
+    if ed.file.as_path() != expected_path
+        || !ed.may_replace_from_outside(cx)
+        || expected_text.is_some_and(|expected| ed.written_text() != expected)
     {
         return false;
     }
@@ -352,7 +353,7 @@ pub(super) fn take_repaired_text(
     if ed.reload_external_text(text, cx) {
         return (true, 0);
     }
-    if ed.has_active_input(cx) || !ed.has_changes() {
+    if ed.blocks_tree_patch(cx) || ed.open_page_draft().is_none() {
         return (false, 1);
     }
     let patch = treeops::DraftPatch::from_texts(path.to_path_buf(), before, text.to_owned());
@@ -431,8 +432,8 @@ pub(super) fn apply_tree_index_rewrite(
         // The watcher may be behind or ahead of this edit. Only a fresh
         // read can tell which text a still-clean tab should take.
         let e = ed.read(cx);
-        if !crate::extsync::editor_dirty_for_sync(e, cx) && e.open_page_draft().is_none() {
-            reread_rewritten_editor(&mut shell.disk, id, tab.path.clone(), e.file_text(), cx);
+        if e.may_replace_from_outside(cx) {
+            reread_rewritten_editor(&mut shell.disk, id, tab.path.clone(), e.written_text(), cx);
         }
     }
     if lazy_heading { cx.notify(); }
@@ -1123,14 +1124,14 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let moved = !outcome.moves.is_empty();
     let effect = outcome.rename.clone().expect("rename outcome");
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
-    let live = if matches!(effect, treeops::RenameEffect::DraftTitle(_)) {
-        let target = treeops::path_key(&target_path.to_string_lossy());
-        this_shell.tabs.iter().find(|t| treeops::path_key(&t.path.to_string_lossy()) == target)
+    let live_for = |path: Option<&Path>| {
+        let key = treeops::path_key(&path?.to_string_lossy());
+        this_shell.tabs.iter().find(|t| treeops::path_key(&t.path.to_string_lossy()) == key)
             .and_then(|t| t.in_memory_text(cx))
-    } else {
-        None
     };
-    let achieved = effect.achieved(live.as_deref());
+    let live_note = live_for(effect.draft_note_path());
+    let live_index = live_for(effect.draft_index_path());
+    let achieved = effect.achieved(live_note.as_deref(), live_index.as_deref(), origin.is_some());
     let recorded_move = applied.recorded_move;
     let move_id = this_shell.tree_queue.last_move_id();
     let (patched, conflicts) = (applied.patched_count, applied.skipped_conflicts);
@@ -1143,7 +1144,12 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                 tree.reveal(&target_path, cx);
             }
             if let Some(orig) = origin.as_ref().filter(|_| !achieved) {
-                this_shell.fail_index_rename(orig.clone(), None, window, cx);
+                let follow = crate::indexview::RenameFollow {
+                    old_name: &plan.old_name,
+                    new_name: &plan.new_name,
+                    entry_title: plan.entry_title.as_deref(),
+                };
+                this_shell.fail_index_rename(orig.clone(), None, Some(follow), window, cx);
             }
             if let Some(orig) = origin.filter(|_| achieved) {
                 this_shell.clear_queued_index_title(&orig, cx);
@@ -1505,7 +1511,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 .filter(|_| !moved.trashed(&source)) else {
                 let why = t("未能确认文件所在笔记库，未改名");
                 if let Some(orig) = origin {
-                    this_shell.fail_index_rename(orig, Some(why), window, cx);
+                    this_shell.fail_index_rename(orig, Some(why), None, window, cx);
                 } else {
                     this_shell.show_toast(why, false, cx);
                 }
@@ -1567,7 +1573,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 }
                                 shell.open_rename_ask_links(plan, shown, origin, window, cx);
                             } else if let Some(orig) = origin {
-                                shell.fail_index_rename(orig, Some(t("当前有其他弹窗，未能确认改名")), window, cx);
+                                shell.fail_index_rename(orig, Some(t("当前有其他弹窗，未能确认改名")), None, window, cx);
                             }
                         }
                         Ok(PlanOrCommit::LinksChanged(fresh)) => {
@@ -1575,7 +1581,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 shell.show_toast(t("引用链接已变化，请重新确认"), false, cx);
                                 shell.open_rename_ask_links(fresh, shown, origin, window, cx);
                             } else if let Some(orig) = origin {
-                                shell.fail_index_rename(orig, Some(t("引用链接已变化，未能完成改名")), window, cx);
+                                shell.fail_index_rename(orig, Some(t("引用链接已变化，未能完成改名")), None, window, cx);
                             }
                         }
                         Ok(PlanOrCommit::Committed(plan, outcome, reloads, ai_err)) => {
@@ -1597,7 +1603,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => {
                             show_batch_error(shell, e, window, cx);
                             if let Some(orig) = origin {
-                                shell.fail_index_rename(orig, None, window, cx);
+                                shell.fail_index_rename(orig, None, None, window, cx);
                             }
                         }
                     }
@@ -1611,7 +1617,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
         TreeOpJob::CommitRename { plan, update_links, origin, shown } => {
             let Some(root) = this_shell.tree_root_for(&plan.source).map(Path::to_owned) else {
                 if let Some(orig) = origin {
-                    this_shell.fail_index_rename(orig, Some(t("未能确认文件所在笔记库，未改名")), window, cx);
+                    this_shell.fail_index_rename(orig, Some(t("未能确认文件所在笔记库，未改名")), None, window, cx);
                 }
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
@@ -1651,7 +1657,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 shell.show_toast(t("引用链接已变化，请重新确认"), false, cx);
                                 shell.open_rename_ask_links(fresh, shown, origin, window, cx);
                             } else if let Some(orig) = origin {
-                                shell.fail_index_rename(orig, Some(t("引用链接已变化，未能完成改名")), window, cx);
+                                shell.fail_index_rename(orig, Some(t("引用链接已变化，未能完成改名")), None, window, cx);
                             } else {
                                 shell.show_toast(t("引用链接已变化，请重新确认"), false, cx);
                                 cx.notify();
@@ -1676,7 +1682,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => {
                             show_batch_error(shell, e, window, cx);
                             if let Some(orig) = origin {
-                                shell.fail_index_rename(orig, None, window, cx);
+                                shell.fail_index_rename(orig, None, None, window, cx);
                             }
                         }
                     }

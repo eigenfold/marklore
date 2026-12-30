@@ -37,6 +37,8 @@ use crate::find::SearchEvent;
 use crate::shell::Shell;
 
 pub(crate) use reports::{AppliedOutcome, SaveOutcome, SaveReport, save_report_outcome};
+#[cfg(test)]
+pub(crate) use tests::tree_write_test_guard;
 pub(crate) use queue::{
     AiEditApply, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten,
     PendingDraftUndoUpdate, SaveAfter, ShellApply, TreeOpJob, TreeWriteQueue,
@@ -1512,7 +1514,7 @@ impl Shell {
             self.sync_dialog_modal_flag(false, window, cx);
             let answering = matches!(dlg, TreeDialog::AskLinks { .. });
             if let TreeDialog::AskLinks { pending: PendingLinkOp::Rename(_, Some(orig)), .. } = dlg {
-                self.fail_index_rename(orig, Some(t("已取消改名")), window, cx);
+                self.fail_index_rename(orig, Some(t("已取消改名")), None, window, cx);
             } else {
                 self.restore_focus_origin(window, cx);
             }
@@ -2672,7 +2674,7 @@ impl Shell {
                                 skipped_conflicts += 1;
                             }
                         } else {
-                            let expected = ed_ent.read(cx).file_text();
+                            let expected = ed_ent.read(cx).written_text();
                             queue::reread_rewritten_editor(&mut self.disk, ed_id, tab.path.clone(), expected, cx);
                         }
                     }
@@ -2687,7 +2689,7 @@ impl Shell {
                     }
                     queue::RewrittenOpenNoteAction::PatchAndMarkSavedExternal => {
                         if let Some((p, before_t, after_t)) = rewrite {
-                            let live_before = ed_ent.read(cx).file_text();
+                            let live_before = ed_ent.read(cx).page_text();
                             let patch = treeops::DraftPatch::from_texts(p.clone(), before_t.to_string(), after_t.to_string());
                             let applied = ed_ent.update(cx, |ed, cx| {
                                 let applied = ed.apply_draft_patch(&patch, cx);

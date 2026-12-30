@@ -2098,7 +2098,7 @@ impl Shell {
         self.has_shell_modal(cx)
             || self.editor().is_some_and(|ed| {
                 let e = ed.read(cx);
-                e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some()
+                e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some() || e.toolbar.form.is_some()
             })
     }
 

@@ -1091,7 +1091,7 @@ pub(crate) mod suite {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn tree_write_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn tree_write_test_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1309,12 +1309,12 @@ pub(crate) mod suite {
             let ed = reload_test_editor(path.clone(), stale, cx);
             s.insert_tab(path, ed.clone(), false, cx);
             apply_tree_index_rewrite(s, &index, text, &twins, cx);
-            assert_eq!(ed.read(cx).file_text(), stale);
+            assert_eq!(ed.read(cx).note_text(), stale);
             ed
         }).unwrap();
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(ed.read(cx).file_text(), written);
+            assert_eq!(ed.read(cx).note_text(), written);
             assert_eq!(ed.read(cx).saved_text(), &written);
         });
         drop(cx);
@@ -1368,7 +1368,7 @@ pub(crate) mod suite {
         cx.executor().advance_clock(crate::shell_style::motion::FAST);
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(ed.read(cx).file_text(), written2);
+            assert_eq!(ed.read(cx).note_text(), written2);
             assert_eq!(ed.read(cx).saved_text(), &written2);
         });
 
@@ -1390,7 +1390,7 @@ pub(crate) mod suite {
         cx.executor().advance_clock(crate::shell_style::motion::FAST);
         cx.run_until_parked();
         cx.update(|cx| {
-            assert_eq!(ed.read(cx).file_text(), user_edit);
+            assert_eq!(ed.read(cx).note_text(), user_edit);
             assert!(ed.read(cx).has_changes());
         });
         drop(cx);
@@ -1427,7 +1427,7 @@ pub(crate) mod suite {
                 crate::extsync::Conflict { disk: before.to_string(), hidden: false },
             );
             apply_tree_index_rewrite(s, &index, text, &twins, cx);
-            assert_eq!(ed.read(cx).file_text(), written);
+            assert_eq!(ed.read(cx).note_text(), written);
             assert!(!s.disk.conflicts.contains_key(&id));
         }).unwrap();
         drop(cx);
@@ -1447,7 +1447,7 @@ pub(crate) mod suite {
                 ed.apply_document_text(newer.to_owned(), false, cx);
                 assert!(!ed.has_changes());
                 assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
-                assert_eq!(ed.file_text(), newer);
+                assert_eq!(ed.note_text(), newer);
                 assert_eq!(ed.saved_text().as_str(), newer);
             });
         });
@@ -1465,7 +1465,7 @@ pub(crate) mod suite {
                 ed.reload_external_text("a [T](new.md)\n", cx);
                 assert_eq!(ed.marked, Some(0..1));
                 assert_eq!(ed.saved_text().as_str(), before);
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
             });
         });
     }
@@ -1479,7 +1479,7 @@ pub(crate) mod suite {
             let ed = reload_test_editor(path.clone(), before, cx);
             ed.update(cx, |ed, cx| {
                 assert_eq!(take_repaired_text(ed, &path, Some(before.into()), repaired, cx), (true, 0));
-                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert_eq!((ed.saved_text().as_str(), ed.note_text().as_str()), (repaired, repaired));
                 assert_eq!(ed.undo.past.len(), 1);
             });
 
@@ -1488,7 +1488,7 @@ pub(crate) mod suite {
             let ed = reload_test_editor(path.clone(), before, cx);
             ed.update(cx, |ed, cx| {
                 assert_eq!(take_repaired_text(ed, &path, Some(other.into()), repaired, cx), (true, 0));
-                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert_eq!((ed.saved_text().as_str(), ed.note_text().as_str()), (repaired, repaired));
                 assert!(ed.undo.past.is_empty(), "undo must not bring back text without the added line");
                 assert!(!ed.has_changes());
             });
@@ -1540,7 +1540,7 @@ pub(crate) mod suite {
             assert_eq!(toast.move_id, Some(s.tree_queue.last_move_id()));
             assert_eq!(toast.message, warning);
             assert_eq!(ed.read(cx).status, warning);
-            assert_eq!(ed.read(cx).file_text(), before);
+            assert_eq!(ed.read(cx).note_text(), before);
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1566,7 +1566,7 @@ pub(crate) mod suite {
                     ed.marked = Some(0..1);
                     assert_eq!(take_repaired_text(ed, &path, Some(read_from.into()), repaired, cx), (false, 1));
                     assert_eq!(ed.marked, Some(0..1));
-                    assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (before, before));
+                    assert_eq!((ed.saved_text().as_str(), ed.note_text().as_str()), (before, before));
                 });
             }
         });
@@ -1597,7 +1597,7 @@ pub(crate) mod suite {
         let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
             &dir, scope, &plan, true, &drafts, &backups, None,
         ).unwrap() else { panic!("unchanged plan") };
-        assert_eq!(outcome.rename, Some(treeops::RenameEffect::Failed));
+        assert!(!outcome.rename.as_ref().unwrap().achieved(None, None, false));
         assert_eq!(outcome.failed, ["New.md"]);
         assert!(outcome.undo.is_none());
 
@@ -1697,7 +1697,7 @@ pub(crate) mod suite {
                 assert_ne!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&earlier));
                 let deferred = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(),
                     None, kind, None, None, window, cx);
-                assert_eq!(ed.read(cx).file_text(), draft);
+                assert_eq!(ed.read(cx).note_text(), draft);
                 assert!(s.toast_gen > generation);
                 let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
                 let conflict = t_plural(
@@ -1781,7 +1781,7 @@ pub(crate) mod suite {
             assert_eq!(applied.skipped_conflicts > 0, open);
             if let Some(ed) = ed {
                 assert!(s.disk.draft_over_cap.contains(&ed.entity_id()));
-                assert_eq!(ed.read(cx).file_text(), draft);
+                assert_eq!(ed.read(cx).note_text(), draft);
             }
             let batch = match applied.deferred_undo {
                 Some((undo, _, updates)) => {
@@ -1988,7 +1988,7 @@ pub(crate) mod suite {
                 let _ = apply_rename_committed(s, &plan, outcome, OutcomeReloads::new(), None,
                     RenameSuccessKind::TreeOrIndex { affected_len: plan.affected.len(), update_links: true },
                     None, None, window, cx);
-                assert_eq!(ed.read(cx).file_text(), format!("# New\n\n{expected_body}\n"));
+                assert_eq!(ed.read(cx).note_text(), format!("# New\n\n{expected_body}\n"));
                 let expected = if links == 0 {
                     tf!("已改名为“{to_display}”", to_display => "New")
                 } else {
@@ -2024,7 +2024,7 @@ pub(crate) mod suite {
                 let applied = ed.apply_draft_patch(&patch, cx);
                 assert!(applied.skipped_conflicts > 0);
                 assert_eq!(ed.marked, Some(0..1));
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
             });
         });
     }
@@ -2042,10 +2042,10 @@ pub(crate) mod suite {
                 // typed input that a reload would drop.
                 ed.prop_card.editing = Some(crate::propcard::PropEdit::First);
                 assert!(!ed.has_changes());
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
                 assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
                 assert_eq!(ed.saved_text().as_str(), before);
-                assert_eq!(ed.file_text(), before);
+                assert_eq!(ed.note_text(), before);
             });
         });
     }
@@ -2099,7 +2099,7 @@ pub(crate) mod suite {
             ed.update(cx, |ed, cx| {
                 ed.set_file_path(new_path, cx);
                 assert!(reload_clean_editor(ed, path, Some(before), after, cx));
-                assert_eq!(ed.file_text(), "# Note\n\n[Target](../../Target.md)\n");
+                assert_eq!(ed.note_text(), "# Note\n\n[Target](../../Target.md)\n");
                 assert!(!ed.has_changes());
             });
         });
@@ -3903,9 +3903,9 @@ pub(crate) mod suite {
                 let t_ix = s.tabs.iter().position(|t| t.id == target_tid).unwrap();
                 let o_ix = s.tabs.iter().position(|t| t.id == other_tid).unwrap();
                 let i_ix = s.tabs.iter().position(|t| t.id == inside_tid).unwrap();
-                assert!(s.tabs[t_ix].editor().unwrap().read(cx).file_text().contains("unsaved edit"));
-                assert!(s.tabs[o_ix].editor().unwrap().read(cx).file_text().contains("unsaved note"));
-                assert!(s.tabs[i_ix].editor().unwrap().read(cx).file_text().contains("../../other.md"));
+                assert!(s.tabs[t_ix].editor().unwrap().read(cx).note_text().contains("unsaved edit"));
+                assert!(s.tabs[o_ix].editor().unwrap().read(cx).note_text().contains("unsaved note"));
+                assert!(s.tabs[i_ix].editor().unwrap().read(cx).note_text().contains("../../other.md"));
             })
             .unwrap();
 
@@ -3973,7 +3973,7 @@ pub(crate) mod suite {
                 // Typed during the move: the text stays open, the unchanged note closes.
                 s.close_trashed_tabs(&folder, &no_twins(), w, cx);
                 assert_eq!(open(s), [kept.clone()]);
-                assert!(s.editor().unwrap().read(cx).file_text().contains("edited"));
+                assert!(s.editor().unwrap().read(cx).note_text().contains("edited"));
                 // The start page before the only note goes with it.
                 s.remove(0, w, cx);
                 s.open_paths(vec![closed.clone()], w, cx);
@@ -4108,7 +4108,7 @@ pub(crate) mod suite {
                 assert!(s.pending.is_some());
                 s.answer(crate::shell::Choice::Discard, w, cx);
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
                 assert!(s.accepting_input());
 
                 // Tabs swap positions while the question is open.
@@ -4121,7 +4121,7 @@ pub(crate) mod suite {
                 s.tabs.swap(0, 1);
                 s.answer(crate::shell::Choice::Discard, w, cx);
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
                 assert!(s.accepting_input());
 
                 // Removing the confirmed tab itself clears the question.
@@ -4134,7 +4134,7 @@ pub(crate) mod suite {
                 assert!(s.pending.is_none());
                 assert!(s.accepting_input());
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
 
                 // Answering after the confirmed tab is already gone does nothing to other tabs.
                 s.open_paths(vec![target.clone()], w, cx);
@@ -4149,7 +4149,7 @@ pub(crate) mod suite {
                 assert!(s.pending.is_none());
                 assert!(s.accepting_input());
                 assert_eq!(paths(s), [keep.clone()]);
-                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).note_text(), "# Keep\n\nkeep edited\n");
             })
             .unwrap();
 

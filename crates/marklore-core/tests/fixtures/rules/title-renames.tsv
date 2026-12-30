@@ -1,5 +1,14 @@
-case	source	heading	typed	blocked_backup	file_after	heading_after	applied
-clean	Alpha.md	Alpha	Beta	-	Beta.md	Beta	yes
-title-backup	New.md	Old	New	New.md	New.md	Old	no
-moved-title-backup	Alpha.md	Alpha	Beta	Beta.md	Beta.md	Alpha	no
-link-backup	Alpha.md	Alpha	Beta	Linker.md	Beta.md	Beta	yes
+case	source	heading	index_label	typed	index_state	blocked_backup	file_after	heading_after	applied
+clean	Alpha.md	Alpha	Alpha	Beta	disk	-	Beta.md	Beta	yes
+title-backup	New.md	Old	New	New	disk	New.md	New.md	Old	no
+moved-title-backup	Alpha.md	Alpha	Alpha	Beta	disk	Beta.md	Beta.md	Alpha	no
+link-backup	Alpha.md	Alpha	Alpha	Beta	disk	Linker.md	Beta.md	Beta	yes
+index-backup	Alpha.md	Alpha	Alpha	Beta	disk	_目录.md	Beta.md	Beta	no
+entry-only-clean	New.md	-	Old	New	disk	-	New.md	-	yes
+entry-only-backup	New.md	-	Old	New	disk	_目录.md	New.md	-	no
+entry-only-draft-ok	New.md	-	Old	New	draft-ok	-	New.md	-	yes
+entry-only-draft-skipped	New.md	-	Old	New	draft-conflict	-	New.md	-	no
+moved-draft-skipped	Alpha.md	Alpha	Alpha	Beta	draft-conflict	-	Beta.md	Beta	no
+entry-only-invalid-index	New.md	-	Old	New	invalid-utf8	-	New.md	-	no
+entry-only-missing-index	New.md	-	Old	New	missing	-	New.md	-	no
+moved-missing-index	Alpha.md	Alpha	Alpha	Beta	missing	-	Beta.md	Beta	no
