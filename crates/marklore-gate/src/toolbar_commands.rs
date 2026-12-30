@@ -387,7 +387,7 @@ impl Editor {
         let path = &self.caret.path;
         !(self.doc.is_code(path) && self.sel().is_none_or(|(s, e)| s.path == e.path))
             && !self.doc.is_frontmatter(path)
-            && !self.doc.is_local_raw_block(path)
+            && !self.is_local_raw_block_cached(path)
             && !self.doc.is_math_display(path)
             && (kind == FormatMark::Code || !self.touches_raw_html_slot())
     }

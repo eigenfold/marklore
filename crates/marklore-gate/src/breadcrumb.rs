@@ -2104,11 +2104,23 @@ mod tests {
                             file_name: Some("beta.md".into()),
                             clickable: false,
                             current: true,
-                            siblings: vec![
-                                SiblingItem { name: "other".into(), kind: SegmentKind::Folder, path: Some(other_c), file_name: Some("other".into()), current: false },
-                                SiblingItem { name: "alpha".into(), kind: SegmentKind::Note, path: Some(alpha_c), file_name: Some("alpha.md".into()), current: false },
-                                SiblingItem { name: "beta".into(), kind: SegmentKind::Note, path: Some(beta_c.clone()), file_name: Some("beta.md".into()), current: true },
-                            ],
+                            siblings: {
+                                let mut s = vec![
+                                    SiblingItem { name: "other".into(), kind: SegmentKind::Folder, path: Some(other_c), file_name: Some("other".into()), current: false },
+                                    SiblingItem { name: "alpha".into(), kind: SegmentKind::Note, path: Some(alpha_c.clone()), file_name: Some("alpha.md".into()), current: false },
+                                    SiblingItem { name: "beta".into(), kind: SegmentKind::Note, path: Some(beta_c.clone()), file_name: Some("beta.md".into()), current: true },
+                                ];
+                                for i in 0..20 {
+                                    s.push(SiblingItem {
+                                        name: format!("extra-{i}"),
+                                        kind: SegmentKind::Note,
+                                        path: Some(alpha_c.clone()),
+                                        file_name: Some(format!("extra-{i}.md")),
+                                        current: false,
+                                    });
+                                }
+                                s
+                            },
                         },
                     ],
                 };
@@ -2190,6 +2202,25 @@ mod tests {
         assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_surface_active(ContentsSurface::BreadcrumbMenu)));
         vcx.simulate_event(ScrollEvent {
             position: alpha_row.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            modifiers: ctrl,
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()), "Ctrl+touchpad keeps preview open");
+        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        vcx.simulate_event(ScrollEvent {
+            position: alpha_row.center(),
+            delta: ScrollDelta::Lines(point(0.0, 1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()), "upward wheel at top keeps preview open");
+        vcx.simulate_event(ScrollEvent {
+            position: alpha_row.center(),
             delta: ScrollDelta::Lines(point(0.0, -1.0)),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
@@ -2197,6 +2228,14 @@ mod tests {
         });
         vcx.run_until_parked();
         assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.breadcrumb.menu_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
 
         // Closing the menu closes a preview opened from it.
         vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());

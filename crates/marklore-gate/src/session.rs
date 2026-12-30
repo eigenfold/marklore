@@ -800,6 +800,7 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
         if t.mode != e.modes.mode {
             e.set_mode(t.mode, window, cx);
         }
+        e.reestimate_rows(None, false);
         if let Some(ix) = &mut e.index_view {
             ix.mark_dirty();
         }
@@ -830,7 +831,7 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
                 src.update(cx, |s, _| s.scroll_to_offset_quiet(at));
             }
         }
-        if e.doc.is_folded_away(&e.caret.path) {
+        if e.is_folded_away_cached(&e.caret.path) {
             for k in 0..e.caret.path.steps.len() {
                 if let Step::Details(i) = e.caret.path.steps[k] {
                     let direct_summary = i == 0 && k + 1 == e.caret.path.steps.len();
@@ -858,10 +859,6 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
                     }
                 }
             }
-        }
-        let n = e.list.item_count();
-        if n > 0 {
-            e.list.remeasure_items(0..n);
         }
         cx.notify();
     });

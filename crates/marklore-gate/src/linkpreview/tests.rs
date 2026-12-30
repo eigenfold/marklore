@@ -2040,6 +2040,45 @@ mod suite {
         assert!(sum_after < sum_before, "expected shorter hints for tighter line height: {sum_before} -> {sum_after}");
     }
 
+    #[test]
+    fn prepared_preview_for_window_applies_card_state_and_cached_width() {
+        let many = format!("```rust\n{}```", "a\n".repeat(40));
+        let long = format!("```rust\n{}\n```", "x".repeat(200));
+        let diag = format!("```mermaid\ngraph TD\n{}```", "A-->B\n".repeat(20));
+        let text = format!("{many}\n\n{long}\n\n{diag}\n");
+        let prepared = super::super::prep::prepare_preview_payload(
+            std::path::PathBuf::from("card.md"),
+            None,
+            text,
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.7,
+            super::super::prep::PREVIEW_HINT_COL_W,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            false,
+            None,
+        );
+        let folded_h = f32::from(prepared.hints[0]);
+        let wrapped_h = f32::from(prepared.hints[1]);
+        let diag_unbounded_h = f32::from(prepared.hints[2]);
+        let mut code_open = HashSet::new();
+        code_open.insert(TextPath::top(0));
+        let mut code_unwrapped = HashSet::new();
+        code_unwrapped.insert(TextPath::top(1));
+        let updated = prepared.for_window(16.0, 1.7, 360.0, 200.0, Some(&code_open), Some(&code_unwrapped));
+        assert!(f32::from(updated.hints[0]) > folded_h, "opened code block must grow");
+        assert!(f32::from(updated.hints[1]) < wrapped_h, "unwrapped long code line must shrink");
+        assert!(
+            f32::from(updated.hints[2]) < diag_unbounded_h,
+            "diagram row must reflect window viewport_h cap: unbounded={diag_unbounded_h} capped={:?}",
+            updated.hints[2]
+        );
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn ctrl_wheel_over_preview_body_steps_size_without_scrolling() {
@@ -2291,14 +2330,12 @@ mod suite {
             "preview jumped to fake anchor inside inline code instead of ## Topic"
         );
 
-        // A raw HTML hit inside the first heading cannot stand in for the second heading.
+        // A target inside the first heading comes before the second heading of
+        // the same name, in the slice as in the whole note.
         let p5 = dir.join("inline-tag-in-heading.md");
         let long_filler = "A plain paragraph.\n\n".repeat(5_120);
-        std::fs::write(
-            &p5,
-            format!("## Topic <a title=\"x > y\" id = \"topic-1\"></a>\n\n{long_filler}## Topic\n"),
-        )
-        .unwrap();
+        let whole = format!("## Topic <a title=\"x > y\" id = \"topic-1\"></a>\n\n{long_filler}## Topic\n");
+        std::fs::write(&p5, &whole).unwrap();
         let res5 = prepare_disk_preview_fast(
             p5,
             None,
@@ -2313,10 +2350,11 @@ mod suite {
             true,
         )
         .unwrap();
-        assert!(res5.pending_upgrade.is_none(), "expected full parse for an unverified HTML anchor");
+        assert!(res5.pending_upgrade.is_some(), "the slice holds the target");
         let tp5 = res5.prepared.target_path.expect("target path for #topic-1");
-        assert_eq!(tp5.block, res5.prepared.bundle.doc.blocks.len() - 1);
-        assert_eq!(res5.prepared.bundle.doc.flat(&tp5).unwrap().text, "Topic");
+        assert_eq!(tp5.block, 0);
+        let in_whole = crate::links::find_anchor_path(&Document::open(&whole), "topic-1");
+        assert_eq!(in_whole.map(|(path, _)| path), Some(tp5));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2514,10 +2552,64 @@ mod suite {
             vcx.run_until_parked();
         }
 
+        // The bubble learns where its selection stands from the frame after a
+        // zoom, and is drawn in the next one.
+        fn bubble_shown_again(
+            vcx: &mut gpui::VisualTestContext,
+            ed: &gpui::Entity<crate::editor::Editor>,
+        ) -> bool {
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| ed.read(cx).bubble.is_shown())
+        }
+
         fn list_top(list: &gpui::ListState) -> (usize, f32) {
             let t = list.logical_scroll_top();
             (t.item_ix, f32::from(t.offset_in_item))
         }
+
+        #[derive(Clone, Copy)]
+        struct RuleRow {
+            case: &'static str,
+            ctrl: bool,
+            delta: ScrollDelta,
+            want: crate::smooth_scroll::CtrlWheel,
+        }
+
+        let table = include_str!("../../../marklore-core/tests/fixtures/rules/ctrl-wheel.tsv");
+        let rows: Vec<RuleRow> = table
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let cols: Vec<&str> = line.split('\t').collect();
+                let [case, ctrl, kind, dx, dy, want] = cols[..] else {
+                    panic!("bad ctrl-wheel row: {line}");
+                };
+                let dx: f32 = dx.parse().unwrap();
+                let dy: f32 = dy.parse().unwrap();
+                let delta = match kind {
+                    "lines" => ScrollDelta::Lines(point(dx, dy)),
+                    "pages" => ScrollDelta::Pages(point(dx, dy)),
+                    "pixels" => ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    other => panic!("{case}: unknown kind {other}"),
+                };
+                let want = match want {
+                    "pass" => crate::smooth_scroll::CtrlWheel::Pass,
+                    "swallow" => crate::smooth_scroll::CtrlWheel::Swallow,
+                    "zoom:+1" => crate::smooth_scroll::CtrlWheel::Zoom(1),
+                    "zoom:-1" => crate::smooth_scroll::CtrlWheel::Zoom(-1),
+                    other => panic!("{case}: unknown action {other}"),
+                };
+                RuleRow {
+                    case,
+                    ctrl: ctrl == "yes",
+                    delta,
+                    want,
+                }
+            })
+            .collect();
 
         let dir = std::env::temp_dir().join(format!("marklore-ctrl-wheel-entries-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2529,9 +2621,9 @@ mod suite {
         let sideways = ScrollDelta::Lines(point(2.0, 0.0));
         let notch_up = ScrollDelta::Lines(point(0.0, 1.0));
         let notch_down = ScrollDelta::Lines(point(0.0, -1.0));
-        let plain_down = ScrollDelta::Lines(point(0.0, -3.0));
 
-        // 1. Note body: Ctrl + touchpad / sideways / max-limit no-op keep bubble and unpinned backlinks card open.
+        // 1. Note body: run every ctrl-wheel.tsv row, plus non-scrolling plain wheels,
+        // max-size no-op, and touchpad coasting window.
         {
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
@@ -2557,13 +2649,14 @@ mod suite {
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             vcx.run_until_parked();
 
-            let open_popups = |vcx: &mut gpui::VisualTestContext| {
+            let open_popups = |vcx: &mut gpui::VisualTestContext, block_ix: usize| {
                 vcx.update(|w, cx| {
                     ed.update(cx, |e, cx| {
-                        e.anchor = Some(Caret { path: TextPath::top(0), at: 0 });
-                        e.caret = Caret { path: TextPath::top(0), at: 5 };
+                        e.anchor = Some(Caret { path: TextPath::top(block_ix), at: 0 });
+                        e.caret = Caret { path: TextPath::top(block_ix), at: 5 };
+                        let bl_ix = block_ix + 1;
                         e.backlinks.targets = vec![crate::backlinks::BacklinkTarget {
-                            block_ix: 1,
+                            block_ix: bl_ix,
                             is_title: false,
                             has_missing: false,
                             count: 1,
@@ -2579,7 +2672,7 @@ mod suite {
                             }])],
                         }];
                         let anchor = Bounds::new(point(px(20.0), px(20.0)), size(px(20.0), px(16.0)));
-                        let _ = e.open_backlinks_card(1, false, anchor, cx);
+                        let _ = e.open_backlinks_card(bl_ix, false, anchor, cx);
                         w.focus(&e.focus, cx);
                         cx.notify();
                     })
@@ -2591,8 +2684,20 @@ mod suite {
                 vcx.run_until_parked();
             };
 
-            open_popups(vcx);
-            let (pos, top0) = vcx.update(|_, cx| {
+            let scroll_mid = |vcx: &mut gpui::VisualTestContext| {
+                vcx.update(|w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.list.scroll_to(gpui::ListOffset { item_ix: 40, offset_in_item: px(0.0) });
+                        cx.notify();
+                    });
+                    w.draw(cx).clear(cx);
+                });
+                vcx.run_until_parked();
+            };
+
+            // Point 1: plain wheels that do not move the page keep floats open.
+            open_popups(vcx, 0);
+            let (pos, top_start) = vcx.update(|_, cx| {
                 let e = ed.read(cx);
                 assert!(e.bubble.is_shown(), "body setup: bubble shown");
                 assert!(e.backlinks.card.is_some(), "body setup: backlinks card open");
@@ -2601,59 +2706,102 @@ mod suite {
                 assert!(!e.backlinks.card_bounds().is_some_and(|b| b.contains(&pos)));
                 (pos, list_top(&e.list))
             });
-
-            for (label, delta) in [("touchpad", touchpad), ("sideways", sideways)] {
-                send_scroll(vcx, pos, true, delta);
+            for (label, delta) in [("plain-sideways", sideways), ("plain-up-at-top", notch_up)] {
+                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                send_scroll(vcx, pos, false, delta);
                 vcx.update(|_, cx| {
                     let e = ed.read(cx);
-                    assert_eq!(e.body_size, default_size, "body {label}: size unchanged");
-                    assert_eq!(list_top(&e.list), top0, "body {label}: scroll unchanged");
+                    assert_eq!(list_top(&e.list), top_start, "body {label}: scroll unchanged");
                     assert!(e.bubble.is_shown(), "body {label}: bubble stays open");
-                    assert!(e.backlinks.card.is_some(), "body {label}: backlinks card stays open");
+                    assert!(e.backlinks.card.is_some(), "body {label}: backlinks stays open");
                 });
             }
 
+            // Wheel over the backlinks card (without scrolling body) keeps floats open.
+            let card_pos = vcx.update(|_, cx| ed.read(cx).backlinks.card_bounds().expect("card bounds").center());
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            send_scroll(vcx, card_pos, false, notch_up);
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                assert_eq!(list_top(&e.list), top_start, "body over backlinks card: scroll unchanged");
+                assert!(e.bubble.is_shown(), "body over backlinks card: bubble stays open");
+                assert!(e.backlinks.card.is_some(), "body over backlinks card: backlinks stays open");
+            });
+
+            // Every row of ctrl-wheel.tsv on the note body (scrolled to the middle).
+            for row in &rows {
+                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(default_size, cx)));
+                scroll_mid(vcx);
+                open_popups(vcx, 40);
+                let top_before = vcx.update(|_, cx| list_top(&ed.read(cx).list));
+                send_scroll(vcx, pos, row.ctrl, row.delta);
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match row.want {
+                        crate::smooth_scroll::CtrlWheel::Pass => {
+                            assert_eq!(e.body_size, default_size, "body {}: size unchanged", row.case);
+                            assert_ne!(list_top(&e.list), top_before, "body {}: scrolled", row.case);
+                            assert!(e.backlinks.card.is_none(), "body {}: backlinks closed after real scroll", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Swallow => {
+                            assert_eq!(e.body_size, default_size, "body {}: size unchanged", row.case);
+                            assert_eq!(list_top(&e.list), top_before, "body {}: scroll unchanged", row.case);
+                            assert!(e.bubble.is_shown(), "body {}: bubble stays open", row.case);
+                            assert!(e.backlinks.card.is_some(), "body {}: backlinks stays open", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Zoom(step) => {
+                            let want_size = (default_size as i16 + step) as u16;
+                            assert_eq!(e.body_size, want_size, "body {}: size stepped", row.case);
+                            assert_eq!(list_top(&e.list), top_before, "body {}: scroll unchanged", row.case);
+                            assert!(e.backlinks.card.is_none(), "body {}: backlinks closed after zoom", row.case);
+                        }
+                    }
+                });
+                if matches!(row.want, crate::smooth_scroll::CtrlWheel::Zoom(_)) {
+                    assert!(bubble_shown_again(vcx, &ed), "body {}: bubble stays with its selection after zoom", row.case);
+                }
+            }
+
+            // Max-size no-op keeps floats open.
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
             vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(max_size, cx)));
             vcx.run_until_parked();
-            open_popups(vcx);
-            let top_max = vcx.update(|_, cx| {
-                let e = ed.read(cx);
-                assert!(e.bubble.is_shown(), "body max setup: bubble shown");
-                assert!(e.backlinks.card.is_some(), "body max setup: backlinks card open");
-                list_top(&e.list)
-            });
+            open_popups(vcx, 40);
+            let top_max = vcx.update(|_, cx| list_top(&ed.read(cx).list));
             send_scroll(vcx, pos, true, notch_up);
             vcx.update(|_, cx| {
                 let e = ed.read(cx);
                 assert_eq!(e.body_size, max_size, "body max: size clamped");
                 assert_eq!(list_top(&e.list), top_max, "body max: scroll unchanged");
-                assert!(e.bubble.is_shown(), "body max: bubble stays open when size did not change");
-                assert!(e.backlinks.card.is_some(), "body max: backlinks stays open when size did not change");
+                assert!(e.bubble.is_shown(), "body max: bubble stays open");
+                assert!(e.backlinks.card.is_some(), "body max: backlinks stays open");
             });
 
+            // Point 4: touchpad coasting window swallows Ctrl+Lines within 80 ms and zooms after.
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
             vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_body_size(default_size, cx)));
             vcx.run_until_parked();
-            open_popups(vcx);
-            let top_before_zoom = vcx.update(|_, cx| list_top(&ed.read(cx).list));
-            send_scroll(vcx, pos, true, notch_down);
+            open_popups(vcx, 40);
+            send_scroll(vcx, pos, true, touchpad);
+            vcx.executor().advance_clock(std::time::Duration::from_millis(40));
+            send_scroll(vcx, pos, true, notch_up);
             vcx.update(|_, cx| {
                 let e = ed.read(cx);
-                assert_eq!(e.body_size, default_size - 1, "body zoom down: size stepped");
-                assert_eq!(list_top(&e.list), top_before_zoom, "body zoom down: scroll unchanged");
-                assert!(!e.bubble.is_shown(), "body zoom down: bubble closed");
-                assert!(e.backlinks.card.is_none(), "body zoom down: backlinks closed");
+                assert_eq!(e.body_size, default_size, "body coasting 40ms: swallowed");
+                assert!(e.bubble.is_shown(), "body coasting 40ms: bubble stays open");
             });
-
-            let top_before_plain = vcx.update(|_, cx| list_top(&ed.read(cx).list));
-            send_scroll(vcx, pos, false, plain_down);
+            vcx.executor().advance_clock(std::time::Duration::from_millis(81));
+            send_scroll(vcx, pos, true, notch_up);
             vcx.update(|_, cx| {
                 let e = ed.read(cx);
-                assert_eq!(e.body_size, default_size - 1, "body plain: size unchanged");
-                assert_ne!(list_top(&e.list), top_before_plain, "body plain: scrolled");
+                assert_eq!(e.body_size, default_size + 1, "body after coasting: zoomed");
+                assert!(e.backlinks.card.is_none(), "body after coasting: backlinks closed");
             });
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
         }
 
-        // 2. Source pane
+        // 2. Source pane: every row of ctrl-wheel.tsv + ctx_menu scroll semantics + split zoom closes editor floats.
         {
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
@@ -2679,41 +2827,159 @@ mod suite {
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             vcx.run_until_parked();
             let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
-            let (pos, top0) = vcx.update(|_, cx| {
-                let s = src.read(cx);
-                (s.list.viewport_bounds().center(), list_top(&s.list))
-            });
-            for (label, delta) in [("touchpad", touchpad), ("sideways", sideways)] {
-                send_scroll(vcx, pos, true, delta);
+            let pos = vcx.update(|_, cx| src.read(cx).list.viewport_bounds().center());
+
+            for row in &rows {
+                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                vcx.update(|w, cx| {
+                    ed.update(cx, |e, cx| e.set_body_size(default_size, cx));
+                    src.update(cx, |s, cx| {
+                        s.list.scroll_to(gpui::ListOffset { item_ix: 60, offset_in_item: px(0.0) });
+                        cx.notify();
+                    });
+                    w.draw(cx).clear(cx);
+                });
+                vcx.run_until_parked();
+                let top_before = vcx.update(|_, cx| list_top(&src.read(cx).list));
+                send_scroll(vcx, pos, row.ctrl, row.delta);
                 vcx.update(|_, cx| {
-                    assert_eq!(ed.read(cx).body_size, default_size, "source {label}: size unchanged");
-                    assert_eq!(list_top(&src.read(cx).list), top0, "source {label}: scroll unchanged");
+                    let s_top = list_top(&src.read(cx).list);
+                    match row.want {
+                        crate::smooth_scroll::CtrlWheel::Pass => {
+                            assert_eq!(ed.read(cx).body_size, default_size, "source {}: size unchanged", row.case);
+                            assert_ne!(s_top, top_before, "source {}: scrolled", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Swallow => {
+                            assert_eq!(ed.read(cx).body_size, default_size, "source {}: size unchanged", row.case);
+                            assert_eq!(s_top, top_before, "source {}: scroll unchanged", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Zoom(step) => {
+                            let want_size = (default_size as i16 + step) as u16;
+                            assert_eq!(ed.read(cx).body_size, want_size, "source {}: size stepped", row.case);
+                            assert_eq!(s_top, top_before, "source {}: scroll unchanged", row.case);
+                        }
+                    }
                 });
             }
-            send_scroll(vcx, pos, true, notch_down);
-            vcx.update(|_, cx| {
-                assert_eq!(ed.read(cx).body_size, default_size - 1, "source zoom down");
-                assert_eq!(list_top(&src.read(cx).list), top0, "source zoom down: scroll unchanged");
+
+            // Before #3: source ctx_menu stays open on non-scrolling wheels, closes on real scroll.
+            // Open the menu near top-left and scroll near bottom-right so the occluding menu
+            // does not intercept the wheel event.
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            let (menu_pos, scroll_pos) = vcx.update(|_, cx| {
+                let v = src.read(cx).list.viewport_bounds();
+                (
+                    point(v.left() + px(20.0), v.top() + px(20.0)),
+                    point(v.right() - px(40.0), v.bottom() - px(40.0)),
+                )
             });
-            send_scroll(vcx, pos, true, notch_up);
-            vcx.update(|_, cx| {
-                assert_eq!(ed.read(cx).body_size, default_size, "source zoom up");
-                assert_eq!(list_top(&src.read(cx).list), top0, "source zoom up: scroll unchanged");
+            vcx.update(|w, cx| {
+                src.update(cx, |s, cx| {
+                    s.list.scroll_to(gpui::ListOffset::default());
+                    cx.notify();
+                });
+                ed.update(cx, |e, cx| e.open_source_ctx_menu(menu_pos, w, cx));
+                w.draw(cx).clear(cx);
             });
-            send_scroll(vcx, pos, false, plain_down);
-            vcx.update(|_, cx| {
-                assert_eq!(ed.read(cx).body_size, default_size, "source plain: size unchanged");
-                assert_ne!(list_top(&src.read(cx).list), top0, "source plain: scrolled");
+            vcx.run_until_parked();
+            for (label, delta) in [("sideways", sideways), ("up-at-top", notch_up)] {
+                send_scroll(vcx, scroll_pos, false, delta);
+                assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_some()), "source menu {label}: stays open");
+            }
+            send_scroll(vcx, scroll_pos, false, notch_down);
+            assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_none()), "source menu real scroll: closed");
+
+            // Point 1: split-mode source zoom closes shared editor floats (and keeps them at max).
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            let prev_settings = crate::settings::current();
+            let mut split_settings = prev_settings.clone();
+            split_settings.rich_edit = true;
+            split_settings.edit_split = true;
+            crate::settings::set(split_settings);
+            let split_note = dir.join("split.md");
+            std::fs::write(&split_note, (0..80).map(|i| format!("Split paragraph {i}.\n\n")).collect::<String>()).unwrap();
+            let mut scx = gpui::TestAppContext::single();
+            scx.update(|cx| cx.set_reduce_motion(true));
+            let s_style = crate::initial_text_style(&crate::settings::current());
+            let sp2 = settings_path.clone();
+            let (shell, svcx) = scx.add_window_view(move |w, cx| {
+                w.set_scroll_layers(false);
+                crate::shell::Shell::new(Some(split_note), Default::default(), s_style, "test-split-wheel", default_size, sp2, w, cx)
             });
+            svcx.simulate_resize(size(px(1280.0), px(800.0)));
+            svcx.run_until_parked();
+            let sed = svcx.update(|_, cx| shell.read(cx).editor().cloned().expect("split editor"));
+            svcx.update(|w, cx| {
+                sed.update(cx, |e, cx| {
+                    e.set_body_size(default_size, cx);
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.apply_edit_split_settings(w, cx);
+                    w.focus(&e.focus, cx);
+                    e.anchor = Some(Caret { path: TextPath::top(0), at: 0 });
+                    e.caret = Caret { path: TextPath::top(0), at: 4 };
+                    e.backlinks.targets = vec![crate::backlinks::BacklinkTarget {
+                        block_ix: 1,
+                        is_title: false,
+                        has_missing: false,
+                        count: 1,
+                        own_count: 1,
+                        groups: vec![("组".into(), vec![marklore_core::backlinks::BacklinkEntry {
+                            source: std::path::PathBuf::from("a.md"),
+                            name: "a.md".into(),
+                            fragment: String::new(),
+                            section: String::new(),
+                            snippet: "hit".into(),
+                            line: 1,
+                            column: 1,
+                        }])],
+                    }];
+                    let anchor = Bounds::new(point(px(20.0), px(20.0)), size(px(20.0), px(16.0)));
+                    let _ = e.open_backlinks_card(1, false, anchor, cx);
+                    cx.notify();
+                });
+            });
+            svcx.run_until_parked();
+            svcx.update(|w, cx| w.simulate_next_frame(cx));
+            svcx.run_until_parked();
+            svcx.update(|w, cx| w.draw(cx).clear(cx));
+            svcx.run_until_parked();
+            let split_src = sed.read_with(svcx, |e, _| e.modes.source.clone().expect("split source pane"));
+            let split_pos = svcx.update(|_, cx| split_src.read(cx).list.viewport_bounds().center());
+            svcx.update(|_, cx| {
+                let e = sed.read(cx);
+                assert!(e.bubble.is_shown(), "split setup: bubble shown");
+                assert!(e.backlinks.card.is_some(), "split setup: backlinks card open");
+            });
+            // Max-size no-op in split source keeps shared floats open.
+            svcx.update(|_, cx| sed.update(cx, |e, cx| e.set_body_size(max_size, cx)));
+            svcx.run_until_parked();
+            assert!(bubble_shown_again(svcx, &sed), "split source max setup: bubble shown at the new size");
+            send_scroll(svcx, split_pos, true, notch_up);
+            svcx.update(|_, cx| {
+                let e = sed.read(cx);
+                assert_eq!(e.body_size, max_size, "split source max: clamped");
+                assert!(e.bubble.is_shown(), "split source max: bubble stays open");
+                assert!(e.backlinks.card.is_some(), "split source max: backlinks stays open");
+            });
+            // Real zoom in split source closes shared floats.
+            svcx.update(|_, cx| sed.update(cx, |e, cx| e.set_body_size(default_size, cx)));
+            svcx.run_until_parked();
+            send_scroll(svcx, split_pos, true, notch_down);
+            svcx.update(|_, cx| {
+                let e = sed.read(cx);
+                assert_eq!(e.body_size, default_size - 1, "split source zoom down");
+                assert!(e.backlinks.card.is_none(), "split source zoom closes editor backlinks");
+            });
+            crate::settings::set(prev_settings);
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
         }
 
-        // 3. Inline diagram
+        // 3. Inline diagram: every row of ctrl-wheel.tsv, float close/no-op at limit,
+        // compiling swallow, and capture phase over horizontal scrollbar.
         {
             let mut cx = gpui::TestAppContext::single();
             cx.update(|cx| cx.set_reduce_motion(true));
-            // Text first: a diagram that grows as the first block on screen moves the
-            // page by itself, to keep the text below it in place.
-            let text = format!("before\n\n```mermaid\ngraph TD\nA-->B\n```\n\n{}", "a paragraph\n\n".repeat(80));
+            let text = format!("p0\n\np1\n\n```mermaid\ngraph TD\nA-->B\n```\n\n{}", "a paragraph\n\n".repeat(80));
             let sp = settings_path.clone();
             let (ed, vcx) = cx.add_window_view(move |_, cx| {
                 let mut style = crate::editor::state_tests::test_style();
@@ -2732,42 +2998,161 @@ mod suite {
             vcx.simulate_resize(size(px(1000.0), px(700.0)));
             vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
             vcx.run_until_parked();
-            for _ in 0..3 {
-                vcx.update(|w, cx| w.draw(cx).clear(cx));
-                vcx.run_until_parked();
-            }
+            // Point 3: first draw creates the compiling placeholder (fit_scale: None).
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
             let ed_id = ed.entity_id();
-            let (spot, block_id, top0) = vcx.update(|_, cx| {
-                let e = ed.read(cx);
-                let b = e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| *b).expect("diagram body");
-                let id = e.doc.node(&TextPath::top(1)).and_then(Block::id).expect("diagram block id");
-                (b.center(), id, list_top(&e.list))
+            let pending_spot = vcx.update(|_, cx| {
+                ed.read(cx).drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.center())
             });
-            for (label, delta) in [("touchpad", touchpad), ("sideways", sideways)] {
-                send_scroll(vcx, spot, true, delta);
+            if let Some(pspot) = pending_spot {
+                let top_p = vcx.update(|_, cx| list_top(&ed.read(cx).list));
+                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                vcx.simulate_mouse_move(pspot, None, Modifiers::default());
+                vcx.update(|w, cx| w.dispatch_event(scroll_ev(pspot, true, notch_up), cx));
                 vcx.update(|_, cx| {
-                    assert_eq!(crate::diagram_view::inline_zoom(ed_id, block_id), None, "diagram {label}: zoom unchanged");
-                    assert_eq!(ed.read(cx).body_size, default_size, "diagram {label}: body size unchanged");
-                    assert_eq!(list_top(&ed.read(cx).list), top0, "diagram {label}: scroll unchanged");
+                    assert_eq!(list_top(&ed.read(cx).list), top_p, "compiling diagram swallows Ctrl+wheel");
+                    assert_eq!(ed.read(cx).body_size, default_size, "compiling diagram does not zoom body");
                 });
             }
-            send_scroll(vcx, spot, true, notch_up);
-            let zoomed_in = vcx.update(|_, cx| {
-                assert_eq!(ed.read(cx).body_size, default_size, "diagram zoom in: body size unchanged");
-                assert_eq!(list_top(&ed.read(cx).list), top0, "diagram zoom in: scroll unchanged");
-                crate::diagram_view::inline_zoom(ed_id, block_id).expect("diagram zoomed in")
+            for _ in 0..3 {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+            }
+            vcx.run_until_parked();
+            let (spot, block_id) = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let b = e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| *b).expect("diagram body");
+                let id = e.doc.node(&TextPath::top(2)).and_then(Block::id).expect("diagram block id");
+                (b.center(), id)
             });
-            send_scroll(vcx, spot, true, notch_down);
+
+            for row in &rows {
+                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                vcx.update(|w, cx| {
+                    crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(2), Some(1.0), cx);
+                    ed.update(cx, |e, cx| {
+                        e.clear_reading_pin();
+                        e.list.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(0.0) });
+                        w.focus(&e.focus, cx);
+                        e.anchor = Some(Caret { path: TextPath::top(1), at: 0 });
+                        e.caret = Caret { path: TextPath::top(1), at: 2 };
+                        cx.notify();
+                    });
+                    w.draw(cx).clear(cx);
+                });
+                vcx.run_until_parked();
+                vcx.update(|w, cx| w.simulate_next_frame(cx));
+                vcx.run_until_parked();
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+                vcx.run_until_parked();
+                let (cur_spot, top_before, zoom_before) = vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    assert!(e.bubble.is_shown(), "diagram {} setup: bubble shown", row.case);
+                    let b = e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.center()).unwrap_or(spot);
+                    (b, list_top(&e.list), crate::diagram_view::inline_zoom(ed_id, block_id).unwrap_or(1.0))
+                });
+                send_scroll(vcx, cur_spot, row.ctrl, row.delta);
+                vcx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    let zoom_after = crate::diagram_view::inline_zoom(ed_id, block_id).unwrap_or(1.0);
+                    match row.want {
+                        crate::smooth_scroll::CtrlWheel::Pass => {
+                            assert_eq!(zoom_after, zoom_before, "diagram {}: zoom unchanged", row.case);
+                            assert_eq!(e.body_size, default_size, "diagram {}: body size unchanged", row.case);
+                            assert_ne!(list_top(&e.list), top_before, "diagram {}: plain wheel scrolled", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Swallow => {
+                            assert_eq!(zoom_after, zoom_before, "diagram {}: zoom unchanged", row.case);
+                            assert_eq!(e.body_size, default_size, "diagram {}: body size unchanged", row.case);
+                            assert_eq!(list_top(&e.list), top_before, "diagram {}: scroll unchanged", row.case);
+                            assert!(e.bubble.is_shown(), "diagram {}: bubble stays open", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Zoom(step) => {
+                            if step > 0 {
+                                assert!(zoom_after > zoom_before, "diagram {}: zoomed in", row.case);
+                            } else {
+                                assert!(zoom_after < zoom_before, "diagram {}: zoomed out", row.case);
+                            }
+                            assert_eq!(e.body_size, default_size, "diagram {}: body size unchanged", row.case);
+                            assert_eq!(list_top(&e.list), top_before, "diagram {}: scroll unchanged", row.case);
+                        }
+                    }
+                });
+                if matches!(row.want, crate::smooth_scroll::CtrlWheel::Zoom(_)) {
+                    assert!(bubble_shown_again(vcx, &ed), "diagram {}: bubble stays with its selection after zoom", row.case);
+                }
+            }
+
+            // At ZOOM_MAX, Ctrl+wheel up does not change zoom and keeps bubble open.
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            vcx.update(|w, cx| {
+                crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(2), Some(4.0), cx);
+                ed.update(cx, |e, cx| {
+                    e.clear_reading_pin();
+                    e.list.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(0.0) });
+                    w.focus(&e.focus, cx);
+                    e.anchor = Some(Caret { path: TextPath::top(1), at: 0 });
+                    e.caret = Caret { path: TextPath::top(1), at: 2 };
+                    cx.notify();
+                });
+                w.draw(cx).clear(cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            let max_spot = vcx.update(|_, cx| {
+                ed.read(cx).drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.center()).unwrap_or(spot)
+            });
+            send_scroll(vcx, max_spot, true, notch_up);
             vcx.update(|_, cx| {
-                let zoomed_out = crate::diagram_view::inline_zoom(ed_id, block_id).expect("diagram zoomed out");
-                assert!(zoomed_out < zoomed_in, "diagram zoom out: {zoomed_out} < {zoomed_in}");
-                assert_eq!(ed.read(cx).body_size, default_size, "diagram zoom out: body size unchanged");
-                assert_eq!(list_top(&ed.read(cx).list), top0, "diagram zoom out: scroll unchanged");
+                assert_eq!(crate::diagram_view::inline_zoom(ed_id, block_id), Some(4.0), "diagram at max: unchanged");
+                assert!(ed.read(cx).bubble.is_shown(), "diagram at max: bubble stays open");
             });
+
+            // Point 3: zoomed diagram with horizontal scrollbar swallows Ctrl+sideways in capture phase.
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            let wide_note = format!(
+                "before\n\n```mermaid\ngraph LR\nA[Start Node]-->B[Second Node]-->C[Third Node]-->D[Fourth Node]-->E[End Node]\n```\n\n{}",
+                "a paragraph\n\n".repeat(40)
+            );
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.apply_document_text(wide_note, false, cx);
+                    e.clear_reading_pin();
+                    e.list.scroll_to(gpui::ListOffset::default());
+                });
+                w.draw(cx).clear(cx);
+            });
+            for _ in 0..3 {
+                vcx.run_until_parked();
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+            }
+            vcx.run_until_parked();
+            let wide_id = vcx.update(|_, cx| ed.read(cx).doc.node(&TextPath::top(1)).and_then(Block::id).expect("wide diagram id"));
+            vcx.update(|w, cx| {
+                crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(1), Some(4.0), cx);
+                ed.update(cx, |e, _| e.clear_reading_pin());
+                w.draw(cx).clear(cx);
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            let wide_spot = vcx.update(|_, cx| {
+                ed.read(cx).drag_state().diagram_bodies.borrow().first().map(|(_, b)| b.center()).expect("wide diagram body")
+            });
+            let hx0 = crate::diagram_view::inline_scroll_x(ed_id, wide_id);
+            send_scroll(vcx, wide_spot, true, ScrollDelta::Lines(point(-3.0, 0.0)));
+            assert_eq!(crate::diagram_view::inline_scroll_x(ed_id, wide_id), hx0, "diagram hscroll: Ctrl+lines sideways swallowed");
+            send_scroll(vcx, wide_spot, true, ScrollDelta::Pixels(point(px(-40.0), px(0.0))));
+            assert_eq!(crate::diagram_view::inline_scroll_x(ed_id, wide_id), hx0, "diagram hscroll: Ctrl+pixels sideways swallowed");
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            send_scroll(vcx, wide_spot, false, ScrollDelta::Lines(point(-3.0, 0.0)));
+            assert!(crate::diagram_view::inline_scroll_x(ed_id, wide_id) > hx0, "diagram hscroll: plain sideways scrolls");
             crate::diagram_view::clear_editor_diagrams(ed_id);
         }
 
-        // 4. Link preview card
+        // 4. Link preview card: every row of ctrl-wheel.tsv + preview ctx_menu closes only when size changes.
         {
             let note = dir.join("preview.md");
             std::fs::write(&note, "Paragraph text spanning enough words to make a tall preview note.\n\n".repeat(120)).unwrap();
@@ -2791,41 +3176,289 @@ mod suite {
             vcx.run_until_parked();
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             vcx.run_until_parked();
-            let (before_size, top0, center) = vcx.update(|_, cx| {
+            let (base_size, menu_spot, scroll_spot) = vcx.update(|_, cx| {
                 let pk = peek.read(cx);
-                let loaded = pk.loaded.as_ref().expect("preview loaded");
                 let bounds = pk.body_bounds.get().expect("preview body painted");
-                (pk.preview_size(), list_top(&loaded.list), bounds.center())
+                (
+                    pk.preview_size(),
+                    point(bounds.left() + px(12.0), bounds.top() + px(12.0)),
+                    point(bounds.right() - px(24.0), bounds.bottom() - px(24.0)),
+                )
             });
-            for (label, delta) in [("touchpad", touchpad), ("sideways", sideways)] {
-                send_scroll(vcx, center, true, delta);
+            for row in &rows {
+                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                vcx.update(|w, cx| {
+                    peek.update(cx, |pk, cx| {
+                        let st = crate::initial_text_style(&crate::settings::current());
+                        pk.apply_settings(st, base_size, cx);
+                        if let Some(loaded) = &pk.loaded {
+                            loaded.list.scroll_to(gpui::ListOffset { item_ix: 30, offset_in_item: px(0.0) });
+                        }
+                        pk.open_ctx_menu(menu_spot, cx);
+                    });
+                    w.draw(cx).clear(cx);
+                });
+                vcx.run_until_parked();
+                let top_before = vcx.update(|_, cx| {
+                    let pk = peek.read(cx);
+                    assert!(
+                        !pk.ctx_menu_bounds().is_some_and(|b| b.contains(&scroll_spot)),
+                        "preview {}: scroll spot must sit outside ctx menu",
+                        row.case
+                    );
+                    list_top(&pk.loaded.as_ref().unwrap().list)
+                });
+                send_scroll(vcx, scroll_spot, row.ctrl, row.delta);
                 vcx.update(|_, cx| {
                     let pk = peek.read(cx);
-                    assert_eq!(pk.preview_size(), before_size, "preview {label}: size unchanged");
-                    assert_eq!(list_top(&pk.loaded.as_ref().unwrap().list), top0, "preview {label}: scroll unchanged");
+                    let p_top = list_top(&pk.loaded.as_ref().unwrap().list);
+                    match row.want {
+                        crate::smooth_scroll::CtrlWheel::Pass => {
+                            assert_eq!(pk.preview_size(), base_size, "preview {}: size unchanged", row.case);
+                            assert_ne!(p_top, top_before, "preview {}: scrolled", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Swallow => {
+                            assert_eq!(pk.preview_size(), base_size, "preview {}: size unchanged", row.case);
+                            assert_eq!(p_top, top_before, "preview {}: scroll unchanged", row.case);
+                            assert!(pk.has_ctx_menu(), "preview {}: ctx_menu stays open", row.case);
+                        }
+                        crate::smooth_scroll::CtrlWheel::Zoom(step) => {
+                            let want_size = (base_size as i16 + step) as u16;
+                            assert_eq!(pk.preview_size(), want_size, "preview {}: size stepped", row.case);
+                            assert_eq!(p_top, top_before, "preview {}: scroll unchanged", row.case);
+                            assert!(!pk.has_ctx_menu(), "preview {}: ctx_menu closed after zoom", row.case);
+                        }
+                    }
                 });
             }
-            send_scroll(vcx, center, true, notch_down);
+            // At PREVIEW_SIZE_MAX, Ctrl+wheel up keeps preview ctx_menu open.
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            vcx.update(|w, cx| {
+                peek.update(cx, |pk, cx| {
+                    let st = crate::initial_text_style(&crate::settings::current());
+                    pk.apply_settings(st, crate::settings::PREVIEW_SIZE_MAX, cx);
+                    pk.open_ctx_menu(menu_spot, cx);
+                });
+                w.draw(cx).clear(cx);
+            });
+            vcx.run_until_parked();
+            send_scroll(vcx, scroll_spot, true, notch_up);
             vcx.update(|_, cx| {
                 let pk = peek.read(cx);
-                assert_eq!(pk.preview_size(), before_size - 1, "preview zoom down");
-                assert_eq!(list_top(&pk.loaded.as_ref().unwrap().list), top0, "preview zoom down: scroll unchanged");
+                assert_eq!(pk.preview_size(), crate::settings::PREVIEW_SIZE_MAX, "preview max: clamped");
+                assert!(pk.has_ctx_menu(), "preview max: ctx_menu stays open");
             });
-            send_scroll(vcx, center, true, notch_up);
-            vcx.update(|_, cx| {
-                let pk = peek.read(cx);
-                assert_eq!(pk.preview_size(), before_size, "preview zoom up");
-                assert_eq!(list_top(&pk.loaded.as_ref().unwrap().list), top0, "preview zoom up: scroll unchanged");
-            });
-            send_scroll(vcx, center, false, plain_down);
-            vcx.update(|_, cx| {
-                let pk = peek.read(cx);
-                assert_eq!(pk.preview_size(), before_size, "preview plain: size unchanged");
-                assert_ne!(list_top(&pk.loaded.as_ref().unwrap().list), top0, "preview plain: scrolled");
-            });
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+        }
+
+        // 5. Point 2: SmoothWheel panel swallows every Ctrl+wheel/touchpad event (never scrolls).
+        {
+            use gpui::{div, prelude::*};
+            struct PanelView(gpui::ScrollHandle);
+            impl gpui::Render for PanelView {
+                fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+                    div()
+                        .id("test-panel")
+                        .relative()
+                        .w(px(300.0))
+                        .h(px(200.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.0)
+                        .children((0..40).map(|i| div().h(px(24.0)).child(format!("row {i}"))))
+                        .child(crate::smooth_scroll::wheel_for_handle("test-panel-smooth", self.0.clone(), None))
+                }
+            }
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let handle = gpui::ScrollHandle::new();
+            let h_view = handle.clone();
+            let (_, vcx) = cx.add_window_view(move |_, _| PanelView(h_view));
+            vcx.simulate_resize(size(px(400.0), px(300.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            let center = point(px(150.0), px(100.0));
+            for row in &rows {
+                crate::smooth_scroll::clear_touchpad_memory_for_test();
+                handle.set_offset(point(px(0.0), px(-200.0)));
+                vcx.update(|w, cx| w.draw(cx).clear(cx));
+                vcx.run_until_parked();
+                let before_y = handle.offset().y;
+                send_scroll(vcx, center, row.ctrl, row.delta);
+                let after_y = handle.offset().y;
+                match row.want {
+                    crate::smooth_scroll::CtrlWheel::Pass => {
+                        assert_ne!(after_y, before_y, "panel {}: plain wheel scrolls", row.case);
+                    }
+                    crate::smooth_scroll::CtrlWheel::Swallow
+                    | crate::smooth_scroll::CtrlWheel::Zoom(_) => {
+                        assert_eq!(after_y, before_y, "panel {}: Ctrl+wheel never scrolls", row.case);
+                    }
+                }
+            }
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
         }
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn repair_dialog_list_scrolls_and_tooltip_closes_only_on_real_scroll() {
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase};
+
+        let send_scroll = |vcx: &mut gpui::VisualTestContext, pos, ctrl, delta| {
+            vcx.simulate_mouse_move(pos, None, Modifiers::default());
+            vcx.update(|w, cx| {
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: pos,
+                        delta,
+                        modifiers: Modifiers { control: ctrl, ..Default::default() },
+                        touch_phase: TouchPhase::Moved,
+                        source: Default::default(),
+                    }),
+                    cx,
+                );
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        };
+
+        // Before #4: repair dialog candidate list scrolls while editor body stays still.
+        {
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let text: String = (0..120).map(|i| format!("Body line {i}.\n\n")).collect();
+            let (ed, vcx) = cx.add_window_view(move |_, cx| {
+                let mut style = crate::editor::state_tests::test_style();
+                style.size = px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
+                crate::editor::Editor::from_text(
+                    "repair.md".into(),
+                    text,
+                    None,
+                    style,
+                    "test-repair",
+                    crate::settings::BODY_SIZE_DEFAULT,
+                    Default::default(),
+                    cx,
+                )
+            });
+            vcx.simulate_resize(size(px(1000.0), px(700.0)));
+            vcx.run_until_parked();
+            let candidates: Vec<marklore_core::backlinks::RepairCandidate> = (0..24)
+                .map(|i| marklore_core::backlinks::RepairCandidate {
+                    path: std::path::PathBuf::from(format!("cand-{i}.md")),
+                    rel: format!("cand-{i}.md"),
+                    reason: marklore_core::backlinks::CandidateReason::SameName,
+                })
+                .collect();
+            let dlg_scroll = gpui::ScrollHandle::new();
+            let ds = dlg_scroll.clone();
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    e.backlinks.repair_dialog = Some(crate::backlinks::RepairDialogState {
+                        note_path: std::path::PathBuf::from("repair.md"),
+                        href: "missing.md".into(),
+                        opts: marklore_core::backlinks::RepairOptions {
+                            target: std::path::PathBuf::from("missing.md"),
+                            name: "missing.md".into(),
+                            rel: "missing.md".into(),
+                            missing: true,
+                            creatable: false,
+                            candidates,
+                        },
+                        selected: Some(0),
+                        scroll: ds,
+                        searching: false,
+                        kb_focus: crate::backlinks::RepairDialogFocus::Relocate,
+                        bounds: Default::default(),
+                        row_bounds: Default::default(),
+                    });
+                    cx.notify();
+                });
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            let (body_top0, pos, list_y0) = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                let top = e.list.logical_scroll_top();
+                let b = e.backlinks.repair_dialog.as_ref().unwrap().scroll.bounds();
+                (
+                    (top.item_ix, f32::from(top.offset_in_item)),
+                    b.center(),
+                    dlg_scroll.offset().y,
+                )
+            });
+            assert!(pos.x > px(0.0) && pos.y > px(0.0), "repair list bounds painted");
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            send_scroll(vcx, pos, true, ScrollDelta::Lines(point(0.0, -2.0)));
+            assert_eq!(dlg_scroll.offset().y, list_y0, "repair list: Ctrl+wheel swallowed");
+            send_scroll(vcx, pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
+            assert!(dlg_scroll.offset().y < list_y0, "repair list: plain wheel scrolls list");
+            vcx.update(|_, cx| {
+                let top = ed.read(cx).list.logical_scroll_top();
+                assert_eq!((top.item_ix, f32::from(top.offset_in_item)), body_top0, "repair list: editor body did not scroll");
+            });
+        }
+
+        // Before #2: tooltip ignores Ctrl+touchpad and upward wheel at top, closes on real scroll.
+        {
+            use gpui::{div, prelude::*};
+            struct TipView(gpui::ScrollHandle);
+            impl gpui::Render for TipView {
+                fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+                    div()
+                        .id("tip-scroll")
+                        .relative()
+                        .w(px(300.0))
+                        .h(px(200.0))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.0)
+                        .child(crate::tooltip::TooltipTrigger::new(
+                            "tip-trigger",
+                            div().h(px(24.0)).child("hover me"),
+                            |_, _| div().debug_selector(|| "test-tip-body".into()).child("Tip text").into_any_element(),
+                        ))
+                        .children((0..40).map(|i| div().h(px(24.0)).child(format!("row {i}"))))
+                        .child(crate::smooth_scroll::wheel_for_handle("tip-scroll-smooth", self.0.clone(), None))
+                }
+            }
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let handle = gpui::ScrollHandle::new();
+            let h_view = handle.clone();
+            let (_, vcx) = cx.add_window_view(move |_, _| TipView(h_view));
+            vcx.simulate_resize(size(px(400.0), px(300.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            let tip_pos = point(px(40.0), px(12.0));
+            vcx.simulate_mouse_move(tip_pos, None, Modifiers::default());
+            vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            assert!(vcx.debug_bounds("test-tip-body").is_some(), "tooltip shown after hover");
+            let epoch_before = crate::smooth_scroll::scroll_epoch();
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            send_scroll(vcx, tip_pos, true, ScrollDelta::Pixels(point(px(0.0), px(-20.0))));
+            assert_eq!(handle.offset().y, px(0.0), "tooltip host: Ctrl+touchpad did not scroll");
+            assert_eq!(crate::smooth_scroll::scroll_epoch(), epoch_before, "tooltip host: Ctrl+touchpad did not bump scroll_epoch");
+            assert!(vcx.debug_bounds("test-tip-body").is_some(), "tooltip stays visible on Ctrl+touchpad");
+            crate::smooth_scroll::clear_touchpad_memory_for_test();
+            send_scroll(vcx, tip_pos, false, ScrollDelta::Lines(point(0.0, 1.0)));
+            assert_eq!(handle.offset().y, px(0.0), "tooltip host: upward wheel at top did not scroll");
+            assert_eq!(crate::smooth_scroll::scroll_epoch(), epoch_before, "tooltip host: upward wheel at top did not bump scroll_epoch");
+            assert!(vcx.debug_bounds("test-tip-body").is_some(), "tooltip stays visible on upward wheel at top");
+            send_scroll(vcx, tip_pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
+            assert!(handle.offset().y < px(0.0), "tooltip host: downward wheel scrolled");
+            assert_ne!(crate::smooth_scroll::scroll_epoch(), epoch_before, "tooltip host: real downward scroll bumped scroll_epoch");
+            assert!(vcx.debug_bounds("test-tip-body").is_none(), "tooltip closes on real downward scroll");
+        }
     }
 
     #[test]

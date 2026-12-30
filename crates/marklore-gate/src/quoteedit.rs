@@ -172,6 +172,8 @@ pub(crate) struct DragState {
     pub(crate) list_bounds: std::cell::Cell<Bounds<Pixels>>,
     pub(crate) diagram_open: Option<TextPath>,
     pub(crate) diagram_bodies: std::rc::Rc<std::cell::RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
+    pub(crate) edge_track: crate::find::input_drag::ListEdgeTrack,
+    pub(crate) leave_subs: Option<[gpui::Subscription; 2]>,
 }
 
 pub(crate) struct DragMove {
@@ -393,18 +395,18 @@ impl Editor {
             gap
         } else if let Some(Some(np)) = self.node_selection() {
             (np.clone(), !forward)
-        } else if self.caret_in_closed_block() || self.doc.flat(&self.caret.path).is_none() {
+        } else if self.caret_in_closed_block() || self.flat_cached(&self.caret.path).is_none() {
             (self.caret.path.clone(), !forward)
         } else {
             return true;
         };
         let editable = |p: &TextPath| {
-            self.doc.flat(p).is_some()
+            self.flat_cached(p).is_some()
                 && !(self.doc.is_math_display(p) && !self.is_math_open(p))
                 && !(self.doc.is_frontmatter(p) && self.prop_card.source_open != Some(p.block))
-                && !(self.doc.is_local_raw_block(p) && !self.is_raw_block_open(p))
+                && !(self.is_local_raw_block_cached(p) && !self.is_raw_block_open(p))
         };
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         let inside = self
             .shown_places_in(gp.block)
             .into_iter()
@@ -575,7 +577,7 @@ impl Editor {
         self.rule_at(path)
             || self.is_diagram_atom(path)
             || (self.doc.is_math_display(path) && !self.is_math_open(path))
-            || ((self.doc.is_local_raw_block(path) || self.doc.is_raw_html_atom(path))
+            || ((self.is_local_raw_block_cached(path) || self.is_raw_html_atom_cached(path))
                 && !self.is_raw_block_open(path))
     }
 
@@ -621,7 +623,7 @@ impl Editor {
             places.iter().rev().find(|p| p.steps.starts_with(&target.steps)).cloned()
         };
         if let Some(p) = in_sib {
-            let at = if forward { 0 } else { self.doc.flat(&p).map_or(0, |f| f.text.len()) };
+            let at = if forward { 0 } else { self.flat_cached(&p).map_or(0, |f| f.text.len()) };
             self.move_to(Caret { path: p, at }, false, cx);
             return true;
         }
@@ -688,7 +690,7 @@ impl Editor {
             return false;
         };
         self.quote_gap = None;
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         if forward != after {
             let in_quote: Vec<TextPath> = self
                 .doc
@@ -713,7 +715,7 @@ impl Editor {
             (0..block).rev().find_map(|b| self.shown_places_in(b).into_iter().last())
         };
         if let Some(p) = target {
-            let at = if forward { 0 } else { self.doc.flat(&p).map_or(0, |f| f.text.len()) };
+            let at = if forward { 0 } else { self.flat_cached(&p).map_or(0, |f| f.text.len()) };
             self.move_to(Caret { path: p, at }, false, cx);
         } else {
             // Still at the edge of the note: stay in the gap cursor.
@@ -764,17 +766,17 @@ impl Editor {
                 lay.index_for(point(x - b.origin.x, y))
             }
             _ if down => 0,
-            _ => self.doc.flat(next).map_or(0, |f| f.text.len()),
+            _ => self.flat_cached(next).map_or(0, |f| f.text.len()),
         }
     }
 
     /// Editable text range across the entire note for whole-note formatting.
     pub(crate) fn whole_note_text_range(&self) -> Option<(Caret, Caret)> {
         let editable = |p: &TextPath| {
-            self.doc.flat(p).is_some()
+            self.flat_cached(p).is_some()
                 && !self.doc.is_code(p)
                 && !self.doc.is_frontmatter(p)
-                && !self.doc.is_local_raw_block(p)
+                && !self.is_local_raw_block_cached(p)
                 && !self.doc.is_math_display(p)
         };
         let mut places = (0..self.doc.blocks.len())
@@ -782,7 +784,7 @@ impl Editor {
             .filter(|p| editable(p));
         let first = places.next()?;
         let last = places.last().unwrap_or_else(|| first.clone());
-        let end = self.doc.flat(&last).map_or(0, |f| f.text.len());
+        let end = self.flat_cached(&last).map_or(0, |f| f.text.len());
         Some((Caret { path: first, at: 0 }, Caret { path: last, at: end }))
     }
 
@@ -840,7 +842,7 @@ impl Editor {
                 places.iter().find(|p| p.steps.starts_with(&gp.steps)).cloned()
             };
             if let Some(p) = inside {
-                let at = if after { self.doc.flat(&p).map_or(0, |f| f.text.len()) } else { 0 };
+                let at = if after { self.flat_cached(&p).map_or(0, |f| f.text.len()) } else { 0 };
                 self.move_to(Caret { path: p, at }, false, cx);
                 return true;
             }
@@ -856,7 +858,7 @@ impl Editor {
             (0..gp.block).rev().find_map(|b| self.shown_places_in(b).into_iter().last())
         };
         if let Some(p) = target {
-            let at = if forward { 0 } else { self.doc.flat(&p).map_or(0, |f| f.text.len()) };
+            let at = if forward { 0 } else { self.flat_cached(&p).map_or(0, |f| f.text.len()) };
             self.move_to(Caret { path: p, at }, false, cx);
         } else {
             self.block_gap = Some((gp, after));
@@ -879,7 +881,7 @@ impl Editor {
             cx.notify();
             return true;
         }
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         if let Some(next) = self.place_beside(forward) {
             let at = if forward { 0 } else { len_of(&next) };
             self.move_to(Caret { path: next, at }, false, cx);
@@ -978,7 +980,7 @@ impl Editor {
             (next, false, next_after)
         };
         if prospective_anchor.is_none() {
-            prospective_anchor = Some(crate::editor::sanitize_caret(&self.doc, self.caret.clone()));
+            prospective_anchor = Some(self.sanitize_caret_cached(self.caret.clone()));
             ab = self.sel_edge().head_before;
             aa = self.sel_edge().head_after;
             task_anchor = self.sel_edge().task_caret;
@@ -1032,7 +1034,7 @@ impl Editor {
         } else {
             let e = self.sel_edge();
             Some((
-                Some(crate::editor::sanitize_caret(&self.doc, self.caret.clone())),
+                Some(self.sanitize_caret_cached(self.caret.clone())),
                 e.head_before,
                 e.head_after,
                 e.task_caret,
@@ -1062,7 +1064,7 @@ impl Editor {
         if self.math_pop.is_some() {
             self.finish_math_pop(true, cx);
         }
-        let caret = crate::editor::sanitize_caret(&self.doc, caret);
+        let caret = self.sanitize_caret_cached(caret);
         if let Some(anc) = anchor.as_ref()
             && !self.may_select_between(&anc.path, &caret.path)
         {
@@ -1162,7 +1164,7 @@ impl Editor {
     }
 
     pub(crate) fn drag_caret(&mut self, caret: Caret, upstream: bool, cx: &mut Context<Self>) {
-        let caret = crate::editor::sanitize_caret(&self.doc, caret);
+        let caret = self.sanitize_caret_cached(caret);
         if !self.dragging || self.cells.sel.is_some() {
             return;
         }
@@ -1514,14 +1516,7 @@ impl Editor {
     }
 
     pub(crate) fn remeasure_block_keeping_reading_line(&mut self, ix: usize) {
-        let Some(item_ix) = self.block_to_list_item(ix) else {
-            return;
-        };
-        if item_ix >= self.list.item_count() {
-            return;
-        }
-        self.capture_reading_pin(ix);
-        self.list.remeasure_items(item_ix..item_ix + 1);
+        self.reestimate_rows(Some(ix..ix + 1), true);
     }
 
     fn is_atomic_pin_path(&self, path: &TextPath) -> bool {
@@ -1531,7 +1526,7 @@ impl Editor {
         }) || self.doc.is_math_display(&TextPath::top(path.block));
         block_is_atomic
             || self.doc.is_math_display(path)
-            || self.doc.is_html_image_line(path)
+            || self.is_html_image_line_cached(path)
             || matches!(self.doc.node(path), Some(Block::Raw { .. }))
             || matches!(self.doc.node(path), Some(Block::Paragraph(ins)) if marklore_core::images::is_image_line(ins))
     }
@@ -1895,7 +1890,7 @@ impl Editor {
                 continue;
             }
             for p in self.shown_places_in(ix) {
-                if let Some(flat) = self.doc.flat(&p) {
+                if let Some(flat) = self.flat_cached(&p) {
                     let sel = self.selected_in(&p);
                     let same_block = self.sel().is_some_and(|(s, e)| s.path == p && e.path == p);
                     for (off, inline) in flat.objects() {
@@ -1929,7 +1924,7 @@ impl Editor {
                 || self.sel().is_some_and(|(s, e)| {
                     (s.path.block..=e.path.block).any(|b| {
                         self.shown_places_in(b).into_iter().any(|p| {
-                            self.doc.flat(&p).is_some_and(|f| {
+                            self.flat_cached(&p).is_some_and(|f| {
                                 let sel = self.selected_in(&p);
                                 f.objects().any(|(off, inl)| {
                                     matches!(inl, marklore_core::Inline::Math { .. })
@@ -2000,8 +1995,8 @@ impl Editor {
                 if self.is_selectable_atom(path)
                     || self.is_diagram_block(path)
                     || self.doc.is_frontmatter(path)
-                    || self.doc.is_local_raw_block(path)
-                    || self.doc.is_raw_html_atom(path)
+                    || self.is_local_raw_block_cached(path)
+                    || self.is_raw_html_atom_cached(path)
                     || self.doc.table_cells(path).is_some()
                 {
                     out.push(path.clone());
@@ -2032,7 +2027,7 @@ impl Editor {
     }
 
     pub(crate) fn step_select_atom(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         if let Some(Some(np)) = self.node_selection().map(|p| p.cloned()) {
             self.start_atom_drag(&np, forward, true, cx);
             return true;
@@ -2096,10 +2091,10 @@ impl Editor {
                 if self.is_task_item_start(&p).is_some() {
                     0
                 } else {
-                    self.doc.flat(&p).map_or(0, |f| if f.text.is_empty() { 0 } else { f.next(0) })
+                    self.flat_cached(&p).map_or(0, |f| if f.text.is_empty() { 0 } else { f.next(0) })
                 }
             } else {
-                self.doc.flat(&p).map_or(0, |f| if f.text.is_empty() { 0 } else { f.prev(f.text.len()) })
+                self.flat_cached(&p).map_or(0, |f| if f.text.is_empty() { 0 } else { f.prev(f.text.len()) })
             };
             let task_back = !extending && forward && anc.path == p && anc.at == 0 && e.task_anchor == 2;
             self.move_to(Caret { path: p, at }, true, cx);
@@ -2925,18 +2920,30 @@ impl Editor {
     }
 
     /// Ends a held drag where it is; later moves leave what is typed then alone.
-    pub(crate) fn stop_drag(&mut self) {
+    pub(crate) fn stop_drag(&mut self) -> bool {
+        let was_outer = self.dragging
+            || self.autoscroll.is_some()
+            || self.pressed.is_some()
+            || self.math_edit.pressed.is_some()
+            || self.cells.press.is_some();
         self.dragging = false;
         self.autoscroll = None;
         self.pressed = None;
         self.math_edit.pressed = None;
         self.cells.press = None;
         let d = self.drag_state_mut();
+        let was_inner = d.last_pos.is_some()
+            || d.follows_page
+            || d.before_draw.is_some()
+            || d.gap_origin.is_some()
+            || d.pending_drag_sample.is_some();
         d.last_pos = None;
         d.follows_page = false;
         d.before_draw = None;
         d.gap_origin = None;
         d.pending_drag_sample = None;
+        d.edge_track.reset();
+        was_outer || was_inner
     }
 
     pub(crate) fn reset_pointer_and_hit_state(&mut self) {

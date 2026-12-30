@@ -457,6 +457,29 @@ pub(crate) fn math_pipes(s: &[char]) -> Vec<bool> {
     guard
 }
 
+/// `src` with the pipes inside formulas hidden from the table rule (Electron's
+/// `folio_math_tables`), so `| $a|b$ | c |` reads as a row of two cells, and
+/// the character that stands for them. It is of the same length and not in
+/// `src`, so offsets stay; whoever reads the parsed text puts the pipes back,
+/// in code as in prose, so no line needs to be known as code here.
+pub(crate) fn mask_math_pipes(src: &str) -> Option<(String, char)> {
+    if !src.contains('|') || !(src.contains('$') || src.contains("\\(")) {
+        return None;
+    }
+    let marker = ('\u{1}'..='\u{8}').chain('\u{e}'..='\u{1f}').find(|&c| !src.contains(c))?;
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive('\n') {
+        if line.contains('|') {
+            let chars: Vec<char> = line.chars().collect();
+            let guard = math_pipes(&chars);
+            out.extend(chars.iter().zip(guard).map(|(&c, g)| if g { marker } else { c }));
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out != src).then_some((out, marker))
+}
+
 /// Column width as Electron's `textWidth` counts it.
 fn text_width(text: &str) -> usize {
     text.chars()

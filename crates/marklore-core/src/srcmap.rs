@@ -212,6 +212,7 @@ fn cmark_source_glyphs(text: &str) -> Vec<(char, Range<usize>)> {
 /// The characters of `text` as the reader reads it: its formulas in every form,
 /// and the links its note's reference definitions give.
 fn cmark_glyphs_and_quote_spans(text: &str) -> (Vec<(char, Range<usize>)>, Vec<Range<usize>>) {
+    let source = text;
     let masked = crate::read::mask_formulas(text);
     let text = masked.as_deref().unwrap_or(text);
     let mut glyphs = Vec::new();
@@ -237,6 +238,14 @@ fn cmark_glyphs_and_quote_spans(text: &str) -> (Vec<(char, Range<usize>)>, Vec<R
             _ => {}
         }
         push_cmark_event_glyphs(text, event, range, &mut atom_end, &mut glyphs);
+    }
+    if masked.is_some() {
+        // A pipe hidden from the table rule in what is no formula (code).
+        for (c, range) in &mut glyphs {
+            if source.get(range.clone()) == Some("|") {
+                *c = '|';
+            }
+        }
     }
     (glyphs, quote_spans)
 }
@@ -928,6 +937,19 @@ fn collect_block_mappings(
                 kind: LocatedBlockKind::Block,
                 source_range: slice_offset..slice_offset + slice.len(),
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bar_in_code_is_read_as_a_bar() {
+        for text in ["```\n$a|b$\n```\n", "    $a|b$\n", "````\n```\n\\(a|b\\)\n````\n"] {
+            let read: String = cmark_source_glyphs(text).into_iter().map(|(c, _)| c).collect();
+            assert!(!read.chars().any(|c| c.is_control() && c != '\n'), "{text:?}: {read:?}");
         }
     }
 }

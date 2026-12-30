@@ -616,6 +616,24 @@ pub(crate) fn forget_heights(list: &ListState) {
     }
 }
 
+/// Replaces all row height estimates (including the top row) while keeping the top
+/// row's scroll anchor position.
+pub(crate) fn replace_item_height_hints(list: &ListState, hints: Vec<Pixels>) {
+    let count = list.item_count();
+    if count == 0 {
+        return;
+    }
+    let above = list.logical_scroll_top().item_ix.min(count);
+    let top_hint = hints.get(above).copied();
+    forget_heights(list);
+    set_item_height_hints(list, hints);
+    if let Some(h) = top_hint
+        && above < count
+    {
+        list.remeasure_item_as(above, h);
+    }
+}
+
 fn scroll_delta_from(
     list: &ListState,
     prev: gpui::ListOffset,

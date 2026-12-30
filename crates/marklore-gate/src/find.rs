@@ -971,7 +971,9 @@ impl FindInput {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        self.drag.stop();
+        if self.drag.stop() {
+            return;
+        }
         #[cfg(windows)]
         if let Some(ime) = self.native_preedit.take().filter(|_| self.marked.is_some()) {
             cx.spawn(async move |_, _| ime.cancel()).detach();

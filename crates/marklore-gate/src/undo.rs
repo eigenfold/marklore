@@ -62,8 +62,8 @@ pub(crate) struct UndoLog {
     /// An edit of the open group is under way: `ended` records where it ends.
     pending: bool,
     source_group: Cell<Option<SourceGroup>>,
-    /// Structural-sharing shadow of the live `Document::blocks` at `shadow_rev`.
-    shadow: RefCell<(Option<u64>, Vec<SavedBlock>)>,
+    /// Structural-sharing shadow of the live `Document::blocks` at `(doc_rev, raw_inner_rev)`.
+    shadow: RefCell<(Option<(u64, u64)>, Vec<SavedBlock>)>,
 }
 
 impl Default for UndoLog {
@@ -95,7 +95,7 @@ impl UndoLog {
         } else {
             st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
         }
-        st.0 = Some(doc_rev);
+        st.0 = Some((doc_rev, doc.raw_inner_rev()));
     }
 
     /// Blocks `lo..old_hi` of the note became `lo..new_hi`.
@@ -112,7 +112,7 @@ impl UndoLog {
                 .map(|e| SavedBlock::from_entry(e, doc))
                 .collect();
             st.1.splice(lo..old_hi, next);
-            st.0 = Some(doc_rev);
+            st.0 = Some((doc_rev, doc.raw_inner_rev()));
         } else {
             st.0 = None;
             st.1.clear();
@@ -123,7 +123,7 @@ impl UndoLog {
         let mut st = self.shadow.borrow_mut();
         if st.0.is_some() && st.1.len() == doc.blocks.len() && k < st.1.len() {
             st.1[k] = SavedBlock::from_entry(&doc.blocks[k], doc);
-            st.0 = Some(doc_rev);
+            st.0 = Some((doc_rev, doc.raw_inner_rev()));
         } else {
             st.0 = None;
             st.1.clear();
@@ -132,8 +132,10 @@ impl UndoLog {
 
     pub(crate) fn follow_shadow_rev(&self, from: u64, to: u64) {
         let mut st = self.shadow.borrow_mut();
-        if st.0 == Some(from) {
-            st.0 = Some(to);
+        if let Some((r, _)) = &mut st.0
+            && *r == from
+        {
+            *r = to;
         }
     }
 
@@ -142,13 +144,14 @@ impl UndoLog {
     }
 
     fn ensure_shadow<'a>(
-        st: &'a mut (Option<u64>, Vec<SavedBlock>),
+        st: &'a mut (Option<(u64, u64)>, Vec<SavedBlock>),
         doc: &Document,
         doc_rev: u64,
     ) -> &'a Vec<SavedBlock> {
-        if st.0 != Some(doc_rev) || st.1.len() != doc.blocks.len() {
+        let key = Some((doc_rev, doc.raw_inner_rev()));
+        if st.0 != key || st.1.len() != doc.blocks.len() {
             st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
-            st.0 = Some(doc_rev);
+            st.0 = key;
         }
         &st.1
     }
@@ -255,7 +258,7 @@ impl UndoLog {
     ) -> (usize, usize, usize) {
         let old_len = doc.blocks.len();
         let st = self.shadow.borrow();
-        let cur_len_ok = trust_shadow && st.0 == Some(doc_rev) && st.1.len() == old_len;
+        let cur_len_ok = trust_shadow && st.0 == Some((doc_rev, doc.raw_inner_rev())) && st.1.len() == old_len;
         let same = |oi: usize, ti: usize| {
             if cur_len_ok {
                 target[ti].same_version(&st.1[oi], doc)

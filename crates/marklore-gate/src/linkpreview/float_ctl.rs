@@ -90,7 +90,8 @@ impl NotePeek {
     pub(super) fn remeasure_preserving_scroll(&self) {
         if let Some(loaded) = &self.loaded {
             let top = loaded.list.logical_scroll_top();
-            loaded.list.remeasure();
+            let (inner_w, viewport_h) = self.preview_card_metrics();
+            self.reestimate_loaded_for(inner_w, viewport_h);
             loaded.list.scroll_to(top);
         }
     }

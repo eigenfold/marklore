@@ -257,8 +257,7 @@ impl NotePeek {
             self.zoom_buttons.borrow_mut().clear();
             self.header_buttons.borrow_mut().clear();
         }
-        let ui = crate::shell_style::ui_scale();
-        let body_h = (card_h - ui.card_header_h - ui.peek_footer_h).max(0.0);
+        let body_h = super::folds::card_body_height(card_h);
         self.card_viewport_h.set(body_h);
 
         let card_focused = self.card_focus.is_focused(window);
@@ -279,6 +278,8 @@ impl NotePeek {
             let sections = loaded.sections.clone();
             let folded_sections = loaded.folded_sections.clone();
             let details_folds = loaded.details_folds.clone();
+            let code_open = loaded.code_open.clone();
+            let code_unwrapped = loaded.code_unwrapped.clone();
             let prop_unfolded = loaded.prop_unfolded;
             let prop_more_open = loaded.prop_more_open;
             let formulas = self.formulas.clone();
@@ -292,7 +293,10 @@ impl NotePeek {
             let img_store = self.images.clone();
             let lib_root = self.library_root.clone();
             let pad_x = space::S6;
-            let inner_w = px((card_w - pad_x * 2.0).max(160.0));
+            let inner_w = px(super::folds::card_inner_width(card_w));
+            if self.drag.is_none() {
+                self.sync_loaded_estimates_for_size(f32::from(inner_w), body_h);
+            }
             let is_footnote_preview = loaded.is_footnote_preview;
             let footnote_preview_num = loaded.footnote_preview_num;
             let show_footnotes = !is_footnote_preview && !footnotes.is_empty();
@@ -374,6 +378,8 @@ impl NotePeek {
                             footnotes: Some(&footnotes),
                             in_footnote: footnote_preview_num,
                             details_folds: Some(&details_folds),
+                            code_open: Some(&code_open),
+                            code_unwrapped: Some(&code_unwrapped),
                             prop_unfolded,
                             prop_more_open,
                             folds: Some(folds),

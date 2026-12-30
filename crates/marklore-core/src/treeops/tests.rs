@@ -1080,7 +1080,7 @@ mod suite {
         for row in rows.lines().skip(1) {
             let fields: Vec<_> = row.split('\t').collect();
             let [case, source, heading, index_label, typed, index_state, blocked, file, title, applied] = fields[..] else { panic!("{row}") };
-            let dir = std::env::temp_dir().join(format!("marklore-rename-effect-{case}-{}", std::process::id()));
+            let dir = crate::paths::canonical_temp_dir().join(format!("marklore-rename-effect-{case}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             let root = dir.join("kb");
             let copies = dir.join("copies");

@@ -19,7 +19,7 @@ use super::export_html::{
     HtmlBlockState, format_list, format_list_item, is_safe_href,
     linkify_bare_urls, parse_export_img_tag, render_html_block,
 };
-use super::{ExportContext, ExportError, escape_html, is_anchor_only_inline};
+use super::{ExportContext, ExportError, escape_html};
 
 #[derive(Clone, Copy)]
 enum CursorStep {
@@ -678,7 +678,7 @@ fn render_model_block(
                 },
                 ctx,
             )?;
-            if is_anchor_only_inline(&html) {
+            if crate::htmltarget::is_only_link_targets(&html) {
                 out.push_str(&format!("<p class=\"anchor-only\">{html}</p>\n"));
             } else {
                 out.push_str(&format!("<p>{html}</p>\n"));

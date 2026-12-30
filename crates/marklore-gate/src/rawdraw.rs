@@ -18,6 +18,7 @@ use gpui::{
 };
 use marklore_core::edit::{ATOM, Flat, TextPath};
 use marklore_core::footnotes::FootnoteIndex;
+use marklore_core::htmltarget::is_bare_target;
 use marklore_core::images::ImageAlign;
 use marklore_core::model::plain;
 use marklore_core::rawview::{self, Align, HtmlBlock, HtmlInline, RawView};
@@ -227,6 +228,8 @@ fn build_prepared(kind: RawKind, source: &str) -> PreparedView {
 }
 
 pub(super) fn cached_view(kind: RawKind, source: &str) -> Rc<PreparedView> {
+    #[cfg(test)]
+    marklore_core::edit::raw_source_lookups::count();
     let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
     let ref_hash = active_ref_defs_hash();
     let key = cache_key(tag, ref_hash, source);
@@ -483,12 +486,7 @@ fn draw_raw_view(
     let view = match &note {
         Some(note) => Rc::clone(&note.view),
         None => {
-            let paint_rev = parts
-                .editor
-                .as_ref()
-                .map(|e| e.paint_rev)
-                .or_else(|| host.within_raw().and_then(|w| w.parts.editor.as_ref()).map(|e| e.paint_rev));
-            if let Some((hits, doc_rev)) = parts.table_hits.zip(paint_rev) {
+            if let Some((hits, doc_rev)) = parts.table_hits.zip(parts.doc_rev) {
                 let tag = kind_tag(kind) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
                 let ref_hash = active_ref_defs_hash();
                 table::note_raw_view(hits, path, (doc_rev, tag, ref_hash), || cached_view(kind, source))
@@ -556,14 +554,32 @@ fn draw_raw_view(
     }
 }
 
+const RAW_SOURCE_SCALE: f32 = 0.85;
+const RAW_SOURCE_PAD_X_EM: f32 = 0.5;
+const RAW_SOURCE_PAD_Y_EM: f32 = 0.25;
+
+/// Height of a raw block drawn as plain monospace source (`render_source`).
+pub(crate) fn raw_source_height(source: &str, font_px: f32, line_height: f32, width: f32) -> f32 {
+    let size = font_px * RAW_SOURCE_SCALE;
+    let inner_w = (width - 2.0 * RAW_SOURCE_PAD_X_EM * font_px).max(size);
+    let rows = crate::sections::code_rows(source, Some(inner_w / size.max(1.0))) as f32;
+    2.0 * RAW_SOURCE_PAD_Y_EM * font_px + rows * size * line_height
+}
+
 /// A raw block as its source `flat`, the text `number` of the raw block it is in.
 fn render_source(inside: &RawHost<'_>, number: usize, flat: &Rc<Flat>, style: &TextStyle) -> AnyElement {
     let n = f32::from(style.size);
     let mut mono_style = style.clone();
     mono_style.font = style.mono.clone();
-    mono_style.size = style.size * 0.85;
+    mono_style.size = style.size * RAW_SOURCE_SCALE;
     mono_style.color = style.muted;
-    let frame = div().w_full().flex().flex_col().bg(style.code_bg).px(px(0.5 * n)).py(px(0.25 * n));
+    let frame = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(style.code_bg)
+        .px(px(RAW_SOURCE_PAD_X_EM * n))
+        .py(px(RAW_SOURCE_PAD_Y_EM * n));
     match inside.selectable(number, &mono_style, TextAlign::Left) {
         Some(text) => frame.child(text.as_code(Rc::default())).into_any_element(),
         None => frame.child(code_text(inside, number, Rc::clone(flat), mono_style)).into_any_element(),
@@ -612,11 +628,6 @@ fn font_for_marks(style: &TextStyle, m: Marks, cfg: &crate::settings::Settings) 
 
 fn stroke_thickness(style: &TextStyle) -> Pixels {
     px((f32::from(style.size) / 16.0).max(1.0))
-}
-
-fn is_anchor(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.starts_with("<a ") && (l.contains(" id=") || l.contains(" name=")) && !l.contains("href")
 }
 
 pub(crate) fn needs_rich_layout(inlines: &[Inline]) -> bool {
@@ -779,7 +790,7 @@ fn push_inlines_to_runs(
                 );
             }
             // A link target (`<a id=…></a>`) draws nothing, as Electron's page.
-            Inline::Raw { source } if is_anchor(source) || source.eq_ignore_ascii_case("</a>") => {}
+            Inline::Raw { source } if is_bare_target(source) || source.eq_ignore_ascii_case("</a>") => {}
             // Inline HTML as the sanitized page shows it (`rawview::inline_atom`).
             Inline::Raw { source } if rawview::inline_atom(source) != rawview::InlineAtom::Source => {
                 let (shown, link) = match rawview::inline_atom(source) {
@@ -1221,6 +1232,7 @@ fn render_code(
     });
     codetoolbar::CodeCard {
         editor: shown.map(|shown| shown.editor.clone()),
+        peek: inside.around.preview_peek(),
         path: shown.map_or_else(|| path.clone(), |shown| marklore_core::doc::Document::raw_html_path(&shown.raw_path, number)),
         editable: false,
         paint_rev: shown.map_or(0, |shown| shown.paint_rev),

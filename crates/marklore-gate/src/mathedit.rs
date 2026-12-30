@@ -343,7 +343,7 @@ impl Editor {
                 }
                 return true;
             }
-            if self.editable && self.doc.is_local_raw_block(&path) {
+            if self.editable && self.is_local_raw_block_cached(&path) {
                 self.open_raw_block(path, window, cx);
                 return true;
             }
@@ -444,7 +444,7 @@ impl Editor {
         self.active = None;
         self.upstream = false;
 
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         let all_places: Vec<TextPath> = (0..self.doc.blocks.len())
             .flat_map(|b| self.doc.places_in(b))
             .collect();
@@ -475,7 +475,7 @@ impl Editor {
         if p.cell.is_some() || self.caret.at != 2 {
             return false;
         }
-        let Some(f) = self.doc.flat(p) else {
+        let Some(f) = self.flat_cached(p) else {
             return false;
         };
         if !matches!(self.doc.node(p), Some(marklore_core::Block::Paragraph(_)))
@@ -524,7 +524,7 @@ impl Editor {
     /// involved, matching `codeedit.rs::code_vertical`.
     pub(crate) fn math_vertical(&self, down: bool, select: bool) -> Option<Caret> {
         let here = self.caret.path.clone();
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         if self.doc.is_math_display(&here) {
             if select {
                 return Some(Caret {

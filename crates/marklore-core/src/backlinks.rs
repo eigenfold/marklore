@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 
 use crate::doc::Document;
 use crate::edit::TextPath;
+use crate::htmltarget::for_each_block_target;
 use crate::i18n::t;
 use crate::linktarget::{LinkTarget, Place};
-use crate::model::{Block, RawKind};
+use crate::model::Block;
+use crate::slug::walk_block;
 use crate::srcmap::{MappedLeaf, block_source_ranges, map_block};
 use crate::treeops::{
     find_destinations, splice_byte_edits, try_rewrite_links, CaseTwins, DestKind, InlineSpan,
@@ -236,60 +238,6 @@ pub fn contains_ci(hay: &str, needle: &str) -> bool {
         return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
     }
     hay.to_lowercase().contains(&needle.to_lowercase())
-}
-
-/// Scans `<tag ... id="...">` anchors on a code-blanked line. Returns `(full_range, id)` pairs.
-fn scan_explicit_anchors(line: &str) -> Vec<(Range<usize>, String)> {
-    let mut out = Vec::new();
-    let bytes = line.as_bytes();
-    let lower = line.to_ascii_lowercase();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && i + 1 < bytes.len()
-            && bytes[i + 1].is_ascii_alphabetic()
-        {
-            if let Some(gt_rel) = line[i..].find('>') {
-                let tag_end = i + gt_rel + 1;
-                let tag = &line[i..tag_end];
-                let tag_lower = &lower[i..tag_end];
-                // Find id="..." or id='...'
-                let mut pos = 0;
-                while let Some(rel) = tag_lower[pos..].find("id") {
-                    let abs = pos + rel;
-                    let before_ws = abs > 0 && tag.as_bytes()[abs - 1].is_ascii_whitespace();
-                    if before_ws {
-                        let mut k = abs + 2;
-                        while k < tag.len() && tag.as_bytes()[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if k < tag.len() && tag.as_bytes()[k] == b'=' {
-                            k += 1;
-                            while k < tag.len() && tag.as_bytes()[k].is_ascii_whitespace() {
-                                k += 1;
-                            }
-                            if k < tag.len() && (tag.as_bytes()[k] == b'"' || tag.as_bytes()[k] == b'\'') {
-                                let q = tag.as_bytes()[k];
-                                k += 1;
-                                if let Some(qend) = tag[k..].find(q as char) {
-                                    let val = &tag[k..k + qend];
-                                    if !val.is_empty() {
-                                        out.push((i..tag_end, val.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    pos = abs + 2;
-                }
-                i = tag_end;
-                continue;
-            }
-        }
-        i += line[i..].chars().next().map_or(1, char::len_utf8);
-    }
-    out
 }
 
 /// Port of `src/backlinks.js::tidySnippet`.
@@ -1142,7 +1090,7 @@ pub fn line_col_place(doc: &Document, source: &str, line: usize, col: usize) -> 
 }
 
 /// Returns a short display label for any top-level block (`src/backlinks.js::blockLabel`),
-/// plus any explicit `<a id="...">` attached directly to or preceding it.
+/// plus the names of every HTML jump target in it.
 pub fn block_anchor_ids(doc: &Document, block_ix: usize) -> Vec<String> {
     let mut ids = Vec::new();
     let Some(entry) = doc.blocks.get(block_ix) else {
@@ -1151,24 +1099,16 @@ pub fn block_anchor_ids(doc: &Document, block_ix: usize) -> Vec<String> {
     if let Some(target) = crate::ctxanchor::anchor_at_block(doc, &crate::edit::TextPath::top(block_ix)) {
         ids.push(target.id);
     }
-    // Also collect explicit inline anchors inside paragraphs/quotes/lists
-    if let Block::Paragraph(inlines) = &entry.block {
-        for inline in inlines {
-            if let crate::model::Inline::Raw { source } = inline {
-                for (_, id) in scan_explicit_anchors(source) {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
+    walk_block(&entry.block, block_ix, |_, block, _| {
+        for_each_block_target(block, &mut |target| {
+            for name in target.names() {
+                if !ids.iter().any(|id| id == name) {
+                    ids.push(name.to_string());
                 }
             }
-        }
-    } else if let Block::Raw { source, kind: RawKind::Html | RawKind::Other, .. } = &entry.block {
-        for (_, id) in scan_explicit_anchors(source) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
+        });
+        None::<()>
+    });
     ids
 }
 

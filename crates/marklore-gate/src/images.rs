@@ -30,13 +30,16 @@ pub(crate) mod imggrants;
 #[allow(clippy::disallowed_methods)]
 #[path = "raster_cache.rs"]
 pub(crate) mod raster_cache;
+mod cache;
 pub(crate) mod caption;
 mod html;
+use cache::ImageCache;
 pub use html::render_html_image;
 
+use crate::imganim::{AnimBudget, GifAnimStream};
 use crate::imgdecode::{
-    DecodeTarget, GifAnimInfo, ImageContent, ImageMeta, ImageProblem, LoadFailure, PaintSource, Reread,
-    capped_device_size, downsample, estimate_render_bytes, first_frame_only, load_data,
+    DecodeTarget, DecodedImage, ImageMeta, ImageProblem, LoadFailure, PaintSource, Reread,
+    capped_device_size, downsample, estimate_render_bytes, load_data,
     load_local, needs_downsampling, raster_want_dims, reread, svg_variant_size,
 };
 #[cfg(test)]
@@ -125,15 +128,39 @@ impl PaintImage {
     }
 }
 
-type PaintedBitmap = (Arc<RenderImage>, Option<(GifAnimInfo, std::time::Instant)>);
+#[derive(Clone)]
+pub(super) enum ImageContent {
+    Raster(Arc<RenderImage>),
+    Animated(Arc<GifAnimStream>),
+    Svg { tree: Arc<ParsedSvg>, natural: Size<Pixels> },
+}
 
-pub(crate) fn defer_drop_images(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+enum PaintedBitmap {
+    Still(Arc<RenderImage>),
+    Animated(Arc<GifAnimStream>),
+}
+
+pub(crate) enum DroppedImage {
+    Still(Arc<RenderImage>),
+    AnimDrop(gpui::ImageId),
+    AnimPrune(std::sync::Weak<dyn gpui::AnimatedImageSource>),
+}
+
+pub(crate) fn defer_drop_images(images: Vec<DroppedImage>, cx: &mut App) {
     if images.is_empty() {
         return;
     }
     cx.defer(move |cx| {
         for image in images {
-            cx.drop_image(image, None);
+            match image {
+                DroppedImage::Still(img) => cx.drop_image(img, None),
+                DroppedImage::AnimDrop(id) => cx.drop_animated_image(id, None),
+                DroppedImage::AnimPrune(src) => {
+                    if let Some(src) = src.upgrade() {
+                        cx.prune_animated_image_frames(src, None);
+                    }
+                }
+            }
         }
     });
 }
@@ -164,6 +191,7 @@ enum Entry {
         bytes: usize,
         last_used: u64,
         painted_frame: u64,
+        retained_frame: u64,
         decoded_max_dim: u32,
     },
     Evicted {
@@ -202,394 +230,6 @@ pub(crate) struct ImageResolutionRecord {
     pub natural_px: Option<(i32, i32)>,
     pub upgrading: bool,
     pub painted_frame: u64,
-}
-
-struct ImageCache {
-    target: WakeTarget,
-    entries: HashMap<ImageKey, Entry>,
-    clock: u64,
-    decoded_bytes: usize,
-    failed_variants: HashSet<VariantKey>,
-    bitmaps: RasterCache<VariantPicture, VariantSize, Arc<RenderImage>>,
-    max_parsed_svgs: Option<usize>,
-    active_preview_key: Option<String>,
-    preview_owner_keys: HashMap<String, HashSet<ImageKey>>,
-    anim_starts: HashMap<ImageKey, std::time::Instant>,
-    paint_frame: u64,
-    screen_epoch: u64,
-    last_screen_sig: u64,
-    row_doc_rev: u64,
-    row_entries: HashMap<usize, HashSet<ImageKey>>,
-    row_bitmaps: HashMap<usize, HashSet<VariantKey>>,
-    decoded_over_logged: bool,
-    svg_over_logged: bool,
-    #[cfg(feature = "shot")]
-    resolution_records: HashMap<(usize, ImageKey), ImageResolutionRecord>,
-    #[cfg(any(feature = "shot", test))]
-    evicted_entries: HashMap<ImageKey, (u64, u64)>,
-    #[cfg(any(feature = "shot", test))]
-    entry_thrash: u64,
-}
-
-impl ImageCache {
-    fn new(target: WakeTarget, max_parsed_svgs: Option<usize>, variant_budget: usize) -> Self {
-        Self {
-            target,
-            entries: HashMap::new(),
-            clock: 0,
-            decoded_bytes: 0,
-            failed_variants: HashSet::new(),
-            bitmaps: RasterCache::new(variant_budget),
-            max_parsed_svgs,
-            active_preview_key: None,
-            preview_owner_keys: HashMap::new(),
-            anim_starts: HashMap::new(),
-            paint_frame: 1,
-            screen_epoch: 0,
-            last_screen_sig: 0,
-            row_doc_rev: 0,
-            row_entries: HashMap::new(),
-            row_bitmaps: HashMap::new(),
-            decoded_over_logged: false,
-            svg_over_logged: false,
-            #[cfg(feature = "shot")]
-            resolution_records: HashMap::new(),
-            #[cfg(any(feature = "shot", test))]
-            evicted_entries: HashMap::new(),
-            #[cfg(any(feature = "shot", test))]
-            entry_thrash: 0,
-        }
-    }
-
-    fn anim_started_at(&mut self, key: &ImageKey) -> std::time::Instant {
-        *self.anim_starts.entry(key.clone()).or_insert_with(std::time::Instant::now)
-    }
-
-    fn decoded_budget(&self) -> usize {
-        match self.target {
-            WakeTarget::Main => DECODED_BUDGET_BYTES,
-            WakeTarget::Preview => PREVIEW_DECODED_BUDGET_BYTES,
-        }
-    }
-
-    fn variant_budget(&self) -> usize {
-        match self.target {
-            WakeTarget::Main => VARIANT_BUDGET_BYTES,
-            WakeTarget::Preview => PREVIEW_VARIANT_BUDGET_BYTES,
-        }
-    }
-
-    fn is_pinned_frame(&self, frame: u64) -> bool {
-        frame > 0 && self.paint_frame.saturating_sub(frame) <= 1
-    }
-
-    fn begin_paint_frame(&mut self, screen_sig: u64) {
-        if self.last_screen_sig != 0 && self.last_screen_sig != screen_sig {
-            self.screen_epoch = self.screen_epoch.saturating_add(1);
-        }
-        self.last_screen_sig = screen_sig;
-        self.paint_frame = self.paint_frame.saturating_add(1);
-        self.bitmaps.begin_frame(self.screen_epoch);
-        #[cfg(any(feature = "shot", test))]
-        {
-            let frame = self.paint_frame;
-            let epoch = self.screen_epoch;
-            self.evicted_entries
-                .retain(|_, &mut (ef, ep)| ef == frame || ep == epoch);
-        }
-    }
-
-    fn record_row_entry(&mut self, block: usize, key: &ImageKey) {
-        self.row_entries.entry(block).or_default().insert(key.clone());
-    }
-
-    fn record_row_bitmap(&mut self, block: usize, pic: &VariantPicture, size: VariantSize) {
-        let set = self.row_bitmaps.entry(block).or_default();
-        set.retain(|(p, s)| p != pic || *s == size);
-        set.insert((pic.clone(), size));
-    }
-
-    fn mark_entry_painted(&mut self, key: &ImageKey) {
-        if let Some(Entry::Loaded { last_used, painted_frame, .. }) = self.entries.get_mut(key) {
-            self.clock += 1;
-            *last_used = self.clock;
-            *painted_frame = self.paint_frame;
-        }
-    }
-
-    #[cfg(any(feature = "shot", test))]
-    fn note_entry_miss(&mut self, key: &ImageKey, _label: &str) {
-        if let Some((evict_frame, evict_epoch)) = self.evicted_entries.remove(key)
-            && (evict_frame == self.paint_frame || evict_epoch == self.screen_epoch)
-        {
-            self.entry_thrash += 1;
-            #[cfg(all(feature = "shot", not(test)))]
-            {
-                let msg = format!(
-                    "cache thrash in {_label}: evicted on-screen entry re-requested (frame={}, evict_frame={evict_frame}, epoch={evict_epoch})",
-                    self.paint_frame
-                );
-                crate::log(&msg);
-                assert!(false, "{msg}");
-            }
-        }
-    }
-
-    #[cfg(not(any(feature = "shot", test)))]
-    fn note_entry_miss(&mut self, _key: &ImageKey, _label: &str) {}
-
-    fn parsed_svg_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|e| matches!(e, Entry::Loaded { image: ImageContent::Svg { .. }, .. }))
-            .count()
-    }
-
-    fn record_preview_owner(&mut self, key: &ImageKey) {
-        if self.target != WakeTarget::Preview {
-            return;
-        }
-        let Some(owner_key) = self.active_preview_key.as_deref() else {
-            return;
-        };
-        if let Some(keys) = self.preview_owner_keys.get_mut(owner_key) {
-            keys.insert(key.clone());
-        } else {
-            let mut keys = HashSet::new();
-            keys.insert(key.clone());
-            self.preview_owner_keys.insert(owner_key.to_string(), keys);
-        }
-    }
-
-    fn peek(
-        &self,
-        key: &ImageKey,
-        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
-    ) -> ImageLookup {
-        match self.entries.get(key) {
-            Some(Entry::Loaded { image: ImageContent::Raster(..), meta, .. }) => {
-                ImageLookup::Loaded(PaintSource::Raster, *meta)
-            }
-            Some(Entry::Loaded { image: ImageContent::Svg { natural, .. }, meta, .. }) => {
-                ImageLookup::Loaded(PaintSource::Svg(*natural), *meta)
-            }
-            Some(Entry::Loading { meta, .. }) => {
-                if let Some(svg @ ImageMeta::Svg(natural, _)) = *meta
-                    && self.bitmaps.has_picture(&VariantPicture::Svg(key.clone()))
-                {
-                    ImageLookup::Loaded(PaintSource::Svg(natural), svg)
-                } else {
-                    ImageLookup::Loading(*meta)
-                }
-            }
-            Some(Entry::Evicted { meta }) => {
-                if let ImageMeta::Svg(natural, _) = *meta {
-                    let pic = VariantPicture::Svg(key.clone());
-                    if self.bitmaps.has_picture(&pic) {
-                        return ImageLookup::Loaded(PaintSource::Svg(natural), *meta);
-                    }
-                    if raster_queue.contains(&pic) {
-                        return ImageLookup::Loading(Some(*meta));
-                    }
-                }
-                ImageLookup::Unloaded(Some(*meta))
-            }
-            Some(Entry::Failed { failure, .. }) => ImageLookup::Failed(failure.clone()),
-            None => ImageLookup::Unloaded(None),
-        }
-    }
-
-    fn evict_over_budget_with(
-        &mut self,
-        keep: Option<&ImageKey>,
-        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
-        drop_image: impl FnMut(Arc<RenderImage>),
-    ) {
-        self.evict_over_budget_to(self.decoded_budget(), keep, raster_queue, drop_image);
-    }
-
-    fn evict_over_budget_to(
-        &mut self,
-        target_budget: usize,
-        keep: Option<&ImageKey>,
-        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
-        mut drop_image: impl FnMut(Arc<RenderImage>),
-    ) {
-        let budget = self.decoded_budget();
-        while self.decoded_bytes > target_budget {
-            let victim = self
-                .entries
-                .iter()
-                .filter_map(|(k, e)| match e {
-                    Entry::Loaded { image: ImageContent::Raster(..), last_used, painted_frame, .. }
-                        if keep != Some(k) && !self.is_pinned_frame(*painted_frame) =>
-                    {
-                        Some((k.clone(), *last_used))
-                    }
-                    _ => None,
-                })
-                .min_by_key(|(_, lu)| *lu)
-                .map(|(k, _)| k);
-
-            let Some(k) = victim else { break };
-            if let Some(Entry::Loaded { image: ImageContent::Raster(image, _), meta, bytes, .. }) = self.entries.remove(&k) {
-                self.decoded_bytes = self.decoded_bytes.saturating_sub(bytes);
-                self.anim_starts.remove(&k);
-                let pic = VariantPicture::Raster(image.id);
-                drop_image(image);
-                self.bitmaps.remove_picture(&pic, &mut drop_image);
-                self.failed_variants.retain(|(vp, _)| vp != &pic);
-                #[cfg(any(feature = "shot", test))]
-                self.evicted_entries.insert(k.clone(), (self.paint_frame, self.screen_epoch));
-                self.entries.insert(k, Entry::Evicted { meta });
-            }
-        }
-        if self.decoded_bytes > budget {
-            #[cfg(feature = "shot")]
-            if !self.decoded_over_logged {
-                self.decoded_over_logged = true;
-                crate::log(&format!(
-                    "cache budget exceeded by on-screen entries: decoded_images used={} budget={budget}",
-                    self.decoded_bytes
-                ));
-            }
-        }
-        if let Some(svg_cap) = self.max_parsed_svgs {
-            while self.parsed_svg_count() > svg_cap {
-                let victim = self
-                    .entries
-                    .iter()
-                    .filter_map(|(k, e)| match e {
-                        Entry::Loaded { image: ImageContent::Svg { .. }, last_used, painted_frame, .. }
-                            if keep != Some(k) && !self.is_pinned_frame(*painted_frame) =>
-                        {
-                            let pic = VariantPicture::Svg(k.clone());
-                            let wait_for_bitmap = !self.bitmaps.has_picture(&pic) || raster_queue.contains(&pic);
-                            Some((k.clone(), (wait_for_bitmap, *last_used)))
-                        }
-                        _ => None,
-                    })
-                    .min_by_key(|(_, priority)| *priority)
-                    .map(|(k, _)| k);
-
-                let Some(k) = victim else { break };
-                if let Some(Entry::Loaded { image: ImageContent::Svg { .. }, meta, .. }) = self.entries.remove(&k) {
-                    #[cfg(any(feature = "shot", test))]
-                    self.evicted_entries.insert(k.clone(), (self.paint_frame, self.screen_epoch));
-                    self.entries.insert(k, Entry::Evicted { meta });
-                }
-            }
-            if self.parsed_svg_count() > svg_cap {
-                #[cfg(feature = "shot")]
-                if !self.svg_over_logged {
-                    self.svg_over_logged = true;
-                    crate::log(&format!(
-                        "cache budget exceeded by on-screen entries: parsed_svgs used={} cap={svg_cap}",
-                        self.parsed_svg_count()
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Whether a picture of `key` is on screen, or a bitmap of it ready to be.
-    fn shows(&self, key: &ImageKey) -> bool {
-        match self.entries.get(key) {
-            Some(Entry::Loaded { painted_frame, .. }) => self.is_pinned_frame(*painted_frame),
-            Some(Entry::Evicted { meta: ImageMeta::Svg(..) }) => {
-                self.bitmaps.has_picture(&VariantPicture::Svg(key.clone()))
-            }
-            _ => false,
-        }
-    }
-
-    /// Drops the entry of `key` with its pictures. Returns the size it was
-    /// laid out with and the rows that waited for it or show its problem.
-    fn remove_entry(
-        &mut self,
-        key: &ImageKey,
-        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
-        mut drop_image: impl FnMut(Arc<RenderImage>),
-    ) -> (Option<ImageMeta>, HashSet<usize>) {
-        self.anim_starts.remove(key);
-        let mut raster_pic = None;
-        let left = match self.entries.remove(key) {
-            Some(Entry::Loaded { image, meta, bytes, .. }) => {
-                if let ImageContent::Raster(image, _) = image {
-                    self.decoded_bytes = self.decoded_bytes.saturating_sub(bytes);
-                    raster_pic = Some(VariantPicture::Raster(image.id));
-                    drop_image(image);
-                }
-                (Some(meta), HashSet::new())
-            }
-            Some(Entry::Loading { waiters, meta, .. }) => (meta, waiters),
-            Some(Entry::Evicted { meta }) => (Some(meta), HashSet::new()),
-            Some(Entry::Failed { waiters, .. }) => (None, waiters),
-            None => (None, HashSet::new()),
-        };
-        if let Some(pic) = raster_pic {
-            self.bitmaps.remove_picture(&pic, &mut drop_image);
-            self.failed_variants.retain(|(vp, _)| vp != &pic);
-        }
-        let pic = VariantPicture::Svg(key.clone());
-        if !raster_queue.contains(&pic) {
-            self.bitmaps.remove_picture(&pic, &mut drop_image);
-        }
-        self.failed_variants.retain(|(vp, _)| vp != &pic);
-        #[cfg(any(feature = "shot", test))]
-        self.evicted_entries.remove(key);
-        left
-    }
-
-    fn finish_paint_frame(
-        &mut self,
-        doc_rev: u64,
-        visible_rows: Option<std::ops::Range<usize>>,
-        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
-    ) -> Vec<Arc<RenderImage>> {
-        if doc_rev != self.row_doc_rev {
-            self.row_entries.clear();
-            self.row_bitmaps.clear();
-            self.row_doc_rev = doc_rev;
-        }
-        if let Some(ref rows) = visible_rows {
-            for block in rows.clone() {
-                if let Some(keys) = self.row_entries.get(&block).cloned() {
-                    for key in keys {
-                        self.mark_entry_painted(&key);
-                    }
-                }
-                if let Some(bmps) = self.row_bitmaps.get(&block).cloned() {
-                    for (pic, sz) in bmps {
-                        self.bitmaps.mark_painted(&pic, &sz);
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "shot")]
-        {
-            let frame = self.paint_frame;
-            if let Some(ref rows) = visible_rows {
-                for ((blk, _), rec) in self.resolution_records.iter_mut() {
-                    if rows.contains(blk) {
-                        rec.painted_frame = frame;
-                    }
-                }
-            }
-            self.resolution_records.retain(|_, rec| {
-                rec.painted_frame > 0 && frame.saturating_sub(rec.painted_frame) <= 1
-            });
-        }
-        let mut dropped = Vec::new();
-        self.evict_over_budget_with(None, raster_queue, |img| dropped.push(img));
-        self.bitmaps.trim(
-            "image_variants",
-            None,
-            |picture| matches!(picture, VariantPicture::Svg(_)) && raster_queue.contains(picture),
-            |img| dropped.push(img),
-        );
-        dropped
-    }
 }
 
 #[derive(Clone)]
@@ -650,6 +290,23 @@ impl ImageStore {
             #[cfg(feature = "shot")]
             svg_rasters: (0, 0),
         });
+        // A stream can grow between paints (including a resize). Run the
+        // existing cache eviction policy on its owner thread in that case.
+        let pressure = entity.read(cx).cache.borrow().anim_budget.pressure();
+        let weak = entity.downgrade();
+        cx.spawn(async move |cx| {
+            while pressure.recv().await.is_ok() {
+                if weak.update(cx, |store, cx| {
+                    let mut dropped = Vec::new();
+                    store.cache.borrow_mut().evict_over_budget_with(
+                        None, &store.raster_queue, |image| dropped.push(image),
+                    );
+                    defer_drop_images(dropped, cx);
+                }).is_err() {
+                    break;
+                }
+            }
+        }).detach();
         cx.observe_release(&entity, |store, cx| store.drop_all(cx))
             .detach();
         entity
@@ -683,8 +340,22 @@ impl ImageStore {
         &self,
         doc_rev: u64,
         visible_rows: Option<std::ops::Range<usize>>,
-    ) -> Vec<Arc<RenderImage>> {
+    ) -> Vec<DroppedImage> {
         self.cache.borrow_mut().finish_paint_frame(doc_rev, visible_rows, &self.raster_queue)
+    }
+
+    pub(crate) fn finish_paint_frame_with_retained(
+        &self,
+        doc_rev: u64,
+        visible_rows: Option<std::ops::Range<usize>>,
+        retained_rows: Option<std::ops::Range<usize>>,
+    ) -> Vec<DroppedImage> {
+        self.cache.borrow_mut().finish_paint_frame_with_retained(
+            doc_rev,
+            visible_rows,
+            retained_rows,
+            &self.raster_queue,
+        )
     }
 
     #[cfg(any(feature = "shot", test))]
@@ -702,6 +373,13 @@ impl ImageStore {
                 let mut r = rec.clone();
                 r.block = *block;
                 let loading = c.entries.get(key).is_some_and(|e| matches!(e, Entry::Loading { .. }));
+                if let Some(Entry::Loaded { image: ImageContent::Animated(stream), .. }) =
+                    c.entries.get(key)
+                {
+                    let (bmp_px, anim_upgrading) = stream.current_size_and_upgrading(r.displayed_dev);
+                    r.bitmap_px = bmp_px;
+                    r.upgrading = r.upgrading || anim_upgrading;
+                }
                 r.upgrading = r.upgrading
                     || loading
                     || self.upgrading.contains_key(key)
@@ -719,20 +397,19 @@ impl ImageStore {
         key: &ImageKey,
         kind: &'static str,
         displayed_dev: Size<DevicePixels>,
-        bitmap: &RenderImage,
+        bitmap_px: (i32, i32),
         natural_px: Option<(i32, i32)>,
         upgrading: bool,
     ) {
         let mut c = self.cache.borrow_mut();
         let painted_frame = c.paint_frame;
-        let bmp_sz = bitmap.size(0);
         c.resolution_records.insert(
             (block, key.clone()),
             ImageResolutionRecord {
                 block,
                 kind,
                 displayed_dev: (displayed_dev.width.0, displayed_dev.height.0),
-                bitmap_px: (bmp_sz.width.0, bmp_sz.height.0),
+                bitmap_px,
                 natural_px,
                 upgrading,
                 painted_frame,
@@ -758,21 +435,19 @@ impl ImageStore {
     fn spawn_decode(
         source: LoadSource,
         target: DecodeTarget,
-        decoded_budget: usize,
+        anim_budget: Arc<AnimBudget>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(ImageContent, ImageMeta, u32), LoadFailure>> {
+    ) -> Task<Result<(DecodedImage, ImageMeta, u32), LoadFailure>> {
         let svg_renderer = cx.svg_renderer();
         match source {
             LoadSource::Local(source) => {
                 let grants = imggrants::snapshot(cx);
                 cx.background_executor().spawn(async move {
-                    let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
-                    load_local(&source, &grants, svg_renderer, target, decoded_budget)
+                    load_local(&source, &grants, svg_renderer, target, anim_budget).await
                 })
             }
             LoadSource::Data(src) => cx.background_executor().spawn(async move {
-                let _mem = crate::memprof::scope(crate::memprof::TAG_IMAGES);
-                load_data(&src, &svg_renderer, target, decoded_budget).map_err(Into::into)
+                load_data(&src, &svg_renderer, target, anim_budget).await.map_err(Into::into)
             }),
         }
     }
@@ -785,17 +460,18 @@ impl ImageStore {
         target: DecodeTarget,
         cx: &mut Context<Self>,
     ) {
-        let (prior_meta, decoded_budget) = {
+        let (prior_meta, anim_budget) = {
             let mut c = self.cache.borrow_mut();
-            let decoded_budget = c.decoded_budget();
+            let anim_budget = Arc::clone(&c.anim_budget);
             c.record_row_entry(block_ix, &key);
             let paint_frame = c.paint_frame;
             c.clock += 1;
             let tick = c.clock;
             match c.entries.get_mut(&key) {
-                Some(Entry::Loaded { last_used, painted_frame, .. }) => {
+                Some(Entry::Loaded { last_used, painted_frame, retained_frame, .. }) => {
                     *last_used = tick;
                     *painted_frame = paint_frame;
+                    *retained_frame = paint_frame;
                     return;
                 }
                 Some(Entry::Failed { .. }) => return,
@@ -811,13 +487,13 @@ impl ImageStore {
                         return;
                     }
                     c.note_entry_miss(&key, "image_load");
-                    (Some(meta), decoded_budget)
+                    (Some(meta), anim_budget)
                 }
-                None => (None, decoded_budget),
+                None => (None, anim_budget),
             }
         };
 
-        let bg_fut = Self::spawn_decode(source, target, decoded_budget, cx);
+        let bg_fut = Self::spawn_decode(source, target, anim_budget, cx);
         let key_done = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let res = bg_fut.await;
@@ -858,8 +534,8 @@ impl ImageStore {
             .map(|(_, _, w)| w)
             .unwrap_or_default();
         waiters.insert(block_ix);
-        let decoded_budget = self.cache.borrow().decoded_budget();
-        let bg_fut = Self::spawn_decode(source, DecodeTarget::DeviceDim(want_max), decoded_budget, cx);
+        let anim_budget = Arc::clone(&self.cache.borrow().anim_budget);
+        let bg_fut = Self::spawn_decode(source, DecodeTarget::DeviceDim(want_max), anim_budget, cx);
         let key_done = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let res = bg_fut.await;
@@ -874,7 +550,7 @@ impl ImageStore {
         &mut self,
         key: ImageKey,
         target_max: u32,
-        res: Result<(ImageContent, ImageMeta, u32), LoadFailure>,
+        res: Result<(DecodedImage, ImageMeta, u32), LoadFailure>,
         cx: &mut Context<Self>,
     ) {
         let Some((cur_dim, _, _)) = self.upgrading.get(&key) else {
@@ -898,65 +574,68 @@ impl ImageStore {
         &mut self,
         key: &ImageKey,
         pin: bool,
-        res: Result<(ImageContent, ImageMeta, u32), LoadFailure>,
-        mut drop_image: impl FnMut(Arc<RenderImage>),
+        res: Result<(DecodedImage, ImageMeta, u32), LoadFailure>,
+        mut drop_image: impl FnMut(DroppedImage),
     ) -> bool {
-        let Ok((ImageContent::Raster(new_img, new_anim), new_meta, new_max_dim)) = res else {
-            return false;
-        };
         let mut c = self.cache.borrow_mut();
-        let new_bytes = estimate_render_bytes(&new_img);
-        let mut new_img = Some(new_img);
-        let mut new_anim = Some(new_anim);
-        let mut old_pic = None;
-        let mut bytes_delta: isize = 0;
         let paint_frame = c.paint_frame;
         c.clock += 1;
         let tick = c.clock;
-        if let Some(Entry::Loaded {
-            image: ImageContent::Raster(img_slot, anim_slot),
-            meta,
-            bytes,
-            last_used,
-            painted_frame,
-            decoded_max_dim,
-        }) = c.entries.get_mut(key)
-            && new_max_dim >= *decoded_max_dim
-            && let Some(replacement) = new_img.take()
-        {
-            let old_id = img_slot.id;
-            let prev_img = std::mem::replace(img_slot, replacement);
-            drop_image(prev_img);
-            *anim_slot = new_anim.take().unwrap_or(None);
-            old_pic = Some(VariantPicture::Raster(old_id));
-            bytes_delta = new_bytes as isize - *bytes as isize;
-            *bytes = new_bytes;
-            *meta = new_meta;
-            *decoded_max_dim = new_max_dim;
-            *last_used = tick;
-            if pin {
-                *painted_frame = paint_frame;
+        match res {
+            Ok((DecodedImage::Raster(new_img), new_meta, new_max_dim)) => {
+                let new_bytes = estimate_render_bytes(&new_img);
+                let mut new_img = Some(new_img);
+                let mut old_pic = None;
+                let mut bytes_delta: isize = 0;
+                if let Some(Entry::Loaded {
+                    image: ImageContent::Raster(img_slot),
+                    meta,
+                    bytes,
+                    last_used,
+                    painted_frame,
+                    retained_frame,
+                    decoded_max_dim,
+                }) = c.entries.get_mut(key)
+                    && new_max_dim >= *decoded_max_dim
+                    && let Some(replacement) = new_img.take()
+                {
+                    let old_id = img_slot.id;
+                    let prev_img = std::mem::replace(img_slot, replacement);
+                    drop_image(DroppedImage::Still(prev_img));
+                    old_pic = Some(VariantPicture::Raster(old_id));
+                    bytes_delta = new_bytes as isize - *bytes as isize;
+                    *bytes = new_bytes;
+                    *meta = new_meta;
+                    *decoded_max_dim = new_max_dim;
+                    *last_used = tick;
+                    if pin {
+                        *painted_frame = paint_frame;
+                        *retained_frame = paint_frame;
+                    }
+                }
+                let upgraded = new_img.is_none();
+                if let Some(unused) = new_img {
+                    drop_image(DroppedImage::Still(unused));
+                }
+                if upgraded {
+                    let next_static = c.static_decoded_bytes.saturating_add_signed(bytes_delta);
+                    c.set_static_bytes(next_static);
+                    if let Some(pic) = old_pic {
+                        c.bitmaps.remove_picture(&pic, |img| drop_image(DroppedImage::Still(img)));
+                        c.failed_variants.retain(|(vp, _)| vp != &pic);
+                    }
+                    c.evict_over_budget_with(Some(key), &self.raster_queue, drop_image);
+                }
+                upgraded
             }
+            _ => false,
         }
-        let upgraded = new_img.is_none();
-        if let Some(unused) = new_img {
-            drop_image(unused);
-        }
-        if upgraded {
-            c.decoded_bytes = c.decoded_bytes.saturating_add_signed(bytes_delta);
-            if let Some(pic) = old_pic {
-                c.bitmaps.remove_picture(&pic, &mut drop_image);
-                c.failed_variants.retain(|(vp, _)| vp != &pic);
-            }
-            c.evict_over_budget_with(Some(key), &self.raster_queue, drop_image);
-        }
-        upgraded
     }
 
     fn finish_load(
         &mut self,
         key: ImageKey,
-        res: Result<(ImageContent, ImageMeta, u32), LoadFailure>,
+        res: Result<(DecodedImage, ImageMeta, u32), LoadFailure>,
         cx: &mut Context<Self>,
     ) {
         let mut dropped = Vec::new();
@@ -970,8 +649,8 @@ impl ImageStore {
     fn apply_load(
         &mut self,
         key: ImageKey,
-        res: Result<(ImageContent, ImageMeta, u32), LoadFailure>,
-        mut drop_image: impl FnMut(Arc<RenderImage>),
+        res: Result<(DecodedImage, ImageMeta, u32), LoadFailure>,
+        mut drop_image: impl FnMut(DroppedImage),
     ) -> Option<HashSet<usize>> {
         let mut c = self.cache.borrow_mut();
         let (waiters, prior) = match c.entries.remove(&key) {
@@ -984,18 +663,18 @@ impl ImageStore {
         };
 
         match res {
-            Ok((mut image, meta, decoded_max_dim)) => {
+            Ok((decoded, meta, decoded_max_dim)) => {
                 Self::forget_changed_svg_in(&mut c, &key, prior, Some(meta), &mut drop_image);
                 #[cfg(any(feature = "shot", test))]
                 c.evicted_entries.remove(&key);
                 if crate::links::is_script_mode() && let ImageKey::Local(source) = &key {
                     crate::log(&format!("image loaded: {}", source.path.display()));
                 }
-                let bytes = match &mut image {
-                    ImageContent::Raster(img, anim) => {
-                        let mut b = estimate_render_bytes(img);
+                let (image, bytes) = match decoded {
+                    DecodedImage::Raster(img) => {
+                        let b = estimate_render_bytes(&img);
                         let budget = c.decoded_budget();
-                        if c.decoded_bytes.saturating_add(b) > budget {
+                        if c.decoded_bytes().saturating_add(b) > budget {
                             c.evict_over_budget_to(
                                 budget.saturating_sub(b),
                                 Some(&key),
@@ -1003,23 +682,20 @@ impl ImageStore {
                                 &mut drop_image,
                             );
                         }
-                        if c.decoded_bytes.saturating_add(b) > budget && img.frame_count() > 1 {
-                            if let Some(f0) = first_frame_only(img) {
-                                let prev = std::mem::replace(img, f0);
-                                drop_image(prev);
-                                *anim = None;
-                                b = estimate_render_bytes(img);
-                            }
-                        }
-                        b
+                        c.add_static_bytes(b);
+                        (ImageContent::Raster(img), b)
                     }
-                    ImageContent::Svg { .. } => 0,
+                    DecodedImage::Animated(gif) => {
+                        let stream = gif.into_stream(Arc::clone(&c.anim_budget));
+                        (ImageContent::Animated(stream), 0)
+                    }
+                    DecodedImage::Svg { tree, natural } => {
+                        (ImageContent::Svg { tree, natural }, 0)
+                    }
                 };
-                c.anim_starts.remove(&key);
                 c.clock += 1;
                 let last_used = c.clock;
                 let painted_frame = if waiters.is_empty() { 0 } else { c.paint_frame };
-                c.decoded_bytes += bytes;
                 c.entries.insert(
                     key.clone(),
                     Entry::Loaded {
@@ -1028,6 +704,7 @@ impl ImageStore {
                         bytes,
                         last_used,
                         painted_frame,
+                        retained_frame: painted_frame,
                         decoded_max_dim,
                     },
                 );
@@ -1054,7 +731,7 @@ impl ImageStore {
         key: &ImageKey,
         prior: Option<ImageMeta>,
         meta: Option<ImageMeta>,
-        drop_image: impl FnMut(Arc<RenderImage>),
+        mut drop_image: impl FnMut(DroppedImage),
     ) {
         let drop = match (prior, meta) {
             (Some(ImageMeta::Svg(_, old)), Some(ImageMeta::Svg(_, new))) => old != new,
@@ -1063,7 +740,7 @@ impl ImageStore {
         };
         if drop {
             let pic = VariantPicture::Svg(key.clone());
-            c.bitmaps.remove_picture(&pic, drop_image);
+            c.bitmaps.remove_picture(&pic, |img| drop_image(DroppedImage::Still(img)));
             c.failed_variants.retain(|(vp, _)| vp != &pic);
         }
     }
@@ -1133,33 +810,36 @@ impl ImageStore {
         let ImageKey::Local(local) = &key else { return };
         let source = LoadSource::Local(local.clone());
         let upgrade = self.upgrading.remove(&key).map_or(0, |(dim, ..)| dim);
-        let (old, old_meta, dim, sizes, budget) = {
+        let (old, old_anim_bytes, old_meta, dim, sizes, anim_budget) = {
             let c = self.cache.borrow();
-            let (old, meta, dim) = match c.entries.get(&key) {
-                Some(Entry::Loaded { image: ImageContent::Raster(image, _), meta, decoded_max_dim, .. }) => {
-                    (Some(image.clone()), *meta, (*decoded_max_dim).max(upgrade))
+            let (old, anim_bytes, meta, dim) = match c.entries.get(&key) {
+                Some(Entry::Loaded { image: ImageContent::Raster(image), meta, decoded_max_dim, .. }) => {
+                    (Some(image.clone()), None, *meta, (*decoded_max_dim).max(upgrade))
                 }
-                Some(Entry::Loaded { meta, .. } | Entry::Evicted { meta }) => (None, *meta, MAX_GPU_TEXTURE_DIM),
+                Some(Entry::Loaded { image: ImageContent::Animated(stream), meta, decoded_max_dim, .. }) => {
+                    (None, Some(stream.raw_bytes()), *meta, (*decoded_max_dim).max(upgrade))
+                }
+                Some(Entry::Loaded { meta, .. } | Entry::Evicted { meta }) => (None, None, *meta, MAX_GPU_TEXTURE_DIM),
                 _ => return,
             };
             let pic = old.as_ref().map_or_else(|| VariantPicture::Svg(key.clone()), |i| VariantPicture::Raster(i.id));
             let sizes: HashSet<VariantSize> =
                 c.row_bitmaps.values().flatten().filter(|(p, _)| *p == pic).map(|(_, size)| *size).collect();
-            (old, meta, dim, sizes.into_iter().collect::<Vec<_>>(), c.decoded_budget())
+            (old, anim_bytes, meta, dim, sizes.into_iter().collect::<Vec<_>>(), Arc::clone(&c.anim_budget))
         };
         let key_done = key.clone();
         let task = cx.spawn(async move |this, cx| {
             let mut again = true;
             let res = loop {
                 let Ok((load, renderer)) = this.update(cx, |_, cx| {
-                    let load = Self::spawn_decode(source.clone(), DecodeTarget::DeviceDim(dim), budget, cx);
+                    let load = Self::spawn_decode(source.clone(), DecodeTarget::DeviceDim(dim), Arc::clone(&anim_budget), cx);
                     (load, cx.svg_renderer())
                 }) else {
                     return;
                 };
                 match load.await {
                     Ok(new) => {
-                        let work = async move { reread(old.as_deref(), old_meta, new, sizes, &renderer) };
+                        let work = async move { reread(old.as_deref(), old_anim_bytes.as_deref(), old_meta, new, sizes, &renderer) };
                         break Ok(cx.background_executor().spawn(work).await);
                     }
                     // Its writer may not be done yet, or puts a new file in its place.
@@ -1195,8 +875,9 @@ impl ImageStore {
             Err(failure) => (Err(failure), Vec::new()),
         };
         let pic = match &res {
-            Ok((ImageContent::Raster(image, _), ..)) => VariantPicture::Raster(image.id),
-            _ => VariantPicture::Svg(key.clone()),
+            Ok((DecodedImage::Raster(image), ..)) => Some(VariantPicture::Raster(image.id)),
+            Ok((DecodedImage::Animated(_), ..)) => None,
+            _ => Some(VariantPicture::Svg(key.clone())),
         };
         let mut dropped = Vec::new();
         let mut waiters = self.forget_files(vec![key.clone()], |image| dropped.push(image));
@@ -1211,23 +892,19 @@ impl ImageStore {
             c.entries.insert(key.clone(), Entry::Loading { waiters, meta, _task: Task::ready(()) });
         }
         self.finish_load(key.clone(), res, cx);
-        let mut c = self.cache.borrow_mut();
-        if let Some(Entry::Loaded { image: ImageContent::Raster(image, _), .. }) = c.entries.get(&key)
-            && pic != VariantPicture::Raster(image.id)
-        {
-            // Cut to its first frame to keep the memory limit.
-            return;
-        }
-        for (size, image) in bitmaps {
-            let bytes = estimate_render_bytes(&image);
-            c.bitmaps.insert(pic.clone(), size, image, bytes);
-            c.bitmaps.mark_painted(&pic, &size);
+        if let Some(pic) = pic {
+            let mut c = self.cache.borrow_mut();
+            for (size, image) in bitmaps {
+                let bytes = estimate_render_bytes(&image);
+                c.bitmaps.insert(pic.clone(), size, image, bytes);
+                c.bitmaps.mark_painted(&pic, &size);
+            }
         }
     }
 
     /// Drops what is known of the images but their sizes. Returns the rows
     /// that waited for them.
-    fn forget_files(&mut self, keys: Vec<ImageKey>, mut drop_image: impl FnMut(Arc<RenderImage>)) -> HashSet<usize> {
+    fn forget_files(&mut self, keys: Vec<ImageKey>, mut drop_image: impl FnMut(DroppedImage)) -> HashSet<usize> {
         let mut c = self.cache.borrow_mut();
         let mut rows = HashSet::new();
         for k in keys {
@@ -1239,7 +916,7 @@ impl ImageStore {
             rows.extend(waiters);
             let pic = VariantPicture::Svg(k.clone());
             if self.raster_queue.contains(&pic) {
-                c.bitmaps.remove_picture(&pic, &mut drop_image);
+                c.bitmaps.remove_picture(&pic, |img| drop_image(DroppedImage::Still(img)));
                 self.outdated_rasters.insert(pic);
             }
             if let Some(meta) = meta {
@@ -1367,16 +1044,16 @@ impl ImageStore {
                 c.record_row_bitmap(block, &pic, (width, height));
                 let hit = c.bitmaps.exact(&pic, &(width, height))?;
                 c.mark_entry_painted(img_key);
-                Some((hit, None))
+                Some(PaintedBitmap::Still(hit))
             }
             PaintImage::Raster { .. } => {
                 c.record_row_entry(block, img_key);
                 let paint_frame = c.paint_frame;
                 c.clock += 1;
                 let tick = c.clock;
-                let (img, anim, nat_w, nat_h, decoded_max_dim) = match c.entries.get_mut(img_key) {
+                let (still, animated, nat_w, nat_h, decoded_max_dim) = match c.entries.get_mut(img_key) {
                     Some(Entry::Loaded {
-                        image: ImageContent::Raster(image, anim),
+                        image: ImageContent::Raster(image),
                         meta: ImageMeta::Raster { nat_w, nat_h, .. },
                         last_used,
                         painted_frame,
@@ -1385,11 +1062,28 @@ impl ImageStore {
                     }) => {
                         *last_used = tick;
                         *painted_frame = paint_frame;
-                        (image.clone(), anim.clone(), *nat_w, *nat_h, *decoded_max_dim)
+                        (Some(image.clone()), None, *nat_w, *nat_h, *decoded_max_dim)
+                    }
+                    Some(Entry::Loaded {
+                        image: ImageContent::Animated(stream),
+                        meta: ImageMeta::Raster { nat_w, nat_h, .. },
+                        last_used,
+                        painted_frame,
+                        decoded_max_dim,
+                        ..
+                    }) => {
+                        *last_used = tick;
+                        *painted_frame = paint_frame;
+                        (None, Some(stream.clone()), *nat_w, *nat_h, *decoded_max_dim)
                     }
                     _ => return None,
                 };
                 let (want_w, want_h, want_max) = raster_want_dims(pixels, nat_w, nat_h);
+                let capped = capped_device_size(pixels);
+                if let Some(stream) = animated {
+                    return Some(PaintedBitmap::Animated(stream));
+                }
+                let img = still?;
                 let cur = img.size(0);
                 let needs_upgrade = want_max > decoded_max_dim
                     && (cur.width.0 + 1 < want_w || cur.height.0 + 1 < want_h);
@@ -1401,22 +1095,12 @@ impl ImageStore {
                 {
                     return None;
                 }
-                let anim_meta = anim.map(|a| (a, c.anim_started_at(img_key)));
-                let capped = capped_device_size(pixels);
-                let var_bytes = img
-                    .frame_count()
-                    .saturating_mul(capped.0.max(0) as usize)
-                    .saturating_mul(capped.1.max(0) as usize)
-                    .saturating_mul(4);
-                let skip_multi_downsample = img.frame_count() > 1 && var_bytes > c.variant_budget();
-                if skip_multi_downsample
-                    || !needs_downsampling(cur, size(DevicePixels(capped.0), DevicePixels(capped.1)))
-                {
-                    return Some((img, anim_meta));
+                if !needs_downsampling(cur, size(DevicePixels(capped.0), DevicePixels(capped.1))) {
+                    return Some(PaintedBitmap::Still(img));
                 }
                 let pic = VariantPicture::Raster(img.id);
                 c.record_row_bitmap(block, &pic, capped);
-                c.bitmaps.exact(&pic, &capped).map(|bmp| (bmp, anim_meta))
+                c.bitmaps.exact(&pic, &capped).map(PaintedBitmap::Still)
             }
         }
     }
@@ -1430,16 +1114,15 @@ impl ImageStore {
         pixels: Size<DevicePixels>,
         cx: &mut Context<Self>,
     ) -> Option<PaintedBitmap> {
-        let (img, anim_meta, nat_w, nat_h, decoded_max_dim, var_budget) = {
+        let (img, nat_w, nat_h, decoded_max_dim) = {
             let mut c = self.cache.borrow_mut();
-            let var_budget = c.variant_budget();
             c.record_row_entry(block, img_key);
             let paint_frame = c.paint_frame;
             c.clock += 1;
             let tick = c.clock;
-            let (img, anim, nat_w, nat_h, decoded_max_dim) = match c.entries.get_mut(img_key) {
+            match c.entries.get_mut(img_key) {
                 Some(Entry::Loaded {
-                    image: ImageContent::Raster(image, anim),
+                    image: ImageContent::Raster(image),
                     meta: ImageMeta::Raster { nat_w, nat_h, .. },
                     last_used,
                     painted_frame,
@@ -1448,7 +1131,18 @@ impl ImageStore {
                 }) => {
                     *last_used = tick;
                     *painted_frame = paint_frame;
-                    (image.clone(), anim.clone(), *nat_w, *nat_h, *decoded_max_dim)
+                    (image.clone(), *nat_w, *nat_h, *decoded_max_dim)
+                }
+                Some(Entry::Loaded {
+                    image: ImageContent::Animated(stream),
+                    meta: ImageMeta::Raster { .. },
+                    last_used,
+                    painted_frame,
+                    ..
+                }) => {
+                    *last_used = tick;
+                    *painted_frame = paint_frame;
+                    return Some(PaintedBitmap::Animated(stream.clone()));
                 }
                 Some(Entry::Evicted { .. }) | None => {
                     drop(c);
@@ -1458,34 +1152,24 @@ impl ImageStore {
                 Some(Entry::Loading { .. } | Entry::Failed { .. } | Entry::Loaded { .. }) => {
                     return None;
                 }
-            };
-            let anim_meta = anim.map(|a| (a, c.anim_started_at(img_key)));
-            (img, anim_meta, nat_w, nat_h, decoded_max_dim, var_budget)
+            }
         };
         let (want_w, want_h, want_max) = raster_want_dims(pixels, nat_w, nat_h);
+        let capped = capped_device_size(pixels);
         let cur = img.size(0);
         if want_max > decoded_max_dim && (cur.width.0 + 1 < want_w || cur.height.0 + 1 < want_h) {
             self.request_upgrade(img_key.clone(), source.clone(), block, want_max, cx);
         }
-        let capped = capped_device_size(pixels);
-        let var_bytes = img
-            .frame_count()
-            .saturating_mul(capped.0.max(0) as usize)
-            .saturating_mul(capped.1.max(0) as usize)
-            .saturating_mul(4);
-        let skip_multi_downsample = img.frame_count() > 1 && var_bytes > var_budget;
-        if skip_multi_downsample
-            || !needs_downsampling(cur, size(DevicePixels(capped.0), DevicePixels(capped.1)))
-        {
-            return Some((img, anim_meta));
+        if !needs_downsampling(cur, size(DevicePixels(capped.0), DevicePixels(capped.1))) {
+            return Some(PaintedBitmap::Still(img));
         }
         if self.defer_svg_raster.get() {
             self.svg_raster_deferred.set(true);
-            return Some((img, anim_meta));
+            return Some(PaintedBitmap::Still(img));
         }
         let key = (VariantPicture::Raster(img.id), capped);
         self.variant(key, block, || VariantSource::Raster(img), cx)
-            .map(|bmp| (bmp, anim_meta))
+            .map(PaintedBitmap::Still)
     }
 
     fn svg_bitmap(
@@ -1569,7 +1253,7 @@ impl ImageStore {
             };
             // A size asked for meanwhile would be drawn from the old file too.
             self.raster_queue.discard_active(&key.0);
-            defer_drop_images(image.into_iter().collect(), cx);
+            defer_drop_images(image.into_iter().map(DroppedImage::Still).collect(), cx);
             self.wake_rows(rows, cx);
             return;
         }
@@ -1587,9 +1271,9 @@ impl ImageStore {
                 )
             {
                 self.raster_queue.discard_active(&key.0);
-                c.bitmaps.remove_picture(&key.0, |img| dropped.push(img));
+                c.bitmaps.remove_picture(&key.0, |img| dropped.push(DroppedImage::Still(img)));
                 if let Some(img) = image {
-                    dropped.push(img);
+                    dropped.push(DroppedImage::Still(img));
                 }
                 drop(c);
                 defer_drop_images(dropped, cx);
@@ -1598,7 +1282,7 @@ impl ImageStore {
         }
         if !self.raster_queue.contains(&key.0) {
             if let Some(img) = image {
-                dropped.push(img);
+                dropped.push(DroppedImage::Still(img));
             }
             defer_drop_images(dropped, cx);
             return;
@@ -1621,7 +1305,7 @@ impl ImageStore {
                 "image_variants",
                 keep,
                 |picture| matches!(picture, VariantPicture::Svg(_)) && self.raster_queue.contains(picture),
-                |image| dropped.push(image),
+                |image| dropped.push(DroppedImage::Still(image)),
             );
         }
         defer_drop_images(dropped, cx);
@@ -1646,7 +1330,7 @@ impl ImageStore {
         &mut self,
         active_key: Option<&str>,
         retained_owner_keys: &HashSet<String>,
-        mut drop_image: impl FnMut(Arc<RenderImage>),
+        mut drop_image: impl FnMut(DroppedImage),
     ) {
         let mut c = self.cache.borrow_mut();
         if c.target != WakeTarget::Preview {
@@ -1684,8 +1368,16 @@ impl ImageStore {
                 Entry::Loaded { meta, .. } => {
                     let meta = *meta;
                     let prev = std::mem::replace(entry, Entry::Evicted { meta });
-                    if let Entry::Loaded { image: ImageContent::Raster(img, _), .. } = prev {
-                        dropped.push(img);
+                    match prev {
+                        Entry::Loaded { image: ImageContent::Raster(img), .. } => {
+                            dropped.push(DroppedImage::Still(img));
+                        }
+                        Entry::Loaded { image: ImageContent::Animated(stream), .. } => {
+                            let id = stream.image_id();
+                            drop(stream);
+                            dropped.push(DroppedImage::AnimDrop(id));
+                        }
+                        _ => {}
                     }
                     released_any = true;
                 }
@@ -1703,13 +1395,12 @@ impl ImageStore {
         for k in drop_loading_keys {
             c.entries.remove(&k);
         }
-        c.decoded_bytes = 0;
-        c.anim_starts.clear();
+        c.set_static_bytes(0);
         self.upgrading.clear();
         self.rereading.clear();
         self.raster_queue.clear();
         c.failed_variants.clear();
-        c.bitmaps.clear(|img| dropped.push(img));
+        c.bitmaps.clear(|img| dropped.push(DroppedImage::Still(img)));
         c.row_entries.clear();
         c.row_bitmaps.clear();
         c.decoded_over_logged = false;
@@ -1729,19 +1420,26 @@ impl ImageStore {
         let mut dropped = Vec::new();
         let mut c = self.cache.borrow_mut();
         for (_, entry) in c.entries.drain() {
-            if let Entry::Loaded { image: ImageContent::Raster(image, _), .. } = entry {
-                dropped.push(image);
+            match entry {
+                Entry::Loaded { image: ImageContent::Raster(image), .. } => {
+                    dropped.push(DroppedImage::Still(image));
+                }
+                Entry::Loaded { image: ImageContent::Animated(stream), .. } => {
+                    let id = stream.image_id();
+                    drop(stream);
+                    dropped.push(DroppedImage::AnimDrop(id));
+                }
+                _ => {}
             }
         }
-        c.decoded_bytes = 0;
-        c.anim_starts.clear();
+        c.set_static_bytes(0);
         c.failed_variants.clear();
         c.active_preview_key = None;
         c.preview_owner_keys.clear();
         self.upgrading.clear();
         self.rereading.clear();
         self.raster_queue.clear();
-        c.bitmaps.clear(|image| dropped.push(image));
+        c.bitmaps.clear(|image| dropped.push(DroppedImage::Still(image)));
         c.row_entries.clear();
         c.row_bitmaps.clear();
         c.decoded_over_logged = false;
@@ -1782,14 +1480,15 @@ impl ImageStore {
             }
         }
         loading += self.raster_queue.len();
-        (loaded, loading, evicted, failed, c.decoded_bytes + c.bitmaps.bytes())
+        (loaded, loading, evicted, failed, c.decoded_bytes() + c.bitmaps.bytes())
     }
 
     #[cfg(feature = "shot")]
     pub(crate) fn mem_detail(&self) -> ImageStoreMemDetail {
         let c = self.cache.borrow();
         let mut out = ImageStoreMemDetail {
-            decoded_bytes: c.decoded_bytes,
+            decoded_bytes: c.decoded_bytes(),
+            working_bytes: c.anim_budget.working_bytes(),
             variant_bytes: c.bitmaps.bytes(),
             ..Default::default()
         };
@@ -1798,7 +1497,10 @@ impl ImageStore {
                 Entry::Loaded { image, meta, .. } => {
                     out.loaded += 1;
                     match (image, meta) {
-                        (ImageContent::Raster(..), ImageMeta::Raster { nat_w, nat_h, .. }) => {
+                        (
+                            ImageContent::Raster(_) | ImageContent::Animated(_),
+                            ImageMeta::Raster { nat_w, nat_h, .. },
+                        ) => {
                             out.natural_bytes += (*nat_w as usize) * (*nat_h as usize) * 4;
                         }
                         (ImageContent::Svg { .. }, _) => {
@@ -1821,6 +1523,7 @@ pub(crate) struct ImageStoreMemDetail {
     pub loaded: usize,
     pub evicted: usize,
     pub decoded_bytes: usize,
+    pub working_bytes: usize,
     pub variant_bytes: usize,
     pub natural_bytes: usize,
     pub parsed_svgs: usize,
@@ -1986,15 +1689,13 @@ pub(crate) fn finish_media_paint_frame_from(
     cx: &mut App,
 ) {
     let visible = list.laid_out_item_range();
-    // Overscan rows stay retained by the list; keep their images (and GIF
-    // animations) pinned so scrolling them back in never re-uploads.
+    // Overscan rows remain evictable under budget pressure; only visible rows are pinned.
     let retained = list.retained_item_range();
-    let keep = if retained.is_empty() {
-        visible.clone()
-    } else {
-        retained.start.min(visible.start)..retained.end.max(visible.end)
-    };
-    let dropped = images.read(cx).finish_paint_frame(doc_rev, Some(keep));
+    let dropped = images.read(cx).finish_paint_frame_with_retained(
+        doc_rev,
+        Some(visible.clone()),
+        (!retained.is_empty()).then_some(retained),
+    );
     defer_drop_images(dropped, cx);
     crate::diagram_view::finish_paint_frame(editor_id, doc_rev, visible, None, cx);
 }
@@ -2347,7 +2048,7 @@ impl ImagePaint {
         if pixels.width.0 <= 0 || pixels.height.0 <= 0 {
             return;
         }
-        let Some((image, anim)) = self.bitmap(&store, pixels, cx) else {
+        let Some(painted) = self.bitmap(&store, pixels, cx) else {
             let p = crate::theme::palette();
             window.paint_quad(quad(
                 bounds,
@@ -2359,27 +2060,24 @@ impl ImagePaint {
             ));
             return;
         };
-        if matches!(self.image, PaintImage::Svg { .. }) && image.size(0).width == pixels.width {
-            // The SVG bitmap height follows its aspect ratio at the rounded width.
-            bounds.size.height = px(image.size(0).height.0 as f32 / scale);
-        }
-        if let Some((anim, started_at)) = anim
-            && image.frame_count() > 1
-            && !crate::motion::reduced_motion(cx)
-        {
-            let _ = window.paint_animated_image(
-                bounds,
-                bounds,
-                Corners::default(),
-                image,
-                anim.delays,
-                anim.repeat,
-                started_at.elapsed(),
-                false,
-                cx,
-            );
-        } else {
-            let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+        match painted {
+            PaintedBitmap::Animated(stream) => {
+                let _ = window.paint_animated_image_source(
+                    bounds,
+                    bounds,
+                    Corners::default(),
+                    stream,
+                    false,
+                    cx,
+                );
+            }
+            PaintedBitmap::Still(image) => {
+                if matches!(self.image, PaintImage::Svg { .. }) && image.size(0).width == pixels.width {
+                    // The SVG bitmap height follows its aspect ratio at the rounded width.
+                    bounds.size.height = px(image.size(0).height.0 as f32 / scale);
+                }
+                let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+            }
         }
     }
 
@@ -2399,7 +2097,7 @@ impl ImagePaint {
                         .update(cx, |store, cx| {
                             store.svg_bitmap(&self.key, (width, height), self.block, source, cx)
                         })
-                        .map(|bmp| (bmp, None))
+                        .map(PaintedBitmap::Still)
                 }
                 PaintImage::Raster { source, target } => {
                     store.update(cx, |store, cx| {
@@ -2409,7 +2107,7 @@ impl ImagePaint {
             }
         };
         #[cfg(feature = "shot")]
-        if let Some((ref bmp, _)) = result {
+        if let Some(ref painted) = result {
             let store = store.read(cx);
             let mut upgrading = store.upgrading.contains_key(&self.key)
                 || store.raster_queue.contains(&VariantPicture::Svg(self.key.clone()));
@@ -2418,19 +2116,38 @@ impl ImagePaint {
                 PaintImage::Raster { .. } => {
                     let nat = match store.cache.borrow().entries.get(&self.key) {
                         Some(Entry::Loaded {
-                            image: ImageContent::Raster(image, _),
+                            image: ImageContent::Raster(image),
                             meta: ImageMeta::Raster { nat_w, nat_h, .. },
                             ..
                         }) => {
                             upgrading |= store.raster_queue.contains(&VariantPicture::Raster(image.id));
                             Some((*nat_w as i32, *nat_h as i32))
                         }
+                        Some(Entry::Loaded {
+                            image: ImageContent::Animated(_),
+                            meta: ImageMeta::Raster { nat_w, nat_h, .. },
+                            ..
+                        }) => Some((*nat_w as i32, *nat_h as i32)),
                         _ => None,
                     };
                     ("raster", nat)
                 }
             };
-            store.record_resolution(self.block, &self.key, kind, pixels, bmp, natural_px, upgrading);
+            match painted {
+                PaintedBitmap::Still(bmp) => {
+                    let px = bmp.size(0);
+                    store.record_resolution(
+                        self.block, &self.key, kind, pixels, (px.width.0, px.height.0), natural_px, upgrading,
+                    );
+                }
+                PaintedBitmap::Animated(stream) => {
+                    let (bmp_px, anim_upgrading) =
+                        stream.current_size_and_upgrading((pixels.width.0, pixels.height.0));
+                    store.record_resolution(
+                        self.block, &self.key, kind, pixels, bmp_px, natural_px, upgrading || anim_upgrading,
+                    );
+                }
+            }
         }
         result
     }
