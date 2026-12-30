@@ -151,10 +151,11 @@ pub struct LinkBoxState {
 /// - Non-empty single-block selection not inside a single link: creates a new
 ///   link over that selection (`existing: false`).
 /// - Multi-block selection or caret outside any link: `None`.
-pub fn resolve_link_target(
+pub(crate) fn resolve_link_target_with(
     doc: &Document,
     caret: &Caret,
     sel: Option<(Caret, Caret)>,
+    flat: impl FnOnce(&TextPath) -> Option<marklore_core::edit::Flat>,
 ) -> Option<LinkTarget> {
     if doc.is_code(&caret.path) || doc.is_frontmatter(&caret.path) {
         return None;
@@ -163,7 +164,7 @@ pub fn resolve_link_target(
         if s.path != e.path || s.at >= e.at {
             return None;
         }
-        let flat = doc.flat(&s.path)?;
+        let flat = flat(&s.path)?;
         if let Some((r, meta)) = flat
             .link_ranges()
             .into_iter()
@@ -186,7 +187,7 @@ pub fn resolve_link_target(
         });
     }
 
-    let flat = doc.flat(&caret.path)?;
+    let flat = flat(&caret.path)?;
     flat.link_span_at(caret.at).map(|(r, meta)| LinkTarget {
         path: caret.path.clone(),
         range: r,
@@ -194,6 +195,15 @@ pub fn resolve_link_target(
         href: meta.dest.clone(),
         title: meta.title.clone(),
     })
+}
+
+#[cfg(test)]
+pub fn resolve_link_target(
+    doc: &Document,
+    caret: &Caret,
+    sel: Option<(Caret, Caret)>,
+) -> Option<LinkTarget> {
+    resolve_link_target_with(doc, caret, sel, |p| doc.flat(p))
 }
 
 /// How the link box is placed (`floating.rs`): below the link text, else
@@ -221,7 +231,7 @@ impl Editor {
         if !self.editable && self.sel().is_none() {
             return false;
         }
-        let Some(target) = resolve_link_target(&self.doc, &self.caret, self.sel()) else {
+        let Some(target) = resolve_link_target_with(&self.doc, &self.caret, self.sel(), |p| self.flat_cached(p)) else {
             return false;
         };
         self.open_link_box_for(target, window, cx)
@@ -360,8 +370,7 @@ impl Editor {
             return false;
         }
         let has_link = self
-            .doc
-            .flat(path)
+            .flat_cached(path)
             .is_some_and(|f| f.link_span_at(range.start).is_some());
         if !has_link {
             return false;

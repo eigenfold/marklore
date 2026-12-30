@@ -1516,7 +1516,7 @@ impl Editor {
             hit_path = Some(path);
         }
 
-        let resolved_target = crate::linkbox::resolve_link_target(&self.doc, &self.caret, self.sel());
+        let resolved_target = crate::linkbox::resolve_link_target_with(&self.doc, &self.caret, self.sel(), |p| self.flat_cached(p));
         self.finish_open_ctx_menu(pos, hit_path, hit_link, table_cell, resolved_target, false, window, cx);
     }
 
@@ -1588,7 +1588,7 @@ impl Editor {
             self.list.viewport_bounds(),
             self.toolbar_cover(),
         );
-        let resolved_target = crate::linkbox::resolve_link_target(&self.doc, &self.caret, self.sel());
+        let resolved_target = crate::linkbox::resolve_link_target_with(&self.doc, &self.caret, self.sel(), |p| self.flat_cached(p));
         self.finish_open_ctx_menu(pos, None, None, table_cell, resolved_target, true, window, cx);
     }
 

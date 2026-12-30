@@ -1545,9 +1545,12 @@ impl Editor {
     /// Blocks `lo..old_hi` of the note became `lo..new_hi`: the list, the
     /// outline and what is kept by a block's place follow.
     pub(crate) fn blocks_edited(&mut self, lo: usize, old_hi: usize, new_hi: usize) {
-        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
+        let refs_changed = self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
         self.note_outline_touch(lo, old_hi, new_hi);
         self.sync_list_after_doc_edit(lo, old_hi, new_hi);
+        if refs_changed && !self.is_index_view() && self.list.item_count() > 0 {
+            self.list.remeasure_items(0..self.list.item_count());
+        }
     }
 
     pub(crate) fn find_match_list_item(&self, block: usize, slot: Option<usize>) -> Option<usize> {

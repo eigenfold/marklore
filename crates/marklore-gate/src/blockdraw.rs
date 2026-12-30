@@ -374,7 +374,7 @@ pub(crate) struct RawParts<'a> {
     pub(crate) images: Option<Cow<'a, ImageContext>>,
     pub(crate) hits: Option<&'a RawHitMap>,
     pub(crate) marks: Option<RawMarksCtx<'a>>,
-    pub(crate) doc_rev: Option<u64>,
+    pub(crate) raw_version: Option<crate::rawdraw::RawVersion>,
     pub(crate) table_hits: Option<&'a TableHits>,
     pub(crate) note: Option<Rc<NoteTable>>,
     pub(crate) cells: Option<CellBox>,
@@ -390,8 +390,6 @@ pub(crate) trait BlockHost {
     fn formulas(&self) -> &Formulas;
     fn footnotes(&self) -> Option<&Arc<FootnoteIndex>>;
     fn raw_texts(&self, _path: &TextPath, kind: RawKind, source: &str) -> Rc<marklore_core::rawview::RawTexts> {
-        #[cfg(test)]
-        marklore_core::edit::raw_source_lookups::count();
         marklore_core::rawview::raw_texts_cached(kind, source)
     }
     /// Footnote numbers read as links.

@@ -414,7 +414,9 @@ impl Editor {
             return rules::format_on_places(&self.doc, &self.cell_places(sel), kind);
         }
         match text {
-            Some((a, b)) => rules::format_on_selection(&self.doc, a, b, kind),
+            Some((a, b)) => rules::format_on_selection_with(&self.doc, a, b, kind, |rp, kind, source| {
+                self.raw_texts_any(rp, kind, source)
+            }),
             None => self.editable && self.node_selection().is_none() && kind.get(self.typing_marks(kind)),
         }
     }
@@ -570,7 +572,7 @@ impl Editor {
             self.doc.place_toolbar_block(&self.caret, block, split || replaced.is_some())
         };
         let Some(path) = placed else {
-            self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
+            self.undo.apply_restore_live(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
             self.caret = snap.caret;
             self.anchor = snap.anchor;
             self.block_gap = snap.block_gap;
@@ -674,7 +676,7 @@ impl Editor {
             self.push_undo(snap);
             self.edited_span(a.path.block, b.path.block + 1, cx);
         } else {
-            self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
+            self.undo.apply_restore_live(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
             self.caret = snap.caret;
             self.anchor = snap.anchor;
             self.block_gap = snap.block_gap;

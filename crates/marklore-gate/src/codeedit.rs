@@ -383,7 +383,7 @@ impl Editor {
     /// unshifted movement and Shift-selection).
     pub(crate) fn code_vertical(&self, down: bool, select: bool) -> Option<Caret> {
         let here = self.caret.path.clone();
-        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let len_of = |p: &TextPath| self.flat_cached(p).map_or(0, |f| f.text.len());
         if self.doc.is_code(&here) {
             let next = if select { self.step_place(down, true) } else { self.place_beside(down) };
             let Some(next) = next else {

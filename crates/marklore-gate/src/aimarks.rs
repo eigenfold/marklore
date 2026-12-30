@@ -208,7 +208,7 @@ impl Editor {
         for r in rect.rows() {
             for c in rect.cols() {
                 let path = rect.cell((r, c));
-                let len = self.doc.flat(&path).map_or(0, |f| f.text.len());
+                let len = self.flat_cached(&path).map_or(0, |f| f.text.len());
                 if len > 0 {
                     first.get_or_insert_with(|| Caret { path: path.clone(), at: 0 });
                     last = Some(Caret { path, at: len });
@@ -232,7 +232,7 @@ impl Editor {
             a.at = 0;
         }
         if range.end_after && shown_as_written(&b.path) {
-            b.at = self.doc.flat(&b.path)?.text.len();
+            b.at = self.flat_cached(&b.path)?.text.len();
         }
         (a != b).then_some((a, b))
     }

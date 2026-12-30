@@ -2489,6 +2489,8 @@ pub(crate) fn raw_texts(kind: RawKind, source: &str, depth: usize) -> RawTexts {
 /// The texts of a raw block, kept by its source and what the reading depends
 /// on: the reference definitions in force and how emphasis is read.
 pub fn raw_texts_cached(kind: RawKind, source: &str) -> Rc<RawTexts> {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::edit::raw_source_lookups::count();
     type Read = HashMap<String, Rc<RawTexts>>;
     thread_local! {
         static CACHE: RefCell<HashMap<(RawKind, u64, bool), Read>> = RefCell::new(HashMap::new());
@@ -3119,5 +3121,14 @@ mod tests {
         let idx = crate::footnotes::FootnoteIndex::build(&doc);
         assert_eq!(idx.entries.len(), 1);
         assert_eq!(idx.inline_body(1), Some("two"));
+    }
+
+    #[test]
+    fn raw_texts_cached_counts_every_source_lookup() {
+        crate::edit::raw_source_lookups::take();
+        let _ = raw_texts_cached(RawKind::Html, "<p>direct lookup count</p>");
+        assert_eq!(crate::edit::raw_source_lookups::take(), 1);
+        let _ = raw_texts_cached(RawKind::Html, "<p>direct lookup count</p>");
+        assert_eq!(crate::edit::raw_source_lookups::take(), 1);
     }
 }

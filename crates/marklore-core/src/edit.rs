@@ -913,8 +913,6 @@ impl Document {
         kind: RawKind,
         source: &str,
     ) -> std::rc::Rc<crate::rawview::RawTexts> {
-        #[cfg(any(test, feature = "test-support"))]
-        raw_source_lookups::count();
         crate::read::with_ref_defs_arc(ref_defs, || crate::rawview::raw_texts_cached(kind, source))
     }
 
@@ -1290,20 +1288,20 @@ impl Document {
         self.raw_html_slots_with(raw_path, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }
 
-    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
-    /// returns `(raw_block_path, slot_index)`.
+    /// If `p` addresses an existing selectable text slot inside a `RawKind::Html`
+    /// block, returns `(raw_block_path, slot_index)`.
     pub fn raw_html_slot_with(
         &self,
         p: &TextPath,
         mut read: impl FnMut(&TextPath, RawKind, &str) -> std::rc::Rc<crate::rawview::RawTexts>,
     ) -> Option<(TextPath, usize)> {
         let (raw_path, slot) = self.raw_slot_with(p, &mut read)?;
-        self.raw_html_slots_with(&raw_path, &mut read)?;
-        Some((raw_path, slot))
+        let texts = self.raw_html_slots_with(&raw_path, &mut read)?;
+        (slot < texts.slots.len()).then_some((raw_path, slot))
     }
 
-    /// If `p` addresses a selectable text slot inside a `RawKind::Html` block,
-    /// returns `(raw_block_path, slot_index)`.
+    /// If `p` addresses an existing selectable text slot inside a `RawKind::Html`
+    /// block, returns `(raw_block_path, slot_index)`.
     pub fn raw_html_slot(&self, p: &TextPath) -> Option<(TextPath, usize)> {
         self.raw_html_slot_with(p, |rp, kind, source| self.read_raw_texts(rp, kind, source))
     }

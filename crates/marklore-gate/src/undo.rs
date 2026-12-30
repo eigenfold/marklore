@@ -5,11 +5,13 @@
 //! note changes by another edit (an edit that changes nothing keeps them).
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use marklore_core::cell::CellRect;
 use marklore_core::doc::Document;
 use marklore_core::edit::{Caret, TextPath};
+use marklore_core::refdefs::RefDefs;
 
 pub(crate) use marklore_core::doc::BlockSnapshot as SavedBlock;
 
@@ -25,6 +27,8 @@ pub(crate) struct Snapshot {
     pub(crate) sel_edge: crate::quoteedit::SelEdge,
     /// The cells selected (`tablecell.rs`).
     pub(crate) cells: Option<CellRect>,
+    /// Link reference definitions in force when the snapshot was taken.
+    pub(crate) ref_defs: Option<Arc<RefDefs>>,
     pub(crate) raw_text: Option<String>,
     pub(crate) source_sel: Option<(usize, usize)>,
     pub(crate) index_line: Option<usize>,
@@ -62,8 +66,8 @@ pub(crate) struct UndoLog {
     /// An edit of the open group is under way: `ended` records where it ends.
     pending: bool,
     source_group: Cell<Option<SourceGroup>>,
-    /// Structural-sharing shadow of the live `Document::blocks` at `(doc_rev, raw_inner_rev)`.
-    shadow: RefCell<(Option<(u64, u64)>, Vec<SavedBlock>)>,
+    /// Structural-sharing shadow of the live `Document::blocks` at `(doc_rev, raw_inner_rev, ref_hash)`.
+    shadow: RefCell<(Option<(u64, u64, u64)>, Vec<SavedBlock>)>,
 }
 
 impl Default for UndoLog {
@@ -91,35 +95,40 @@ impl UndoLog {
     pub(crate) fn init_shadow(&self, doc: &Document, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
         st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
-        st.0 = Some((doc_rev, doc.raw_inner_rev()));
+        st.0 = Some((doc_rev, doc.raw_inner_rev(), doc.ref_defs().hash()));
     }
 
-    /// Blocks `lo..old_hi` of the note became `lo..new_hi`.
-    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) {
+    /// Blocks `lo..old_hi` of the note became `lo..new_hi`. Returns `true`
+    /// when document link definitions changed relative to the previous shadow.
+    pub(crate) fn sync_span(&self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize, doc_rev: u64) -> bool {
         let mut st = self.shadow.borrow_mut();
+        let ref_hash = doc.ref_defs().hash();
+        let refs_changed = st.0.is_some_and(|(_, _, r)| r != ref_hash);
         let len_ok = lo <= old_hi
             && old_hi <= st.1.len()
             && new_hi >= lo
             && st.1.len() - (old_hi - lo) + (new_hi - lo) == doc.blocks.len()
             && new_hi <= doc.blocks.len();
-        if st.0.is_some() && len_ok {
+        if st.0.is_some() && !refs_changed && len_ok {
             let next: Vec<_> = doc.blocks[lo..new_hi]
                 .iter()
                 .map(|e| SavedBlock::from_entry(e, doc))
                 .collect();
             st.1.splice(lo..old_hi, next);
-            st.0 = Some((doc_rev, doc.raw_inner_rev()));
+            st.0 = Some((doc_rev, doc.raw_inner_rev(), ref_hash));
         } else {
             st.0 = None;
             st.1.clear();
         }
+        refs_changed
     }
 
     pub(crate) fn sync_block(&self, doc: &Document, k: usize, doc_rev: u64) {
         let mut st = self.shadow.borrow_mut();
-        if st.0.is_some() && st.1.len() == doc.blocks.len() && k < st.1.len() {
+        let ref_hash = doc.ref_defs().hash();
+        if st.0.is_some_and(|(_, _, r)| r == ref_hash) && st.1.len() == doc.blocks.len() && k < st.1.len() {
             st.1[k] = SavedBlock::from_entry(&doc.blocks[k], doc);
-            st.0 = Some((doc_rev, doc.raw_inner_rev()));
+            st.0 = Some((doc_rev, doc.raw_inner_rev(), ref_hash));
         } else {
             st.0 = None;
             st.1.clear();
@@ -128,7 +137,7 @@ impl UndoLog {
 
     pub(crate) fn follow_shadow_rev(&self, from: u64, to: u64) {
         let mut st = self.shadow.borrow_mut();
-        if let Some((r, _)) = &mut st.0
+        if let Some((r, _, _)) = &mut st.0
             && *r == from
         {
             *r = to;
@@ -140,11 +149,11 @@ impl UndoLog {
     }
 
     fn ensure_shadow<'a>(
-        st: &'a mut (Option<(u64, u64)>, Vec<SavedBlock>),
+        st: &'a mut (Option<(u64, u64, u64)>, Vec<SavedBlock>),
         doc: &Document,
         doc_rev: u64,
     ) -> &'a Vec<SavedBlock> {
-        let key = Some((doc_rev, doc.raw_inner_rev()));
+        let key = Some((doc_rev, doc.raw_inner_rev(), doc.ref_defs().hash()));
         if st.0 != key || st.1.len() != doc.blocks.len() {
             st.1 = doc.blocks.iter().map(|e| SavedBlock::from_entry(e, doc)).collect();
             st.0 = key;
@@ -155,21 +164,6 @@ impl UndoLog {
     pub(crate) fn snapshot_blocks(&self, doc: &Document, doc_rev: u64) -> Vec<SavedBlock> {
         let mut st = self.shadow.borrow_mut();
         Self::ensure_shadow(&mut st, doc, doc_rev).clone()
-    }
-
-    /// Materializes `Origin` entries against `old_doc` before `self.doc` is replaced.
-    #[cfg(test)]
-    pub(crate) fn detach_origins(&mut self, old_doc: &Document) {
-        for snap in self.past.iter_mut().chain(self.future.iter_mut()) {
-            for sb in &mut snap.blocks {
-                if matches!(sb, SavedBlock::Origin(_)) {
-                    sb.make_owned_mut(old_doc);
-                }
-            }
-        }
-        let mut st = self.shadow.borrow_mut();
-        st.0 = None;
-        st.1.clear();
     }
 
     /// Materializes block snapshots into raw Markdown text against `old_doc`
@@ -229,9 +223,10 @@ impl UndoLog {
         &self,
         doc: &mut Document,
         target: Vec<SavedBlock>,
+        ref_defs: Option<Arc<RefDefs>>,
         doc_rev: u64,
     ) -> (usize, usize, usize) {
-        self.apply_restore_inner(doc, target, doc_rev, true)
+        self.apply_restore_inner(doc, target, ref_defs, doc_rev, true)
     }
 
     /// Variant for callers rolling back an in-place mutation made after `doc_rev`
@@ -240,21 +235,25 @@ impl UndoLog {
         &self,
         doc: &mut Document,
         target: Vec<SavedBlock>,
+        ref_defs: Option<Arc<RefDefs>>,
         doc_rev: u64,
     ) -> (usize, usize, usize) {
-        self.apply_restore_inner(doc, target, doc_rev, false)
+        self.apply_restore_inner(doc, target, ref_defs, doc_rev, false)
     }
 
     fn apply_restore_inner(
         &self,
         doc: &mut Document,
         target: Vec<SavedBlock>,
+        ref_defs: Option<Arc<RefDefs>>,
         doc_rev: u64,
         trust_shadow: bool,
     ) -> (usize, usize, usize) {
         let old_len = doc.blocks.len();
         let st = self.shadow.borrow();
-        let cur_len_ok = trust_shadow && st.0 == Some((doc_rev, doc.raw_inner_rev())) && st.1.len() == old_len;
+        let cur_len_ok = trust_shadow
+            && st.0 == Some((doc_rev, doc.raw_inner_rev(), doc.ref_defs().hash()))
+            && st.1.len() == old_len;
         let same = |oi: usize, ti: usize| {
             if cur_len_ok {
                 target[ti].same_version(&st.1[oi], doc)
@@ -270,7 +269,7 @@ impl UndoLog {
         let old_hi = old_len - tail;
         let new_hi = target.len() - tail;
         let older = target[lo..new_hi].iter().map(|sb| sb.to_entry(doc)).collect();
-        doc.restore_blocks(lo..old_hi, older);
+        doc.restore_blocks_with_refs(lo..old_hi, older, ref_defs);
         (lo, old_hi, new_hi)
     }
 
@@ -507,6 +506,7 @@ mod tests {
             quote_gap: None,
             sel_edge: Default::default(),
             cells: None,
+            ref_defs: None,
             raw_text: None,
             source_sel: None,
             index_line: None,
@@ -549,7 +549,7 @@ mod tests {
         assert_eq!(log.snapshot_blocks(&doc, 3).len(), doc.blocks.len());
 
         // Restore back to snap0 and verify byte-for-byte save.
-        let (lo, old_hi, new_hi) = log.apply_restore(&mut doc, snap0, 3);
+        let (lo, old_hi, new_hi) = log.apply_restore(&mut doc, snap0, None, 3);
         assert_eq!(lo, 1);
         assert_eq!(old_hi, 4);
         assert_eq!(new_hi, 3);
@@ -563,38 +563,9 @@ mod tests {
         doc.insert_text(&at(3, 0), "Y");
         assert!(!log.same_blocks_live(&pre_mut, &doc));
         assert_eq!(log.first_diff_live(&pre_mut, &doc), 3);
-        let (rlo, _, _) = log.apply_restore_live(&mut doc, pre_mut, 99);
+        let (rlo, _, _) = log.apply_restore_live(&mut doc, pre_mut, None, 99);
         assert_eq!(rlo, 3);
         assert!(log.same_blocks_live(&log.snapshot_blocks(&doc, 99), &doc));
-    }
-
-    #[test]
-    fn detach_origins_survives_document_replacement() {
-        let src1 = "Old A.\n\nOld B.\n";
-        let doc1 = Document::open(src1);
-        let mut log = UndoLog::with_doc(&doc1, 1);
-        log.push(Snapshot {
-            blocks: log.snapshot_blocks(&doc1, 1),
-            caret: at(0, 0),
-            anchor: None,
-            inline_source: None,
-            block_gap: None,
-            quote_gap: None,
-            sel_edge: Default::default(),
-            cells: None,
-            raw_text: None,
-            source_sel: None,
-            index_line: None,
-            index_page_op: None,
-            node_sel: None,
-        });
-        log.detach_origins(&doc1);
-        let mut doc2 = Document::open("New only.\n");
-        log.init_shadow(&doc2, 2);
-        let saved = log.past.pop().unwrap().blocks;
-        log.apply_restore(&mut doc2, saved, 2);
-        assert_eq!(doc2.blocks.len(), 2);
-        assert_eq!(doc2.blocks[0].origin, Some(0));
     }
 
     #[test]
@@ -611,7 +582,7 @@ mod tests {
         doc.blocks.remove(1);
         log.sync_span(&doc, 1, 2, 1, 4);
         assert!(!log.same_blocks(&snap, &doc, 4));
-        log.apply_restore(&mut doc, snap, 4);
+        log.apply_restore(&mut doc, snap, None, 4);
         assert_eq!(doc.blocks[1].origin, Some(1));
         assert_eq!(doc.blocks[2].origin, Some(2));
         assert_eq!(doc.save(), "A\n\n$$x$$\n\n$$\nx\n$$\n");
@@ -634,6 +605,7 @@ mod tests {
             quote_gap: None,
             sel_edge: Default::default(),
             cells: None,
+            ref_defs: None,
             raw_text: None,
             source_sel: None,
             index_line: None,
@@ -649,6 +621,7 @@ mod tests {
             quote_gap: None,
             sel_edge: Default::default(),
             cells: None,
+            ref_defs: None,
             raw_text: Some("stale".into()),
             source_sel: None,
             index_line: None,
@@ -694,6 +667,7 @@ mod tests {
             quote_gap: None,
             sel_edge: Default::default(),
             cells: None,
+            ref_defs: None,
             raw_text: Some("pre-reload".into()),
             source_sel: None,
             index_line: None,
@@ -709,6 +683,7 @@ mod tests {
             quote_gap: None,
             sel_edge: Default::default(),
             cells: None,
+            ref_defs: None,
             raw_text: Some("redo".into()),
             source_sel: None,
             index_line: None,
@@ -724,5 +699,45 @@ mod tests {
         assert!(!log.can_redo(4));
         assert!(!log.join(Kind::Typing, &at(0, 1), false));
         assert!(!log.try_join_source_read(crate::sourcebuf::Kind::Typing, 1, 0, 1, t0 + Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn undo_and_redo_restore_link_definitions() {
+        let src = "See [link][ref].\n\n| Head |\n| --- |\n| [link][ref] |\n\n[ref]: https://old.example\n";
+        let mut doc = Document::open(src);
+        let log = UndoLog::with_doc(&doc, 1);
+        let before_blocks = log.snapshot_blocks(&doc, 1);
+        let before_refs = Some(Arc::clone(doc.ref_defs_arc()));
+
+        let dest = |d: &Document, p: &TextPath| {
+            d.flat(p).unwrap().link_ranges().into_iter().next().unwrap().1.dest
+        };
+        let para = TextPath::top(0);
+        let cell = TextPath { cell: Some((1, 0)), ..TextPath::top(1) };
+        let def = TextPath::top(2);
+
+        doc.set_open_raw_block(Some(def.clone()));
+        let len = doc.flat(&def).unwrap().text.len();
+        doc.replace_raw_range(&def, 0, len, "[ref]: https://new.example");
+        doc.set_open_raw_block(None);
+        assert!(log.sync_span(&doc, 2, 3, 3, 2));
+        let after_blocks = log.snapshot_blocks(&doc, 2);
+        let after_refs = Some(Arc::clone(doc.ref_defs_arc()));
+        assert_eq!(dest(&doc, &para), "https://new.example");
+        assert_eq!(dest(&doc, &cell), "https://new.example");
+
+        // Undo restores both text and resolved link targets.
+        log.apply_restore(&mut doc, before_blocks, before_refs, 2);
+        assert_eq!(doc.save(), src);
+        assert_eq!(doc.ref_defs().get("ref").map(|(d, _)| d), Some("https://old.example"));
+        assert_eq!(dest(&doc, &para), "https://old.example");
+        assert_eq!(dest(&doc, &cell), "https://old.example");
+
+        // Redo brings back the edited definition and resolved targets.
+        log.sync_span(&doc, 0, 3, 3, 3);
+        log.apply_restore(&mut doc, after_blocks, after_refs, 3);
+        assert_eq!(doc.ref_defs().get("ref").map(|(d, _)| d), Some("https://new.example"));
+        assert_eq!(dest(&doc, &para), "https://new.example");
+        assert_eq!(dest(&doc, &cell), "https://new.example");
     }
 }

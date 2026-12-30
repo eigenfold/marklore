@@ -140,9 +140,7 @@ impl BlockHost for EditorHost<'_> {
             Block::Raw { kind: RawKind::FrontMatter, source, .. } if ed.prop_card.source_open == Some(path.block) => {
                 Some(ed.render_frontmatter_source(this, path, source, style))
             }
-            Block::Raw { kind: RawKind::Html | RawKind::Other, source, .. }
-                if ed.is_raw_block_open(path) && !ed.is_html_image_line_cached(path) =>
-            {
+            Block::Raw { source, .. } if ed.is_raw_block_open(path) => {
                 Some(ed.render_open_raw_block(this, path, source))
             }
             _ => None,
@@ -210,7 +208,7 @@ impl BlockHost for EditorHost<'_> {
                 has_dialog: ed.has_l3_modal(),
             }),
             table_hits: Some(&ed.table_hits),
-            doc_rev: Some(ed.doc_rev()),
+            raw_version: Some(ed.raw_version()),
             note: ed.note_table(path),
             cells: ed.cell_renderer(this, path),
             code: ed.code_renderer(this, path),
@@ -945,6 +943,7 @@ impl Render for Editor {
             self.smooth_scroll.warm_ahead_if_idle(window);
         }
         let t_render = crate::trace::begin();
+        self.table_hits.begin_paint();
         self.snapshot_images();
         self.follow_note_with_drop_line();
         if self.prop_card.source_emptied {

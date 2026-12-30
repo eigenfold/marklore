@@ -617,10 +617,10 @@ impl Editor {
             src.update(cx, |s, cx| s.apply_text_edits(&applied.applied_edits, cx));
             let mut old_doc = self.replace_doc(Self::open_doc_for_file(&self.file, &applied.text));
             self.undo.materialize_raw_text(&mut old_doc);
-            self.caret = sanitize_caret(&self.doc, self.caret.clone());
+            self.bump_rev();
+            self.caret = self.sanitize_caret_cached(self.caret.clone());
             self.anchor = None;
             self.editable = self.rich_active();
-            self.bump_rev();
             self.undo.init_shadow(&self.doc, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
@@ -669,6 +669,7 @@ impl Editor {
         self.diff_offsets = next_diff;
         let old_open = self.raw_block_open();
         let mut old = self.replace_doc(new_doc);
+        let prev_rev = self.bump_rev();
         let new = &self.doc.blocks;
         let lo = old
             .blocks
@@ -690,17 +691,16 @@ impl Editor {
         if !self.editable {
             self.doc.set_open_raw_block(None);
         } else if old_open.as_ref() == Some(&self.caret.path)
-            && let Some(new_open) = self.doc.open_raw_block()
+            && let Some(new_open) = self.raw_block_open()
         {
             self.caret.path = new_open;
         }
-        self.caret = sanitize_caret(&self.doc, self.caret.clone());
+        self.caret = self.sanitize_caret_cached(self.caret.clone());
         self.stop_drag();
         self.anchor = None;
         self.marked = None;
         self.composition_before = None;
         self.stored_marks = None;
-        let prev_rev = self.bump_rev();
         self.undo.materialize_raw_text(&mut old);
         if from_source {
             self.undo.follow_rev(prev_rev, self.doc_rev);
@@ -1077,8 +1077,12 @@ impl Editor {
     }
 
     pub(crate) fn edited_range(&mut self, lo: usize, old_hi: usize, new_hi: usize, cx: &mut Context<Self>) {
-        self.dismiss_link_tooltip(false, cx);
         self.bump_rev();
+        self.finish_edited_range(lo, old_hi, new_hi, cx);
+    }
+
+    pub(crate) fn finish_edited_range(&mut self, lo: usize, old_hi: usize, new_hi: usize, cx: &mut Context<Self>) {
+        self.dismiss_link_tooltip(false, cx);
         if self.composition_before.is_none() {
             self.mark_dirty();
         }
@@ -1140,6 +1144,7 @@ impl Editor {
             quote_gap: self.quote_gap,
             sel_edge: self.sel_edge.clone(),
             cells: self.cells.sel.clone(),
+            ref_defs: Some(std::sync::Arc::clone(self.doc.ref_defs_arc())),
             raw_text: None,
             source_sel: None,
             index_line: None,
@@ -1171,7 +1176,8 @@ impl Editor {
     /// Puts the note back as it was; only the blocks that differ are
     /// measured again, so the view stays where it is.
     pub(crate) fn restore(&mut self, snap: Snapshot, cx: &mut Context<Self>) {
-        let (lo, old_hi, new_hi) = self.undo.apply_restore(&mut self.doc, snap.blocks, self.doc_rev);
+        let prev_refs = self.doc.ref_defs().hash();
+        let (lo, old_hi, new_hi) = self.undo.apply_restore(&mut self.doc, snap.blocks, snap.ref_defs, self.doc_rev);
         self.dismiss_link_tooltip(false, cx);
         self.bump_rev();
         if self.composition_before.is_none() {
@@ -1179,6 +1185,9 @@ impl Editor {
         }
         // Keep `raw_block_open` aligned before sanitizing the caret or settling.
         self.blocks_edited(lo, old_hi, new_hi);
+        if self.doc.ref_defs().hash() != prev_refs && !self.is_index_view() && self.list.item_count() > 0 {
+            self.list.remeasure_items(0..self.list.item_count());
+        }
         self.picked_inline = false;
         self.marked = None;
         self.composition_before = None;
@@ -1582,10 +1591,9 @@ pub(crate) fn resolve_library_root_for_path(
     current.filter(|root| path_in_root(path, root)).map(Path::to_owned)
 }
 
-/// Across a press's own edit, keep a hit only outside the affected path
-/// range and while the live path still holds the painted text.
+#[cfg(test)]
 pub(crate) fn caret_path_kept(doc: &Document, change: Option<&Range<usize>>, path: &TextPath, text: &str) -> bool {
-    change.is_some_and(|paths| !paths.contains(&path.block)) && doc.flat(path).is_some_and(|f| f.text == text)
+    crate::editsplit::caret_path_kept_with(change, path, text, |p| doc.flat(p))
 }
 
 impl Editor {
@@ -1739,8 +1747,7 @@ impl Editor {
                 self.pressed = Some(crate::quoteedit::PressedRange::inline_at(start, end, press_pos));
             } else if from_read {
                 let is_math = self
-                    .doc
-                    .flat(&start.path)
+                    .flat_cached(&start.path)
                     .is_some_and(|fl| matches!(fl.atom_at(start.at), Some(Inline::Math { .. })));
                 if is_math {
                     if crate::settings::current().formula_edit.inline_uses_popover() {

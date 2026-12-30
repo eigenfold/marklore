@@ -232,10 +232,8 @@ impl BlockHost for RawHost<'_> {
     }
 
     fn frontmatter(&self, path: &TextPath, source: &str, style: &TextStyle, _window: &Window) -> AnyElement {
-        let view = if let Some((hits, doc_rev)) = self.parts.table_hits.zip(self.parts.doc_rev) {
-            let tag = kind_tag(RawKind::FrontMatter) | if marklore_core::read::cjk_emphasis() { 0x80 } else { 0 };
-            let ref_hash = active_ref_defs_hash();
-            table::note_raw_view(hits, path, (doc_rev, tag, ref_hash), || cached_view(RawKind::FrontMatter, source))
+        let view = if let Some((hits, version)) = self.parts.table_hits.zip(self.parts.raw_version) {
+            table::note_raw_view(hits, path, version, RawKind::FrontMatter, || cached_view(RawKind::FrontMatter, source))
         } else {
             cached_view(RawKind::FrontMatter, source)
         };
@@ -259,7 +257,7 @@ impl BlockHost for RawHost<'_> {
     /// Of the parts of the block around it a block inside has a place of its
     /// own for one: where a table's rows are.
     fn raw_parts(&self, _path: &TextPath, _kind: RawKind, _style: &TextStyle) -> RawParts<'_> {
-        RawParts { table_hits: self.parts.table_hits, doc_rev: self.parts.doc_rev, ..RawParts::default() }
+        RawParts { table_hits: self.parts.table_hits, raw_version: self.parts.raw_version, ..RawParts::default() }
     }
 
     fn table_pins(&self, path: &TextPath) -> TablePins {
