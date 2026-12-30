@@ -2900,7 +2900,7 @@ impl Editor {
                     last_adjust_top: None,
                     repainted_once: false,
                 },
-                12,
+                outline_step::OUTLINE_MAX_SETTLE_STEPS,
             ),
             window,
             Some(cx),
@@ -2946,7 +2946,7 @@ mod outline_jump_tests {
     use crate::indexview::index_slots_ready;
 
     fn target(epoch: u64) -> OutlineJump {
-        OutlineJump::new(TextPath::top(10), epoch)
+        OutlineJump { smooth_gen: epoch, tries: OUTLINE_MAX_SETTLE_STEPS, last_adjust_top: None, repainted_once: false }
     }
 
     fn off(item_ix: usize, offset: f32) -> gpui::ListOffset {

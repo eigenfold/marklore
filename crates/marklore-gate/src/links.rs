@@ -2212,7 +2212,6 @@ impl Editor {
                 let at_bottom = self.is_at_doc_bottom(view);
                 let remaining = req.max_tries.saturating_sub(req.tries);
                 let probe = crate::editor::OutlineJump {
-                    path: doc_path.cloned().unwrap_or_else(|| TextPath::top(item_ix)),
                     smooth_gen,
                     tries: remaining,
                     last_adjust_top,
