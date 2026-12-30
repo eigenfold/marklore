@@ -5,10 +5,10 @@
 use crate::fast;
 use crate::js::{self, len16, trim, Offsets};
 use crate::paths;
-use crate::snippet::{protected_spans, safe_truncate, safe_window};
+use crate::snippet::{protected_spans, safe_window};
 use fancy_regex::Regex;
 use marklore_core::footnotes::{is_footnote_anchor, FootnoteIndex};
-use marklore_core::htmltarget::{is_only_link_targets, lone_link_target, old_name, HtmlTarget, TargetLines};
+use marklore_core::htmltarget::{old_name, HtmlAnchorSet, IndexedTarget, TargetLines};
 use marklore_core::linktarget::{LinkTarget, ENDS_DESTINATION};
 use marklore_core::properties::front_blanked;
 use marklore_core::slug::{HeadingAnchorSet, HeadingInfo, HeadingTable};
@@ -32,9 +32,6 @@ pub static FENCE: LazyLock<Regex> = LazyLock::new(|| js::re(FENCE_SRC));
 // <a\b[^>]*>\s*<\/a>  (i)
 static EMPTY_A: LazyLock<Regex> = LazyLock::new(|| js::re_i(r"<a(?:>|[^>\w][^>]*>)\s*<\/a>"));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| js::re(r"\s+"));
-static BOLD_LEAD: LazyLock<Regex> =
-    LazyLock::new(|| js::re(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s*)?\*\*(.+?)\*\*"));
-static TRAILING: LazyLock<Regex> = LazyLock::new(|| js::re(r"[。．.:：，,；;]+$"));
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
@@ -131,17 +128,6 @@ pub fn plain_text(text: &str) -> String {
     trim(&t).to_string()
 }
 
-fn anchor_label(line: &str) -> Vec<u16> {
-    let line = drop_empty_a(line);
-    let bold = BOLD_LEAD.captures(&line).unwrap();
-    let source = match &bold {
-        Some(c) => c.get(1).unwrap().as_str(),
-        None => line.as_str(),
-    };
-    let text = js::replace_all(&TRAILING, &plain_text(source), "");
-    safe_truncate(&text, 40)
-}
-
 fn snippet_around(paragraph: &str, start: i64, end: i64, hit: &str) -> Vec<u16> {
     let clean = |s: &str| drop_empty_a(&link_text(s));
     let sb = js::byte_at16(paragraph, start);
@@ -195,6 +181,7 @@ fn snippet_around(paragraph: &str, start: i64, end: i64, hit: &str) -> Vec<u16> 
 pub struct Parsed {
     pub links: Vec<Link>,
     pub anchors: Vec<Anchor>,
+    pub html_anchors: HtmlAnchorSet,
     pub heading_anchors: HeadingAnchorSet,
     pub footnote_ref_counts: Box<[u32]>,
 }
@@ -203,30 +190,27 @@ impl Parsed {
     /// Whether `anchor` resolves to an explicit anchor, footnote anchor, or
     /// heading (canonical or unambiguous legacy) in this note.
     pub fn has_anchor(&self, anchor: &str) -> bool {
-        has_anchor(&self.anchors, &self.heading_anchors, &self.footnote_ref_counts, anchor)
+        has_anchor(&self.html_anchors, &self.heading_anchors, &self.footnote_ref_counts, anchor)
     }
 }
 
 pub(crate) fn has_anchor(
-    anchors: &[Anchor],
+    html_anchors: &HtmlAnchorSet,
     headings: &HeadingAnchorSet,
     footnote_ref_counts: &[u32],
     anchor: &str,
 ) -> bool {
-    let explicit = |name: &str| anchors.iter().any(|a| !a.heading_kind && a.id == name);
-    explicit(anchor)
+    html_anchors.contains_exact(anchor)
         || headings.contains(anchor)
         || is_footnote_anchor(footnote_ref_counts, anchor)
-        || old_name(anchor).is_some_and(|name| explicit(&name))
+        || old_name(anchor).is_some_and(|name| html_anchors.contains_exact(&name))
 }
 
 /// The headings and jump targets of a note, taken over line by line.
 struct Marks<'a> {
     headings: &'a [HeadingInfo],
-    targets: &'a [(u32, HtmlTarget)],
+    targets: &'a [IndexedTarget],
     anchors: Vec<Anchor>,
-    /// The anchors that wait for the text or the heading they lead to.
-    pending: Vec<usize>,
     last: Option<&'a HeadingInfo>,
 }
 
@@ -235,9 +219,9 @@ impl Marks<'_> {
     fn read_to(&mut self, line: u32) {
         loop {
             let heading = self.headings.first().filter(|h| h.line <= line);
-            let target = self.targets.first().filter(|t| t.0 <= line);
+            let target = self.targets.first().filter(|t| t.line <= line);
             match (heading, target) {
-                (Some(h), t) if t.map_or(true, |t| h.line <= t.0) => {
+                (Some(h), t) if t.map_or(true, |t| h.line <= t.line) => {
                     self.anchors.push(Anchor {
                         id: h.id.clone(),
                         heading_kind: true,
@@ -249,19 +233,17 @@ impl Marks<'_> {
                     });
                     self.last = Some(h);
                     self.headings = &self.headings[1..];
-                    self.mark_heading();
                 }
-                (_, Some((line, target))) => {
-                    for id in target.names() {
-                        self.pending.push(self.anchors.len());
+                (_, Some(item)) => {
+                    for id in item.target.names() {
                         self.anchors.push(Anchor {
                             id: id.to_string(),
                             heading_kind: false,
                             level: 0,
-                            line: *line,
-                            label: Vec::new(),
+                            line: item.line,
+                            label: js::utf16(&item.label),
                             section: self.section().to_string(),
-                            heading: None,
+                            heading: item.heading.clone(),
                         });
                     }
                     self.targets = &self.targets[1..];
@@ -275,23 +257,6 @@ impl Marks<'_> {
     fn section(&self) -> &str {
         self.last.map_or("", |h| h.display.as_str())
     }
-
-    /// The waiting anchors lead to the heading read last.
-    fn mark_heading(&mut self) {
-        for a in self.pending.drain(..) {
-            self.anchors[a].heading = self.last.map(|h| h.id.clone());
-        }
-    }
-
-    /// The waiting anchors lead to the text of `line`.
-    fn label(&mut self, line: &str) {
-        if !self.pending.is_empty() {
-            let label = anchor_label(line);
-            for a in self.pending.drain(..) {
-                self.anchors[a].label = label.clone();
-            }
-        }
-    }
 }
 
 pub fn parse_note(text: &str, file: &str) -> Parsed {
@@ -301,26 +266,26 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
     let mut links = Vec::new();
     let doc = Document::open(text);
     let heading_table = HeadingTable::from_doc_and_source(&doc, text);
-    let footnote_ref_counts: Box<[u32]> = FootnoteIndex::build(&doc)
+    let fn_index = FootnoteIndex::build(&doc);
+    let footnote_ref_counts: Box<[u32]> = fn_index
         .entries
         .iter()
         .map(|e| e.refs.len() as u32)
         .collect();
     let headings = heading_table.headings();
-    let target_lines = TargetLines::of(&doc, text);
+    let target_lines = TargetLines::of_with(&doc, text, &heading_table, &fn_index);
+    let html_anchors = HtmlAnchorSet::from_names(
+        target_lines
+            .targets
+            .iter()
+            .flat_map(|t| t.target.names().map(str::to_string)),
+    );
     let mut marks = Marks {
         headings,
         targets: &target_lines.targets,
         anchors: Vec::new(),
-        pending: Vec::new(),
         last: None,
     };
-    // Those of blocks that hold jump targets and nothing to read.
-    let mut alone = vec![false; n];
-    for &(a, b) in &target_lines.alone {
-        let b = (b as usize).min(n);
-        alone[(a as usize - 1).min(b)..b].fill(true);
-    }
     let mut heading_lines = vec![false; n];
     // Those of headings that stand in no quote, list, fold or column.
     let mut own_lines = vec![false; n];
@@ -369,15 +334,10 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
         let line = lines[i];
         marks.read_to(i as u32 + 1);
         if own_lines[i] {
-            marks.mark_heading();
             i += 1;
             continue;
         }
         let stripped = blank_code(line);
-        let only_anchors = alone[i] || is_only_link_targets(&stripped) || lone_link_target(&stripped).is_some();
-        if !only_anchors && !trim(line).is_empty() {
-            marks.label(line);
-        }
         let offsets = Offsets::new(&stripped);
         for c in LINK.captures_iter(stripped.as_str()) {
             let c = c.unwrap();
@@ -419,7 +379,7 @@ pub fn parse_note(text: &str, file: &str) -> Parsed {
     marks.read_to(u32::MAX);
     let anchors = marks.anchors;
     let heading_anchors = heading_table.into_anchor_set();
-    Parsed { links, anchors, heading_anchors, footnote_ref_counts }
+    Parsed { links, anchors, html_anchors, heading_anchors, footnote_ref_counts }
 }
 
 #[cfg(test)]

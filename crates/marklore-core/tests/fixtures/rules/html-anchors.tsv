@@ -1,30 +1,40 @@
-what	markdown	line	targets	no_target	preview_line
-id	<a id="k"></a>x	1	k	-	yes
-id and name	<a id="new" name="old"></a>x	1	new old>new	-	yes
-name of a link	a <a name="k">b</a>	1	k	-	yes
-name of another element	<div name="no">x</div>	1	-	no	-
-id of another element	a <span id="k">b</span>	1	k	-	yes
-id of a block	x␊␊<div id="k">x</div>	3	k	-	yes
-single quotes	<a id='k'></a>x	1	k	-	yes
-no quotes	<a id=k></a>x	1	k	-	yes
-blanks around the sign	<a id = "k"></a>x	1	k	-	yes
-capitals	<A ID="k"></A>x	1	k	-	yes
-character reference	<a id="&#107;1"></a>x	1	k1	&#107;1	yes
-end of a tag in another value	<a title="a>b" id="k"></a>x	1	k	-	yes
-an id in another value	<a title='x id="no"' id="k"></a>x	1	k	no	yes
-empty id	<a id="" name="k"></a>x	1	k	-	yes
-blanks in the value	<a id=" k "></a>x	1	k	-	yes
-another attribute	<a data-id="no" href="b">x</a>	1	-	no	-
-two on a line	<a id="k"></a><a name="m"></a>x	1	k m	-	yes
-in a heading	x␊␊## <a id="k" name="m"></a>T	3	k m>k	-	yes
-in a quote	x␊␊> <a id="k"></a>x	3	k	-	yes
-in a list	x␊␊- a␊  - <a id="k"></a>x	4	k	-	yes
-in a table	| a |␊| --- |␊| <a id="k"></a>b |	3	k	-	yes
-in inline code	a `<a id="no"></a>` <a id="k"></a>b	1	k	no	full
-in a code block	```␊<a id="no"></a>␊```	1	-	no	-
-in a comment	a <!-- <a id="no"></a> --> <a id="k"></a>b	1	k	no	yes
-tag over two lines	<a␊  name="old" id="new"></a>x	1	new old>new	-	full
-in a comment over lines	<!--␊<a id="no"></a>␊-->␊␊<a id="k"></a>x	5	k	no	full
-indented code	x␊␊    <a id="no"></a>␊␊<a id="k"></a>x	5	k	no	yes
-slash at the end without quotes	<a id=k/></a>x	1	k/	-	yes
-address outside the export	<a id="new" name="old" href="other.md">x</a>	1	new old>new	-	yes
+what	markdown	line	targets	no_target	preview_line	old_target
+id	<a id="k"></a>x	1	k	-	yes	-
+id and name	<a id="new" name="old"></a>x	1	new old>new	-	yes	-
+name of a link	a <a name="k">b</a>	1	k	-	yes	-
+name of another element	<div name="no">x</div>	1	-	no	-	-
+id of another element	a <span id="k">b</span>	1	k	-	yes	-
+id of a block	x␊␊<div id="k">x</div>	3	k	-	yes	-
+single quotes	<a id='k'></a>x	1	k	-	yes	-
+no quotes	<a id=k></a>x	1	k	-	yes	-
+blanks around the sign	<a id = "k"></a>x	1	k	-	yes	-
+capitals	<A ID="k"></A>x	1	k	-	yes	-
+character reference	<a id="&#107;1"></a>x	1	k1	-	yes	&#107;1
+end of a tag in another value	<a title="a>b" id="k"></a>x	1	k	-	yes	-
+an id in another value	<a title='x id="no"' id="k"></a>x	1	k	no	yes	-
+empty id	<a id="" name="k"></a>x	1	k	-	yes	-
+blanks in the value	<a id=" k "></a>x	1	k	-	yes	-
+another attribute	<a data-id="no" href="b">x</a>	1	-	no	-	-
+two on a line	<a id="k"></a><a name="m"></a>x	1	k m	-	yes	-
+in a heading	x␊␊## <a id="k" name="m"></a>T	3	k m>k	-	yes	-
+in a quote	x␊␊> <a id="k"></a>x	3	k	-	yes	-
+in a list	x␊␊- a␊  - <a id="k"></a>x	4	k	-	yes	-
+in a table	| a |␊| --- |␊| <a id="k"></a>b |	3	k	-	yes	-
+in inline code	a `<a id="no"></a>` <a id="k"></a>b	1	k	no	full	-
+in a code block	```␊<a id="no"></a>␊```	1	-	no	-	-
+in a comment	a <!-- <a id="no"></a> --> <a id="k"></a>b	1	k	no	yes	-
+tag over two lines	<a␊  name="old" id="new"></a>x	1	new old>new	-	full	-
+in a comment over lines	<!--␊<a id="no"></a>␊-->␊␊<a id="k"></a>x	5	k	no	full	-
+indented code	x␊␊    <a id="no"></a>␊␊<a id="k"></a>x	5	k	no	yes	-
+slash at the end without quotes	<a id=k/></a>x	1	k/	-	yes	-
+address outside the export	<a id="new" name="old" href="other.md">x</a>	1	new old>new	-	yes	-
+same name in code before target	示例 `<a id="k"></a>`␊正文 <a id="k"></a>	2	k	-	full	-
+span across a link	<span id="k">甲 [乙](b.md) 丙</span>	1	k	-	yes	-
+in a quote in a list	- x␊␊  > <a id="k"></a>y	3	k	-	yes	-
+in columns	<div class="columns">␊<div class="column">␊␊<a id="k"></a>x␊␊</div>␊</div>	4	k	-	full	-
+in a fold	<details>␊<summary>S</summary>␊␊<a id="k"></a>x␊␊</details>	4	k	-	yes	-
+in a fold summary	<details>␊<summary><a id="k"></a>S</summary>␊␊x␊␊</details>	2	k	-	yes	-
+code in table before target	| a |␊| --- |␊| `<a id="k"></a>` |␊| <a id="k"></a>b |	4	k	-	full	-
+fake target in footnote code	A[^n]␊␊[^n]: `<a id="no"></a>`	1	-	no	-	-
+unreferenced footnote target	Body␊␊[^n]: <a id="no"></a>	1	-	no	-	-
+multiline tag in quote	> a␊> <a␊> id="k"></a>b	2	k	-	full	-

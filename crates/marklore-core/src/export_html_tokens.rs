@@ -97,9 +97,13 @@ impl<'a> HtmlTokens<'a> {
                 continue;
             };
             self.pos = gt + 1;
-            let name = &name[..gt - start - 1 - usize::from(closing)];
-            let name = name.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
-            let self_close = !closing && src[start..self.pos].ends_with("/>");
+            let inner = &name[..gt - start - 1 - usize::from(closing)];
+            let name_end = inner
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(inner.len());
+            let name = &inner[..name_end];
+            let rest = inner[name_end..].trim();
+            let self_close = !closing && super::is_self_closing_attrs(rest);
             if self.whole_block && !closing && !self_close
                 && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
             {

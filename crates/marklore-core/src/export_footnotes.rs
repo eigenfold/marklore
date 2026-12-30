@@ -15,7 +15,7 @@ use crate::footnotes::{
 };
 use crate::model::{Block, Inline, Marks, RawKind};
 use crate::rawview::{self, Align, InlineAtom, RawView};
-use crate::read::{BlockRefKind, LocNode};
+use crate::places::{BlockRefKind, LineStarts, PlaceNeed, PlaceNode};
 
 use super::export_html::{
     HtmlBlockState, format_list, format_list_item, is_safe_href,
@@ -46,14 +46,6 @@ pub(crate) struct FootnoteState {
     active_owner: Option<usize>,
 }
 
-fn line_starts_of(src: &str) -> Vec<usize> {
-    crate::properties::line_ranges(src).map(|(r, _)| r.start).collect()
-}
-
-fn line_at(line_starts: &[usize], byte: usize) -> u32 {
-    line_starts.partition_point(|&s| s <= byte).max(1) as u32
-}
-
 fn build_body_places(
     index: &FootnoteIndex,
     doc: &Document,
@@ -61,8 +53,7 @@ fn build_body_places(
 ) -> HashMap<(u32, BlockRefKind), TextPath> {
     let mut out = HashMap::new();
     let ranges = crate::slug::opened_ranges(doc, full_src);
-    let line_starts = line_starts_of(full_src);
-    let line_of = |byte: usize| line_at(&line_starts, byte);
+    let line_starts = LineStarts::of(full_src);
     let n = doc.blocks.len().min(ranges.len());
     crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
         let mut first = 0usize;
@@ -78,39 +69,50 @@ fn build_body_places(
                 if after == first + 1 {
                     match &doc.blocks[first].block {
                         Block::Paragraph(_) => {
-                            out.entry((line_of(from), BlockRefKind::Paragraph))
+                            out.entry((line_starts.line_of(from), BlockRefKind::Paragraph))
                                 .or_insert_with(|| TextPath::top(first));
                         }
                         Block::Heading { .. } => {
-                            out.entry((line_of(from), BlockRefKind::Heading))
+                            out.entry((line_starts.line_of(from), BlockRefKind::Heading))
                                 .or_insert_with(|| TextPath::top(first));
                         }
                         Block::Raw { kind: RawKind::Table, .. } => {
-                            out.entry((line_of(from), BlockRefKind::Table))
+                            out.entry((line_starts.line_of(from), BlockRefKind::Table))
                                 .or_insert_with(|| TextPath::top(first));
                         }
                         Block::Raw { kind: RawKind::Html, source, .. }
                             if crate::columns::parse(source).is_none() =>
                         {
-                            out.entry((line_of(from), BlockRefKind::RawHtml))
+                            out.entry((line_starts.line_of(from), BlockRefKind::RawHtml))
                                 .or_insert_with(|| TextPath::top(first));
                         }
                         Block::Raw { kind: RawKind::Quote, source, .. } => {
-                            let quote = crate::read::raw_loc(RawKind::Quote, source, |off| from + off);
-                            LocNode::collect_into(vec![quote], first, line_of, &mut out);
+                            let quote = crate::read::raw_place(
+                                RawKind::Quote,
+                                source,
+                                0,
+                                PlaceNeed::LOCS,
+                                |r| from + r.start..from + r.end,
+                            );
+                            PlaceNode::collect_ref_locs(&[quote], first, &line_starts, &mut out);
                         }
                         _ => {
                             if let Some(slice) = full_src.get(from..to) {
-                                let (_, mut locs) = crate::read::parse_blocks_with_locs(slice);
-                                LocNode::map_offsets(&mut locs, |off| from + off);
-                                LocNode::collect_into(locs, first, line_of, &mut out);
+                                let (_, mut nodes) = crate::read::parse_blocks_depth_with_places(
+                                    slice,
+                                    0,
+                                    PlaceNeed::LOCS,
+                                );
+                                PlaceNode::map_ranges(&mut nodes, |r| from + r.start..from + r.end);
+                                PlaceNode::collect_ref_locs(&nodes, first, &line_starts, &mut out);
                             }
                         }
                     }
                 } else if let Some(slice) = full_src.get(from..to) {
-                    let (_, mut locs) = crate::read::parse_blocks_with_locs(slice);
-                    LocNode::map_offsets(&mut locs, |off| from + off);
-                    LocNode::collect_into(locs, first, line_of, &mut out);
+                    let (_, mut nodes) =
+                        crate::read::parse_blocks_depth_with_places(slice, 0, PlaceNeed::LOCS);
+                    PlaceNode::map_ranges(&mut nodes, |r| from + r.start..from + r.end);
+                    PlaceNode::collect_ref_locs(&nodes, first, &line_starts, &mut out);
                 }
             }
             first = after;
@@ -140,12 +142,11 @@ impl FootnoteState {
         self.active_place = None;
         self.places.clear();
         if self.index.owner_has_refs(owner) {
-            let line_starts = line_starts_of(def_src);
-            let line_of = |byte: usize| line_at(&line_starts, byte);
-            let (_, locs) = crate::read::with_ref_defs_arc(&self.ref_defs, || {
-                crate::read::parse_blocks_with_locs(def_src)
+            let line_starts = LineStarts::of(def_src);
+            let (_, nodes) = crate::read::with_ref_defs_arc(&self.ref_defs, || {
+                crate::read::parse_blocks_depth_with_places(def_src, 0, PlaceNeed::LOCS)
             });
-            LocNode::collect_into(locs, 0, line_of, &mut self.places);
+            PlaceNode::collect_ref_locs(&nodes, 0, &line_starts, &mut self.places);
         }
     }
 

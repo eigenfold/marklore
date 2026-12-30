@@ -378,6 +378,7 @@ pub fn container_len(text: &str) -> Option<usize> {
 /// A column's blocks, as drawn.
 pub fn blocks(column: &Column) -> Vec<Block> {
     parse_body_inner(&column.body, None)
+        .0
         .into_iter()
         .map(|(b, _)| b)
         .collect()
@@ -388,26 +389,28 @@ pub fn blocks(column: &Column) -> Vec<Block> {
 /// Spans that produce no block (such as link reference definitions) emit no
 /// entry.
 pub(crate) fn blocks_with_spans(column: &Column) -> Vec<(Block, Option<Range<usize>>)> {
-    parse_body_inner(&column.body, None)
+    parse_body_inner(&column.body, None).0
 }
 
 fn parse_body_inner(
     body: &str,
-    mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
-) -> Vec<(Block, Option<Range<usize>>)> {
+    need: Option<crate::places::PlaceNeed>,
+) -> (Vec<(Block, Option<Range<usize>>)>, Vec<crate::places::PlaceNode>) {
     let local_defs = (!crate::read::has_active_ref_defs() && body.contains("]:"))
         .then(|| crate::refdefs::extract(body))
         .filter(|d| !d.is_empty());
-    let mut run = || {
+    let run = || {
         let mut out = Vec::new();
+        let mut out_places = Vec::new();
         for sp in crate::read::split(body) {
             let slice = &body[sp.from..sp.to];
-            let parsed = if let Some(hspans) = heading_spans.as_deref_mut() {
-                let (b, hs) = crate::read::parse_blocks_with_heading_spans(slice);
-                hspans.extend(
-                    hs.into_iter()
-                        .map(|opt| opt.map(|r| sp.from + r.start..sp.from + r.end)),
-                );
+            let parsed = if let Some(need) = need {
+                let (b, mut ps) = crate::read::parse_blocks_depth_with_places(slice, 0, need);
+                crate::places::PlaceNode::map_ranges(&mut ps, |r| {
+                    sp.from + r.start..sp.from + r.end
+                });
+                ps.resize_with(b.len(), || crate::places::PlaceNode::None);
+                out_places.extend(ps);
                 b
             } else {
                 parse_blocks(slice)
@@ -420,7 +423,7 @@ fn parse_body_inner(
                 }
             }
         }
-        out
+        (out, out_places)
     };
     match local_defs {
         Some(defs) => crate::read::with_ref_defs(&defs, run),
@@ -452,19 +455,23 @@ thread_local! {
 
 /// Parses a complete `<div class="columns">` source into an editable `Block::Columns`.
 pub fn parse_block(source: &str) -> Option<Block> {
-    parse_block_inner(source, false).map(|(b, _)| b)
+    parse_block_inner(source, None).map(|(b, _)| b)
 }
 
 /// Parses a complete `<div class="columns">` source into `Block::Columns` and
-/// returns the source byte span in `source` of each nested `Block::Heading`.
-pub(crate) fn parse_block_with_heading_spans(source: &str) -> Option<(Block, Vec<Option<Range<usize>>>)> {
-    parse_block_inner(source, true)
+/// returns the matching [`crate::places::PlaceNode`] tree with byte ranges in `source`.
+pub(crate) fn parse_block_with_places(
+    source: &str,
+    need: crate::places::PlaceNeed,
+) -> Option<(Block, crate::places::PlaceNode)> {
+    let (block, place) = parse_block_inner(source, Some(need))?;
+    Some((block, place?))
 }
 
 fn parse_block_inner(
     source: &str,
-    want_headings: bool,
-) -> Option<(Block, Vec<Option<Range<usize>>>)> {
+    need: Option<crate::places::PlaceNeed>,
+) -> Option<(Block, Option<crate::places::PlaceNode>)> {
     if COL_DEPTH.get() >= MAX_COL_DEPTH {
         return None;
     }
@@ -479,32 +486,33 @@ fn parse_block_inner(
 
     let mut scan = Scan::new(source);
     let columns = scan.whole()?;
-    let mut heading_spans = Vec::new();
+    let mut col_places = Vec::new();
     let out = columns
         .into_iter()
         .map(|(open, close, _)| {
             let width = column_open_raw(scan.lines[open].1).flatten();
             let body_range = scan.body(open, close);
-            let mut body_headings = Vec::new();
-            let mut blocks: Vec<Block> = parse_body_inner(
-                &source[body_range.clone()],
-                want_headings.then_some(&mut body_headings),
-            )
-            .into_iter()
-            .map(|(b, _)| b)
-            .collect();
-            if want_headings {
-                heading_spans.extend(body_headings.into_iter().map(|opt| {
-                    opt.map(|r| body_range.start + r.start..body_range.start + r.end)
-                }));
-            }
+            let (parsed, mut ps) = parse_body_inner(&source[body_range.clone()], need);
+            let mut blocks: Vec<Block> = parsed.into_iter().map(|(b, _)| b).collect();
             if blocks.is_empty() {
                 blocks.push(Block::empty_paragraph());
+                if need.is_some() {
+                    ps.push(crate::places::PlaceNode::None);
+                }
+            }
+            if need.is_some() {
+                crate::places::PlaceNode::map_ranges(&mut ps, |r| {
+                    body_range.start + r.start..body_range.start + r.end
+                });
+                col_places.push(ps);
             }
             ColumnBlock { width, blocks }
         })
         .collect();
-    Some((Block::Columns(out), heading_spans))
+    Some((
+        Block::Columns(out),
+        need.map(|_| crate::places::PlaceNode::Columns(col_places)),
+    ))
 }
 
 fn serialize_column_body(blocks: &[Block], escaping: bool) -> String {

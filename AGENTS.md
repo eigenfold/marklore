@@ -31,7 +31,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | frontmatter | `crates/marklore-core/src/properties.rs` | Where a note's YAML front matter (`---`) begins and ends, and what its properties are (`split_front`, `split_frontmatter_block`, `read_properties`) |
 | local-time | `crates/marklore-core/src/localtime.rs` | What the system's local time and UTC offset are (`LocalTime::now`) |
 | heading-outline | `crates/marklore-core/src/slug.rs`, `crates/marklore-core/src/outline.rs` | What slug a heading gets and what outline a document has (`heading_slug`) |
-| html-targets | `crates/marklore-core/src/htmltarget.rs` | Which names of an HTML element a link can lead to, and the `id` it has in an exported page (`visit_html_targets`, `ExportedTargets`) |
+| html-targets | `crates/marklore-core/src/htmltarget.rs` | Which names of an HTML element a link can lead to, and the `id` it has in an exported page (`visit_html_targets`, `HtmlTargets`, `TargetLines`, `HtmlAnchorSet`) |
 | treeops | `crates/marklore-core/src/treeops/mod.rs`, `crates/marklore-core/src/treeops/fs_io.rs` | How tree files are created, renamed, moved, trashed, rewritten, and undone atomically |
 | note-names | `crates/marklore-core/src/treeops/naming.rs` | Which file names are notes and what a note's title is from its name (`is_markdown_path`, `is_note_file`, `base_name`) |
 | index-names | `crates/marklore-core/src/treeops/index_text.rs` | Which names an index page may have and which file is a folder's index (`is_index_name`, `find_index_name`, `find_index_file`, `starter_index_name_for`) |
@@ -60,6 +60,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | utf16 | `crates/marklore-core/src/utf16.rs` | How UTF-8 byte offsets/ranges convert to and from UTF-16 code-unit offsets/ranges and clamp to a valid slice range (`clamp_range`, `utf16_len`, `byte_to_utf16`, `utf16_to_byte`, `range_to_utf16`, `range_from_utf16`) |
 | buf-ime | `crates/marklore-gate/src/bufime.rs` | How multi-line `Buffer` fields (`SourceView`, `MathInput`, `TemplateInput`) handle IME line ranges, selection, candidate bounds, point hit-testing, and composition commit/cancel (`BufIme`) |
 | wheel | `crates/marklore-gate/src/smooth_scroll.rs` | How far one turn of the wheel moves, and which action a turn with Ctrl makes (`wheel_px`, `wheel_dy`, `CtrlWheel`, `ctrl_wheel_action`, `on_ctrl_wheel_zoom`) |
+| places | `crates/marklore-core/src/places.rs` | Where headings, folds, footnote reference blocks, and HTML jump targets stand in a note's source, and the line-start table (`LineStarts`, `PlaceNode`, `PlaceNeed`) |
 | words | `crates/marklore-gate/src/words.rs` | Which word a double click selects, where Ctrl+arrows stop, and what one visible character step takes (`word_at`, `word_left`, `word_right`, `grapheme_prev`, `grapheme_next`) |
 <!-- /OWNERS -->
 
