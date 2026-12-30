@@ -1073,7 +1073,7 @@ impl RenderOnce for CodeCard {
         } = self;
 
         let ed_id = editor.as_ref().map(Entity::entity_id);
-        let peek_id = peek.as_ref().map(gpui::WeakEntity::entity_id);
+        let peek_id = peek.as_ref().map(|p| p.entity_id());
         let state_id: ElementId = format!("code-card:{ed_id:?}:{peek_id:?}:{path:?}").into();
         let state = window.use_keyed_state(state_id.clone(), cx, |_, _| CodeCardState::default());
         let copy_state = window.use_keyed_state((state_id.clone(), "copy-state"), cx, |_, _| CopyFeedbackState::default());

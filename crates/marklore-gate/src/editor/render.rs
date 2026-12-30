@@ -1245,6 +1245,7 @@ impl Render for Editor {
                         ctx_mouse.read(cx).modes.note_page_hit(editor_hit.clone());
                         let ctx_mouse = ctx_mouse.clone();
                         let up_mouse = ctx_mouse.clone();
+                        let esc_ed = ctx_mouse.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _window, cx| {
                             if ev.button != MouseButton::Left {
@@ -1387,7 +1388,6 @@ impl Render for Editor {
                         });
                         let mover = mover.clone();
                         let hit = editor_hit.clone();
-                        let esc_ed = ctx_mouse.clone();
                         window.on_key_event(move |ev: &gpui::KeyDownEvent, phase, window, cx| {
                             if phase != DispatchPhase::Capture
                                 || ev.keystroke.key != "escape"

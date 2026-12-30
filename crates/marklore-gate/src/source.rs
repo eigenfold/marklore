@@ -1539,8 +1539,7 @@ impl SourceView {
     /// Keeps the selection's end at the pointer while the page glides under a
     /// drag: runs after each step of the glide (deferred, so whichever was asked
     /// for first), before that frame is drawn, and once more after the last one,
-    /// for lines drawn only then. The wheel says where the page is, so the
-    /// selection's end is not scrolled into view.
+    /// for lines drawn only then.
     fn follow_scroll(&mut self, seen: Option<ListOffset>, window: &Window, cx: &mut Context<Self>) {
         self.following_scroll = true;
         let (view, press_no) = (cx.weak_entity(), self.press_no);
@@ -1550,10 +1549,8 @@ impl SourceView {
                 let top = v.list.logical_scroll_top();
                 v.following_scroll = false;
                 if v.dragging {
-                    let reveal = v.reveal;
                     v.sync_painted(window.scale_factor());
                     v.drag_to(window.mouse_position(), cx);
-                    v.reveal = reveal;
                     if seen != Some(top) || v.smooth.is_animating() {
                         v.follow_scroll(Some(top), window, cx);
                     }
@@ -1598,12 +1595,12 @@ impl SourceView {
             #[cfg(all(windows, feature = "shot"))]
             crate::script::latency::drag_applied(cx.entity_id(), pos);
             if at != self.buf.head {
+                // The pointer says where the selection ends, so its end is not
+                // scrolled into view: a drag moves the page only from the edge.
                 let reveal = self.reveal;
                 self.buf.move_to(at, true);
                 self.moved(cx);
-                if self.edge_drag.is_some() {
-                    self.reveal = reveal;
-                }
+                self.reveal = reveal;
             }
         }
     }
