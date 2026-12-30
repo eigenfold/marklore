@@ -607,17 +607,17 @@ impl Tree {
         self.drag.is_some() || self.resize.is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn kb_tip_for_test(&self) -> bool {
         self.kb_tip
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn set_kb_tip_for_test(&mut self, on: bool) {
         self.kb_tip = on;
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn scroll_bounds_for_test(&self) -> Bounds<Pixels> {
         self.scroll.0.borrow().base_handle.bounds()
     }

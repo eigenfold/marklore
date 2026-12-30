@@ -896,12 +896,12 @@ pub(crate) fn pending_count() -> usize {
     STORE.with(|s| s.borrow().compiling.len() + s.borrow().raster_queue.len())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn is_compiling_for_test() -> bool {
     STORE.with(|s| !s.borrow().compiling.is_empty())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shot"))]
 pub(crate) fn inline_zoom_gen_for_test() -> u64 {
     STORE.with(|s| s.borrow().inline_zoom_gen)
 }

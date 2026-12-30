@@ -125,7 +125,7 @@ impl Drag {
         was
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn is_held(&self) -> bool {
         self.held.is_some()
     }

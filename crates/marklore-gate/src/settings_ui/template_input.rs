@@ -86,7 +86,7 @@ impl TemplateInput {
         &self.scroll
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shot"))]
     pub(crate) fn is_dragging_for_test(&self) -> bool {
         self.drag.is_held()
     }
