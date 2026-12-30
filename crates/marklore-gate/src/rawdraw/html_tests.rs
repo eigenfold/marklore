@@ -929,6 +929,8 @@ fn reveal_request_cancellation_ai_mark_survival_and_hscroll_invalidation() {
                 e.open_find(w, cx);
                 e.find_input.update(cx, |inp, cx| inp.set_text("far_needle", cx));
                 e.refresh_find(true, cx);
+                // With the places on screen out of date the request waits for a frame.
+                e.invalidate_drawn_layout();
                 e.scroll_to_current_match(w, cx);
                 assert!(e.has_pending_reveal(), "{action}: expected queued find reveal");
                 match action {
@@ -1779,23 +1781,53 @@ fn caret_glide_yields_to_manual_wheel_and_stays_put() {
     vcx.simulate_resize(size(px(1000.0), px(400.0)));
     vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
     settle(vcx);
-    // Move caret down so a caret follow glide begins.
+    let come_to_rest = |vcx: &mut VisualTestContext| {
+        for _ in 0..120 {
+            vcx.executor().advance_clock(crate::motion::refresh_period());
+            let ran = vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            if ran == 0 && !vcx.update(|_, cx| ed.read(cx).smooth_scroll.is_animating()) {
+                return;
+            }
+        }
+        panic!("the page never comes to rest");
+    };
+    // Away from the top of the note, so the wheel has room to turn back.
     vcx.update(|_, cx| {
-        ed.update(cx, |e, cx| {
-            e.move_to(Caret { path: TextPath::top(25), at: 0 }, false, cx);
-        });
+        ed.update(cx, |e, cx| e.move_to(Caret { path: TextPath::top(40), at: 0 }, false, cx));
     });
-    vcx.update(|w, cx| {
-        w.simulate_next_frame(cx);
-        w.draw(cx).clear(cx);
-    });
-    let pos = vcx.update(|_, cx| ed.read(cx).list.viewport_bounds().center());
+    come_to_rest(vcx);
+    // Step the caret down until it leaves the view and the page follows it.
+    let row = (41..80)
+        .find(|&b| {
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| e.move_to(Caret { path: TextPath::top(b), at: 0 }, false, cx));
+            });
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.draw(cx).clear(cx);
+            });
+            vcx.update(|_, cx| ed.read(cx).smooth_scroll.following_caret())
+        })
+        .expect("the page follows the caret");
+    // A row in the middle of the view, which stays drawn while the page moves.
+    let row_top = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ix = e.block_to_list_item(row - 4).expect("a row");
+            f32::from(e.list.bounds_for_item(ix).expect("the row is drawn").top())
+        })
+    };
+    let before = row_top(vcx);
+    let view = vcx.update(|_, cx| ed.read(cx).list.viewport_bounds());
+    let turned = gpui::ScrollDelta::Lines(point(0.0, 3.0));
+    let (way, _) = crate::smooth_scroll::wheel_dy(turned, view.size).expect("the wheel turns");
     // Turn the wheel upward in the middle of the caret follow.
     vcx.update(|w, cx| {
         w.dispatch_event(
             gpui::PlatformInput::Scroll(gpui::ScrollEvent {
-                position: pos,
-                delta: gpui::ScrollDelta::Lines(point(0.0, 3.0)),
+                position: view.center(),
+                delta: turned,
                 modifiers: Modifiers::default(),
                 touch_phase: gpui::TouchPhase::Moved,
                 source: Default::default(),
@@ -1803,16 +1835,11 @@ fn caret_glide_yields_to_manual_wheel_and_stays_put() {
             cx,
         );
     });
-    for _ in 0..80 {
-        vcx.executor().advance_clock(crate::motion::refresh_period());
-        let ran = vcx.update(|w, cx| w.simulate_next_frame(cx));
-        vcx.run_until_parked();
-        if ran == 0 && !vcx.update(|_, cx| ed.read(cx).smooth_scroll.is_animating()) {
-            break;
-        }
-    }
-    let after_wheel = vcx.update(|_, cx| ed.read(cx).list.logical_scroll_top());
-    assert!(after_wheel.item_ix < 10, "page should stay where wheel put it, got {after_wheel:?}");
+    come_to_rest(vcx);
+    // The way the wheel asked for, from where the page was: nothing of the
+    // glide it cut short, and no way back to the caret.
+    let after = row_top(vcx);
+    assert!((after - before + way).abs() <= 2.0, "row at {before}, then {after}; the wheel asked for {way}");
     vcx.update(|_, cx| {
         let e = ed.read(cx);
         assert!(!e.has_pending_reveal());
