@@ -224,7 +224,7 @@ struct Dep {
     child: Option<PathBuf>,
     /// The entry and whether it was there (None: the folder itself, which
     /// is read again when it is renamed, replaced or deleted).
-    link: Option<(PathBuf, bool)>,
+    link: Option<(PathBuf, Option<bool>)>,
     /// Whether this entry's path goes through a symlinked directory under a
     /// library root (so recursive directory watches skip it, #T368).
     via_link: bool,
@@ -379,7 +379,7 @@ impl BadgeDeps {
         if hit(&key_of(folder), &changed) {
             return Recheck::Relist;
         }
-        let links: Vec<(PathBuf, bool)> =
+        let links: Vec<(PathBuf, Option<bool>)> =
             links.filter(|l| hit(&l.key, &changed)).map(|l| (l.target.clone(), l.present)).collect();
         if links.is_empty() {
             Recheck::Fine
@@ -408,14 +408,15 @@ pub(crate) struct BadgeCheck {
     /// The folder to list (or probe) again for that badge.
     pub folder: PathBuf,
     /// The entries at or under the changed paths, and whether each was there.
-    links: Vec<(PathBuf, bool)>,
+    links: Vec<(PathBuf, Option<bool>)>,
 }
 
 impl BadgeCheck {
     /// Whether one of the entries came or went since the badge was counted:
     /// a look at each path, no index read (off the UI thread).
     pub fn stale(&self) -> bool {
-        self.links.iter().any(|(path, was)| library::index_link_present(path) != *was)
+        let mut folders = marklore_core::treeops::Listings::default();
+        self.links.iter().any(|(path, was)| library::badge_presence_in(&mut folders, path) != *was)
     }
 
     #[cfg(test)]
@@ -489,8 +490,10 @@ pub(super) fn badge_checks_in(
 type Probe = (PathBuf, Option<((String, usize), Vec<IndexLink>)>, Option<String>, HashSet<String>);
 
 fn probe(folder: PathBuf, roots: &[PathBuf]) -> Probe {
-    let info = library::probe_folder_index_links(&folder);
-    let heading = info.is_some().then(|| library::folder_heading(&folder)).flatten();
+    let (info, heading) = match library::probe_folder_with_heading(&folder) {
+        Some((badge, heading, links)) => (Some((badge, links)), heading),
+        None => (None, None),
+    };
     let via = info
         .as_ref()
         .map(|(_, links)| collect_via_links_from(roots, links.iter()))
@@ -629,7 +632,7 @@ impl Tree {
     /// The entries the cached badges checked, whether each was there, whether
     /// its path traverses a symlinked directory under a library root, and its
     /// observation generation (#T358, #T368).
-    pub(crate) fn badge_targets(&self) -> impl Iterator<Item = (&Path, bool, bool, u64)> {
+    pub(crate) fn badge_targets(&self) -> impl Iterator<Item = (&Path, Option<bool>, bool, u64)> {
         self.badges
             .by_key
             .values()
@@ -1192,11 +1195,11 @@ mod tests {
         assert_eq!(deps.recheck(4, Path::new("/lib/P"), std::iter::empty()), Recheck::Relist);
         // A request at the eviction boundary did not need it, and still sees
         // the changes kept after it.
-        let n1 = IndexLink { target: paths[1].clone(), key: path_key(&paths[1]), present: false };
-        let n0 = IndexLink { target: paths[0].clone(), key: path_key(&paths[0]), present: false };
+        let n1 = IndexLink { target: paths[1].clone(), key: path_key(&paths[1]), present: Some(false) };
+        let n0 = IndexLink { target: paths[0].clone(), key: path_key(&paths[0]), present: Some(false) };
         assert_eq!(deps.recheck(5, Path::new("/lib/P"), std::iter::once(&n0)), Recheck::Fine);
         let Recheck::Look(check) = deps.recheck(5, Path::new("/lib/P"), std::iter::once(&n1)) else { panic!("a look") };
-        assert_eq!(check.links, vec![(paths[1].clone(), false)]);
+        assert_eq!(check.links, vec![(paths[1].clone(), Some(false))]);
         assert_eq!(deps.recheck(6, Path::new("/lib/P"), std::iter::once(&n1)), Recheck::Fine);
     }
 
@@ -1330,7 +1333,7 @@ mod tests {
         assert!(!hit("d:/lib/p", &changed));
         // The index finds the same, and only those.
         let mut deps = BadgeDeps::default();
-        let link = |p: &str| IndexLink { target: PathBuf::from(p), key: path_key(Path::new(p)), present: false };
+        let link = |p: &str| IndexLink { target: PathBuf::from(p), key: path_key(Path::new(p)), present: Some(false) };
         let links = [link("/lib/p/sub"), link("/lib/p/sub/x.md"), link("/lib/p/subx.md"), link("/lib/p/sub0")];
         deps.folded(Path::new("/lib/q"), &links, None);
         let found: Vec<_> = deps.under("/lib/p/sub").filter_map(|d| d.link.as_ref()).map(|(p, _)| p.clone()).collect();
@@ -1395,7 +1398,7 @@ mod tests {
         let sub_link = IndexLink {
             target: sub.join("missing.md"),
             key: path_key(&sub.join("missing.md")),
-            present: false,
+            present: Some(false),
         };
         let prev = FolderRows {
             entries: vec![mk_entry("first.md", false), mk_entry("sub", true), mk_entry("last.md", false)],

@@ -1,0 +1,12 @@
+text	entry	action	after	outline
+- [A](a.md)␊  1. note␊  2. [B](b.md)	a.md	title	- [New](a.md)␊  1. note␊  2. [B](b.md)	New:- B:New
+- [A](a.md)␊  1. note␊  2. [B](b.md)	a.md	address	- [A](new.md)␊  1. note␊  2. [B](b.md)	A:- B:A
+Intro␊1. [A](a.md)␊2. [B](b.md)	a.md	remove	Intro␊1. [B](b.md)	B:-
+# Intro␊1. [A](a.md)␊2. [B](b.md)	a.md	remove	# Intro␊2. [B](b.md)	B:-
+- [A](a.md)␊  note␊  - [B](b.md)␊    child␊    - [C](c.md)␊- [D](d.md)	a.md	remove	- [B](b.md)␊  child␊  - [C](c.md)␊- [D](d.md)	B:- C:B D:-
+- [A](a.md)␊    - [B](b.md)␊- [C](c.md)	a.md	insert	- [A](a.md)␊    - [B](b.md)␊  - [New](new.md)␊- [C](c.md)	A:- B:A New:A C:-
+- [A](a.md)␊  <div>text</div>	a.md	insert	- [A](a.md)␊  <div>text</div>␊␊  - [New](new.md)	A:- New:A
+-   [A](a.md)␊  - [C](c.md)␊- [B](b.md)	b.md	after-a	-   [A](a.md)␊-  [B](b.md)␊  - [C](c.md)	A:- B:- C:-
+- [A](a.md)␊  - [B](b.md)␊    note␊- [C](c.md)	b.md	out	- [A](a.md)␊- [B](b.md)␊  note␊- [C](c.md)	A:- B:- C:-
+- [A](a.md)␊- [B](b.md)␊  ~~~␊  ␉cmd␊  ~~~	b.md	in	- [A](a.md)␊  - [B](b.md)␊    ~~~␊    ␉cmd␊    ~~~	A:- B:A
+- [A](a.md)␊  - Notes␊    - [B](b.md)␊- [C](c.md)	b.md	title	- [A](a.md)␊  - Notes␊    - [New](b.md)␊- [C](c.md)	A:- New:A C:-

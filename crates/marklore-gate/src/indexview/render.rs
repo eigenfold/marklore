@@ -161,6 +161,19 @@ fn render_slot_inner(
                 .child(marklore_core::i18n::t(*msg))
                 .into_any_element()
         }
+        IndexSlot::Body { level, text, .. } => {
+            let metrics = indexrow::excerpt_metrics(f32::from(col_w), *level, ui);
+            div()
+                .w_full()
+                .max_w(col_w)
+                .pl(px(indexrow::indent_px(*level)))
+                .font(ui_font(cx))
+                .text_size(px(metrics.font_px))
+                .line_height(px(metrics.line_height))
+                .text_color(theme::palette().muted)
+                .child(text.clone())
+                .into_any_element()
+        }
         IndexSlot::Prose { block_ix, .. } => {
             let b_ix = *block_ix;
             let el = this_ed.render_block(this, b_ix, window, cx);

@@ -382,9 +382,10 @@ pub(super) fn execute_unify_with_undo_hook(
                 let next = if let Some(to) = &change.to {
                     rename_in_index(&cur, dir, &change.name, to, &twins, Some(&change.title))
                 } else {
+                    let scan = scan_index(&cur);
                     in_folder
-                        .entry_of(&scan_index(&cur).entries, &change.name)
-                        .and_then(|entry| index_list::retitle_entry(&cur, entry, &change.title))
+                        .entry_of(&scan.entries, &change.name)
+                        .and_then(|entry| scan.retitle(entry, &change.title))
                         .map(|edit| edit.text)
                 };
                 if let Some(next) = next {
@@ -533,9 +534,13 @@ pub struct CheckableEntry {
 /// Entries in a folder index that can be missing (`desktop/folder-index.mjs::checkableEntries`),
 /// of those spelled alike the first.
 pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
+    checkable_in(&scan_index(text), index_file)
+}
+
+fn checkable_in(scan: &index_list::IndexScan, index_file: &str) -> Vec<CheckableEntry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for entry in scan_index(text).entries {
+    for entry in &scan.entries {
         let is_folder = index_list::folder_entry(&entry.href, |_| false);
         let Some(target) = resolve_index_link_target(&entry.address.target, index_file) else {
             continue;
@@ -550,9 +555,9 @@ pub fn checkable_entries(text: &str, index_file: &str) -> Vec<CheckableEntry> {
         }
         out.push(CheckableEntry {
             line: entry.line,
-            title: entry.title,
-            href: entry.href,
-            name: entry.name,
+            title: entry.title.clone(),
+            href: entry.href.clone(),
+            name: entry.name.clone(),
             target,
         });
     }
@@ -573,21 +578,21 @@ pub struct MissingIndexEntry {
 /// `Ambiguous`). Missing entries are deduplicated by their parent folder's
 /// identity on disk (or normalized Windows drive path) and exact last name;
 /// ambiguous matches are never folded into missing.
-pub(crate) fn checked_targets(
+pub(crate) fn checked_targets_in(
+    folders: &mut Listings,
     folder: &Path,
     index_file: &Path,
-    text: &str,
+    scan: &index_list::IndexScan,
 ) -> Vec<(CheckableEntry, crate::index_list::FolderMatch<PathBuf>, PathBuf)> {
-    let mut folders = Listings::default();
     let mut seen_present: HashSet<String> = HashSet::new();
     let mut seen_missing: Vec<(SplitPath, String)> = Vec::new();
     let mut out = Vec::new();
-    for item in checkable_entries(text, &index_file.to_string_lossy()) {
+    for item in checkable_in(scan, &index_file.to_string_lossy()) {
         let spelled = match &item.name {
             Some(name) => folder.join(name),
             None => index_target_path(&item.target),
         };
-        match library::resolve_path_on_disk_in(&mut folders, None, &spelled) {
+        match library::resolve_path_on_disk_in(folders, None, &spelled) {
             crate::index_list::FolderMatch::One(real) => {
                 if seen_present.insert(library::exact_path_key(&real)) {
                     out.push((item, crate::index_list::FolderMatch::One(real.clone()), real));
@@ -602,7 +607,7 @@ pub(crate) fn checked_targets(
                 let parent_sp = index_text::parent_split(&sp);
                 let dup = seen_missing.iter().any(|(other_parent, other_name)| {
                     other_name == &name
-                        && index_text::same_missing_parent(&mut folders, &parent_sp, other_parent)
+                        && index_text::same_missing_parent(folders, &parent_sp, other_parent)
                 });
                 if !dup {
                     seen_missing.push((parent_sp, name));
@@ -617,7 +622,7 @@ pub(crate) fn checked_targets(
 /// Index entries whose note or folder does not exist on disk (`desktop/files.mjs::missingEntries`).
 /// Entries whose match is ambiguous are never reported as missing.
 pub fn missing_index_entries(folder: &Path, index_file: &Path, text: &str) -> Vec<MissingIndexEntry> {
-    checked_targets(folder, index_file, text)
+    checked_targets_in(&mut Listings::default(), folder, index_file, &scan_index(text))
         .into_iter()
         .filter(|(_, outcome, target)| {
             matches!(outcome, crate::index_list::FolderMatch::None) && !library::index_link_present(target)
