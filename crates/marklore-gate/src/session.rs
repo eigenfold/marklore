@@ -800,6 +800,7 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
         if t.mode != e.modes.mode {
             e.set_mode(t.mode, window, cx);
         }
+        e.reestimate_rows(None, false);
         if let Some(ix) = &mut e.index_view {
             ix.mark_dirty();
         }
@@ -858,10 +859,6 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
                     }
                 }
             }
-        }
-        let n = e.list.item_count();
-        if n > 0 {
-            e.list.remeasure_items(0..n);
         }
         cx.notify();
     });

@@ -1401,7 +1401,11 @@ impl Render for MathInput {
                 }
             }))
             .on_action(cx.listener(|v, _: &MathCommit, w, cx| v.finish(true, w, cx)))
-            .on_action(cx.listener(|v, _: &MathCancel, w, cx| v.finish(false, w, cx)))
+            .on_action(cx.listener(|v, _: &MathCancel, w, cx| {
+                if !v.drag.stop() {
+                    v.finish(false, w, cx);
+                }
+            }))
             .on_action(cx.listener(|v, _: &MathSave, w, cx| v.save(w, cx)))
             .on_action(cx.listener(|v, _: &Left, _, cx| v.sideways(false, false, cx)))
             .on_action(cx.listener(|v, _: &Right, _, cx| v.sideways(true, false, cx)))

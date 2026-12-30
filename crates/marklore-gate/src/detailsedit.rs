@@ -93,7 +93,6 @@ impl Editor {
         }
         let actual_folded = self.doc.fold(fold_path).is_some_and(|f| f.folded);
         let owner = cx.entity_id();
-        self.modes.folds.set_owner_id(owner);
         if actual_folded != was_folded {
             let viewport_h = self
                 .viewport_h
@@ -115,7 +114,7 @@ impl Editor {
             );
         }
         // The fold motion anchors the summary row (fold_set_anchor), so no reading pin here.
-        self.list.remeasure_items(fold_path.block..fold_path.block + 1);
+        self.reestimate_rows(Some(fold_path.block..fold_path.block + 1), false);
         cx.notify();
     }
 

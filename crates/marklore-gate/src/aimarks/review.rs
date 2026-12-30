@@ -724,7 +724,8 @@ impl Proposals {
                 Block::Quote(_) => "quote",
                 Block::Details { .. } => "details",
                 Block::Columns(_) => "columns",
-                Block::Raw { kind: RawKind::Code, source, .. } if crate::diagram::may_be_mermaid(source) => "mermaid",
+                Block::Raw { kind: RawKind::Code, source, .. }
+                    if crate::diagram::may_be_mermaid(source) && crate::diagram::mermaid_source(source).is_some() => "mermaid",
                 Block::Raw { kind: RawKind::Code, .. } => "code",
                 Block::Raw { kind: RawKind::Table, .. } => "table",
                 Block::Raw { kind: RawKind::Quote, .. } => "quote",

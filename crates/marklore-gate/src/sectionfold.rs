@@ -597,7 +597,6 @@ impl Editor {
         #[cfg(feature = "shot")]
         EDITOR_RENDER_COUNT.set(EDITOR_RENDER_COUNT.get() + 1);
         let owner = window.current_view();
-        self.modes.folds.set_owner_id(owner);
         let scroll_top_ix = if motion::fold_has_active(owner) {
             self.list.logical_scroll_top().item_ix
         } else {
@@ -785,7 +784,7 @@ impl Editor {
         if remeasure_block && !sections_changed {
             self.modes.folds.changed();
             self.forget_paint();
-            self.remeasure_doc_block(path.block);
+            self.reestimate_rows(Some(path.block..path.block + 1), false);
         }
         changed
     }
@@ -821,10 +820,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.mark_dirty();
         }
-        let n = self.list.item_count();
-        if n > 0 {
-            self.list.remeasure_items(0..n);
-        }
+        self.reestimate_rows(None, false);
     }
 
     fn section_open_height_hint(
@@ -857,7 +853,6 @@ impl Editor {
     fn apply_section_toggle(&mut self, map: &Sections, s: usize, cx: &mut Context<Self>) {
         let Some(sec) = map.list.get(s) else { return };
         let owner = cx.entity_id();
-        self.modes.folds.set_owner_id(owner);
         let key = sec.key.clone();
         let target_expanded = self.modes.folds.folded.contains(&key);
         let before = self.modes.folds.folded.clone();
@@ -961,7 +956,6 @@ impl Editor {
     fn animate_section_changes(&mut self, map: &Rc<Sections>, before: &HashSet<String>, cx: &mut Context<Self>) {
         let changed = changed_sections(map, before, &self.modes.folds.folded);
         let owner = cx.entity_id();
-        self.modes.folds.set_owner_id(owner);
         if changed.is_empty() {
             if *before != self.modes.folds.folded {
                 let active = motion::fold_animating_sections(owner);
@@ -2382,9 +2376,17 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 .map_or(&ed.modes.folds.folded, |rc| &**rc);
             let size = f32::from(ed.style.size);
             let layout = ed.index_layout();
-            let col_w = px(layout.col_w);
-            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::layout::NOTE_PAD_X * 2.0);
-            let eff_col_w = if win_w > px(120.0) { col_w.min(win_w) } else { col_w };
+            let list_w = ed.live_list_width(Some(window));
+            let eff_col_w = px(ed.effective_column_width(list_w, layout.col_w));
+            let clip_est = crate::sections::EstimateStyle::current(size, ed.style.line_height);
+            let clip_code_look = |path: &TextPath, block: &marklore_core::codeblock::CodeBlock, id: Option<marklore_core::BlockId>| {
+                ed.code_look(path, block, id)
+            };
+            let clip_view = crate::sections::EstimateView {
+                code_look: &clip_code_look,
+                details_folded: &crate::sections::default_details_folded,
+                hide_footnote_defs: ed.modes.is_read(),
+            };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
             let budget_h = if self.frame.need_measure {
                 vp_h + 40.0
@@ -2400,7 +2402,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 if place.anchor || ed.footnotes.is_def_block(j) {
                     return None;
                 }
-                let block_w = (eff_col_w - px(place.indent)).max(px(120.0));
+                let block_w = px(ed.block_usable_width(j, list_w, f32::from(eff_col_w), place.indent));
                 let (decor, join) = render_clip_section_decor(
                     map,
                     &ed.places,
@@ -2460,13 +2462,14 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     .children(nested_summary)
                     .children(place_break)
                     .into_any_element();
-                let body_h = crate::sections::block_height_hint_for(
+                let left = (budget_h - est_h - place.space_above).max(0.0);
+                let body_h = crate::sections::block_height_hint_capped(
                     &entry.block,
                     TextPath::top(j),
-                    size,
-                    ed.style.line_height,
+                    &clip_est,
                     f32::from(block_w),
-                    &|path, block| ed.code_look(path, block),
+                    &clip_view,
+                    Some(left),
                 );
                 Some((el, place.space_above + body_h))
             };

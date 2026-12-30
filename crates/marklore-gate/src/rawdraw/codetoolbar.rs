@@ -83,38 +83,116 @@ pub(crate) struct CodeLook {
     pub viewport_h: Option<f32>,
     /// `TextStyle::page_scale` of the page it is on.
     pub page_scale: f32,
+    /// The editor and block that own a diagram's measured width and inline zoom.
+    pub diagram_owner: Option<crate::diagram_view::DiagramOwner>,
+}
+
+/// One decision shared by drawing and height estimation for code card display state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_code_look(
+    editable: bool,
+    params: &str,
+    text: &str,
+    code_open: bool,
+    code_wrap: bool,
+    fold_frame: Option<crate::motion::FoldFrame>,
+    font_px: f32,
+    viewport_h: Option<f32>,
+    page_scale: f32,
+    diagram_owner: Option<crate::diagram_view::DiagramOwner>,
+) -> (CodeLook, Option<usize>, bool) {
+    let is_mermaid = crate::diagram::is_mermaid_info(params);
+    let fold_lines = foldable_code_lines(editable, params, text);
+    let is_collapsed = fold_lines.is_some() && !code_open;
+    let cut_h = fold_lines.and_then(|_| {
+        let moving = fold_frame.filter(|frame| frame.target_expanded != is_collapsed);
+        match moving {
+            Some(frame) => (!frame.need_measure || frame.target_expanded).then_some(frame.cur_h),
+            None => is_collapsed.then(|| folded_code_h(font_px)),
+        }
+    });
+    let look = CodeLook {
+        wrap: is_mermaid || code_wrap,
+        cut_h,
+        viewport_h,
+        page_scale,
+        diagram_owner,
+    };
+    (look, fold_lines, is_collapsed)
 }
 
 impl CodeLook {
     /// In a view that only shows it, as it is there at first.
     pub(crate) fn read_only(block: &CodeBlock, font_px: f32, viewport_h: f32, page_scale: f32) -> Self {
         let state = CodeCardState::default();
-        let folded = state.collapsed && foldable_code_lines(false, &block.params, &block.text).is_some();
-        Self {
-            wrap: state.wrap,
-            cut_h: folded.then(|| folded_code_h(font_px)),
-            viewport_h: Some(viewport_h),
+        Self::for_preview(block, !state.collapsed, state.wrap, font_px, viewport_h, page_scale)
+    }
+
+    /// In a read-only preview card with its own open/wrap preferences.
+    pub(crate) fn for_preview(
+        block: &CodeBlock,
+        code_open: bool,
+        code_wrap: bool,
+        font_px: f32,
+        viewport_h: f32,
+        page_scale: f32,
+    ) -> Self {
+        resolve_code_look(
+            false,
+            &block.params,
+            &block.text,
+            code_open,
+            code_wrap,
+            None,
+            font_px,
+            Some(viewport_h),
             page_scale,
-        }
+            None,
+        )
+        .0
     }
 }
 
 /// The height of the card of the code block `raw`, read as `block`, `width`
-/// wide among a text of `font_px`, before it is laid out.
-pub(crate) fn code_card_height(raw: &str, block: &CodeBlock, look: CodeLook, font_px: f32, width: f32) -> f32 {
-    let m = toolbar_metrics(look.page_scale);
-    let figure = look
-        .viewport_h
-        .and_then(|viewport_h| crate::diagram_view::figure_height(raw, block, px(font_px), px(width), viewport_h));
-    let body = figure.unwrap_or_else(|| {
-        let size = font_px * CODE_SIZE;
-        let room = look.wrap.then(|| (width - 2.0 * (CARD_BORDER + m.pre_pad_x)) / size);
-        let rows = crate::sections::code_rows(&block.text, room) as f32;
-        let line_h = size * crate::settings::with_current(crate::settings::Settings::code_line_height);
-        let h = m.pre_pad_t + rows * line_h + m.pre_pad_b;
-        look.cut_h.map_or(h, |cut| h.min(cut))
-    });
-    m.around_body_h() + body
+/// wide among `est`, before it is laid out.
+pub(crate) fn code_card_height(
+    raw: &str,
+    block: &CodeBlock,
+    look: CodeLook,
+    est: &crate::sections::EstimateStyle,
+    width: f32,
+) -> f32 {
+    let m = toolbar_metrics_for(look.page_scale, est.reading_style, est.ui_xs_size);
+    let source_open = look.viewport_h.is_none();
+    let error_h = match crate::diagram_view::decide_diagram(
+        raw,
+        Some(block),
+        source_open,
+        px(est.font_px),
+        px(width),
+        look.viewport_h.unwrap_or(0.0),
+        look.page_scale,
+        look.diagram_owner,
+        false,
+    ) {
+        crate::diagram_view::DiagramChoice::Pending { frame, .. } => {
+            return m.around_body_h() + 2.0 * crate::diagram_view::HOST_PAD + frame.1;
+        }
+        crate::diagram_view::DiagramChoice::Drawn { frame, .. } => {
+            return m.around_body_h() + 2.0 * crate::diagram_view::HOST_PAD + frame.height;
+        }
+        crate::diagram_view::DiagramChoice::Source => 0.0,
+        crate::diagram_view::DiagramChoice::SourceWithError(msg) => {
+            crate::diagram_view::error_height(&msg, width, est.ui_sm)
+        }
+    };
+    let size = est.font_px * CODE_SIZE;
+    let room = look.wrap.then(|| (width - 2.0 * (CARD_BORDER + m.pre_pad_x)) / size);
+    let rows = crate::sections::code_rows(&block.text, room) as f32;
+    let line_h = size * est.code_line_height;
+    let h = m.pre_pad_t + rows * line_h + m.pre_pad_b;
+    let body = look.cut_h.map_or(h, |cut| h.min(cut));
+    m.around_body_h() + body + error_h
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,10 +554,10 @@ impl ToolbarMetrics {
     }
 }
 
-/// The sizes in the reading style that is set, on a page of the scale `k`
+/// The sizes in `reading_style` with `xs_size`, on a page of the scale `k`
 /// (`TextStyle::page_scale`).
-fn toolbar_metrics(k: f32) -> ToolbarMetrics {
-    let compact = crate::settings::with_current(|s| matches!(s.reading_style, ReadingStyle::Compact));
+fn toolbar_metrics_for(k: f32, reading_style: ReadingStyle, xs_size: f32) -> ToolbarMetrics {
+    let compact = matches!(reading_style, ReadingStyle::Compact);
     let by_style = |tight: f32, wide: f32| if compact { tight } else { wide };
     ToolbarMetrics {
         min_h: by_style(27.0, 0.0) * k,
@@ -494,7 +572,7 @@ fn toolbar_metrics(k: f32) -> ToolbarMetrics {
         pre_pad_t: by_style(12.0, 14.0) * k,
         pre_pad_x: 16.0 * k,
         pre_pad_b: by_style(14.0, 16.0) * k,
-        text: crate::shell_style::ui_scale().xs.size * k,
+        text: xs_size * k,
         gap: 12.0 * k,
         btn_gap: 4.0 * k,
         btn_radius: 4.0 * k,
@@ -503,6 +581,15 @@ fn toolbar_metrics(k: f32) -> ToolbarMetrics {
         card_radius: 7.0 * k,
         hscroll: bar_sizes(k),
     }
+}
+
+/// The sizes in the reading style that is set, on a page of the scale `k`
+/// (`TextStyle::page_scale`).
+fn toolbar_metrics(k: f32) -> ToolbarMetrics {
+    let (reading_style, xs_size) = crate::settings::with_current(|s| {
+        (s.reading_style, crate::shell_style::ui_scale_for(s.ui_size).xs.size)
+    });
+    toolbar_metrics_for(k, reading_style, xs_size)
 }
 
 /// The space around code in its card, in the reading style that is set.
@@ -957,6 +1044,7 @@ pub(crate) type CodeText = Box<dyn FnOnce(bool) -> AnyElement>;
 #[derive(IntoElement)]
 pub(crate) struct CodeCard {
     pub editor: Option<Entity<Editor>>,
+    pub peek: Option<gpui::WeakEntity<crate::linkpreview::NotePeek>>,
     pub path: TextPath,
     pub editable: bool,
     pub paint_rev: u64,
@@ -973,6 +1061,7 @@ impl RenderOnce for CodeCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
             editor,
+            peek,
             path,
             editable,
             paint_rev,
@@ -984,7 +1073,8 @@ impl RenderOnce for CodeCard {
         } = self;
 
         let ed_id = editor.as_ref().map(Entity::entity_id);
-        let state_id: ElementId = format!("code-card:{ed_id:?}:{path:?}").into();
+        let peek_id = peek.as_ref().map(|p| p.entity_id());
+        let state_id: ElementId = format!("code-card:{ed_id:?}:{peek_id:?}:{path:?}").into();
         let state = window.use_keyed_state(state_id.clone(), cx, |_, _| CodeCardState::default());
         let copy_state = window.use_keyed_state((state_id.clone(), "copy-state"), cx, |_, _| CopyFeedbackState::default());
 
@@ -1001,13 +1091,19 @@ impl RenderOnce for CodeCard {
             let st = state.read(cx);
             (st.wrap, st.collapsed, st.hscroll.clone(), st.picker.is_some(), st.diff_bg.clone())
         };
-        let collapsed_pref = match &editor {
-            Some(ed) => !ed.read(cx).is_code_open(&path),
-            None => state_collapsed,
+        let code_open = match &editor {
+            Some(ed) => ed.read(cx).is_code_open(&path),
+            None => match peek.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                Some(pk) => pk.read(cx).is_code_open(&path),
+                None => !state_collapsed,
+            },
         };
         let wrap = match &editor {
             Some(ed) => ed.read(cx).is_code_wrapped(&path),
-            None => state_wrap,
+            None => match peek.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                Some(pk) => pk.read(cx).is_code_wrapped(&path),
+                None => state_wrap,
+            },
         };
         let copied = copy_state.read(cx).copied;
         let lang_label = display_lang_label(&params);
@@ -1015,9 +1111,19 @@ impl RenderOnce for CodeCard {
         let is_diff = crate::highlight::canonical_lang(params_lang(&params)) == Some("Diff")
             && !flat.text.is_empty()
             && flat.text.len() <= 100_000;
-        let effective_wrap = is_mermaid || wrap;
-        let fold_lines = foldable_code_lines(editable, &params, &flat.text);
-        let is_collapsed = fold_lines.is_some() && collapsed_pref;
+        let (look, fold_lines, is_collapsed) = resolve_code_look(
+            editable,
+            &params,
+            &flat.text,
+            code_open,
+            wrap,
+            None,
+            f32::from(style.size),
+            None,
+            style.page_scale,
+            None,
+        );
+        let effective_wrap = look.wrap;
         let m = toolbar_metrics(style.page_scale);
         let p = crate::theme::palette();
 
@@ -1141,6 +1247,7 @@ impl RenderOnce for CodeCard {
         if !is_mermaid {
             let st_wrap = state.clone();
             let ed_wrap = editor.clone();
+            let peek_wrap = peek.clone();
             let path_wrap = path.clone();
             let block_ix = path.block;
             let wrap_label = t("换行");
@@ -1179,8 +1286,12 @@ impl RenderOnce for CodeCard {
                             e.set_code_wrapped(&path_wrap, !wrap);
                             crate::motion::fold_cancel(cx.entity_id(), &key);
                             crate::motion::fold_clear_open_height(cx.entity_id(), &key);
-                            e.remeasure_doc_block(block_ix);
+                            e.reestimate_rows(Some(block_ix..block_ix + 1), true);
                             cx.notify();
+                        });
+                    } else if let Some(pk) = peek_wrap.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                        pk.update(cx, |p, cx| {
+                            p.set_code_wrapped(&path_wrap, !wrap, cx);
                         });
                     } else {
                         window.refresh();
@@ -1203,6 +1314,7 @@ impl RenderOnce for CodeCard {
         if let Some(lines) = fold_lines {
             let st_fold = state.clone();
             let ed_fold = editor.clone();
+            let peek_fold = peek.clone();
             let path_fold = path.clone();
             let block_ix = path.block;
             let fold_label = if is_collapsed {
@@ -1237,7 +1349,6 @@ impl RenderOnce for CodeCard {
                             let target_expanded = !e.is_code_open(&fold_path);
                             e.set_code_open(&fold_path, target_expanded);
                             let owner = cx.entity_id();
-                            e.modes.folds.set_owner_id(owner);
                             let viewport_h = e
                                 .viewport_h
                                 .max(f32::from(e.list.viewport_bounds().size.height))
@@ -1257,8 +1368,12 @@ impl RenderOnce for CodeCard {
                                 viewport_h,
                                 crate::motion::enabled(cx),
                             );
-                            e.remeasure_doc_block(block_ix);
+                            e.reestimate_rows(Some(block_ix..block_ix + 1), false);
                             cx.notify();
+                        });
+                    } else if let Some(pk) = peek_fold.as_ref().and_then(gpui::WeakEntity::upgrade) {
+                        pk.update(cx, |p, cx| {
+                            p.toggle_code_open(&path_fold, cx);
                         });
                     } else {
                         st_fold.update(cx, |st, _| st.collapsed = !st.collapsed);

@@ -210,6 +210,11 @@ pub struct ModeState {
     pub(crate) window_live_resize: Cell<bool>,
     /// The next preview frame completes a width change and must not request another.
     pub(crate) width_follow_up: bool,
+    /// The list width last used for off-screen row height estimates.
+    pub(crate) estimated_list_w: f32,
+    /// The page height last used for them: diagrams, folded code and the space
+    /// under the last row depend on it.
+    pub(crate) estimated_page_h: f32,
     pub(crate) source_focus: Option<gpui::FocusHandle>,
     pub(crate) source_list: Option<gpui::ListState>,
     pub(crate) source_toolbar: Cell<(usize, bool)>,
@@ -269,6 +274,8 @@ impl Default for ModeState {
             page_hit: RefCell::new(None),
             window_live_resize: Cell::new(false),
             width_follow_up: false,
+            estimated_list_w: 0.0,
+            estimated_page_h: 0.0,
             source_focus: None,
             source_list: None,
             source_toolbar: Cell::new((0, false)),
@@ -1099,7 +1106,7 @@ impl Editor {
             }
             self.modes.last_pane = crate::editsplit::ActivePane::Preview;
         }
-        self.list.remeasure_items(0..self.list.item_count());
+        self.reestimate_rows(None, false);
         self.find_follows_view(false, window, cx);
         cx.notify();
     }
@@ -1330,7 +1337,7 @@ impl Editor {
             if to == Mode::Read {
                 self.reveal_block(top.item_ix);
             }
-            self.list.remeasure_items(0..self.list.item_count());
+            self.reestimate_rows(None, false);
             self.list.scroll_to(top);
             if self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty()) {
                 self.notify_shell_follow_disk(cx);
@@ -1479,7 +1486,7 @@ impl Editor {
                 if to == Mode::Read {
                     self.reveal_block(self.list.logical_scroll_top().item_ix);
                 }
-                self.list.remeasure_items(0..self.list.item_count());
+                self.reestimate_rows(None, false);
                 if let Some(fresh) = mode_pin {
                     let pin = back_pin.unwrap_or_else(|| fresh.clone());
                     self.modes.return_pin = Some(ReturnPin {

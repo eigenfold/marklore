@@ -559,8 +559,13 @@ impl Editor {
             drag: Default::default(),
             last_post_img_state: (false, 0),
         };
-        crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights());
+        ed.modes.folds.set_owner_id(cx.entity_id());
         ed.modes_opened(cx);
+        if ed.is_index_view() {
+            crate::scrollbar::set_item_height_hints(&ed.list, ed.estimate_note_heights(0..ed.doc.blocks.len()));
+        } else {
+            ed.reestimate_rows(None, false);
+        }
         #[cfg(feature = "shot")]
         {
             let editor_id = cx.entity_id();
@@ -689,7 +694,7 @@ impl Editor {
             self.caret.path = new_open;
         }
         self.caret = sanitize_caret(&self.doc, self.caret.clone());
-        self.dragging = false;
+        self.stop_drag();
         self.anchor = None;
         self.marked = None;
         self.composition_before = None;
@@ -752,8 +757,7 @@ impl Editor {
             window.focus(&self.focus, cx);
         }
         self.bubble.clear_shown();
-        self.dragging = false;
-        self.autoscroll = None;
+        self.stop_drag();
         self.outline_target = None;
         self.outline_dirty = true;
         if self.stop_scrolling() {
@@ -1811,19 +1815,15 @@ impl Editor {
 
     pub fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_dragging = self.dragging;
-        self.dragging = false;
-        self.cells.press = None;
-        self.autoscroll = None;
-        self.drag.last_pos = None;
-        self.drag.follows_page = false;
-        self.drag.gap_origin = None;
-        self.drag.before_draw = None;
-        self.drag.pending_drag_sample = None;
+        let pressed = self.pressed.take();
+        let math_pressed = self.math_edit.pressed.take();
+        self.stop_drag();
+        self.math_edit.pressed = math_pressed;
         if self.release_atom_press(window, cx) {
             return;
         }
         // A formula or footnote ref clicked, not dragged from: popover or in-place source.
-        if let Some(crate::quoteedit::PressedRange { start: s, moved: false, open_on_release: true, .. }) = self.pressed.take() {
+        if let Some(crate::quoteedit::PressedRange { start: s, moved: false, open_on_release: true, .. }) = pressed {
             if self.formula_selected().is_some_and(|c| c == s) {
                 if crate::settings::current().formula_edit.inline_uses_popover() {
                     self.open_math_inline(s.path, s.at, None, cx);
@@ -1867,13 +1867,16 @@ impl Editor {
     /// let go, or the note ends.
     pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
-            self.autoscroll = None;
+            if self.stop_drag() {
+                cx.notify();
+            }
             return;
         }
         self.note_drag_position(ev, cx);
         let view = self.effective_drag_viewport();
         if crate::find::input_drag::edge_overshoot(ev.position.y, view.top(), view.bottom()).is_none() {
             self.autoscroll = None;
+            self.drag.edge_track.reset();
             self.drag.pending_drag_sample = None;
             self.drag_pointer_in_viewport(ev.position, window, cx);
             return;
@@ -1894,11 +1897,14 @@ impl Editor {
     fn step_edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.autoscroll.filter(|_| self.dragging) else { return };
         let view = self.effective_drag_viewport();
-        match crate::find::input_drag::step_list_edge(&self.list, view, pos.y, seconds, || {
+        let mut track = self.drag.edge_track;
+        let res = crate::find::input_drag::step_list_edge(&self.list, view, pos.y, seconds, &mut track, || {
             if self.smooth_scroll.is_animating() {
                 self.smooth_scroll.cancel();
             }
-        }) {
+        });
+        self.drag.edge_track = track;
+        match res {
             crate::find::input_drag::EdgeStep::Inside => {
                 self.autoscroll = None;
                 return;
@@ -2381,8 +2387,12 @@ impl Editor {
         self.places_cache = places_cache;
         self.places = places;
         self.places_rev = self.doc_rev;
-        let hints = self.estimate_note_heights();
-        crate::scrollbar::set_item_height_hints(&self.list, hints);
+        if self.is_index_view() {
+            let hints = self.estimate_note_heights(0..self.doc.blocks.len());
+            crate::scrollbar::set_item_height_hints(&self.list, hints);
+        } else {
+            self.reestimate_rows(None, false);
+        }
         self.settle();
         self.on_find_doc_edited(cx);
         cx.notify();

@@ -172,6 +172,8 @@ pub(crate) struct DragState {
     pub(crate) list_bounds: std::cell::Cell<Bounds<Pixels>>,
     pub(crate) diagram_open: Option<TextPath>,
     pub(crate) diagram_bodies: std::rc::Rc<std::cell::RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
+    pub(crate) edge_track: crate::find::input_drag::ListEdgeTrack,
+    pub(crate) leave_subs: Option<[gpui::Subscription; 2]>,
 }
 
 pub(crate) struct DragMove {
@@ -1514,14 +1516,7 @@ impl Editor {
     }
 
     pub(crate) fn remeasure_block_keeping_reading_line(&mut self, ix: usize) {
-        let Some(item_ix) = self.block_to_list_item(ix) else {
-            return;
-        };
-        if item_ix >= self.list.item_count() {
-            return;
-        }
-        self.capture_reading_pin(ix);
-        self.list.remeasure_items(item_ix..item_ix + 1);
+        self.reestimate_rows(Some(ix..ix + 1), true);
     }
 
     fn is_atomic_pin_path(&self, path: &TextPath) -> bool {
@@ -2925,18 +2920,30 @@ impl Editor {
     }
 
     /// Ends a held drag where it is; later moves leave what is typed then alone.
-    pub(crate) fn stop_drag(&mut self) {
+    pub(crate) fn stop_drag(&mut self) -> bool {
+        let was_outer = self.dragging
+            || self.autoscroll.is_some()
+            || self.pressed.is_some()
+            || self.math_edit.pressed.is_some()
+            || self.cells.press.is_some();
         self.dragging = false;
         self.autoscroll = None;
         self.pressed = None;
         self.math_edit.pressed = None;
         self.cells.press = None;
         let d = self.drag_state_mut();
+        let was_inner = d.last_pos.is_some()
+            || d.follows_page
+            || d.before_draw.is_some()
+            || d.gap_origin.is_some()
+            || d.pending_drag_sample.is_some();
         d.last_pos = None;
         d.follows_page = false;
         d.before_draw = None;
         d.gap_origin = None;
         d.pending_drag_sample = None;
+        d.edge_track.reset();
+        was_outer || was_inner
     }
 
     pub(crate) fn reset_pointer_and_hit_state(&mut self) {

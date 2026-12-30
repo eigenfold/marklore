@@ -3076,6 +3076,11 @@ mod tests {
         let dir = fixture("peek");
         let lib = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
         let index = lib.join("_目录.md");
+        let mut index_text = std::fs::read_to_string(&index).unwrap();
+        for i in 0..40 {
+            index_text.push_str(&format!("- [Filler {i}](Extra.md)\n"));
+        }
+        std::fs::write(&index, index_text).unwrap();
         let recent = crate::appshell::Recent { entries: vec![lib.join("Extra.md"), index.clone()] };
 
         let mut cx = gpui::TestAppContext::single();
@@ -3156,6 +3161,23 @@ mod tests {
         assert!(waiting(vcx));
         vcx.simulate_event(gpui::ScrollEvent {
             position: listed,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-12.0))),
+            modifiers: ctrl,
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        assert!(waiting(vcx), "Ctrl+touchpad does not cancel contents wait");
+        crate::smooth_scroll::clear_touchpad_memory_for_test();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: listed,
+            delta: gpui::ScrollDelta::Lines(point(0.0, 1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        assert!(waiting(vcx), "upward wheel at top does not cancel contents wait");
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: listed,
             delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)),
             modifiers: Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
@@ -3164,6 +3186,14 @@ mod tests {
         assert!(!waiting(vcx));
         rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
         assert_eq!(shown(vcx), None);
+        vcx.update(|w, cx| {
+            sc.update(cx, |s, cx| {
+                s.list.scroll_to(gpui::ListOffset::default());
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
         vcx.simulate_mouse_move(point(px(3.0), px(990.0)), None, Modifiers::default());
 
         // A note takes the page's place: its card goes with it.

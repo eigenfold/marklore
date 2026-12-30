@@ -550,13 +550,21 @@ pub(crate) fn contents_events(weak: WeakEntity<NotePeek>) -> impl IntoElement {
             }
         });
         let wheel = weak.clone();
-        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, _, cx| {
+        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Some(pk) = wheel.upgrade()
                 && (pk.read(cx).contents.hovered.is_some() || pk.read(cx).is_contents_active())
                 && !pk.read(cx).contains_pointer(ev.position)
             {
-                pk.update(cx, |p, cx| p.close_contents(None, cx));
+                let before = crate::smooth_scroll::scroll_epoch();
+                let pk = pk.downgrade();
+                window.defer(cx, move |_, cx| {
+                    if crate::smooth_scroll::scroll_epoch() != before
+                        && let Some(pk) = pk.upgrade()
+                    {
+                        pk.update(cx, |p, cx| p.close_contents(None, cx));
+                    }
+                });
             }
         });
     }).absolute().inset_0()

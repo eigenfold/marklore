@@ -554,14 +554,32 @@ fn draw_raw_view(
     }
 }
 
+const RAW_SOURCE_SCALE: f32 = 0.85;
+const RAW_SOURCE_PAD_X_EM: f32 = 0.5;
+const RAW_SOURCE_PAD_Y_EM: f32 = 0.25;
+
+/// Height of a raw block drawn as plain monospace source (`render_source`).
+pub(crate) fn raw_source_height(source: &str, font_px: f32, line_height: f32, width: f32) -> f32 {
+    let size = font_px * RAW_SOURCE_SCALE;
+    let inner_w = (width - 2.0 * RAW_SOURCE_PAD_X_EM * font_px).max(size);
+    let rows = crate::sections::code_rows(source, Some(inner_w / size.max(1.0))) as f32;
+    2.0 * RAW_SOURCE_PAD_Y_EM * font_px + rows * size * line_height
+}
+
 /// A raw block as its source `flat`, the text `number` of the raw block it is in.
 fn render_source(inside: &RawHost<'_>, number: usize, flat: &Rc<Flat>, style: &TextStyle) -> AnyElement {
     let n = f32::from(style.size);
     let mut mono_style = style.clone();
     mono_style.font = style.mono.clone();
-    mono_style.size = style.size * 0.85;
+    mono_style.size = style.size * RAW_SOURCE_SCALE;
     mono_style.color = style.muted;
-    let frame = div().w_full().flex().flex_col().bg(style.code_bg).px(px(0.5 * n)).py(px(0.25 * n));
+    let frame = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(style.code_bg)
+        .px(px(RAW_SOURCE_PAD_X_EM * n))
+        .py(px(RAW_SOURCE_PAD_Y_EM * n));
     match inside.selectable(number, &mono_style, TextAlign::Left) {
         Some(text) => frame.child(text.as_code(Rc::default())).into_any_element(),
         None => frame.child(code_text(inside, number, Rc::clone(flat), mono_style)).into_any_element(),
@@ -1214,6 +1232,7 @@ fn render_code(
     });
     codetoolbar::CodeCard {
         editor: shown.map(|shown| shown.editor.clone()),
+        peek: inside.around.preview_peek(),
         path: shown.map_or_else(|| path.clone(), |shown| marklore_core::doc::Document::raw_html_path(&shown.raw_path, number)),
         editable: false,
         paint_rev: shown.map_or(0, |shown| shown.paint_rev),

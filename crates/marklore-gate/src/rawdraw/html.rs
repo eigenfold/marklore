@@ -204,6 +204,29 @@ impl BlockHost for RawHost<'_> {
         self.fold(path, fold.open, style)
     }
 
+    fn code_look(
+        &self,
+        path: &TextPath,
+        block: &marklore_core::codeblock::CodeBlock,
+        _id: Option<marklore_core::BlockId>,
+        style: &TextStyle,
+    ) -> crate::rawdraw::codetoolbar::CodeLook {
+        let raw_path = self
+            .text_at(path)
+            .map_or_else(|| path.clone(), |(number, _)| Document::raw_html_path(self.raw_path, number));
+        self.around.raw_code_look(&raw_path, block, style)
+    }
+
+    fn details_folded(&self, path: &TextPath, default_folded: bool) -> bool {
+        self.texts
+            .fold_at(self.raw_path, path)
+            .map_or(default_folded, |number| !self.doc().html_details_is_open(self.raw_path, number, !default_folded))
+    }
+
+    fn preview_peek(&self) -> Option<gpui::WeakEntity<crate::linkpreview::NotePeek>> {
+        self.around.preview_peek()
+    }
+
     fn math_id(&self, path: &TextPath) -> String {
         self.around.math_id(path)
     }

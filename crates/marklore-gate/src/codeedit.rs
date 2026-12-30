@@ -17,7 +17,7 @@ use marklore_core::edit::{Caret, Flat, TextPath};
 use crate::editor::Editor;
 use crate::highlight::{canonical_lang, spans};
 use crate::quoteedit::{CodeClip, PointerTarget};
-use crate::rawdraw::codetoolbar::{CodeLook, foldable_code_lines, folded_code_h};
+use crate::rawdraw::codetoolbar::{CodeLook, resolve_code_look};
 use crate::textblock::{BlockLayout, CodeSpan, TextStyle};
 
 const MAX_HIGHLIGHT_CHARS: usize = 100_000;
@@ -193,28 +193,59 @@ impl Editor {
     }
 
     /// How the note shows `block`, the code block at `path`.
-    pub(crate) fn code_look(&self, path: &TextPath, block: &CodeBlock) -> CodeLook {
-        let folded = foldable_code_lines(self.editable, &block.params, &block.text).is_some();
-        let cut_h = folded.then(|| {
-            let is_collapsed = !self.is_code_open(path);
-            let key = crate::motion::FoldKey::Code(path.clone());
-            let moving = self
-                .modes
-                .folds
-                .owner_id()
-                .and_then(|owner| crate::motion::fold_state(owner, &key))
-                .filter(|frame| frame.target_expanded != is_collapsed);
-            match moving {
-                Some(frame) => (!frame.need_measure || frame.target_expanded).then_some(frame.cur_h),
-                None => is_collapsed.then(|| folded_code_h(f32::from(self.style.size))),
-            }
-        });
-        CodeLook {
-            wrap: crate::diagram::is_mermaid_info(&block.params) || self.is_code_wrapped(path),
-            cut_h: cut_h.flatten(),
-            viewport_h: (!self.is_diagram_open(path)).then(|| self.viewport_height(None)),
-            page_scale: self.style.page_scale,
-        }
+    pub(crate) fn code_look(
+        &self,
+        path: &TextPath,
+        block: &CodeBlock,
+        id: Option<marklore_core::BlockId>,
+    ) -> CodeLook {
+        let is_diagram = crate::diagram::is_diagram(block);
+        let diagram_open = is_diagram
+            && path.cell.is_none()
+            && self.editable
+            && self.drag_state().diagram_open.as_ref() == Some(path);
+        let owner_id = self.modes.folds.owner_id();
+        let diagram_owner = (is_diagram && !diagram_open)
+            .then(|| owner_id.zip(id))
+            .flatten()
+            .map(|(editor_id, block_id)| crate::diagram_view::DiagramOwner { editor_id, block_id });
+        let fold_frame = owner_id
+            .and_then(|owner| crate::motion::fold_state(owner, &crate::motion::FoldKey::Code(path.clone())));
+        resolve_code_look(
+            self.editable,
+            &block.params,
+            &block.text,
+            self.is_code_open(path),
+            self.is_code_wrapped(path),
+            fold_frame,
+            f32::from(self.style.size),
+            (!diagram_open).then(|| self.viewport_height(None)),
+            self.style.page_scale,
+            diagram_owner,
+        )
+        .0
+    }
+
+    /// How a code block inside raw HTML at `path` is shown (never editable or a diagram).
+    pub(crate) fn raw_code_look(&self, path: &TextPath, block: &CodeBlock) -> CodeLook {
+        let fold_frame = self
+            .modes
+            .folds
+            .owner_id()
+            .and_then(|owner| crate::motion::fold_state(owner, &crate::motion::FoldKey::Code(path.clone())));
+        resolve_code_look(
+            false,
+            &block.params,
+            &block.text,
+            self.is_code_open(path),
+            self.is_code_wrapped(path),
+            fold_frame,
+            f32::from(self.style.size),
+            None,
+            self.style.page_scale,
+            None,
+        )
+        .0
     }
 
     /// Editable body renderer for a `Block::Raw { kind: RawKind::Code }` block.
@@ -228,6 +259,7 @@ impl Editor {
         Some(Box::new(move |style| {
             crate::rawdraw::codetoolbar::CodeCard {
                 editor: Some(editor.clone()),
+                peek: None,
                 path: path.clone(),
                 editable,
                 paint_rev,
