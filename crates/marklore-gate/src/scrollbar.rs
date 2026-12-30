@@ -868,7 +868,7 @@ mod tests {
 
         impl Render for ListView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                list(self.list.clone(), |_, _, _| div().w_full().h(px(30.0))).size_full()
+                list(self.list.clone(), |_, _, _| div().w_full().h(px(30.0)).into_any_element()).size_full()
             }
         }
 

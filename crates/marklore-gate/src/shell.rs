@@ -367,6 +367,8 @@ impl Shell {
 
     pub(crate) fn note_peek(&self) -> &Entity<crate::linkpreview::NotePeek> { &self.note_peek }
 
+    pub(crate) fn is_window_resizing(&self) -> bool { self.window_resize.is_active() }
+
     pub(crate) fn settings_path(&self) -> &Path { &self.settings }
 
     pub(crate) fn library_root_for(&self, path: &Path) -> Option<&Path> {

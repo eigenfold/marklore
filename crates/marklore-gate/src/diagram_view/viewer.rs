@@ -512,7 +512,7 @@ pub(super) fn open_diagram_viewer(ed: &mut Editor, path: &TextPath, window: &mut
     };
     open_diagram_viewer_with_content(ed, ViewerContent::Loading { key, raw: raw.clone() }, window, cx);
     let viewer_id = ed.diagram_viewer.as_ref().map_or_else(|| cx.entity_id(), |v| v.entity.entity_id());
-    request_compile(key, raw, text, theme, fit_inputs, None, Waiter::entity(viewer_id), window, cx);
+    request_compile(key, raw, text, theme, fit_inputs, None, None, ed.style.page_scale, Waiter::entity(viewer_id), window, cx);
     Ok(())
 }
 

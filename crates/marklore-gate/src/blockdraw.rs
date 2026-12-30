@@ -884,7 +884,7 @@ fn draw_list_item(
         n,
         |c, child, child_path, gap| {
             let el = draw_block(host, child, child_path, DrawCtx { max_width, wrap: wraps[c], ..ctx }, window);
-            body = body.child(div().pt(px(gap)).child(el));
+            body.extend([div().pt(px(gap)).child(el).into_any_element()]);
             true
         },
     );

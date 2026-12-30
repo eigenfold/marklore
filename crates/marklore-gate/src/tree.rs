@@ -1839,7 +1839,7 @@ impl Shell {
                 tree.resize = None;
                 let prev = tree.resize_editor.take();
                 if let Some(ed) = prev {
-                    let clear_live = !self.window_resize.is_active() && !self.split_drag.resizing;
+                    let clear_live = !self.is_window_resizing() && !self.split_drag.resizing;
                     crate::editsplit::set_split_drag_lists_fast(&ed, false, clear_live, cx);
                 }
                 self.set_library_width(None, cx);
@@ -1850,7 +1850,7 @@ impl Shell {
             tree.resize_editor.take()
         };
         if let Some(ed) = prev_ed {
-            let clear_live = !self.window_resize.is_active() && !self.split_drag.resizing;
+            let clear_live = !self.is_window_resizing() && !self.split_drag.resizing;
             crate::editsplit::set_split_drag_lists_fast(&ed, false, clear_live, cx);
         }
         if let Some(ed) = active_ed {
@@ -1892,7 +1892,7 @@ impl Shell {
             (tree.resize_editor.take(), tree.width == drag.before)
         };
         if let Some(ed) = drag_ed {
-            let clear_live = !self.window_resize.is_active() && !self.split_drag.resizing;
+            let clear_live = !self.is_window_resizing() && !self.split_drag.resizing;
             crate::editsplit::set_split_drag_lists_fast(&ed, false, clear_live, cx);
         }
         if unchanged {

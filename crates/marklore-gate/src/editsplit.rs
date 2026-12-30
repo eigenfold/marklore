@@ -1182,7 +1182,7 @@ impl Shell {
         }
         self.split_drag.resizing = false;
         if let Some(ed) = self.split_drag.drag_editor.take() {
-            let clear_live = !self.window_resize.is_active() && !self.is_library_resizing();
+            let clear_live = !self.is_window_resizing() && !self.is_library_resizing();
             set_split_drag_lists_fast(&ed, false, clear_live, cx);
         }
         let anchor = self.split_drag.captured_anchor.take();
