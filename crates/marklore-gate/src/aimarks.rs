@@ -3909,15 +3909,27 @@ mod tests {
             store
                 .change_marks(file, |list| {
                     list.push(serde_json::json!({"id": id, "quote": "Beta text.", "text": "Explain this"}));
-                    if file == &gone {
-                        for i in 0..20 {
-                            list.push(serde_json::json!({"id": format!("extra-{i}"), "quote": "Gone text.", "text": "More context to overflow panel"}));
-                        }
-                    }
                     Ok(())
                 })
                 .unwrap();
         }
+        // Append overflow marks to whichever note group sorts second in `Store::all_marks`
+        // so both headings remain inside `panel_b` at scroll offset 0 while the panel overflows.
+        let overflow = store
+            .all_marks()
+            .unwrap()
+            .last()
+            .and_then(|v| v["file"].as_str())
+            .map(PathBuf::from)
+            .expect("second mark group");
+        store
+            .change_marks(&overflow, |list| {
+                for i in 0..20 {
+                    list.push(serde_json::json!({"id": format!("extra-{i}"), "quote": "Overflow text.", "text": "More context to overflow panel"}));
+                }
+                Ok(())
+            })
+            .unwrap();
 
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| {
@@ -4012,7 +4024,7 @@ mod tests {
         let heading = vcx.debug_bounds("ai-marks-note:b.md").expect("the heading of the marked note");
         let gone_heading = vcx.debug_bounds("ai-marks-note:gone.md").expect("the heading of the missing note");
         for at in [point(heading.left() + px(20.0), heading.bottom() + px(20.0)), gone_heading.center()] {
-            assert!(panel_b.contains(&at));
+            assert!(panel_b.contains(&at), "at={at:?} panel_b={panel_b:?} heading={heading:?} gone={gone_heading:?}");
             hover(vcx, at);
             assert_eq!(shown(vcx), None);
         }

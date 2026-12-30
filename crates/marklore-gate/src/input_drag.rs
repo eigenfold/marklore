@@ -656,6 +656,23 @@ mod tests {
             want_step: f32,
         }
 
+        fn map_rule_pos(row: DragRuleRow, min: Pixels, max: Pixels) -> Pixels {
+            if row.pos < row.min {
+                min - px(row.min - row.pos)
+            } else if row.pos > row.max {
+                max + px(row.pos - row.max)
+            } else {
+                let half = (max - min) * 0.5;
+                let d_lo = px(row.pos - row.min);
+                let d_hi = px(row.max - row.pos);
+                if d_lo <= d_hi {
+                    min + d_lo.min(half)
+                } else {
+                    max - d_hi.min(half)
+                }
+            }
+        }
+
         let table = include_str!("../../marklore-core/tests/fixtures/rules/drag-edge-scroll.tsv");
         let rows: Vec<DragRuleRow> = table
             .lines()
@@ -714,11 +731,13 @@ mod tests {
                                 });
                             }
                             _ => {
+                                e.clear_reading_pin();
                                 e.list.scroll_to(gpui::ListOffset { item_ix: 60, offset_in_item: px(0.0) });
                                 cx.notify();
                             }
                         }
                     } else {
+                        e.clear_reading_pin();
                         e.list.scroll_to(gpui::ListOffset { item_ix: 0, offset_in_item: px(400.0) });
                         cx.notify();
                     }
@@ -734,8 +753,12 @@ mod tests {
                     Mode::Source => {
                         let s = e.modes.source.as_ref().expect("source view").read(cx);
                         let view = s.list.viewport_bounds();
-                        let vis_ix = s.list.laid_out_item_range().start + 4;
-                        let b = s.list.bounds_for_item(vis_ix).expect("source item visible");
+                        let (vis_ix, b) = s
+                            .list
+                            .laid_out_item_range()
+                            .filter_map(|ix| s.list.bounds_for_item(ix).map(|b| (ix, b)))
+                            .find(|(_, b)| b.top() >= view.top() + px(40.0) && b.bottom() <= view.bottom() - px(40.0))
+                            .expect("source item visible");
                         (point(view.left() + px(120.0), b.center().y), view, vis_ix, 0usize)
                     }
                     _ if is_table => {
@@ -763,15 +786,7 @@ mod tests {
                 }
             });
             assert!(view.size.height > px(0.0));
-            let target_y = if row.pos < row.min {
-                view.top() - px(row.min - row.pos)
-            } else if row.pos > row.max {
-                view.bottom() + px(row.pos - row.max)
-            } else if row.pos - row.min < row.max - row.pos {
-                view.top() + px(row.pos - row.min)
-            } else {
-                view.bottom() - px(row.max - row.pos)
-            };
+            let target_y = map_rule_pos(row, view.top(), view.bottom());
             let out = point(from.x, target_y);
             let m = Modifiers::default();
             cx.simulate_mouse_move(from, None, m);
@@ -917,22 +932,17 @@ mod tests {
             cx.update(|w, cx| w.draw(cx).clear(cx));
             cx.run_until_parked();
             cx.update(|w, cx| {
-                input.read(cx).scroll_handle().set_offset(point(px(0.0), px(-600.0)));
+                input.update(cx, |v, cx| {
+                    v.scroll_handle().set_offset(point(px(0.0), px(-600.0)));
+                    cx.notify();
+                });
                 w.draw(cx).clear(cx);
             });
             cx.run_until_parked();
             let view = cx.update(|_, cx| input.read(cx).scroll_handle().bounds());
             assert!(view.size.height > px(0.0));
             let from = point(view.left() + px(16.0), view.top() + view.size.height * 0.5);
-            let target_y = if row.pos < row.min {
-                view.top() - px(row.min - row.pos)
-            } else if row.pos > row.max {
-                view.bottom() + px(row.pos - row.max)
-            } else if row.pos - row.min < row.max - row.pos {
-                view.top() + px(row.pos - row.min)
-            } else {
-                view.bottom() - px(row.max - row.pos)
-            };
+            let target_y = map_rule_pos(row, view.top(), view.bottom());
             let out = point(from.x, target_y);
             let m = Modifiers::default();
             cx.simulate_mouse_move(from, None, m);
@@ -990,15 +1000,7 @@ mod tests {
             cx.run_until_parked();
             let view = cx.update(|_, cx| input.read(cx).bounds_for_script().expect("FindInput bounds"));
             let from = view.center();
-            let target_x = if row.pos < row.min {
-                view.left() - px(row.min - row.pos)
-            } else if row.pos > row.max {
-                view.right() + px(row.pos - row.max)
-            } else if row.pos - row.min < row.max - row.pos {
-                view.left() + px(row.pos - row.min)
-            } else {
-                view.right() - px(row.max - row.pos)
-            };
+            let target_x = map_rule_pos(row, view.left(), view.right());
             let out = point(target_x, from.y);
             drag(cx, from, out);
             cx.run_until_parked();
@@ -1038,6 +1040,8 @@ mod tests {
             }
             cx.simulate_mouse_up(out, Left, Modifiers::default());
             cx.run_until_parked();
+            frame(cx, 32);
+            assert_eq!(state(cx, &input), after, "FindInput {}: no scroll after mouse up", row.case);
             assert_eq!(frame(cx, 32), 0, "FindInput {}: no further frame after mouse up", row.case);
         }
 
@@ -1064,6 +1068,22 @@ mod tests {
             assert!((src_d - want).abs() <= px(0.5), "{}: source={src_d:?} want={want:?}", row.case);
             assert!((fld_d - want).abs() <= px(0.5), "{}: field={fld_d:?} want={want:?}", row.case);
         }
+    }
+
+    fn visible_editor_para(e: &crate::editor::Editor) -> Point<Pixels> {
+        let view = e.effective_drag_viewport();
+        let bar = e.find_bar_bounds();
+        e.painted
+            .iter()
+            .filter(|(p, _)| p.cell.is_none())
+            .map(|(_, (b, _))| *b)
+            .find(|b| {
+                b.top() >= view.top() + px(40.0)
+                    && b.bottom() <= view.bottom() - px(40.0)
+                    && !bar.is_some_and(|fb| fb.contains(&b.center()))
+            })
+            .expect("visible paragraph")
+            .center()
     }
 
     #[test]
@@ -1112,6 +1132,7 @@ mod tests {
                             });
                         }
                         _ => {
+                            e.clear_reading_pin();
                             e.list.scroll_to(gpui::ListOffset { item_ix: 150, offset_in_item: px(0.0) });
                             cx.notify();
                         }
@@ -1133,12 +1154,22 @@ mod tests {
                     }
                     _ => {
                         let view = e.effective_drag_viewport();
-                        let b = e.painted.values().next().unwrap().0;
-                        (b.center(), view, e.list.logical_scroll_top().item_ix)
+                        (visible_editor_para(e), view, e.list.logical_scroll_top().item_ix)
                     }
                 }
             });
+            assert!(top_ix0 >= 100, "{mode:?}: setup scrolled to middle ({top_ix0})");
             drag(cx, from, point(from.x, view.top() - px(80.0)));
+            assert!(
+                cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).is_dragging(),
+                        _ => e.dragging,
+                    }
+                }),
+                "{mode:?}: upward setup dragging"
+            );
             for _ in 0..10 {
                 draw_frame(cx, 16);
             }
@@ -1162,12 +1193,13 @@ mod tests {
                     match mode {
                         Mode::Source => {
                             e.modes.source.as_ref().unwrap().update(cx, |s, cx| {
-                                s.list.scroll_to(gpui::ListOffset { item_ix: 290, offset_in_item: px(0.0) });
+                                s.list.scroll_to(gpui::ListOffset { item_ix: 260, offset_in_item: px(0.0) });
                                 cx.notify();
                             });
                         }
                         _ => {
-                            e.list.scroll_to(gpui::ListOffset { item_ix: 290, offset_in_item: px(0.0) });
+                            e.clear_reading_pin();
+                            e.list.scroll_to(gpui::ListOffset { item_ix: 275, offset_in_item: px(0.0) });
                             cx.notify();
                         }
                     }
@@ -1183,13 +1215,31 @@ mod tests {
                         let v = s.list.viewport_bounds();
                         point(v.left() + px(100.0), v.top() + px(120.0))
                     }
-                    _ => e.painted.values().next().unwrap().0.center(),
+                    _ => visible_editor_para(e),
                 }
             });
             drag(cx, from2, point(from2.x, view.bottom() + px(80.0)));
+            assert!(
+                cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).is_dragging(),
+                        _ => e.dragging,
+                    }
+                }),
+                "{mode:?}: bottom setup dragging"
+            );
             let mut settled = false;
             for _ in 0..80 {
-                if draw_frame(cx, 32) == 0 {
+                let ran = draw_frame(cx, 32);
+                let edge_active = cx.update(|_, cx| {
+                    let e = ed.read(cx);
+                    match mode {
+                        Mode::Source => e.modes.source.as_ref().unwrap().read(cx).has_edge_drag(),
+                        _ => e.autoscroll.is_some(),
+                    }
+                });
+                if !edge_active && ran == 0 {
                     settled = true;
                     break;
                 }
@@ -1211,7 +1261,11 @@ mod tests {
                     (0..200).map(|i| format!("paragraph {i} body text\n\n")).collect()
                 };
                 let mut app = TestAppContext::single();
-                app.update(|cx| cx.set_reduce_motion(true));
+                app.update(|cx| {
+                    cx.set_reduce_motion(true);
+                    crate::editor::bind_keys(cx);
+                    crate::find::bind_keys(cx);
+                });
                 let (ed, cx) = app.add_window_view(move |_, cx| {
                     let mut style = crate::editor::state_tests::test_style();
                     style.size = px(f32::from(crate::settings::BODY_SIZE_DEFAULT));
@@ -1258,7 +1312,7 @@ mod tests {
                         }
                         _ => {
                             let v = e.effective_drag_viewport();
-                            let from = e.painted.values().next().unwrap().0.center();
+                            let from = visible_editor_para(e);
                             (from, point(from.x, v.bottom() + px(80.0)))
                         }
                     }
@@ -1274,7 +1328,7 @@ mod tests {
                             _ => e.dragging,
                         }
                     }),
-                    "{mode:?}/{trigger}: setup dragging"
+                    "{mode:?}/{trigger}: setup dragging (from={from:?} out={out:?})"
                 );
                 match trigger {
                     "mouse_up" => cx.simulate_mouse_up(out, Left, Modifiers::default()),
@@ -1315,6 +1369,7 @@ mod tests {
         // Escape on FindInput stops drag without emitting Cancel.
         {
             let mut app = TestAppContext::single();
+            app.update(|cx| crate::find::bind_keys(cx));
             let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
             let c_flag = cancelled.clone();
             let (host, cx) = app.add_window_view(move |_, cx| {
@@ -1348,6 +1403,9 @@ mod tests {
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             assert!(!cancelled.get(), "FindInput: Esc ending drag must not emit Cancel");
+            let stopped = state(cx, &input);
+            frame(cx, 32);
+            assert_eq!(state(cx, &input), stopped, "FindInput: Esc ending drag stops scrolling");
             assert_eq!(frame(cx, 32), 0, "FindInput: Esc ending drag stops frames");
             let _ = input;
         }
@@ -1386,12 +1444,18 @@ mod tests {
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             assert!(cx.update(|_, cx| input.update(cx, |v, _| super::DragInput::drag(v).held.is_none())), "TemplateInput: Esc stopped drag");
+            let stopped_y = cx.update(|_, cx| input.read(cx).scroll_handle().offset().y);
+            frame(cx, 32);
+            assert_eq!(cx.update(|_, cx| input.read(cx).scroll_handle().offset().y), stopped_y, "TemplateInput: Esc stops scrolling");
             assert_eq!(frame(cx, 32), 0, "TemplateInput: Esc stops frames");
             drag(cx, point(px(16.0), px(24.0)), point(px(16.0), px(320.0)));
             assert!(cx.update(|_, cx| input.update(cx, |v, _| super::DragInput::drag(v).held.is_some())));
             cx.update(|_, cx| input.update(cx, |v, cx| v.set_text("row\n".repeat(80), cx)));
             cx.run_until_parked();
             assert!(cx.update(|_, cx| input.update(cx, |v, _| super::DragInput::drag(v).held.is_none())), "TemplateInput: set_text stopped drag even with identical text");
+            let replaced_y = cx.update(|_, cx| input.read(cx).scroll_handle().offset().y);
+            frame(cx, 32);
+            assert_eq!(cx.update(|_, cx| input.read(cx).scroll_handle().offset().y), replaced_y, "TemplateInput: set_text stops scrolling");
             assert_eq!(frame(cx, 32), 0, "TemplateInput: set_text stops frames");
         }
     }

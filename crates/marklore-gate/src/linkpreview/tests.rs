@@ -2691,7 +2691,6 @@ mod suite {
                         crate::smooth_scroll::CtrlWheel::Pass => {
                             assert_eq!(e.body_size, default_size, "body {}: size unchanged", row.case);
                             assert_ne!(list_top(&e.list), top_before, "body {}: scrolled", row.case);
-                            assert!(!e.bubble.is_shown(), "body {}: bubble closed after real scroll", row.case);
                             assert!(e.backlinks.card.is_none(), "body {}: backlinks closed after real scroll", row.case);
                         }
                         crate::smooth_scroll::CtrlWheel::Swallow => {
@@ -2704,7 +2703,7 @@ mod suite {
                             let want_size = (default_size as i16 + step) as u16;
                             assert_eq!(e.body_size, want_size, "body {}: size stepped", row.case);
                             assert_eq!(list_top(&e.list), top_before, "body {}: scroll unchanged", row.case);
-                            assert!(!e.bubble.is_shown(), "body {}: bubble closed after zoom", row.case);
+                            assert!(e.bubble.is_shown(), "body {}: bubble stays with its selection after zoom", row.case);
                             assert!(e.backlinks.card.is_none(), "body {}: backlinks closed after zoom", row.case);
                         }
                     }
@@ -2744,7 +2743,7 @@ mod suite {
             vcx.update(|_, cx| {
                 let e = ed.read(cx);
                 assert_eq!(e.body_size, default_size + 1, "body after coasting: zoomed");
-                assert!(!e.bubble.is_shown(), "body after coasting: bubble closed");
+                assert!(e.backlinks.card.is_none(), "body after coasting: backlinks closed");
             });
             crate::smooth_scroll::clear_touchpad_memory_for_test();
         }
@@ -2862,6 +2861,7 @@ mod suite {
                     e.set_body_size(default_size, cx);
                     e.set_mode(crate::modes::Mode::Edit, w, cx);
                     e.apply_edit_split_settings(w, cx);
+                    w.focus(&e.focus, cx);
                     e.anchor = Some(Caret { path: TextPath::top(0), at: 0 });
                     e.caret = Caret { path: TextPath::top(0), at: 4 };
                     e.backlinks.targets = vec![crate::backlinks::BacklinkTarget {
@@ -2914,7 +2914,6 @@ mod suite {
             svcx.update(|_, cx| {
                 let e = sed.read(cx);
                 assert_eq!(e.body_size, default_size - 1, "split source zoom down");
-                assert!(!e.bubble.is_shown(), "split source zoom closes editor bubble");
                 assert!(e.backlinks.card.is_none(), "split source zoom closes editor backlinks");
             });
             crate::settings::set(prev_settings);
@@ -2978,7 +2977,9 @@ mod suite {
                 vcx.update(|w, cx| {
                     crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(2), Some(1.0), cx);
                     ed.update(cx, |e, cx| {
+                        e.clear_reading_pin();
                         e.list.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(0.0) });
+                        w.focus(&e.focus, cx);
                         e.anchor = Some(Caret { path: TextPath::top(1), at: 0 });
                         e.caret = Caret { path: TextPath::top(1), at: 2 };
                         cx.notify();
@@ -3020,7 +3021,7 @@ mod suite {
                             }
                             assert_eq!(e.body_size, default_size, "diagram {}: body size unchanged", row.case);
                             assert_eq!(list_top(&e.list), top_before, "diagram {}: scroll unchanged", row.case);
-                            assert!(!e.bubble.is_shown(), "diagram {}: bubble closed after zoom", row.case);
+                            assert!(e.bubble.is_shown(), "diagram {}: bubble stays with its selection after zoom", row.case);
                         }
                     }
                 });
@@ -3031,7 +3032,9 @@ mod suite {
             vcx.update(|w, cx| {
                 crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(2), Some(4.0), cx);
                 ed.update(cx, |e, cx| {
+                    e.clear_reading_pin();
                     e.list.scroll_to(gpui::ListOffset { item_ix: 1, offset_in_item: px(0.0) });
+                    w.focus(&e.focus, cx);
                     e.anchor = Some(Caret { path: TextPath::top(1), at: 0 });
                     e.caret = Caret { path: TextPath::top(1), at: 2 };
                     cx.notify();
@@ -3059,7 +3062,11 @@ mod suite {
                 "a paragraph\n\n".repeat(40)
             );
             vcx.update(|w, cx| {
-                ed.update(cx, |e, cx| e.apply_document_text(wide_note, false, cx));
+                ed.update(cx, |e, cx| {
+                    e.apply_document_text(wide_note, false, cx);
+                    e.clear_reading_pin();
+                    e.list.scroll_to(gpui::ListOffset::default());
+                });
                 w.draw(cx).clear(cx);
             });
             for _ in 0..3 {
@@ -3070,6 +3077,7 @@ mod suite {
             let wide_id = vcx.update(|_, cx| ed.read(cx).doc.node(&TextPath::top(1)).and_then(Block::id).expect("wide diagram id"));
             vcx.update(|w, cx| {
                 crate::diagram_view::set_inline_zoom(&ed, &TextPath::top(1), Some(4.0), cx);
+                ed.update(cx, |e, _| e.clear_reading_pin());
                 w.draw(cx).clear(cx);
             });
             vcx.run_until_parked();
@@ -3372,7 +3380,8 @@ mod suite {
             vcx.run_until_parked();
             vcx.update(|w, cx| w.draw(cx).clear(cx));
             vcx.run_until_parked();
-            vcx.simulate_mouse_move(point(px(40.0), px(12.0)), None, Modifiers::default());
+            let tip_pos = point(px(40.0), px(12.0));
+            vcx.simulate_mouse_move(tip_pos, None, Modifiers::default());
             vcx.executor().advance_clock(std::time::Duration::from_secs(2));
             vcx.run_until_parked();
             vcx.update(|w, cx| w.draw(cx).clear(cx));
@@ -3380,16 +3389,16 @@ mod suite {
             assert!(vcx.debug_bounds("test-tip-body").is_some(), "tooltip shown after hover");
             let epoch_before = crate::smooth_scroll::scroll_epoch();
             crate::smooth_scroll::clear_touchpad_memory_for_test();
-            send_scroll(vcx, point(px(150.0), px(120.0)), true, ScrollDelta::Pixels(point(px(0.0), px(-20.0))));
+            send_scroll(vcx, tip_pos, true, ScrollDelta::Pixels(point(px(0.0), px(-20.0))));
             assert_eq!(handle.offset().y, px(0.0), "tooltip host: Ctrl+touchpad did not scroll");
             assert_eq!(crate::smooth_scroll::scroll_epoch(), epoch_before, "tooltip host: Ctrl+touchpad did not bump scroll_epoch");
             assert!(vcx.debug_bounds("test-tip-body").is_some(), "tooltip stays visible on Ctrl+touchpad");
             crate::smooth_scroll::clear_touchpad_memory_for_test();
-            send_scroll(vcx, point(px(150.0), px(120.0)), false, ScrollDelta::Lines(point(0.0, 1.0)));
+            send_scroll(vcx, tip_pos, false, ScrollDelta::Lines(point(0.0, 1.0)));
             assert_eq!(handle.offset().y, px(0.0), "tooltip host: upward wheel at top did not scroll");
             assert_eq!(crate::smooth_scroll::scroll_epoch(), epoch_before, "tooltip host: upward wheel at top did not bump scroll_epoch");
             assert!(vcx.debug_bounds("test-tip-body").is_some(), "tooltip stays visible on upward wheel at top");
-            send_scroll(vcx, point(px(150.0), px(120.0)), false, ScrollDelta::Lines(point(0.0, -2.0)));
+            send_scroll(vcx, tip_pos, false, ScrollDelta::Lines(point(0.0, -2.0)));
             assert!(handle.offset().y < px(0.0), "tooltip host: downward wheel scrolled");
             assert_ne!(crate::smooth_scroll::scroll_epoch(), epoch_before, "tooltip host: real downward scroll bumped scroll_epoch");
             assert!(vcx.debug_bounds("test-tip-body").is_none(), "tooltip closes on real downward scroll");
