@@ -463,7 +463,7 @@ pub(crate) fn is_sync_dirty(
 pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
     is_sync_dirty(
         e.is_dirty(),
-        e.marked.is_some() || e.composition_before.is_some(),
+        e.marked.is_some() || e.has_composition_before(),
         e.prop_card.editing.is_some(),
         e.math_pop.is_some(),
         e.has_pending_index_input(),
