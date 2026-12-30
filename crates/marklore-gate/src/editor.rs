@@ -595,6 +595,7 @@ impl Editor {
         patch: &marklore_core::treeops::DraftPatch,
         cx: &mut Context<Self>,
     ) -> marklore_core::treeops::AppliedDraftPatch {
+        let keep_unlisted = self.has_unfinished_index_title();
         if self.is_diff() || self.blocks_tree_patch(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
                 text: if self.is_diff() { self.saved_text().clone() } else { self.page_text() },
@@ -623,7 +624,7 @@ impl Editor {
             self.undo.init_shadow(&self.doc, true, self.doc_rev);
             self.refresh_dirty(&applied.text);
             self.modes.source_synced(self.doc_rev);
-            self.reconcile_title_edit_after_replace(cx);
+            self.reconcile_title_edit_after_replace(keep_unlisted, cx);
             self.on_find_doc_edited(cx);
             cx.notify();
             return applied;
@@ -659,6 +660,7 @@ impl Editor {
         if !self.modes.sync_echo_guard.get() {
             self.commit_pending_source(cx);
         }
+        let keep_unlisted = self.has_unfinished_index_title();
         self.drop_math_pop();
         if !from_source {
             self.checkpoint_isolated();
@@ -713,7 +715,7 @@ impl Editor {
         self.upstream = false;
         self.sync_list_after_replace(lo, old_hi, new_hi);
         self.settle();
-        self.reconcile_title_edit_after_replace(cx);
+        self.reconcile_title_edit_after_replace(keep_unlisted, cx);
         self.modes_text_applied(text, cx);
         self.on_find_doc_edited(cx);
         cx.notify();
@@ -1245,7 +1247,7 @@ impl Editor {
         self.commit_pending_source(cx);
         let raw_top = self.undo.past.last().is_some_and(|s| s.raw_text.is_some());
         if !self.allows_undo_step(raw_top) { return; }
-        if self.is_index_view() && self.try_undo_index_rename(window, cx) { return; }
+        if self.try_index_rename_history(false, Some(window), cx) { return; }
         self.travel(false, cx);
     }
 
@@ -1253,7 +1255,7 @@ impl Editor {
         self.commit_pending_source(cx);
         let raw_top = self.undo.future.last().is_some_and(|s| s.raw_text.is_some());
         if !self.allows_undo_step(raw_top) { return; }
-        if self.is_index_view() && self.try_redo_index_rename_guard(cx) { return; }
+        if self.try_index_rename_history(true, None, cx) { return; }
         self.travel(true, cx);
     }
 
@@ -2185,9 +2187,10 @@ impl Editor {
         &mut self,
         scan: Option<&std::sync::Arc<marklore_core::index_list::IndexScan>>,
         edit: Option<(&str, Option<&marklore_core::index_list::TextChange>)>,
+        keep_unlisted: bool,
         cx: &mut Context<Self>,
     ) {
-        self.close_title_if(|field| !field.relocate(scan, edit), cx);
+        self.close_title_if(|field| !field.relocate(scan, edit, keep_unlisted), cx);
     }
 
     /// A tree operation may take only changes to the page itself. A pending
@@ -2314,8 +2317,9 @@ impl Editor {
             self.index_view = Some(crate::indexview::IndexViewState::new());
         } else if !want {
             let had_subs = self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty());
+            let keep_unlisted = self.has_unfinished_index_title();
             self.index_view = None;
-            self.reconcile_title_edit_after_replace(cx);
+            self.reconcile_title_edit_after_replace(keep_unlisted, cx);
             if had_subs {
                 self.notify_shell_follow_disk(cx);
             }
@@ -2331,6 +2335,7 @@ impl Editor {
     }
 
     pub(crate) fn apply_document_text(&mut self, text: String, dirty: bool, cx: &mut Context<Self>) {
+        let keep_unlisted = self.has_unfinished_index_title();
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();
         let (next_doc, next_diff) = self.open_reader_doc(&text);
@@ -2352,7 +2357,7 @@ impl Editor {
         if let Some(ix) = &mut self.index_view {
             ix.on_document_replaced();
         }
-        self.reconcile_title_edit_after_replace(cx);
+        self.reconcile_title_edit_after_replace(keep_unlisted, cx);
         self.places.clear();
         self.places_cache.invalidate();
         self.places_rev = 0;
@@ -2623,6 +2628,7 @@ impl Editor {
     pub(crate) fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_image_box(cx);
         self.commit_prop_edit(false, window, cx);
+        self.commit_open_footnote();
         self.flush_source_before_save(cx);
     }
 
@@ -2631,6 +2637,7 @@ impl Editor {
         self.leave_image_box(cx);
         self.leave_math_pop(window, cx);
         self.commit_prop_edit(false, window, cx);
+        self.commit_open_footnote();
     }
 
     /// Commits non-title edits before Save As and returns the written text,
@@ -2641,12 +2648,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        self.commit_image_box(cx);
-        self.commit_prop_edit_only(false, window, cx);
-        self.flush_source_before_save(cx);
-        self.finish_composition(cx);
-        self.finish_math_pop(true, cx);
-        self.take_away_emptied_frontmatter(cx);
+        self.commit_non_title_edits(Some(window), cx);
         if stamp {
             self.stamp_modified_before_save(cx);
         }

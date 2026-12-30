@@ -1718,13 +1718,7 @@ impl Shell {
             };
             if let Some(ed) = self.tabs[ix].editor().cloned() {
                 ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-                if matches!(
-                    ed.read(cx).unfinished_index_title(),
-                    Some(
-                        crate::indexview::UnfinishedTitle::Renaming
-                            | crate::indexview::UnfinishedTitle::WillRename
-                    )
-                ) {
+                if self.tab_write_busy(&ed, cx) {
                     self.tab_ext.pending_batch_close.clear();
                     self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
                     return;

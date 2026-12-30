@@ -844,14 +844,27 @@ impl Editor {
         true
     }
 
-    pub(crate) fn commit_edits_quiet(&mut self, cx: &mut Context<Self>) {
+    /// Commits every open field except an index title (shared by Save and Save As).
+    pub(crate) fn commit_non_title_edits(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_image_box(cx);
-        self.commit_prop_edit_quiet(cx);
-        self.commit_index_title_edit_quiet(cx);
+        match window {
+            Some(w) => self.commit_prop_edit_only(false, w, cx),
+            None => self.commit_prop_edit_quiet(cx),
+        }
+        self.commit_open_footnote();
         self.flush_source_before_save(cx);
         self.finish_composition(cx);
         self.finish_math_pop(true, cx);
         self.take_away_emptied_frontmatter(cx);
+    }
+
+    pub(crate) fn commit_edits_quiet(&mut self, cx: &mut Context<Self>) {
+        self.commit_non_title_edits(None, cx);
+        self.commit_index_title_edit_quiet(cx);
     }
 
     /// Flushes any pending un-debounced source-pane edit before saving.
@@ -901,7 +914,21 @@ impl Editor {
         cur_sel: (usize, usize),
         cx: &mut Context<Self>,
     ) -> Option<(String, Option<(usize, usize)>)> {
+        self.travel_from_source_in(redo, cur_text, cur_sel, None, cx)
+    }
+
+    pub(crate) fn travel_from_source_in(
+        &mut self,
+        redo: bool,
+        cur_text: &str,
+        cur_sel: (usize, usize),
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Option<(usize, usize)>)> {
         if self.is_generated_index() {
+            return None;
+        }
+        if self.try_index_rename_history(redo, window, cx) {
             return None;
         }
         self.undo.redo_steps(self.doc_rev());

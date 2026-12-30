@@ -1888,6 +1888,7 @@ pub(crate) mod suite {
             skipped_conflicts: 0,
             recorded_move: false,
             deferred_undo: None,
+            applied_edits: Default::default(),
             failed: vec!["SUMMARY.md".into()],
             unchecked: Vec::new(),
             notices: Vec::new(),

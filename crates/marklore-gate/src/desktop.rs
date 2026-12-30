@@ -2026,7 +2026,7 @@ impl crate::shell::Shell {
         if let Some(msg) = reason {
             self.show_toast(msg.to_string(), false, cx);
         }
-        let is_active = self.editor().is_some_and(|a| a.entity_id() == orig.editor_id);
+        let can_focus = self.can_return_index_rename_focus(orig.editor_id, window, cx);
         if let Some(ed) = self
             .tabs
             .iter()
@@ -2034,9 +2034,12 @@ impl crate::shell::Shell {
             .and_then(|t| t.editor().cloned())
         {
             ed.update(cx, |e, cx| {
-                e.settle_index_rename(&orig.request, false, is_active, follow, Some(window), cx);
+                e.settle_index_rename(&orig.request, false, can_focus, follow, Some(window), cx);
             });
-        } else {
+        } else if !self.blocks_shell_keys(cx)
+            && self.accepting_input()
+            && window.focused(cx).is_none_or(|now| now == self.focus)
+        {
             self.restore_focus_origin(window, cx);
         }
     }

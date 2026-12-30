@@ -33,6 +33,7 @@ pub(super) fn apply_index_edit(this_ed: &mut Editor,
     cx: &mut Context<Editor>,
 ) -> bool {
     let before_text = this_ed.written_text();
+    let keep_unlisted = this_ed.has_unfinished_index_title();
     if this_ed.is_diff() || this_ed.is_generated_index() || edit.text == before_text {
         return false;
     }
@@ -43,7 +44,7 @@ pub(super) fn apply_index_edit(this_ed: &mut Editor,
     this_ed.push_undo(snap);
 
     actions::apply_index_text_direct(this_ed, edit.text, focus_line, cx);
-    actions::lead_title_edit(this_ed, &before_text, Some(&edit.change), cx);
+    actions::lead_title_edit(this_ed, &before_text, Some(&edit.change), keep_unlisted, cx);
     let after_rev = this_ed.doc_rev();
     if let Some(ix) = &mut this_ed.index_view {
         ix.last_edit_delta = Some((before_rev, after_rev, edit.change));
@@ -89,8 +90,9 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
     cx.notify();
 }
 
-pub(super) fn try_undo_index_rename(this_ed: &mut Editor,
-    window: &mut Window,
+pub(super) fn try_undo_index_rename(
+    this_ed: &mut Editor,
+    window: Option<&mut Window>,
     cx: &mut Context<Editor>,
 ) -> bool {
     let Some(pending) = this_ed
@@ -120,11 +122,26 @@ pub(super) fn try_undo_index_rename(this_ed: &mut Editor,
         return false;
     }
     let ed_id = cx.entity_id();
-    window.defer(cx, move |window, cx| {
-        let _ = shell.update(cx, |s, cx| {
-            s.undo_index_rename(ed_id, pending, window, cx);
+    if let Some(window) = window {
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |s, cx| {
+                s.undo_index_rename(ed_id, pending, window, cx);
+            });
         });
-    });
+    } else {
+        crate::treedialogs::enqueue_tree_op_deferred(
+            shell_weak,
+            move |s| {
+                (s.last_move_token() == Some(pending.move_id)).then_some(
+                    crate::treedialogs::TreeOpJob::UndoLastMove {
+                        move_id: pending.move_id,
+                        index_origin: Some((ed_id, pending)),
+                    },
+                )
+            },
+            cx,
+        );
+    }
     true
 }
 
@@ -158,10 +175,11 @@ pub(super) fn restore_index_snapshot(this_ed: &mut Editor,
     cx: &mut Context<Editor>,
 ) -> Option<CreatedPageEffect> {
     let before = this_ed.written_text();
+    let keep_unlisted = this_ed.has_unfinished_index_title();
     let reverse_op = page_op.and_then(|op| actions::apply_created_page_effect(this_ed, op, cx));
     actions::apply_index_text_direct(this_ed, raw_text, index_line, cx);
     let change = index_list::difference(&before, &this_ed.written_text());
-    actions::lead_title_edit(this_ed, &before, change.as_ref(), cx);
+    actions::lead_title_edit(this_ed, &before, change.as_ref(), keep_unlisted, cx);
     reverse_op
 }
 
@@ -1293,18 +1311,23 @@ pub(super) fn lead_title_edit(
     this_ed: &mut Editor,
     before: &str,
     change: Option<&index_list::TextChange>,
+    keep_unlisted: bool,
     cx: &mut Context<Editor>,
 ) {
     if this_ed.title_edit().is_some() {
         let now = current_scan(this_ed);
-        this_ed.relocate_title(Some(&now), Some((before, change)), cx);
+        this_ed.relocate_title(Some(&now), Some((before, change)), keep_unlisted, cx);
     }
 }
 
-pub(super) fn reconcile_title_edit_after_replace(this_ed: &mut Editor, cx: &mut Context<Editor>) {
+pub(super) fn reconcile_title_edit_after_replace(
+    this_ed: &mut Editor,
+    keep_unlisted: bool,
+    cx: &mut Context<Editor>,
+) {
     if this_ed.title_edit().is_some() {
         let scan = this_ed.is_index_view().then(|| current_scan(this_ed));
-        this_ed.relocate_title(scan.as_ref(), None, cx);
+        this_ed.relocate_title(scan.as_ref(), None, keep_unlisted, cx);
     }
 }
 
@@ -1372,7 +1395,18 @@ pub(super) fn hand_in_index_title(
         }
         Submission::Nothing => None,
         Submission::Label(edit, line) => Some((edit, line)),
-        Submission::Rename { folder, old_name, shown, next, line } => {
+        Submission::Rename {
+            folder,
+            old_name,
+            index_old_name,
+            file_id,
+            shown,
+            next,
+            origin_scan,
+            origin_entry,
+            line,
+            undo_move_id,
+        } => {
             let (Some(window), Some(shell)) = (window, ed.ai_marks.shell.clone()) else {
                 return TitleHandIn::Held;
             };
@@ -1383,16 +1417,34 @@ pub(super) fn hand_in_index_title(
             cx.notify();
             let ed_id = cx.entity_id();
             let ed_weak = cx.weak_entity();
+            let page = ed.file.clone();
             window.defer(cx, move |window, cx| {
                 let started = shell.update(cx, |s, cx| {
-                    s.rename_from_index(ed_id, request.clone(), &folder, &old_name, &next, &shown, line, window, cx)
+                    s.rename_from_index(
+                        ed_id,
+                        request.clone(),
+                        &folder,
+                        &page,
+                        origin_scan,
+                        origin_entry,
+                        &old_name,
+                        index_old_name,
+                        file_id,
+                        undo_move_id,
+                        &next,
+                        &shown,
+                        line,
+                        window,
+                        cx,
+                    )
                 }).unwrap_or(false);
                 if !started {
-                    let active = shell.read_with(cx, |s, _| s.editor().is_some_and(|a| a.entity_id() == ed_id))
+                    let can_focus = shell
+                        .read_with(cx, |s, cx| s.can_return_index_rename_focus(ed_id, window, cx))
                         .unwrap_or(false);
                     let _ = ed_weak.update(cx, |e, cx| {
                         e.show_toast(marklore_core::i18n::t("无法发起改名"), cx);
-                        e.settle_index_rename(&request, false, active, None, Some(window), cx);
+                        e.settle_index_rename(&request, false, can_focus, None, Some(window), cx);
                     });
                 }
             });
@@ -1411,6 +1463,19 @@ pub(super) fn hand_in_index_title(
     let focus_line = edit.line.or(Some(line));
     actions::apply_index_edit(ed, edit, focus_line, None, cx);
     TitleHandIn::Written
+}
+
+pub(super) fn unfinished_index_title_in(
+    ed: &Editor,
+    scan: &Arc<IndexScan>,
+) -> Option<UnfinishedTitle> {
+    match ed.title_edit()?.submission_in(ed, scan) {
+        Submission::Nothing => None,
+        Submission::Renaming => Some(UnfinishedTitle::Renaming),
+        Submission::Held(why) => Some(UnfinishedTitle::Held(why)),
+        Submission::Rename { .. } => Some(UnfinishedTitle::WillRename),
+        Submission::Label(..) => Some(UnfinishedTitle::Label),
+    }
 }
 
 pub(super) fn unfinished_index_title(ed: &Editor) -> Option<UnfinishedTitle> {

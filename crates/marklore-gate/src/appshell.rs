@@ -56,12 +56,8 @@ impl SaveAsFocus {
     }
 
     pub(crate) fn restore(&self, shell: &mut Shell, id: gpui::EntityId, window: &mut Window, cx: &mut Context<Shell>) {
-        let Some(ed) = shell.editor().filter(|ed| ed.entity_id() == id) else { return };
-        if shell.blocks_shell_keys(cx) || !shell.accepting_input() || ed.read(cx).toolbar.form.is_some() { return; }
         let left_at = self.focused.as_ref().and_then(|h| h.upgrade());
-        if window.focused(cx).is_some_and(|now| now != shell.focus && left_at.as_ref() != Some(&now)) {
-            return;
-        }
+        let Some(ed) = shell.can_return_focus_to(id, &[left_at.as_ref()], window, cx) else { return };
         if let Some(field) = ed.read(cx).title_edit()
             && !field.renaming()
             && self.title == Some(field.input().entity_id())
@@ -78,6 +74,65 @@ impl SaveAsFocus {
         } else {
             shell.restore_focus(window, cx);
         }
+    }
+}
+
+impl Shell {
+    /// Returns the active editor `id` when focus may safely be returned to it:
+    /// no shell modal or toolbar form is open, and focus is either absent, on
+    /// the shell root, or still at one of `allowed`.
+    pub(crate) fn can_return_focus_to(
+        &self,
+        id: gpui::EntityId,
+        allowed: &[Option<&gpui::FocusHandle>],
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<Editor>> {
+        let ed = self.editor().filter(|ed| ed.entity_id() == id)?;
+        if self.blocks_shell_keys(cx) || !self.accepting_input() || ed.read(cx).toolbar.form.is_some() {
+            return None;
+        }
+        if window.focused(cx).is_some_and(|now| {
+            now != self.focus && !allowed.iter().any(|h| *h == Some(&now))
+        }) {
+            return None;
+        }
+        Some(ed.clone())
+    }
+
+    /// Whether focus may return to an index page or its open title field after
+    /// an index rename finishes, fails, or is undone.
+    pub(crate) fn can_return_index_rename_focus(
+        &self,
+        id: gpui::EntityId,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let Some(ed) = self.editor().filter(|ed| ed.entity_id() == id) else {
+            return false;
+        };
+        let (ed_focus, field_focus) = {
+            let e = ed.read(cx);
+            let field = e
+                .title_edit()
+                .map(|te| gpui::Focusable::focus_handle(te.input().read(cx), cx));
+            (e.focus.clone(), field)
+        };
+        self.can_return_focus_to(id, &[Some(&ed_focus), field_focus.as_ref()], window, cx)
+            .is_some()
+    }
+
+    /// Whether closing the tab holding `ed` must wait for an in-flight write
+    /// or a title rename that is waiting or queued.
+    pub(crate) fn tab_write_busy(&self, ed: &Entity<Editor>, cx: &App) -> bool {
+        self.tree_queue.needs_editor(ed.entity_id())
+            || matches!(
+                ed.read(cx).unfinished_index_title(),
+                Some(
+                    crate::indexview::UnfinishedTitle::Renaming
+                        | crate::indexview::UnfinishedTitle::WillRename
+                )
+            )
     }
 }
 

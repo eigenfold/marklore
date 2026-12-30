@@ -485,6 +485,7 @@ impl Shell {
         Vec<crate::treedialogs::PendingDraftUndoUpdate>,
         HashSet<String>,
         bool,
+        std::collections::HashMap<String, (String, Vec<marklore_core::treeops::TextPatchEdit>)>,
     ) {
         let mut patched_count = 0usize;
         let mut patched_links = 0usize;
@@ -492,6 +493,10 @@ impl Shell {
         let mut pending_updates: Vec<crate::treedialogs::PendingDraftUndoUpdate> = Vec::new();
         let mut updated_keys = HashSet::new();
         let mut patched_keys = HashSet::with_capacity(patches.len());
+        let mut applied_edits_map: std::collections::HashMap<
+            String,
+            (String, Vec<marklore_core::treeops::TextPatchEdit>),
+        > = std::collections::HashMap::new();
         let mut lazy_changed = false;
         for patch in patches {
             let key = marklore_core::treeops::path_key(&patch.path.to_string_lossy());
@@ -534,6 +539,8 @@ impl Shell {
             if !applied.applied_edits.is_empty() {
                 patched_count += 1;
                 patched_links += usize::from(patch.applied_links(&live_before, &applied));
+                applied_edits_map
+                    .insert(key.clone(), (live_before.clone(), applied.applied_edits.clone()));
             }
             if has_undo
                 && (applied.applied_edits.is_empty() || live_before != patch.base_text)
@@ -554,6 +561,7 @@ impl Shell {
             pending_updates,
             updated_keys,
             lazy_changed,
+            applied_edits_map,
         )
     }
 

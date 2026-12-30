@@ -1112,7 +1112,21 @@ mod suite {
             if is_draft {
                 drafts.insert(path_key(&index_path.to_string_lossy()), format!("{page}- [Extra](Extra.md)\n"));
             }
-            let plan = test_plan_rename(&root, &root, source, typed, &drafts).unwrap();
+            let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+            let plan = if index_state == "missing" {
+                test_plan_rename(&root, &root, source, typed, &drafts).unwrap()
+            } else {
+                let origin_text = drafts
+                    .get(&path_key(&index_path.to_string_lossy()))
+                    .cloned()
+                    .unwrap_or_else(|| page.clone());
+                let origin = IndexOrigin {
+                    page: index_path.clone(),
+                    scan: std::sync::Arc::new(scan_index(&origin_text)),
+                    entry: 0,
+                };
+                plan_index_rename(&root, &root, source, typed, &drafts, scope, origin, None).unwrap()
+            };
             let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
             let effect = out.rename.unwrap();
             let live_index = match index_state {
@@ -1120,7 +1134,12 @@ mod suite {
                 "draft-conflict" => drafts.get(&path_key(&index_path.to_string_lossy())).cloned(),
                 _ => None,
             };
-            assert_eq!(effect.achieved(None, live_index.as_deref(), true), applied == "yes", "{case}");
+            let parts = effect.resolve(None, live_index.as_deref(), None, true);
+            assert_eq!(parts.achieved(), applied == "yes", "{case}: {parts:?}");
+            assert_eq!(parts.moved, source != file, "{case}: {parts:?}");
+            if heading != "-" {
+                assert_eq!(parts.heading.ok(), title == typed, "{case}: {parts:?}");
+            }
             if case == "moved-missing-index" {
                 assert!(effect.achieved(None, None, false), "sidebar rename without index page");
             }
@@ -1136,6 +1155,147 @@ mod suite {
             assert_eq!(fs::read_to_string(root.join(file)).unwrap(), want_note, "{case}");
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn index_rename_targets_originating_page_and_entry_and_merges_retry_undo() {
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-origin-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let copies = dir.join("copies");
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Both `_目录.md` and `SUMMARY.md` exist; renaming from `SUMMARY.md` edits and checks `SUMMARY.md`.
+        let default_idx = root.join("_目录.md");
+        let summary_idx = root.join("SUMMARY.md");
+        fs::write(&default_idx, "- [Alpha](Alpha.md)\n").unwrap();
+        fs::write(&summary_idx, "- [Alpha](Alpha.md)\n").unwrap();
+        fs::write(root.join("Alpha.md"), "# Alpha\n").unwrap();
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let summary_scan = std::sync::Arc::new(scan_index("- [Alpha](Alpha.md)\n"));
+        let origin = IndexOrigin { page: summary_idx.clone(), scan: summary_scan, entry: 0 };
+        let plan = plan_index_rename(&root, &root, "Alpha.md", "Beta", &drafts, scope, origin, None).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &copies).unwrap();
+        let eff = out.rename.unwrap();
+        assert_eq!(eff.index_path(), Some(summary_idx.as_path()));
+        assert_eq!(fs::read_to_string(&summary_idx).unwrap(), "- [Beta](Beta.md)\n");
+        // `_目录.md` is a normal note in scope when renaming from `SUMMARY.md`: href updates, label stays.
+        assert_eq!(fs::read_to_string(&default_idx).unwrap(), "- [Alpha](Beta.md)\n");
+        assert!(eff.resolve(None, Some("- [Beta](Beta.md)\n"), None, true).achieved());
+        // Rare 2: live draft changed while disk write ran -> not achieved.
+        assert!(!eff.resolve(None, Some("- [Alpha](Alpha.md)\n"), None, true).achieved());
+        assert!(!eff.resolve(Some("# Alpha\n"), Some("- [Beta](Beta.md)\n"), None, true).achieved());
+
+        // 1b. Same-filename rename from `SUMMARY.md` leaves `_目录.md` completely untouched.
+        fs::write(&default_idx, "- [Old](New.md)\n").unwrap();
+        fs::write(&summary_idx, "- [Old](New.md)\n").unwrap();
+        fs::write(root.join("New.md"), "# Old\n").unwrap();
+        let origin_s = IndexOrigin {
+            page: summary_idx.clone(),
+            scan: std::sync::Arc::new(scan_index("- [Old](New.md)\n")),
+            entry: 0,
+        };
+        let plan_s = plan_index_rename(&root, &root, "New.md", "New", &drafts, scope, origin_s, None).unwrap();
+        let out_s = test_exec_rename(&root, &plan_s, true, &drafts, &copies).unwrap();
+        let eff_s = out_s.rename.unwrap();
+        assert_eq!(eff_s.index_path(), Some(summary_idx.as_path()));
+        assert_eq!(fs::read_to_string(&summary_idx).unwrap(), "- [New](New.md)\n");
+        assert_eq!(fs::read_to_string(&default_idx).unwrap(), "- [Old](New.md)\n");
+        assert!(eff_s.resolve(None, Some("- [New](New.md)\n"), None, true).achieved());
+
+        // 2. Multiple entries to the same file: entry 1 must match entry 1, not entry 0.
+        let multi_before = "- [New](New.md)\n- [Old](New.md)\n";
+        fs::write(&summary_idx, multi_before).unwrap();
+        fs::write(root.join("New.md"), "plain\n").unwrap();
+        let origin1 = IndexOrigin {
+            page: summary_idx.clone(),
+            scan: std::sync::Arc::new(scan_index(multi_before)),
+            entry: 1,
+        };
+        let plan_m = plan_index_rename(&root, &root, "New.md", "New", &drafts, scope, origin1, None).unwrap();
+        let out_m = test_exec_rename(&root, &plan_m, true, &drafts, &copies).unwrap();
+        let eff_m = out_m.rename.unwrap();
+        assert!(eff_m.resolve(None, Some("- [New](New.md)\n- [New](New.md)\n"), None, true).achieved());
+        assert!(!eff_m.resolve(None, Some("- [New](New.md)\n- [Old](New.md)\n"), None, true).achieved());
+
+        // 3. `index-backup` retry with old path reoccupied by another file updates only the entry.
+        let sub = dir.join("reocc");
+        fs::create_dir_all(&sub).unwrap();
+        let sub_idx = sub.join("_目录.md");
+        fs::write(&sub_idx, "- [Alpha](Alpha.md)\n- [Keep](Alpha.md)\n").unwrap();
+        fs::write(sub.join("Alpha.md"), "# Alpha\n").unwrap();
+        fs::write(sub.join("Linker.md"), "[link](Alpha.md)\n").unwrap();
+        let idx_bytes = fs::read(&sub_idx).unwrap();
+        let block = backups::backup_path(&copies, &sub_idx, &idx_bytes);
+        fs::create_dir_all(&block).unwrap();
+        let scope_sub = LinkScope { roots: &[sub.clone()], excluded: &[] };
+        let origin_r = IndexOrigin {
+            page: sub_idx.clone(),
+            scan: std::sync::Arc::new(scan_index("- [Alpha](Alpha.md)\n- [Keep](Alpha.md)\n")),
+            entry: 0,
+        };
+        let plan1 = plan_index_rename(&sub, &sub, "Alpha.md", "Beta", &drafts, scope_sub, origin_r.clone(), None).unwrap();
+        let out1 = test_exec_rename(&sub, &plan1, true, &drafts, &copies).unwrap();
+        let undo1 = out1.undo.expect("first undo");
+        let _ = fs::remove_dir_all(&block);
+        // Reoccupy old path with another note.
+        fs::write(sub.join("Alpha.md"), "# Intruder\n").unwrap();
+        let plan2 = plan_index_rename(
+            &sub,
+            &sub,
+            "Beta.md",
+            "Beta",
+            &drafts,
+            scope_sub,
+            origin_r,
+            Some("Alpha.md".to_string()),
+        ).unwrap();
+        let CommitRenameOutcome::Committed(out2) = execute_library_rename_continuing(
+            &sub, scope_sub, &plan2, true, &drafts, &copies, None, Some(&undo1),
+        ).unwrap() else { panic!("expected committed retry") };
+        assert!(out2.rename.unwrap().achieved(None, None, true));
+        assert_eq!(fs::read_to_string(&sub_idx).unwrap(), "- [Beta](Beta.md)\n- [Keep](Alpha.md)\n");
+        assert_eq!(fs::read_to_string(sub.join("Alpha.md")).unwrap(), "# Intruder\n");
+        assert_eq!(fs::read_to_string(sub.join("Beta.md")).unwrap(), "# Beta\n");
+
+        // 4. `moved-title-backup` retry merges into the first undo so one undo reverts everything.
+        let mv = dir.join("mv");
+        fs::create_dir_all(&mv).unwrap();
+        let mv_idx = mv.join("_目录.md");
+        fs::write(&mv_idx, "- [Alpha](Alpha.md)\n").unwrap();
+        fs::write(mv.join("Alpha.md"), "# Alpha\n").unwrap();
+        fs::write(mv.join("Linker.md"), "[link](Alpha.md)\n").unwrap();
+        let mv_block = backups::backup_path(&copies, &mv.join("Beta.md"), b"# Alpha\n");
+        fs::create_dir_all(&mv_block).unwrap();
+        let scope_mv = LinkScope { roots: &[mv.clone()], excluded: &[] };
+        let orig_mv = IndexOrigin {
+            page: mv_idx.clone(),
+            scan: std::sync::Arc::new(scan_index("- [Alpha](Alpha.md)\n")),
+            entry: 0,
+        };
+        let p1 = plan_index_rename(&mv, &mv, "Alpha.md", "Beta", &drafts, scope_mv, orig_mv, None).unwrap();
+        let o1 = test_exec_rename(&mv, &p1, true, &drafts, &copies).unwrap();
+        let u1 = o1.undo.expect("first moved undo");
+        let _ = fs::remove_dir_all(&mv_block);
+        let orig_mv2 = IndexOrigin {
+            page: mv_idx.clone(),
+            scan: std::sync::Arc::new(scan_index("- [Beta](Beta.md)\n")),
+            entry: 0,
+        };
+        let p2 = plan_index_rename(&mv, &mv, "Beta.md", "Beta", &drafts, scope_mv, orig_mv2, Some("Beta.md".to_string())).unwrap();
+        let CommitRenameOutcome::Committed(o2) = execute_library_rename_continuing(
+            &mv, scope_mv, &p2, true, &drafts, &copies, None, Some(&u1),
+        ).unwrap() else { panic!("expected committed retry") };
+        let mut merged = o2.undo.expect("merged undo");
+        let (_, skipped) = undo_last_move_recoverable(&mut merged, &drafts, &copies).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(fs::read_to_string(mv.join("Alpha.md")).unwrap(), "# Alpha\n");
+        assert!(!mv.join("Beta.md").exists());
+        assert_eq!(fs::read_to_string(&mv_idx).unwrap(), "- [Alpha](Alpha.md)\n");
+        assert_eq!(fs::read_to_string(mv.join("Linker.md")).unwrap(), "[link](Alpha.md)\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -12,6 +12,19 @@ pub(crate) struct RenameFollow<'a> {
     pub(crate) old_name: &'a str,
     pub(crate) new_name: &'a str,
     pub(crate) entry_title: Option<&'a str>,
+    pub(crate) shown: &'a str,
+    pub(crate) target_id: Option<&'a treeops::FileIdentity>,
+    pub(crate) index_written: bool,
+    pub(crate) confirmed_entry: Option<usize>,
+    pub(crate) undo_move_id: Option<u64>,
+}
+
+struct UnfinishedRename {
+    current_name: String,
+    file_id: Option<treeops::FileIdentity>,
+    index_old_name: String,
+    shown: String,
+    undo_move_id: Option<u64>,
 }
 
 enum Phase {
@@ -32,6 +45,7 @@ pub(crate) struct TitleEditState {
     row: Option<String>,
     kind: RowKind,
     phase: Phase,
+    unfinished: Option<UnfinishedRename>,
     _left: [Subscription; 2],
 }
 
@@ -39,7 +53,18 @@ pub(super) enum Submission {
     Nothing,
     Renaming,
     Held(&'static str),
-    Rename { folder: PathBuf, old_name: String, shown: String, next: String, line: usize },
+    Rename {
+        folder: PathBuf,
+        old_name: String,
+        index_old_name: Option<String>,
+        file_id: Option<treeops::FileIdentity>,
+        shown: String,
+        next: String,
+        origin_scan: Arc<IndexScan>,
+        origin_entry: usize,
+        line: usize,
+        undo_move_id: Option<u64>,
+    },
     Label(index_list::IndexEdit, usize),
 }
 
@@ -61,6 +86,7 @@ impl TitleEditState {
             last: Place { scan, index },
             kind,
             phase: Phase::Editing,
+            unfinished: None,
             _left: left,
         }
     }
@@ -106,10 +132,6 @@ impl TitleEditState {
         (Some(&next) != self.first.as_ref()).then_some(next)
     }
 
-    fn has_change(&self) -> bool {
-        self.renaming() || self.next().is_some()
-    }
-
     fn place_in(&self, now: &IndexScan) -> Option<usize> {
         index_list::same_entry(&self.last.scan, self.last.index, now)
     }
@@ -133,11 +155,13 @@ impl TitleEditState {
         })
     }
 
-    /// False lets the editor drop an untouched field whose row went away.
+    /// False lets the editor drop a field whose row went away when the caller
+    /// decided before the replacement that nothing unfinished must be kept.
     pub(crate) fn relocate(
         &mut self,
         scan: Option<&Arc<IndexScan>>,
         edit: Option<(&str, Option<&index_list::TextChange>)>,
+        keep_unlisted: bool,
     ) -> bool {
         self.row = scan.and_then(|now| {
             let index = match edit {
@@ -147,35 +171,100 @@ impl TitleEditState {
             self.last = Place { scan: now.clone(), index };
             Some(slots::own_row_id(now.entries[index].line))
         });
-        self.listed() || self.has_change()
+        self.listed() || keep_unlisted
     }
 
     pub(crate) fn follow_rename(&mut self, now: &Arc<IndexScan>, rename: &RenameFollow<'_>) {
-        let index = self.place_in(now).or_else(|| {
-            index_list::same_entry_after_rename(
-                &self.last.scan,
-                self.last.index,
-                now,
-                rename.old_name,
-                rename.new_name,
-                rename.entry_title,
-            )
-        });
+        let index = rename
+            .confirmed_entry
+            .filter(|&i| i < now.entries.len())
+            .or_else(|| self.place_in(now))
+            .or_else(|| {
+                index_list::same_entry_after_rename(
+                    &self.last.scan,
+                    self.last.index,
+                    now,
+                    rename.old_name,
+                    rename.new_name,
+                    rename.entry_title,
+                )
+            });
         self.row = index.map(|index| {
             self.last = Place { scan: now.clone(), index };
             slots::own_row_id(now.entries[index].line)
         });
+        if rename.old_name != rename.new_name || rename.undo_move_id.is_some() || self.unfinished.is_some() {
+            let index_old_name = if rename.index_written {
+                rename.new_name.to_string()
+            } else {
+                self.unfinished
+                    .as_ref()
+                    .map(|u| u.index_old_name.clone())
+                    .unwrap_or_else(|| rename.old_name.to_string())
+            };
+            let undo_move_id = rename
+                .undo_move_id
+                .or_else(|| self.unfinished.as_ref().and_then(|u| u.undo_move_id));
+            let file_id = rename
+                .target_id
+                .cloned()
+                .or_else(|| self.unfinished.as_ref().and_then(|u| u.file_id.clone()));
+            self.unfinished = Some(UnfinishedRename {
+                current_name: rename.new_name.to_string(),
+                file_id,
+                index_old_name,
+                shown: rename.shown.to_string(),
+                undo_move_id,
+            });
+        }
     }
 
     pub(super) fn submission(&self, ed: &Editor) -> Submission {
+        self.submission_in(ed, &actions::current_scan(ed))
+    }
+
+    pub(super) fn submission_in(&self, ed: &Editor, now: &Arc<IndexScan>) -> Submission {
         if self.renaming() { return Submission::Renaming; }
-        let Some(next) = self.next() else { return Submission::Nothing };
         let held = || Submission::Held(actions::unlisted_title_message(ed, self));
+        if let Some(u) = &self.unfinished {
+            let Some(next) = index_list::writable_title(&self.text()) else {
+                return Submission::Nothing;
+            };
+            if !ed.is_index_view()
+                || !self.listed()
+                || ed.library_root.is_none()
+                || ed.ai_marks.shell.is_none()
+            {
+                return held();
+            }
+            let Some(folder) = ed
+                .index_view
+                .as_ref()
+                .and_then(|ix| ix.folder.as_ref())
+                .map(|f| f.folder_path.clone())
+                .or_else(|| ed.file.parent().map(Path::to_path_buf))
+            else {
+                return held();
+            };
+            let Some(at) = self.place_in(now) else { return held() };
+            return Submission::Rename {
+                folder,
+                old_name: u.current_name.clone(),
+                index_old_name: Some(u.index_old_name.clone()),
+                file_id: u.file_id.clone(),
+                shown: u.shown.clone(),
+                next,
+                origin_scan: now.clone(),
+                origin_entry: at,
+                line: now.entries[at].line,
+                undo_move_id: u.undo_move_id,
+            };
+        }
+        let Some(next) = self.next() else { return Submission::Nothing };
         let Some(ix) = ed.index_view.as_ref().filter(|_| ed.is_index_view() && self.listed()) else {
             return held();
         };
-        let now = actions::current_scan(ed);
-        let Some(at) = self.place_in(&now) else { return held() };
+        let Some(at) = self.place_in(now) else { return held() };
         let entry = &now.entries[at];
         let folder = ix.folder.as_ref();
         match classify_index_title_edit(
@@ -190,7 +279,18 @@ impl TitleEditState {
             RenameAction::WaitFolderLoading =>
                 Submission::Held(marklore_core::i18n::t("目录正在更新，请稍后再试。")),
             RenameAction::RenameNote { folder, old_name, shown } =>
-                Submission::Rename { folder, old_name, shown, next, line: entry.line },
+                Submission::Rename {
+                    folder,
+                    old_name,
+                    index_old_name: None,
+                    file_id: None,
+                    shown,
+                    next,
+                    origin_scan: now.clone(),
+                    origin_entry: at,
+                    line: entry.line,
+                    undo_move_id: None,
+                },
             RenameAction::EditLabel => match now.retitle(at, &next) {
                 Some(edit) => Submission::Label(edit, entry.line),
                 None => Submission::Nothing,

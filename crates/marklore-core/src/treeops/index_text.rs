@@ -321,7 +321,7 @@ pub fn rename_in_index(
     twins: &CaseTwins,
     title: Option<&str>,
 ) -> Option<String> {
-    rename_in_index_inner(text, folder, from, to, twins, None, title)
+    rename_in_index_inner(text, folder, from, to, twins, None, title, None)
 }
 
 pub(super) fn rename_in_index_for_kind(
@@ -333,7 +333,20 @@ pub(super) fn rename_in_index_for_kind(
     directory: bool,
     title: Option<&str>,
 ) -> Option<String> {
-    rename_in_index_inner(text, folder, from, to, twins, Some(directory), title)
+    rename_in_index_inner(text, folder, from, to, twins, Some(directory), title, None)
+}
+
+pub(super) fn rename_in_index_for_entry(
+    text: &str,
+    folder: &Path,
+    from: &str,
+    to: &str,
+    twins: &CaseTwins,
+    directory: bool,
+    title: Option<&str>,
+    only_label_from: Option<usize>,
+) -> Option<String> {
+    rename_in_index_inner(text, folder, from, to, twins, Some(directory), title, only_label_from)
 }
 
 fn rename_in_index_inner(
@@ -344,10 +357,13 @@ fn rename_in_index_inner(
     twins: &CaseTwins,
     directory: Option<bool>,
     title: Option<&str>,
+    only_label_from: Option<usize>,
 ) -> Option<String> {
     let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
     let moved = path(from);
     let parsed = index_list::parse_page(text, true, true);
+    let only_dest = only_label_from
+        .and_then(|lf| parsed.items.iter().find(|item| item.label_from == lf).map(|item| item.dest_from));
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut seen_dests: HashSet<usize> = HashSet::new();
     let mut rewritten_dests: HashSet<usize> = HashSet::new();
@@ -359,6 +375,11 @@ fn rename_in_index_inner(
         let parsed_moves = vec![(split_str_path(&moved), split_str_path(&path(to)))];
         let self_key = path_key(&index_file);
         for dest in &parsed.destinations {
+            if let Some(d) = only_dest
+                && dest.from != d
+            {
+                continue;
+            }
             seen_dests.insert(dest.from);
             let raw = &text[dest.from..dest.to];
             if let Some(insert) = link_rewrite::rewrite_destination(
@@ -381,6 +402,9 @@ fn rename_in_index_inner(
     let mut label_ranges: Vec<(usize, usize)> = Vec::new();
     let same_ci = from.to_lowercase() == to.to_lowercase();
     for item in &parsed.items {
+        if only_label_from.is_some_and(|lf| item.label_from != lf) {
+            continue;
+        }
         let Some(ref name) = item.name else { continue };
         if !twins.under(&path(name), &moved) {
             continue;

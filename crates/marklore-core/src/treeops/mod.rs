@@ -63,10 +63,12 @@ pub use naming::{
 pub(crate) use naming::{is_md_punct, leading_heading_anchor_moves, replace_leading_heading_raw};
 pub(crate) use rename::try_lock_exclusive;
 pub use rename::{
-    CaseRecoveryReport, CommitRenameOutcome, PlannedLinkCheck, PreparedDiskWrite, RenameEffect, RenamePlan,
-    execute_library_rename, execute_saved_heading_rename, folder_has_case_rename_temps,
-    is_case_rename_temp_name, plan_library_rename, plan_saved_rename_checked,
-    recover_case_rename_temps, saved_heading_change, validate_rename_plan,
+    CaseRecoveryReport, CommitRenameOutcome, IndexOrigin, PartOutcome, PlannedLinkCheck,
+    PreparedDiskWrite, RenameEffect, RenameParts, RenamePlan,
+    execute_library_rename, execute_library_rename_continuing, execute_saved_heading_rename,
+    folder_has_case_rename_temps, is_case_rename_temp_name, plan_index_rename,
+    plan_library_rename, plan_saved_rename_checked, recover_case_rename_temps,
+    saved_heading_change, validate_rename_plan,
 };
 pub use unify_repair::{
     CheckableEntry, IndexRepairAction, IndexRepairCandidate, IndexRepairReason, MissingIndexEntry,
@@ -89,7 +91,8 @@ use fs_io::{
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
 use index_text::{
-    edit_index_text, find_index_for_rewrite, insert_entry_in, remove_entry_in, rename_in_index_for_kind,
+    edit_index_text, find_index_for_rewrite, insert_entry_in, remove_entry_in,
+    rename_in_index_for_entry, rename_in_index_for_kind,
 };
 use link_rewrite::{change_lines, dir_of, is_index_path, same_entry};
 use move_undo::{
