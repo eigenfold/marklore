@@ -1328,7 +1328,7 @@ fn raw_block_rule_table_matches_cached_editor_queries() {
             assert_eq!(e.raw_block_open(), None, "{case} ({what})");
             if want_atom && !want_slot_text.is_empty() {
                 assert_eq!(
-                    e.raw_html_slot_info_cached(&sp).map(|(_, _, info)| info.flat.text),
+                    e.raw_html_slot_info_cached(&sp).map(|(_, _, info)| info.flat.text.clone()),
                     Some(want_slot_text.clone()),
                     "{case} ({what})",
                 );
