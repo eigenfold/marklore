@@ -4219,8 +4219,9 @@ mod suite {
 
     /// A confirmed move applies to a path spelled with other letter case
     /// unless that spelling named a distinct entry when the move was read: in
-    /// a case-sensitive folder `chapter` stays a sibling of moved `Chapter`;
-    /// where case is ignored, or no such entry was there, it follows.
+    /// a case-sensitive folder `chapter` stays a sibling of moved `Chapter`,
+    /// and `CHAPTER`, which could mean either, stays too; where case is
+    /// ignored, or no such entry was there, it follows.
     #[test]
     fn case_twins_decide_whether_another_spelling_follows_a_move() {
         let from = "/lib/Chapter".to_string();
@@ -4232,7 +4233,7 @@ mod suite {
         let twin = no_twins().with(Path::new("/lib"), "chapter");
         assert_eq!(twin.moved_path("/lib/chapter/S.md", &moves), "/lib/chapter/S.md");
         assert_eq!(twin.moved_path("/lib/Chapter/S.md", &moves), "/lib/Archive/S.md");
-        assert_eq!(twin.moved_path("/lib/CHAPTER/S.md", &moves), "/lib/Archive/S.md");
+        assert_eq!(twin.moved_path("/lib/CHAPTER/S.md", &moves), "/lib/CHAPTER/S.md");
         assert!(!twin.under("/lib/chapter/S.md", &from));
         // A twin of a folder above the moved entry counts too.
         let above = no_twins().with(Path::new("/"), "LIB");
