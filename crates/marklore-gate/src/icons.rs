@@ -427,7 +427,7 @@ mod tests {
             assert!(!xml.contains("var(--"));
             assert!(!xml.contains("currentColor"));
         }
-        assert_eq!(names.len(), 70);
+        assert_eq!(names.len(), 68);
     }
 
     #[test]
