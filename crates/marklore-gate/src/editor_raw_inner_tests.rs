@@ -656,6 +656,7 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
             e.move_to(Caret { path: top(1), at: end }, false, cx);
             e.replace_text_in_range(None, "!", w, cx);
             assert!(e.doc.set_frontmatter_source(&top(0), fm_new.to_string()));
+            e.undo.sync_block(&e.doc, 0, e.doc_rev);
             e.undo.update_frontmatter_snapshots(&e.doc, fm_old, fm_new);
             assert_eq!(e.doc.duplicate_block_id(), None);
             e.undo(&Undo, w, cx);
@@ -664,6 +665,46 @@ fn reload_multi_block_list_split_and_unified_writes_undo_redo() {
             e.redo(&Redo, w, cx);
             assert_eq!(e.doc.duplicate_block_id(), None);
             assert_eq!(e.doc.save(), format!("{fm_new}\n\nBody!\n"));
+        }));
+    });
+}
+
+/// Saving in Source mode stamps the date; undoing in the page afterwards must not bring the old one back.
+#[test]
+fn a_date_stamped_in_source_mode_outlives_undo_and_redo_in_the_page() {
+    use crate::editor::{Redo, Undo};
+    use crate::modes::Mode;
+    use gpui::EntityInputHandler as _;
+    use marklore_core::edit::{Caret, TextPath};
+
+    let top = TextPath::top;
+    crate::settings::set(crate::settings::Settings { stamp_modified: true, ..crate::settings::current() });
+    in_note("---\nmodified: 2001-01-01\n---\n\nBody\n", Mode::Edit, |ed, vcx| {
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            let end = e.doc.flat(&top(1)).unwrap().text.len();
+            e.move_to(Caret { path: top(1), at: end }, false, cx);
+            e.replace_text_in_range(None, "!", w, cx);
+            e.set_mode(Mode::Source, w, cx);
+        }));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.stamp_modified_before_save(cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.set_mode(Mode::Edit, w, cx);
+            let stamped = e.doc.save();
+            assert!(!stamped.contains("2001-01-01") && stamped.ends_with("\n\nBody!\n"), "{stamped:?}");
+            let front = e.doc.frontmatter_source(&top(0)).map(str::to_string);
+            let end = e.doc.flat(&top(1)).unwrap().text.len();
+            e.move_to(Caret { path: top(1), at: end }, false, cx);
+            e.replace_text_in_range(None, "?", w, cx);
+            let typed = e.doc.save();
+            assert_eq!(typed, stamped.replace("Body!", "Body!?"));
+            e.undo(&Undo, w, cx);
+            // Whether the two letters are one step is not asked here.
+            assert_eq!(e.doc.frontmatter_source(&top(0)).map(str::to_string), front);
+            assert_ne!(e.doc.save(), typed);
+            e.redo(&Redo, w, cx);
+            assert_eq!(e.doc.save(), typed);
         }));
     });
 }

@@ -2579,23 +2579,6 @@ impl Editor {
         if stamped == cur {
             return;
         }
-        if self.modes.is_source() {
-            if let Some(src) = self.modes.source.clone() {
-                src.update(cx, |s, cx| s.apply_from_rich(&stamped, cx));
-            }
-            if let Some(front) = marklore_core::properties::split_front(&stamped) {
-                if self.doc.has_frontmatter() {
-                    self.doc
-                        .set_frontmatter_source(&TextPath::top(0), front.source.to_string());
-                }
-            }
-            if self.modes.verbatim.is_some() {
-                self.modes.verbatim = Some(stamped);
-            }
-            self.bump_rev_keep_redo();
-            cx.notify();
-            return;
-        }
         if let Some(front) = marklore_core::properties::split_front(&stamped) {
             let new_fm = front.source.to_string();
             let old_fm = self
@@ -2608,10 +2591,18 @@ impl Editor {
                 self.undo.update_frontmatter_snapshots(&self.doc, old, &new_fm);
             }
         }
+        let source = self.modes.source.clone().filter(|_| self.modes.is_source());
+        if let Some(src) = &source {
+            src.update(cx, |s, cx| s.apply_from_rich(&stamped, cx));
+        }
         if self.modes.verbatim.is_some() {
             self.modes.verbatim = Some(stamped);
         }
         self.bump_rev_keep_redo();
+        if self.modes.is_source() {
+            cx.notify();
+            return;
+        }
         if !self.doc.blocks.is_empty() {
             self.note_height_row(0, false);
         }
