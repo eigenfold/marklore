@@ -1521,8 +1521,8 @@ impl Editor {
         self.drag_state().reveal.is_some()
     }
 
-    pub(crate) fn is_nav_gen(&self, gen: u64) -> bool {
-        self.drag_state().reveal.nav_gen() == gen
+    pub(crate) fn is_nav_gen(&self, nav_gen: u64) -> bool {
+        self.drag_state().reveal.nav_gen() == nav_gen
     }
 
     pub(crate) fn note_find_navigation(&mut self) -> u64 {
