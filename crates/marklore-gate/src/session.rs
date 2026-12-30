@@ -800,10 +800,11 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
         if t.mode != e.modes.mode {
             e.set_mode(t.mode, window, cx);
         }
-        e.reestimate_rows(None, false);
+        e.note_heights_all();
         if let Some(ix) = &mut e.index_view {
             ix.mark_dirty();
         }
+        cx.notify();
         if let Some(src) = e.modes.source.clone().filter(|_| e.modes.mode == Mode::Source) {
             let anchor = source_restore_anchor(t.block, t.offset_y, t.source_top, |top| {
                 let s = src.read(cx);
@@ -3451,5 +3452,89 @@ mod tests {
         let decoded = Session::decode(&encoded).unwrap();
         assert_eq!(decoded.tabs.len(), 60);
         assert_eq!(decoded, session);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn apply_tab_restores_folded_section_and_open_details_estimates() {
+        let mut text = String::from("## Folded\n\n");
+        for i in 0..60 {
+            text.push_str(&format!("Spacer paragraph {i}.\n\n"));
+        }
+        text.push_str("## Visible\n\n");
+        for i in 0..40 {
+            text.push_str(&format!("Visible spacer {i}.\n\n"));
+        }
+        text.push_str("<details>\n<summary>Details</summary>\n\nBody line 1.\n\nBody line 2.\n\nBody line 3.\n\n</details>\n");
+        let dir = std::env::temp_dir().join(format!("marklore-apply-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tab.md");
+        std::fs::write(&path, &text).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let s = crate::settings::current();
+        let style = crate::initial_text_style(&s);
+        let settings_path = dir.join("settings.cfg");
+        let p = path.clone();
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(p), Default::default(), style, "test-tab", s.body_size, settings_path, w, cx)
+        });
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        vcx.update(|_, cx| ed.read(cx).list.pause_idle_measure(true));
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(600.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let fold_key = vcx.update(|_, cx| ed.update(cx, |e, _| e.sections().list[0].key.clone()));
+        let details_row = vcx.update(|_, cx| ed.read(cx).doc.blocks.len() - 1);
+        let collapsed_est = vcx.update(|_, cx| {
+            f32::from(ed.read(cx).list.item_span(details_row).expect("collapsed details hint").1)
+        });
+        let tab = TabState {
+            path,
+            mode: Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: vec![fold_key],
+            details: Some(vec![0]),
+            generated: false,
+            group_id: None,
+            draft: None,
+            file_draft: None,
+        };
+        vcx.update(|w, cx| shell.update(cx, |_, cx| apply_tab(&ed, &tab, w, cx)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let open_est = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(f32::from(e.list.item_span(50).expect("folded row 50").1), 0.0);
+            f32::from(e.list.item_span(details_row).expect("open details hint").1)
+        });
+        assert!(
+            open_est > collapsed_est + 20.0,
+            "restored open details must grow off-screen estimate: {collapsed_est} -> {open_est}"
+        );
+        vcx.update(|_, cx| {
+            ed.read(cx).list.scroll_to(gpui::ListOffset {
+                item_ix: details_row,
+                offset_in_item: gpui::px(0.0),
+            });
+        });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let open_drawn = vcx.update(|_, cx| {
+            f32::from(ed.read(cx).list.bounds_for_item(details_row).expect("open details drawn").size.height)
+        });
+        assert!(
+            (open_est - open_drawn).abs() <= 24.0,
+            "restored open details: est={open_est} drawn={open_drawn}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

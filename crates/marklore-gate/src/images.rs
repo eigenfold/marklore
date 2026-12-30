@@ -932,9 +932,7 @@ impl ImageStore {
         match (&self.owner, target) {
             (ImageOwner::Editor(editor), WakeTarget::Main) => {
                 let _ = editor.update(cx, |ed, cx| {
-                    for ix in waiters {
-                        ed.remeasure_block_keeping_reading_line(ix);
-                    }
+                    ed.note_height_rows(waiters, true);
                     cx.notify();
                 });
             }
@@ -1727,9 +1725,7 @@ impl Editor {
     pub(crate) fn retry_failed_images(&mut self, cx: &mut Context<Self>) -> usize {
         let current = self.image_context(0);
         let (mut count, rows) = self.images.update(cx, |store, cx| store.retry_failed(&current, cx));
-        for row in rows {
-            self.remeasure_block_keeping_reading_line(row);
-        }
+        self.note_height_rows(rows, true);
         if let Some(pk) = self.note_peek().cloned() {
             count += pk.update(cx, |p, cx| p.retry_failed_images(cx));
         }

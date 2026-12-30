@@ -672,7 +672,7 @@ fn location_rects(ed: &Editor, loc: &PreviewLocation) -> Vec<(Bounds<Pixels>, bo
                     })
                     .or_else(item_bounds),
                 LocatedBlockKind::Block => item_bounds().map(|b| {
-                    let col_w = crate::settings::current().column_width_px(f32::from(ed.style.size));
+                    let col_w = ed.column_width_for_list(ed.live_list_width(None));
                     let space_above = ed.places.get(path.block).map_or(0.0, |p| p.space_above)
                         + if path.block == 0 {
                             f32::from(ed.note_top_inset)
@@ -1055,20 +1055,29 @@ impl SplitDragState {
     }
 }
 
-pub(crate) fn set_split_drag_lists_fast(ed: &Entity<Editor>, fast: bool, cx: &App) {
+pub(crate) fn set_split_drag_lists_fast(
+    ed: &Entity<Editor>,
+    fast: bool,
+    clear_live: bool,
+    cx: &mut gpui::App,
+) {
     let overdraw = if fast {
         px(0.0)
     } else {
         px(crate::scrollbar::OVERDRAW)
     };
-    let e = ed.read(cx);
-    e.list.set_live_resize(fast);
-    e.list.set_overdraw(overdraw);
-    e.list.pause_idle_measure(fast);
-    if let Some(src) = &e.modes.source {
-        let sl = &src.read(cx).list;
-        sl.set_live_resize(fast);
-        sl.set_overdraw(overdraw);
+    {
+        let e = ed.read(cx);
+        e.list.set_overdraw(overdraw);
+        if let Some(src) = &e.modes.source {
+            src.read(cx).list.set_overdraw(overdraw);
+        }
+        if fast {
+            e.set_window_live_resize(true, cx);
+        }
+    }
+    if !fast {
+        ed.update(cx, |e, cx| e.settle_window_resize(clear_live, cx));
     }
 }
 
@@ -1173,7 +1182,8 @@ impl Shell {
         }
         self.split_drag.resizing = false;
         if let Some(ed) = self.split_drag.drag_editor.take() {
-            set_split_drag_lists_fast(&ed, false, cx);
+            let clear_live = !self.is_window_resizing() && !self.is_library_resizing();
+            set_split_drag_lists_fast(&ed, false, clear_live, cx);
         }
         let anchor = self.split_drag.captured_anchor.take();
         let next_split = self
@@ -1439,7 +1449,7 @@ impl Shell {
                             shell.split_drag.captured_anchor =
                                 shell.capture_split_anchor(&ed_for_split_down, cx);
                             shell.split_drag.drag_editor = Some(ed_for_split_down.clone());
-                            set_split_drag_lists_fast(&ed_for_split_down, true, cx);
+                            set_split_drag_lists_fast(&ed_for_split_down, true, false, cx);
                             cx.notify();
                         }),
                     )

@@ -12,7 +12,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, _arg: &str, cx: &mut Ap
                 return Ok("no visible tables".into());
             }
             let list_w = f32::from(ed.list.viewport_bounds().size.width);
-            let col_w = crate::settings::current().column_width_px(f32::from(ed.style.size));
+            let col_w = ed.column_width_for_list(list_w);
             let base_w = if list_w > 1.0 {
                 col_w.min((list_w - crate::shell_style::layout::NOTE_PAD_X * 2.0).max(120.0))
             } else {

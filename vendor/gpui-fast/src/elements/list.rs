@@ -579,10 +579,43 @@ impl ListState {
             return;
         };
         let estimate = ListItem::Unmeasured {
-            size_hint: Some(size(px(0.), height)),
+            size_hint: Some(size(px(0.), height.max(px(0.)))),
             focus_handle: item.focus_handle(),
         };
         state.items = replace_item_range(&state.items, ix..ix + 1, [estimate]);
+    }
+
+    /// marklore: marks every item as needing remeasurement and replaces each
+    /// item's height hint with the next item from `heights` (or clears it when
+    /// `heights` ends), preserving scroll anchors, held place and pending reveal.
+    pub fn remeasure_with_height_hints(&self, heights: impl IntoIterator<Item = Pixels>) {
+        let count = self.item_count();
+        let range = 0..count;
+        let state = &mut *self.0.borrow_mut();
+        crate::fast::dependencies::StateVersion::bump(&state.version);
+        state.content_gen = state.content_gen.wrapping_add(1);
+
+        state.scroll_anchor = state
+            .scroll_anchor
+            .map(|anchor| state.remeasured(anchor, &range, ScrollAnchorMode::Proportional));
+        state.held = state
+            .held
+            .map(|held| state.remeasured(held, &range, ScrollAnchorMode::Proportional));
+
+        let mut heights = heights.into_iter();
+        let mut new_items = SumTree::default();
+        new_items.extend(
+            state.items.iter().map(|item| ListItem::Unmeasured {
+                size_hint: heights.next().map(|h| size(px(0.), h.max(px(0.)))),
+                focus_handle: item.focus_handle(),
+            }),
+            (),
+        );
+        state.items = new_items;
+        state.measuring_behavior.reset();
+        state.fast_measure.idle_next = None;
+        state.fast_measure.idle_settled = None;
+        state.fast_measure.idle_lookahead_settled = None;
     }
 
     fn remeasure_items_with_scroll_anchor(&self, range: Range<usize>, mode: ScrollAnchorMode) {
@@ -2454,7 +2487,12 @@ impl Element for List {
         {
             state.fast_measure.live_resize_dirty = false;
             if !crate::fast::list_measure::defers_width_change(state) {
-                let keep_hints = last_item_width.is_none() || state.fast_measure.idle_on;
+                // marklore: with nothing measured at the old width the hints
+                // were just replaced for the new one, so they stay.
+                let summary = state.items.summary();
+                let keep_hints = last_item_width.is_none()
+                    || state.fast_measure.idle_on
+                    || summary.fast_unrendered.0 == summary.count;
                 let default_hint = crate::fast::list_height_hint::size_hint(state);
                 let new_items = SumTree::from_iter(
                     state.items.iter().map(|item| ListItem::Unmeasured {

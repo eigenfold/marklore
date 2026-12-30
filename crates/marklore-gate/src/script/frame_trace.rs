@@ -350,7 +350,7 @@ async fn ix_hover_trace(
     let (is_index, vp, col_w) = cx.update(|cx| {
         draw_demand(any, cx);
         let ed = handle.read(cx)?;
-        let col_w = crate::settings::current().column_width_px(f32::from(ed.style.size));
+        let col_w = ed.column_width_for_list(ed.live_list_width(None));
         Ok::<_, String>((ed.is_index_view(), ed.list.viewport_bounds(), col_w))
     })?;
 

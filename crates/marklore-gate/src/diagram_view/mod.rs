@@ -254,6 +254,8 @@ struct CompileWaiter {
     waiter: Waiter,
     reserved: Option<(f32, f32)>,
     fit: FitInputs,
+    owner: Option<DiagramOwner>,
+    page_scale: f32,
 }
 
 struct CompiledEntry {
@@ -1017,7 +1019,29 @@ struct CompileJobResult {
     raster: Option<(RasterKey, Result<Arc<RenderImage>, String>, u64)>,
 }
 
-/// Non-blocking cache lookup for layout: never runs the Ondine compiler on the UI thread.
+/// Puts a compiled diagram of this natural size into the store, as if a compile had ended.
+#[cfg(test)]
+pub(crate) fn seed_compiled_for_test(key: CompileKey, raw: &str, width: f32, height: f32) {
+    STORE.with(|s| {
+        s.borrow_mut().record_compile(
+            key,
+            raw.into(),
+            None,
+            CompileJobResult {
+                outcome: Ok(CompiledData {
+                    svg: format!("<svg viewBox=\"0 0 {width} {height}\"></svg>").into(),
+                    width,
+                    height,
+                    view_box: [0.0, 0.0, width, height],
+                }),
+                compile_us: 0,
+                raster: None,
+            },
+            false,
+        );
+    });
+}
+
 #[cfg(test)]
 fn lookup_compiled(raw: &str, font_px: f32, max_width: f32) -> Lookup {
     let key = CompileKey::new(raw, crate::theme::current(), font_px, max_width);
@@ -1053,9 +1077,15 @@ pub(super) fn lookup_any_compiled(raw: &str, font_px: f32, max_width: f32) -> Op
     })
 }
 
-fn reserved_size_differs(reserved: (f32, f32), loaded: (f32, f32), fit_inputs: FitInputs) -> bool {
-    let fit = fit_inputs.fit(loaded.0, loaded.1);
-    (reserved.0 - fit.frame_w).abs() > 0.5 || (reserved.1 - fit.frame_h).abs() > 0.5
+fn reserved_size_differs(
+    reserved: (f32, f32),
+    loaded: (f32, f32),
+    fit_inputs: FitInputs,
+    explicit_zoom: Option<f32>,
+    page_scale: f32,
+) -> bool {
+    let (box_w, box_h) = final_diagram_box(loaded.0, loaded.1, fit_inputs, explicit_zoom, page_scale);
+    (reserved.0 - box_w).abs() > 0.5 || (reserved.1 - box_h).abs() > 0.5
 }
 
 fn compile_on_bg(
@@ -1100,11 +1130,13 @@ pub(super) fn request_compile(
     theme: crate::theme::Theme,
     fit_inputs: FitInputs,
     reserved: Option<(f32, f32)>,
+    owner: Option<DiagramOwner>,
+    page_scale: f32,
     waiter: Waiter,
     window: &Window,
     cx: &mut App,
 ) {
-    let compile_waiter = CompileWaiter { waiter, reserved, fit: fit_inputs };
+    let compile_waiter = CompileWaiter { waiter, reserved, fit: fit_inputs, owner, page_scale };
     let start = STORE.with(|s| {
         let mut s = s.borrow_mut();
         if s.hit(&key, &raw).is_some() {
@@ -1114,6 +1146,8 @@ pub(super) fn request_compile(
             if let Some(existing) = waiters.iter_mut().find(|w| w.waiter.same(&compile_waiter.waiter)) {
                 existing.reserved = compile_waiter.reserved;
                 existing.fit = compile_waiter.fit;
+                existing.owner = compile_waiter.owner;
+                existing.page_scale = compile_waiter.page_scale;
             } else {
                 waiters.push(compile_waiter);
             }
@@ -1175,6 +1209,15 @@ fn finish_compile(key: CompileKey, raw: Arc<str>, id: u64, mut job: CompileJobRe
                 key.source, compile_us
             ));
         }
+        let waiters: Vec<(CompileWaiter, Option<f32>)> = waiters
+            .into_iter()
+            .map(|cw| {
+                let live_zoom = cw
+                    .owner
+                    .and_then(|o| s.inline_zooms.get(&(o.editor_id, o.block_id)).copied());
+                (cw, live_zoom)
+            })
+            .collect();
         (waiters, fit_dims, evicted)
     });
     if !evicted.is_empty() {
@@ -1184,8 +1227,11 @@ fn finish_compile(key: CompileKey, raw: Arc<str>, id: u64, mut job: CompileJobRe
             }
         });
     }
-    for cw in waiters {
-        let same_size = fit_dims.is_some_and(|dims| cw.reserved.is_some_and(|r| !reserved_size_differs(r, dims, cw.fit)));
+    for (cw, live_zoom) in waiters {
+        let same_size = fit_dims.is_some_and(|dims| {
+            cw.reserved
+                .is_some_and(|r| !reserved_size_differs(r, dims, cw.fit, live_zoom, cw.page_scale))
+        });
         if same_size {
             cw.waiter.wake_paint(cx);
         } else {
@@ -1417,7 +1463,7 @@ impl Waiter {
         match self.row {
             Some((editor, block)) => {
                 let _ = editor.update(cx, |e, cx| {
-                    e.remeasure_block_keeping_reading_line(block);
+                    e.note_height_row(block, true);
                     cx.notify();
                 });
             }
@@ -1544,9 +1590,10 @@ pub(crate) enum DiagramChoice {
     Pending {
         key: CompileKey,
         text: String,
-        known_size: Option<(f32, f32)>,
         fit_inputs: FitInputs,
         frame: (f32, f32),
+        page_scale: f32,
+        owner: Option<DiagramOwner>,
     },
     Drawn {
         compiled: Rc<Compiled>,
@@ -1588,6 +1635,56 @@ pub(super) fn diagram_frame_size(
     }
 }
 
+pub(super) fn diagram_frame_size_for(
+    compiled_w: f32,
+    compiled_h: f32,
+    fit_inputs: FitInputs,
+    explicit_zoom: Option<f32>,
+    page_scale: f32,
+) -> (diagram::Fit, DiagramFrameSize) {
+    let fit = fit_inputs.fit(compiled_w, compiled_h);
+    let frame = diagram_frame_size(
+        compiled_w,
+        compiled_h,
+        fit,
+        fit_inputs.inner_w,
+        explicit_zoom,
+        page_scale,
+    );
+    (fit, frame)
+}
+
+/// Final frame `(box_w, total_h)` of a diagram, including inline zoom and
+/// horizontal scrollbar lane when zoomed wider than `fit_inputs.inner_w`.
+pub(super) fn final_diagram_box(
+    compiled_w: f32,
+    compiled_h: f32,
+    fit_inputs: FitInputs,
+    explicit_zoom: Option<f32>,
+    page_scale: f32,
+) -> (f32, f32) {
+    let (_, frame) = diagram_frame_size_for(compiled_w, compiled_h, fit_inputs, explicit_zoom, page_scale);
+    let box_w = if frame.hscroll { fit_inputs.inner_w.max(1.0) } else { frame.drawn_w };
+    (box_w, frame.height)
+}
+
+/// Reserved placeholder `(width, height)` while compiling: uses `final_diagram_box`
+/// when a prior natural size is known, otherwise `diagram::placeholder_size`.
+pub(super) fn pending_diagram_frame_size(
+    known: Option<(f32, f32)>,
+    source: &str,
+    fit_inputs: FitInputs,
+    explicit_zoom: Option<f32>,
+    page_scale: f32,
+) -> (f32, f32) {
+    match known {
+        Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+            final_diagram_box(w, h, fit_inputs, explicit_zoom, page_scale)
+        }
+        _ => diagram::placeholder_size(source, fit_inputs.inner_w, fit_inputs.viewport_h),
+    }
+}
+
 /// One decision shared by drawing and height estimation for whether a code block
 /// shows its source, source with error message, compiling placeholder, or drawn figure.
 pub(crate) fn decide_diagram(
@@ -1609,6 +1706,7 @@ pub(crate) fn decide_diagram(
     });
     let (font_px, inner_w) = diagram_metrics(size, card_w);
     let fit_inputs = FitInputs { inner_w, viewport_h, font_px };
+    let explicit_zoom = owner.and_then(|o| inline_zoom(o.editor_id, o.block_id));
     let key = CompileKey::new(raw, crate::theme::current(), font_px, inner_w);
     let cached = STORE.with(|s| {
         if record_hit {
@@ -1628,13 +1726,10 @@ pub(crate) fn decide_diagram(
                 DiagramChoice::SourceWithError(msg)
             }
             Outcome::Drawn(compiled) => {
-                let fit = fit_inputs.fit(compiled.width, compiled.height);
-                let explicit_zoom = owner.and_then(|o| inline_zoom(o.editor_id, o.block_id));
-                let frame = diagram_frame_size(
+                let (fit, frame) = diagram_frame_size_for(
                     compiled.width,
                     compiled.height,
-                    fit,
-                    inner_w,
+                    fit_inputs,
                     explicit_zoom,
                     page_scale,
                 );
@@ -1673,13 +1768,14 @@ pub(crate) fn decide_diagram(
         return DiagramChoice::SourceWithError(marklore_core::i18n::t(diagram::TOO_LONG).to_string());
     }
     let known_size = STORE.with(|s| s.borrow().last_sizes.peek(&(key.source, key.len)));
-    let frame = diagram::reserved_size(known_size, text_str, inner_w, viewport_h, font_px);
+    let frame = pending_diagram_frame_size(known_size, text_str, fit_inputs, explicit_zoom, page_scale);
     DiagramChoice::Pending {
         key,
         text: if record_hit { text_str.to_string() } else { String::new() },
-        known_size,
         fit_inputs,
         frame,
+        page_scale,
+        owner,
     }
 }
 
@@ -1781,12 +1877,12 @@ impl Editor {
             DiagramChoice::Drawn { compiled, fit, explicit_zoom, frame } => {
                 Ok(diagram_card(this, self.doc_rev(), path.clone(), block_id, compiled, fit, explicit_zoom, frame, &self.style, self.editable))
             }
-            DiagramChoice::Pending { key, text, known_size, fit_inputs, .. } => {
+            DiagramChoice::Pending { key, text, fit_inputs, frame, page_scale, owner } => {
                 let (editor, block) = (this.downgrade(), path.block);
                 let target = Some((this.entity_id(), self.doc_rev(), path.clone()));
                 let copy_source = Some(text.clone());
                 let waiter = move |_: &Window| Waiter::row(&editor, block);
-                let frame = pending_frame(key, source.into(), text, known_size, fit_inputs, waiter, target);
+                let frame = pending_frame(key, source.into(), text, frame, fit_inputs, owner, page_scale, waiter, target);
                 let id = SharedString::from(format!("diagram-{}", zoom::path_key(path)));
                 let card_id: gpui::ElementId = SharedString::from(format!("diagram-host-pending-{}", zoom::path_key(path))).into();
                 Ok(host_card(card_id, Some(this.clone()), Some(path.clone()), Some(block_id), Some(self.doc_rev()), copy_source, None, None, frame.id(id), None, &self.style))
@@ -1798,7 +1894,7 @@ impl Editor {
     pub(crate) fn diagram_info_inputs(&self, n: usize) -> Result<(Arc<str>, f32, f32, f32, crate::theme::Theme), String> {
         let path = self.diagram_paths().get(n.wrapping_sub(1)).cloned().ok_or_else(|| format!("no diagram {n}"))?;
         let Some(Block::Raw { source, .. }) = self.doc.node(&path) else { return Err("not a raw block".into()) };
-        let col = crate::settings::current().column_width_px(f32::from(self.style.size));
+        let col = self.column_width_for_list(self.live_list_width(None));
         let (font_px, inner_w) = diagram_metrics(self.style.size, self.live_column_width(px(col)));
         let vh = self.viewport_height(None);
         Ok((source.as_str().into(), font_px, inner_w, vh, crate::theme::current()))
@@ -1831,7 +1927,7 @@ impl Editor {
         let Some(Block::Raw { source, .. }) = self.doc.node(path) else {
             return false;
         };
-        let col = crate::settings::current().column_width_px(f32::from(self.style.size));
+        let col = self.column_width_for_list(self.live_list_width(Some(window)));
         let (font_px, inner_w) = diagram_metrics(self.style.size, self.live_column_width(px(col)));
         lookup_any_compiled(source, font_px, inner_w)
             .is_some_and(|c| diagram::fit(c.width, c.height, inner_w, self.viewport_height(Some(window)), font_px).reduced())
@@ -1929,10 +2025,10 @@ pub(crate) fn render_static(
     match decide_diagram(source, None, false, style.size, max_width, viewport_h, style.page_scale, None, true) {
         DiagramChoice::Source => Err(None),
         DiagramChoice::SourceWithError(message) => Err(Some(message)),
-        DiagramChoice::Pending { key, text, known_size, fit_inputs, .. } => {
+        DiagramChoice::Pending { key, text, fit_inputs, frame, page_scale, owner } => {
             let copy_source = Some(text.clone());
             let waiter = move |window: &Window| waiter_for(&preview, window);
-            let frame = pending_frame(key, source.into(), text, known_size, fit_inputs, waiter, None);
+            let frame = pending_frame(key, source.into(), text, frame, fit_inputs, owner, page_scale, waiter, None);
             let card_id: gpui::ElementId = ids.pending_host.into();
             Ok(host_card(card_id, None, None, None, None, copy_source, None, None, frame, None, style))
         }
@@ -2190,14 +2286,23 @@ mod tests {
     #[test]
     fn reserved_size_differs_triggers_remeasure_when_compiled_size_differs_from_estimate() {
         let fit_inputs = FitInputs { inner_w: 600.0, viewport_h: 700.0, font_px: 12.8 };
-        let estimate = diagram::reserved_size(None, "flowchart TD\nA-->B", fit_inputs.inner_w, fit_inputs.viewport_h, fit_inputs.font_px);
+        let estimate = pending_diagram_frame_size(None, "flowchart TD\nA-->B", fit_inputs, None, 1.0);
         let tall_loaded = (420.0, 540.0);
         let expected_fit = diagram::fit(tall_loaded.0, tall_loaded.1, fit_inputs.inner_w, fit_inputs.viewport_h, fit_inputs.font_px);
 
         // Estimate differs significantly from the compiled tall dimensions -> must remeasure.
-        assert!(reserved_size_differs(estimate, tall_loaded, fit_inputs));
+        assert!(reserved_size_differs(estimate, tall_loaded, fit_inputs, None, 1.0));
         // Once reserved matches the fitted compiled size within 0.5 px -> no remeasure needed.
-        assert!(!reserved_size_differs((expected_fit.frame_w, expected_fit.frame_h), tall_loaded, fit_inputs));
+        assert!(!reserved_size_differs((expected_fit.frame_w, expected_fit.frame_h), tall_loaded, fit_inputs, None, 1.0));
+
+        // Explicit 2x zoom with horizontal scrollbar lane: placeholder and completion
+        // check both use final_diagram_box, not auto-fit dimensions.
+        let zoom_box = pending_diagram_frame_size(Some(tall_loaded), "flowchart TD\nA-->B", fit_inputs, Some(2.0), 1.0);
+        let expected_lane = crate::rawdraw::hscroll::bar_sizes(1.0).lane;
+        assert!((zoom_box.0 - fit_inputs.inner_w).abs() < 0.01);
+        assert!((zoom_box.1 - (540.0 * 2.0 + expected_lane)).abs() < 0.01);
+        assert!(!reserved_size_differs(zoom_box, tall_loaded, fit_inputs, Some(2.0), 1.0));
+        assert!(reserved_size_differs((expected_fit.frame_w, expected_fit.frame_h), tall_loaded, fit_inputs, Some(2.0), 1.0));
     }
 
     #[test]
@@ -2447,8 +2552,8 @@ mod tests {
         let cold = match lookup_compiled(raw, font_px, inner_w) {
             Lookup::Pending { known_size, text } => {
                 assert_eq!(known_size, None);
-                let est = diagram::reserved_size(known_size, &text, inner_w, viewport_h, font_px);
-                assert!(reserved_size_differs(est, compiled_dims, fit_inputs));
+                let est = pending_diagram_frame_size(known_size, &text, fit_inputs, None, 1.0);
+                assert!(reserved_size_differs(est, compiled_dims, fit_inputs, None, 1.0));
                 est
             }
             _ => panic!("expected pending lookup on cold store"),
@@ -2460,8 +2565,8 @@ mod tests {
         match lookup_compiled(raw, font_px, inner_w) {
             Lookup::Pending { known_size, text } => {
                 assert_eq!(known_size, Some(compiled_dims));
-                let warm = diagram::reserved_size(known_size, &text, inner_w, viewport_h, font_px);
-                assert!(!reserved_size_differs(warm, compiled_dims, fit_inputs));
+                let warm = pending_diagram_frame_size(known_size, &text, fit_inputs, None, 1.0);
+                assert!(!reserved_size_differs(warm, compiled_dims, fit_inputs, None, 1.0));
             }
             _ => panic!("expected pending lookup on warm store"),
         }
@@ -2835,7 +2940,7 @@ mod tests {
         let look_open = crate::rawdraw::codetoolbar::CodeLook { viewport_h: None, ..look_closed };
         let h_closed = crate::rawdraw::codetoolbar::code_card_height(bad_raw, &parsed, look_closed, &est, card_w_wide);
         let h_open = crate::rawdraw::codetoolbar::code_card_height(bad_raw, &parsed, look_open, &est, card_w_wide);
-        let expected_err = error_height(&err_msg, card_w_wide, est.ui_sm);
+        let expected_err = crate::shell_style::space::S3 + 2.0 * est.ui_sm.line_height;
         assert!(
             ((h_closed - h_open) - expected_err).abs() < 0.01,
             "closed={h_closed} open={h_open} expected_err={expected_err}"

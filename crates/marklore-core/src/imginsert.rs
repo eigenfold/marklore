@@ -342,6 +342,20 @@ pub fn format_image_markdown(img: &ImportedImage) -> String {
 }
 
 impl Document {
+    /// The block an image put in at `p` goes after, where the text at `p` is
+    /// no place to split: a table cell, a formula, code, or anything else kept
+    /// as source. Nothing of such a text makes room for the image.
+    pub fn image_goes_after(&self, p: &TextPath) -> Option<TextPath> {
+        let raw = |p: &TextPath| matches!(self.node(p), Some(Block::Raw { .. }));
+        if p.cell.is_some() {
+            return Some(TextPath { cell: None, ..p.clone() });
+        }
+        if raw(p) || self.is_math_display(p) {
+            return Some(p.clone());
+        }
+        Self::split_raw_html_path(p).map(|(block, _)| block).filter(raw)
+    }
+
     /// Inserts one or more image blocks at `caret`, matching Electron's
     /// `insertImages` / `insertMarkdown("images", …)` (`src/rich/commands.js`).
     pub fn insert_images(&mut self, caret: &Caret, images: &[ImportedImage]) -> Caret {
@@ -356,12 +370,7 @@ impl Document {
             .collect();
         let n = img_blocks.len();
 
-        if self.is_code(&caret.path)
-            || self.is_frontmatter(&caret.path)
-            || self.is_math_display(&caret.path)
-            || caret.path.cell.is_some()
-        {
-            let target = TextPath { cell: None, ..caret.path.clone() };
+        if let Some(target) = self.image_goes_after(&caret.path) {
             self.insert_after_block(&target, img_blocks);
             return Caret {
                 path: Self::sibling_after(&target, n),
@@ -726,5 +735,18 @@ mod tests {
             }],
         );
         assert_eq!(doc.save(), "hello\n\n![图片](assets/image-UUID1.png)\n");
+
+        // Source is no place to split, wherever the caret is in it.
+        for (src, path) in [
+            ("```\nabcd\n```\n", TextPath::top(0)),
+            ("<div>ab <b>cd</b></div>\n", TextPath::top(0)),
+            ("<div>ab <b>cd</b></div>\n", Document::raw_html_path(&TextPath::top(0), 0)),
+        ] {
+            for at in [0, 2, 100] {
+                let mut doc = Document::open(&format!("{src}\nTail\n"));
+                doc.insert_images(&Caret { path: path.clone(), at }, &one());
+                assert_eq!(doc.save(), format!("{src}\n![pic](assets/image-UUID1.png)\n\nTail\n"), "{path:?} {at}");
+            }
+        }
     }
 }

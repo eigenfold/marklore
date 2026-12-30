@@ -200,10 +200,7 @@ impl Editor {
         id: Option<marklore_core::BlockId>,
     ) -> CodeLook {
         let is_diagram = crate::diagram::is_diagram(block);
-        let diagram_open = is_diagram
-            && path.cell.is_none()
-            && self.editable
-            && self.drag_state().diagram_open.as_ref() == Some(path);
+        let diagram_open = self.is_diagram_open_for(path, is_diagram);
         let owner_id = self.modes.folds.owner_id();
         let diagram_owner = (is_diagram && !diagram_open)
             .then(|| owner_id.zip(id))
@@ -223,7 +220,7 @@ impl Editor {
             self.style.page_scale,
             diagram_owner,
         )
-        .0
+        .look
     }
 
     /// How a code block inside raw HTML at `path` is shown (never editable or a diagram).
@@ -245,7 +242,7 @@ impl Editor {
             self.style.page_scale,
             None,
         )
-        .0
+        .look
     }
 
     /// Editable body renderer for a `Block::Raw { kind: RawKind::Code }` block.
