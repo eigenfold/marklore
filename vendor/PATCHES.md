@@ -331,9 +331,10 @@ gpui-fast crates goes with them.
   demand-driven `AnimatedImageSource` / `AnimatedImageFrame` /
   `AnimatedImageStep` interface (`Window::paint_animated_image_source`,
   `App`/`Window::{drop_animated_image, prune_animated_image_frames}`,
-  weak source references in retained rows/scenes and `PendingAnimOp::Prune`,
-  atlas-only frame retention with CPU pixel release (`frame_uploaded`,
-  `atlas_bytes_changed`, `request_pixels`), `retention_epoch`-gated sweeping,
+  explicitly invalidatable weak sources and shared still/animated row invalidation,
+  per-window versioned atlas confirmations and incremental byte totals
+  (`frame_uploaded`, `frame_removed`, `atlas_bytes_changed`, `request_pixels`),
+  `retention_epoch`-gated sweeping,
   safe tile replacement before removing the old tile,
   `image_decode_waiters` for per-window subscriptions, per-picture deadlines
   and placement sizes, cumulative `ImageTimeline` lookup, and atlas resolution

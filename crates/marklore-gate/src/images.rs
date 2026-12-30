@@ -57,7 +57,7 @@ pub(crate) fn grants_snapshot(cx: &mut App) -> Arc<ImageGrants> {
 }
 
 /// Off-screen LRU decoded pixel budget across loaded images in one active editor tab.
-const DECODED_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const DECODED_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// LRU decoded pixel budget in the shared link preview image store.
 const PREVIEW_DECODED_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 /// Parsed SVG trees kept alive off-screen in an active editor tab; entries
@@ -373,18 +373,20 @@ impl ImageStore {
             .map(|((block, key), rec)| {
                 let mut r = rec.clone();
                 r.block = *block;
-                let loading = c.entries.get(key).is_some_and(|e| matches!(e, Entry::Loading { .. }));
-                if let Some(Entry::Loaded { image: ImageContent::Animated(stream), .. }) =
-                    c.entries.get(key)
-                {
-                    let (bmp_px, anim_upgrading) = stream.current_size_and_upgrading(r.displayed_dev);
-                    r.bitmap_px = bmp_px;
-                    r.upgrading = r.upgrading || anim_upgrading;
-                }
-                r.upgrading = r.upgrading
-                    || loading
-                    || self.upgrading.contains_key(key)
-                    || self.raster_queue.contains(&VariantPicture::Svg(key.clone()));
+                let entry = c.entries.get(key);
+                r.upgrading = match entry {
+                    Some(Entry::Loaded { image: ImageContent::Animated(stream), .. }) => {
+                        let (bitmap, pending) = stream.current_size_and_upgrading();
+                        r.bitmap_px = bitmap;
+                        pending
+                    }
+                    Some(Entry::Loaded { image: ImageContent::Raster(image), .. }) => {
+                        self.upgrading.contains_key(key)
+                            || self.raster_queue.contains(&VariantPicture::Raster(image.id))
+                    }
+                    _ => matches!(entry, Some(Entry::Loading { .. }))
+                        || self.raster_queue.contains(&VariantPicture::Svg(key.clone())),
+                };
                 r
             })
             .collect()
@@ -624,7 +626,7 @@ impl ImageStore {
                         c.bitmaps.remove_picture(&pic, |img| drop_image(DroppedImage::Still(img)));
                         c.failed_variants.retain(|(vp, _)| vp != &pic);
                     }
-                    c.evict_over_budget_with(Some(key), &self.raster_queue, drop_image);
+                    c.evict_over_budget_with(pin.then_some(key), &self.raster_queue, drop_image);
                 }
                 upgraded
             }
@@ -673,15 +675,6 @@ impl ImageStore {
                 let (image, bytes) = match decoded {
                     DecodedImage::Raster(img) => {
                         let b = estimate_render_bytes(&img);
-                        let budget = c.decoded_budget();
-                        if c.decoded_bytes().saturating_add(b) > budget {
-                            c.evict_over_budget_to(
-                                budget.saturating_sub(b),
-                                Some(&key),
-                                &self.raster_queue,
-                                &mut drop_image,
-                            );
-                        }
                         c.add_static_bytes(b);
                         (ImageContent::Raster(img), b)
                     }
@@ -708,7 +701,7 @@ impl ImageStore {
                         decoded_max_dim,
                     },
                 );
-                c.evict_over_budget_with(Some(&key), &self.raster_queue, drop_image);
+                c.evict_over_budget_with((!waiters.is_empty()).then_some(&key), &self.raster_queue, drop_image);
             }
             Err(failure) => {
                 Self::forget_changed_svg_in(&mut c, &key, prior, None, drop_image);
@@ -1373,9 +1366,7 @@ impl ImageStore {
                             dropped.push(DroppedImage::Still(img));
                         }
                         Entry::Loaded { image: ImageContent::Animated(stream), .. } => {
-                            let id = stream.image_id();
-                            drop(stream);
-                            dropped.push(DroppedImage::AnimDrop(id));
+                            dropped.push(DroppedImage::AnimDrop(stream.invalidate()));
                         }
                         _ => {}
                     }
@@ -1425,9 +1416,7 @@ impl ImageStore {
                     dropped.push(DroppedImage::Still(image));
                 }
                 Entry::Loaded { image: ImageContent::Animated(stream), .. } => {
-                    let id = stream.image_id();
-                    drop(stream);
-                    dropped.push(DroppedImage::AnimDrop(id));
+                    dropped.push(DroppedImage::AnimDrop(stream.invalidate()));
                 }
                 _ => {}
             }
@@ -2141,10 +2130,9 @@ impl ImagePaint {
                     );
                 }
                 PaintedBitmap::Animated(stream) => {
-                    let (bmp_px, anim_upgrading) =
-                        stream.current_size_and_upgrading((pixels.width.0, pixels.height.0));
+                    let (bmp_px, anim_upgrading) = stream.current_size_and_upgrading();
                     store.record_resolution(
-                        self.block, &self.key, kind, pixels, bmp_px, natural_px, upgrading || anim_upgrading,
+                        self.block, &self.key, kind, pixels, bmp_px, natural_px, anim_upgrading,
                     );
                 }
             }

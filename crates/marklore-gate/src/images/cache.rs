@@ -218,20 +218,20 @@ impl ImageCache {
         &mut self,
         keep: Option<&ImageKey>,
         raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
-        drop_image: impl FnMut(DroppedImage),
-    ) {
-        self.evict_over_budget_to(self.decoded_budget(), keep, raster_queue, drop_image);
-    }
-
-    pub(super) fn evict_over_budget_to(
-        &mut self,
-        target_budget: usize,
-        keep: Option<&ImageKey>,
-        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
         mut drop_image: impl FnMut(DroppedImage),
     ) {
         let budget = self.decoded_budget();
-        while self.decoded_bytes() > target_budget {
+        if self.anim_budget.committed() > budget {
+            for entry in self.entries.values() {
+                if let Entry::Loaded { image: ImageContent::Animated(stream), .. } = entry {
+                    stream.defer_optional();
+                    if self.anim_budget.committed() <= budget {
+                        break;
+                    }
+                }
+            }
+        }
+        while self.anim_budget.committed() > budget {
             let victim = self
                 .entries
                 .iter()
@@ -263,9 +263,7 @@ impl ImageCache {
                     self.entries.insert(k, Entry::Evicted { meta });
                 }
                 Some(Entry::Loaded { image: ImageContent::Animated(stream), meta, .. }) => {
-                    let image_id = stream.image_id();
-                    drop(stream);
-                    drop_image(DroppedImage::AnimDrop(image_id));
+                    drop_image(DroppedImage::AnimDrop(stream.invalidate()));
                     #[cfg(any(feature = "shot", test))]
                     self.evicted_entries.insert(k.clone(), (self.paint_frame, self.screen_epoch));
                     self.entries.insert(k, Entry::Evicted { meta });
@@ -280,7 +278,7 @@ impl ImageCache {
         // If still over budget, drop kept round frames of animated pictures
         // (oldest first, then `keep` itself). Each continues playing from its current frame.
         let mut pending_freed = 0usize;
-        while self.decoded_bytes().saturating_sub(pending_freed) > target_budget {
+        while self.anim_budget.committed().saturating_sub(pending_freed) > budget {
             let victim = self
                 .entries
                 .iter()
@@ -377,9 +375,7 @@ impl ImageCache {
                         drop_image(DroppedImage::Still(image));
                     }
                     ImageContent::Animated(stream) => {
-                        let image_id = stream.image_id();
-                        drop(stream);
-                        drop_image(DroppedImage::AnimDrop(image_id));
+                        drop_image(DroppedImage::AnimDrop(stream.invalidate()));
                     }
                     ImageContent::Svg { .. } => {}
                 }

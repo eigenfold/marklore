@@ -265,7 +265,7 @@ impl Scene {
                         }
                     }
                     ImageAnimationKind::Source { source, .. } if include_sources => {
-                        source.upgrade().and_then(|s| s.next_delay(now))
+                        source.upgrade().filter(|s| s.is_valid()).and_then(|s| s.next_delay(now))
                     }
                     ImageAnimationKind::Source { .. } => None,
                 };
@@ -1471,6 +1471,9 @@ pub trait AnimatedImageSource: Send + Sync + 'static {
     /// Stable identifier used as the sprite-atlas key alongside each frame index.
     fn image_id(&self) -> ImageId;
 
+    /// False once the owning store has withdrawn this source.
+    fn is_valid(&self) -> bool { true }
+
     /// Largest placement in a visible window. Dropping the lease removes its vote.
     fn display_size(&self, _window_id: WindowId, _placement: &Arc<Size<crate::DevicePixels>>) {}
 
@@ -1481,6 +1484,7 @@ pub trait AnimatedImageSource: Send + Sync + 'static {
     /// decoding on `executor` when provided.
     fn step(
         &self,
+        window_id: WindowId,
         now: Instant,
         reduce_motion: bool,
         executor: Option<&BackgroundExecutor>,
@@ -1495,12 +1499,16 @@ pub trait AnimatedImageSource: Send + Sync + 'static {
         _window_atlas_bytes: usize,
     ) {}
 
+    /// Forget one missing tile without revoking another window's upload.
+    fn frame_removed(&self, _window_id: WindowId, _frame_index: usize) {}
+
     /// Called when a window's atlas bytes for this source change.
     fn atlas_bytes_changed(&self, _window_id: WindowId, _window_atlas_bytes: usize) {}
 
     /// Requests pixels for `frame_index` when the window atlas lacks a matching tile.
     fn request_pixels(
         &self,
+        _window_id: WindowId,
         _frame_index: usize,
         _executor: &BackgroundExecutor,
     ) -> Option<Task<()>> {
@@ -1511,10 +1519,10 @@ pub trait AnimatedImageSource: Send + Sync + 'static {
     fn next_delay(&self, now: Instant) -> Option<Duration>;
 
     /// Whether `frame_index` should remain resident in the sprite atlas.
-    fn is_frame_retained(&self, frame_index: usize) -> bool;
+    fn is_frame_retained(&self, window: WindowId, frame_index: usize, version: u64) -> bool;
 
-    /// Monotonic epoch bumped when the retained frame set changes.
-    fn retention_epoch(&self) -> Option<u64> {
+    /// A collecting window can skip pruning until its retained round changes.
+    fn retention_epoch(&self, _window: WindowId) -> Option<u64> {
         None
     }
 }
@@ -1551,7 +1559,7 @@ impl ImageAnimation {
     }
 
     pub(crate) fn is_expired(&self) -> bool {
-        matches!(&self.kind, ImageAnimationKind::Source { source, .. } if source.strong_count() == 0)
+        matches!(&self.kind, ImageAnimationKind::Source { source, .. } if source.upgrade().is_none_or(|s| !s.is_valid()))
     }
 }
 
